@@ -59,6 +59,8 @@ export type MembershipRequest =
       country: string;
       stripePriceId: string;
       discount?: { selection: string; key: string } | undefined;
+      /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
+      lapsedReturner?: true | undefined;
     }
   | {
       action: "expire";

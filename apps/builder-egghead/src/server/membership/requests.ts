@@ -75,6 +75,7 @@ const payment = z.discriminatedUnion('action', [
 		action: z.literal('checkout'),
 		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional(),
 		apex: z.literal(true).optional(),
+		lapsedReturner: z.literal(true).optional(),
 		discount: discountRequest.optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),

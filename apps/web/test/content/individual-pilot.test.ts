@@ -7,6 +7,7 @@ vi.mock("../../src/subscriptions/production", () => ({
 }));
 vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: writer.portal }));
 import {
+  billingOverlap,
   hasOverlappingBilling,
   isIndividualSelection,
   isMembershipCustomer,
@@ -96,6 +97,8 @@ function fixture(origin = "https://egghead-web.vercel.app") {
   });
   Object.assign(stripe.customers, { list, search, retrieve: read });
   Object.assign(stripe.subscriptions, { list: subscriptions });
+  const invoices = vi.fn().mockResolvedValue({ data: [], has_more: false });
+  Object.assign(stripe.invoices, { list: invoices });
   Object.assign(stripe.billingPortal.configurations, { retrieve: settings });
   Object.assign(stripe.billingPortal.sessions, { create: open });
   return {
@@ -103,6 +106,7 @@ function fixture(origin = "https://egghead-web.vercel.app") {
     list,
     search,
     subscriptions,
+    invoices,
     read,
     settings,
     open,
@@ -194,7 +198,7 @@ it("refuses a default, inactive, immediate-cancel or plan-changing portal", asyn
   );
 });
 it.each(["active", "trialing", "past_due", "unpaid", "incomplete", "paused", "canceled"])(
-  "blocks another %s Egghead subscription, including legacy mixed-case email",
+  "blocks another %s Egghead subscription without ended_at, including legacy mixed-case email",
   async (status) => {
     const { stripe, subscriptions, search, list } = fixture();
     list.mockResolvedValue({ data: [], has_more: false });
@@ -506,4 +510,196 @@ it("opens Manage and Cancel on profiles with the live extra features off", async
   expect(await membershipPortal(stripe, customer.id, plan.id, "account", "cancel")).toBe(
     portalSession.url,
   );
+});
+
+// Lapsed Rails payers (returning-rails-payer-path-20261221): only canceled
+// with ended_at, on a customer that owes nothing, reads as "ended".
+const endedPlan = {
+  ...plan,
+  id: "sub_rails",
+  customer: "old",
+  status: "canceled",
+  ended_at: 1_700_000_000,
+  metadata: {},
+};
+function lapsed() {
+  const api = fixture();
+  api.subscriptions.mockResolvedValue({ data: [endedPlan], has_more: false });
+  api.read.mockResolvedValue({ id: "old", balance: 0 });
+  return api;
+}
+it("reads only an ended, settled Egghead plan as ended", async () => {
+  const api = lapsed();
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("ended");
+  for (const status of ["open", "uncollectible", "draft"])
+    expect(api.invoices).toHaveBeenCalledWith({ customer: "old", status, limit: 1 });
+  expect(api.subscriptions).toHaveBeenCalledWith({ customer: "old", status: "all", limit: 100 });
+  expect(api.read).toHaveBeenCalledWith("old");
+  // A credit balance is the customer's money, not a debt.
+  api.read.mockResolvedValue({ id: "old", balance: -500 });
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("ended");
+  // Fulfilment: the paid purchase on the CB customer plus an ended Rails plan.
+  api.list.mockResolvedValue({ data: [{ id: "old" }], has_more: false });
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? [plan] : [endedPlan],
+    has_more: false,
+  }));
+  expect(await billingOverlap(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
+    "ended",
+  );
+});
+it("hasOverlappingBilling stays strict: an ended plan conflicts, with no invoice read", async () => {
+  const api = lapsed();
+  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test")).toBe(true);
+  api.list.mockResolvedValue({ data: [{ id: "old" }], has_more: false });
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? [plan] : [endedPlan],
+    has_more: false,
+  }));
+  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
+    true,
+  );
+  expect(api.invoices).not.toHaveBeenCalled();
+  expect(api.read).not.toHaveBeenCalled();
+  // Only no egghead history at all clears it.
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? [plan] : [],
+    has_more: false,
+  }));
+  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
+    false,
+  );
+});
+it.each([
+  ["no egghead history", [], "none"],
+  [
+    "an ended plan from another site",
+    [
+      {
+        ...endedPlan,
+        items: { data: [{ price: { product: "prod_other", id: "p" } }], has_more: false },
+      },
+    ],
+    "none",
+  ],
+  ["canceled with ended_at null", [{ ...endedPlan, ended_at: null }], "overlap"],
+  [
+    "canceled with no ended_at field",
+    [{ ...plan, customer: "old", status: "canceled", metadata: {} }],
+    "overlap",
+  ],
+  ["unpaid with ended_at set", [{ ...endedPlan, status: "unpaid" }], "overlap"],
+  ["active with ended_at set", [{ ...endedPlan, status: "active" }], "overlap"],
+  [
+    "active set to cancel at period end",
+    [{ ...endedPlan, status: "active", ended_at: null, cancel_at_period_end: true }],
+    "overlap",
+  ],
+  [
+    "ended plus a live plan",
+    [endedPlan, { ...endedPlan, id: "sub_live", status: "active", ended_at: null }],
+    "overlap",
+  ],
+  [
+    "ended plus a past_due plan",
+    [endedPlan, { ...endedPlan, id: "sub_due", status: "past_due", ended_at: null }],
+    "overlap",
+  ],
+  ["ended with no items", [{ ...endedPlan, items: { data: [], has_more: false } }], "overlap"],
+  [
+    "ended with more items",
+    [{ ...endedPlan, items: { ...endedPlan.items, has_more: true } }],
+    "overlap",
+  ],
+  // Mixed histories: an expired attempt is skipped only when it can be read.
+  [
+    "ended plus an expired attempt",
+    [endedPlan, { ...endedPlan, id: "sub_try", status: "incomplete_expired", ended_at: null }],
+    "ended",
+  ],
+  [
+    "ended plus an expired attempt with more items",
+    [
+      endedPlan,
+      {
+        ...endedPlan,
+        id: "sub_try",
+        status: "incomplete_expired",
+        ended_at: null,
+        items: { ...endedPlan.items, has_more: true },
+      },
+    ],
+    "overlap",
+  ],
+  [
+    "an expired attempt with no items",
+    [
+      {
+        ...endedPlan,
+        status: "incomplete_expired",
+        ended_at: null,
+        items: { data: [], has_more: false },
+      },
+    ],
+    "overlap",
+  ],
+] as const)("%s reads as %s", async (_name, data, expected) => {
+  const api = lapsed();
+  api.subscriptions.mockResolvedValue({ data, has_more: false });
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe(expected);
+});
+it("an ended plan on the buyer's own CB customer is still a conflict", async () => {
+  const api = lapsed();
+  api.list.mockResolvedValue({ data: [], has_more: false });
+  api.subscriptions.mockResolvedValue({
+    data: [{ ...endedPlan, customer: customer.id }],
+    has_more: false,
+  });
+  expect(await billingOverlap(api.stripe, "buyer@example.test", customer.id)).toBe("overlap");
+  expect(api.invoices).not.toHaveBeenCalled();
+});
+it.each([
+  ["an open invoice", "open", { data: [{ id: "in_open" }], has_more: false }],
+  ["an uncollectible invoice", "uncollectible", { data: [{ id: "in_bad" }], has_more: false }],
+  ["an open invoice page cut short", "open", { data: [], has_more: true }],
+  ["an uncollectible page cut short", "uncollectible", { data: [], has_more: true }],
+  // A draft finalises on its own and can still charge after the cancel.
+  ["a draft invoice", "draft", { data: [{ id: "in_draft" }], has_more: false }],
+  ["a draft page cut short", "draft", { data: [], has_more: true }],
+] as const)("%s on the old customer refuses", async (_name, status, page) => {
+  const api = lapsed();
+  api.invoices.mockImplementation(async (query: { status: string }) =>
+    query.status === status ? page : { data: [], has_more: false },
+  );
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+});
+it.each([
+  ["a debit balance", { id: "old", balance: 1 }],
+  ["a deleted customer", { id: "old", deleted: true, balance: 0 }],
+  ["a customer with no readable balance", { id: "old" }],
+])("%s on the old customer refuses", async (_name, record) => {
+  const api = lapsed();
+  api.read.mockResolvedValue(record);
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+});
+it("a failed invoice or customer read is never a clearance", async () => {
+  const invoice = lapsed();
+  invoice.invoices.mockRejectedValueOnce(Error("outage"));
+  await expect(billingOverlap(invoice.stripe, "buyer@example.test")).rejects.toThrow("outage");
+  const record = lapsed();
+  record.read.mockRejectedValueOnce(Error("outage"));
+  await expect(billingOverlap(record.stripe, "buyer@example.test")).rejects.toThrow("outage");
+});
+
+it("one owing customer among several ended ones refuses", async () => {
+  const api = lapsed();
+  api.list.mockResolvedValue({ data: [{ id: "old" }, { id: "older" }], has_more: false });
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: [{ ...endedPlan, id: "sub_" + id, customer: id }],
+    has_more: false,
+  }));
+  api.read.mockImplementation(async (id: string) => ({ id, balance: id === "older" ? 100 : 0 }));
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+  api.read.mockImplementation(async (id: string) => ({ id, balance: 0 }));
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("ended");
 });

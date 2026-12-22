@@ -75,6 +75,10 @@ export function isMembershipCustomer(metadata: Record<string, string>, userId: s
   );
 }
 
+/** Session metadata key: a lapsed Rails payer's checkout, whose fulfilment
+ * must re-run signup routing. Server-set; a customer cannot supply it. */
+export const LAPSED_RETURNER_MARK = "egghead_lapsed_returner";
+
 /** The server supplies every reference and sets the same provenance on the
  * session and subscription. A customer cannot supply Stripe metadata.
  */
@@ -92,6 +96,7 @@ export function hostedMembershipCheckout({
   live,
   returnTo,
   discount,
+  lapsedReturner,
 }: {
   userId: string;
   organizationId: string;
@@ -106,6 +111,8 @@ export function hostedMembershipCheckout({
   live: boolean;
   returnTo?: string | undefined;
   discount?: { coupon: string; snapshot: string };
+  /** The start cleared an ended-only Rails history through routing. */
+  lapsedReturner?: boolean | undefined;
 }) {
   const suffix = returnQuery(returnTo);
   const metadata = {
@@ -130,7 +137,8 @@ export function hostedMembershipCheckout({
     ...(discount ? { discounts: [{ coupon: discount.coupon }] } : {}),
     customer: customerId,
     client_reference_id: userId,
-    metadata,
+    // The stamp is the session's alone: fulfilment reads it, renewals never.
+    metadata: lapsedReturner ? { ...metadata, [LAPSED_RETURNER_MARK]: "1" } : metadata,
     subscription_data: { metadata },
     success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}${suffix}`,
     cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1${suffix}`,

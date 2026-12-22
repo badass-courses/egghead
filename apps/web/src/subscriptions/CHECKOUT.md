@@ -316,6 +316,16 @@ performs the approved access repair or refund after the desk identifies
 the duplicate or unfulfilled purchase. Confirm exactly one intended plan,
 one source of ongoing billing and working access. The front desk records
 the outcome. Do not automatically issue a refund or contact the customer.
+The same alarm on a session stamped `egghead_lapsed_returner=1` means a
+lapsed Rails payer's purchase that routing no longer clears at fulfilment
+(Rails alive again, a suppression row, or the legacy index unavailable).
+Check the legacy index and Rails before any repair.
+
+Deploy builder before web for any change that adds a field to a builder
+membership request (`lapsedReturner` on `checkout`, for one). The builder
+parses requests strictly, so web on the new request against an older
+builder refuses that checkout until builder catches up. It refuses only:
+nothing is charged and nothing is granted.
 
 ## Native signup for signed-out buyers (default off)
 

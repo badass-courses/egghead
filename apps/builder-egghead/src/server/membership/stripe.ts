@@ -3,6 +3,7 @@ import { verifyDiscount } from '@egghead/discounts/catalog'
 import { verifyStripeCoupon, matchesDiscountSession } from '@egghead/discounts/stripe'
 import {
 	hostedMembershipCheckout,
+	LAPSED_RETURNER_MARK,
 	isMembershipCustomer,
 	membershipCustomerMetadata,
 	type MembershipDestination,
@@ -248,6 +249,7 @@ export async function runPayment(
 		quantity: 1,
 		live: true,
 		origin: destination.origin,
+		lapsedReturner: input.lapsedReturner === true,
 	})
 	const session = await stripe.checkout.sessions.create(params, {
 		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
@@ -258,6 +260,7 @@ export async function runPayment(
 		session.mode !== 'subscription' ||
 		session.customer !== input.customerId ||
 		session.metadata?.['egghead_checkout_id'] !== input.attempt ||
+		session.metadata?.[LAPSED_RETURNER_MARK] !== (input.lapsedReturner ? '1' : undefined) ||
 		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||

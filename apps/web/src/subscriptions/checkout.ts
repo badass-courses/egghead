@@ -38,12 +38,13 @@ import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
-import {
-  isIndividualSelection,
-  hasOverlappingBilling,
-  membershipPortalConfiguration,
-} from "./pilot";
+import { isIndividualSelection, membershipPortalConfiguration } from "./pilot";
 import { PRO_PRODUCT } from "./public-offer";
+import {
+  checkoutBilling,
+  runtimeLapsedReturnerReaders,
+  type CheckoutBilling,
+} from "./lapsed-returner";
 import { resolveProPrice } from "./volume-price";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-customer";
@@ -417,6 +418,7 @@ export async function createMembershipCheckout(input: {
           input.discount === undefined ? undefined : { country, offer: input.discount },
         )
       : null;
+  let billing: CheckoutBilling = "clear";
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
@@ -426,8 +428,16 @@ export async function createMembershipCheckout(input: {
         eq(merchantCustomer.merchantAccountId, volume?.merchantProduct.merchantAccountId ?? ""),
       ),
     });
-    if (await hasOverlappingBilling(payments.stripe, user.email, customer?.identifier))
-      return { status: "refused", reason: "billing-elsewhere" } as const;
+    // A lapsed Rails payer buys on a fresh CB customer only after routing's own
+    // suppression and legacy-index checks also clear the address; the session
+    // is then stamped so fulfilment routes again (PR 230 r3).
+    billing = await checkoutBilling(
+      payments.stripe,
+      user.email,
+      { kind: "signed-in", userId: user.id },
+      { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders },
+    );
+    if (billing === "refused") return { status: "refused", reason: "billing-elsewhere" } as const;
     await membershipPortalConfiguration(payments.stripe);
   }
   const { organization } = await ensurePersonalOrganization({
@@ -484,6 +494,7 @@ export async function createMembershipCheckout(input: {
           action: "checkout",
           ...(checkoutReservation.returnTo ? { returnTo: checkoutReservation.returnTo } : {}),
           ...(terms ? { discount: { selection: terms.selection, key: discountKey(terms) } } : {}),
+          ...(billing === "lapsed" ? { lapsedReturner: true } : {}),
           userId: user.id,
           organizationId: organization.id,
           priceId,

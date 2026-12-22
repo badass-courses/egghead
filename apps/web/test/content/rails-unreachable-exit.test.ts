@@ -16,6 +16,7 @@ import {
   type builderTeamCheckout,
 } from "../../src/subscriptions/builder-payments";
 import { fulfillMembershipCheckout } from "../../src/subscriptions/checkout-fulfillment";
+import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import { fulfillTeamCheckout } from "../../src/subscriptions/team-checkout-store";
 import { personalOrgId } from "../../src/subscriptions/team-attempt-store";
 import { teamEvidence } from "../../src/subscriptions/team-fulfillment";
@@ -25,7 +26,7 @@ import {
   subscriptionStateSchema,
   type SubscriptionSnapshot,
 } from "../../src/subscriptions/lifecycle";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { existsSync } from "node:fs";
@@ -89,6 +90,19 @@ const offline = await vi.hoisted(async () => {
     },
   };
 });
+
+// Stripe search has not indexed the address yet: pinned empty for one test.
+function searchFindsNothing() {
+  const customers = ports.services().payments.stripe.customers;
+  const search = customers.search;
+  customers.search = empty;
+  onTestFinished(() => {
+    customers.search = search;
+  });
+}
+
+const customerIds = (prefix: string, count: number) =>
+  Array.from({ length: count }, (_, index) => ({ id: prefix + index }));
 
 // A swallowed fallback is still a failed outage test.
 afterEach(() => {
@@ -718,6 +732,9 @@ function sales() {
 // code share these tables. This cannot prove MySQL locking or concurrency.
 type Row = Record<string, unknown>;
 const empty = async () => ({ data: [], has_more: false });
+async function outage(): Promise<never> {
+  throw new Error("synthetic outage");
+}
 const one = (row: Row) => ({ has_more: false, data: [row] });
 function commerceStore() {
   const organization = { id: organizationId, name: "egghead-personal:" + buyer.id, fields: {} };
@@ -799,7 +816,28 @@ function commerceStore() {
   };
   ports.database.mockReturnValue(db);
   const history = vi.fn(
-    async (): Promise<{ data: Row[]; has_more: boolean }> => ({ data: [], has_more: false }),
+    async (_query?: { customer: string }): Promise<{ data: Row[]; has_more: boolean }> => ({
+      data: [],
+      has_more: false,
+    }),
+  );
+  const customers = vi.fn(
+    async (_query?: { email: string }): Promise<{ data: Row[]; has_more: boolean }> => ({
+      data: [],
+      has_more: false,
+    }),
+  );
+  const invoices = vi.fn(
+    async (_query?: {
+      customer: string;
+      status: string;
+    }): Promise<{
+      data: Row[];
+      has_more: boolean;
+    }> => ({ data: [], has_more: false }),
+  );
+  const retrieve = vi.fn(
+    async (id: string): Promise<Row> => (id === customer.id ? customer : { id, balance: 0 }),
   );
   ports.services.mockReturnValue({
     db,
@@ -833,8 +871,9 @@ function commerceStore() {
           }),
         },
         prices: { retrieve: async () => price },
-        customers: { retrieve: async () => customer, list: empty, search: empty },
+        customers: { retrieve, list: customers, search: empty },
         subscriptions: { list: history },
+        invoices: { list: invoices },
         checkout: {
           sessions: {
             retrieve: async () => ({ ...session, customer: customer.id, status: "open" }),
@@ -843,7 +882,7 @@ function commerceStore() {
       },
     },
   });
-  return { subscriptions, history, table };
+  return { subscriptions, history, table, customers, invoices, retrieve };
 }
 
 type Hosted = ReturnType<typeof hostedTeamCheckout> | ReturnType<typeof hostedMembershipCheckout>;
@@ -1087,9 +1126,672 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   it("refuses a former payer with unresolved billing history", async () => {
     const store = commerceStore();
     store.history.mockResolvedValue({
-      data: [{ id: "previous", status: "canceled" }],
+      data: [
+        {
+          id: "previous",
+          status: "canceled",
+          metadata: {},
+          items: {
+            data: [{ price: { product: price.product, id: "price_old" } }],
+            has_more: false,
+          },
+        },
+      ],
       has_more: false,
     });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+  });
+
+  // Lapsed Rails payers (returning-rails-payer-path-20261221): an ended plan
+  // on the old Rails customer, nothing owed, and routing clears the address.
+  const railsCustomer = "cus_rails";
+  const endedRailsPlan = {
+    id: "sub_rails_ended",
+    status: "canceled",
+    ended_at: now / 1000 - 86_400,
+    customer: railsCustomer,
+    metadata: {},
+    items: { data: [{ price: { product: price.product, id: "price_rails" } }], has_more: false },
+  };
+  function lapsedReturner(plans: Row[] = [endedRailsPlan]) {
+    const store = commerceStore();
+    store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? plans : [],
+      has_more: false,
+    }));
+    // Every Stripe customer write the returner path could reach: none may run.
+    const writes = { create: vi.fn(), update: vi.fn(), del: vi.fn() };
+    Object.assign(ports.services().payments.stripe.customers, writes);
+    return { ...store, writes };
+  }
+  function railsAliveAgain(reason: "live" | "suppressed") {
+    ports.identity.mockImplementation(() => {
+      const data = readers(Date.now(), true);
+      return {
+        ...data,
+        isSuppressed: async () => reason === "suppressed",
+        legacyIndex: {
+          ...data.legacyIndex,
+          lookup: vi.fn(async () =>
+            reason === "live"
+              ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+              : [],
+          ),
+        },
+      };
+    });
+  }
+  it("a lapsed Rails payer buys on CB and is fulfilled, leaving the Rails customer alone", async () => {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    const form = checkoutForm(await pricing());
+    await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
+    expect(orders.size).toBe(1);
+    expect(store.invoices).toHaveBeenCalledWith({
+      customer: railsCustomer,
+      status: "open",
+      limit: 1,
+    });
+    expect(store.retrieve).toHaveBeenCalledWith(railsCustomer);
+    expect(ports.identity).toHaveBeenCalled();
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    // Fulfilment re-reads billing: the new CB plan plus the ended Rails plan.
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      has_more: false,
+    }));
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    // The purchase is on the buyer's own CB customer, never the Rails one,
+    // and nothing wrote to any Stripe customer.
+    expect(ports.individual.mock.calls.map(([input]) => input.customerId)).toEqual([customer.id]);
+    expect(store.writes.create).not.toHaveBeenCalled();
+    expect(store.writes.update).not.toHaveBeenCalled();
+    expect(store.writes.del).not.toHaveBeenCalled();
+  });
+  it.each(["live", "suppressed"] as const)(
+    "routing turns Rails (%s) between the start and payment: fulfilment refuses with no grant",
+    async (reason) => {
+      const store = lapsedReturner();
+      const orders = simulateBuilder();
+      await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+        "redirect " + session.url,
+      );
+      const [hosted] = orders.values();
+      if (!hosted) throw new Error("Checkout did not reach Builder");
+      const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+      store.history.mockImplementation(async (query) => ({
+        data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+        has_more: false,
+      }));
+      railsAliveAgain(reason);
+      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+        "Checkout needs billing review",
+      );
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  // PR 230 r3 (Astra B2): the start stamps a lapsed clearance on the session,
+  // so fulfilment routes again even when the old customer no longer shows up.
+  async function stampedOrder() {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(ports.individual.mock.calls.map(([input]) => input.lapsedReturner)).toEqual([true]);
+    expect(hosted.metadata).toMatchObject({ egghead_lapsed_returner: "1" });
+    // The stamp stays on the session; renewals never see it.
+    expect(hosted.subscription_data.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const order = paidOrder(hosted, 1, 15000, 15000);
+    // The Rails customer has vanished from the email lookup: history reads none.
+    store.customers.mockResolvedValue({ data: [], has_more: false });
+    store.history.mockImplementation(async () => ({
+      data: [order.expanded.subscription],
+      has_more: false,
+    }));
+    return { store, ...order };
+  }
+  it.each(["live", "suppressed"] as const)(
+    "a stamped session whose history vanished still routes: Rails (%s) holds it with no grant",
+    async (reason) => {
+      const { store, signed, expanded, snapshot } = await stampedOrder();
+      railsAliveAgain(reason);
+      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+        "Checkout needs billing review",
+      );
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it("a stamped session whose history vanished holds when the index is unavailable", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    ports.identity.mockImplementation(() =>
+      readers(Date.now() - 72 * 60 * 60 * 1000 - 60_000, true),
+    );
+    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+      "Checkout needs billing review",
+    );
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  it("a stamped session whose history vanished fulfils when routing still clears", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    ports.identity.mockClear();
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    expect(ports.identity).toHaveBeenCalled();
+  });
+  it("an ordinary session is unstamped and fulfils without routing", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(ports.individual.mock.calls.map(([input]) => input.lapsedReturner)).toEqual([undefined]);
+    expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.history.mockResolvedValue({ data: [expanded.subscription], has_more: false });
+    railsAliveAgain("live");
+    ports.identity.mockClear();
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(ports.identity).not.toHaveBeenCalled();
+  });
+  // PR 230 r3 (Opus 1) and r4 (Astra B3): billing is read under both the
+  // account's address and the paying Stripe customer's; routing reads only
+  // the account's, as the start did.
+  const driftedEmail = "drifted@example.invalid";
+  async function paidLapsedOrder() {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const order = paidOrder(hosted, 1, 15000, 15000);
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [order.expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = {
+      ...order.expanded,
+      customer: { ...customer, email: driftedEmail },
+    };
+    return { store, ...order, drifted };
+  }
+  it("a drifted Stripe email: routing reads the account's address, never the Stripe one", async () => {
+    const { store, signed, snapshot, drifted } = await paidLapsedOrder();
+    // The old Rails customer is filed under the account's address only; the
+    // drifted address lists the paying customer itself, whose only
+    // subscription is this purchase: it must not count against the buyer.
+    store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? [{ id: railsCustomer }]
+          : query?.email === driftedEmail
+            ? [{ id: customer.id }]
+            : [],
+      has_more: false,
+    }));
+    // Rails is alive under the drifted address: routing it there would refuse.
+    const lookup = vi.fn(async (email: string) =>
+      email === driftedEmail
+        ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+        : [],
+    );
+    ports.identity.mockImplementation(() => {
+      const data = readers(Date.now(), true);
+      return { ...data, legacyIndex: { ...data.legacyIndex, lookup } };
+    });
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    expect(lookup.mock.calls.map(([email]) => email)).toEqual([buyer.email]);
+    // Both addresses were read for billing.
+    const listed = new Set(store.customers.mock.calls.map(([query]) => query?.email));
+    expect(listed.has(buyer.email) && listed.has(driftedEmail)).toBe(true);
+  });
+  it.each([
+    ["a live plan", { status: "active", ended_at: null }],
+    // Ended, but never routed: no stamp or index check covered that address.
+    ["an ended plan", {}],
+  ] as const)("%s filed only under the Stripe customer's address refuses", async (_name, plan) => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    const other = "cus_other_address";
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === driftedEmail ? [{ id: other }] : [],
+      has_more: false,
+    }));
+    store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === other
+          ? [{ ...endedRailsPlan, id: "sub_other_live", customer: other, ...plan }]
+          : [expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = { ...expanded, customer: { ...customer, email: driftedEmail } };
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+    // The same plan under no address the buyer paid with is no overlap.
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+  });
+  // PR 230 r4: a routing read that fails at a stamped fulfilment holds for
+  // the desk under the overlap alarm, through the handler's own step wrapper.
+  const failingReads = [
+    "suppression",
+    "routing account",
+    "legacy index lookup",
+    "legacy index run",
+    "lapsed account lookup",
+  ] as const;
+  it.each(failingReads)(
+    "a stamped fulfilment whose %s read throws holds as checkout-billing-overlap",
+    async (failing) => {
+      const { store, signed, expanded, snapshot } = await stampedOrder();
+      ports.identity.mockImplementation(() => {
+        const data = readers(Date.now(), true);
+        if (failing === "suppression") return { ...data, isSuppressed: outage };
+        if (failing === "routing account") return { ...data, cbUserExists: outage };
+        if (failing === "legacy index lookup")
+          return { ...data, legacyIndex: { ...data.legacyIndex, lookup: outage } };
+        if (failing === "legacy index run")
+          return { ...data, legacyIndex: { ...data.legacyIndex, newestCompletedRun: outage } };
+        return data;
+      });
+      const db = ports.database();
+      const original = db.select;
+      const select = original.bind(db);
+      if (failing === "lapsed account lookup")
+        // The lapsed check's lookup by address is the only users read awaited
+        // without a lock; fulfilment's own account read by id locks (r8).
+        db.select = (fields?: Record<string, unknown>) => ({
+          from: (key: unknown) => {
+            const real = select(fields).from(key);
+            if (key !== tables.users) return real;
+            return {
+              where: (condition: unknown) => ({
+                limit: (count: number) => {
+                  const limited = real.where(condition).limit(count);
+                  // Awaited as is, it fails; locked with .for(), it reads.
+                  const failed = Promise.reject(new Error("synthetic outage"));
+                  failed.catch(() => undefined);
+                  return Object.assign(failed, { for: (mode: unknown) => limited.for(mode) });
+                },
+              }),
+            };
+          },
+        });
+      try {
+        const { captureDataError } = await import("../../src/inngest/subscription-billing");
+        expect(
+          await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
+        ).toEqual({ ok: false, code: "checkout-billing-overlap" });
+        expect(store.subscriptions).toHaveLength(0);
+      } finally {
+        db.select = original;
+      }
+    },
+  );
+  // PR 230 r5 (Astra B1): a drift in case alone is a different Stripe list.
+  it("a live plan listed only under a case-drifted Stripe address refuses", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    const mixedCase = "Buyer@example.invalid";
+    expect(mixedCase.toLowerCase()).toBe(buyer.email);
+    const other = "cus_mixed_case";
+    // Stripe's list is case-sensitive, and search has not indexed it yet.
+    searchFindsNothing();
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === mixedCase ? [{ id: other }] : [],
+      has_more: false,
+    }));
+    store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === other
+          ? [
+              {
+                ...endedRailsPlan,
+                id: "sub_mixed_live",
+                customer: other,
+                status: "active",
+                ended_at: null,
+              },
+            ]
+          : [expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = { ...expanded, customer: { ...customer, email: mixedCase } };
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  // PR 230 r6 (Astra B1): with case-only drift both spellings can reach the
+  // same Rails customer. The account's routed check judges it once; only
+  // customers the payer's spelling alone reaches are judged again.
+  const mixedCaseBuyer = "Buyer@example.invalid";
+  async function caseDriftedReturner(payerOnly: Row[] | null) {
+    const order = await stampedOrder();
+    const other = "cus_payer_only";
+    searchFindsNothing();
+    order.store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? [{ id: railsCustomer }]
+          : query?.email === mixedCaseBuyer
+            ? [{ id: railsCustomer }, ...(payerOnly ? [{ id: other }] : [])]
+            : [],
+      has_more: false,
+    }));
+    order.store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === railsCustomer
+          ? [endedRailsPlan]
+          : query?.customer === other
+            ? (payerOnly ?? [])
+            : [order.expanded.subscription],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    const drifted = {
+      ...order.expanded,
+      customer: { ...customer, email: mixedCaseBuyer },
+    };
+    return { ...order, drifted, other };
+  }
+  it("a stamped returner with case-only drift, both spellings reaching the same settled plan, fulfils", async () => {
+    const { store, signed, snapshot, drifted } = await caseDriftedReturner(null);
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    // Both spellings were listed.
+    const listed = new Set(store.customers.mock.calls.map(([query]) => query?.email));
+    expect(listed.has(buyer.email) && listed.has(mixedCaseBuyer)).toBe(true);
+  });
+  it.each([
+    ["a live plan", { status: "active", ended_at: null }],
+    ["an ended plan", {}],
+  ] as const)(
+    "case-only drift where another customer under the payer's spelling has %s refuses",
+    async (_name, plan) => {
+      const { store, signed, snapshot, drifted } = await caseDriftedReturner([
+        { ...endedRailsPlan, id: "sub_payer_only", customer: "cus_payer_only", ...plan },
+      ]);
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it.each(["account", "payer"] as const)(
+    "case-only drift with an incomplete customer listing on the %s side refuses",
+    async (side) => {
+      const { store, signed, snapshot, drifted } = await caseDriftedReturner(null);
+      const cut = side === "account" ? buyer.email : mixedCaseBuyer;
+      const listing = store.customers.getMockImplementation();
+      store.customers.mockImplementation(async (query) => {
+        const page = (await listing?.(query)) ?? { data: [], has_more: false };
+        return query?.email === cut ? { ...page, has_more: true } : page;
+      });
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it("a customer the account's listing reached is judged by that check, even if a later listing misses it", async () => {
+    const { store, signed, snapshot, drifted, other } = await caseDriftedReturner([
+      {
+        ...endedRailsPlan,
+        id: "sub_payer_only",
+        customer: "cus_payer_only",
+        status: "active",
+        ended_at: null,
+      },
+    ]);
+    // The first listing under the account's address reaches the live
+    // customer; any later one (a re-list, or the payer read's lowercase pass)
+    // misses it. The account check must judge the set the exclusion used.
+    let accountListings = 0;
+    store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? ++accountListings === 1
+            ? [{ id: other }]
+            : []
+          : query?.email === mixedCaseBuyer
+            ? [{ id: other }]
+            : [],
+      has_more: false,
+    }));
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  // PR 230 r7 (Astra B1): the review cap counts every distinct customer
+  // either address reaches, the buyer's own included, as main's single read
+  // over both did; never only the payer-only ones.
+  async function crowdedDrift(
+    stamped: boolean,
+    account: number,
+    payerOnly: number,
+    payerEmail = mixedCaseBuyer,
+  ) {
+    const order = stamped
+      ? await stampedOrder()
+      : await (async () => {
+          const store = commerceStore();
+          const orders = simulateBuilder();
+          await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+            "redirect " + session.url,
+          );
+          const [hosted] = orders.values();
+          if (!hosted) throw new Error("Checkout did not reach Builder");
+          expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+          return { store, ...paidOrder(hosted, 1, 15000, 15000) };
+        })();
+    // Two customers both addresses reach, and the buyer's own under both.
+    const shared = [{ id: customer.id }, ...customerIds("cus_shared_", 2)];
+    searchFindsNothing();
+    order.store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? [...shared, ...customerIds("cus_account_", account)]
+          : query?.email === payerEmail
+            ? [...shared, ...customerIds("cus_payer_", payerOnly)]
+            : [],
+      has_more: false,
+    }));
+    // No egghead plan anywhere but the purchase itself.
+    order.store.history.mockImplementation(async (query) => ({
+      data: query?.customer === customer.id ? [order.expanded.subscription] : [],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    const drifted = { ...order.expanded, customer: { ...customer, email: payerEmail } };
+    return { ...order, drifted };
+  }
+  it.each([
+    // 3 shared (the buyer's own included) + 3 account-only + 4 payer-only.
+    [true, 3, 4],
+    [false, 3, 4],
+    [false, 1, 6],
+    [false, 1, 6, driftedEmail],
+  ])(
+    "drifted, 10 distinct customers over both addresses (shared ones once) clears; stamped %s, %i account-only, %i payer-only",
+    async (stamped, account, payerOnly, payerEmail?: string) => {
+      const { store, signed, snapshot, drifted } = await crowdedDrift(
+        stamped,
+        account,
+        payerOnly,
+        payerEmail,
+      );
+      const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+      expect(done.userId).toBe(buyer.id);
+      expect(store.subscriptions).toHaveLength(1);
+    },
+  );
+  it.each([
+    [true, 3, 5],
+    [false, 3, 5],
+    [false, 1, 7],
+    // A different address, not just its case: each alone stays under the
+    // cap (4 and 10), only the union is over it.
+    [false, 1, 7, driftedEmail],
+  ])(
+    "drifted, 11 distinct customers over both addresses refuses with no grant; stamped %s, %i account-only, %i payer-only",
+    async (stamped, account, payerOnly, payerEmail?: string) => {
+      const { store, signed, snapshot, drifted } = await crowdedDrift(
+        stamped,
+        account,
+        payerOnly,
+        payerEmail,
+      );
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  // PR 230 r5 (Astra B2): an unstamped start never routed anything, so an
+  // ended history that turns up before payment holds, as on main.
+  it("an unstamped signed-in session whose ended history appeared between the start and payment holds", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    // A settled, canceled Rails plan shows up, and routing would clear it.
+    store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  // Nit 2: an ordinary buyer whose Stripe address drifted still fulfils.
+  it("an ordinary buyer with a drifted Stripe address and no other billing fulfils", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === driftedEmail ? [{ id: customer.id }] : [],
+      has_more: false,
+    }));
+    store.history.mockResolvedValue({ data: [expanded.subscription], has_more: false });
+    const drifted = { ...expanded, customer: { ...customer, email: driftedEmail } };
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+  });
+  it("a signed-in buyer whose address names another CB account is refused", async () => {
+    const store = lapsedReturner();
+    // The exact stored row for this address belongs to someone else.
+    const [row] = store.table(tables.users);
+    if (!row) throw new Error("Missing buyer row");
+    store.table(tables.users).unshift({ ...row, id: "someone-else" });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+  });
+  it.each([
+    [
+      "a live Rails subscription in the legacy index",
+      { live: true, suppressed: false, stale: false },
+    ],
+    ["a suppression row, lifted or not", { live: false, suppressed: true, stale: false }],
+    ["a stale legacy index", { live: false, suppressed: false, stale: true }],
+  ])("refuses an ended plan when routing finds %s", async (_name, options) => {
+    lapsedReturner();
+    ports.identity.mockImplementation(() => {
+      const data = readers(
+        options.stale ? Date.now() - 72 * 60 * 60 * 1000 - 60_000 : Date.now(),
+        true,
+      );
+      return {
+        ...data,
+        isSuppressed: async () => options.suppressed,
+        legacyIndex: {
+          ...data.legacyIndex,
+          lookup: vi.fn(async () =>
+            options.live
+              ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+              : [],
+          ),
+        },
+      };
+    });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+  });
+  it.each([
+    [
+      "set to cancel at period end",
+      { status: "active", ended_at: null, cancel_at_period_end: true },
+    ],
+    ["past_due", { status: "past_due", ended_at: null }],
+    ["canceled but not yet ended", { status: "canceled", ended_at: null }],
+  ])("still refuses a Rails plan %s, without asking routing", async (_name, patch) => {
+    const store = lapsedReturner([{ ...endedRailsPlan, ...patch }]);
+    ports.identity.mockClear();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+    expect(store.invoices).not.toHaveBeenCalled();
+    expect(ports.identity).not.toHaveBeenCalled();
+  });
+  it("refuses an ended plan whose customer still owes an invoice", async () => {
+    const store = lapsedReturner();
+    store.invoices.mockImplementation(async (query) => ({
+      data: query?.status === "uncollectible" ? [{ id: "in_old" }] : [],
+      has_more: false,
+    }));
     await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
       "billing-elsewhere",
     );

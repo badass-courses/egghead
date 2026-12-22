@@ -209,6 +209,8 @@ function deps(
     hits?: readonly LegacyIdentityHit[];
     suppressed?: boolean;
     hasMembership?: boolean;
+    /** When the newest legacy-index run completed; default now. */
+    completedAt?: number;
   } = {},
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
@@ -224,7 +226,11 @@ function deps(
       ).length > 0,
     legacyIndex: {
       lookup: async () => options.hits ?? [],
-      newestCompletedRun: async () => ({ seq: 1, completedAt: Date.now(), keyFingerprint: "k" }),
+      newestCompletedRun: async () => ({
+        seq: 1,
+        completedAt: options.completedAt ?? Date.now(),
+        keyFingerprint: "k",
+      }),
       keyFingerprint: async () => "k",
     },
   };
@@ -2288,3 +2294,186 @@ for (const [selection, duration, credit, swap] of [
     }
   });
 }
+
+// PR 230 r3 (Astra nit, Opus 2): a lapsed Rails payer's guest fulfilment, live,
+// through the real billing port (checkoutBillingRefused over a stubbed Stripe
+// with an ended Rails plan). Routing runs before any account is created, in
+// fulfillNativeSignupCheckout's pre-lock reads; so Rails alive since the start
+// parks with no user, seat or grant, and a retry can't park itself on an
+// account its own first attempt made.
+const { StripePaymentAdapter } = await import("@coursebuilder/commerce/stripe-provider");
+const { checkoutBillingRefused } = await import("../apps/web/src/subscriptions/lapsed-returner");
+const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
+
+/** The same session with every livemode flag set, as a live delivery reads it. */
+function liveSession(buyer: Guest) {
+  const body = structuredClone(expanded(buyer));
+  body.livemode = true;
+  body.customer.livemode = true;
+  body.subscription.livemode = true;
+  for (const item of body.subscription.items.data) item.price.livemode = true;
+  return body;
+}
+function lapsedPort(
+  buyer: Guest,
+  liveInRails: boolean,
+  options: { vanished?: boolean; suppressed?: boolean; completedAt?: number } = {},
+) {
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const routed = deps({
+    hits: [{ railsUserId, hasLiveRailsSubscription: liveInRails }],
+    ...(options.suppressed ? { suppressed: true } : {}),
+    ...(options.completedAt === undefined ? {} : { completedAt: options.completedAt }),
+  });
+  const { stripe } = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  const rails = "cus_rails_lapsed";
+  const item = {
+    data: [{ price: { product: EGGHEAD_STRIPE_CATALOGUE.products[0], id: "price_rails" } }],
+    has_more: false,
+  };
+  Object.assign(stripe.customers, {
+    // A vanished history: the old Rails customer no longer shows up.
+    list: async () => ({ data: options.vanished ? [] : [{ id: rails }], has_more: false }),
+    search: async () => ({ data: [], has_more: false }),
+    retrieve: async (id: string) => ({ id, balance: 0 }),
+  });
+  Object.assign(stripe.subscriptions, {
+    list: async (query: { customer: string }) => ({
+      data:
+        query.customer === rails
+          ? [
+              {
+                id: "sub_rails_lapsed",
+                customer: rails,
+                status: "canceled",
+                ended_at: Math.floor(Date.now() / 1000) - 86_400,
+                metadata: {},
+                items: item,
+              },
+            ]
+          : [
+              {
+                id: buyer.subscriptionId,
+                customer: buyer.customerId,
+                status: "active",
+                metadata: {},
+                items: item,
+              },
+            ],
+      has_more: false,
+    }),
+  });
+  Object.assign(stripe.invoices, { list: async () => ({ data: [], has_more: false }) });
+  const price = proFixturePrice("monthly");
+  return {
+    ...routed,
+    live: true,
+    env: {
+      ...process.env,
+      EGGHEAD_PRO_PRODUCT: proFixtureProduct.id,
+      EGGHEAD_PRO_MONTHLY_PRICE: price.id,
+    },
+    billingOverlap: (email: string, customer: string, subscription: string) =>
+      checkoutBillingRefused(
+        stripe,
+        email,
+        { kind: "guest" },
+        {
+          customerId: customer,
+          paidSubscriptionId: subscription,
+          readers: () => ({ ...routed.routeReaders, cbUserIdForEmail: async () => null }),
+        },
+      ),
+  };
+}
+void test("a lapsed guest whose address Rails took back since the start parks with no grant", async () => {
+  const buyer = await guest("lapsed-park");
+  const live = { ...signed(buyer), livemode: true };
+  await rejectsWith(
+    fulfilment.fulfillNativeSignupCheckout(
+      live,
+      snapshot(buyer),
+      liveSession(buyer),
+      lapsedPort(buyer, true),
+    ),
+    "signup-park-overlap",
+  );
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal((await state(buyer))?.["state"], "parked");
+  assert.equal(
+    (await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [buyer.customerId]))
+      .length,
+    0,
+  );
+
+  // The control: routing still clears, so the same live delivery fulfils.
+  const cleared = await guest("lapsed-clear");
+  const done = await fulfilment.fulfillNativeSignupCheckout(
+    { ...signed(cleared), livemode: true },
+    snapshot(cleared),
+    liveSession(cleared),
+    lapsedPort(cleared, false),
+  );
+  assert.equal((await usersFor(cleared.email)).length, 1);
+  assert.equal((await subscriptionsFor(done.userId)).length, 1);
+});
+
+// PR 230 r4 (Opus B1): a guest's history can vanish too. Guest fulfilment
+// routes every paid address on its own, so with no old customer in sight
+// Rails alive, a suppression row or a stale index still parks, writing no
+// user, customer row, seat or grant: what the signed-in stamp covers.
+const vanishedCases: [string, Parameters<typeof lapsedPort>[2] & { live: boolean }][] = [
+  ["Rails alive in the index", { live: true, vanished: true }],
+  ["a suppression row", { live: false, vanished: true, suppressed: true }],
+  ["a stale index", { live: false, vanished: true, completedAt: Date.now() - 73 * 3600_000 }],
+];
+void test("a guest whose old customer vanished still parks on Rails, suppression or a stale index", async () => {
+  // Grants live in their own table: count it around the parks. The suite
+  // runs one test at a time, so nothing else writes it meanwhile.
+  const entitlements = async () =>
+    Number((await rows("SELECT COUNT(*) AS n FROM egghead_Entitlement"))[0]?.["n"]);
+  const grantsBefore = await entitlements();
+  const outcomes = await mapInOrder(vanishedCases, async ([name, { live, ...options }]) => {
+    const buyer = await guest(`vanished-${vanishedCases.findIndex(([n]) => n === name)}`);
+    const port = lapsedPort(buyer, live, options);
+    // The billing port itself sees nothing: only routing can catch this.
+    assert.equal(
+      await port.billingOverlap(buyer.email, buyer.customerId, buyer.subscriptionId),
+      false,
+      name,
+    );
+    await rejectsWith(
+      fulfilment.fulfillNativeSignupCheckout(
+        { ...signed(buyer), livemode: true },
+        snapshot(buyer),
+        liveSession(buyer),
+        port,
+      ),
+      "signup-park-rails",
+    );
+    return {
+      name,
+      users: (await usersFor(buyer.email)).length,
+      customers: (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      seats: (
+        await rows("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ?", [
+          buyer.subscriptionId,
+        ])
+      ).length,
+      state: (await state(buyer))?.["state"],
+    };
+  });
+  assert.deepEqual(
+    outcomes,
+    vanishedCases.map(([name]) => ({ name, users: 0, customers: 0, seats: 0, state: "parked" })),
+  );
+  assert.equal(await entitlements(), grantsBefore);
+});

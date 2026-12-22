@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
-import { hasOverlappingBilling } from "./pilot";
+import { checkoutBilling, runtimeLapsedReturnerReaders } from "./lapsed-returner";
+import { customersReached, uncoveredBillingOverlap } from "./pilot";
+import { SignupRouteReadFailed } from "../signup/signup-route";
+import { LAPSED_RETURNER_MARK } from "@egghead/core/membership-offer";
 import { hasImportedSubscriptionAccess } from "./status";
 import { getMembershipServices } from "./catalog";
 import { hasCheckoutReceipt } from "./checkout-receipts";
@@ -41,6 +44,7 @@ const buyer = z.object({
   egghead_team: z.never().optional(),
   orderKey: z.never().optional(),
   bulk: z.string().optional(),
+  [LAPSED_RETURNER_MARK]: z.literal("1").optional(),
 });
 const expandedSession = z.object({
   id,
@@ -73,6 +77,10 @@ export type CheckoutReferences = {
   currency?: string;
   livemode: boolean;
 };
+
+function billingReview(): never {
+  throw new SubscriptionDataError("checkout-billing-overlap", "Checkout needs billing review");
+}
 
 function holdBuyer(): never {
   throw new SubscriptionDataError("checkout-buyer-unverified", "Checkout needs buyer review");
@@ -157,17 +165,64 @@ export async function fulfillMembershipCheckout(
     const services = getMembershipServices();
     const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
     if (!services?.configuration.live || !payer.success) holdBuyer();
-    if (
-      (await hasOverlappingBilling(
-        services.payments.stripe,
-        payer.data.customer.email,
-        signed.customer,
-        signed.subscription,
-      )) ||
-      (await hasImportedSubscriptionAccess(userId))
-    ) {
-      throw new SubscriptionDataError("checkout-billing-overlap", "Checkout needs billing review");
+    // The membership writer allows no plain read of a user by id, only its
+    // reviewed locking read (PR 230 r8). Outside a transaction it runs in
+    // autocommit, so its lock ends with the statement and none is held across
+    // the Stripe reads below.
+    const [account] = await getMembershipDatabase()
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1)
+      .for("update");
+    if (!account) holdBuyer();
+    const stripe = services.payments.stripe;
+    const read = { customerId: signed.customer, paidSubscriptionId: signed.subscription };
+    // Billing is read under both addresses (PR 230 r4): the account's own,
+    // which the start checked, and the paying Stripe customer's, where an
+    // older plan may still be filed. Any difference in spelling counts, case
+    // included: Stripe's customer list is case-sensitive, and search finds
+    // other spellings only once indexed. Routing reads the account's address
+    // only, so a drifted Stripe email can't refuse a lapsed buyer.
+    const payerEmail = payer.data.customer.email;
+    const drifted = payerEmail !== account.email;
+    const stamped = session.metadata[LAPSED_RETURNER_MARK] === "1";
+    // The account's customers are listed once, so its check and the payer's
+    // exclusion see the same set (PR 230 r6). An incomplete listing refuses.
+    // Outside the try: it reads Stripe only, and a Stripe error retries.
+    const reached = drifted ? await customersReached(stripe, account.email) : undefined;
+    if (reached === null) billingReview();
+    let refused: boolean;
+    try {
+      // If either read rejects, the first rejection wins: a Stripe error
+      // retries the step, and the retry reads both again, so it converges.
+      const [own, uncovered] = await Promise.all([
+        // The start's check again, routing included: Rails can come back
+        // alive, or a suppression row appear, between the start and payment.
+        // A stamped start routes again even if its old customers no longer
+        // show.
+        checkoutBilling(
+          stripe,
+          account.email,
+          { kind: "signed-in", userId },
+          { ...read, readers: runtimeLapsedReturnerReaders, stamped, reached },
+        ),
+        // Only customers the account's read didn't judge: a Rails customer
+        // both spellings reach is judged once, by the routed check.
+        reached
+          ? uncoveredBillingOverlap(stripe, payerEmail, new Set([...reached, signed.customer]))
+          : false,
+      ]);
+      // An ended history the start didn't stamp appeared between the start
+      // and payment: that start never routed it, so hold it, as main did.
+      refused = own === "refused" || (own === "lapsed" && !stamped) || uncovered;
+    } catch (error) {
+      // A routing read that fails can't clear a paid buyer: hold for the
+      // desk, as for any overlap. Stripe read errors still retry.
+      if (error instanceof SignupRouteReadFailed) billingReview();
+      throw error;
     }
+    if (refused || (await hasImportedSubscriptionAccess(userId))) billingReview();
   }
   const price = stripeSub.items.data[0].price;
   return getMembershipDatabase().transaction((tx) =>

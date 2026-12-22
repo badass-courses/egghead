@@ -523,6 +523,26 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.open).toHaveBeenCalledTimes(3)
 })
 
+it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
+	const f = fixture()
+	f.open.mockImplementation(async (params: { metadata: Record<string, string> }) => ({
+		...f.session,
+		metadata: params.metadata,
+	}))
+	expect((await f.send({ ...sale, lapsedReturner: true }, live)).status).toBe(200)
+	const [params] = f.open.mock.calls[0] ?? []
+	expect(params).toMatchObject({ metadata: { egghead_lapsed_returner: '1' } })
+	expect(params?.subscription_data.metadata).not.toHaveProperty('egghead_lapsed_returner')
+	// An ordinary sale is never stamped.
+	const plain = fixture()
+	expect((await plain.send(sale, live)).status).toBe(200)
+	expect(plain.open.mock.calls[0]?.[0].metadata).not.toHaveProperty('egghead_lapsed_returner')
+	// Stripe's session must carry exactly the stamp that was asked for.
+	const unstamped = fixture()
+	expect((await unstamped.send({ ...sale, lapsedReturner: true }, live)).status).not.toBe(200)
+	expect((await fixture().send({ ...sale, lapsedReturner: false }, live)).status).toBe(400)
+})
+
 it('pins signed-in and guest returns to the configured apex and keeps the portal open through a pause', async () => {
 	const f = fixture()
 	f.getProfile.mockResolvedValue(apexProfile)

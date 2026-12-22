@@ -13,34 +13,82 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
   return offer === "individual" && seats === 1;
 }
 
-/** Stripe list is current but case-sensitive. Search additionally finds old
+/** What a history read found; `ended` names the customers holding ended plans. */
+type BillingHistory =
+  | { readonly kind: "none" }
+  | { readonly kind: "overlap" }
+  | { readonly kind: "ended"; readonly customers: ReadonlySet<string> };
+
+/**
+ * Egghead subscriptions on every customer this email reaches, without any
+ * invoice or balance read:
+ * - `overlap`: anything that could still bill or grant, or an incomplete read;
+ * - `ended`: only egghead subscriptions that are `canceled` with `ended_at`
+ *   set, none on the buyer's own CB customer;
+ * - `none`: no egghead subscription at all.
+ *
+ * Stripe list is current but case-sensitive. Search additionally finds old
  * mixed-case spellings. Never reuse a result as proof of identity or ownership.
  */
-export async function hasOverlappingBilling(
+async function billingHistory(
   stripe: StripeClient,
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
-) {
+  reserveCustomer = false,
+  reached?: ReadonlySet<string>,
+): Promise<BillingHistory> {
+  const overlap = { kind: "overlap" } as const;
+  const listed = reached ?? (await customersReached(stripe, email));
+  if (!listed) return overlap;
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
+  for (const id of listed) ids.add(id);
+  return historyOver(stripe, ids, customerId, paidSubscriptionId, reserveCustomer);
+}
+
+/**
+ * Every Stripe customer an address reaches, or null for an incomplete read.
+ * Stripe list is current but case-sensitive, so it runs for the address as
+ * given and lowercased; search additionally finds old mixed-case spellings
+ * once indexed.
+ */
+export async function customersReached(
+  stripe: StripeClient,
+  email: string,
+): Promise<ReadonlySet<string> | null> {
+  const ids = new Set<string>();
   const normalized = email.trim().toLowerCase();
   const exact = [...new Set([email, normalized])];
   const pages = await Promise.all(
     exact.map((value) => stripe.customers.list({ email: value, limit: 25 })),
   );
   for (const page of pages) {
-    if (page.has_more) return true;
+    if (page.has_more) return null;
     for (const customer of page.data) ids.add(customer.id);
   }
   const match = await stripe.customers.search({
     query: `email:${JSON.stringify(normalized)}`,
     limit: 25,
   });
-  if (match.has_more) return true;
+  if (match.has_more) return null;
   for (const customer of match.data) ids.add(customer.id);
+  return ids;
+}
+
+/** billingHistory's verdict over a known set of customers. */
+async function historyOver(
+  stripe: StripeClient,
+  ids: ReadonlySet<string>,
+  customerId?: string,
+  paidSubscriptionId?: string,
+  reserveCustomer = false,
+): Promise<BillingHistory> {
+  const overlap = { kind: "overlap" } as const;
   // Very large histories and incomplete reads require review before checkout.
-  if (ids.size > 10) return true;
+  // A checkout that will create the buyer's customer counts it now, so its
+  // fulfilment read (which includes that customer) sees no more than this.
+  if (ids.size + (reserveCustomer ? 1 : 0) > 10) return overlap;
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
@@ -48,8 +96,9 @@ export async function hasOverlappingBilling(
     })),
   );
   let foundPurchase = false;
+  const ended = new Set<string>();
   for (const { customer, page } of histories) {
-    if (page.has_more) return true;
+    if (page.has_more) return overlap;
     for (const sub of page.data) {
       if (
         paidSubscriptionId &&
@@ -61,25 +110,123 @@ export async function hasOverlappingBilling(
         foundPurchase = true;
         continue;
       }
-      // Incomplete, expired attempts never became memberships. A former
-      // subscriber with a canceled plan still uses the existing sales path.
+      // A subscription whose items were cut short or are missing can't be
+      // read as egghead or not, whatever its status.
+      if (sub.items.has_more || sub.items.data.length === 0) return overlap;
+      // Incomplete, expired attempts never became memberships.
       if (sub.status === "incomplete_expired") continue;
+      if (customer === customerId) return overlap;
       if (
-        customer === customerId ||
-        sub.items.has_more ||
-        sub.items.data.length === 0 ||
         sub.metadata["site"] === "egghead.io" ||
         sub.metadata["site"] === "egghead" ||
         sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
-      )
-        return true;
+      ) {
+        // Ended for good: Stripe never bills or reactivates a canceled
+        // subscription. Everything else, including cancel_at_period_end,
+        // can still bill or still grants Rails access.
+        if (sub.status !== "canceled" || typeof sub.ended_at !== "number") return overlap;
+        ended.add(customer);
+      }
     }
   }
   // Stripe list can lag a just-completed checkout. Retry the read rather
   // than treating a missing purchase as evidence of no other billing.
   if (paidSubscriptionId && !foundPurchase)
     throw new FixedMessageError("Membership payment not visible yet");
-  return false;
+  return ended.size === 0 ? { kind: "none" } : { kind: "ended", customers: ended };
+}
+
+/**
+ * Money a customer with an ended plan may still owe or be charged: an open,
+ * uncollectible or draft invoice (a draft finalises and can charge after the
+ * cancel), a debit balance, or a deleted or unreadable customer.
+ */
+async function stillOwes(stripe: StripeClient, customer: string): Promise<boolean> {
+  const [open, uncollectible, draft, record] = await Promise.all([
+    stripe.invoices.list({ customer, status: "open", limit: 1 }),
+    stripe.invoices.list({ customer, status: "uncollectible", limit: 1 }),
+    stripe.invoices.list({ customer, status: "draft", limit: 1 }),
+    stripe.customers.retrieve(customer),
+  ]);
+  return (
+    [open, uncollectible, draft].some((page) => page.data.length > 0 || page.has_more) ||
+    record.deleted === true ||
+    typeof record.balance !== "number" ||
+    record.balance > 0
+  );
+}
+
+/**
+ * Billing this email already has with egghead, for an individual
+ * fresh-customer checkout only (lapsed-returner.ts):
+ * - `overlap`: anything that could still bill or grant (or an incomplete read);
+ * - `ended`: only ended subscriptions, on customers that owe nothing (see
+ *   stillOwes). A lapsed Rails payer, who may buy again on a fresh CB
+ *   customer once the caller has also checked suppression and the legacy
+ *   index;
+ * - `none`: no egghead billing at all.
+ */
+export async function billingOverlap(
+  stripe: StripeClient,
+  email: string,
+  customerId?: string,
+  paidSubscriptionId?: string,
+  /** The customers this email reaches, when the caller already listed them. */
+  reached?: ReadonlySet<string>,
+): Promise<"none" | "ended" | "overlap"> {
+  // No customer yet means the checkout will create one: reserve its slot.
+  const history = await billingHistory(
+    stripe,
+    email,
+    customerId,
+    paidSubscriptionId,
+    customerId === undefined,
+    reached,
+  );
+  if (history.kind !== "ended") return history.kind;
+  const owing = await Promise.all(
+    Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
+  );
+  return owing.some(Boolean) ? "overlap" : "ended";
+}
+
+/**
+ * Egghead billing on customers a second address reaches that `covered` does
+ * not: the paying Stripe customer's email, when it differs from the account's
+ * (PR 230 r6). `covered` is what the account's own read already judged, plus
+ * the buyer's CB customer. Only these customers are judged here, so a Rails
+ * customer both spellings reach is judged once, by the account's routed
+ * check. Any egghead subscription on them refuses, ended or not, since that
+ * history was never routed; so does an incomplete read. The review cap
+ * counts every distinct customer either address reaches, as one read over
+ * both would (PR 230 r7).
+ */
+export async function uncoveredBillingOverlap(
+  stripe: StripeClient,
+  email: string,
+  covered: ReadonlySet<string>,
+): Promise<boolean> {
+  const reached = await customersReached(stripe, email);
+  if (!reached) return true;
+  if (new Set([...covered, ...reached]).size > 10) return true;
+  const uncovered = new Set(Array.from(reached).filter((id) => !covered.has(id)));
+  if (uncovered.size === 0) return false;
+  return (await historyOver(stripe, uncovered)).kind !== "none";
+}
+
+/**
+ * True when the email has any egghead subscription, ended or not, other than
+ * an incomplete, expired attempt. Strict for team checkout and every caller
+ * outside the individual fresh-customer path: an ended plan counts, and no
+ * invoice is read.
+ */
+export async function hasOverlappingBilling(
+  stripe: StripeClient,
+  email: string,
+  customerId?: string,
+  paidSubscriptionId?: string,
+) {
+  return (await billingHistory(stripe, email, customerId, paidSubscriptionId)).kind !== "none";
 }
 
 const disabled = z.object({ enabled: z.literal(false) });

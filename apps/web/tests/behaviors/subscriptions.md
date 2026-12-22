@@ -191,6 +191,45 @@ carry `cbPaymentIntentFlag()`. ADR §11.2 says `payment_intent_data.metadata`, b
 subscription-mode Checkout does not accept `payment_intent_data`; subscription charges carry the
 customer, so they route by the customer marker anyway.
 
+Lapsed Rails payers (`checkoutBilling`, `billingOverlap`, `lapsedReturnerCleared`). Only
+an individual fresh-customer checkout, signed-in or guest, can take an ended Rails history, at
+its start and again at fulfilment. Its Stripe history must hold no egghead subscription except
+`incomplete_expired` attempts and ended ones: `canceled` with `ended_at` set, on a customer other
+than the buyer's CB customer, with no `open`, `uncollectible` or `draft` invoice and a balance of
+zero or less. A subscription whose items are cut short or empty refuses whatever its status. Active
+(including `cancel_at_period_end`), trialing, past_due, unpaid, paused and incomplete plans, owed
+money, unreadable balances and incomplete reads all refuse `billing-elsewhere`, as before.
+
+An ended-only history then runs routing's identity check, at the start and again at fulfilment,
+since Rails can come back alive in between. Any suppression row (lifted or not), a live Rails
+subscription in the legacy index, or a stale or ambiguous index refuses. Routing's answer clears
+only by an explicit list: a guest when the address routes to CB as new or linked (an existing CB
+account signs in instead), and a signed-in buyer only when the exact stored address is their own
+account. The purchase lands on a fresh CB customer, and nothing writes to the old Rails customer.
+A fulfilment that no longer clears refuses (signed in) or parks (guest), with no grant.
+
+Signed-in fulfilment reads billing under both the account's stored address and the paying Stripe
+customer's email when they differ in any way, case included (Stripe's list is case-sensitive). The
+account's customers are listed once; that set feeds the account's routed check and is excluded from
+the second read, with the buyer's own CB customer. Any egghead subscription on a customer only the
+Stripe address reaches refuses, ended or not, since that history was never routed; a customer both
+spellings reach is judged once, by the account's check. An incomplete listing on either side
+refuses, and so do more than 10 distinct customers across both addresses, the buyer's own
+included. Routing reads the stored address only, as the
+start did, so a drifted Stripe email can't refuse a lapsed buyer. A routing read that fails at
+fulfilment holds with `checkout-billing-overlap`; Stripe read errors still retry. A signed-in
+start cleared this way stamps its Checkout session
+(`egghead_lapsed_returner=1`, server-set and on the session only, so renewals never see it); its
+fulfilment runs routing even if the old customers no longer show up and the history reads `none`,
+and holds with `checkout-billing-overlap` when routing refuses or the index is unavailable.
+Unstamped checkouts are unchanged. A guest needs no stamp: guest fulfilment routes every paid
+address before it creates any account. A checkout that will create the buyer's customer counts
+that customer against the 10-customer read ceiling at its start, so a start that clears can't
+refuse after payment for the customer it added.
+
+Team checkout, team fulfilment and every other caller keep `hasOverlappingBilling` strict: any
+egghead subscription but an expired attempt, ended or not, conflicts, and no invoice is read.
+
 Deleted customers (ADR §14 L2). Deleting a Stripe customer cancels its subscriptions, so their
 `customer.subscription.deleted` events arrive for a customer Stripe reports as deleted. The
 deletion seam intercepts verified `customer.deleted` events and keeps the payload's marker keys
