@@ -104,11 +104,18 @@ export const instructorInviteCompleted = inngest.createFunction(
 				await createEggheadUser(acceptedEmail)
 				return { created: true }
 			})
-			resolved = await step.run(
-				'look up created egghead user',
-				async () =>
-					classifyEggheadLookup(await getEggheadUserByEmail(acceptedEmail), acceptedEmail),
-			)
+			resolved = await step.run('look up created egghead user', async () => {
+				const lookup = classifyEggheadLookup(
+					await getEggheadUserByEmail(acceptedEmail),
+					acceptedEmail,
+				)
+				// Rails may not show a user it just created yet: retry rather than
+				// remember "missing" for good.
+				if (lookup.kind === 'missing') {
+					throw new Error('Created egghead user is not visible yet')
+				}
+				return lookup
+			})
 		}
 		if (resolved.kind !== 'found') {
 			throw new NonRetriableError('Failed to find/create egghead user')

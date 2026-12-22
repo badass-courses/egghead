@@ -20,7 +20,7 @@ vi.mock("@/db", () => ({
   },
 }));
 
-import { getEggheadUserByEmail, getEggheadUserProfile } from "../../src/lib/egghead/auth";
+import { createEggheadUser, getEggheadUserByEmail, getEggheadUserProfile } from "../../src/lib/egghead/auth";
 
 const EMAIL = "private.person@example.test";
 const NAME = "Private Person";
@@ -118,6 +118,8 @@ describe("lookup by email uses the scoped support bot", () => {
     await expect(failure).rejects.toThrow("EGGHEAD_SUPPORT_BOT_TOKEN is not set");
     await expect(failure).rejects.toBeInstanceOf(NonRetriableError);
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(logged.join("\n")).toContain('"alert":"egghead-support-bot-token-missing"');
+    expectNoPii();
   });
 
   it.each([401, 403])("a %i stops retries and raises the token alert, with no personal data", async (status) => {
@@ -135,5 +137,14 @@ describe("lookup by email uses the scoped support bot", () => {
     await expect(failure).rejects.not.toBeInstanceOf(NonRetriableError);
     await expect(failure).rejects.toThrow("Failed to get egghead user: 503");
     expect(logged.join("\n")).not.toContain("egghead-support-bot-token-rejected");
+  });
+});
+
+describe("creating a Rails user", () => {
+  it("a failure names the status only, not the upstream's status text", async () => {
+    vi.stubGlobal("fetch", reply(500, { error: EMAIL }));
+    const failure = createEggheadUser(EMAIL);
+    await expect(failure).rejects.toThrow("Failed to create egghead user: 500");
+    await expect(failure).rejects.not.toThrow("Upstream Said");
   });
 });
