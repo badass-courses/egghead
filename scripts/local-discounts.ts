@@ -28,7 +28,9 @@ const { values: flags } = parseArgs({
 const country = flags.country.toUpperCase();
 if (!/^[A-Z]{2}$/.test(country)) throw new Error("--country takes a two-letter code");
 
-const origin = "http://localhost:3018";
+// Cookies ignore ports. A different host keeps test buyers out of a normal
+// localhost:3008 session.
+const origin = "http://127.0.0.1:3018";
 const inngestPort = 8298;
 const databaseUrl = "mysql://root:root@127.0.0.1:3307/egghead_discounts_test";
 const { database } = assertLocalDockerDatabaseUrl(databaseUrl);
@@ -289,12 +291,27 @@ function start() {
     INNGEST_EVENT_KEY: "",
     INNGEST_SIGNING_KEY: "",
   };
-  const port = new URL(origin).port;
+  const { hostname, port } = new URL(origin);
   const services = [
-    spawn("pnpm", ["--filter", "@egghead/web", "exec", "next", "dev", "--turbo", "--port", port], {
-      env: web,
-      stdio: "inherit",
-    }),
+    spawn(
+      "pnpm",
+      [
+        "--filter",
+        "@egghead/web",
+        "exec",
+        "next",
+        "dev",
+        "--turbo",
+        "--hostname",
+        hostname,
+        "--port",
+        port,
+      ],
+      {
+        env: web,
+        stdio: "inherit",
+      },
+    ),
     spawn(
       "pnpm",
       [
