@@ -209,8 +209,12 @@ account. The purchase lands on a fresh CB customer, and nothing writes to the ol
 A fulfilment that no longer clears refuses (signed in) or parks (guest), with no grant.
 
 Signed-in fulfilment reads billing under both the account's stored address and the paying Stripe
-customer's email when they differ. Under the Stripe address any answer but no egghead billing
-refuses, since that history was never routed. Routing reads the stored address only, as the
+customer's email when they differ in any way, case included (Stripe's list is case-sensitive). The
+account's customers are listed once; that set feeds the account's routed check and is excluded from
+the second read, with the buyer's own CB customer. Any egghead subscription on a customer only the
+Stripe address reaches refuses, ended or not, since that history was never routed; a customer both
+spellings reach is judged once, by the account's check. An incomplete listing on either side
+refuses. Routing reads the stored address only, as the
 start did, so a drifted Stripe email can't refuse a lapsed buyer. A routing read that fails at
 fulfilment holds with `checkout-billing-overlap`; Stripe read errors still retry. A signed-in
 start cleared this way stamps its Checkout session

@@ -36,25 +36,55 @@ async function billingHistory(
   customerId?: string,
   paidSubscriptionId?: string,
   reserveCustomer = false,
+  reached?: ReadonlySet<string>,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
+  const listed = reached ?? (await customersReached(stripe, email));
+  if (!listed) return overlap;
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
+  for (const id of listed) ids.add(id);
+  return historyOver(stripe, ids, customerId, paidSubscriptionId, reserveCustomer);
+}
+
+/**
+ * Every Stripe customer an address reaches, or null for an incomplete read.
+ * Stripe list is current but case-sensitive, so it runs for the address as
+ * given and lowercased; search additionally finds old mixed-case spellings
+ * once indexed.
+ */
+export async function customersReached(
+  stripe: StripeClient,
+  email: string,
+): Promise<ReadonlySet<string> | null> {
+  const ids = new Set<string>();
   const normalized = email.trim().toLowerCase();
   const exact = [...new Set([email, normalized])];
   const pages = await Promise.all(
     exact.map((value) => stripe.customers.list({ email: value, limit: 25 })),
   );
   for (const page of pages) {
-    if (page.has_more) return overlap;
+    if (page.has_more) return null;
     for (const customer of page.data) ids.add(customer.id);
   }
   const match = await stripe.customers.search({
     query: `email:${JSON.stringify(normalized)}`,
     limit: 25,
   });
-  if (match.has_more) return overlap;
+  if (match.has_more) return null;
   for (const customer of match.data) ids.add(customer.id);
+  return ids;
+}
+
+/** billingHistory's verdict over a known set of customers. */
+async function historyOver(
+  stripe: StripeClient,
+  ids: ReadonlySet<string>,
+  customerId?: string,
+  paidSubscriptionId?: string,
+  reserveCustomer = false,
+): Promise<BillingHistory> {
+  const overlap = { kind: "overlap" } as const;
   // Very large histories and incomplete reads require review before checkout.
   // A checkout that will create the buyer's customer counts it now, so its
   // fulfilment read (which includes that customer) sees no more than this.
@@ -141,6 +171,8 @@ export async function billingOverlap(
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
+  /** The customers this email reaches, when the caller already listed them. */
+  reached?: ReadonlySet<string>,
 ): Promise<"none" | "ended" | "overlap"> {
   // No customer yet means the checkout will create one: reserve its slot.
   const history = await billingHistory(
@@ -149,12 +181,34 @@ export async function billingOverlap(
     customerId,
     paidSubscriptionId,
     customerId === undefined,
+    reached,
   );
   if (history.kind !== "ended") return history.kind;
   const owing = await Promise.all(
     Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
   );
   return owing.some(Boolean) ? "overlap" : "ended";
+}
+
+/**
+ * Egghead billing on customers a second address reaches that `covered` does
+ * not: the paying Stripe customer's email, when it differs from the account's
+ * (PR 230 r6). `covered` is what the account's own read already judged, plus
+ * the buyer's CB customer. Only these customers are judged here, so a Rails
+ * customer both spellings reach is judged once, by the account's routed
+ * check. Any egghead subscription on them refuses, ended or not, since that
+ * history was never routed; so does an incomplete read.
+ */
+export async function uncoveredBillingOverlap(
+  stripe: StripeClient,
+  email: string,
+  covered: ReadonlySet<string>,
+): Promise<boolean> {
+  const reached = await customersReached(stripe, email);
+  if (!reached) return true;
+  const uncovered = new Set(Array.from(reached).filter((id) => !covered.has(id)));
+  if (uncovered.size === 0) return false;
+  return (await historyOver(stripe, uncovered)).kind !== "none";
 }
 
 /**

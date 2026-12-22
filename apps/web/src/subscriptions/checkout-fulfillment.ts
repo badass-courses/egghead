@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
 import { checkoutBilling, runtimeLapsedReturnerReaders } from "./lapsed-returner";
-import { billingOverlap } from "./pilot";
+import { customersReached, uncoveredBillingOverlap } from "./pilot";
 import { SignupRouteReadFailed } from "../signup/signup-route";
 import { LAPSED_RETURNER_MARK } from "@egghead/core/membership-offer";
 import { hasImportedSubscriptionAccess } from "./status";
@@ -175,41 +175,42 @@ export async function fulfillMembershipCheckout(
     const read = { customerId: signed.customer, paidSubscriptionId: signed.subscription };
     // Billing is read under both addresses (PR 230 r4): the account's own,
     // which the start checked, and the paying Stripe customer's, where an
-    // older plan may still be filed. Routing reads the account's address
-    // only, so a drifted Stripe email can't refuse a lapsed buyer. Any
-    // answer but `none` under the Stripe address refuses: that history was
-    // never routed.
-    // Any difference in spelling, case included: Stripe's customer list is
-    // case-sensitive, and search finds other spellings only once indexed.
+    // older plan may still be filed. Any difference in spelling counts, case
+    // included: Stripe's customer list is case-sensitive, and search finds
+    // other spellings only once indexed. Routing reads the account's address
+    // only, so a drifted Stripe email can't refuse a lapsed buyer.
     const payerEmail = payer.data.customer.email;
     const drifted = payerEmail !== account.email;
     const stamped = session.metadata[LAPSED_RETURNER_MARK] === "1";
     let refused: boolean;
     try {
+      // The account's customers are listed once, so its check and the
+      // payer's exclusion see the same set (PR 230 r6). An incomplete
+      // listing refuses.
+      const reached = drifted ? await customersReached(stripe, account.email) : undefined;
+      if (reached === null) billingReview();
       // If either read rejects, the first rejection wins: a Stripe error
       // retries the step, and the retry reads both again, so it converges.
-      const [own, paying] = await Promise.all([
+      const [own, uncovered] = await Promise.all([
         // The start's check again, routing included: Rails can come back
-        // alive, or a suppression row appear, between opening Stripe and
-        // payment. A stamped start routes again even if its old customers
-        // no longer show.
+        // alive, or a suppression row appear, between the start and payment.
+        // A stamped start routes again even if its old customers no longer
+        // show.
         checkoutBilling(
           stripe,
           account.email,
           { kind: "signed-in", userId },
-          {
-            ...read,
-            readers: runtimeLapsedReturnerReaders,
-            stamped,
-          },
+          { ...read, readers: runtimeLapsedReturnerReaders, stamped, reached },
         ),
-        drifted
-          ? billingOverlap(stripe, payerEmail, read.customerId, read.paidSubscriptionId)
-          : ("none" as const),
+        // Only customers the account's read didn't judge: a Rails customer
+        // both spellings reach is judged once, by the routed check.
+        reached
+          ? uncoveredBillingOverlap(stripe, payerEmail, new Set([...reached, signed.customer]))
+          : false,
       ]);
-      // An ended history the start didn't stamp appeared after it: that
-      // start never routed it, so hold it, as main did (PR 230 r5).
-      refused = own === "refused" || (own === "lapsed" && !stamped) || paying !== "none";
+      // An ended history the start didn't stamp appeared between the start
+      // and payment: that start never routed it, so hold it, as main did.
+      refused = own === "refused" || (own === "lapsed" && !stamped) || uncovered;
     } catch (error) {
       // A routing read that fails can't clear a paid buyer: hold for the
       // desk, as for any overlap. Stripe read errors still retry.

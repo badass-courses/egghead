@@ -1407,24 +1407,27 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
           return { ...data, legacyIndex: { ...data.legacyIndex, newestCompletedRun: outage } };
         return data;
       });
-      if (failing === "lapsed account lookup") {
-        // The first users read is fulfilment's own account read by id; the
-        // second is the lapsed check's lookup by address. Only that one fails.
-        const db = ports.database();
-        const select = db.select;
-        let usersReads = 0;
-        db.select = () => ({
+      const db = ports.database();
+      const select = db.select.bind(db);
+      if (failing === "lapsed account lookup")
+        // Only the lapsed check's lookup by address selects id and email from
+        // users; fulfilment's own account read by id selects email alone.
+        db.select = (fields?: Record<string, unknown>) => ({
           from: (key: unknown) => {
-            if (key === tables.users && ++usersReads > 1) throw new Error("synthetic outage");
-            return select().from(key);
+            if (key === tables.users && fields && "id" in fields && "email" in fields)
+              throw new Error("synthetic outage");
+            return select(fields).from(key);
           },
         });
+      try {
+        const { captureDataError } = await import("../../src/inngest/subscription-billing");
+        expect(
+          await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
+        ).toEqual({ ok: false, code: "checkout-billing-overlap" });
+        expect(store.subscriptions).toHaveLength(0);
+      } finally {
+        db.select = select;
       }
-      const { captureDataError } = await import("../../src/inngest/subscription-billing");
-      expect(
-        await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
-      ).toEqual({ ok: false, code: "checkout-billing-overlap" });
-      expect(store.subscriptions).toHaveLength(0);
     },
   );
   // PR 230 r5 (Astra B1): a drift in case alone is a different Stripe list.
@@ -1441,6 +1444,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(mixedCase.toLowerCase()).toBe(buyer.email);
     const other = "cus_mixed_case";
     // Stripe's list is case-sensitive, and search has not indexed it yet.
+    ports.services().payments.stripe.customers.search = empty;
     store.customers.mockImplementation(async (query) => ({
       data: query?.email === mixedCase ? [{ id: other }] : [],
       has_more: false,
@@ -1466,9 +1470,112 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     });
     expect(store.subscriptions).toHaveLength(0);
   });
+  // PR 230 r6 (Astra B1): with case-only drift both spellings can reach the
+  // same Rails customer. The account's routed check judges it once; only
+  // customers the payer's spelling alone reaches are judged again.
+  const mixedCaseBuyer = "Buyer@example.invalid";
+  async function caseDriftedReturner(payerOnly: Row[] | null) {
+    const order = await stampedOrder();
+    const other = "cus_payer_only";
+    ports.services().payments.stripe.customers.search = empty;
+    order.store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? [{ id: railsCustomer }]
+          : query?.email === mixedCaseBuyer
+            ? [{ id: railsCustomer }, ...(payerOnly ? [{ id: other }] : [])]
+            : [],
+      has_more: false,
+    }));
+    order.store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === railsCustomer
+          ? [endedRailsPlan]
+          : query?.customer === other
+            ? (payerOnly ?? [])
+            : [order.expanded.subscription],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    const drifted = {
+      ...order.expanded,
+      customer: { ...customer, email: mixedCaseBuyer },
+    };
+    return { ...order, drifted, other };
+  }
+  it("a stamped returner with case-only drift, both spellings reaching the same settled plan, fulfils", async () => {
+    const { store, signed, snapshot, drifted } = await caseDriftedReturner(null);
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    // Both spellings were listed.
+    const listed = new Set(store.customers.mock.calls.map(([query]) => query?.email));
+    expect(listed.has(buyer.email) && listed.has(mixedCaseBuyer)).toBe(true);
+  });
+  it.each([
+    ["a live plan", { status: "active", ended_at: null }],
+    ["an ended plan", {}],
+  ] as const)(
+    "case-only drift where another customer under the payer's spelling has %s refuses",
+    async (_name, plan) => {
+      const { store, signed, snapshot, drifted } = await caseDriftedReturner([
+        { ...endedRailsPlan, id: "sub_payer_only", customer: "cus_payer_only", ...plan },
+      ]);
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it.each(["account", "payer"] as const)(
+    "case-only drift with an incomplete customer listing on the %s side refuses",
+    async (side) => {
+      const { store, signed, snapshot, drifted } = await caseDriftedReturner(null);
+      const cut = side === "account" ? buyer.email : mixedCaseBuyer;
+      const listing = store.customers.getMockImplementation();
+      store.customers.mockImplementation(async (query) => {
+        const page = (await listing?.(query)) ?? { data: [], has_more: false };
+        return query?.email === cut ? { ...page, has_more: true } : page;
+      });
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it("a customer the account's listing reached is judged by that check, even if a later listing misses it", async () => {
+    const { store, signed, snapshot, drifted, other } = await caseDriftedReturner([
+      {
+        ...endedRailsPlan,
+        id: "sub_payer_only",
+        customer: "cus_payer_only",
+        status: "active",
+        ended_at: null,
+      },
+    ]);
+    // The first listing under the account's address reaches the live
+    // customer; any later one (a re-list, or the payer read's lowercase pass)
+    // misses it. The account check must judge the set the exclusion used.
+    let accountListings = 0;
+    store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? ++accountListings === 1
+            ? [{ id: other }]
+            : []
+          : query?.email === mixedCaseBuyer
+            ? [{ id: other }]
+            : [],
+      has_more: false,
+    }));
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
   // PR 230 r5 (Astra B2): an unstamped start never routed anything, so an
   // ended history that turns up before payment holds, as on main.
-  it("an unstamped signed-in session whose ended history appeared before payment holds", async () => {
+  it("an unstamped signed-in session whose ended history appeared between the start and payment holds", async () => {
     const store = commerceStore();
     const orders = simulateBuilder();
     await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(

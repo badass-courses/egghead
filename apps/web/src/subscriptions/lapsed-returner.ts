@@ -40,9 +40,9 @@ export function lapsedReturnerReaders(
     cbUserIdForEmail: async (emailNormalized) => {
       try {
         // A few rows, in case the live index lets the collation fold more than
-        // one onto this address. If the exact row isn't among the first five,
-        // even past five folded ones, this gives null: no account, so the
-        // signed-in buyer is refused (fails closed).
+        // one onto this address. If more than five rows fold onto this
+        // address and the exact one isn't among the first five, this gives
+        // null: no account, so the signed-in buyer is refused (fails closed).
         const rows = await database()
           .select({ id: users.id, email: users.email })
           .from(users)
@@ -172,6 +172,8 @@ export async function checkoutBilling(
     readonly readers: () => LapsedReturnerReaders;
     /** Fulfilment of a session its start stamped as a lapsed returner. */
     readonly stamped?: boolean;
+    /** The customers `email` reaches, when the caller already listed them. */
+    readonly reached?: ReadonlySet<string> | undefined;
     readonly now?: number;
   },
 ): Promise<CheckoutBilling> {
@@ -180,6 +182,7 @@ export async function checkoutBilling(
     email,
     options.customerId,
     options.paidSubscriptionId,
+    options.reached,
   );
   if (billing === "overlap") return "refused";
   if (billing === "none" && !options.stamped) return "clear";
