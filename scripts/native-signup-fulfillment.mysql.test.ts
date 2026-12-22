@@ -1338,6 +1338,7 @@ function racingStart(buyer: Guest, between: () => Promise<void>) {
         minted.push(userId);
         return "s".repeat(43);
       },
+      signInOrigin: async () => "https://egghead.example",
       now: () => new Date(),
     },
   );

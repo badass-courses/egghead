@@ -426,6 +426,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",
+    signInOrigin: async () => origin,
     now: () => new Date(),
   };
   const returning = await planSignupStartEmail(input, deps);
@@ -468,7 +469,7 @@ it("uses a fixed welcome destination and keeps guest thanks anonymous during a p
       userEmail: async () => owner.email,
       issueSignInLink: async () => "synthetic",
       send,
-      origin: () => origin,
+      signInOrigin: async () => origin,
       from: () => owner.email,
       now: () => new Date(),
     },

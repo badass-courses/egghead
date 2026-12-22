@@ -158,22 +158,6 @@ export async function issueTeamInviteLink(
   return secret;
 }
 
-/**
- * The one origin for an emailed join link and for the join POST's Origin
- * check (Opus r3 nit 1). Auth.js's configured URL when there is one, selected
- * the way Auth.js selects it (`??`, then an empty value falls through), since
- * its callback and session cookie live there; otherwise the site URL, read
- * only then. Both ends call this, so apex against www, or a domain move,
- * can't turn every click into a 403.
- */
-export async function teamInviteOrigin(
-  siteUrl: () => string | Promise<string>,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<string> {
-  const configured = env["AUTH_URL"] ?? env["NEXTAUTH_URL"];
-  return new URL(configured || (await siteUrl())).origin;
-}
-
 export function teamInvitePath(inviteToken: string) {
   return `/team/invite/${encodeURIComponent(inviteToken)}`;
 }

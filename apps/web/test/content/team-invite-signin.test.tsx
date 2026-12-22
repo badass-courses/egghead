@@ -114,7 +114,7 @@ it("accepts a signed-out request for the invite's own address and answers check-
 });
 
 it("builds the emailed link on Auth.js's configured origin when it differs from the site URL", async () => {
-  // The join POST checks Origin against this same origin (teamInviteOrigin):
+  // The join POST checks Origin against this same origin (signInLinkOrigin):
   // a link on the site URL would 403 on every click (Opus r3 nit 1).
   const before = [process.env["AUTH_URL"], process.env["NEXTAUTH_URL"]] as const;
   onTestFinished(() => {

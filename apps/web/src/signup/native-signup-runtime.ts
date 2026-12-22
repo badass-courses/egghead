@@ -5,6 +5,7 @@ import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
+import { runtimeSignInOrigin } from "./signin-origin";
 import { existingUserId, issueSignInLink, signInLinksAvailable } from "./signin-link";
 import { isNativeSignupEnabled, mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 
@@ -60,6 +61,7 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),
+    signInOrigin: runtimeSignInOrigin,
     now: () => new Date(),
   };
 }

@@ -73,6 +73,7 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push(`signin:${input.userId}`);
       return "s".repeat(43);
     },
+    signInOrigin: async () => ORIGIN,
     now: () => new Date("2026-12-15T12:00:00.000Z"),
     ...overrides,
   };
@@ -170,6 +171,23 @@ for (const [selection, query] of [
     assert.equal(guest.url, `${ORIGIN}/signup/checkout?t=${LINK}&plan=annual&${query}`);
   });
 }
+
+// The sign-in link is built on the sign-in origin (the one its click checks),
+// never input.origin. Checkout and support links stay on input.origin.
+const signInOrigin = async () => "https://auth.egghead.example";
+void test("only the sign-in link is built on the sign-in origin", async () => {
+  const input = { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN } as const;
+  const signIn = await planSignupStartEmail(
+    input,
+    fakeDeps({ kind: "existing_cb_account" }, { signInOrigin }).deps,
+  );
+  assert.equal(new URL(urlOf(signIn) ?? "").origin, "https://auth.egghead.example");
+  const checkout = await planSignupStartEmail(
+    input,
+    fakeDeps({ kind: "cb_new" }, { signInOrigin }).deps,
+  );
+  assert.equal(new URL(urlOf(checkout) ?? "").origin, new URL(ORIGIN).origin);
+});
 
 void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
   await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {

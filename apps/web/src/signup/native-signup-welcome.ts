@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
-import { getSiteUrl } from "../coursebuilder/stripe-provider";
 import { sendEmail } from "../coursebuilder/email-delivery";
 import { getAuthMysqlPool, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { getEnv } from "../env";
 import { issueSignInLink, signInLinksAvailable } from "./signin-link";
+import { runtimeSignInOrigin } from "./signin-origin";
 import { signupEmail } from "./signup-emails";
 import type { OutboundEmail } from "../coursebuilder/email-delivery";
 
@@ -26,7 +26,8 @@ export type NativeSignupWelcomeDeps = {
     readonly now: Date;
   }) => Promise<string>;
   readonly send: (email: OutboundEmail) => Promise<void>;
-  readonly origin: () => string;
+  /** The origin the link is built on: the one the click check uses. */
+  readonly signInOrigin: () => Promise<string>;
   readonly from: () => string;
   readonly now: () => Date;
 };
@@ -68,7 +69,7 @@ export async function sendNativeSignupWelcome(
         kind: "welcome",
         to: email,
         from: deps.from(),
-        url: welcomeSignInUrl(deps.origin(), secret, team),
+        url: welcomeSignInUrl(await deps.signInOrigin(), secret, team),
       }),
     );
     return "sent";
@@ -116,7 +117,7 @@ export function runtimeNativeSignupWelcomeDeps(): NativeSignupWelcomeDeps {
     send: async (email) => {
       await sendEmail(email, { apiKey: getEnv("POSTMARK_API_KEY") });
     },
-    origin: getSiteUrl,
+    signInOrigin: runtimeSignInOrigin,
     from: () => getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>",
     now: () => new Date(),
   };
