@@ -37,10 +37,12 @@ const { database } = assertLocalDockerDatabaseUrl(databaseUrl);
 
 const pricing = "/pricing?checkout=individual";
 
+// Web gets this value too, so its own .env.local cannot make links mismatch.
+const authSecret = resolveAuthSecret(process.env["AUTH_SECRET"], "local");
+
 // The app never logs sign-in links. Mint one for a throwaway buyer directly in
 // this rehearsal's own database, using the Auth.js email token format.
 async function signInLink(offerName: string) {
-  const secret = resolveAuthSecret(process.env["AUTH_SECRET"], "local");
   const query = { FULL: "", PPP: "&ppp=1" }[offerName.toUpperCase()] ?? `&coupon=${offerName}`;
   const raw = randomBytes(32).toString("hex");
   const email = `buyer-${randomBytes(4).toString("hex")}@example.com`;
@@ -48,7 +50,7 @@ async function signInLink(offerName: string) {
   try {
     await db.query(
       "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, ?, UTC_TIMESTAMP() + INTERVAL 1 DAY)",
-      [email, createHash("sha256").update(`${raw}${secret}`).digest("hex")],
+      [email, createHash("sha256").update(`${raw}${authSecret}`).digest("hex")],
     );
   } finally {
     await db.end();
@@ -276,6 +278,7 @@ function start() {
     DATABASE_URL: databaseUrl,
     NEXT_PUBLIC_APP_URL: origin,
     COURSEBUILDER_URL: origin,
+    AUTH_SECRET: authSecret,
     AUTH_URL: origin,
     EGGHEAD_RUNTIME: "local",
     EGGHEAD_LOCAL_MEMBERSHIP: "true",
