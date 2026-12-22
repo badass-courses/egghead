@@ -719,6 +719,9 @@ function sales() {
 // code share these tables. This cannot prove MySQL locking or concurrency.
 type Row = Record<string, unknown>;
 const empty = async () => ({ data: [], has_more: false });
+async function outage(): Promise<never> {
+  throw new Error("synthetic outage");
+}
 const one = (row: Row) => ({ has_more: false, data: [row] });
 function commerceStore() {
   const organization = { id: organizationId, name: "egghead-personal:" + buyer.id, fields: {} };
@@ -1317,9 +1320,16 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   }
   it("a drifted Stripe email: routing reads the account's address, never the Stripe one", async () => {
     const { store, signed, snapshot, drifted } = await paidLapsedOrder();
-    // The old Rails customer is filed under the account's address only.
+    // The old Rails customer is filed under the account's address only; the
+    // drifted address lists the paying customer itself, whose only
+    // subscription is this purchase: it must not count against the buyer.
     store.customers.mockImplementation(async (query) => ({
-      data: query?.email === buyer.email ? [{ id: railsCustomer }] : [],
+      data:
+        query?.email === buyer.email
+          ? [{ id: railsCustomer }]
+          : query?.email === driftedEmail
+            ? [{ id: customer.id }]
+            : [],
       has_more: false,
     }));
     // Rails is alive under the drifted address: routing it there would refuse.
@@ -1376,26 +1386,40 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   });
   // PR 230 r4: a routing read that fails at a stamped fulfilment holds for
   // the desk under the overlap alarm, through the handler's own step wrapper.
-  it.each(["suppression", "account"] as const)(
+  const failingReads = [
+    "suppression",
+    "routing account",
+    "legacy index lookup",
+    "legacy index run",
+    "lapsed account lookup",
+  ] as const;
+  it.each(failingReads)(
     "a stamped fulfilment whose %s read throws holds as checkout-billing-overlap",
     async (failing) => {
       const { store, signed, expanded, snapshot } = await stampedOrder();
       ports.identity.mockImplementation(() => {
         const data = readers(Date.now(), true);
-        return failing === "suppression"
-          ? {
-              ...data,
-              isSuppressed: async () => {
-                throw new Error("synthetic outage");
-              },
-            }
-          : {
-              ...data,
-              cbUserExists: async () => {
-                throw new Error("synthetic outage");
-              },
-            };
+        if (failing === "suppression") return { ...data, isSuppressed: outage };
+        if (failing === "routing account") return { ...data, cbUserExists: outage };
+        if (failing === "legacy index lookup")
+          return { ...data, legacyIndex: { ...data.legacyIndex, lookup: outage } };
+        if (failing === "legacy index run")
+          return { ...data, legacyIndex: { ...data.legacyIndex, newestCompletedRun: outage } };
+        return data;
       });
+      if (failing === "lapsed account lookup") {
+        // The first users read is fulfilment's own account read by id; the
+        // second is the lapsed check's lookup by address. Only that one fails.
+        const db = ports.database();
+        const select = db.select;
+        let usersReads = 0;
+        db.select = () => ({
+          from: (key: unknown) => {
+            if (key === tables.users && ++usersReads > 1) throw new Error("synthetic outage");
+            return select().from(key);
+          },
+        });
+      }
       const { captureDataError } = await import("../../src/inngest/subscription-billing");
       expect(
         await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
@@ -1403,6 +1427,89 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       expect(store.subscriptions).toHaveLength(0);
     },
   );
+  // PR 230 r5 (Astra B1): a drift in case alone is a different Stripe list.
+  it("a live plan listed only under a case-drifted Stripe address refuses", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    const mixedCase = "Buyer@example.invalid";
+    expect(mixedCase.toLowerCase()).toBe(buyer.email);
+    const other = "cus_mixed_case";
+    // Stripe's list is case-sensitive, and search has not indexed it yet.
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === mixedCase ? [{ id: other }] : [],
+      has_more: false,
+    }));
+    store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === other
+          ? [
+              {
+                ...endedRailsPlan,
+                id: "sub_mixed_live",
+                customer: other,
+                status: "active",
+                ended_at: null,
+              },
+            ]
+          : [expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = { ...expanded, customer: { ...customer, email: mixedCase } };
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  // PR 230 r5 (Astra B2): an unstamped start never routed anything, so an
+  // ended history that turns up before payment holds, as on main.
+  it("an unstamped signed-in session whose ended history appeared before payment holds", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    // A settled, canceled Rails plan shows up, and routing would clear it.
+    store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  // Nit 2: an ordinary buyer whose Stripe address drifted still fulfils.
+  it("an ordinary buyer with a drifted Stripe address and no other billing fulfils", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === driftedEmail ? [{ id: customer.id }] : [],
+      has_more: false,
+    }));
+    store.history.mockResolvedValue({ data: [expanded.subscription], has_more: false });
+    const drifted = { ...expanded, customer: { ...customer, email: driftedEmail } };
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+  });
   it("a signed-in buyer whose address names another CB account is refused", async () => {
     const store = lapsedReturner();
     // The exact stored row for this address belongs to someone else.

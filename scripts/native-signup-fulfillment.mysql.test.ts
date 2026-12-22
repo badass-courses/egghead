@@ -2432,6 +2432,11 @@ const vanishedCases: [string, Parameters<typeof lapsedPort>[2] & { live: boolean
   ["a stale index", { live: false, vanished: true, completedAt: Date.now() - 73 * 3600_000 }],
 ];
 void test("a guest whose old customer vanished still parks on Rails, suppression or a stale index", async () => {
+  // Grants live in their own table: count it around the parks. The suite
+  // runs one test at a time, so nothing else writes it meanwhile.
+  const entitlements = async () =>
+    Number((await rows("SELECT COUNT(*) AS n FROM egghead_Entitlement"))[0]?.["n"]);
+  const grantsBefore = await entitlements();
   const outcomes = await mapInOrder(vanishedCases, async ([name, { live, ...options }]) => {
     const buyer = await guest(`vanished-${vanishedCases.findIndex(([n]) => n === name)}`);
     const port = lapsedPort(buyer, live, options);
@@ -2470,4 +2475,5 @@ void test("a guest whose old customer vanished still parks on Rails, suppression
     outcomes,
     vanishedCases.map(([name]) => ({ name, users: 0, customers: 0, seats: 0, state: "parked" })),
   );
+  assert.equal(await entitlements(), grantsBefore);
 });

@@ -40,8 +40,9 @@ export function lapsedReturnerReaders(
     cbUserIdForEmail: async (emailNormalized) => {
       try {
         // A few rows, in case the live index lets the collation fold more than
-        // one onto this address. More folded rows than that, none exact, give
-        // null: no account, so the signed-in buyer is refused (fails closed).
+        // one onto this address. If the exact row isn't among the first five,
+        // even past five folded ones, this gives null: no account, so the
+        // signed-in buyer is refused (fails closed).
         const rows = await database()
           .select({ id: users.id, email: users.email })
           .from(users)

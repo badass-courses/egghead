@@ -179,10 +179,15 @@ export async function fulfillMembershipCheckout(
     // only, so a drifted Stripe email can't refuse a lapsed buyer. Any
     // answer but `none` under the Stripe address refuses: that history was
     // never routed.
+    // Any difference in spelling, case included: Stripe's customer list is
+    // case-sensitive, and search finds other spellings only once indexed.
     const payerEmail = payer.data.customer.email;
-    const drifted = payerEmail.trim().toLowerCase() !== account.email.trim().toLowerCase();
+    const drifted = payerEmail !== account.email;
+    const stamped = session.metadata[LAPSED_RETURNER_MARK] === "1";
     let refused: boolean;
     try {
+      // If either read rejects, the first rejection wins: a Stripe error
+      // retries the step, and the retry reads both again, so it converges.
       const [own, paying] = await Promise.all([
         // The start's check again, routing included: Rails can come back
         // alive, or a suppression row appear, between opening Stripe and
@@ -195,14 +200,16 @@ export async function fulfillMembershipCheckout(
           {
             ...read,
             readers: runtimeLapsedReturnerReaders,
-            stamped: session.metadata[LAPSED_RETURNER_MARK] === "1",
+            stamped,
           },
         ),
         drifted
           ? billingOverlap(stripe, payerEmail, read.customerId, read.paidSubscriptionId)
           : ("none" as const),
       ]);
-      refused = own === "refused" || paying !== "none";
+      // An ended history the start didn't stamp appeared after it: that
+      // start never routed it, so hold it, as main did (PR 230 r5).
+      refused = own === "refused" || (own === "lapsed" && !stamped) || paying !== "none";
     } catch (error) {
       // A routing read that fails can't clear a paid buyer: hold for the
       // desk, as for any overlap. Stripe read errors still retry.
