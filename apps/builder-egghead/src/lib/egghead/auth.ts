@@ -127,7 +127,8 @@ function supportBotToken(): string {
 /**
  * Gets a user from egghead API by email. `minimal=true` returns the `id` and
  * `email` the invite flow needs (Rails `_minimal_user.json.jbuilder`) without
- * the support view's billing details, and `{}` when no user has the email.
+ * the support view's view-as link and per-call short-URL write, and `{}` when no
+ * user has the email.
  * @param email - The user's email
  * @returns The user's egghead profile
  */
