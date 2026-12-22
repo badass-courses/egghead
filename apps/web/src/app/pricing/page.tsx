@@ -245,6 +245,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       !signupFormError &&
       !["invalid-seats", "changed", "expired"].includes(String(query["error"]))
     : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
+  // A signed-out buyer refused for possible billing elsewhere (for one, a
+  // guest whose address already has an account) is told to sign in.
+  const signInToCheck = !user && query["error"] === "billing-elsewhere";
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -304,8 +307,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <ClosedMembershipPricing />
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
-          <Link className="underline" href="/profile">
-            Check your membership
+          {signInToCheck ? <p>If you already have an egghead account, sign in first.</p> : null}
+          {/* Signed out, /profile would only redirect to this sign-in. */}
+          <Link
+            className="underline"
+            href={signInToCheck ? "/login?callbackUrl=%2Fprofile" : "/profile"}
+          >
+            {signInToCheck ? "Sign in to check your membership" : "Check your membership"}
           </Link>
           <Link className="underline" href="/checkout/support">
             Get help with a payment
