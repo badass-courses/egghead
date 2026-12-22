@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NonRetriableError } from "inngest";
 
 /**
  * The Rails API helpers log ids, statuses and field paths, never a person's
@@ -113,7 +114,26 @@ describe("lookup by email uses the scoped support bot", () => {
     vi.stubEnv("EGGHEAD_SUPPORT_BOT_TOKEN", "");
     const fetchMock = reply(200, {});
     vi.stubGlobal("fetch", fetchMock);
-    await expect(getEggheadUserByEmail(EMAIL)).rejects.toThrow("EGGHEAD_SUPPORT_BOT_TOKEN is not set");
+    const failure = getEggheadUserByEmail(EMAIL);
+    await expect(failure).rejects.toThrow("EGGHEAD_SUPPORT_BOT_TOKEN is not set");
+    await expect(failure).rejects.toBeInstanceOf(NonRetriableError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])("a %i stops retries and raises the token alert, with no personal data", async (status) => {
+    vi.stubGlobal("fetch", reply(status, { error: EMAIL }));
+    const failure = getEggheadUserByEmail(EMAIL);
+    await expect(failure).rejects.toBeInstanceOf(NonRetriableError);
+    await expect(failure).rejects.toThrow(`Failed to get egghead user: ${status}`);
+    expect(logged.join("\n")).toContain('"alert":"egghead-support-bot-token-rejected"');
+    expectNoPii();
+  });
+
+  it("a server error stays retryable and raises no token alert", async () => {
+    vi.stubGlobal("fetch", reply(503, {}));
+    const failure = getEggheadUserByEmail(EMAIL);
+    await expect(failure).rejects.not.toBeInstanceOf(NonRetriableError);
+    await expect(failure).rejects.toThrow("Failed to get egghead user: 503");
+    expect(logged.join("\n")).not.toContain("egghead-support-bot-token-rejected");
   });
 });

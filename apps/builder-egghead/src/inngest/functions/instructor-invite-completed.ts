@@ -13,6 +13,7 @@ import {
 import {
 	builderUserIdForInvite,
 	classifyEggheadLookup,
+	type EggheadLookup,
 	inviteDerivedId,
 } from '@/lib/invites/invite-rails-identity'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
@@ -85,25 +86,30 @@ export const instructorInviteCompleted = inngest.createFunction(
 		// Resolve and check the Rails identity first, so a Rails failure leaves no
 		// builder row behind. Rails answers `{}` when it has no user for the email;
 		// only then is one created. A user with a bad id or another email stops here.
-		const found = classifyEggheadLookup(
-			await step.run('attempt to get egghead user', async () => {
-				return await getEggheadUserByEmail(acceptedEmail)
-			}),
-			acceptedEmail,
+		// Each lookup step stores only its classification, never the Rails
+		// response, so the invitee's details and billing ids stay out of step state.
+		const found: EggheadLookup = await step.run(
+			'attempt to get egghead user',
+			async () =>
+				classifyEggheadLookup(await getEggheadUserByEmail(acceptedEmail), acceptedEmail),
 		)
 		if (found.kind === 'refuse') {
 			throw new NonRetriableError('egghead user does not match the invite')
 		}
-		const resolved =
-			found.kind === 'found'
-				? found
-				: classifyEggheadLookup(
-						await step.run('create egghead user', async () => {
-							await createEggheadUser(acceptedEmail)
-							return await getEggheadUserByEmail(acceptedEmail)
-						}),
-						acceptedEmail,
-					)
+		// Creating the user sends the invitee a sign-in email, so it is its own
+		// step: a retried lookup after it never sends that email again.
+		let resolved: EggheadLookup = found
+		if (found.kind === 'missing') {
+			await step.run('create egghead user', async () => {
+				await createEggheadUser(acceptedEmail)
+				return { created: true }
+			})
+			resolved = await step.run(
+				'look up created egghead user',
+				async () =>
+					classifyEggheadLookup(await getEggheadUserByEmail(acceptedEmail), acceptedEmail),
+			)
+		}
 		if (resolved.kind !== 'found') {
 			throw new NonRetriableError('Failed to find/create egghead user')
 		}
