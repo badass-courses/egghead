@@ -182,13 +182,13 @@ export async function fulfillMembershipCheckout(
     const payerEmail = payer.data.customer.email;
     const drifted = payerEmail !== account.email;
     const stamped = session.metadata[LAPSED_RETURNER_MARK] === "1";
+    // The account's customers are listed once, so its check and the payer's
+    // exclusion see the same set (PR 230 r6). An incomplete listing refuses.
+    // Outside the try: it reads Stripe only, and a Stripe error retries.
+    const reached = drifted ? await customersReached(stripe, account.email) : undefined;
+    if (reached === null) billingReview();
     let refused: boolean;
     try {
-      // The account's customers are listed once, so its check and the
-      // payer's exclusion see the same set (PR 230 r6). An incomplete
-      // listing refuses.
-      const reached = drifted ? await customersReached(stripe, account.email) : undefined;
-      if (reached === null) billingReview();
       // If either read rejects, the first rejection wins: a Stripe error
       // retries the step, and the retry reads both again, so it converges.
       const [own, uncovered] = await Promise.all([

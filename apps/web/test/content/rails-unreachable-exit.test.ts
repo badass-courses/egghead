@@ -26,7 +26,7 @@ import {
   subscriptionStateSchema,
   type SubscriptionSnapshot,
 } from "../../src/subscriptions/lifecycle";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { existsSync } from "node:fs";
@@ -90,6 +90,19 @@ const offline = await vi.hoisted(async () => {
     },
   };
 });
+
+// Stripe search has not indexed the address yet: pinned empty for one test.
+function searchFindsNothing() {
+  const customers = ports.services().payments.stripe.customers;
+  const search = customers.search;
+  customers.search = empty;
+  onTestFinished(() => {
+    customers.search = search;
+  });
+}
+
+const customerIds = (prefix: string, count: number) =>
+  Array.from({ length: count }, (_, index) => ({ id: prefix + index }));
 
 // A swallowed fallback is still a failed outage test.
 afterEach(() => {
@@ -1408,7 +1421,8 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         return data;
       });
       const db = ports.database();
-      const select = db.select.bind(db);
+      const original = db.select;
+      const select = original.bind(db);
       if (failing === "lapsed account lookup")
         // Only the lapsed check's lookup by address selects id and email from
         // users; fulfilment's own account read by id selects email alone.
@@ -1426,7 +1440,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         ).toEqual({ ok: false, code: "checkout-billing-overlap" });
         expect(store.subscriptions).toHaveLength(0);
       } finally {
-        db.select = select;
+        db.select = original;
       }
     },
   );
@@ -1444,7 +1458,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(mixedCase.toLowerCase()).toBe(buyer.email);
     const other = "cus_mixed_case";
     // Stripe's list is case-sensitive, and search has not indexed it yet.
-    ports.services().payments.stripe.customers.search = empty;
+    searchFindsNothing();
     store.customers.mockImplementation(async (query) => ({
       data: query?.email === mixedCase ? [{ id: other }] : [],
       has_more: false,
@@ -1477,7 +1491,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   async function caseDriftedReturner(payerOnly: Row[] | null) {
     const order = await stampedOrder();
     const other = "cus_payer_only";
-    ports.services().payments.stripe.customers.search = empty;
+    searchFindsNothing();
     order.store.customers.mockImplementation(async (query) => ({
       data:
         query?.email === buyer.email
@@ -1573,6 +1587,91 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     });
     expect(store.subscriptions).toHaveLength(0);
   });
+  // PR 230 r7 (Astra B1): the review cap counts every distinct customer
+  // either address reaches, the buyer's own included, as main's single read
+  // over both did; never only the payer-only ones.
+  async function crowdedDrift(
+    stamped: boolean,
+    account: number,
+    payerOnly: number,
+    payerEmail = mixedCaseBuyer,
+  ) {
+    const order = stamped
+      ? await stampedOrder()
+      : await (async () => {
+          const store = commerceStore();
+          const orders = simulateBuilder();
+          await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+            "redirect " + session.url,
+          );
+          const [hosted] = orders.values();
+          if (!hosted) throw new Error("Checkout did not reach Builder");
+          expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+          return { store, ...paidOrder(hosted, 1, 15000, 15000) };
+        })();
+    // Two customers both addresses reach, and the buyer's own under both.
+    const shared = [{ id: customer.id }, ...customerIds("cus_shared_", 2)];
+    searchFindsNothing();
+    order.store.customers.mockImplementation(async (query) => ({
+      data:
+        query?.email === buyer.email
+          ? [...shared, ...customerIds("cus_account_", account)]
+          : query?.email === payerEmail
+            ? [...shared, ...customerIds("cus_payer_", payerOnly)]
+            : [],
+      has_more: false,
+    }));
+    // No egghead plan anywhere but the purchase itself.
+    order.store.history.mockImplementation(async (query) => ({
+      data: query?.customer === customer.id ? [order.expanded.subscription] : [],
+      has_more: false,
+    }));
+    ports.identity.mockImplementation(() => readers(Date.now(), true));
+    const drifted = { ...order.expanded, customer: { ...customer, email: payerEmail } };
+    return { ...order, drifted };
+  }
+  it.each([
+    // 3 shared (the buyer's own included) + 3 account-only + 4 payer-only.
+    [true, 3, 4],
+    [false, 3, 4],
+    [false, 1, 6],
+    [false, 1, 6, driftedEmail],
+  ])(
+    "drifted, 10 distinct customers over both addresses (shared ones once) clears; stamped %s, %i account-only, %i payer-only",
+    async (stamped, account, payerOnly, payerEmail?: string) => {
+      const { store, signed, snapshot, drifted } = await crowdedDrift(
+        stamped,
+        account,
+        payerOnly,
+        payerEmail,
+      );
+      const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+      expect(done.userId).toBe(buyer.id);
+      expect(store.subscriptions).toHaveLength(1);
+    },
+  );
+  it.each([
+    [true, 3, 5],
+    [false, 3, 5],
+    [false, 1, 7],
+    // A different address, not just its case: each alone stays under the
+    // cap (4 and 10), only the union is over it.
+    [false, 1, 7, driftedEmail],
+  ])(
+    "drifted, 11 distinct customers over both addresses refuses with no grant; stamped %s, %i account-only, %i payer-only",
+    async (stamped, account, payerOnly, payerEmail?: string) => {
+      const { store, signed, snapshot, drifted } = await crowdedDrift(
+        stamped,
+        account,
+        payerOnly,
+        payerEmail,
+      );
+      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+        code: "checkout-billing-overlap",
+      });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
   // PR 230 r5 (Astra B2): an unstamped start never routed anything, so an
   // ended history that turns up before payment holds, as on main.
   it("an unstamped signed-in session whose ended history appeared between the start and payment holds", async () => {

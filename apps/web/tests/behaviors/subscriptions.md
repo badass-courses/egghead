@@ -214,7 +214,8 @@ account's customers are listed once; that set feeds the account's routed check a
 the second read, with the buyer's own CB customer. Any egghead subscription on a customer only the
 Stripe address reaches refuses, ended or not, since that history was never routed; a customer both
 spellings reach is judged once, by the account's check. An incomplete listing on either side
-refuses. Routing reads the stored address only, as the
+refuses, and so do more than 10 distinct customers across both addresses, the buyer's own
+included. Routing reads the stored address only, as the
 start did, so a drifted Stripe email can't refuse a lapsed buyer. A routing read that fails at
 fulfilment holds with `checkout-billing-overlap`; Stripe read errors still retry. A signed-in
 start cleared this way stamps its Checkout session

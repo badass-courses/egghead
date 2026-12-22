@@ -197,7 +197,9 @@ export async function billingOverlap(
  * the buyer's CB customer. Only these customers are judged here, so a Rails
  * customer both spellings reach is judged once, by the account's routed
  * check. Any egghead subscription on them refuses, ended or not, since that
- * history was never routed; so does an incomplete read.
+ * history was never routed; so does an incomplete read. The review cap
+ * counts every distinct customer either address reaches, as one read over
+ * both would (PR 230 r7).
  */
 export async function uncoveredBillingOverlap(
   stripe: StripeClient,
@@ -206,6 +208,7 @@ export async function uncoveredBillingOverlap(
 ): Promise<boolean> {
   const reached = await customersReached(stripe, email);
   if (!reached) return true;
+  if (new Set([...covered, ...reached]).size > 10) return true;
   const uncovered = new Set(Array.from(reached).filter((id) => !covered.has(id)));
   if (uncovered.size === 0) return false;
   return (await historyOver(stripe, uncovered)).kind !== "none";
