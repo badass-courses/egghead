@@ -1424,13 +1424,23 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       const original = db.select;
       const select = original.bind(db);
       if (failing === "lapsed account lookup")
-        // Only the lapsed check's lookup by address selects id and email from
-        // users; fulfilment's own account read by id selects email alone.
+        // The lapsed check's lookup by address is the only users read awaited
+        // without a lock; fulfilment's own account read by id locks (r8).
         db.select = (fields?: Record<string, unknown>) => ({
           from: (key: unknown) => {
-            if (key === tables.users && fields && "id" in fields && "email" in fields)
-              throw new Error("synthetic outage");
-            return select(fields).from(key);
+            const real = select(fields).from(key);
+            if (key !== tables.users) return real;
+            return {
+              where: (condition: unknown) => ({
+                limit: (count: number) => {
+                  const limited = real.where(condition).limit(count);
+                  // Awaited as is, it fails; locked with .for(), it reads.
+                  const failed = Promise.reject(new Error("synthetic outage"));
+                  failed.catch(() => undefined);
+                  return Object.assign(failed, { for: (mode: unknown) => limited.for(mode) });
+                },
+              }),
+            };
           },
         });
       try {

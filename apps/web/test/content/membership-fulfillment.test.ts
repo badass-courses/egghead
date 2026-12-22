@@ -28,8 +28,11 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 vi.mock("../../src/subscriptions/write-policy", () => ({
   assertMembershipWritesAllowed: () => {},
 }));
-// Fulfilment reads the buyer's stored address (PR 230 r3) before billing.
-const storedBuyer = { limit: async () => [{ email: "buyer@example.invalid" }] };
+// Fulfilment reads the buyer's stored address (PR 230 r3) before billing,
+// with the writer's reviewed locking read by id (PR 230 r8).
+const storedBuyer = {
+  limit: () => ({ for: async () => [{ id: "buyer", email: "buyer@example.invalid" }] }),
+};
 vi.mock("../../src/subscriptions/database", () => ({
   getMembershipDatabase: () => ({
     transaction: calls.transaction,

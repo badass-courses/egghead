@@ -165,11 +165,16 @@ export async function fulfillMembershipCheckout(
     const services = getMembershipServices();
     const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
     if (!services?.configuration.live || !payer.success) holdBuyer();
+    // The membership writer allows no plain read of a user by id, only its
+    // reviewed locking read (PR 230 r8). Outside a transaction it runs in
+    // autocommit, so its lock ends with the statement and none is held across
+    // the Stripe reads below.
     const [account] = await getMembershipDatabase()
-      .select({ email: users.email })
+      .select({ id: users.id, email: users.email })
       .from(users)
       .where(eq(users.id, userId))
-      .limit(1);
+      .limit(1)
+      .for("update");
     if (!account) holdBuyer();
     const stripe = services.payments.stripe;
     const read = { customerId: signed.customer, paidSubscriptionId: signed.subscription };
