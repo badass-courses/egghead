@@ -4,6 +4,7 @@ import { db } from '@/db'
 import { users } from '@/db/schema'
 import { EggheadApiError } from '@/errors/egghead-api-error'
 import { eq } from 'drizzle-orm'
+import { NonRetriableError } from 'inngest'
 
 import { EggheadCurrentUserSchema } from './types'
 
@@ -120,7 +121,8 @@ export async function getEggheadUserProfile(userId: string) {
  */
 function supportBotToken(): string {
 	const token = process.env.EGGHEAD_SUPPORT_BOT_TOKEN
-	if (!token) throw new Error('EGGHEAD_SUPPORT_BOT_TOKEN is not set')
+	// Retrying can't conjure a token: stop the run instead of burning retries.
+	if (!token) throw new NonRetriableError('EGGHEAD_SUPPORT_BOT_TOKEN is not set')
 	return token
 }
 
@@ -147,13 +149,18 @@ export async function getEggheadUserByEmail(email: string) {
 		if (!res.ok) {
 			// The status code only: the headers can carry cookies, the URL holds the
 			// email, and the status text is whatever the upstream chose to send.
+			// A 401 or 403 means the support bot token is expired, revoked or
+			// lacks the role: say so as its own alert, and stop instead of retrying.
+			const rejected = res.status === 401 || res.status === 403
 			console.error(
 				JSON.stringify({
 					event: 'egghead_user_by_email_failed',
 					status: res.status,
+					...(rejected ? { alert: 'egghead-support-bot-token-rejected' } : {}),
 				}),
 			)
-			throw new Error(`Failed to get egghead user: ${res.status}`)
+			const message = `Failed to get egghead user: ${res.status}`
+			throw rejected ? new NonRetriableError(message) : new Error(message)
 		}
 		return await res.json()
 	})

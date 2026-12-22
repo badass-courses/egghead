@@ -312,6 +312,42 @@ describe("instructor-invite-completed under Inngest replay", () => {
     expect(h.egghead.addInstructorRoleToEggheadUser).not.toHaveBeenCalled();
   });
 
+  it("keeps only the lookup classification in step state, never the Rails response", async () => {
+    h.egghead.getEggheadUserByEmail.mockImplementation(async () => ({
+      id: RAILS_ID,
+      email: EMAIL,
+      name: "New Instructor",
+      subscription: { stripe_customer_id: "cus_private123" },
+    }));
+    const memo = new Map<string, unknown>();
+    await runLikeInngest({}, memo);
+    expect(memo.get("attempt to get egghead user")).toEqual({ kind: "found", railsUserId: String(RAILS_ID) });
+    const state = JSON.stringify([...memo.entries()].filter(([name]) => name.includes("egghead user")));
+    for (const secret of [EMAIL, "cus_private123", "New Instructor"]) expect(state).not.toContain(secret);
+  });
+
+  it("a retried lookup after creating the Rails user never sends the sign-in email again", async () => {
+    let created = false;
+    h.egghead.createEggheadUser.mockImplementation(async () => {
+      created = true;
+    });
+    let failNextCreatedLookup = true;
+    h.egghead.getEggheadUserByEmail.mockImplementation(async () => {
+      if (!created) return {};
+      if (failNextCreatedLookup) {
+        failNextCreatedLookup = false;
+        throw new Error("Failed to get egghead user: 503");
+      }
+      return { id: 99, email: EMAIL };
+    });
+    const memo = new Map<string, unknown>();
+    await expect(runLikeInngest({}, memo)).rejects.toThrow("503");
+    await runLikeInngest({}, memo);
+    expect(h.egghead.createEggheadUser).toHaveBeenCalledTimes(1);
+    expect(memo.get("look up created egghead user")).toEqual({ kind: "found", railsUserId: "99" });
+    expect(h.usersById.get(builderUserIdForInvite(INVITE_ID))?.legacyRailsUserId).toBe("99");
+  });
+
   it("stops when a created Rails user still can't be found, leaving no builder row", async () => {
     h.egghead.getEggheadUserByEmail.mockResolvedValue({});
     await expect(runLikeInngest()).rejects.toThrow("Failed to find/create egghead user");
