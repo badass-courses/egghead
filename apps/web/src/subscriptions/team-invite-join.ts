@@ -10,6 +10,7 @@ import {
   mintLoginOnlyTokenForClaimedInvite,
 } from "../server/login-only-token";
 import { parseSignInLinkSecret } from "../signup/signin-link";
+import { runtimeSiteUrl, signInLinkOrigin } from "../signup/signin-origin";
 import {
   claimTeamInviteSeat,
   runtimeInviteClaimDeps,
@@ -17,7 +18,6 @@ import {
 } from "./team-invite-claim";
 import {
   emailScopedInvite,
-  teamInviteOrigin,
   teamInvitePath,
   teamInviteSignInAvailable,
   type BoundTeamInvite,
@@ -50,12 +50,6 @@ async function runtimeJoinDeps(): Promise<TeamInviteJoinDeps> {
     mint: mintLoginOnlyTokenForClaimedInvite,
     authGet: GET,
   };
-}
-
-/** The site URL, loaded only when no Auth.js URL is configured. */
-async function runtimeSiteUrl() {
-  const { getSiteUrl } = await import("../coursebuilder/stripe-provider");
-  return getSiteUrl();
 }
 
 const noStore = (response: Response) => {
@@ -97,9 +91,9 @@ export async function handleTeamInviteJoinPost(
   deps: () => Promise<TeamInviteJoinDeps> = runtimeJoinDeps,
   siteUrl: () => string | Promise<string> = runtimeSiteUrl,
 ): Promise<Response> {
-  // The origin the emailed link was built on (teamInviteOrigin), never the
+  // The origin the emailed link was built on (signInLinkOrigin), never the
   // request's own host.
-  const origin = await teamInviteOrigin(siteUrl);
+  const origin = await signInLinkOrigin(siteUrl);
   if (!teamInviteSignInAvailable()) return to(origin, "/login");
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });

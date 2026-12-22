@@ -2307,14 +2307,14 @@ async function seedSignInLink(
   return identifier;
 }
 async function clickSignInLink(
-  options: { secret?: string; origin?: string | null; next?: string } = {},
+  options: { secret?: string; origin?: string | null; next?: string; requestBase?: string } = {},
 ) {
   const { NextRequest } = await import("next/server");
   const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
   const origin = options.origin === undefined ? BASE : options.origin;
   const response = await handleSignInLinkPost(
-    new NextRequest(`${BASE}/signin/link/continue`, {
+    new NextRequest(`${options.requestBase ?? BASE}/signin/link/continue`, {
       method: "POST",
       headers: {
         cookie,
@@ -2372,6 +2372,62 @@ it("native signup link: the real callback signs in once, with the normal callbac
   expect(fixture.sql.filter((q) => !q.reader).every((q) => reviewed.has(q.sql))).toBe(true);
   expect(fixture.sql.some((q) => q.deferredPool)).toBe(true);
   assertPrivateLogs();
+});
+// The native sign-in link and its click share one origin, signInLinkOrigin,
+// whatever the request's own host: AUTH_URL and the site URL differ here.
+const SIGNIN_SITE = "https://www.site.example.test";
+async function welcomeLink(origin: () => string) {
+  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
+    await import("../../src/signup/native-signup-welcome");
+  const mail: string[] = [];
+  expect(
+    await sendNativeSignupWelcome("existing", {
+      ...runtimeNativeSignupWelcomeDeps(),
+      origin,
+      send: async (email) => {
+        mail.push(email.text);
+      },
+    }),
+  ).toBe("sent");
+  return new URL(/https:\S+/.exec(mail[0] ?? "")?.[0] ?? "");
+}
+it("native sign-in: with AUTH_URL set, the link and its click both use it, not the site URL", async () => {
+  const link = await welcomeLink(() => SIGNIN_SITE);
+  expect(link.origin).toBe(BASE);
+  const params = { secret: link.searchParams.get("t") ?? "", next: "/" };
+  // The site URL's origin is not the configured one: refused before anything.
+  const wrong = await clickSignInLink({ ...params, origin: SIGNIN_SITE });
+  expect(wrong.status).toBe(403);
+  expect(fixture.tokens.size).toBe(1);
+  const click = await clickSignInLink({ ...params, origin: link.origin });
+  expect(click.headers.get("location")).toBe(`${BASE}/`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+});
+it("native sign-in: with no Auth.js URL, the link and its click both use the site URL", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", SIGNIN_SITE);
+  vi.stubEnv("AUTH_URL", undefined);
+  vi.stubEnv("NEXTAUTH_URL", undefined);
+  const { getSiteUrl } = await import("../../src/coursebuilder/stripe-provider");
+  const link = await welcomeLink(getSiteUrl);
+  expect(link.origin).toBe(SIGNIN_SITE);
+  // The request arrives on another host. Its own origin is refused; the
+  // link's origin passes the check (here to the verification failure of a
+  // wrong secret, redirected on the site origin).
+  const internal = await clickSignInLink({
+    secret: LINK_SECRET,
+    origin: BASE,
+    requestBase: BASE,
+  });
+  expect(internal.status).toBe(403);
+  const fromLink = await clickSignInLink({
+    secret: LINK_SECRET,
+    origin: SIGNIN_SITE,
+    requestBase: BASE,
+  });
+  expect(fromLink.headers.get("location")).toBe(`${SIGNIN_SITE}/login?error=Verification`);
+  expect(fixture.tokens.size).toBe(1);
 });
 it.each([false, true])(
   "native signup welcome signs in the recorded owner once (team %s)",
@@ -2538,7 +2594,10 @@ it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and bur
       }),
     ),
   );
-  // Every slot is held by a body that never arrives.
+  // Each handler awaits the sign-in origin before taking its slot; settle
+  // that without moving the clock. Every slot is held by a body that never
+  // arrives.
+  await vi.advanceTimersByTimeAsync(0);
   expect(admitLoginOnlyRequest()).toBeNull();
   await vi.advanceTimersByTimeAsync(
     Math.ceil(LOGIN_ONLY_BODY_TIMEOUT_MS / LOGIN_ONLY_RESPONSE_FLOOR_MS) *
@@ -2889,13 +2948,13 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
 });
 
 // Opus r3 nit 1: the emailed link and the join POST's Origin check take
-// their origin from one place, teamInviteOrigin, whatever the request's own
+// their origin from one place, signInLinkOrigin, whatever the request's own
 // host. Here AUTH_URL and the site URL differ.
 const SITE = "https://www.site.example.test";
 async function inviteOrigin() {
-  const { teamInviteOrigin } = await import("../../src/subscriptions/team-invite-link");
+  const { signInLinkOrigin } = await import("../../src/signup/signin-origin");
   const { getSiteUrl } = await import("../../src/coursebuilder/stripe-provider");
-  return teamInviteOrigin(getSiteUrl);
+  return signInLinkOrigin(getSiteUrl);
 }
 it("team invite: with AUTH_URL set, the link and the join check both use it, not the site URL", async () => {
   openInvites();

@@ -171,6 +171,27 @@ for (const [selection, query] of [
   });
 }
 
+// The sign-in link is built on the origin its button POSTs to and the click
+// checks (signInLinkOrigin): Auth.js's URL when set. Checkout and support
+// links stay on the site URL.
+void test("with AUTH_URL set, only the sign-in link moves to it", async () => {
+  const previous = process.env["AUTH_URL"];
+  process.env["AUTH_URL"] = "https://auth.egghead.example/api/auth";
+  try {
+    const input = { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN } as const;
+    const signIn = await planSignupStartEmail(
+      input,
+      fakeDeps({ kind: "existing_cb_account" }).deps,
+    );
+    assert.equal(new URL(urlOf(signIn) ?? "").origin, "https://auth.egghead.example");
+    const checkout = await planSignupStartEmail(input, fakeDeps({ kind: "cb_new" }).deps);
+    assert.equal(new URL(urlOf(checkout) ?? "").origin, new URL(ORIGIN).origin);
+  } finally {
+    if (previous === undefined) Reflect.deleteProperty(process.env, "AUTH_URL");
+    else process.env["AUTH_URL"] = previous;
+  }
+});
+
 void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
   await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {
     const fake = fakeDeps({ kind: "rails", reason: "suppressed" });

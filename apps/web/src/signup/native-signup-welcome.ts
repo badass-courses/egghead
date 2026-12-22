@@ -6,6 +6,7 @@ import { getAuthMysqlPool, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { getEnv } from "../env";
 import { issueSignInLink, signInLinksAvailable } from "./signin-link";
+import { signInLinkOrigin } from "./signin-origin";
 import { signupEmail } from "./signup-emails";
 import type { OutboundEmail } from "../coursebuilder/email-delivery";
 
@@ -68,7 +69,7 @@ export async function sendNativeSignupWelcome(
         kind: "welcome",
         to: email,
         from: deps.from(),
-        url: welcomeSignInUrl(deps.origin(), secret, team),
+        url: welcomeSignInUrl(await signInLinkOrigin(deps.origin), secret, team),
       }),
     );
     return "sent";
