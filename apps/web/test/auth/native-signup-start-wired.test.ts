@@ -18,6 +18,10 @@ const fixture = vi.hoisted(() => ({
   issue: vi.fn(),
 }));
 
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 vi.mock("next/server", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   after: (task: () => Promise<void>) => {
@@ -190,9 +194,9 @@ it("stores the validated quote and emails only the public discount selection", a
     amount: { percentOff: 20 },
     expiresAt: null,
   };
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  discountRows.current = [row];
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
+  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US", discountRows.current);
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   const data = form();
   data.set("discountSelection", offer.selection);
@@ -213,7 +217,7 @@ it("stores the validated quote and emails only the public discount selection", a
   data.set("quotedCents", "1");
   expect(await submit(data)).toContain("offer-changed");
   data.set("quotedCents", "12000");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...row, duration: { kind: "forever" } }]));
+  discountRows.current = [{ ...row, duration: { kind: "forever" } }];
   expect(await submit(data)).toContain("offer-changed");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", undefined);
   expect(await submit(data)).toContain("offer-changed");

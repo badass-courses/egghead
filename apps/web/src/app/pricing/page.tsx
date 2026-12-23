@@ -1,5 +1,6 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
+import { loadDiscounts } from "../../subscriptions/discount-catalog";
 import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -168,6 +169,8 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     (discountsAvailable && user?.id && selector === "individual") || guestDiscountsAvailable
       ? discountCountry(await headers())
       : null;
+  // A failed read withholds the offer. It never falls back to full price.
+  const discounts = country === null ? null : await loadDiscounts().catch(() => null);
   const teamRegion = team ? teamCountry(await headers()) : "";
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
@@ -192,7 +195,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             productId: product.id,
             volume,
             ...(volume && country !== null
-              ? { discount: displayDiscount(query, volume, country) }
+              ? { discount: displayDiscount(query, volume, country, discounts) }
               : {}),
             priceId: price.id,
             name: product.name,

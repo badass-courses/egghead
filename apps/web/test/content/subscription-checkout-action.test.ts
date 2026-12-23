@@ -55,6 +55,10 @@ const fixture = vi.hoisted(() => {
     },
   };
 });
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 vi.mock("../../src/subscriptions/database", () => ({
   getMembershipDatabase: () => ({ transaction: fixture.transaction }),
 }));
@@ -271,9 +275,9 @@ it("recomputes a regional quote before reserving and pins the original card sess
     duration: { kind: "forever" },
     expiresAt: null,
   };
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  discountRows.current = [row];
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  const display = displayDiscount({ ppp: "1" }, "monthly", "SK");
+  const display = displayDiscount({ ppp: "1" }, "monthly", "SK", discountRows.current);
   if (!display || display === "unavailable") throw new Error("Missing regional offer");
   const order = {
     ...input,

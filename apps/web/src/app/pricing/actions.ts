@@ -123,7 +123,7 @@ export async function startNativeSignup(formData: FormData) {
   if (user?.id) redirect(individualPricing(plan));
   const accepted = acceptSignupStart(formData);
   if (!accepted.ok) redirect(`${individualPricing(plan)}&error=${accepted.error}`);
-  const quote = startSignupQuote(formData, plan, await headers());
+  const quote = await startSignupQuote(formData, plan, await headers());
   if (quote === "changed") redirect(individualPricing(plan) + "&error=offer-changed");
   await deferSignupStart(
     {

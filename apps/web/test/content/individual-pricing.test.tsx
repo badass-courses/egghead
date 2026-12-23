@@ -28,6 +28,10 @@ const mocks = vi.hoisted(() => ({
   production: vi.fn(),
   headers: vi.fn(),
 }));
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 vi.mock("next/headers", () => ({
   headers: mocks.headers,
 }));
@@ -402,10 +406,7 @@ it("quotes a signed-in offer, conveys renewal terms, and rejects stacked submiss
     expiresAt: null,
     amount: { amountOffCents: 999 },
   };
-  vi.stubEnv(
-    "EGGHEAD_PRO_DISCOUNTS",
-    JSON.stringify([row, { ...row, selection: "sale", amount: { percentOff: 20 } }]),
-  );
+  discountRows.current = [row, { ...row, selection: "sale", amount: { percentOff: 20 } }];
   const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
   expect(await page(query)).not.toContain("discountKey");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
@@ -484,19 +485,16 @@ it.each([
 it("offers the guest discount only with both switches and shows the price again on a change", async () => {
   apex();
   const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
-  vi.stubEnv(
-    "EGGHEAD_PRO_DISCOUNTS",
-    JSON.stringify([
-      {
-        selection: "coupon:SAVE",
-        interval: "monthly",
-        coupon: "synthetic-private-id",
-        amount: { amountOffCents: 999 },
-        duration: { kind: "once" },
-        expiresAt: null,
-      },
-    ]),
-  );
+  discountRows.current = [
+    {
+      selection: "coupon:SAVE",
+      interval: "monthly",
+      coupon: "synthetic-private-id",
+      amount: { amountOffCents: 999 },
+      duration: { kind: "once" },
+      expiresAt: null,
+    },
+  ];
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   expect(await page(query)).not.toContain("$15.01");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
@@ -521,19 +519,16 @@ it.each([
   mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  vi.stubEnv(
-    "EGGHEAD_PRO_DISCOUNTS",
-    JSON.stringify([
-      {
-        selection,
-        interval: "monthly",
-        coupon: "private-id",
-        amount: { percentOff: 45 },
-        duration: { kind: "forever" },
-        expiresAt: null,
-      },
-    ]),
-  );
+  discountRows.current = [
+    {
+      selection,
+      interval: "monthly",
+      coupon: "private-id",
+      amount: { percentOff: 45 },
+      duration: { kind: "forever" },
+      expiresAt: null,
+    },
+  ];
   const html = await page({ checkout: "individual", plan: "monthly", ...query });
   const callback = "/pricing?checkout=individual&plan=monthly&" + suffix;
   expect(html).toContain('href="/login?callbackUrl=' + encodeURIComponent(callback) + '"');
@@ -722,7 +717,7 @@ for (const { row, country, query, first, subtotal } of discountedOffers) {
     mocks.user.mockResolvedValue({ id: "buyer" });
     mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
     vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-    vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+    discountRows.current = [row];
     const html = await page({ checkout: "individual", plan: row.interval, ...query });
     const today = "$" + (first / 100).toFixed(first % 100 === 0 ? 0 : 2);
     const full = "$" + (subtotal / 100).toFixed(2);
@@ -742,7 +737,7 @@ for (const { row, country, query, first, subtotal } of discountedOffers) {
 it("keeps a discounted buyer with possible prior billing away from both payment paths", async () => {
   mocks.user.mockResolvedValue({ id: "buyer" });
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(discountedOffers.map((offer) => offer.row)));
+  discountRows.current = discountedOffers.map((offer) => offer.row);
   const html = await page({
     checkout: "individual",
     plan: "monthly",

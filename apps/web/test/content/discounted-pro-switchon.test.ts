@@ -18,6 +18,10 @@ const ports = vi.hoisted(() => ({
   session: vi.fn(),
   organization: vi.fn(),
 }));
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
     throw new Error("redirect:" + path);
@@ -92,7 +96,7 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "1");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  discountRows.current = [row];
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
   ports.user.mockResolvedValue(buyer);
   ports.account.mockResolvedValue([verified]);
@@ -108,7 +112,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 async function refused(destination: string) {
-  const quote = displayDiscount({ coupon: "SAVE" }, "monthly", "US");
+  const quote = displayDiscount({ coupon: "SAVE" }, "monthly", "US", discountRows.current);
   if (!quote || quote === "unavailable") throw new Error("Expected an active discount");
   const form = new FormData();
   for (const [name, value] of Object.entries({

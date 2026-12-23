@@ -3,13 +3,9 @@ import { z } from "zod";
 import { discountCatalog, resolveDiscount, type DiscountTerms } from "./src/catalog";
 import { verifyStripeCoupon } from "./src/stripe";
 
-const deployment = z.strictObject({
+const input = z.strictObject({
   product: z.string().regex(/^[A-Za-z0-9_-]+$/),
   discounts: discountCatalog.min(1),
-});
-const input = z.strictObject({
-  web: deployment,
-  builder: deployment,
   coupons: z.array(z.looseObject({ id: z.string().min(1) })).optional(),
 });
 
@@ -33,12 +29,7 @@ export function expectedRenewalCents(terms: DiscountTerms) {
     : terms.subtotal;
 }
 
-function canonical(rows: z.infer<typeof discountCatalog>) {
-  return JSON.stringify(rows.map((row) => JSON.stringify(row)).toSorted());
-}
-
-/** Compare the complete deployments before looking up coupons. Only return
- * row numbers and prices. Provider errors can contain private references. */
+/** Check every offer against its Stripe coupon. Only return row numbers and prices. Provider errors can contain private references. */
 export async function checkCatalog(
   raw: unknown,
   retrieve?: (coupon: string) => Promise<unknown>,
@@ -46,18 +37,13 @@ export async function checkCatalog(
 ) {
   const parsed = input.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid-input" } as const;
-  const { web, builder, coupons } = parsed.data;
-  if (web.product !== builder.product || canonical(web.discounts) !== canonical(builder.discounts))
-    return { ok: false, reason: "catalog-mismatch" } as const;
+  const { product, discounts, coupons } = parsed.data;
   const fixtures = new Map(coupons?.map((c) => [c.id, c]));
   if (retrieve ? coupons !== undefined : !coupons || fixtures.size !== coupons.length)
     return { ok: false, reason: "invalid-source" } as const;
 
   const countries = parityCountries();
-  const env = {
-    EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-    EGGHEAD_PRO_DISCOUNTS: JSON.stringify(web.discounts),
-  };
+  const env = { EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1" };
   const reads = new Map<string, Promise<unknown>>();
   function lookup(id: string) {
     if (!retrieve) return fixtures.get(id);
@@ -68,7 +54,7 @@ export async function checkCatalog(
     return pending;
   }
   const results = await Promise.all(
-    web.discounts.map(async (row, index) => {
+    discounts.map(async (row, index) => {
       const interval = row.interval;
       let terms;
       try {
@@ -77,7 +63,7 @@ export async function checkCatalog(
             ? countries.get(row.amount.percentOff)
             : "US";
         if (!country) throw new Error();
-        terms = resolveDiscount(row.selection, row.interval, country, env, now);
+        terms = resolveDiscount(row.selection, row.interval, country, discounts, env, now);
         if (!terms || terms.coupon !== row.coupon || terms.expiresAt !== row.expiresAt)
           throw new Error();
       } catch {
@@ -85,7 +71,7 @@ export async function checkCatalog(
       }
       try {
         const coupon = await lookup(row.coupon);
-        verifyStripeCoupon(coupon, terms, false, web.product, now);
+        verifyStripeCoupon(coupon, terms, false, product, now);
         return {
           row: index + 1,
           interval,

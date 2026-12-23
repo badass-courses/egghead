@@ -23,6 +23,7 @@ export function displayDiscount(
   query: Record<string, string | string[] | undefined>,
   interval: ProInterval,
   country: string,
+  catalog: unknown,
 ): DisplayDiscount | null | "unavailable" {
   const coupon = query["coupon"];
   const ppp = query["ppp"];
@@ -33,7 +34,7 @@ export function displayDiscount(
     return "unavailable";
   const selection = coupon !== undefined ? "coupon:" + coupon : ppp ? "ppp" : "sale";
   try {
-    const terms = resolveDiscount(selection, interval, country);
+    const terms = resolveDiscount(selection, interval, country, catalog);
     if (!terms) return null;
     return { selection, key: discountKey(terms), total: terms.total, duration: terms.duration };
   } catch {

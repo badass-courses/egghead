@@ -3,14 +3,15 @@ import { PRO_PRODUCT, type ProInterval } from "@egghead/core/membership-offer";
 import { z } from "zod";
 import { quoteMembership } from "./policy";
 
-const durationSchema = z.discriminatedUnion("kind", [
+export const proIntervals = ["monthly", "quarterly", "annual"] as const;
+export const durationSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("once") }),
   z.strictObject({ kind: z.literal("forever") }),
   z.strictObject({ kind: z.literal("repeating"), months: z.int().positive() }),
 ]);
 const row = z.strictObject({
   selection: z.string().regex(/^(?:coupon:[A-Za-z0-9_-]{1,64}|ppp|sale)$/),
-  interval: z.enum(["monthly", "quarterly", "annual"]),
+  interval: z.enum(proIntervals),
   coupon: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
   expiresAt: z.int().positive().nullable(),
   duration: durationSchema,
@@ -20,6 +21,7 @@ const row = z.strictObject({
   ]),
 });
 export const discountCatalog = z.array(row);
+export type DiscountRow = z.infer<typeof row>;
 const countryCode = z.string().regex(/^[A-Z]{2}$/);
 export const discountRequest = z.strictObject({
   selection: row.shape.selection,
@@ -85,17 +87,14 @@ export function resolveDiscount(
   selection: string,
   interval: ProInterval,
   country: string,
+  catalog: unknown,
   env: Environment = process.env,
   now = Date.now(),
 ) {
   if (env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1") unavailable();
-  let entries;
-  try {
-    entries = discountCatalog.parse(JSON.parse(env["EGGHEAD_PRO_DISCOUNTS"] ?? "[]"));
-  } catch {
-    unavailable();
-  }
-  const candidates = entries.filter(
+  const entries = discountCatalog.safeParse(catalog);
+  if (!entries.success) unavailable();
+  const candidates = entries.data.filter(
     (entry) =>
       entry.selection === selection &&
       entry.interval === interval &&
@@ -115,11 +114,12 @@ export function verifyDiscount(
   request: unknown,
   interval: ProInterval,
   country: string,
+  catalog: unknown,
   env: Environment = process.env,
 ) {
   const parsed = discountRequest.safeParse(request);
   if (!parsed.success) unavailable();
-  const terms = resolveDiscount(parsed.data.selection, interval, country, env);
+  const terms = resolveDiscount(parsed.data.selection, interval, country, catalog, env);
   if (!terms || discountKey(terms) !== parsed.data.key) unavailable();
   return terms;
 }

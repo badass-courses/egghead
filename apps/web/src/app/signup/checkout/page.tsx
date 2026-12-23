@@ -118,7 +118,9 @@ async function SignupCheckoutBody({ searchParams }: Props) {
     discounted && signupDiscountEnabled()
       ? await reviewSignupQuote(getMembershipDatabase(), token, new Date())
       : null;
-  const terms = quote ? currentSignupDiscount(quote, plan, discountCountry(await headers())) : null;
+  const terms = quote
+    ? await currentSignupDiscount(quote, plan, discountCountry(await headers()))
+    : null;
   if (discounted && !terms) redirect(changed);
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>
     membershipPrices(product).flatMap((price) => {

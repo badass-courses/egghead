@@ -1,7 +1,7 @@
 import { contentReturnPath } from '@egghead/core/content-return'
 import { z } from 'zod'
 import { MEMBERSHIP_APEX, MEMBERSHIP_ORIGIN, membershipDestination } from '@egghead/core/membership-offer'
-import { discountRequest } from '@egghead/discounts/catalog'
+import { discountRequest, type DiscountRow } from '@egghead/discounts/catalog'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
 	MEMBER_PATH,
@@ -125,6 +125,7 @@ const payment = z.discriminatedUnion('action', [
 const setup = z.strictObject({ action: z.literal('create-membership-portal') })
 export type Client = StripePaymentAdapter['stripe']
 export type Environment = Record<string, string | undefined>
+export type DiscountReader = () => Promise<DiscountRow[]>
 type Path = typeof MEMBER_PATH | typeof SETUP_PATH
 const noStore = { 'Cache-Control': 'private, no-store' }
 const refuse = (status: number) => new Response(null, { status, headers: noStore })
@@ -159,13 +160,15 @@ function configuredKey(path: Path, env: Environment): string | undefined {
 }
 
 /** Load the existing Stripe integration only after authentication, scope and
- * environment checks. No database, generic fulfillment or mail from this route.
+ * environment checks. A discounted sale also reads the coupon tables. Nothing
+ * here writes to the database, runs generic fulfillment or sends mail.
  */
 export async function handleMembershipRequest(
 	request: Request,
 	path: Path,
 	stripe: () => Promise<Client>,
-	env: Environment = process.env
+	env: Environment = process.env,
+	discounts: DiscountReader = async () => []
 ) {
 	const key = configuredKey(path, env)
 	if (!isMembershipKey(key)) return refuse(404)
@@ -210,7 +213,7 @@ export async function handleMembershipRequest(
 			env['EGGHEAD_NATIVE_SIGNUP_ENABLED'] !== '1'
 		)
 			return refuse(503)
-		const result = await runPayment(await stripe(), operation, requestId, env, destination)
+		const result = await runPayment(await stripe(), operation, requestId, env, destination, discounts)
 		return Response.json(sealMembershipReply(result, key, request.headers), { headers: noStore })
 	} catch {
 		console.warn('Egghead membership request refused', {

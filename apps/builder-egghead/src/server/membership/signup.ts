@@ -11,7 +11,7 @@ import {
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
-import type { Client, Environment } from './requests'
+import type { Client, DiscountReader, Environment } from './requests'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
@@ -47,13 +47,14 @@ export async function runSignupCheckout(
 	stripe: Client,
 	input: SignupCheckout,
 	env: Environment,
-	destination: MembershipDestination
+	destination: MembershipDestination,
+	discounts: DiscountReader
 ) {
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
 	const terms = input.discount
-		? verifyDiscount(input.discount, interval, input.country, env)
+		? verifyDiscount(input.discount, interval, input.country, await discounts(), env)
 		: null
 	if (terms) {
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })

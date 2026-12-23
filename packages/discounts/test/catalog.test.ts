@@ -3,10 +3,8 @@ import { discountKey, resolveDiscount, verifyDiscount, readDiscount } from "../s
 import { matchesDiscountPayment, verifyStripeCoupon } from "../src/stripe";
 
 const base = { coupon: "synthetic", expiresAt: null, duration: { kind: "once" } };
-const catalog = (rows: unknown[]) => ({
-  EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-  EGGHEAD_PRO_DISCOUNTS: JSON.stringify(rows),
-});
+const enabled = { EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1" };
+const catalog = (rows: unknown[]) => [rows, enabled] as const;
 const examples = [
   { selection: "coupon:SAVE", amount: { amountOffCents: 999 }, duration: { kind: "once" } },
   {
@@ -26,16 +24,16 @@ for (const [interval, subtotal] of [
   const env = catalog(examples.map((entry) => ({ ...base, interval, ...entry })));
   for (const { selection, amount, duration } of examples) {
     it(`checks ${selection} for ${interval} from quote through the original paid invoice`, () => {
-      const terms = resolveDiscount(selection, interval, "SK", env);
+      const terms = resolveDiscount(selection, interval, "SK", ...env);
       if (!terms) throw new Error("Missing offer");
       const percent = "percentOff" in amount ? amount.percentOff : null;
       const off = percent ? (subtotal * percent) / 100 : 999;
       const total = subtotal - off;
       expect(terms).toMatchObject({ total, subtotal, duration });
       const request = { selection, key: discountKey(terms) };
-      expect(verifyDiscount(request, interval, "SK", env)).toEqual(terms);
-      expect(() => verifyDiscount({ ...request, total: 1 }, interval, "SK", env)).toThrow();
-      expect(() => verifyDiscount(request, interval, "US", env)).toThrow();
+      expect(verifyDiscount(request, interval, "SK", ...env)).toEqual(terms);
+      expect(() => verifyDiscount({ ...request, total: 1 }, interval, "SK", ...env)).toThrow();
+      expect(() => verifyDiscount(request, interval, "US", ...env)).toThrow();
       const coupon = {
         id: base.coupon,
         livemode: true,
@@ -158,7 +156,7 @@ for (const [interval, subtotal] of [
 
 it("keeps an accepted regional price when CourseBuilder changes the country rate", () => {
   const env = catalog([{ ...base, ...examples[2], interval: "monthly" }]);
-  const terms = resolveDiscount("ppp", "monthly", "SK", env);
+  const terms = resolveDiscount("ppp", "monthly", "SK", ...env);
   if (!terms) throw new Error("Missing offer");
   // The current SK rate is 45%. A prior session was sold at 40%.
   const prior = { ...terms, amount: { percentOff: 40 }, total: 1500 };
@@ -174,7 +172,7 @@ it("rejects new USD offers below the card minimum", () => {
       "sale",
       "monthly",
       "US",
-      catalog([{ ...base, selection: "sale", interval: "monthly", amount }]),
+      ...catalog([{ ...base, selection: "sale", interval: "monthly", amount }]),
     );
   expect(() => offer({ percentOff: 99 })).toThrow();
   expect(() => offer({ amountOffCents: 2451 })).toThrow();
@@ -184,9 +182,9 @@ it("rejects new USD offers below the card minimum", () => {
 it("checks expiry at creation and accepts delayed deliveries after catalog removal", () => {
   const row = { ...base, ...examples[0], interval: "monthly", expiresAt: 2000 };
   const env = catalog([row]);
-  const terms = resolveDiscount(row.selection, "monthly", "US", env, 1999999);
+  const terms = resolveDiscount(row.selection, "monthly", "US", ...env, 1999999);
   if (!terms) throw new Error("Missing offer");
-  expect(() => resolveDiscount(row.selection, "monthly", "US", env, 2000000)).toThrow();
+  expect(() => resolveDiscount(row.selection, "monthly", "US", ...env, 2000000)).toThrow();
   expect(readDiscount(JSON.stringify(terms), 1999, "fulfillment")).toEqual(terms);
   expect(readDiscount(JSON.stringify(terms), 2000, "fulfillment")).toBeNull();
   expect(readDiscount(JSON.stringify({ ...terms, total: 1 }), 1999, "fulfillment")).toBeNull();
@@ -223,12 +221,11 @@ it("refuses invalid or ambiguous mappings and requires the exact enable switch",
     [{ ...row, amount: { amountOffCents: 2500 } }],
     [{ ...row, duration: { kind: "repeating", months: 0 } }],
   ]) {
-    expect(() => resolveDiscount(row.selection, "monthly", "US", catalog(rows))).toThrow();
+    expect(() => resolveDiscount(row.selection, "monthly", "US", ...catalog(rows))).toThrow();
   }
   for (const flag of [undefined, "true", "0", ""])
     expect(() =>
-      resolveDiscount(row.selection, "monthly", "US", {
-        ...catalog([row]),
+      resolveDiscount(row.selection, "monthly", "US", [row], {
         EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: flag,
       }),
     ).toThrow();

@@ -168,25 +168,22 @@ function discountedCheckout() {
     "sale",
     "annual",
     "US",
-    {
-      EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-      EGGHEAD_PRO_DISCOUNTS: JSON.stringify([
-        {
-          selection: "sale",
-          interval: "annual",
-          coupon: "synthetic",
-          amount: { amountOffCents: 999 },
-          duration: { kind: "once" },
-          expiresAt: 2000,
-        },
-      ]),
-    },
+    [
+      {
+        selection: "sale",
+        interval: "annual",
+        coupon: "synthetic",
+        amount: { amountOffCents: 999 },
+        duration: { kind: "once" },
+        expiresAt: 2000,
+      },
+    ],
+    { EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1" },
     1000000,
   );
   if (!terms) throw new Error("Missing discount");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "0");
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", undefined);
   const stamp = { ...metadata, country: "US", egghead_discount: JSON.stringify(terms) };
   const session = {
     ...expanded,
