@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { z } from "zod";
+import { seedDiscounts } from "./discount-rows";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 
 const rawUrl = process.env["SUBSCRIPTION_MYSQL_URL"];
@@ -1885,6 +1886,7 @@ void test("a second organization with an imported owner role blocks activation e
 
 // Run the real catalog, token, pin, session readback and reconciliation against
 // MySQL. The Stripe adapter below has only local synthetic responses.
+const { loadDiscounts } = await import("../apps/web/src/subscriptions/discount-catalog");
 const { displayDiscount } = await import("../apps/web/src/subscriptions/discount-pricing");
 const { currentSignupDiscount, startSignupQuote } =
   await import("../apps/web/src/signup/signup-discount");
@@ -1928,13 +1930,13 @@ for (const [selection, duration, credit, swap] of [
       EGGHEAD_SUBSCRIPTION_PRODUCT_ID: PRO_PRODUCT,
       EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
       EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-      EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
     };
     const saved = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
     Object.assign(process.env, env);
+    await seedDiscounts(pool, "it-preview", [row]);
     try {
       const query = ppp ? { ppp: "1" } : selection === "sale" ? {} : { coupon: selection.slice(7) };
-      const display = displayDiscount(query, "monthly", country);
+      const display = displayDiscount(query, "monthly", country, await loadDiscounts());
       assert.ok(display && display !== "unavailable");
       const form = new FormData();
       form.set("plan", "monthly");
@@ -1942,7 +1944,7 @@ for (const [selection, duration, credit, swap] of [
       form.set("discountKey", display.key);
       form.set("quotedCents", String(display.total));
       const headers = new Headers({ "x-vercel-ip-country": country });
-      const quote = startSignupQuote(form, "monthly", headers);
+      const quote = await startSignupQuote(form, "monthly", headers);
       assert.ok(quote && quote !== "changed");
       const n = ++sequence;
       const email = `${RUN}-discount-${n}@example.invalid`;
@@ -1971,7 +1973,7 @@ for (const [selection, duration, credit, swap] of [
         customerId: `cus_${RUN}_${n}`,
         subscriptionId: `sub_${RUN}_${n}`,
       };
-      const terms = currentSignupDiscount(quote, "monthly", country);
+      const terms = await currentSignupDiscount(quote, "monthly", country);
       assert.ok(terms);
       const { total, subtotal } = terms;
       const coupon = {
@@ -2079,9 +2081,9 @@ for (const [selection, duration, credit, swap] of [
       } as const;
       // Cross the expiry boundary without changing a single byte of the offer.
       const clock = t.mock.method(Date, "now", () => row.expiresAt * 1000 - 1);
-      assert.deepEqual(currentSignupDiscount(quote, "monthly", country), terms);
+      assert.deepEqual(await currentSignupDiscount(quote, "monthly", country), terms);
       clock.mock.mockImplementation(() => row.expiresAt * 1000);
-      assert.equal(currentSignupDiscount(quote, "monthly", country), null);
+      assert.equal(await currentSignupDiscount(quote, "monthly", country), null);
       assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
         kind: "refused",
         reason: "offer-changed",
@@ -2127,7 +2129,7 @@ for (const [selection, duration, credit, swap] of [
         assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
       }
       if (swap) {
-        process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+        await seedDiscounts(pool, "it-preview", []);
         const next = await store.issueSignupCheckoutLink(writer, {
           identityHmac,
           emailNormalized: email,
@@ -2223,7 +2225,7 @@ for (const [selection, duration, credit, swap] of [
       }
       process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
       process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "0";
-      process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+      await seedDiscounts(pool, "it-preview", []);
       // Delivery constructs a fresh Stripe adapter. Stub the shared resource
       // method so a later subscription renewal cannot stand in for invoice one.
       const invoices: unknown = Object.getPrototypeOf(stripe.invoices);

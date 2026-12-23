@@ -25,25 +25,24 @@ pnpm discounts:dev --buyer SAVE20   # in another terminal: sign-in link for a ne
 ```
 
 The first command creates the test product, prices and coupons in that Stripe
-account and its own `egghead_discounts_test` database, then prints a pricing link
+account, adds matching rows to the coupon tables in its own
+`egghead_discounts_test` database, then prints a pricing link
 for each offer. Pay with `4242 4242 4242 4242`. Use `--country IN` to change the
 PPP country and `--sale` to apply an automatic 30% sale. This covers signed-in
 buyers. Guest signup and Builder's payment route only run in production.
 
-## Comparing test catalogs
+## Checking offers against Stripe
 
-Provide JSON on stdin with separate `web` and `builder` objects. For each use
-that service's `EGGHEAD_PRO_PRODUCT` as `product` and its parsed
-`EGGHEAD_PRO_DISCOUNTS` array as `discounts`. Keep actual references out of
-files, logs and commits. The default mode requires synthetic `coupons` and
-does no network I/O even when a key is present.
+The default mode takes synthetic `product`, `discounts` and `coupons` as JSON on
+stdin and does no network I/O.
 
-For a read-only Stripe test run, omit `coupons`, supply `STRIPE_TEST_KEY`
-through the environment and pipe the two catalogs to
-`pnpm exec tsx scripts/discounted-pro-catalog-check.ts --stripe-test`.
+To check the coupon tables against Stripe test mode, set `DATABASE_URL`,
+`EGGHEAD_PRO_PRODUCT` and `STRIPE_TEST_KEY`, then run
+`TSX_TSCONFIG_PATH=apps/web/tsconfig.json pnpm exec tsx scripts/discounted-pro-catalog-check.ts --stripe-test`.
+It reads both and writes to neither.
 Use a restricted test key with coupon read access. The tool only requests
 coupons with expanded product restrictions. It rejects live keys and objects.
-A failed check exits 1. Row numbers refer to the web array starting at 1.
+A failed check exits 1. Rows count each offer and plan from 1.
 
 ## Disposable MySQL
 

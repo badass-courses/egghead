@@ -1,5 +1,6 @@
 import { verifyDiscount } from "@egghead/discounts/catalog";
 import { verifyStripeCoupon } from "@egghead/discounts/stripe";
+import { loadDiscounts } from "./discount-catalog";
 import { matchesProTiers } from "@egghead/core/membership-offer";
 import type { Price } from "@coursebuilder/core/schemas/price-schema";
 import { z } from "zod";
@@ -111,7 +112,7 @@ export async function resolveProPrice(
     unavailable();
   if (discount !== undefined) {
     if (quantity !== 1) unavailable();
-    const terms = verifyDiscount(discount.offer, cadence, discount.country);
+    const terms = verifyDiscount(discount.offer, cadence, discount.country, await loadDiscounts());
     if (quote !== String(terms.total)) unavailable();
     if (!configuration.live) {
       const coupon = await payments.stripe.coupons.retrieve(terms.coupon, {

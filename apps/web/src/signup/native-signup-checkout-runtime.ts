@@ -333,7 +333,7 @@ export async function openSignupCheckout(
   const country = quote ? (selection.discountCountry ?? "US") : selection.country;
   if (
     quote &&
-    (!currentSignupDiscount(quote, selection.plan, country) ||
+    (!(await currentSignupDiscount(quote, selection.plan, country)) ||
       selection.priceId !== PRO_PRODUCT + "-" + quote.interval ||
       selection.quotedCents !== String(quote.total))
   )

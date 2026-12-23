@@ -1,4 +1,4 @@
-import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
+import { discountKey, resolveDiscount, type DiscountRow } from '@egghead/discounts/catalog'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
 	MEMBERSHIP_ORIGIN,
@@ -834,7 +834,7 @@ for (const signedIn of [true, false]) {
 it.each(['annual', 'quarterly', 'monthly'] as const)(
 	'validates the %s offer independently and sends one card-only discount',
 	async (interval) => {
-		const { send, open, session, readCoupon, provider, getProfile } = fixture(interval)
+		const { send, open, session, readCoupon, discounts, provider, getProfile } = fixture(interval)
 		const row = {
 			selection: 'coupon:SAVE',
 			coupon: 'synthetic',
@@ -842,13 +842,13 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 			amount: { percentOff: 20 },
 			expiresAt: null,
 			duration: { kind: 'repeating', months: 6 },
-		}
+		} satisfies DiscountRow
+		discounts.mockResolvedValue([row])
 		const env = {
 			...live,
 			EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
-			EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
 		}
-		const terms = resolveDiscount(row.selection, interval, sale.country, env)
+		const terms = resolveDiscount(row.selection, interval, sale.country, [row], env)
 		if (!terms) throw new Error('Missing discount')
 		const discount = { selection: row.selection, key: discountKey(terms) }
 		const request = {
@@ -917,13 +917,13 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const row = {
 		selection: 'sale', interval: 'annual', coupon: 'synthetic', amount: { percentOff: 20 },
 		duration: { kind: 'repeating', months: 15 }, expiresAt: null,
-	}
+	} satisfies DiscountRow
+	f.discounts.mockResolvedValue([row])
 	const env = {
 		...signupLive,
 		EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
-		EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
 	}
-	const terms = resolveDiscount(row.selection, 'annual', signup.country, env)
+	const terms = resolveDiscount(row.selection, 'annual', signup.country, [row], env)
 	if (!terms) throw new Error('Missing discount')
 	const discount = { selection: row.selection, key: discountKey(terms) }
 	const request = { ...signup, discount, expiresAt: Math.floor(Date.now() / 1000) + 3600 }
@@ -931,7 +931,11 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
 	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
 	expect(f.provider).not.toHaveBeenCalled()
-	expect((await f.send(request, { ...env, EGGHEAD_PRO_DISCOUNTS: '[]' })).status).toBe(503)
+	expect(f.discounts).not.toHaveBeenCalled()
+	f.discounts.mockResolvedValueOnce([])
+	expect((await f.send(request, env)).status).toBe(503)
+	f.discounts.mockRejectedValueOnce(new Error('database unavailable'))
+	expect((await f.send(request, env)).status).toBe(503)
 	expect((await f.send({ ...request, country: 'SK' }, env)).status).toBe(503)
 	const coupon = {
 		id: row.coupon, valid: true, livemode: true, redeem_by: null, amount_off: null,

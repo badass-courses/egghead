@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { getPPPDiscountPercent } from "@coursebuilder/commerce/parity-coupon";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { discountCatalog } from "../packages/discounts/src/catalog";
+import { seedDiscounts, type CouponSeed } from "./discount-rows";
 import mysql from "mysql2/promise";
 import { resolveAuthSecret } from "../apps/web/src/coursebuilder/auth-secret";
 import {
@@ -83,21 +83,14 @@ async function findOrCreate<T>(find: () => Promise<T>, create: () => Promise<T>)
   }
 }
 
-type Duration = { kind: "once" } | { kind: "forever" } | { kind: "repeating"; months: number };
-type Coupon = {
-  selection: string;
-  coupon: string;
-  amount: { percentOff: number } | { amountOffCents: number };
-  duration: Duration;
-  expiresAt: number | null;
-};
+type Duration = CouponSeed["duration"];
 function offer(
   selection: string,
   coupon: string,
-  amount: Coupon["amount"],
+  amount: CouponSeed["amount"],
   duration: Duration,
   expiresAt: number | null = null,
-): Coupon {
+): CouponSeed {
   return { selection, coupon: `egghead-local-${coupon}`, amount, duration, expiresAt };
 }
 const once: Duration = { kind: "once" };
@@ -254,6 +247,7 @@ async function setupDatabase(prices: Awaited<ReturnType<typeof setupStripe>>) {
         });
       }),
     );
+    await seedDiscounts(db, account, coupons);
   } finally {
     await db.end();
   }
@@ -270,9 +264,6 @@ function start() {
     readFileSync(new URL("../apps/web/package.json", import.meta.url), "utf8"),
   )?.[1];
   if (!events) throw new Error("apps/web dev:stripe no longer lists its events");
-  const catalog = discountCatalog.parse(
-    coupons.flatMap((entry) => intervals.map((interval) => Object.assign({ interval }, entry))),
-  );
   const web = {
     ...process.env,
     DATABASE_URL: databaseUrl,
@@ -286,7 +277,6 @@ function start() {
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: PRO_PRODUCT,
     EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
     EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-    EGGHEAD_PRO_DISCOUNTS: JSON.stringify(catalog),
     EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "local-discounts-only",
     SEND_EMAILS: "false",
     STRIPE_WEBHOOK_SECRET: webhookSecret,

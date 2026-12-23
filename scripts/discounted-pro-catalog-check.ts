@@ -1,19 +1,30 @@
-// pnpm exec tsx scripts/discounted-pro-catalog-check.ts [--stripe-test] < catalog.json
-// Supply web and builder as {product: EGGHEAD_PRO_PRODUCT, discounts: <parsed
-// EGGHEAD_PRO_DISCOUNTS array>}. Offline only, add a top-level coupons array
-// of synthetic Stripe coupon objects. Test mode requires STRIPE_TEST_KEY.
+// Offline: pnpm exec tsx scripts/discounted-pro-catalog-check.ts < catalog.json
+//   with {product, discounts, coupons} of synthetic offers and Stripe coupons.
+// Test mode: ... --stripe-test   checks the coupon tables at DATABASE_URL.
+//   Requires EGGHEAD_PRO_PRODUCT and STRIPE_TEST_KEY.
 import { readFileSync } from "node:fs";
 import { checkCatalog, testCouponReader } from "../packages/discounts/catalog-check";
 
-async function main() {
-  const args = process.argv.slice(2);
-  const online = args.length === 1 && args[0] === "--stripe-test";
-  if (args.length && !online) throw new Error();
-  const raw: unknown = JSON.parse(readFileSync(0, "utf8"));
-  if (!online) return checkCatalog(raw);
-  return checkCatalog(raw, testCouponReader(process.env["STRIPE_TEST_KEY"], fetch));
+async function checkDatabase() {
+  const reader = testCouponReader(process.env["STRIPE_TEST_KEY"], fetch);
+  process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "1";
+  const { loadDiscounts } = await import("../apps/web/src/subscriptions/discount-catalog");
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  try {
+    const discounts = await loadDiscounts();
+    return await checkCatalog({ product: process.env["EGGHEAD_PRO_PRODUCT"], discounts }, reader);
+  } finally {
+    await closeEggheadDatabase();
+  }
 }
 
-const report = await main().catch(() => ({ ok: false, reason: "invalid-arguments-key-or-json" }));
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--stripe-test") return checkDatabase();
+  if (args.length) throw new Error();
+  return checkCatalog(JSON.parse(readFileSync(0, "utf8")));
+}
+
+const report = await main().catch(() => ({ ok: false, reason: "check-failed" }));
 console.log(JSON.stringify(report));
 if (!report.ok) process.exitCode = 1;

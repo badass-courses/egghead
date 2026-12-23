@@ -12,6 +12,7 @@ import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { completedSubscriptionCheckout } from "./subscription-checkout-fixture";
 import { installProFixture, proFixturePrice, proFixtureProduct } from "./subscription-pro-fixture";
 import { offers } from "./discounted-pro-offers";
+import { seedDiscounts } from "./discount-rows";
 import { expectedRenewalCents } from "../packages/discounts/catalog-check";
 
 const url = process.env["SUBSCRIPTION_MYSQL_URL"];
@@ -73,6 +74,7 @@ const offline = () => assert.fail("Unexpected network call");
 mock.method(https, "request", offline);
 mock.method(globalThis, "fetch", offline);
 const { createMembershipCheckout } = await import("../apps/web/src/subscriptions/checkout");
+const { loadDiscounts } = await import("../apps/web/src/subscriptions/discount-catalog");
 const { displayDiscount } = await import("../apps/web/src/subscriptions/discount-pricing");
 const { handleMembershipWebhook } =
   await import("../apps/web/src/subscriptions/membership-webhook");
@@ -276,8 +278,8 @@ async function exercise(
 
   process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "1";
   process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
-  process.env["EGGHEAD_PRO_DISCOUNTS"] = JSON.stringify([row]);
-  const quote = displayDiscount(offer.query, interval, country);
+  await seedDiscounts(pool, "it-preview", [{ ...row, plans: [interval] }]);
+  const quote = displayDiscount(offer.query, interval, country, await loadDiscounts());
   assert.ok(quote && quote !== "unavailable");
   assert.equal(quote.total, first);
   const order = {
@@ -310,7 +312,7 @@ async function exercise(
   assert.equal(created, 1);
   assert.equal((await access()).granted, false);
   delete process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"];
-  delete process.env["EGGHEAD_PRO_DISCOUNTS"];
+  await seedDiscounts(pool, "it-preview", []);
   delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
 
   const body = JSON.stringify({
