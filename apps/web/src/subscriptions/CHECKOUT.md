@@ -519,12 +519,19 @@ expired session, which nothing parks, a delivery that never ran or failed, a row
 that arrived late, or a renewal on an old hold. Each names the subscription,
 about 4 to 10 minutes after its event.
 
-**First, is it held?** Look for a `receipt=held-checkout` line, a `held`
-receipt, or a `paid-checkout-without-access` alert for its session. The
-`checkout-holds` report in [A payment without access](#a-payment-without-access)
-shows the alert's reason. Only a park marks the intent `parked`, so an
-unverified buyer, a mismatched offer or an identity collision is held while the
-intent still looks open.
+**First, is it held?** Only a park marks the intent `parked`, so an unverified
+buyer, a mismatched offer or an identity collision is held while the intent
+still looks open.
+
+- **A `receipt=held-checkout` line or a `held` receipt settles it:** it's held.
+  The `held` receipt's reason is the hold code.
+- **Otherwise, read the latest `paid-checkout-without-access` line** for its
+  session, not the first. The `checkout-holds` report in
+  [A payment without access](#a-payment-without-access) shows only the first
+  reason, so `retries-exhausted` there can hide a hold from a later delivery,
+  such as a resend.
+
+Then:
 
 - **The reason is a hold code:** it's held, whatever the intent says. Follow
   the code, below. If this alert is a renewal more than 7 days after the hold,
