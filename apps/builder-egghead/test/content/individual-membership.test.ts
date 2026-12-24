@@ -685,7 +685,13 @@ it('native signup expire: a card declined after the session was read is still ch
 	const stuck = declinedSession()
 	stuck.lookup.mockResolvedValue({ ...stuck.session(), subscription: null })
 	stuck.state.onExpire = () => Object.assign(stuck.state, { session: 'expired' })
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
 	expect(await stuck.send()).toBe(503)
+	expect(log.mock.calls).toEqual([
+		[
+			`${BILLING_ALERTS.signup.payable} {"stripeSubscriptionId":"sub_declined","subscription":"incomplete","invoices":["open"]}`,
+		],
+	])
 })
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
@@ -1292,6 +1298,19 @@ function declinedTeam(signedIn: boolean) {
 	}
 	return { ...f, state, session, plan, cleanup }
 }
+// Log alerts and CHECKOUT.md match on these words.
+it('the billing alert codes do not change', () => {
+	expect(BILLING_ALERTS).toEqual({
+		signup: {
+			payable: '[signup] Expired signup checkout may still be payable alert=signup-expired-still-payable',
+			forbidden: '[signup] Stripe key cannot read invoices alert=signup-invoices-forbidden',
+		},
+		team: {
+			payable: '[team] Expired team checkout may still be payable alert=team-expired-still-payable',
+			forbidden: '[team] Stripe key cannot read invoices alert=team-invoices-forbidden',
+		},
+	})
+})
 for (const signedIn of [true, false]) {
 	const flow = signedIn ? 'signed-in' : 'guest'
 	it(`team ${flow}: a declined card gets the same page back, without reading an invoice`, async () => {
@@ -1317,6 +1336,9 @@ for (const signedIn of [true, false]) {
 			f.plans.mockResolvedValueOnce({ data, has_more: false })
 			expect((await f.send(f.resume, teamLive)).status).toBe(503)
 		}
+		// More plans than one page may hide another.
+		f.plans.mockResolvedValueOnce({ data: [plan], has_more: true })
+		expect((await f.send(f.resume, teamLive)).status).toBe(503)
 		// A new attempt has no page to go back to, so an unfinished plan still blocks it.
 		expect((await f.send(f.input, teamLive)).status).toBe(503)
 		expect(f.open).not.toHaveBeenCalled()

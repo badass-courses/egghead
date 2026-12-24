@@ -22,7 +22,7 @@ import {
 } from "@egghead/core/team-session";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
 import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
-import { FixedMessageError } from "./alerts";
+import { FixedMessageError, reportSubscriptionAlert } from "./alerts";
 import { productionWriterRequested, subscriptionWriterOptions } from "./production";
 
 function unavailable(): never {
@@ -336,16 +336,18 @@ export async function expireBuilderTeamCheckout(input: TeamExpiryRequest) {
   const services = getMembershipServices();
   const product = process.env["EGGHEAD_PRO_PRODUCT"];
   if (!services?.configuration.live || !product) unavailable();
-  const raw = await services.payments.stripe.checkout.sessions.retrieve(input.sessionId, {
-    expand: ["line_items"],
-  });
+  const raw = await services.payments.stripe.checkout.sessions
+    .retrieve(input.sessionId, { expand: ["line_items"] })
+    .catch(unavailable);
   const row = readTriedTeamSession(raw, input, input.customerId, product);
   if (!row || row.status !== result.data.status) unavailable();
   // After a declined card, an expired session proves nothing by itself.
-  if (
-    row.status === "expired" &&
-    !isSessionSettled(await readSessionBilling(services.payments.stripe, row))
-  )
-    unavailable();
+  if (row.status === "expired") {
+    const billing = await readSessionBilling(services.payments.stripe, row, (error) => {
+      if (error instanceof Error && "type" in error && error.type === "StripePermissionError")
+        reportSubscriptionAlert("team-web-invoices-forbidden");
+    }).catch(unavailable);
+    if (!isSessionSettled(billing)) unavailable();
+  }
   return result.data.status;
 }
