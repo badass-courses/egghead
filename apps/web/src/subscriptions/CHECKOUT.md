@@ -545,11 +545,10 @@ Then:
   the code, below. If this alert is a renewal more than 7 days after the hold,
   the buyer was charged again: cancel and refund every payment, as above.
 - **The reason is `retries-exhausted`:** the delivery arrived and its run
-  failed. Fix what failed it, then rerun the run from the Inngest dashboard. A
-  resend from Stripe within 24 hours of the first delivery does nothing, because
-  Inngest ignores the repeated event for that long. Nobody has yet tested
-  whether a rerun gets past that, so if no new run starts, wait until 24 hours
-  after the first delivery and resend.
+  failed. Fix what failed it, then rerun the run, as in
+  [Resend a delivery](#resend-a-delivery) ("It reached Inngest and the run
+  failed"). A resend from Stripe within 24 hours of the first delivery does
+  nothing.
 - **Neither:** go on to the Checkout session, below.
 
 Where each hold code goes:
@@ -627,8 +626,9 @@ The alerts:
 `signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
 was charged twice. It names the intent and the sessions. The daily run raises it
 for an intent still in `opening`, so neither payment has been delivered. Resend
-both deliveries: the first gives access, and the second parks as
-`signup-park-overlap`. Cancel and refund that one.
+both deliveries, as in [Resend a delivery](#resend-a-delivery): the first gives
+access, and the second parks as `signup-park-overlap`. Cancel and refund that
+one.
 
 **That alert does not cover every double payment:**
 
@@ -1035,7 +1035,8 @@ Follow every page to the end. This is the walk `findSignupSession` does.
    `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`:
    cancel and refund it. How: "Resend a delivery" below.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
-   saying this. Follow the hold code above.
+   saying this. Follow its hold code in
+   [What a held signup raises](#what-a-held-signup-raises).
 3. **It was refunded, and they ask to buy again.** Free the address by hand, as
    below. Left alone, it frees itself 37 days after the session expired.
 
