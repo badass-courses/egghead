@@ -680,21 +680,21 @@ card was declined can go back to the same page, but gets the Support page once t
 session has closed.
 
 A team session closes 35 minutes after web pins its expiry, like a signup one. Both
-apps refuse one longer than 35 minutes plus 15 seconds. Those 15 seconds are for
-web's clock running ahead, so **web must never pin more than 35 minutes.** To go
-longer, raise the limit in one merge and what web pins in a later one, once the new
-limit is live on both apps. A merge deploys the two apps minutes apart, in either
-order, and a builder with the old limit refuses every new team checkout.
+apps refuse one longer than 35 minutes plus 15 seconds.
 
-**Rolling back? Roll web back first,** to 31 minutes, and keep the limit where it is.
-
-- **Don't take either app back to before PR 250,** which raised the limit. While web
-  pins 35 minutes, a builder that old refuses every new team checkout.
-- **Waiting for open sessions to close doesn't make it safe.** Both apps check a
-  session's whole length even after it closes. Under the old limit, a buyer who left
-  a 35-minute session unpaid can't start again, however long ago they left it.
-- **If an app has to go back that far anyway,** pause new team sales first (below) and
-  tell Piston.
+- **Web must never pin more than 35 minutes** (`CHECKOUT_SESSION_SECONDS`), and only
+  once both live apps accept 35 minutes plus 15 seconds. Those 15 seconds are for
+  web's clock running ahead, not for web to use.
+- **To go longer, raise the limit in one merge and what web pins in a later one.** A
+  merge deploys the two apps minutes apart, in either order, and a builder with the
+  old limit refuses every new team checkout.
+- **To roll back, roll web back first,** to 31 minutes, and keep the limit where it
+  is. Once web has pinned 35, don't take either app back to before PR 250, which
+  raised the limit. Waiting for open sessions to close doesn't make that safe: both
+  apps check a session's whole length even after it closes. A buyer who left a
+  35-minute session unpaid couldn't start again, however long ago they left it. If
+  an app has to go back that far anyway, pause new team sales first (below) and tell
+  Piston.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
