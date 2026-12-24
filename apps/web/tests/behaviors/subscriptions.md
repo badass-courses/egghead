@@ -30,7 +30,11 @@ changes ownership at checkout.
   identity schemes are retired in favor of one subscription/beneficiary ID.
 - Inngest retries transient failures. A subscription event or paid invoice arriving before
   the first checkout row retries at any age for a known checkout subscription, until Inngest's
-  retries run out. Other missing rows leave a receipt. Duplicate or older observations leave the
+  retries run out, unless the checkout function held it: a held checkout's `held` receipt, written
+  after its alert is logged, makes each of its retrying events log `receipt=held-checkout`
+  instead, for 7 days from the hold. A later renewal or cancel alerts, since a renewal on an old
+  hold charged the buyer again with no access.
+  Other missing rows leave a receipt. Duplicate or older observations leave the
   locked state untouched. Final cancellation cannot reactivate the same subscription.
 - Billing ownership is read separately from access eligibility, so an unpaid or canceled owner
   can still open billing. Team beneficiaries do not receive another person's billing portal.
