@@ -70,8 +70,9 @@ export async function runSignupCheckout(
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
 			// Web reserves an expiry before every create. A request without one comes
-			// from a web release before that and must stay byte-identical on replay.
-			...(input.expiresAt ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
+			// from a web release before that and must stay byte-identical on replay:
+			// only a discounted one was stamped with its attempt.
+			...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
 			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 			signupIntentId: input.signupIntentId,
 			productId: PRO_PRODUCT,
@@ -90,6 +91,7 @@ export async function runSignupCheckout(
 		session.customer !== customer.id ||
 		session.client_reference_id !== input.signupIntentId ||
 		session.metadata?.['signup_intent_id'] !== input.signupIntentId ||
+		(input.expiresAt !== undefined && session.expires_at !== input.expiresAt) ||
 		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||
