@@ -60,7 +60,7 @@ const UNKNOWN_PATHS = [
   "/zz%20missing",
   "/zz-missing/caf%C3%A9",
 ];
-// Malformed percent-encoding. Next 16.2.5 fails to decode these in its router
+// Malformed percent-encoding. Next (still true on 16.5.3) fails to decode these in its router
 // before any app code runs: it means to answer 400, fails to render /400 in
 // an app-router-only build, and answers a plain 500. Reported, not failed,
 // because no app code can change it; the app's own decode
