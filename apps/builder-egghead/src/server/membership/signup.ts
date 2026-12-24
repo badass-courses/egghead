@@ -138,13 +138,19 @@ async function readBilling(stripe: Client, session: Session) {
 		invoices.data.some((invoice) => !invoice.livemode || idOf(invoice.subscription) !== id)
 	)
 		refuse()
-	return { subscription: subscription.status, invoices: invoices.data.map(({ status }) => status) }
+	return {
+		stripeSubscriptionId: id,
+		subscription: subscription.status,
+		invoices: invoices.data.map(({ status }) => status),
+	}
 }
 
 /** What to report for a session that is no longer open. An `expired` one counts
  * only once nothing of it can be paid: its subscription has ended and every
  * invoice is void. Anything else is refused, so this click opens no second
- * checkout.
+ * checkout. That includes a session Stripe expired itself that left its
+ * subscription `incomplete`. This is intended: web reads `expired` itself on
+ * the next click, so the buyer is not blocked.
  */
 async function finished(stripe: Client, session: Session) {
 	if (session.status === 'complete') return { status: session.status }
@@ -155,9 +161,8 @@ async function finished(stripe: Client, session: Session) {
 		(!['incomplete_expired', 'canceled'].includes(billing.subscription) ||
 			billing.invoices.some((status) => status !== 'void'))
 	) {
-		// Statuses only. Web's next click reads `expired` itself, so this line is
-		// the one sign that an old invoice may still be payable.
-		console.error(SIGNUP_STILL_PAYABLE, billing)
+		// The one sign that an old invoice may still be payable.
+		console.error(`${SIGNUP_STILL_PAYABLE} ${JSON.stringify(billing)}`)
 		refuse()
 	}
 	return { status: session.status }
@@ -190,8 +195,12 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 	if (session.status !== 'open') return finished(stripe, session)
 	if (session.payment_status !== 'unpaid' || session.payment_intent) refuse()
 	const billing = await readBilling(stripe, session)
-	// Paid, or closed by another click, since the session was read.
-	if (billing && billing.subscription !== 'incomplete')
+	// Paid, or closed by another click, since the session was read. The invoices
+	// are read last, so a payment can show there first.
+	if (
+		billing &&
+		(billing.subscription !== 'incomplete' || billing.invoices.some((status) => status !== 'open'))
+	)
 		return finished(stripe, await readAgain(stripe, session.id))
 	const closed = await stripe.checkout.sessions
 		.expire(session.id, {}, { idempotencyKey: `egghead-signup-expire:${session.id}` })

@@ -1,4 +1,5 @@
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
+import { createRequire } from 'node:module'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
 	MEMBERSHIP_ORIGIN,
@@ -492,6 +493,11 @@ it('native signup expire (Sol r4 pay p2): a payment that lands before the expire
 	expect((await f.send(request, signupLive)).status).toBe(503)
 	expect(f.lookup).toHaveBeenCalledTimes(4)
 })
+/** The SDK the payment adapter pins. This app has no `stripe` of its own. */
+const adapter = createRequire(import.meta.url).resolve('@coursebuilder/commerce/stripe-provider')
+const sdk: { errors: { StripePermissionError: new (raw: { message: string }) => Error } } =
+	createRequire(adapter)('stripe')
+
 /** Stripe after a declined card, or with a bank prompt still waiting: the open
  * session has an `incomplete` subscription with an `open` invoice. An expire
  * ends the one and voids the other.
@@ -595,10 +601,9 @@ it('native signup expire: if the subscription or its invoices cannot be read or 
 	}
 	expect(log).not.toHaveBeenCalled()
 	// A key without permission to read invoices has its own line, without Stripe's text.
-	const forbidden = Object.assign(new Error('key rk_live_x lacks rak_invoice_read'), {
-		type: 'StripePermissionError',
-	})
-	f.invoices.mockRejectedValueOnce(forbidden)
+	f.invoices.mockRejectedValueOnce(
+		new sdk.errors.StripePermissionError({ message: 'key rk_live_x lacks rak_invoice_read' })
+	)
 	expect(await f.send()).toBe(503)
 	expect(log.mock.calls).toEqual([[SIGNUP_INVOICES_FORBIDDEN]])
 	f.readPlan.mockRejectedValueOnce(new Error('Stripe is unavailable'))
@@ -621,7 +626,8 @@ it.each([
 	// The next close finds it expired, and refuses it for the same reason.
 	expect(await f.send()).toBe(503)
 	expect(f.close).toHaveBeenCalledTimes(1)
-	const line = [SIGNUP_STILL_PAYABLE, { subscription, invoices }]
+	const detail = { stripeSubscriptionId: 'sub_declined', subscription, invoices }
+	const line = [`${SIGNUP_STILL_PAYABLE} ${JSON.stringify(detail)}`]
 	expect(log.mock.calls).toEqual([line, line])
 })
 it('native signup expire: a retry that is paid during the close, or just before it, is complete', async () => {
@@ -637,7 +643,33 @@ it('native signup expire: a retry that is paid during the close, or just before 
 	expect(await before.send()).toEqual({ status: 'complete' })
 	expect(before.close).not.toHaveBeenCalled()
 })
-it('native signup expire: two closes at once both report it closed', async () => {
+it.each([[['paid']], [['open', 'paid']], [['void']], [['draft']], [['uncollectible']]])(
+	'native signup expire: an incomplete subscription with invoices %j is never closed',
+	async (invoices) => {
+		// The invoices are read after the subscription, so a payment can land between.
+		const f = declinedSession()
+		f.state.invoices = invoices
+		expect(await f.send()).toBe(503)
+		f.lookup.mockResolvedValueOnce(f.session())
+		f.state.session = 'complete'
+		expect(await f.send()).toEqual({ status: 'complete' })
+		expect(f.close).not.toHaveBeenCalled()
+	}
+)
+it('native signup expire: a close Stripe refuses because another is in flight reports what the session became', async () => {
+	const f = declinedSession()
+	const busy = new Error('There is another in-progress request using this idempotency key')
+	f.close.mockRejectedValueOnce(busy)
+	expect(await f.send()).toBe(503)
+	// The other close lands before this one looks again.
+	f.close.mockImplementationOnce(async () => {
+		f.state.onExpire()
+		throw busy
+	})
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledTimes(2)
+})
+it('native signup expire: a session another click closed after it was read is reported closed', async () => {
 	const f = declinedSession()
 	// Read as open, and closed by the other click by the time its subscription is read.
 	f.lookup.mockResolvedValueOnce(f.session())

@@ -539,8 +539,8 @@ Two of those refusals alert, in the builder project's logs:
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
   able to pay it. The next click opens a new checkout without this check, so they
-  could pay twice. The line gives statuses and no ids: look in Stripe for signup
-  sessions that expired at about that time.
+  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and check
+  its invoices.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
