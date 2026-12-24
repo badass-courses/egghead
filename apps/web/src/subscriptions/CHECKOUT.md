@@ -477,8 +477,10 @@ The alerts:
   at most every five minutes from each server.
 
 `signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
-was charged twice. The first delivery gives access and the second is parked for
-a refund. Check that both arrived, and refund the extra one.
+was charged twice. It names the intent and the sessions. The daily run raises it
+for an intent still in `opening`, so neither payment has been delivered. Resend
+both deliveries: the first gives access, and the second parks as
+`signup-park-overlap` for a refund. In any other case that park is the signal.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -694,8 +696,8 @@ expired, or none was made, the intent goes back to `started`, so an abandoned
 checkout can stay in either state for up to a day. This is a read because the
 live endpoint does not subscribe to `checkout.session.expired`. A full-price
 attempt left in `opening` from before reserved expiries has no expiry here, so
-this run never sees it. Everything else is only counted. Alerts carry counts
-alone:
+this run never sees it. Everything else is only counted. These alerts carry
+counts alone:
 
 - `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
   arrived. A buyer paid and has no access. Find the failed webhook delivery in
@@ -704,7 +706,7 @@ alone:
   it from Stripe. After that a delivery is held for buyer review. The alert
   repeats daily until the delivery lands or the row goes, even if the payment
   was refunded. Until then a new signup at that address is told it is already
-  paid, so a refunded buyer who wants to buy again needs Support.
+  paid. See "A buyer stuck at already paid" below.
 - `native-signup.sessions.mismatch`: a session is still open past the expiry we
   recorded (`open`), or the recorded id is another session or the other Stripe
   mode (`mismatched`).
@@ -746,6 +748,24 @@ at 1,000 batches with work left; the run fails so Inngest retries it) and
 `native-signup-retention-retries-exhausted` (the run failed three times; rerun
 it from the Inngest dashboard once the cause is fixed). Each completed run logs
 a `native-signup-retention` receipt with its batch count.
+
+#### A buyer stuck at already paid
+
+The buyer paid, no delivery arrived, and each click says they already paid.
+Support finds the payment in Stripe by the intent's `signup_intent_id` first.
+
+1. **The payment stands.** Resend its `checkout.session.completed` delivery in
+   Stripe. The buyer gets access, or a `signup-park-*` hold says why not.
+2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
+   saying this. Follow the hold code above.
+3. **It was refunded and they want to buy again.** No command frees the address
+   yet, and it frees itself 37 days after the session expired. To do it sooner,
+   first confirm in Stripe that every payment of that intent is refunded and its
+   subscriptions are canceled, and that no session is still open. Then ask Lockjaw
+   to delete that one intent and its checkout token, only while it is still
+   `opening` or `session_open`. Never set it back to `started`: the next lookup
+   can find the old payment again. A delivery resent after that is held for buyer
+   review and gives no access.
 
 ### Proof
 

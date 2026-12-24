@@ -1528,30 +1528,30 @@ void test("release: an attempt that never recorded its session is looked up, and
         values[0],
       ]),
   );
-  // Only these rows are left to read: other tests here are done with theirs.
-  const mine = Object.values(rows).map(({ id }) => id);
-  await db.query(
-    "DELETE FROM egghead_NativeSignupIntent WHERE state IN ('opening', 'session_open') AND sessionExpiresAt <= ? AND identityHmac NOT IN (?)",
-    [releaseAt, mine],
-  );
   t.after(() =>
-    db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [mine]),
+    db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      Object.values(rows).map(({ id }) => id),
+    ]),
   );
   await db.query("UPDATE egghead_NativeSignupIntent SET email = NULL WHERE identityHmac = ?", [
     rows.unmailed.id,
   ]);
   const names = new Map(Object.entries(rows).map(([name, row]) => [row.first.intentId, name]));
   const asked: string[] = [];
+  // Other tests' lapsed rows, each settled as mismatched and left alone.
+  const strangers: string[] = [];
   const reader = readerOf(
     async (sessionId) => {
       // A paid one is settled by the lookup, whoever's attempt it was.
       assert.notEqual(sessionId, "cs_test_paid");
       if (sessionId === "cs_test_open") return "open";
-      return sessionId === "cs_test_expired" ? "expired" : null;
+      if (sessionId === "cs_test_expired") return "expired";
+      strangers.push(sessionId);
+      return null;
     },
     async (attempt, order) => {
       const name = names.get(attempt.intentId);
-      assert.ok(name);
+      if (!name) return { id: "cs_test_other", paid: false };
       asked.push(name);
       assert.equal(attempt.attempt, 1);
       assert.deepEqual(order, MONTHLY);
@@ -1575,9 +1575,11 @@ void test("release: an attempt that never recorded its session is looked up, and
   );
   assert.equal(early.released, 0);
   assert.deepEqual(asked, []);
+  strangers.length = 0;
   const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
   assert.deepEqual(result, {
-    mismatched: 0,
+    // None of these rows.
+    mismatched: strangers.length,
     released: 3,
     moved: 1,
     paid: 1,
@@ -1634,10 +1636,12 @@ void test("release: a paid intent outlives retention for 30 days so its delivery
   const heldText = held.toISOString().replace("T", " ").replace("Z", "");
   assert.equal(await expiry(recorded.id), heldText);
   assert.equal(await expiry(opening.id), heldText);
-  // The hold is set once: later runs count it again but never extend it.
+  // The hold is set once, from the session's own expiry: a run a week later
+  // holds both again and moves neither.
   const week = new Date(sessionEnd.getTime() + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1000);
   assert.equal((await run(week)).paid, 2);
   assert.equal(await expiry(recorded.id), heldText);
+  assert.equal(await expiry(opening.id), heldText);
   await sweep(week);
   assert.equal((await attemptOf(recorded.id))?.state, "session_open");
   assert.equal((await attemptOf(opening.id))?.state, "opening");
@@ -1681,10 +1685,11 @@ void test("release: 500 held rows never hide a newer paid one, and a row held mi
     assert.equal(result.paid, reads.length);
     return { result, newer: reads.filter((id) => id.startsWith("cs_test_crowd_b_")).length };
   };
-  const heldNewer = async () => {
+  /** Rows still open and held until exactly their session's own deadline. */
+  const held = async (label: "a" | "b", ends: Date) => {
     const [found] = await db.query(
-      "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE email LIKE 'crowd-b-%' AND expiresAt = ?",
-      [heldUntil(sessionEnd)],
+      "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE email LIKE ? AND state = 'session_open' AND expiresAt = ?",
+      [`crowd-${label}-%`, heldUntil(ends)],
     );
     return z.array(z.object({ n: z.coerce.number() })).parse(found)[0]?.n;
   };
@@ -1696,14 +1701,17 @@ void test("release: 500 held rows never hide a newer paid one, and a row held mi
   const crowded = await run();
   assert.equal(crowded.result.capped, true);
   assert.equal(crowded.newer, 12);
-  assert.equal(await heldNewer(), 12);
+  assert.equal(await held("b", sessionEnd), 12);
+  // The run held most of the old ones again. All 500 are as they were.
+  assert.ok(crowded.result.paid > 400);
+  assert.equal(await held("a", outage), 500);
   // Alone, the same twelve take two pages. The first ten move back as they are
   // held, so the run meets them again and must not count them twice.
   await clean();
   await crowd(12, "b", sessionEnd, new Date(releaseAt.getTime() + DAY));
   const alone = await run();
   assert.deepEqual([alone.result.capped, alone.result.paid, alone.newer], [false, 12, 12]);
-  assert.equal(await heldNewer(), 12);
+  assert.equal(await held("b", sessionEnd), 12);
 });
 
 void test("release: one run stops at 500 rows and says so, since rows it cannot settle hide the rest", async (t) => {

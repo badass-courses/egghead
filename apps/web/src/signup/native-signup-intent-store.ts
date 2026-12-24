@@ -897,7 +897,12 @@ export const RELEASE_SETTLE_MS = 5 * 60 * 1000;
 export type RecordedSessionStatus = "open" | "complete" | "expired" | "missing" | null;
 
 /** A session looked up by its intent. `paid` can be any attempt's. */
-export type FoundSignupSession = { readonly id: string; readonly paid: boolean };
+export type FoundSignupSession = {
+  readonly id: string;
+  readonly paid: boolean;
+  /** Every paid session, when there is more than one: the buyer was charged twice. */
+  readonly paidTwice?: readonly string[];
+};
 
 /** What the release reads from Stripe. */
 export type SignupSessionReader = {
@@ -1047,12 +1052,13 @@ export async function releaseExpiredSignupSessions(
  * after it expires. A paid one's expiry moves to 30 days after its session's,
  * as long as a parked one gets, so Support can resend its delivery until
  * retention deletes it at 37. Delivery reads the address from Stripe, so it
- * works even if the sweep has already cleared the one here.
+ * works even if the sweep has already cleared the one here. The date comes from
+ * the session alone, so holding a held row again changes nothing.
  */
 async function holdPaidSignup(database: Database, paid: LapsedAttempt, now: Date) {
-  const until = new Date(
-    (paid.sessionExpiresAt ?? now).getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS,
-  );
+  // The release only reads rows that have one.
+  if (!paid.sessionExpiresAt) return;
+  const until = new Date(paid.sessionExpiresAt.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS);
   await database
     .update(nativeSignupIntents)
     .set({ expiresAt: until, updatedAt: now })

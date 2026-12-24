@@ -139,6 +139,22 @@ function secondSession(buyer: Guest): Guest {
   };
 }
 
+/** The buyer clicks a new link, and attempt 2 replaces their first. */
+async function secondAttempt(buyer: Guest) {
+  const now = new Date();
+  const link = await store.issueSignupCheckoutLink(writer, {
+    identityHmac: buyer.identityHmac,
+    emailNormalized: buyer.email,
+    now,
+  });
+  assert.equal(link.kind, "issued");
+  const claimed = await store.claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now });
+  assert.ok(claimed);
+  const next = await store.beginSignupCheckoutAttempt(writer, { claimed, now });
+  assert.equal(next?.attempt, 2);
+  return next;
+}
+
 /** The Stripe session the worker reads back, expanded like getCheckoutSession. */
 function expanded(
   buyer: Guest,
@@ -353,21 +369,7 @@ for (const moved of ["released to started", "replaced by attempt 2"] as const)
           intentId === buyer.intentId ? null : { id: "cs_test_other", paid: false },
         status: async () => null,
       });
-    } else {
-      const now = new Date();
-      const again = await store.issueSignupCheckoutLink(writer, {
-        identityHmac: buyer.identityHmac,
-        emailNormalized: buyer.email,
-        now,
-      });
-      assert.equal(again.kind, "issued");
-      const claimed = await store.claimSignupCheckoutLink(writer, {
-        linkToken: again.linkToken,
-        now,
-      });
-      assert.ok(claimed);
-      assert.equal((await store.beginSignupCheckoutAttempt(writer, { claimed, now }))?.attempt, 2);
-    }
+    } else await secondAttempt(buyer);
     const waiting = await state(buyer);
     assert.equal(waiting?.["state"], moved === "released to started" ? "started" : "opening");
     const result = await fulfil(buyer);
@@ -380,47 +382,49 @@ for (const moved of ["released to started", "replaced by attempt 2"] as const)
     );
   });
 
-void test("attempts 1 and 2 both paid: one user, one subscription, and the second payment alerts and parks", async () => {
-  const first = await guest("both-paid", undefined, false);
-  const now = new Date();
-  const link = await store.issueSignupCheckoutLink(writer, {
-    identityHmac: first.identityHmac,
-    emailNormalized: first.email,
-    now,
+for (const order of [
+  [1, 2],
+  [2, 1],
+] as const)
+  void test(`attempts 1 and 2 both paid, ${order[0]} delivered first: one user, one subscription, and the other payment alerts and parks`, async () => {
+    const buyer = await guest("both-paid", undefined, false);
+    const now = new Date();
+    // Attempt 2's own session is the recorded one. Attempt 1's was never recorded.
+    const second = secondSession(buyer);
+    assert.equal(
+      await store.recordSignupCheckoutSession(writer, {
+        claimed: await secondAttempt(buyer),
+        sessionId: second.sessionId,
+        sessionExpiresAt: new Date(now.getTime() + 2_100_000),
+        now,
+      }),
+      true,
+    );
+    const paidBy = { 1: buyer, 2: second };
+    const pay = (attempt: 1 | 2) =>
+      alertsDuring(() =>
+        deliver(
+          paidBy[attempt],
+          expanded(paidBy[attempt], { metadata: { signup_attempt: String(attempt) } }),
+          { realAlarm: true },
+        ),
+      );
+    const winner = await pay(order[0]);
+    assert.ok("subscriptionId" in winner.result.outcome);
+    assert.deepEqual([winner.result.held, alertCodes(winner.lines)], [[], []]);
+    const extra = await pay(order[1]);
+    assert.deepEqual(extra.result.held, ["signup-park-overlap"]);
+    assert.deepEqual(alertCodes(extra.lines), ["signup-parked", "paid-checkout-without-access"]);
+    assert.match(extra.lines.join("\n"), /"reason":"signup-park-overlap"/);
+    const users = await usersFor(buyer.email);
+    assert.equal(users.length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+    const settled = await state(buyer);
+    assert.deepEqual(
+      [settled?.["state"], settled?.["sessionId"]],
+      ["fulfilled", paidBy[order[0]].sessionId],
+    );
   });
-  assert.equal(link.kind, "issued");
-  const claimed = await store.claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now });
-  assert.ok(claimed);
-  const next = await store.beginSignupCheckoutAttempt(writer, { claimed, now });
-  assert.equal(next?.attempt, 2);
-  const second = secondSession(first);
-  // Attempt 2's own session is the recorded one. Attempt 1's lands late.
-  assert.equal(
-    await store.recordSignupCheckoutSession(writer, {
-      claimed: next,
-      sessionId: second.sessionId,
-      sessionExpiresAt: new Date(now.getTime() + 2_100_000),
-      now,
-    }),
-    true,
-  );
-  const stamped = (buyer: Guest, attempt: string) =>
-    expanded(buyer, { metadata: { signup_attempt: attempt } });
-  const paid = await alertsDuring(() => deliver(first, stamped(first, "1"), { realAlarm: true }));
-  assert.ok("subscriptionId" in paid.result.outcome);
-  assert.deepEqual([paid.result.held, alertCodes(paid.lines)], [[], []]);
-  const again = await alertsDuring(() =>
-    deliver(second, stamped(second, "2"), { realAlarm: true }),
-  );
-  assert.deepEqual(again.result.held, ["signup-park-overlap"]);
-  assert.deepEqual(alertCodes(again.lines), ["signup-parked", "paid-checkout-without-access"]);
-  assert.match(again.lines.join("\n"), /"reason":"signup-park-overlap"/);
-  const users = await usersFor(first.email);
-  assert.equal(users.length, 1);
-  assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
-  const settled = await state(first);
-  assert.deepEqual([settled?.["state"], settled?.["sessionId"]], ["fulfilled", first.sessionId]);
-});
 
 void test("one Rails hit: the new user is linked to that Rails id", async () => {
   const buyer = await guest("linked");
@@ -2026,7 +2030,8 @@ const { getMembershipServices } = await import("../apps/web/src/subscriptions/ca
 
 const emptyCustomers = async () => ({ data: [], has_more: false });
 
-void test("a session paid as web closes it for the wrong expiry: unrecorded, already paid, held, then delivered", async (t) => {
+/** The runtime services with native signup on, until the test ends. */
+function localServices(onEnd: (restore: () => void) => void) {
   const env = {
     EGGHEAD_LOCAL_MEMBERSHIP: "true",
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: PRO_PRODUCT,
@@ -2034,12 +2039,91 @@ void test("a session paid as web closes it for the wrong expiry: unrecorded, alr
   };
   const saved = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
   Object.assign(process.env, env);
-  t.after(() => {
+  onEnd(() => {
     for (const [name, value] of saved) {
       if (value === undefined) Reflect.deleteProperty(process.env, name);
       else process.env[name] = value;
     }
   });
+  const services = getMembershipServices();
+  assert.ok(services && !services.configuration.live);
+  return services;
+}
+
+// Before reserved expiries, a full-price create sent none and wrote nothing
+// here, so its session lives 24 hours. Attempt 2 can lapse while it is open.
+for (const [made, stamp, left] of [
+  ["stamped", { signup_attempt: "1" }, { state: "started", released: true }],
+  // An older builder stamped nothing, so the lookup can't rule it out.
+  ["unstamped", {}, { state: "opening", released: false }],
+] as const)
+  void test(`an earlier attempt's ${made} 24-hour session, paid after attempt 2 lapsed, is still delivered`, async (t) => {
+    const services = localServices((restore) => t.after(restore));
+    const buyer = await guest(`legacy-${made}`, undefined, false);
+    await pool.query(
+      "UPDATE egghead_NativeSignupIntent SET sessionExpiresAt = NULL WHERE identityHmac = ?",
+      [buyer.identityHmac],
+    );
+    const next = await secondAttempt(buyer);
+    const deadline = Math.floor(Date.now() / 1000) + 2100;
+    assert.equal(await store.reserveSignupSessionExpiry(writer, next, deadline), true);
+    const order = {
+      priceId: `${PRO_PRODUCT}-monthly`,
+      stripePriceId: proFixturePrice("monthly").id,
+      country: "US",
+    };
+    assert.equal(
+      await store.pinSignupCheckoutOrder(writer, { claimed: next, order, now: new Date() }),
+      true,
+    );
+    // Attempt 2's create never landed. Only the old session is at Stripe.
+    const paid = expanded(buyer, { metadata: stamp });
+    const session = {
+      ...paid,
+      status: "open",
+      payment_status: "unpaid",
+      url: "https://checkout.stripe.com/synthetic",
+      expires_at: deadline + 82_000,
+    };
+    const { stripe } = services.payments;
+    Object.assign(stripe.customers, {
+      list: async () => ({ data: [session.customer], has_more: false }),
+    });
+    Object.assign(stripe.checkout.sessions, {
+      list: async () => ({ data: [session], has_more: false }),
+    });
+    const lookups: unknown[] = [];
+    await store.releaseExpiredSignupSessions(
+      writer,
+      new Date(deadline * 1000 + store.RELEASE_SETTLE_MS + 1),
+      {
+        find: async (owner, pinned) => {
+          if (owner.intentId !== buyer.intentId) return { id: "cs_test_other", paid: false };
+          const found = await findSignupSession(services, owner, pinned);
+          lookups.push(found);
+          return found;
+        },
+        status: async (id) => (id === buyer.sessionId ? "open" : null),
+      },
+    );
+    assert.deepEqual(lookups, [left.released ? null : { id: buyer.sessionId, paid: false }]);
+    assert.equal((await state(buyer))?.["state"], left.state);
+    // The buyer pays in the tab they still have open.
+    const { outcome, held } = await deliver(buyer, paid);
+    assert.deepEqual(held, []);
+    assert.ok("subscriptionId" in outcome && outcome.subscriptionId);
+    const users = await usersFor(buyer.email);
+    assert.equal(users.length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+    const delivered = await state(buyer);
+    assert.deepEqual(
+      [delivered?.["state"], delivered?.["sessionId"]],
+      ["fulfilled", buyer.sessionId],
+    );
+  });
+
+void test("a session paid as web closes it for the wrong expiry: unrecorded, already paid, held, then delivered", async (t) => {
+  const services = localServices((restore) => t.after(restore));
   const n = ++sequence;
   const email = `${RUN}-paid-at-close-${n}@example.invalid`;
   const identityHmac = await signupIdentityHmac(email);
@@ -2064,8 +2148,6 @@ void test("a session paid as web closes it for the wrong expiry: unrecorded, alr
     customerId: `cus_${RUN}_${n}`,
     subscriptionId: `sub_${RUN}_${n}`,
   };
-  const services = getMembershipServices();
-  assert.ok(services && !services.configuration.live);
   const { stripe } = services.payments;
   // A builder that drops the expiry drops the attempt stamp with it.
   const session = {

@@ -73,7 +73,15 @@ export function runtimeSessionReader(): SignupSessionReader | null {
   if (!services) return null;
   const { configuration, payments } = services;
   return {
-    find: (attempt, order) => findSignupSession(services, attempt, order),
+    find: async (attempt, order) => {
+      const found = await findSignupSession(services, attempt, order);
+      if (found?.paidTwice)
+        reportSubscriptionAlert("signup-sessions-paid-twice", {
+          intentId: attempt.intentId,
+          sessionIds: found.paidTwice.join(" "),
+        });
+      return found;
+    },
     status: async (sessionId) => {
       try {
         const session = await payments.stripe.checkout.sessions.retrieve(sessionId);
@@ -91,7 +99,7 @@ export function runtimeSessionReader(): SignupSessionReader | null {
 /** Moves intents off sessions Stripe has expired. The live endpoint does not
  * subscribe to checkout.session.expired, so this reads Stripe instead. It is
  * also the one place that sees a paid session whose delivery never came,
- * recorded or not. Every alert is counts only. A row it cannot settle alerts
+ * recorded or not. Every alert here is counts only. A row it cannot settle alerts
  * again each day until retention deletes it: a week after the intent expires,
  * which for a paid one is 37 days after its session did.
  */

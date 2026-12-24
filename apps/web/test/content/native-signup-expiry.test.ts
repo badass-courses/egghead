@@ -281,17 +281,15 @@ it.each([1, 2])(
       }),
     );
     io.sessions.mockResolvedValue({ has_more: false, data: sessions });
-    const owner = { ...claimed, step: { kind: "recover", order, deadline: NOW + 1500 } } as const;
-    expect(await openSignupSession(owner, order, ports)).toEqual({
+    const step = { kind: "recover", order, deadline: NOW + 1500 } as const;
+    expect(await openSignupSession({ ...claimed, attempt: 3, step }, order, ports)).toEqual({
       kind: "refused",
       reason: "already-paid",
     });
     for (const untouched of [io.retrieve, io.close, io.open, ...Object.values(store)])
       expect(untouched).not.toHaveBeenCalled();
-    // One paid session is no expiry mismatch. Two are a double charge.
-    expect(log.mock.calls).toEqual(
-      paid === 1 ? [] : [['[egghead-subscriptions] alert=signup-sessions-paid-twice {"paid":2}']],
-    );
+    // No expiry mismatch. The daily job reports a double charge, not each click.
+    expect(log).not.toHaveBeenCalled();
   },
 );
 
@@ -387,15 +385,26 @@ it("a create that failed with enough time left at Stripe keeps its own error", a
   await failed();
   expect(log).not.toHaveBeenCalled();
   io.list.mockResolvedValueOnce(stripeClock(301));
-  expect((await openSignupSession(claimed, order, ports)).kind).toBe("refused");
+  expect(await openSignupSession(claimed, order, ports)).toEqual({
+    kind: "refused",
+    reason: "checkout-retry",
+  });
+  expect(log.mock.calls).toEqual([
+    [
+      '[egghead-subscriptions] alert=signup-web-clock-behind {"secondsLeft":1799,"webClockBehindSeconds":301}',
+    ],
+  ]);
   log.mockClear();
-  // A reply that names no time would switch all this off, so it says so, once.
+  // A reply that names no time would switch all this off, so it says so, at
+  // most every five minutes.
   io.list.mockResolvedValue({ data: [], has_more: false, lastResponse: { headers: {} } });
   await failed();
   await failed();
-  expect(log.mock.calls).toEqual([
-    ["[egghead-subscriptions] alert=signup-stripe-clock-unreadable {}"],
-  ]);
+  const unreadable = ["[egghead-subscriptions] alert=signup-stripe-clock-unreadable {}"];
+  expect(log.mock.calls).toEqual([unreadable]);
+  later(5);
+  await failed();
+  expect(log.mock.calls).toEqual([unreadable, unreadable]);
 });
 
 it("a builder that drops the expiry gets its 24-hour session alerted, closed and refused", async () => {

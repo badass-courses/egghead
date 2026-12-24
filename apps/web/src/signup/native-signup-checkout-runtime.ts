@@ -189,7 +189,7 @@ function readSession(session: StripeSession): SignupStripeSession {
 /** The session this attempt's own create made, or null if Stripe has none. A
  * paid session of any attempt comes first: an intent still open has not
  * delivered it, so its buyer must neither pay again nor be forgotten. Two paid
- * ones mean the buyer was charged twice, which always alerts.
+ * ones are both named. The daily job alerts on that; a click would repeat it.
  */
 export async function findSignupSession(
   { payments: { stripe }, configuration: { live } }: Services,
@@ -218,9 +218,12 @@ export async function findSignupSession(
         session.metadata?.["signup_intent_id"] === owner.intentId,
     );
   const completed = sessions.filter((session) => session.status === "complete");
-  if (completed.length > 1)
-    reportSubscriptionAlert("signup-sessions-paid-twice", { paid: completed.length });
-  if (completed[0]) return { id: completed[0].id, paid: true };
+  if (completed[0])
+    return {
+      id: completed[0].id,
+      paid: true,
+      ...(completed.length > 1 ? { paidTwice: completed.map((session) => session.id) } : {}),
+    };
   const matches = sessions.filter((session) => {
     const attempt = session.metadata?.["signup_attempt"];
     // Pre-stamp sessions have no attempt number. Only a still-live session for

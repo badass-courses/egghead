@@ -278,13 +278,16 @@ it("reports a paid session of any attempt, so it is counted and held, never rele
   ).resolves.toEqual({ id: "cs_1", paid: true });
 });
 
-it("alerts when one intent has two paid sessions, and still reports it paid", async () => {
+it("names both paid sessions of one intent in an alert, and still reports it paid", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
   await expect(
     lookup([guest], [listed("cs_2", "complete", "2"), listed("cs_1", "complete", "1")], null),
-  ).resolves.toEqual({ id: "cs_2", paid: true });
+  ).resolves.toEqual({ id: "cs_2", paid: true, paidTwice: ["cs_2", "cs_1"] });
+  // Ids only: the address never reaches the log.
   expect(log.mock.calls).toEqual([
-    ['[egghead-subscriptions] alert=signup-sessions-paid-twice {"paid":2}'],
+    [
+      `[egghead-subscriptions] alert=signup-sessions-paid-twice {"intentId":"${INTENT}","sessionIds":"cs_2 cs_1"}`,
+    ],
   ]);
   // One is not worth an alert here.
   await lookup([guest], [listed("cs_1", "complete", "1")], null);
