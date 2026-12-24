@@ -450,14 +450,15 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
 
 1. **Choose the one to keep:** the subscription that already gives the buyer
    access. For a team, keep the one its members are in. Anyone invited only to the
-   other team loses their seat. If both teams have members, stop and ask Piston.
+   other team loses their seat. If both teams have members other than the buyer,
+   stop and ask Piston before canceling either.
    After `signup-park-rails`, or a payment on an expired session, there may be none
    to keep.
 2. **Cancel the extra one immediately,** not at the end of the period, with no
    proration and no final invoice. That can't end the seats of the one they keep.
 3. **Refund its payment in full.** Its `succeeded` refunds must add up to the
    amount paid. `pending` and `requires_action` ones don't count yet: read them
-   again, and refund again if one fails.
+   again. Refund again only if one ends `failed` or `canceled`.
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
    If there is one to keep, the buyer must still have access through it.
 
@@ -579,7 +580,7 @@ Two of those refusals alert, in the builder project's logs:
     writes to them with an apology, when to expect the refund, and the link to buy
     again.
   - **Anything else, such as `draft`:** leave that invoice alone and ask Piston or
-    Yolk. Still do the last step.
+    Yolk. Wait for their answer before the last step.
   - **Last, read the subscription again,** even if every invoice was already
     `void`. `incomplete_expired` or `canceled` is done. `active` or `past_due`:
     ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so whoever
@@ -679,10 +680,21 @@ card was declined can go back to the same page, but gets the Support page once t
 session has closed.
 
 A team session closes 31 minutes after web pins its expiry. Both apps refuse one
-further off than a signup session's 35 minutes plus 15 seconds. **Never raise what
-web pins above the limit of the builder that is live:** builder would refuse every
-new team checkout. One merge deploys both apps at once, so raise the limit in one
-merge and what web pins in a later one.
+longer than 35 minutes plus 15 seconds.
+
+- **Web must never pin more than 35 minutes** (`CHECKOUT_SESSION_SECONDS`), and only
+  once both live apps accept 35 minutes plus 15 seconds. Those 15 seconds are for
+  web's clock running ahead, not for web to use.
+- **To go longer, raise the limit in one merge and what web pins in a later one.** A
+  merge deploys the two apps minutes apart, in either order, and a builder with the
+  old limit refuses every new team checkout.
+- **To roll back, roll web back first,** to 31 minutes, and keep the limit where it
+  is. Once web has pinned 35, don't take either app back to before PR 250, which
+  raised the limit. Waiting for open sessions to close doesn't make that safe: both
+  apps check a session's whole length even after it closes. A buyer who left a
+  35-minute session unpaid couldn't start again, however long ago they left it. If
+  an app has to go back that far anyway, pause new team sales first (below) and tell
+  Piston.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
