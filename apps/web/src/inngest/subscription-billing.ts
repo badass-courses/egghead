@@ -108,6 +108,11 @@ export type SubscriptionBillingDeps = {
 
 /** A hold keeps its subscription's events quiet for 7 days. The shortest plan
  * is monthly, so a renewal on a hold nobody finished always alerts (Yolk, PR 252).
+ * No trial can take its first charge inside the window either: Pro sells only
+ * monthly, quarterly and yearly (`proInterval`), and builder refuses a price
+ * with `trial_period_days` (apps/builder-egghead/src/server/membership/stripe.ts).
+ * Anyone who adds a trial or a plan shorter than a month must revisit this
+ * number (Opus, PR 252).
  */
 export const HELD_QUIET_MS = 7 * 24 * 60 * 60 * 1000;
 export const holdStillQuiet = (heldAt: number, nowMs: number) =>

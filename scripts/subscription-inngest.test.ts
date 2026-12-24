@@ -1004,6 +1004,13 @@ await test("a crash after the line and before the held receipt leaves billing lo
     lines: [true],
   });
   assert.equal(await crashing.heldExists("sub_synthetic"), false, "billing stays loud");
+  // The same crash on a retry, whose alarm was claimed earlier: it still logs first.
+  const retrying = receiptStore(true);
+  retrying.kept.set("access-alarm:cs_synthetic", "checkout-buyer-unverified");
+  assert.deepEqual(await reportHold(retrying, "checkout-buyer-unverified"), {
+    outcome: "crash before the held receipt",
+    lines: [true],
+  });
   const store = receiptStore();
   store.kept.set("access-alarm:cs_synthetic", "checkout-buyer-unverified");
   assert.deepEqual(await reportHold(store, "checkout-buyer-unverified"), {
@@ -1028,6 +1035,25 @@ await test("a hold after an earlier retries-exhausted alarm alerts once with its
     [store.kept.get("access-alarm:cs_synthetic"), store.kept.get("held:sub_synthetic")],
     ["retries-exhausted", "checkout-offer-mismatch"],
   );
+});
+
+await test("a held read that fails on every attempt still logs the new alarm's line, once", async () => {
+  const store = receiptStore();
+  const failing = {
+    ...store,
+    heldExists: async () => {
+      throw new Error("held read failed");
+    },
+  };
+  assert.deepEqual(await reportHold(failing, "signup-park-overlap"), {
+    outcome: "held read failed",
+    lines: [true],
+  });
+  assert.deepEqual(await reportHold(failing, "signup-park-overlap"), {
+    outcome: "held read failed",
+    lines: [],
+  });
+  assert.equal(store.kept.has("held:sub_synthetic"), false, "billing stays loud");
 });
 
 await test("checkout tenant refusal happens before merchant, organization, subscription and announcement writes", async () => {

@@ -463,7 +463,10 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
    ends `failed` or `canceled`, refund only what is still missing: the amount
    paid, less every refund that succeeded or is still under way.
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
-   If there is one to keep, the buyer must still have access through it.
+   Void any of its invoices that is still `open`, so nothing can collect it later.
+   For a `draft` one, leave it alone and page Piston and Yolk at once, as for an
+   expired session: Stripe can finalize and charge a draft. If there is one to
+   keep, the buyer must still have access through it.
 
 #### What a held signup raises
 
@@ -482,13 +485,16 @@ subscription, with no alert. A redelivered park keeps the first time, so the 7
 days never restart. An event that arrives before the park retries, and goes
 quiet on the retry after it. If the park lands only after that event's retries
 ran out (about 4 to 10 minutes), the event still alerts
-`not-ready-retries-exhausted`.
+`not-ready-retries-exhausted`. If reading the `held` receipt itself keeps
+failing, the event ends in the general `retries-exhausted` alert instead, naming
+the subscription.
 
 From 7 days on, the hold no longer quiets anything. The shortest plan is
 monthly, so every renewal alerts. **A renewal on an old hold means the buyer has
 been charged again with no access.** Cancel the subscription and refund every
 payment it took, not only the first, as in
 [Cancel and refund an extra subscription](#cancel-and-refund-an-extra-subscription).
+That wins over the hold's own steps: don't also finish the hold and give access.
 
 | When                        | Event                                                  | Logs                                      |
 | --------------------------- | ------------------------------------------------------ | ----------------------------------------- |
@@ -548,7 +554,9 @@ Where each hold code goes:
 
 | Hold code                                              | Go to                                                                         |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `signup-park-overlap`, `-rails`, `-existing-billing`   | [What fulfilment does](#what-fulfilment-does)                                 |
+| `signup-park-overlap`                                  | [What fulfilment does](#what-fulfilment-does)                                 |
+| `signup-park-rails`                                    | [What fulfilment does](#what-fulfilment-does)                                 |
+| `signup-park-existing-billing`                         | [What fulfilment does](#what-fulfilment-does)                                 |
 | `checkout-billing-overlap`                             | [Monitor and pause](#monitor-and-pause), the `checkout-billing-overlap` alarm |
 | `checkout-buyer-unverified`, `checkout-offer-mismatch` | No written steps yet: tell Piston                                             |
 | `subscription-identity-collision`                      | No written steps yet: tell Piston                                             |

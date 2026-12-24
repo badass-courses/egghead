@@ -122,11 +122,13 @@ export async function heldCheckoutSince(
 /** The durable receipt is the authoritative alarm; console is its projection.
  * `heldSubscriptionId` names a paid checkout held with no row. Its `held`
  * receipt quiets that subscription's own billing events, so it is written only
- * after the alert line: a held receipt means the alert was logged. A crash
- * before it leaves billing loud, and the retry logs again. So the line repeats
- * until `held` exists, even when the alarm was claimed before (an earlier
- * `retries-exhausted`, or a crash after the claim). A redelivery of a finished
- * hold logs nothing. A rare duplicate line is the accepted cost.
+ * after the alert line: a held receipt means the alert was logged. A new alarm
+ * logs at once, before `held` is read, so a read that keeps failing never
+ * silences it. A crash before `held` is written leaves billing loud, and the
+ * retry logs again. So the line repeats until `held` exists, even when the
+ * alarm was claimed before (an earlier `retries-exhausted`, or a crash after
+ * the claim). A redelivery of a finished hold logs nothing. A rare duplicate
+ * line is the accepted cost.
  */
 export async function reportCheckoutFailure(
   event: unknown,
@@ -138,11 +140,10 @@ export async function reportCheckoutFailure(
   const sessionId = checkoutFailureSession(event);
   if (!sessionId) return;
   const fresh = await claim("access-alarm", sessionId, reason);
-  if (!heldSubscriptionId) {
-    if (fresh) reportPaidCheckoutWithoutAccess(event, reason);
-    return;
-  }
+  if (fresh) reportPaidCheckoutWithoutAccess(event, reason);
+  if (!heldSubscriptionId) return;
   const held = await heldExists(heldSubscriptionId);
-  if (fresh || !held) reportPaidCheckoutWithoutAccess(event, reason);
-  if (!held) await claim("held", heldSubscriptionId, reason);
+  if (held) return;
+  if (!fresh) reportPaidCheckoutWithoutAccess(event, reason);
+  await claim("held", heldSubscriptionId, reason);
 }
