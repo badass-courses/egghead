@@ -84,6 +84,9 @@ async function rows(sql: string, values: unknown[] = []) {
   const [result] = await pool.query(sql, values);
   return rowsSchema.parse(result);
 }
+/** A DATETIME the app wrote holds the UTC wall clock (Drizzle's rule). Select it
+ * with `CAST(... AS CHAR)`: mysql2 would build its Date in this process's zone. */
+const utcDatetime = (value: unknown) => new Date(`${z.string().parse(value).replace(" ", "T")}Z`);
 
 /** One guest: a started intent with a recorded session, as the click leaves it. */
 async function guest(label: string, address?: string, recorded = true) {
@@ -2204,7 +2207,7 @@ void test("a session paid as web closes it for the wrong expiry: unrecorded, alr
   const row = async () =>
     (
       await rows(
-        "SELECT state, attempt, sessionId, email, sessionExpiresAt, expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+        "SELECT state, attempt, sessionId, email, CAST(sessionExpiresAt AS CHAR) AS sessionExpiresAt, CAST(expiresAt AS CHAR) AS expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
         [identityHmac],
       )
     )[0];
@@ -2219,7 +2222,7 @@ void test("a session paid as web closes it for the wrong expiry: unrecorded, alr
   assert.equal(sent[1], sent[0]);
   assert.equal((await row())?.["attempt"], 1);
   // The daily release finds it by the runtime lookup, counts it and holds it.
-  const lapsed = z.date().parse(unrecorded?.["sessionExpiresAt"]);
+  const lapsed = utcDatetime(unrecorded?.["sessionExpiresAt"]);
   const released = await store.releaseExpiredSignupSessions(
     writer,
     new Date(lapsed.getTime() + store.RELEASE_SETTLE_MS + 1),
@@ -2232,7 +2235,7 @@ void test("a session paid as web closes it for the wrong expiry: unrecorded, alr
   const held = await row();
   assert.equal(held?.["state"], "opening");
   assert.deepEqual(
-    held["expiresAt"],
+    utcDatetime(held["expiresAt"]),
     new Date(lapsed.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS),
   );
   // The sweep has cleared the address by then: delivery reads it from Stripe.
@@ -2496,11 +2499,15 @@ for (const [selection, duration, credit, swap] of [
       }
       if (swap) {
         if (swap !== "unsent") {
-          // The first click was five minutes ago.
+          // The first click was five minutes ago. Write the UTC wall clock, as
+          // Drizzle does: mysql2 would write a Date in the test process's zone.
           open.expires_at -= 300;
           await pool.query(
             "UPDATE egghead_NativeSignupIntent SET sessionExpiresAt = ? WHERE identityHmac = ?",
-            [new Date(open.expires_at * 1000), identityHmac],
+            [
+              new Date(open.expires_at * 1000).toISOString().slice(0, 23).replace("T", " "),
+              identityHmac,
+            ],
           );
         }
         process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";

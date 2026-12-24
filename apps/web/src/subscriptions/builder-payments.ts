@@ -236,7 +236,7 @@ export async function builderTeamCheckout(start: TeamStart) {
   }
   const { getActiveMembershipProduct, getMembershipServices } = await import("./catalog");
   const { resolveProPrice } = await import("./volume-price");
-  const { verifyHostedMembershipPrice } = await import("./checkout");
+  const { findMembershipCustomer, verifyHostedMembershipPrice } = await import("./checkout");
   const { quote } = input;
   const services = getMembershipServices();
   const product = await getActiveMembershipProduct(quote.product);
@@ -252,7 +252,11 @@ export async function builderTeamCheckout(start: TeamStart) {
   });
   if (input.action === "team-checkout") {
     const { personalOrgId } = await import("./team-attempt-store");
-    const mapping = await services.adapter.getMerchantCustomerForUserId(input.userId);
+    const mapping = await findMembershipCustomer(
+      services.db,
+      input.userId,
+      volume.merchantProduct.merchantAccountId,
+    );
     if (
       personalOrgId(input.userId) !== input.organizationId ||
       !mapping ||

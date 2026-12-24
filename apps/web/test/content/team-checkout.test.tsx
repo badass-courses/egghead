@@ -71,7 +71,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProduct: async () => ({ prices: [{ id: "egghead-pro-annual" }] }),
   getMembershipServices: () => ({
     configuration: { live: true },
-    adapter: { getMerchantCustomerForUserId: async () => null, getProduct: async () => null },
+    adapter: { getProduct: async () => null },
     payments: {
       stripe: {
         checkout: {
@@ -110,6 +110,7 @@ vi.mock("../../src/subscriptions/database", () => ({
   getMembershipSqlClient: vi.fn(),
 }));
 vi.mock("../../src/subscriptions/checkout", () => ({
+  findMembershipCustomer: async () => null,
   membershipBuyerRefusal: async () => null,
   membershipCheckoutCustomer: async () => "cus_synthetic",
   verifyHostedMembershipPrice: vi.fn(),
