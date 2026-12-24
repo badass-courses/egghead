@@ -471,6 +471,13 @@ export async function createMembershipCheckout(input: {
     id: user.id,
     email: user.email,
   });
+  // An abandoned team checkout leaves a mirror that never expires on its own.
+  // Settle this buyer's own team attempt first, or they stay "pending" for good.
+  // Imported here: team checkout already imports this module.
+  if (configuration.live) {
+    const { settleTeamMirror } = await import("./team-mirror-settle");
+    await settleTeamMirror(services, user, organization.id, input.requestOrigin);
+  }
   const terms = volume?.terms;
   const checkoutDecision = await reserveSubscriptionCheckout(
     user.id,

@@ -793,6 +793,21 @@ says who acts:
   `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
   `database-error` for whichever step failed. A retry may settle it.
 
+The other way round, a team attempt mirrors itself onto the personal
+organization, and that mirror never expires on its own. Before reserving a
+signed-in individual checkout, `settleTeamMirror` settles the buyer's own team
+attempt when the mirror's token is that attempt's pin:
+
+| Team attempt                                                       | Result                                                               |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `pay_opening`, no session and no pinned expiry                     | Released (`releaseUnpinnedAttempt`), individual checkout continues   |
+| `pay_open` with a session, and the buyer has a saved customer      | Closed through builder as a seat change would, then `pay_expired`    |
+| Pinned with no session, paid, parked, another buyer's or attempt's | Left alone: individual checkout answers `checkout-pending` as before |
+| A close that reads back paid or open, or any error                 | Left alone, as above                                                 |
+
+Web logs `[individual] Cleared an abandoned team checkout` with `outcome`, or
+`[individual] Kept a team checkout attempt` with `reason`, and nothing else.
+
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.

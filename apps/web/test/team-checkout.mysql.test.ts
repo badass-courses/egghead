@@ -70,6 +70,7 @@ import { normalizeStripeBillingSnapshot } from "../src/subscriptions/stripe-bill
 import { getOwnedTeamSubscription } from "../src/subscriptions/team";
 import { paymentKeys, paymentMirror } from "../src/subscriptions/team-attempt";
 import { checkoutSupportReference } from "../src/subscriptions/alerts";
+import { TEAM_ATTEMPT_SETTLED } from "../src/subscriptions/team-mirror-settle";
 import {
   INDIVIDUAL_RESERVATION_CLEARED,
   INDIVIDUAL_RESERVATION_KEPT,
@@ -1846,6 +1847,73 @@ for (const customer of ["saved", "new"] as const) {
     expect(results).toEqual(["proceed", "proceed"]);
     expect(await checkout.marker()).toBeNull();
     expect(checkout.individual()).toMatchObject({ status: "expired", closes: 1 });
+  });
+}
+// A signed-in buyer's abandoned team checkout is settled before an individual
+// checkout, which otherwise reads the team mirror as "pending" for good.
+for (const customer of ["saved", "new"] as const) {
+  const buyer = customer === "new" ? "signed-in buyer with a new customer" : "signed-in buyer";
+  const pending = { status: "refused", reason: "checkout-pending" };
+  /** The individual order got past its reservation, as far as Stripe's create. */
+  const individualThrough = async (checkout: Checkout) => {
+    const result = await checkout.buyIndividual().catch((error: unknown) => error);
+    expect(result).not.toEqual(pending);
+    expect(checkout.creates()).toBe(2);
+    expect(await checkout.marker()).toMatchObject({ version: 2, productId: PRO_PRODUCT });
+  };
+  it(`a ${buyer} who left a team checkout open has it closed, then buys individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await individualThrough(checkout);
+      expect(warn).toHaveBeenCalledWith(TEAM_ATTEMPT_SETTLED, { outcome: "closed" });
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const secret of [checkout.email, checkout.userId, checkout.identityHmac])
+        expect(logged.includes(secret)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose team checkout timed out buys individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.lapse();
+    await individualThrough(checkout);
+    expect(checkout.closes()).toBe(0);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose team attempt never reached Stripe buys individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    expect(await checkout.click(6)).toBe(
+      teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+    );
+    // A request that died between reserving and pinning.
+    await checkout.reserve(7);
+    await individualThrough(checkout);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose team create may have reached Stripe still waits`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    expect(await checkout.click(6)).toBe(
+      teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+    );
+    const attempt = await checkout.reserve(7);
+    expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toEqual(expect.any(Number));
+    expect(await checkout.buyIndividual()).toEqual(pending);
+    expect(await checkout.marker()).toMatchObject({ paymentVersion: 1, token: attempt.pin.id });
+    expect(checkout.creates()).toBe(1);
+  });
+  it(`a ${buyer} holding another attempt's team mirror still waits`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    const stranger = paymentMirror(randomUUID());
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout', CAST(? AS JSON)) WHERE id = ?",
+      [JSON.stringify(stranger), personalOrgId(checkout.userId)],
+    );
+    expect(await checkout.buyIndividual()).toEqual(pending);
+    expect(await checkout.marker()).toEqual(stranger);
+    expect(checkout.closes()).toBe(0);
   });
 }
 for (const state of ["unpaid", "parked", "failed"] as const) {
