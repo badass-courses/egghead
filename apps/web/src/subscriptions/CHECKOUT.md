@@ -625,8 +625,8 @@ recovers by itself once Stripe ends the subscription. Builder has a team version
 of both signup alerts: `team-expired-still-payable` (act now) and
 `team-invoices-forbidden`. The steps are the same as for the signup ones. A team
 buyer can't open a second checkout meanwhile, so clearing the old one is also what
-lets them continue. Web logs `team-invoices-forbidden` too, about its own key: the
-project on the line says which key needs the access.
+lets them continue. `team-web-invoices-forbidden` comes from web, and means web's
+own Stripe key needs the same access.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
