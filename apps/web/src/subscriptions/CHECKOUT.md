@@ -506,9 +506,15 @@ session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
 
-A link is spent by its click, so it never sends a buyer to a session with under
-ten minutes left. The click closes that session and opens a new one with a full
-35 minutes. If the buyer had it open in another tab, that tab stops working. If
+A link is spent by its click, so it does not send a buyer to a session with under
+ten minutes left, except in two cases:
+
+- a card has already been tried on that session (below);
+- another click has just recorded that session. This click uses it and never
+  closes it.
+
+Otherwise the click closes that session and opens a new one with a full 35
+minutes. If the buyer had it open in another tab, that tab stops working. If
 the close fails, no second session is made: the click alerts
 `signup-checkout-failed`, and the buyer sees the general checkout error and needs
 a new link.

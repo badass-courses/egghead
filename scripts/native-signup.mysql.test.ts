@@ -826,7 +826,6 @@ type StripeSession = import("../apps/web/src/signup/native-signup-checkout").Sig
 function fakeStripe(
   hooks: {
     beforeCreate?: () => Promise<void>;
-    beforeClose?: () => Promise<void>;
     afterCreate?: () => void;
     /** A builder that drops the expiry: Stripe then applies its own 24 hours. */
     dropsExpiry?: boolean;
@@ -837,7 +836,6 @@ function fakeStripe(
   const sessions: StripeSession[] = [];
   const alerts: string[] = [];
   const expire = async (id: string) => {
-    await hooks.beforeClose?.();
     const { closes } = hooks;
     const at = sessions.findIndex((session) => session.id === id);
     const session = sessions[at];
@@ -1143,54 +1141,59 @@ void test("two fresh links, the first create still in flight: both clicks land o
   assert.equal(stripe.sessions.length, 1);
 });
 
-void test("two clicks on a session about to close: one replacement is recorded, and the slower click opens nothing", async (t) => {
-  const id = hmac(197);
-  const start = Date.now();
-  const clock = t.mock.method(Date, "now", () => start);
-  let resolveGate: (() => void) | undefined;
-  const gate = new Promise<void>((resolve) => {
-    resolveGate = resolve;
-  });
-  let reachedClose: (() => void) | undefined;
-  const closing = new Promise<void>((resolve) => {
-    reachedClose = resolve;
-  });
-  // Only the first close waits, so the second click replaces the session first.
-  let closes = 0;
-  const stripe = fakeStripe({
-    closes: "expired",
-    beforeClose: async () => {
-      if (closes++ > 0) return;
-      reachedClose?.();
-      await gate;
-    },
-  });
-  const opened = await click(stripe, NOW)(issued(await issue(id)));
-  assert.equal(opened.kind, "redirect");
-  // 33 of its 35 minutes gone.
-  clock.mock.mockImplementation(() => start + 33 * 60_000);
-  const later = new Date(NOW.getTime() + 33 * 60_000);
-  const slow = click(stripe, later)(issued(await issue(id, later)));
-  // If it never closes the session, go on and fail below instead of hanging.
-  await Promise.race([closing, slow]);
-  const soon = new Date(later.getTime() + 60_000);
-  const quick = await click(
-    stripe,
-    soon,
-  )(issued(await issue(id, soon))).finally(() => resolveGate?.());
-  assert.deepEqual(await slow, { kind: "refused", reason: "checkout-pending" });
-  assert.deepEqual(quick, { kind: "redirect", url: stripe.sessions[1]?.url });
-  assert.deepEqual(
-    stripe.sessions.map((session) => session.status),
-    ["expired", "open"],
-  );
-  assert.deepEqual(await sessionOf(id), {
-    state: "session_open",
-    attempt: 2,
-    sessionId: stripe.sessions[1]?.id,
-    sessionExpiresAt: new Date((Math.floor(start / 1000) + (33 + 35) * 60) * 1000),
-  });
-});
+void test(
+  "two clicks on a session about to close: one replacement is recorded, and the slower click opens nothing",
+  { timeout: 30_000 },
+  async (t) => {
+    const id = hmac(197);
+    const start = Date.now();
+    const clock = t.mock.method(Date, "now", () => start);
+    let resolveGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    let reachedClose: (() => void) | undefined;
+    const closing = new Promise<void>((resolve) => {
+      reachedClose = resolve;
+    });
+    const stripe = fakeStripe({ closes: "expired" });
+    // Only the slow click's close waits, so the quick one replaces the session first.
+    const held = {
+      ...stripe,
+      expire: async (sessionId: string) => {
+        reachedClose?.();
+        await gate;
+        return stripe.expire(sessionId);
+      },
+    };
+    const opened = await click(stripe, NOW)(issued(await issue(id)));
+    assert.equal(opened.kind, "redirect");
+    // 33 of its 35 minutes gone.
+    clock.mock.mockImplementation(() => start + 33 * 60_000);
+    const later = new Date(NOW.getTime() + 33 * 60_000);
+    const slow = click(held, later)(issued(await issue(id, later)));
+    // If it never closes the session, go on and fail below instead of hanging.
+    await Promise.race([closing, slow]);
+    clock.mock.mockImplementation(() => start + 34 * 60_000);
+    const soon = new Date(NOW.getTime() + 34 * 60_000);
+    const quick = await click(
+      stripe,
+      soon,
+    )(issued(await issue(id, soon))).finally(() => resolveGate?.());
+    assert.deepEqual(await slow, { kind: "refused", reason: "checkout-pending" });
+    assert.deepEqual(quick, { kind: "redirect", url: stripe.sessions[1]?.url });
+    assert.deepEqual(
+      stripe.sessions.map((session) => session.status),
+      ["expired", "open"],
+    );
+    assert.deepEqual(await sessionOf(id), {
+      state: "session_open",
+      attempt: 2,
+      sessionId: stripe.sessions[1]?.id,
+      sessionExpiresAt: new Date((Math.floor(start / 1000) + (34 + 35) * 60) * 1000),
+    });
+  },
+);
 
 void test("a pinned create that never reached Stripe is replayed at once under the same attempt", async () => {
   const id = hmac(109);
