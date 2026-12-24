@@ -68,13 +68,16 @@ import { getOwnedTeamSubscription } from "../src/subscriptions/team";
 import { paymentKeys } from "../src/subscriptions/team-attempt";
 import {
   advancePaymentAttempt,
+  personalOrgId,
+  pinTeamExpiry,
+  releaseUnpinnedAttempt,
   reservePaymentAttempt,
 } from "../src/subscriptions/team-attempt-store";
-import { openTeamCheckout } from "../src/subscriptions/team-checkout";
+import { openTeamCheckout, TEAM_ATTEMPT_RELEASED } from "../src/subscriptions/team-checkout";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
-import { teamPricing } from "../src/subscriptions/team-pricing";
+import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
 import { SubscriptionDataError } from "../src/subscriptions/alerts";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
@@ -158,6 +161,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   // What a tried card leaves behind: the session names its subscription.
   let tried: { subscription: string; invoices: string[] } | null = null;
   const elsewhere: Array<Record<string, unknown>> = [];
+  // The customer as Stripe now holds it: a create stamps its own metadata.
+  let made: Omit<typeof customer, "metadata"> & { metadata: Record<string, string> } = customer;
   const triedPlan = () => ({ ...subscription, status: tried?.subscription });
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -198,7 +203,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       if (path === "/v1/prices/" + price.id) return Response.json(price);
       if (path === "/v1/products/" + product.id) return Response.json(product);
       if (path === "/v1/customers/search" || (path === "/v1/customers" && request.method === "GET"))
-        return Response.json({ data: [customer], has_more: false });
+        return Response.json({ data: [made], has_more: false });
       if (path === "/v1/customers") {
         // Each guest attempt has its own key. Only the first attempt's is known.
         // A signed-in buyer's customer is keyed by user, as the builder makes it.
@@ -206,11 +211,19 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         const expected = owner
           ? "egghead-pro-customer-" + createHash("sha256").update(owner).digest("hex")
           : keys.customer;
-        if (status === "open") expect(request.headers.get("idempotency-key")).toBe(expected);
+        if (owner || status === "open")
+          expect(request.headers.get("idempotency-key")).toBe(expected);
         expect(form.get("email") === customer.email).toBe(true);
-        return Response.json(customer);
+        const metadata = Object.fromEntries(
+          [...form.entries()].flatMap(([name, value]) => {
+            const field = /^metadata\[(.+)\]$/.exec(name)?.[1];
+            return field ? [[field, value]] : [];
+          }),
+        );
+        made = { ...customer, metadata };
+        return Response.json(made);
       }
-      if (path === "/v1/customers/" + customer.id) return Response.json(customer);
+      if (path === "/v1/customers/" + customer.id) return Response.json(made);
       if (path === "/v1/subscriptions")
         return Response.json({
           data: [...(tried ? [triedPlan()] : []), ...elsewhere],
@@ -235,8 +248,10 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       const lookup = "/v1/checkout/sessions/" + session.id;
       // A new attempt after the first has settled. It got through every check, so
       // stop here: only the first order is modelled.
-      if (path === "/v1/checkout/sessions" && status !== "open")
+      if (path === "/v1/checkout/sessions" && status !== "open") {
+        expect(form.get("customer")).toBe(customer.id);
         return Response.json({ error: { type: "api_error", message: "stop" } }, { status: 500 });
+      }
       if (path === "/v1/checkout/sessions") {
         const thanks = "userId" in session.metadata ? "/thanks/subscription" : "/signup/thanks";
         expect(form.get("success_url")).toBe(
@@ -294,6 +309,10 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     /** Another egghead plan at the same address, from some other checkout. */
     subscribeElsewhere: (state: string) => {
       elsewhere.push({ ...subscription, id: subscription.id + "Other", status: state });
+    },
+    /** Stripe expires that unfinished plan. A canceled plan still counts as other billing. */
+    endElsewhere: () => {
+      for (const plan of elsewhere) plan["status"] = "incomplete_expired";
     },
     /** The session times out. Stripe normally ends the subscription with it. */
     lapse: (left = { subscription: "incomplete_expired", invoices: ["void"] }) => {
@@ -375,10 +394,8 @@ async function start(
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
       ["mc-" + id, userId, customerId],
     );
-  const { stripe, calls, sessionExpands, pay, decline, lapse, subscribeElsewhere } = transport(
-    order,
-    paymentKeys(attempt),
-  );
+  const { stripe, calls, sessionExpands, pay, decline, lapse, subscribeElsewhere, endElsewhere } =
+    transport(order, paymentKeys(attempt));
   const paymentsAdapter = new MembershipStripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: key,
@@ -417,7 +434,7 @@ async function start(
       }),
     },
   });
-  fixture.product.mockResolvedValue({
+  const catalogue = {
     prices: [
       {
         id: quote.localPrice,
@@ -443,7 +460,8 @@ async function start(
         },
       },
     ],
-  });
+  };
+  fixture.product.mockResolvedValue(catalogue);
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     expect(url).toBe("https://builder.egghead.io" + MEMBER_PATH);
     return handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
@@ -499,27 +517,45 @@ async function start(
     env[priceKey] = "price_rotated";
     vi.stubEnv(priceKey, "price_rotated");
   }
-  /** The buyer submits the reviewed team form, for these seats. */
-  async function click(seats = quantity) {
+  // A guest who signs up partway is a signed-in buyer from then on.
+  let signedIn = Boolean(actor);
+  async function signUp() {
+    assert.ok(!signedIn);
+    await pool.query(
+      "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+      [userId, email],
+    );
+    await ensurePersonalOrganization({ id: userId, email });
+    signedIn = true;
+  }
+  function quoteFor(seats: number, pinnedPrice = price.id) {
     const selected = quoteTeam(
       { interval, quantity: seats },
-      { country: "US", mode: "live", pinnedPrice: price.id },
+      { country: "US", mode: "live", pinnedPrice },
     );
     assert.ok(selected);
-    if (actor) {
+    return selected;
+  }
+  /** The buyer submits the reviewed team form, for these seats. */
+  async function click(
+    seats = quantity,
+    options: { route?: "rails" | "cb_new" | "existing_cb_account"; pinned?: string } = {},
+  ) {
+    const selected = quoteFor(seats, options.pinned);
+    if (signedIn) {
       // Production sells only to an imported, verified account.
       await pool.query(
         "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
         ["rails-" + id, userId],
       );
-      fixture.route.mockResolvedValue({ kind: "existing_cb_account" });
+      fixture.route.mockResolvedValue({ kind: options.route ?? "existing_cb_account" });
       return openTeamCheckout({
         buyer: { user: { id: userId, email } },
         quote: selected,
         requestOrigin: MEMBERSHIP_ORIGIN,
       });
     }
-    fixture.route.mockResolvedValue({ kind: "cb_new" });
+    fixture.route.mockResolvedValue({ kind: options.route ?? "cb_new" });
     const link = await issueSignupCheckoutLink(db, {
       identityHmac,
       emailNormalized: email,
@@ -532,15 +568,103 @@ async function start(
       requestOrigin: MEMBERSHIP_ORIGIN,
     });
   }
+  /** Reserve these seats directly, as a request that has not reached the builder yet. */
+  async function reserve(seats: number) {
+    const next = await reservePaymentAttempt(db, {
+      buyer: signedIn
+        ? { kind: "signed", userId, organizationId: personalOrgId(userId) }
+        : {
+            kind: "guest",
+            linkToken: await (async () => {
+              const link = await issueSignupCheckoutLink(db, {
+                identityHmac,
+                emailNormalized: email,
+                now: new Date(),
+              });
+              assert.equal(link.kind, "issued");
+              return link.linkToken;
+            })(),
+          },
+      email,
+      order: { kind: "team", quote: quoteFor(seats) },
+      now: new Date(),
+    });
+    assert.equal(next.kind, "create");
+    return next.attempt;
+  }
+  /** The builder's own catalogue read fails, after web's checks and before the pin. */
+  function breakBuilderCatalogue() {
+    fixture.product.mockResolvedValueOnce(catalogue).mockResolvedValueOnce(undefined);
+  }
+  /** A day passes for the buyer's current attempt, well past the 23-hour replay window. */
+  async function ageAttempt() {
+    await pool.query(
+      "UPDATE egghead_NativeSignupIntent SET attemptStartedAt = attemptStartedAt - INTERVAL 24 HOUR WHERE identityHmac = ?",
+      [identityHmac],
+    );
+  }
+  /** The buyer has no saved customer for this merchant account. */
+  async function forgetCustomer() {
+    await pool.query(
+      "DELETE FROM egghead_MerchantCustomer WHERE userId = ? AND merchantAccountId = 'it-preview'",
+      [userId],
+    );
+  }
+  async function savedCustomers() {
+    const [rows] = await pool.query(
+      "SELECT merchantAccountId, identifier, status FROM egghead_MerchantCustomer WHERE userId = ? ORDER BY merchantAccountId",
+      [userId],
+    );
+    return z
+      .array(
+        z.object({ merchantAccountId: z.string(), identifier: z.string(), status: z.number() }),
+      )
+      .parse(rows);
+  }
+  async function intentRow() {
+    const [rows] = await pool.query(
+      "SELECT state, sessionId, sessionExpiresAt, email FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [identityHmac],
+    );
+    return z
+      .array(
+        z.object({
+          state: z.string(),
+          sessionId: z.string().nullable(),
+          sessionExpiresAt: z.unknown(),
+          email: z.string().nullable(),
+        }),
+      )
+      .parse(rows)[0];
+  }
+  async function marker() {
+    const [rows] = await pool.query(
+      "SELECT JSON_EXTRACT(fields, '$.stripeSubscriptionCheckout') AS marker FROM egghead_Organization WHERE id = ?",
+      [personalOrgId(userId)],
+    );
+    return z.array(z.object({ marker: z.unknown() })).parse(rows)[0]?.marker ?? null;
+  }
   const creates = () => calls.filter((call) => call === "POST /v1/checkout/sessions").length;
   const closes = () => calls.filter((call) => call.endsWith("/expire")).length;
   return {
     click,
+    signUp,
+    reserve,
+    breakBuilderCatalogue,
+    ageAttempt,
+    intentRow,
+    marker,
+    identityHmac,
+    email,
+    userId,
     creates,
     closes,
     decline,
     lapse,
     subscribeElsewhere,
+    endElsewhere,
+    forgetCustomer,
+    savedCustomers,
     attempt,
     order,
     actor,
@@ -818,6 +942,8 @@ for (const interval of ["monthly", "quarterly", "annual"] as const) {
   }
 }
 const CHECKOUT_URL = "https://checkout.stripe.com/c/pay/fixture";
+// "/checkout/support" is web's own answer. A builder refusal would throw.
+const support = "/checkout/support";
 for (const [guest, customer] of [
   [true, "saved"],
   [false, "saved"],
@@ -867,8 +993,6 @@ for (const [guest, customer] of [
     await expect(checkout.click()).rejects.toThrow();
     expect(checkout.creates()).toBe(2);
   });
-  // "/checkout/support" is web's own answer. A builder refusal would throw.
-  const support = "/checkout/support";
   it.each(["active", "incomplete"])(
     `a ${buyer} with another %s plan is stopped before going back, declined or not, or starting again`,
     async (plan) => {
@@ -906,6 +1030,204 @@ for (const [guest, customer] of [
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
   });
 }
+// A refusal after reserving gives the attempt back when it never reached Stripe,
+// so the buyer can come back with other seats, or a day later, once the cause clears.
+type Refusal = {
+  name: string;
+  reason: string;
+  guestOnly?: boolean;
+  refuse: (checkout: Checkout) => Promise<void>;
+  clear?: (checkout: Checkout) => Promise<void> | void;
+};
+const refusals: Refusal[] = [
+  {
+    name: "the address now routes elsewhere",
+    reason: "identity",
+    refuse: async (checkout) => {
+      expect(await checkout.click(6, { route: "rails" })).toBe(support);
+    },
+  },
+  {
+    name: "the address now has an account",
+    reason: "sign-in",
+    guestOnly: true,
+    refuse: async (checkout) => {
+      expect(await checkout.click(6, { route: "existing_cb_account" })).toBe(
+        teamSignIn({ interval: "annual", quantity: 6 }),
+      );
+    },
+    // The buyer signs in and buys as themselves.
+    clear: (checkout) => checkout.signUp(),
+  },
+  {
+    name: "the Stripe price changed since the quote",
+    reason: "price-changed",
+    refuse: async (checkout) => {
+      expect(await checkout.click(6, { pinned: "price_retired" })).toBe(
+        teamPricing({ interval: "annual", quantity: 6 }) + "&error=changed",
+      );
+    },
+  },
+  {
+    name: "another plan is still unfinished",
+    reason: "other-billing",
+    refuse: async (checkout) => {
+      checkout.subscribeElsewhere("incomplete");
+      expect(await checkout.click(6)).toBe(support);
+    },
+    clear: (checkout) => checkout.endElsewhere(),
+  },
+  {
+    name: "a check throws before the builder is asked",
+    reason: "error",
+    refuse: async (checkout) => {
+      vi.stubEnv("SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION", "bpc_unknown");
+      await expect(checkout.click(6)).rejects.toThrow();
+    },
+    clear: () => {
+      vi.stubEnv("SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION", "bpc_fixture");
+    },
+  },
+  {
+    name: "the builder refuses before pinning the session",
+    reason: "error",
+    refuse: async (checkout) => {
+      checkout.breakBuilderCatalogue();
+      await expect(checkout.click(6)).rejects.toThrow();
+    },
+  },
+];
+for (const [guest, customer] of [
+  [true, "saved"],
+  [false, "saved"],
+  [false, "new"],
+] as const) {
+  const buyer = guest
+    ? "guest"
+    : customer === "new"
+      ? "signed-in buyer with no saved customer"
+      : "signed-in buyer";
+  for (const refusal of refusals) {
+    if (refusal.guestOnly && !guest) continue;
+    for (const later of ["with other seats", "a day later with the same seats"] as const) {
+      it(`a ${buyer} refused because ${refusal.name} gets through ${later}`, async () => {
+        const checkout = await start("annual", 5, guest, customer);
+        // Close the first order, so the next click reserves a new attempt.
+        expect(await checkout.click(6)).toBe(
+          teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+        );
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          await refusal.refuse(checkout);
+          expect(await checkout.intentRow()).toMatchObject({
+            state: "pay_expired",
+            sessionId: null,
+            sessionExpiresAt: null,
+            email: null,
+          });
+          if (!guest) expect(await checkout.marker()).toBeNull();
+          expect(warn).toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, { reason: refusal.reason });
+          const logged = JSON.stringify(warn.mock.calls);
+          for (const secret of [checkout.email, checkout.userId, checkout.identityHmac])
+            expect(logged.includes(secret)).toBe(false);
+        } finally {
+          warn.mockRestore();
+        }
+        await refusal.clear?.(checkout);
+        expect(checkout.creates()).toBe(1);
+        if (later === "with other seats") await expect(checkout.click(7)).rejects.toThrow();
+        else {
+          await checkout.ageAttempt();
+          await expect(checkout.click(6)).rejects.toThrow();
+        }
+        // The new order got as far as Stripe.
+        expect(checkout.creates()).toBe(2);
+      });
+    }
+  }
+  it(`a ${buyer} whose builder request may have reached Stripe keeps the attempt`, async () => {
+    const checkout = await start("annual", 5, guest, customer);
+    expect(await checkout.click(6)).toBe(
+      teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+    );
+    // Pinned, then the create fails: Stripe may still have made the session.
+    await expect(checkout.click(6)).rejects.toThrow();
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_opening", sessionId: null });
+    expect((await checkout.intentRow())?.sessionExpiresAt).not.toBeNull();
+    expect(await checkout.click(7)).toBe(support);
+  });
+  it(`a ${buyer}'s release and a second tab's pin never both win`, async () => {
+    // Each case starts from a closed first order, so the reserve is a new attempt.
+    const ready = async () => {
+      const checkout = await start("annual", 5, guest, customer);
+      expect(await checkout.click(6)).toBe(
+        teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+      );
+      return { checkout, attempt: await checkout.reserve(7) };
+    };
+    {
+      // The other tab pinned first: nothing is released.
+      const { checkout, attempt } = await ready();
+      expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toEqual(expect.any(Number));
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(false);
+      expect((await checkout.intentRow())?.state).toBe("pay_opening");
+      if (!guest) expect(await checkout.marker()).not.toBeNull();
+    }
+    {
+      // The release came first: the other tab cannot pin, so it cannot reach Stripe.
+      const { checkout, attempt } = await ready();
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(true);
+      expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toBeNull();
+      expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    }
+    {
+      // At the same moment: exactly one of them wins.
+      const { checkout, attempt } = await ready();
+      const [released, pinned] = await Promise.all([
+        releaseUnpinnedAttempt(checkout.db, attempt),
+        pinTeamExpiry(checkout.db, attempt, undefined),
+      ]);
+      expect(released).toBe(pinned === null);
+      expect((await checkout.intentRow())?.state).toBe(released ? "pay_expired" : "pay_opening");
+      if (!guest) expect((await checkout.marker()) === null).toBe(released);
+    }
+  });
+}
+it("a signed-in buyer whose click finds no saved customer gets one, then a checkout", async () => {
+  const checkout = await start("annual", 5, false, "new");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  await checkout.forgetCustomer();
+  const made = () => checkout.calls.filter((call) => call === "POST /v1/customers").length;
+  const before = made();
+  // The builder's per-person key returns the same Stripe customer.
+  await expect(checkout.click(7)).rejects.toThrow();
+  expect(made()).toBe(before + 1);
+  expect(checkout.creates()).toBe(2);
+  expect(await checkout.savedCustomers()).toEqual([
+    { merchantAccountId: "it-preview", identifier: checkout.order.customer.id, status: 1 },
+  ]);
+});
+it("a customer saved under another merchant account is ignored, and the right one is made", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  await checkout.forgetCustomer();
+  await getEggheadMysqlPool().query(
+    "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'other-account','cus_otherAccount',1)",
+    ["mc-other-" + checkout.userId, checkout.userId],
+  );
+  expect(checkout.calls.filter((call) => call === "POST /v1/customers")).toHaveLength(0);
+  await expect(checkout.click(7)).rejects.toThrow();
+  expect(checkout.calls.filter((call) => call === "POST /v1/customers")).toHaveLength(1);
+  expect(checkout.creates()).toBe(2);
+  expect(await checkout.savedCustomers()).toEqual([
+    { merchantAccountId: "it-preview", identifier: checkout.order.customer.id, status: 1 },
+    { merchantAccountId: "other-account", identifier: "cus_otherAccount", status: 1 },
+  ]);
+});
 for (const state of ["unpaid", "parked", "failed"] as const) {
   it("sends no guest welcome for " + state + " checkout", async () => {
     await fulfill(await start("annual", 5, true), state);
