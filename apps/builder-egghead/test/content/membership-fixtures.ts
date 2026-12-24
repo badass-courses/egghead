@@ -205,7 +205,10 @@ export function fixture(interval: ProInterval = 'annual') {
 		url: 'https://billing.stripe.com/p/session/synthetic',
 	})
 	Object.assign(stripe.customers, { retrieve: readCustomer, create: createCustomer })
-	Object.assign(stripe.subscriptions, { list: plans })
+	const readPlan = vi.fn()
+	const invoices = vi.fn()
+	Object.assign(stripe.subscriptions, { list: plans, retrieve: readPlan })
+	Object.assign(stripe.invoices, { list: invoices })
 	Object.assign(stripe.prices, { retrieve: readPrice })
 	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close })
 	Object.assign(stripe.billingPortal.sessions, { create: openPortal })
@@ -238,6 +241,8 @@ export function fixture(interval: ProInterval = 'annual') {
 		readCustomer,
 		plans,
 		plan,
+		readPlan,
+		invoices,
 		provider,
 		send,
 		provision,

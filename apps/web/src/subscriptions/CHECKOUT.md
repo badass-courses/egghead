@@ -522,9 +522,25 @@ a new link.
 Once a card has been tried on a session, it is never closed for being short,
 because a payment may still be in progress. A declined card leaves a
 `subscription` on the session. The buyer gets the same page back with the time it
-has left, and can try another card. A plan or price change still tries to close
-such a session. Builder refuses, so that buyer sees the general checkout error on
-each click until the session expires.
+has left, and can try another card.
+
+A plan or price change does close such a session, if its subscription is still
+`incomplete`. A declined card or an unanswered bank prompt leaves it that way.
+Closing it makes Stripe end the subscription and void its invoice. Builder reads
+both back before it reports the session closed, and web then opens a new one. If
+the buyer paid meanwhile, the click reports already paid. Otherwise builder
+refuses, and the buyer sees the general checkout error.
+
+Two of those refusals alert, in the builder project's logs:
+
+- `signup-invoices-forbidden`: builder's Stripe key can't read invoices. Give it
+  read access to Invoices. Until then no session with a tried card can be closed
+  for a plan or price change.
+- **`signup-expired-still-payable`: act now.** The session is closed, but its
+  subscription has not ended or an invoice is not void, so the buyer may still be
+  able to pay it. The next click opens a new checkout without this check, so they
+  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and check
+  its invoices.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -841,8 +857,10 @@ canceled ones unless you ask for `status=all`.
 - Every invoice, not only the latest, must be `void` or `paid`, so nothing is left
   to pay.
 - Every `paid` invoice from this intent, meaning from its sessions or any of their
-  subscriptions, must also be refunded in full. If you can't tell whether an
-  invoice is from this intent, treat it as if it is.
+  subscriptions, must also be refunded in full: its refunds add up to the amount
+  paid, and Stripe shows each of them as `succeeded`. A `pending` refund can still
+  fail, so it doesn't count yet. If you can't tell whether an invoice is from this
+  intent, treat it as if it is.
 
 A past member's old paid invoice from something else doesn't need a refund.
 
@@ -886,7 +904,7 @@ no access.
   `open` and `uncollectible` all fail: Stripe still lets an uncollectible invoice
   be paid.
 - A `paid` invoice from this intent, or one you can't tie either way, is not
-  refunded in full.
+  refunded in full, or a refund it relies on is not `succeeded`.
 - A `complete` session has `payment_status: unpaid`. Its payment can still go
   through.
 - A `complete` session has no full refund to point to, for example because it was
