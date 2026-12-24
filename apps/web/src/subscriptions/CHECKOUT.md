@@ -820,22 +820,26 @@ One record at a time, never a batch or a script.
 
 **Read the intent, then Stripe, in that order.** Write down the intent's `state`,
 `attempt` and `sessionId` first, so an attempt that starts during the check is
-caught later. Then find every session of the intent, as above.
+caught later.
 
-A session's own status proves nothing about its invoice: a session can be
-`expired` while its subscription is still `incomplete` and its invoice can still
-be paid. So for each session that has a `subscription`, also read that
-subscription and its latest invoice, fresh from Stripe. Each session must be
-either:
+**Every session of the intent**, found as above, must be either:
 
-- `expired`, with no `subscription`; or
-- `expired`, with its subscription `incomplete_expired` or `canceled`, and that
-  invoice `void`, or `paid` and refunded in full; or
-- `complete` and paid, with its subscription `canceled`, that invoice `paid` and
-  refunded in full, and no `checkout.session.completed` delivery still retrying
-  in Stripe.
+- `expired`; or
+- `complete` and paid, with no `checkout.session.completed` delivery still
+  retrying in Stripe.
 
 A double payment has two `complete` sessions, and both must pass.
+
+**Then every subscription and invoice of every customer with the buyer's
+address**, the customers from step 1 of that search. Sessions are not enough: one
+can be `expired` while its invoice can still be paid, and a customer can have a
+subscription or invoice that no session points to. Read them fresh from Stripe,
+in every status, and follow every page to the end. Subscription lists leave out
+canceled ones unless you ask for `status=all`.
+
+- Every subscription must be `incomplete_expired` or `canceled`.
+- Every invoice, not only the latest, must be `void`, or `paid` and refunded in
+  full.
 
 **Get approval.** Piston or Yolk approves this one record, with those values.
 Whoever did the Stripe check can't be the one who approves it.
@@ -860,20 +864,22 @@ Whoever did the Stripe check can't be the one who approves it.
 5. Commit only if exactly one intent was deleted. Otherwise roll back and start
    again from the first check, with a new approval.
 
-This is safe because no session, subscription or invoice of the intent can be paid
-any more, and a new session needs a new `attempt`. A delivery that arrives first changes `state`. One that
-arrives after is held for buyer review and gives no access.
+This is safe because none of the buyer's sessions, subscriptions or invoices can be
+paid any more, and a new session needs a new `attempt`. A delivery that arrives
+first changes `state`. One that arrives after is held for buyer review and gives
+no access.
 
 **Not eligible.** Leave the row for retention if any of these is true:
 
 - `sessionExpiresAt` is `NULL` or not yet five minutes past. A session could still
   appear.
-- A session is still `open`, or Stripe's list is incomplete.
-- Any session's subscription is anything but `incomplete_expired` or `canceled`,
-  even if the session is `expired`.
-- Any latest invoice is anything but `void`, or `paid` and refunded in full.
-  `draft`, `open` and `uncollectible` all fail: Stripe still lets an uncollectible
-  invoice be paid.
+- A session is still `open`, or any of Stripe's lists is incomplete.
+- Any subscription of any of those customers is anything but `incomplete_expired`
+  or `canceled`. An `incomplete` one is not eligible yet: Stripe should end it
+  about 23 hours after it was created. Then start again from the first check.
+- Any invoice of any of those customers is anything but `void`, or `paid` and
+  refunded in full. `draft`, `open` and `uncollectible` all fail: Stripe still lets
+  an uncollectible invoice be paid.
 - A `complete` session has `payment_status: unpaid`. Its payment can still go
   through.
 - A `complete` session has no full refund to point to, for example because it was
@@ -888,8 +894,8 @@ Never set the row back to `started` instead: the next lookup can find the old
 payment again.
 
 **Keep a receipt with no email address:** intent id, state, attempt, every session
-id, each refund id, each subscription's and latest invoice's status, who approved
-it and when.
+id, each refund id, the id and status of every subscription and invoice checked,
+who approved it and when.
 
 **Tell the buyer** once it is done, with the link to buy.
 
