@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -26,14 +26,39 @@ const withCount = (length: number) => ({
   routes: Array.from({ length }, () => ({ src: "/a" })),
 });
 
-/** Runs the check as the build does, against a config of its own. */
-function runCheck(config: unknown) {
+const webDir = fileURLToPath(new URL("../../", import.meta.url));
+const tsx = import.meta.resolve("tsx");
+
+/** Runs the check as the build does: no arguments, from a folder that holds the
+ * build output. `config` is what Next wrote there, if anything. */
+function runCheck({
+  config,
+  env = {},
+  symlinked = false,
+}: {
+  config?: unknown;
+  env?: Record<string, string>;
+  symlinked?: boolean;
+}) {
   const dir = mkdtempSync(join(tmpdir(), "vercel-routes-"));
   try {
-    const file = join(dir, "config.json");
-    writeFileSync(file, JSON.stringify(config));
-    const script = fileURLToPath(new URL("../../scripts/check-vercel-routes.ts", import.meta.url));
-    return spawnSync(process.execPath, ["--import", "tsx", script, file], { encoding: "utf8" });
+    if (config !== undefined) {
+      mkdirSync(join(dir, ".next/output"), { recursive: true });
+      writeFileSync(join(dir, ".next/output/config.json"), JSON.stringify(config));
+    }
+    if (symlinked) symlinkSync(webDir, join(dir, "web"));
+    const script = join(symlinked ? join(dir, "web") : webDir, "scripts/check-vercel-routes.ts");
+    const {
+      NEXT_ADAPTER_PATH: _adapter,
+      TSX_TSCONFIG_PATH: _tsconfig,
+      VERCEL: _vercel,
+      ...rest
+    } = process.env;
+    return spawnSync(process.execPath, ["--import", tsx, script], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...rest, ...env },
+    });
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -102,12 +127,37 @@ void describe("Vercel route limits", () => {
   });
 
   void test("a warning lets the build through and an error stops it", () => {
-    const near = runCheck(withValue(4_096));
+    const near = runCheck({ config: withValue(4_096) });
     assert.equal(near.status, 0);
     assert.match(near.stderr, /^WARNING: Vercel route check.*\nRoute 0 to /);
     assert.match(near.stdout, /passed with a warning/);
-    const over = runCheck(withValue(4_097));
+    const over = runCheck({ config: withValue(4_097) });
     assert.equal(over.status, 1);
     assert.match(over.stderr, /^Vercel route check failed.*\nRoute 0 to /);
+  });
+
+  void test("a symlinked checkout still runs the check", () => {
+    const over = runCheck({ config: withValue(4_097), symlinked: true });
+    assert.equal(over.status, 1);
+    assert.match(over.stderr, /^Vercel route check failed/);
+  });
+
+  void test("a local build writes no route config, so the check is skipped", () => {
+    const local = runCheck({});
+    assert.equal(local.status, 0);
+    assert.equal(local.stderr, "");
+    assert.match(local.stdout, /^Vercel route check skipped: .*\.next\/output\/config\.json/);
+  });
+
+  void test("a missing route config fails when Next built through Vercel's adapter", () => {
+    const missing = runCheck({ env: { NEXT_ADAPTER_PATH: "/adapter/index.js", VERCEL: "1" } });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /^Vercel route check failed: .*\.next\/output\/config\.json/);
+  });
+
+  void test("a Vercel build without the adapter passes, and says nothing was checked", () => {
+    const old = runCheck({ env: { VERCEL: "1" } });
+    assert.equal(old.status, 0);
+    assert.match(old.stderr, /^WARNING: Vercel route check did not run/);
   });
 });
