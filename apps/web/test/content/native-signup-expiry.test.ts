@@ -478,6 +478,24 @@ it.each([true, false])(
   },
 );
 
+it("a recorded session about to close is closed through the builder first; if that fails nothing is created", async () => {
+  const { ports, store } = setup(true);
+  const reuse = { ...claimed, step: { kind: "reuse", sessionId: "cs_test_1" } } as const;
+  io.retrieve.mockResolvedValue(live(NOW + 600));
+  expect((await openSignupSession(reuse, order, ports)).kind).toBe("opened");
+  expect(io.close).not.toHaveBeenCalled();
+  io.retrieve.mockResolvedValue(live(NOW + 599));
+  io.close.mockRejectedValueOnce(new Error("Membership payments are unavailable"));
+  await expect(openSignupSession(reuse, order, ports)).rejects.toThrow("unavailable");
+  expect(io.close).toHaveBeenCalledExactlyOnceWith({
+    action: "signup-expire",
+    signupIntentId: intentId,
+    sessionId: "cs_test_1",
+  });
+  expect(store.begin).not.toHaveBeenCalled();
+  expect(io.open).not.toHaveBeenCalled();
+});
+
 it("a click that lost its attempt pins and sends nothing", async () => {
   const { ports, store } = setup(true);
   store.reserveExpiry.mockResolvedValue(false);

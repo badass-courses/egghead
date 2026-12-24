@@ -188,6 +188,10 @@ export const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
  * behind Stripe's. They are also how long a lost create can be replayed.
  */
 export const SIGNUP_SESSION_SECONDS = MIN_STRIPE_SESSION_SECONDS + 5 * 60;
+/** A buyer sent to a session needs time to pay there, and their link is spent.
+ * One about to close is replaced instead.
+ */
+const MIN_REUSE_SECONDS = 10 * 60;
 /** Clock skew plus a create already on its way, past the last moment Stripe accepts one. */
 const CREATE_SETTLE_SECONDS = 60;
 
@@ -200,7 +204,9 @@ const CREATE_SETTLE_SECONDS = 60;
  * - paid: already paid;
  * - expired: a new attempt;
  * - open for another CB price or Stripe Price: closed, then a new attempt
- *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2);
+ *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2), and one
+ *   that fails throws: never a second session beside one that may be open;
+ * - open with under ten minutes left: the same as another price;
  * - open for this price: used.
  * Steps:
  * - `open`: check billing, reserve the expiry, pin the order (p2), create,
@@ -239,9 +245,9 @@ export async function openSignupSession(
     | { readonly kind: "replace" }
     | SignupCheckoutOpen;
   /** Stripe's current view of a session this click reached. `own` is false
-   * for another click's recorded session: a price mismatch then waits instead
-   * of closing that click's checkout. `reserved` is the expiry its create
-   * carried, if this click knows it.
+   * for another click's recorded session: that click's checkout is never closed
+   * from here, so a price mismatch waits and a short one is used. `reserved` is
+   * the expiry its create carried, if this click knows it.
    */
   const check = async (id: string, own = true, reserved?: number): Promise<Check> => {
     const session = await ports.retrieve(id);
@@ -269,12 +275,13 @@ export async function openSignupSession(
         (await ports.expire(session.id)) === "complete" ? "already-paid" : "checkout-closed",
       );
     }
-    if (
+    const otherPrice =
       session.discountKey !== order.discountKey ||
       session.metadataPriceId !== order.priceId ||
-      session.metadataStripePriceId !== order.stripePriceId
-    ) {
-      if (!own) return refused("checkout-pending");
+      session.metadataStripePriceId !== order.stripePriceId;
+    if (otherPrice && !own) return refused("checkout-pending");
+    const closing = session.expiresAt < Date.now() / 1000 + MIN_REUSE_SECONDS;
+    if (otherPrice || (closing && own)) {
       if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }

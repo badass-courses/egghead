@@ -499,6 +499,13 @@ session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
 
+A link is spent by its click, so it never sends a buyer to a session with under
+ten minutes left. The click closes that session and opens a new one with a full
+35 minutes. If the buyer had it open in another tab, that tab stops working. If
+the close fails, no second session is made: the click alerts
+`signup-checkout-failed`, and the buyer sees the general checkout error and needs
+a new link.
+
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
 no recorded session still payable at the old Price:
@@ -804,6 +811,7 @@ either:
 A double payment has two `complete` sessions, and both must pass.
 
 **Get approval.** Piston or Yolk approves this one record, with those values.
+Whoever did the Stripe check can't be the one who approves it.
 
 **Lockjaw deletes it in one transaction:**
 

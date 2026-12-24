@@ -530,7 +530,7 @@ function stripeWorld(
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
-      expiresAt: 1_800_000_000,
+      expiresAt: Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS,
       livemode: false,
       ...patch,
     });
@@ -614,6 +614,10 @@ function stripeWorld(
       if (session?.status === "complete") {
         log.push(`expire-found-paid:${id}`);
         return "complete";
+      }
+      if (session?.status === "expired") {
+        log.push(`expire-found-expired:${id}`);
+        return "expired";
       }
       assert.equal(session?.status, "open", "only an open session is expired");
       if (session) sessions.set(id, { ...session, status: "expired" });
@@ -1225,6 +1229,141 @@ void test("reuse step: paid is already paid; expired opens a new attempt, or wai
     "refused:checkout-pending",
   );
   assert.equal(expired.payable().length, 1);
+});
+
+/** Attempt 2's recorded session, open with `left` seconds to go at T0. */
+const recordedWith = (t: TestContext, left: number) => {
+  t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_old",
+  });
+  world.add({ id: "cs_test_old", expiresAt: T0 / 1000 + left });
+  return world;
+};
+const REPLACED = [
+  "expire:cs_test_old",
+  "begin:3",
+  "create:3:egghead-pro-monthly",
+  "record:cs_test_1",
+];
+
+for (const [name, left, reused] of [
+  ["exactly ten minutes left", 600, true],
+  ["a second under ten minutes left", 599, false],
+  ["one second left", 1, false],
+  // Made before 35-minute sessions, with plenty of its 24 hours to go.
+  ["20 hours left", 20 * 3600, true],
+] as const)
+  void test(`reuse window: ${name} is ${reused ? "reused" : "closed, then replaced by a full 35 minutes"}`, async (t) => {
+    const world = recordedWith(t, left);
+    const result = await openSignupSession(world.claim(), MONTHLY, world.ports());
+    assert.equal(outcome(result), reused ? "opened:cs_test_old" : "opened:cs_test_1");
+    assert.deepEqual(world.log, reused ? [] : REPLACED);
+    assert.equal(world.intent.attempt, reused ? 2 : 3);
+    assert.equal(
+      world.payable()[0]?.expiresAt,
+      T0 / 1000 + (reused ? left : SIGNUP_SESSION_SECONDS),
+    );
+    assert.equal(world.payable().length, 1);
+  });
+
+for (const [left, result, log] of [
+  [600, "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  [
+    599,
+    "opened:cs_test_2",
+    [
+      "lookup:cs_test_1",
+      "expire:cs_test_1",
+      "begin:3",
+      "create:3:egghead-pro-monthly",
+      "record:cs_test_2",
+    ],
+  ],
+] as const)
+  void test(`reuse window: a session found again after a lost reply, ${left} s left`, async (t) => {
+    const click = await clickAfter(t, SIGNUP_SESSION_SECONDS - left, "open");
+    assert.equal(click.result, result);
+    assert.deepEqual(click.world.log, log);
+    assert.equal(click.world.payable().length, 1);
+  });
+
+void test("reuse window: a buyer who pays as the session is closed is already paid; nothing is created", async (t) => {
+  const world = recordedWith(t, 120);
+  const before = { ...world.intent };
+  const paysNow = (id: string) => world.add({ id, status: "complete" });
+  assert.equal(
+    outcome(
+      await openSignupSession(world.claim(), MONTHLY, world.ports({ beforeExpire: paysNow })),
+    ),
+    "refused:already-paid",
+  );
+  assert.deepEqual(world.log, ["expire-found-paid:cs_test_old"]);
+  assert.deepEqual(world.intent, before);
+  assert.equal(world.sessions.size, 1);
+});
+
+for (const closed of [false, true])
+  void test(`reuse window: a close that fails, though Stripe ${closed ? "did close it" : "never got it"}, creates nothing; the next click replaces it`, async (t) => {
+    const world = recordedWith(t, 120);
+    const before = { ...world.intent };
+    const ports = world.ports();
+    const failing: SignupSessionPorts = {
+      ...ports,
+      expire: async (id) => {
+        if (closed) await ports.expire(id);
+        throw new Error("Stripe is unavailable");
+      },
+    };
+    await assert.rejects(openSignupSession(world.claim(), MONTHLY, failing), /unavailable/);
+    assert.deepEqual(world.intent, before);
+    assert.equal(world.sessions.size, 1);
+    assert.equal(
+      outcome(await openSignupSession(world.claim(), MONTHLY, ports)),
+      "opened:cs_test_1",
+    );
+    assert.deepEqual(world.log, REPLACED);
+    assert.equal(world.payable().length, 1);
+  });
+
+void test("reuse window: two clicks at once close it, one opens the replacement and the other waits", async (t) => {
+  const world = recordedWith(t, 120);
+  const claims = [world.claim(), world.claim()];
+  const results = await Promise.all(
+    claims.map((claimed) => openSignupSession(claimed, MONTHLY, world.ports())),
+  );
+  assert.deepEqual(results.map(outcome).toSorted(), [
+    "opened:cs_test_1",
+    "refused:checkout-pending",
+  ]);
+  // Both saw it open. The second close finds it closed and begins nothing.
+  assert.deepEqual(world.log, [
+    "expire:cs_test_old",
+    "expire-found-expired:cs_test_old",
+    ...REPLACED.slice(1),
+  ]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("reuse window: a session another click has just recorded is used, never closed from here", async (t) => {
+  t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld({ attempt: 4, state: "opening", order: null, sessionId: null });
+  world.add({ id: "cs_test_recorded", expiresAt: T0 / 1000 + 120 });
+  const claimed = { ...CLAIMED, attempt: 4, step: { kind: "open" } } as const;
+  const ports = world.ports({
+    beforeCreate: async () => {
+      world.intent.state = "session_open";
+      world.intent.sessionId = "cs_test_recorded";
+    },
+  });
+  assert.equal(
+    outcome(await openSignupSession(claimed, MONTHLY, ports)),
+    "opened:cs_test_recorded",
+  );
+  assert.deepEqual(world.log, ["create:4:egghead-pro-monthly", "expire:cs_test_1"]);
 });
 
 void test("a session in the other Stripe mode is never used", async () => {
