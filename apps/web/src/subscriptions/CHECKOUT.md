@@ -532,7 +532,9 @@ intent still looks open.
 - **The reason is `retries-exhausted`:** the delivery arrived and its run
   failed. Fix what failed it, then rerun the run from the Inngest dashboard. A
   resend from Stripe within 24 hours of the first delivery does nothing, because
-  Inngest ignores the repeated event for that long.
+  Inngest ignores the repeated event for that long. Nobody has yet tested
+  whether a rerun gets past that, so if no new run starts, wait until 24 hours
+  after the first delivery and resend.
 - **Neither:** go on to the Checkout session, below.
 
 Where each hold code goes:
