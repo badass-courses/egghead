@@ -1356,6 +1356,31 @@ await mapInOrder(
     }),
 );
 
+await test("never paid: the first card is declined quietly, then a payment with no row waits and alerts", async () => {
+  const deliver = async (type: string, status: SubscriptionSnapshot["status"]) => {
+    const h = handedOverHarness({ ownsAt: () => true, status });
+    const { result, lines } = await capturedErrors(() =>
+      handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+    );
+    return { reason: "reason" in result && result.reason, lines, waits: h.waits.length };
+  };
+  const ids = '{"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"';
+  assert.deepEqual(await deliver("customer.subscription.created", "incomplete"), {
+    reason: "never-paid-subscription",
+    lines: [`[egghead-subscriptions] receipt=never-paid-subscription ${ids}}`],
+    waits: 0,
+  });
+  // The buyer's next card works. Someone has now paid and has no access.
+  assert.deepEqual(await deliver("invoice.paid", "active"), {
+    reason: "no-local-subscription",
+    lines: [
+      `[egghead-subscriptions] receipt=no-local-subscription ${ids},"signal":"invoice.paid"}`,
+      `[egghead-subscriptions] alert=handed-over-row-wait-exhausted ${ids}}`,
+    ],
+    waits: MAX_HANDED_OVER_ROW_WAITS,
+  });
+});
+
 await test("never paid: a paid team checkout with no row still retries inside its window", async () => {
   const h = handedOverHarness({ ownsAt: () => true, status: "active", checkoutCreatedAt: 100 });
   await assert.rejects(
