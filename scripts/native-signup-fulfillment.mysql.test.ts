@@ -301,7 +301,7 @@ void test("a session paid while its release is in flight stays fulfilled; a paid
     await fulfil(racing);
     return "expired";
   });
-  assert.deepEqual(paid, { released: 0, unread: 0 });
+  assert.deepEqual([paid.released, paid.moved, paid.failed], [0, 1, 0]);
   const fulfilled = await state(racing);
   assert.equal(fulfilled?.["state"], "fulfilled");
   assert.equal(fulfilled?.["sessionId"], racing.sessionId);
@@ -311,7 +311,7 @@ void test("a session paid while its release is in flight stays fulfilled; a paid
   const kept = await store.releaseExpiredSignupSessions(writer, later, async (sessionId) =>
     sessionId === late.sessionId ? "complete" : null,
   );
-  assert.equal(kept.released, 0);
+  assert.deepEqual([kept.released, kept.paid], [0, 1]);
   assert.equal((await state(late))?.["state"], "session_open");
   await fulfil(late);
   assert.equal((await state(late))?.["state"], "fulfilled");
@@ -2079,6 +2079,7 @@ for (const [selection, duration, credit, swap] of [
         url: "https://checkout.stripe.com/synthetic",
         expires_at: session.created + 3600,
       };
+      const began = Math.floor(Date.now() / 1000);
       let creates = 0;
       Object.assign(stripe.checkout.sessions, {
         create: async (body: ReturnType<typeof hostedSignupCheckout>) => {
@@ -2088,9 +2089,9 @@ for (const [selection, duration, credit, swap] of [
           assert.deepEqual(body.metadata, metadata);
           assert.deepEqual(body.subscription_data.metadata, metadata);
           assert.ok(body.expires_at);
-          // Short, whatever the offer's own end date, and never under Stripe's minimum.
-          const minutes = (body.expires_at - Date.now() / 1000) / 60;
-          assert.ok(minutes > 30 && minutes <= 31, `${minutes} minutes`);
+          // 31 minutes from the click, whatever the offer's own end date.
+          const clicked = body.expires_at - 31 * 60;
+          assert.ok(clicked >= began && clicked <= Date.now() / 1000, `clicked at ${clicked}`);
           open.expires_at = body.expires_at;
           if (lost) throw new Error("Stripe response lost");
           return open;
@@ -2209,6 +2210,8 @@ for (const [selection, duration, credit, swap] of [
             assert.equal(options.idempotencyKey, `egghead-signup-checkout:${claimed.intentId}:2`);
             assert.equal(body.discounts, undefined);
             assert.equal(body.metadata.egghead_discount, undefined);
+            assert.ok(body.expires_at);
+            fresh.expires_at = body.expires_at;
             replacements++;
             return fresh;
           },

@@ -30,7 +30,6 @@ import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
   openSignupSession,
-  SIGNUP_SESSION_SECONDS,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
@@ -182,10 +181,8 @@ export async function expireLocalSignupSession(stripe: SessionCloser, sessionId:
 /** The intent's attempt rows, on the membership writer. */
 export type SignupAttemptStore = Pick<
   SignupSessionPorts,
-  "begin" | "pin" | "record" | "current"
-> & {
-  reserveExpiry: (owner: ClaimedSignupCheckout, deadline: number) => Promise<boolean>;
-};
+  "begin" | "reserveExpiry" | "pin" | "record" | "current"
+>;
 
 export function runtimeSignupAttemptStore(): SignupAttemptStore {
   const database = getMembershipDatabase();
@@ -258,9 +255,9 @@ export function signupSessionPorts(
       if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
       return matches[0]?.id ?? null;
     },
-    create: async (owner, order) => {
-      // Everything here comes from the pinned order or is fixed, so a replay
-      // sends the same request under the same idempotency key.
+    create: async (owner, order, expiresAt) => {
+      // Everything here comes from the pinned order and reserved expiry or is
+      // fixed, so a replay sends the same request under the same idempotency key.
       // A full-price replay must omit the new click's discount entirely.
       const offer = order.discountKey ? terms : undefined;
       if (
@@ -270,12 +267,9 @@ export function signupSessionPorts(
           order.discountKey !== discountKey(offer))
       )
         throw new FixedMessageError("Invalid signup order");
-      const reserved = owner.step.kind === "recover" ? owner.step.deadline : undefined;
-      const expiresAt = reserved ?? Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS;
-      if (!reserved && !(await store.reserveExpiry(owner, expiresAt))) return null;
       const body = {
-        attempt: owner.attempt,
-        expiresAt,
+        // Creates from before full price reserved an expiry carried neither.
+        ...(expiresAt ? { attempt: owner.attempt, expiresAt } : {}),
         ...(offer ? { discount: { coupon: offer.coupon, snapshot: JSON.stringify(offer) } } : {}),
         productId: PRO_PRODUCT,
         priceId: order.priceId,

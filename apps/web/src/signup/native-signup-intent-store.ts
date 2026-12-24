@@ -880,25 +880,69 @@ export async function sweepNativeSignupIntents(
 
 /** Stripe reads in flight at once. */
 const RELEASE_PAGE = 10;
+/** A run stops here; the next day's run continues. */
+export const RELEASE_MAX_ROWS = 500;
+/** A session just past its expiry can still read open, or be paid with its
+ * delivery on the way. Neither is worth an alert yet.
+ */
+export const RELEASE_SETTLE_MS = 5 * 60 * 1000;
 
+/** Stripe's status for a recorded session. `missing`: Stripe has no such
+ * session. Null: another session, or the other mode.
+ */
+export type RecordedSessionStatus = "open" | "complete" | "expired" | "missing" | null;
+
+/** How many intents ended each way. Only `released` ones changed. */
 export type SignupSessionRelease = {
   readonly released: number;
-  /** Sessions Stripe could not be read for; the next run tries them again. */
+  /** A click or a delivery changed the intent since its session was read. */
+  readonly moved: number;
+  /** Paid at Stripe, never delivered here. */
+  readonly paid: number;
+  /** Still payable past the expiry we recorded. */
+  readonly open: number;
+  readonly mismatched: number;
+  readonly missing: number;
+  /** Stripe could not be read. */
   readonly unread: number;
+  /** The release write failed. */
+  readonly failed: number;
+  /** The run stopped at RELEASE_MAX_ROWS, so there may be more. */
+  readonly capped: boolean;
 };
+type ReleaseOutcome = Exclude<keyof SignupSessionRelease, "capped">;
 
 /**
  * Abandoned checkouts, run by the scheduled native-signup-retention function.
  * An intent past its recorded session expiry goes back to `started`, the state
  * a new link opens from, but only when Stripe itself says that session expired.
- * A completed one is left for its delivery, however late.
+ * A completed one is left for its delivery, however late, and counted. One
+ * intent's failure never stops the rest. `identityHmac` is the primary key, so
+ * it alone pages without skipping a row.
  */
 export async function releaseExpiredSignupSessions(
   database: Database,
   now: Date,
-  readStatus: (sessionId: string) => Promise<string | null>,
+  readStatus: (sessionId: string) => Promise<RecordedSessionStatus>,
 ): Promise<SignupSessionRelease> {
-  const page = async (after: string): Promise<SignupSessionRelease> => {
+  const settled = new Date(now.getTime() - RELEASE_SETTLE_MS);
+  const outcomes: ReleaseOutcome[] = [];
+  const settle = async (
+    sessionId: string | null,
+    attempt: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt">,
+  ): Promise<ReleaseOutcome> => {
+    if (sessionId === null) return "mismatched";
+    const status = await readStatus(sessionId).catch(() => "unread" as const);
+    if (status === null) return "mismatched";
+    if (status === "complete") return "paid";
+    if (status !== "expired") return status;
+    return releaseSignupSession(database, { ...attempt, sessionId }, now).then(
+      (released) => (released ? "released" : "moved"),
+      () => "failed",
+    );
+  };
+  /** True when the run stopped at its cap. */
+  const page = async (after: string): Promise<boolean> => {
     const rows = await database
       .select({
         identityHmac: nativeSignupIntents.identityHmac,
@@ -910,33 +954,32 @@ export async function releaseExpiredSignupSessions(
       .where(
         and(
           eq(nativeSignupIntents.state, "session_open"),
-          lt(nativeSignupIntents.sessionExpiresAt, now),
+          lt(nativeSignupIntents.sessionExpiresAt, settled),
           gt(nativeSignupIntents.identityHmac, after),
         ),
       )
       .orderBy(asc(nativeSignupIntents.identityHmac))
       .limit(RELEASE_PAGE);
-    const results = await Promise.all(
-      rows.map(async ({ sessionId, ...attempt }) => {
-        if (sessionId === null) return "kept";
-        const status = await readStatus(sessionId).catch(() => "unread");
-        if (status !== "expired") return status;
-        return (await releaseSignupSession(database, { ...attempt, sessionId }, now))
-          ? "released"
-          : "kept";
-      }),
+    outcomes.push(
+      ...(await Promise.all(rows.map(({ sessionId, ...attempt }) => settle(sessionId, attempt)))),
     );
     const last = rows.at(-1);
-    const rest =
-      last && rows.length === RELEASE_PAGE
-        ? await page(last.identityHmac)
-        : { released: 0, unread: 0 };
-    return {
-      released: rest.released + results.filter((result) => result === "released").length,
-      unread: rest.unread + results.filter((result) => result === "unread").length,
-    };
+    if (!last || rows.length < RELEASE_PAGE) return false;
+    return outcomes.length >= RELEASE_MAX_ROWS || page(last.identityHmac);
   };
-  return page("");
+  const capped = await page("");
+  const count = (outcome: ReleaseOutcome) => outcomes.filter((each) => each === outcome).length;
+  return {
+    released: count("released"),
+    moved: count("moved"),
+    paid: count("paid"),
+    open: count("open"),
+    mismatched: count("mismatched"),
+    missing: count("missing"),
+    unread: count("unread"),
+    failed: count("failed"),
+    capped,
+  };
 }
 
 /** Under the intent lock, and only while this exact session is still the

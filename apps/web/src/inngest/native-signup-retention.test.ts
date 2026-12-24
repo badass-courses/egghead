@@ -1,17 +1,22 @@
 import { afterEach, expect, it, vi } from "vitest";
-const io = vi.hoisted(() => ({ create: vi.fn() }));
+const io = vi.hoisted(() => ({
+  create: vi.fn(),
+  retrieve: vi.fn(),
+  services: vi.fn((): object | null => null),
+}));
 vi.mock("./client", () => ({ inngest: { createFunction: io.create } }));
 vi.mock("../subscriptions/database", () => ({
   getMembershipDatabase: () => "writer",
   getMembershipSqlClient: () => "sql",
 }));
-vi.mock("../subscriptions/catalog", () => ({ getMembershipServices: () => null }));
+vi.mock("../subscriptions/catalog", () => ({ getMembershipServices: io.services }));
 import {
   alertNativeSignupRetentionFailure,
   NATIVE_SIGNUP_RETENTION_CRON,
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
   runSignupSessionRelease,
+  runtimeSessionStatus,
 } from "./native-signup-retention";
 import { FixedMessageError } from "../subscriptions/alerts";
 
@@ -78,10 +83,22 @@ it("touches nothing where membership writes are blocked or the intent table is a
   expect(sweep).not.toHaveBeenCalled();
 });
 
-const status = async () => "expired";
-it("releases expired sessions on the writer; one Stripe cannot read warns by count alone", async () => {
+const status = async () => "expired" as const;
+const quiet = {
+  released: 2,
+  moved: 1,
+  paid: 0,
+  open: 0,
+  mismatched: 0,
+  missing: 0,
+  unread: 0,
+  failed: 0,
+  capped: false,
+};
+it("releases expired sessions on the writer and logs every count; what it could not settle alerts", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
-  const release = vi.fn(async () => ({ released: 2, unread: 1 }));
+  const receipt = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const release = vi.fn(async () => quiet);
   const deps = {
     writesAllowed: () => true,
     ready: async () => true,
@@ -89,15 +106,37 @@ it("releases expired sessions on the writer; one Stripe cannot read warns by cou
     release,
     now: () => NOW,
   };
-  await expect(runSignupSessionRelease(deps)).resolves.toEqual({
-    kind: "released",
-    released: 2,
-    unread: 1,
-  });
+  await expect(runSignupSessionRelease(deps)).resolves.toEqual({ kind: "released", ...quiet });
   expect(release).toHaveBeenCalledExactlyOnceWith("writer", NOW, status);
-  expect(log.mock.calls).toEqual([
-    ['[egghead-subscriptions] alert=native-signup.sessions.unread {"unread":1}'],
-  ]);
+  expect(log).not.toHaveBeenCalled();
+  expect(receipt).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining(JSON.stringify({ ...quiet, capped: 0 })),
+  );
+  const troubled = {
+    ...quiet,
+    paid: 3,
+    open: 4,
+    mismatched: 5,
+    missing: 6,
+    unread: 7,
+    failed: 8,
+    capped: true,
+  };
+  release.mockResolvedValueOnce(troubled);
+  await runSignupSessionRelease(deps);
+  expect(log.mock.calls).toEqual(
+    [
+      'paid-undelivered {"paid":3}',
+      'mismatch {"open":4,"mismatched":5}',
+      'missing {"missing":6}',
+      'unread {"unread":7}',
+      'release-failed {"failed":8}',
+    ].map((line) => [`[egghead-subscriptions] alert=native-signup.sessions.${line}`]),
+  );
+  expect(receipt).toHaveBeenLastCalledWith(
+    expect.stringContaining(JSON.stringify({ ...troubled, capped: 1 })),
+  );
+  release.mockClear();
   const skipped = async (patch: Partial<typeof deps>, reason: string) =>
     expect(runSignupSessionRelease({ ...deps, ...patch })).resolves.toEqual({
       kind: "skipped",
@@ -109,7 +148,31 @@ it("releases expired sessions on the writer; one Stripe cannot read warns by cou
     kind: "skipped",
     reason: "no-stripe",
   });
-  expect(release).toHaveBeenCalledTimes(1);
+  expect(release).not.toHaveBeenCalled();
+});
+
+it("reads one session's status, null for another session or mode, missing when Stripe has none", async () => {
+  expect(runtimeSessionStatus()).toBeNull();
+  io.services.mockReturnValueOnce({
+    payments: { stripe: { checkout: { sessions: { retrieve: io.retrieve } } } },
+    configuration: { live: true },
+  });
+  const read = runtimeSessionStatus();
+  if (!read) throw new Error("Missing Stripe");
+  const session = { id: "cs_live_1", livemode: true, status: "complete" };
+  io.retrieve.mockResolvedValueOnce(session);
+  await expect(read("cs_live_1")).resolves.toBe("complete");
+  io.retrieve.mockResolvedValueOnce({ ...session, id: "cs_live_2" });
+  await expect(read("cs_live_1")).resolves.toBeNull();
+  io.retrieve.mockResolvedValueOnce({ ...session, livemode: false });
+  await expect(read("cs_live_1")).resolves.toBeNull();
+  io.retrieve.mockRejectedValueOnce(
+    Object.assign(new Error("No such session"), { code: "resource_missing" }),
+  );
+  await expect(read("cs_live_1")).resolves.toBe("missing");
+  // Anything else is thrown, which the release counts as unread.
+  io.retrieve.mockRejectedValueOnce(new Error("Stripe is unavailable"));
+  await expect(read("cs_live_1")).rejects.toThrow("Stripe is unavailable");
 });
 
 it("logs fixed messages on retries exhausted while stripping plain Error text", () => {

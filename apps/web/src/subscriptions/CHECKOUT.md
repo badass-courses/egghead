@@ -440,9 +440,20 @@ end date.
 
 Before every create, web reserves that expiry on the attempt, and a replay
 sends the same one. Replays stop once Stripe would refuse the expiry as too
-near, about a minute later. From then on a click looks up the attempt's session
-at Stripe and reuses it. If there is none, it opens a new attempt, about two
-minutes after the lost create.
+near, 60 seconds later. From then on a click looks up the attempt's session
+at Stripe and reuses it. If there is none, it opens a new attempt from 120
+seconds after the lost create. A full-price attempt pinned before this shipped
+has no reserved expiry: a click replays it under its own key as it was first
+sent, so it can still get one 24-hour session.
+
+That recovery is safe only if the session really has the reserved expiry, so
+web compares them. On a difference it alerts `signup-session-expiry-mismatch`,
+closes the session, records nothing and refuses the click. An alert here means
+the builder is not sending `expires_at`: check its deployed version. **Builder
+must be live first.** A builder from before this change accepts the field and
+drops it, so new web in front of it refuses every new full-price signup
+checkout. Discounted ones still work. To roll back, revert web first, then
+builder.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -647,13 +658,32 @@ A new start at the address of a fulfilled intent begins a new intent. It keeps
 no link to the old account, so erasing that account later leaves the new
 guest's checkout alone.
 
-The same run then reads Stripe for each `session_open` intent past its recorded
-session expiry. If Stripe says the session expired, the intent goes back to
-`started`, so an abandoned checkout can read `session_open` for up to a day. A
-paid session is left for its delivery. This is a read because the live endpoint
-does not subscribe to `checkout.session.expired`. A session Stripe cannot read
-raises `native-signup.sessions.unread` with a count, and the next run retries
-it. Each run logs a `native-signup-session-release` receipt.
+The same run then reads Stripe for each `session_open` intent more than five
+minutes past its recorded session expiry. If Stripe says the session expired,
+the intent goes back to `started`, so an abandoned checkout can read
+`session_open` for up to a day. This is a read because the live endpoint does
+not subscribe to `checkout.session.expired`. Nothing else is changed, only
+counted. Alerts carry counts alone:
+
+- `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
+  arrived. A buyer paid and has no access. Find the failed webhook delivery in
+  Stripe and resend it.
+- `native-signup.sessions.mismatch`: a session is still open past the expiry we
+  recorded (`open`), or the recorded id is another session or the other Stripe
+  mode (`mismatched`).
+- `native-signup.sessions.missing`: Stripe has no such session.
+- `native-signup.sessions.unread`: Stripe could not be read.
+- `native-signup.sessions.release-failed`: the database write failed.
+
+The next run looks at each of those rows again, so an unsettled one alerts
+daily until retention deletes it. A run stops at 500 rows and the next one
+continues. Each run logs every count, and `capped`, in a
+`native-signup-session-release` receipt.
+
+The release step runs only after the retention sweep succeeds. If the sweep
+exhausts its retries, that day's release is skipped too, under the sweep's own
+`native-signup-retention-retries-exhausted` alert. A failed release never undoes
+a sweep.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:

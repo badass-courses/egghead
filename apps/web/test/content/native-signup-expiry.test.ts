@@ -6,7 +6,13 @@ import type { ClaimedSignupCheckout } from "../../src/signup/native-signup-inten
 // An open Checkout session accepts one card after another (card testing,
 // 2026-12-23), so every signup session closes as soon as Stripe allows. The
 // expiry is reserved on the intent before the create that carries it.
-const io = vi.hoisted(() => ({ services: vi.fn(), open: vi.fn(), create: vi.fn() }));
+const io = vi.hoisted(() => ({
+  services: vi.fn(),
+  open: vi.fn(),
+  create: vi.fn(),
+  retrieve: vi.fn(),
+  close: vi.fn(),
+}));
 vi.mock("../../src/subscriptions/catalog", () => ({
   getMembershipServices: io.services,
   getActiveMembershipProduct: vi.fn(),
@@ -17,8 +23,9 @@ vi.mock("../../src/subscriptions/database", () => ({
 }));
 vi.mock("../../src/subscriptions/builder-payments", () => ({
   builderSignupCheckout: io.open,
-  expireBuilderSignupCheckout: vi.fn(),
+  expireBuilderSignupCheckout: io.close,
 }));
+import { openSignupSession } from "../../src/signup/native-signup-checkout";
 import {
   signupSessionPorts,
   type SignupAttemptStore,
@@ -47,7 +54,7 @@ const claimed: ClaimedSignupCheckout = {
   step: { kind: "open" },
 };
 
-function setup(live: boolean, reserve = true) {
+function setup(live: boolean) {
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
@@ -67,16 +74,15 @@ function setup(live: boolean, reserve = true) {
     },
     retrieve: async () => customer(),
   });
-  Object.assign(stripe.checkout.sessions, { create: io.create });
+  Object.assign(stripe.checkout.sessions, { create: io.create, retrieve: io.retrieve });
   io.services.mockReturnValue({ payments: { stripe }, configuration: { live } });
-  const reserveExpiry = vi.fn(async () => reserve);
-  const store: SignupAttemptStore = {
-    begin: async () => null,
-    pin: async () => true,
-    record: async () => true,
-    current: async () => null,
-    reserveExpiry,
-  };
+  const store = {
+    begin: vi.fn(async () => null),
+    pin: vi.fn(async () => true),
+    record: vi.fn(async () => true),
+    current: vi.fn(async () => null),
+    reserveExpiry: vi.fn(async () => true),
+  } satisfies SignupAttemptStore;
   const services = getMembershipServices();
   if (!services) throw new Error("Missing services");
   const env = {
@@ -93,10 +99,13 @@ function setup(live: boolean, reserve = true) {
     total: terms.total,
   } as const;
   return {
-    reserveExpiry,
+    store,
     terms,
     quote,
-    ports: signupSessionPorts(services, intentId, "https://egghead.example", store, terms),
+    ports: {
+      ...signupSessionPorts(services, intentId, "https://egghead.example", store, terms),
+      billingElsewhere: async () => false,
+    },
   };
 }
 
@@ -117,16 +126,30 @@ afterEach(() => {
 });
 
 const EXPIRY = NOW + 31 * 60;
+/** Stripe's later read of the session the builder made. */
+const live = (expires_at: number) => ({
+  id: "cs_test_1",
+  url: "https://checkout.stripe.com/c/pay/cs_test_1",
+  status: "open",
+  client_reference_id: intentId,
+  metadata: {
+    signup_intent_id: intentId,
+    priceId: order.priceId,
+    stripePriceId: order.stripePriceId,
+  },
+  created: NOW,
+  expires_at,
+  livemode: true,
+});
 
 it.each(["full price", "discounted"] as const)(
-  "a live %s create reserves a 31-minute expiry and sends the builder exactly that",
+  "a live %s create sends the builder exactly the reserved expiry",
   async (offer) => {
-    const { ports, reserveExpiry, quote, terms } = setup(true);
+    const { ports, quote, terms } = setup(true);
     const discounted = offer === "discounted";
     const owner = discounted ? { ...claimed, quote } : claimed;
     const pinned = discounted ? { ...order, discountKey: quote.key } : order;
-    expect(await ports.create(owner, pinned)).toBe("cs_test_1");
-    expect(reserveExpiry).toHaveBeenCalledExactlyOnceWith(owner, EXPIRY);
+    expect(await ports.create(owner, pinned, EXPIRY)).toBe("cs_test_1");
     expect(io.open).toHaveBeenCalledExactlyOnceWith({
       action: "signup-checkout",
       signupIntentId: intentId,
@@ -149,6 +172,7 @@ it.each(["full price", "discounted"] as const)(
     await ports.create(
       discounted ? { ...claimed, quote } : claimed,
       discounted ? { ...order, discountKey: quote.key } : order,
+      EXPIRY,
     );
     expect(io.create.mock.calls[0]?.[0]).toMatchObject({
       expires_at: EXPIRY,
@@ -160,16 +184,71 @@ it.each(["full price", "discounted"] as const)(
   },
 );
 
+it("a click reserves 31 minutes, pins, then sends that expiry and records the session that has it", async () => {
+  const { ports, store } = setup(true);
+  io.retrieve.mockResolvedValue(live(EXPIRY));
+  expect((await openSignupSession(claimed, order, ports)).kind).toBe("opened");
+  expect(store.reserveExpiry).toHaveBeenCalledExactlyOnceWith(claimed, EXPIRY);
+  expect(io.open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ expiresAt: EXPIRY }));
+  expect(store.record).toHaveBeenCalledOnce();
+  const sequence = [store.reserveExpiry, store.pin, io.open, io.retrieve, store.record].map(
+    (step) => step.mock.invocationCallOrder[0],
+  );
+  expect(sequence).toEqual(sequence.toSorted((a = 0, b = 0) => a - b));
+});
+
+it("a builder that drops the expiry gets its 24-hour session alerted, closed and refused", async () => {
+  const { ports, store } = setup(true);
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  io.retrieve.mockResolvedValue(live(NOW + 86_400));
+  io.close.mockResolvedValue("expired");
+  expect(await openSignupSession(claimed, order, ports)).toEqual({
+    kind: "refused",
+    reason: "checkout-closed",
+  });
+  expect(io.close).toHaveBeenCalledExactlyOnceWith({
+    action: "signup-expire",
+    signupIntentId: intentId,
+    sessionId: "cs_test_1",
+  });
+  expect(store.record).not.toHaveBeenCalled();
+  expect(log).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("alert=signup-session-expiry-mismatch"),
+  );
+  expect(JSON.stringify(log.mock.calls)).not.toContain("cs_test_1");
+});
+
 it("a replay sends the expiry reserved before it, and reserves nothing new", async () => {
-  const { ports, reserveExpiry } = setup(true);
+  const { ports, store } = setup(true);
   const deadline = NOW + 1830;
-  await ports.create({ ...claimed, step: { kind: "recover", order, deadline } }, order);
-  expect(reserveExpiry).not.toHaveBeenCalled();
+  io.retrieve.mockResolvedValue(live(deadline));
+  const owner = { ...claimed, step: { kind: "recover", order, deadline } } as const;
+  expect((await openSignupSession(owner, order, ports)).kind).toBe("opened");
+  expect(store.reserveExpiry).not.toHaveBeenCalled();
   expect(io.open).toHaveBeenCalledWith(expect.objectContaining({ expiresAt: deadline }));
 });
 
-it("a click that lost its attempt sends nothing", async () => {
-  const { ports } = setup(true, false);
-  expect(await ports.create(claimed, order)).toBeNull();
+it.each([true, false])(
+  "a full-price create from before reserved expiries replays with neither field (live %s)",
+  async (isLive) => {
+    const { ports, store } = setup(isLive);
+    io.retrieve.mockResolvedValue({ ...live(NOW + 86_400), livemode: isLive });
+    const owner = { ...claimed, step: { kind: "recover", order } } as const;
+    expect((await openSignupSession(owner, order, ports)).kind).toBe("opened");
+    expect(store.reserveExpiry).not.toHaveBeenCalled();
+    const sent = JSON.stringify((isLive ? io.open : io.create).mock.calls[0]?.[0]);
+    expect(sent).toContain(intentId);
+    expect(sent).not.toMatch(/expiresAt|expires_at|signup_attempt/);
+  },
+);
+
+it("a click that lost its attempt pins and sends nothing", async () => {
+  const { ports, store } = setup(true);
+  store.reserveExpiry.mockResolvedValue(false);
+  expect(await openSignupSession(claimed, order, ports)).toEqual({
+    kind: "refused",
+    reason: "checkout-pending",
+  });
+  expect(store.pin).not.toHaveBeenCalled();
   expect(io.open).not.toHaveBeenCalled();
 });

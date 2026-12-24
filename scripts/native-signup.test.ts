@@ -1,7 +1,7 @@
 // Pure tests for the native signup start (CB signup slice 2). No database,
 // network, Stripe or email provider: every dependency is a recorded fake.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   nativeSignupOffered,
   planSignupStartEmail,
@@ -515,7 +515,8 @@ function stripeWorld(
   intent: IntentRow = { attempt: 1, state: "started", order: null, sessionId: null },
 ) {
   const sessions = new Map<string, SignupStripeSession>();
-  const keys = new Map<string, { order: SignupCheckoutOrder; id: string }>();
+  type Sent = { order: SignupCheckoutOrder; expiresAt: number | undefined };
+  const keys = new Map<string, Sent & { id: string }>();
   const log: string[] = [];
   let made = 0;
   let billingElsewhere = false;
@@ -554,6 +555,8 @@ function stripeWorld(
       beforeCreate?: () => Promise<void>;
       /** Runs as the close reaches Stripe: the buyer may pay first. */
       beforeExpire?: (id: string) => void;
+      /** A builder that drops the expiry: Stripe then applies its own 24 hours. */
+      dropsExpiry?: boolean;
     } = {},
   ): SignupSessionPorts => ({
     live: false,
@@ -567,24 +570,30 @@ function stripeWorld(
       if (!session) throw new Error(`no such session ${id}`);
       return session;
     },
-    create: async (owner, order) => {
-      if (owner.step.kind !== "recover") {
-        if (owner.attempt !== intent.attempt || deadline) return null;
-        deadline = Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS;
-      }
+    create: async (owner, order, expiresAt) => {
       await hooks.beforeCreate?.();
       const key = signupCheckoutIdempotencyKey(owner.intentId, owner.attempt);
       const prior = keys.get(key);
       if (prior) {
         // Stripe refuses a replayed key with other parameters.
-        assert.deepEqual(prior.order, order, "replay must send the same request");
+        assert.deepEqual(
+          { order: prior.order, expiresAt: prior.expiresAt },
+          { order, expiresAt },
+          "replay must send the same request",
+        );
         log.push(`replay:${owner.attempt}`);
         return prior.id;
       }
       made += 1;
       const id = `cs_test_${made}`;
-      add({ id, metadataPriceId: order.priceId, metadataStripePriceId: order.stripePriceId });
-      keys.set(key, { order, id });
+      add({
+        id,
+        metadataPriceId: order.priceId,
+        metadataStripePriceId: order.stripePriceId,
+        expiresAt:
+          expiresAt && !hooks.dropsExpiry ? expiresAt : Math.floor(Date.now() / 1000) + 86_400,
+      });
+      keys.set(key, { order, expiresAt, id });
       log.push(`create:${owner.attempt}:${order.priceId}`);
       return id;
     },
@@ -612,6 +621,11 @@ function stripeWorld(
       deadline = null;
       log.push(`begin:${intent.attempt}`);
       return { ...from, attempt: intent.attempt, step: { kind: "open" } };
+    },
+    reserveExpiry: async (owner, at) => {
+      if (owner.attempt !== intent.attempt || intent.state !== "opening" || deadline) return false;
+      deadline = at;
+      return true;
     },
     pin: async (owner, order) => {
       if (owner.attempt !== intent.attempt || intent.state !== "opening" || intent.order)
@@ -644,9 +658,22 @@ function stripeWorld(
       billingElsewhere = true;
     },
     deadline: () => deadline,
-    /** As if the reservation was made earlier, or (null) never. */
-    reserved: (at: number | null) => {
+    /** The lost reply to attempt 1's create, `seconds` ago on Date.now's clock:
+     * the reservation and any session it made carry the expiry it sent.
+     */
+    lost: (seconds: number, reached: boolean) => {
+      const at = Math.floor(Date.now() / 1000) - seconds + SIGNUP_SESSION_SECONDS;
+      intent.state = "opening";
+      intent.order = MONTHLY;
       deadline = at;
+      if (!reached) return;
+      made += 1;
+      add({ id: "cs_test_1", expiresAt: at });
+      keys.set(signupCheckoutIdempotencyKey(INTENT, intent.attempt), {
+        order: MONTHLY,
+        expiresAt: at,
+        id: "cs_test_1",
+      });
     },
   };
 }
@@ -780,72 +807,132 @@ void test("p2: recovery replays the attempt's own key with its pinned order and 
   assert.equal(world.payable().length, 1);
 });
 
-// A create carries its reserved expiry, and Stripe refuses one with under 30
-// minutes left, so a lost full-price create can be replayed for a minute only.
-const MINUTE = 60;
-const inMinutes = (minutes: number) => Math.floor(Date.now() / 1000) + minutes * MINUTE;
+const inMinutes = (minutes: number) => Math.floor(Date.now() / 1000) + minutes * 60;
 
-void test("a lost reply too old to replay reuses the session Stripe already has", async () => {
-  const world = stripeWorld();
-  await openSignupSession(world.claim(), MONTHLY, world.ports());
-  world.intent.state = "opening";
-  world.intent.sessionId = null;
-  world.reserved(inMinutes(20));
-  assert.equal(
-    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+/** Stripe refuses a create whose expiry is under 30 minutes away. A create
+ * carries its reserved 31 minutes, so a lost one can land for 60 seconds. Each
+ * click below comes `seconds` after a create whose reply was lost.
+ */
+const T0 = Date.UTC(2027, 0, 5, 12);
+const clickAfter = async (t: TestContext, seconds: number, reached: boolean) => {
+  t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
+  world.lost(seconds, reached);
+  const result = outcome(await openSignupSession(world.claim(), MONTHLY, world.ports()));
+  return { world, result };
+};
+
+for (const [seconds, reached, result, log] of [
+  // Under 60 s Stripe still takes the create: replay its key, landed or not.
+  [0, true, "opened:cs_test_1", ["replay:2", "record:cs_test_1"]],
+  [59, true, "opened:cs_test_1", ["replay:2", "record:cs_test_1"]],
+  [59, false, "opened:cs_test_1", ["create:2:egghead-pro-monthly", "record:cs_test_1"]],
+  // From 60 s only a lookup: a session that landed is used.
+  [60, true, "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  [119, true, "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  [120, true, "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  // None yet: one accepted at the last moment may not be listed. Wait to 120 s.
+  [60, false, "refused:checkout-pending", ["lookup:none"]],
+  [119, false, "refused:checkout-pending", ["lookup:none"]],
+  // Then none can come: a new attempt, long before the reserved expiry itself.
+  [
+    120,
+    false,
     "opened:cs_test_1",
-  );
-  assert.deepEqual(world.log.slice(2), ["lookup:cs_test_1", "record:cs_test_1"]);
-  assert.equal(world.payable().length, 1);
-});
+    ["lookup:none", "begin:3", "create:3:egghead-pro-monthly", "record:cs_test_1"],
+  ],
+] as const)
+  void test(`replay window: ${seconds} s after a create that ${reached ? "landed" : "never landed"}`, async (t) => {
+    const click = await clickAfter(t, seconds, reached);
+    assert.equal(click.result, result);
+    assert.deepEqual(click.world.log, log);
+    assert.equal(click.world.payable().length, result === "refused:checkout-pending" ? 0 : 1);
+  });
 
-void test("a create that never reached Stripe waits only until Stripe would refuse it, then a new attempt opens", async () => {
+void test("a full-price row pinned before reserved expiries replays its own key as sent, even with that create in flight", async () => {
   const world = stripeWorld({ attempt: 2, state: "opening", order: MONTHLY, sessionId: null });
-  // Stripe may still accept a create sent a moment ago: wait.
-  world.reserved(inMinutes(29.5));
-  assert.equal(
-    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
-    "refused:checkout-pending",
-  );
-  assert.deepEqual(world.log, ["lookup:none"]);
-  // Past that it never will, long before the reserved expiry itself.
-  world.reserved(inMinutes(28));
+  const old = { ...CLAIMED, attempt: 2, step: { kind: "open" } } as const;
   assert.equal(
     outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
     "opened:cs_test_1",
   );
-  assert.deepEqual(world.log.slice(1), [
-    "lookup:none",
-    "begin:3",
-    "create:3:egghead-pro-monthly",
-    "record:cs_test_1",
-  ]);
+  // No new attempt and no lookup. The old create lands late: the fake checks it
+  // carries the same request, and it gets the same session.
+  assert.equal(await world.ports().create(old, MONTHLY, undefined), "cs_test_1");
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1", "replay:2"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.deadline(), null);
   assert.equal(world.payable().length, 1);
 });
 
-void test("a full-price attempt from before reserved expiries is looked up, never replayed with other parameters", async () => {
-  const world = stripeWorld();
-  await openSignupSession(world.claim(), MONTHLY, world.ports());
-  world.intent.state = "opening";
-  world.intent.sessionId = null;
-  world.reserved(null);
+void test("a discounted order pinned without an expiry was never sent: taken over, and the slow click cannot reserve", async () => {
+  const pinned = { ...MONTHLY, discountKey: "a".repeat(64) };
+  const world = stripeWorld({ attempt: 2, state: "opening", order: pinned, sessionId: null });
+  const slow = { ...CLAIMED, attempt: 2, step: { kind: "open" } } as const;
   assert.equal(
     outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
     "opened:cs_test_1",
   );
-  assert.deepEqual(world.log.slice(2), ["lookup:cs_test_1", "record:cs_test_1"]);
-  // Pinned but never sent: taken over at once, and the slow click then sends nothing.
-  const unsent = stripeWorld({ attempt: 2, state: "opening", order: MONTHLY, sessionId: null });
+  assert.equal(world.intent.attempt, 3);
+  assert.equal(await world.ports().reserveExpiry(slow, inMinutes(31)), false);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("a click that dies between reserving and pinning is replaced at once", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  assert.equal(await world.ports().reserveExpiry(slow, inMinutes(31)), true);
   assert.equal(
-    outcome(await openSignupSession(unsent.claim(), MONTHLY, unsent.ports())),
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
     "opened:cs_test_1",
   );
-  assert.equal(unsent.intent.attempt, 3);
+  assert.equal(world.intent.attempt, 3);
+  assert.equal(await world.ports().pin(slow, MONTHLY), false);
+});
+
+void test("a session that did not take the reserved expiry is alerted, closed and never recorded", async () => {
+  const world = stripeWorld();
   assert.equal(
-    await unsent.ports().create({ ...CLAIMED, attempt: 2, step: { kind: "open" } }, MONTHLY),
-    null,
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports({ dropsExpiry: true }))),
+    "refused:checkout-closed",
   );
-  assert.equal(unsent.payable().length, 1);
+  assert.deepEqual(world.log, [
+    "create:2:egghead-pro-monthly",
+    "alert:signup-session-expiry-mismatch:cs_test_1",
+    "expire:cs_test_1",
+  ]);
+  assert.deepEqual([world.intent.state, world.intent.sessionId], ["opening", null]);
+  assert.equal(world.payable().length, 0);
+  // Once the builder applies it, the next click opens a new attempt.
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_2",
+  );
+  assert.equal(world.payable().length, 1);
+});
+
+void test("a looked-up session with another expiry is refused too; one paid as it closes is already paid", async (t) => {
+  t.mock.method(Date, "now", () => T0);
+  const lookedUp = () => {
+    const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
+    world.lost(90, true);
+    world.add({ id: "cs_test_1", expiresAt: T0 / 1000 + 86_400 });
+    return world;
+  };
+  const open = lookedUp();
+  assert.equal(
+    outcome(await openSignupSession(open.claim(), MONTHLY, open.ports())),
+    "refused:checkout-closed",
+  );
+  assert.equal(open.payable().length, 0);
+  assert.equal(open.intent.sessionId, null);
+  const paid = lookedUp();
+  const paysNow = (id: string) => paid.add({ id, status: "complete" });
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports({ beforeExpire: paysNow }))),
+    "refused:already-paid",
+  );
+  assert.equal(paid.intent.attempt, 2);
 });
 
 void test("p2: a replay that finds the session paid is already paid; one that finds it expired opens a new attempt", async () => {

@@ -3,6 +3,7 @@ import {
   FixedMessageError,
   reportSubscriptionAlert,
   reportSubscriptionReceipt,
+  safeErrorSummary,
   safeFixedErrorMessage,
 } from "../subscriptions/alerts";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
@@ -11,13 +12,13 @@ import { getMembershipServices } from "../subscriptions/catalog";
 import {
   releaseExpiredSignupSessions,
   sweepNativeSignupIntents,
+  type RecordedSessionStatus,
 } from "../signup/native-signup-intent-store";
 import { intentStoreReady } from "../signup/native-signup-runtime";
 
 export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
 export const NATIVE_SIGNUP_RETENTION_FUNCTION_ID = "native-signup-retention";
 export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incomplete";
-export const NATIVE_SIGNUP_SESSIONS_UNREAD = "native-signup.sessions.unread";
 
 /** Value-free: the error class and, for our own fixed errors, the fixed message. */
 export function alertNativeSignupRetentionFailure({
@@ -62,27 +63,35 @@ export async function runNativeSignupRetention(
   return { kind: "swept", ...result } as const;
 }
 
-/** Stripe's current status for one recorded session, or null in the other mode. */
-function runtimeSessionStatus() {
+/** Reads Stripe's current status for one recorded session. */
+export function runtimeSessionStatus() {
   const services = getMembershipServices();
   if (!services) return null;
   const { configuration, payments } = services;
-  return async (sessionId: string) => {
-    const session = await payments.stripe.checkout.sessions.retrieve(sessionId);
-    return session.id === sessionId && session.livemode === configuration.live
-      ? session.status
-      : null;
+  return async (sessionId: string): Promise<RecordedSessionStatus> => {
+    try {
+      const session = await payments.stripe.checkout.sessions.retrieve(sessionId);
+      return session.id === sessionId && session.livemode === configuration.live
+        ? session.status
+        : null;
+    } catch (error) {
+      if (safeErrorSummary(error).code === "resource_missing") return "missing";
+      throw error;
+    }
   };
 }
 
 /** Moves intents off sessions Stripe has expired. The live endpoint does not
- * subscribe to checkout.session.expired, so this reads Stripe instead.
+ * subscribe to checkout.session.expired, so this reads Stripe instead. It is
+ * also the one place that sees a paid session whose delivery never came. Every
+ * alert is counts only. A row it cannot settle alerts again each day until
+ * retention deletes it, about a week later.
  */
 export async function runSignupSessionRelease(
   deps: {
     readonly writesAllowed: () => boolean;
     readonly ready: () => Promise<boolean>;
-    readonly sessionStatus: () => ((sessionId: string) => Promise<string | null>) | null;
+    readonly sessionStatus: typeof runtimeSessionStatus;
     readonly release: typeof releaseExpiredSignupSessions;
     readonly now: () => Date;
   } = {
@@ -98,10 +107,18 @@ export async function runSignupSessionRelease(
   const readStatus = deps.sessionStatus();
   if (!readStatus) return { kind: "skipped", reason: "no-stripe" } as const;
   const result = await deps.release(getMembershipDatabase(), deps.now(), readStatus);
-  // One unreadable session never holds up the rest: warn, and the next run retries it.
-  if (result.unread)
-    reportSubscriptionAlert(NATIVE_SIGNUP_SESSIONS_UNREAD, { unread: result.unread });
-  reportSubscriptionReceipt("native-signup-session-release", { released: result.released });
+  const { capped, ...counts } = result;
+  const { paid, open, mismatched, missing, unread, failed } = counts;
+  if (paid) reportSubscriptionAlert("native-signup.sessions.paid-undelivered", { paid });
+  if (open || mismatched)
+    reportSubscriptionAlert("native-signup.sessions.mismatch", { open, mismatched });
+  if (missing) reportSubscriptionAlert("native-signup.sessions.missing", { missing });
+  if (unread) reportSubscriptionAlert("native-signup.sessions.unread", { unread });
+  if (failed) reportSubscriptionAlert("native-signup.sessions.release-failed", { failed });
+  reportSubscriptionReceipt("native-signup-session-release", {
+    ...counts,
+    capped: capped ? 1 : 0,
+  });
   return { kind: "released", ...result } as const;
 }
 
@@ -110,7 +127,8 @@ export async function runSignupSessionRelease(
  * go at expiry. Unresolved payments (including review holds) keep their
  * lock until resolution or erasure. Suppressed identities go at once. Runs even with native signup off.
  * Then abandoned checkouts leave `session_open`, in a step of their own, so a
- * Stripe fault never holds up retention.
+ * Stripe fault never holds up retention. The reverse is accepted: a sweep that
+ * exhausts its retries skips that day's release, and the next run catches up.
  */
 export const nativeSignupRetention = inngest.createFunction(
   {
