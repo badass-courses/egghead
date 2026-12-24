@@ -61,7 +61,10 @@ async function settlePrevious(
   const order = teamCheckoutRequest({ attempt, buyer, sessionId, requestOrigin });
   const prior = await services.payments.stripe.checkout.sessions.retrieve(sessionId);
   if (prior.id !== sessionId || typeof prior.customer !== "string") return null;
-  if (decision.kind === "inspect" && prior.status === "open") return "resume";
+  if (decision.kind === "inspect" && prior.status === "open") {
+    const { subscription } = prior;
+    return { tried: typeof subscription === "string" ? subscription : subscription?.id };
+  }
   const { quote, quantity, orderKey } = order;
   const terms = { quote, quantity, orderKey, sessionId };
   const status = await expireBuilderTeamCheckout(
@@ -160,7 +163,9 @@ export async function openTeamCheckout(input: {
   });
   const stripe = services.payments.stripe;
   const mapping = user ? await services.adapter.getMerchantCustomerForUserId(user.id) : null;
-  if (await hasOverlappingBilling(stripe, email, mapping?.identifier)) return support;
+  const resuming = "sessionId" in decision;
+  if (!resuming && (await hasOverlappingBilling(stripe, email, mapping?.identifier)))
+    return support;
   await membershipPortalConfiguration(stripe);
   const actor =
     user && identity.kind === "signed"
@@ -174,10 +179,14 @@ export async function openTeamCheckout(input: {
           ),
         }
       : { email };
-  if ("sessionId" in decision) {
+  if (resuming) {
     const result = await settlePrevious(services, decision, actor, requestOrigin);
     if (result === "pay_expired") return teamPricing(quote) + "&expired=1";
-    if (result !== "resume") return support;
+    if (!result || typeof result === "string") return support;
+    // Only now, because a card declined on this session leaves an unfinished
+    // subscription, which would otherwise count as other billing.
+    if (await hasOverlappingBilling(stripe, email, mapping?.identifier, undefined, result.tried))
+      return support;
   }
   const opened = await builderTeamCheckout({
     attempt: decision.attempt,

@@ -89,9 +89,11 @@ const session = S.Struct({
 });
 const decode = S.decodeUnknownOption(session);
 
-/** A Stripe idempotency replay can contain a stale open URL. Both apps
- * check a fresh read before redirecting. Terminal sessions have no URL. */
-export function readTeamSession(
+/** Like readTeamSession, but also accepts an unpaid session where a card was
+ * tried. Stripe then names a subscription on it, even after it expires. That
+ * says nothing about whether it can still be paid: before treating one as
+ * closed, or opening another, check readSessionBilling. */
+export function readTriedTeamSession(
   raw: unknown,
   input: Operation,
   customerId: string,
@@ -122,8 +124,15 @@ export function readTeamSession(
     (row.url !== null &&
       (!URL.canParse(row.url) || new URL(row.url).origin !== "https://checkout.stripe.com")) ||
     (row.status === "open" && !row.url) ||
-    (row.status !== "complete" && (row.payment_status !== "unpaid" || row.subscription))
+    (row.status !== "complete" && row.payment_status !== "unpaid")
   )
     return null;
   return row;
+}
+
+/** A Stripe idempotency replay can contain a stale open URL. Both apps
+ * check a fresh read before redirecting. Terminal sessions have no URL. */
+export function readTeamSession(...args: Parameters<typeof readTriedTeamSession>) {
+  const row = readTriedTeamSession(...args);
+  return row && row.status !== "complete" && row.subscription ? null : row;
 }

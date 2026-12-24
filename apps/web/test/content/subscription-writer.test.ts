@@ -660,6 +660,11 @@ describe("Payments from the production membership writer", () => {
         },
       };
       const retrieve = vi.fn().mockResolvedValue(row);
+      const tried = { subscription: "incomplete", invoice: "open" };
+      const invoices = vi.fn(async () => ({
+        has_more: false,
+        data: [{ livemode: true, subscription: "sub_tried", status: tried.invoice }],
+      }));
       const mapping = vi.fn().mockResolvedValue({
         userId: buyer.userId,
         identifier: buyer.customerId,
@@ -673,6 +678,15 @@ describe("Payments from the production membership writer", () => {
           stripe: {
             checkout: { sessions: { retrieve } },
             customers: { retrieve: vi.fn().mockResolvedValue(customer) },
+            subscriptions: {
+              retrieve: async () => ({
+                id: "sub_tried",
+                livemode: true,
+                customer: buyer.customerId,
+                status: tried.subscription,
+              }),
+            },
+            invoices: { list: invoices },
           },
         },
       };
@@ -738,6 +752,16 @@ describe("Payments from the production membership writer", () => {
       };
       expect(await builderTeamCheckout(start)).toMatchObject(expected);
       expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject(expected);
+      // A card declined on the recorded session: the same page, still unpaid. A new
+      // session can't have one.
+      retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
+      expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject({
+        ...expected,
+        observation: { ...expected.observation, status: "open", paymentStatus: "unpaid" },
+      });
+      retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      expect(invoices).not.toHaveBeenCalled();
       const apex = "https://egghead.io";
       vi.stubEnv("NEXT_PUBLIC_APP_URL", apex);
       expect(await builderTeamCheckout({ ...start, requestOrigin: apex })).toMatchObject(expected);
@@ -767,12 +791,32 @@ describe("Payments from the production membership writer", () => {
       await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
       retrieve.mockResolvedValueOnce({ ...row, status: "expired", url: null });
       expect(await expireBuilderTeamCheckout(cleanup)).toBe("expired");
+      expect(invoices).not.toHaveBeenCalled();
       const call = send.mock.calls[0];
       if (!call) throw new Error("Missing signed request");
       const signed = await verifyMembershipRequest(new Request(...call), MEMBER_PATH, key);
       expect(signed?.input).toEqual(cleanup);
       await expect(expireBuilderTeamCheckout({ ...cleanup, quantity: 1 })).rejects.toThrow();
       expect(send).toHaveBeenCalledTimes(2);
+      // After a declined card web needs its own proof that nothing is left to pay,
+      // whatever builder says.
+      retrieve.mockResolvedValue({
+        ...row,
+        status: "expired",
+        url: null,
+        subscription: "sub_tried",
+      });
+      const leaving = (subscription: string, invoice: string) => {
+        Object.assign(tried, { subscription, invoice });
+        return expireBuilderTeamCheckout(cleanup);
+      };
+      await expect(leaving("incomplete", "open")).rejects.toThrow();
+      await expect(leaving("incomplete", "void")).rejects.toThrow();
+      await expect(leaving("incomplete_expired", "open")).rejects.toThrow();
+      await expect(leaving("active", "paid")).rejects.toThrow();
+      expect(await leaving("incomplete_expired", "void")).toBe("expired");
+      invoices.mockRejectedValueOnce(new Error("Stripe is unavailable"));
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
     },
   );
   afterEach(() => {

@@ -8,8 +8,15 @@ import {
 } from '@egghead/core/membership-offer'
 import type { TeamCheckoutRequest, TeamExpiryRequest } from '@egghead/core/membership-request'
 import { matchesTeamVolumePrice } from '@egghead/core/team-offer'
-import { MAX_TEAM_CHECKOUT_TTL_SECONDS, matchesTeamTerms, readTeamSession } from '@egghead/core/team-session'
+import { canCloseSession } from '@egghead/core/session-billing'
+import {
+	MAX_TEAM_CHECKOUT_TTL_SECONDS,
+	matchesTeamTerms,
+	readTeamSession,
+	readTriedTeamSession,
+} from '@egghead/core/team-session'
 import type { Client, Environment } from './requests'
+import { assertSettled, readBilling } from './session-billing'
 import { signupCustomer } from './signup'
 
 function refuse(): never {
@@ -70,14 +77,25 @@ async function checkOffer(stripe: Client, input: TeamCheckoutRequest, productId:
 }
 
 const expand = { expand: ['line_items'] }
+/** Close the original session, under the same rules as a signup one
+ * (runSignupExpire). A declined card, or a bank prompt still waiting, leaves an
+ * `incomplete` subscription on it, which Stripe ends with the session.
+ */
 async function expire(stripe: Client, input: TeamExpiryRequest, product: string) {
 	await teamCustomer(stripe, input, input.customerId)
-	const read = async () => {
-		const raw = await stripe.checkout.sessions.retrieve(input.sessionId, expand)
-		return readTeamSession(raw, input, input.customerId, product) ?? refuse()
+	const verify = (raw: unknown) =>
+		readTriedTeamSession(raw, input, input.customerId, product) ?? refuse()
+	const read = async () =>
+		verify(await stripe.checkout.sessions.retrieve(input.sessionId, expand))
+	const finished = async (row: ReturnType<typeof verify>) => {
+		if (row.status === 'open') refuse()
+		if (row.status === 'expired') await assertSettled(stripe, row, 'team')
+		return { status: row.status }
 	}
 	const session = await read()
-	if (session.status !== 'open') return { status: session.status }
+	if (session.status !== 'open') return finished(session)
+	// Paid, or closed by another click, since the session was read.
+	if (!canCloseSession(await readBilling(stripe, session, 'team'))) return finished(await read())
 	// The buyer can finish while expire is in flight. Only a fresh, fully
 	// verified terminal session resolves an ambiguous Stripe response.
 	const raw = await stripe.checkout.sessions
@@ -85,10 +103,7 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 			idempotencyKey: 'egghead-team-expire:' + session.id,
 		})
 		.catch(() => null)
-	const closed =
-		raw === null ? await read() : readTeamSession(raw, input, input.customerId, product)
-	if (!closed || closed.status === 'open') refuse()
-	return { status: closed.status }
+	return finished(raw === null ? await read() : verify(raw))
 }
 
 export async function teamPayment(
@@ -118,14 +133,19 @@ export async function teamPayment(
 				: (await signupCustomer(stripe, input)).id
 	if (typeof customerId !== 'string' || !/^cus_[a-zA-Z0-9]+$/.test(customerId)) refuse()
 	await teamCustomer(stripe, input, customerId)
+	// A card declined on this same session. Handing the page back is not a second
+	// purchase; any other unfinished subscription still is.
+	const subscription = existing?.subscription
+	const tried = typeof subscription === 'string' ? subscription : subscription?.id
 	const plans = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 })
 	if (
 		plans.has_more ||
+		(tried && !plans.data.some((plan) => plan.id === tried && plan.status === 'incomplete')) ||
 		plans.data.some(
 			(plan) =>
 				!plan.livemode ||
 				plan.customer !== customerId ||
-				plan.status !== 'incomplete_expired' ||
+				(plan.status !== 'incomplete_expired' && plan.id !== tried) ||
 				plan.metadata['egghead_owner'] !== 'cb' ||
 				plan.metadata['site'] !== input.quote.site ||
 				plan.metadata['egghead_checkout'] !== 'membership-v1' ||
@@ -149,7 +169,7 @@ export async function teamPayment(
 		raw = await stripe.checkout.sessions.retrieve(created.id, expand)
 		if (raw.id !== created.id) refuse()
 	}
-	const session = readTeamSession(raw, input, customerId, product)
+	const session = (existing ? readTriedTeamSession : readTeamSession)(raw, input, customerId, product)
 	if (
 		!session ||
 		session.status !== 'open' ||

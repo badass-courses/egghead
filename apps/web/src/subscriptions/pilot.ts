@@ -37,6 +37,7 @@ async function billingHistory(
   paidSubscriptionId?: string,
   reserveCustomer = false,
   reached?: ReadonlySet<string>,
+  triedSubscriptionId?: string,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
   const listed = reached ?? (await customersReached(stripe, email));
@@ -44,7 +45,14 @@ async function billingHistory(
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
   for (const id of listed) ids.add(id);
-  return historyOver(stripe, ids, customerId, paidSubscriptionId, reserveCustomer);
+  return historyOver(
+    stripe,
+    ids,
+    customerId,
+    paidSubscriptionId,
+    reserveCustomer,
+    triedSubscriptionId,
+  );
 }
 
 /**
@@ -83,6 +91,7 @@ async function historyOver(
   customerId?: string,
   paidSubscriptionId?: string,
   reserveCustomer = false,
+  triedSubscriptionId?: string,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
   // Very large histories and incomplete reads require review before checkout.
@@ -115,6 +124,8 @@ async function historyOver(
       if (sub.items.has_more || sub.items.data.length === 0) return overlap;
       // Incomplete, expired attempts never became memberships.
       if (sub.status === "incomplete_expired") continue;
+      // Nor has a card declined on the session this buyer is going back to.
+      if (sub.status === "incomplete" && sub.id === triedSubscriptionId) continue;
       if (customer === customerId) return overlap;
       if (
         sub.metadata["site"] === "egghead.io" ||
@@ -218,15 +229,26 @@ export async function uncoveredBillingOverlap(
  * True when the email has any egghead subscription, ended or not, other than
  * an incomplete, expired attempt. Strict for team checkout and every caller
  * outside the individual fresh-customer path: an ended plan counts, and no
- * invoice is read.
+ * invoice is read. `triedSubscriptionId` is the unfinished subscription of the
+ * open session the buyer is resuming, if a card was tried there.
  */
 export async function hasOverlappingBilling(
   stripe: StripeClient,
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
+  triedSubscriptionId?: string,
 ) {
-  return (await billingHistory(stripe, email, customerId, paidSubscriptionId)).kind !== "none";
+  const history = await billingHistory(
+    stripe,
+    email,
+    customerId,
+    paidSubscriptionId,
+    false,
+    undefined,
+    triedSubscriptionId,
+  );
+  return history.kind !== "none";
 }
 
 const disabled = z.object({ enabled: z.literal(false) });
