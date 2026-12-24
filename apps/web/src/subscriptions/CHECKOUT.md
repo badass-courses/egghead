@@ -450,19 +450,21 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
 
 1. **Choose the one to keep:** the subscription that already gives the buyer
    access. For a team, keep the one its members are in. Anyone invited only to the
-   other team loses their seat. After `signup-park-rails`, or a payment on an
-   expired session, there may be none to keep.
+   other team loses their seat. If both teams have members, stop and ask Piston.
+   After `signup-park-rails`, or a payment on an expired session, there may be none
+   to keep.
 2. **Cancel the extra one immediately,** not at the end of the period, with no
    proration and no final invoice. That can't end the seats of the one they keep.
 3. **Refund its payment in full.** Its `succeeded` refunds must add up to the
-   amount paid.
+   amount paid. `pending` and `requires_action` ones don't count yet: read them
+   again, and refund again if one fails.
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
    If there is one to keep, the buyer must still have access through it.
 
 A held payment, or one on an expired session, has no row here. Its cancel and its
 refund can each raise `checkout-row-window-expired` or
 `unmatched-billing-signal`. Those are expected if they name the subscription just
-canceled.
+canceled. If one names any other, treat it as a new alarm.
 
 A signup session closes 35 minutes after it is created, at full price or
 discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
@@ -576,11 +578,13 @@ Two of those refusals alert, in the builder project's logs:
     customer. If there is one, confirm it gave them access. If there is none, Yolk
     writes to them with an apology, when to expect the refund, and the link to buy
     again.
-  - **Anything else, such as `draft`:** change nothing, and ask Piston or Yolk.
+  - **Anything else, such as `draft`:** leave that invoice alone and ask Piston or
+    Yolk. Still do the last step.
   - **Last, read the subscription again,** even if every invoice was already
     `void`. `incomplete_expired` or `canceled` is done. `active` or `past_due`:
-    ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so check
-    again about 23 hours after it was created. Any other status: ask Piston or
+    ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so whoever
+    took the alert sets a timer and checks again about 23 hours after it was
+    created. If it is still `incomplete` then, or in any other status, ask Piston or
     Yolk.
 
 Rotate the Pro prices only with native signup off (unset
