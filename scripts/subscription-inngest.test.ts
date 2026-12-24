@@ -1598,7 +1598,7 @@ const exhausted = (signal: string) =>
 
 // A held signup (parked at fulfilment) has paid and has no row on purpose.
 // Each of its normal Stripe events retries, runs out and alerts once, naming
-// the subscription. CHECKOUT.md "A held signup payment" lists them.
+// the subscription. CHECKOUT.md "What a held signup raises" lists them.
 await test("a held signup's own events each alert not-ready-retries-exhausted once, naming the subscription", async () => {
   const lines: string[] = [];
   await mapInOrder(
@@ -1732,7 +1732,7 @@ await mapInOrder(
     }),
 );
 
-await test("only a subscription event's alert names a subscription; an invoice's object is not one", () => {
+await test("the alert names only a sub_ object id", () => {
   const lines: string[] = [];
   const error = mock.method(console, "error", (line: unknown) => {
     lines.push(String(line));

@@ -443,7 +443,9 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   const stripeEvent = objectField(objectField(original, "data"), "stripeEvent");
   const stripeEventId = objectField(stripeEvent, "id");
   // Name the subscription, so the desk can match the alert to the one it
-  // canceled. Only a subscription event's object is one; an invoice isn't.
+  // canceled. Subscription events and the billing signals this app publishes
+  // carry the subscription id there; a `sub_` check keeps any other object's id
+  // (a receipt or renewal run's) out of the field.
   const objectId = objectField(objectField(stripeEvent, "data"), "object");
   const subscriptionId = objectField(objectId, "id");
   const name = objectField(error, "name");

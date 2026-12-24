@@ -2339,6 +2339,15 @@ async function exerciseCheckout(
     ];
     const sent: unknown[] = [];
     let interrupt: "before" | "after" | null = null;
+    // The late cancellation's Inngest run: a step that returned is replayed on
+    // the retry, one that threw runs again.
+    let lateCancellation: Parameters<typeof reconcileDeliveredBilling>[0] | null = null;
+    const cancellationSteps = new Map<string, unknown>();
+    const cancellationRun: StepRun = async (name, work) => {
+      if (!cancellationSteps.has(name))
+        cancellationSteps.set(name, JSON.parse(JSON.stringify(await work())));
+      return cancellationSteps.get(name);
+    };
     const steps: Parameters<typeof runCheckoutCreation>[1] = {
       run: async (name, work, ...args) => {
         if (name === "claim checkout announcement" && interrupt === "before")
@@ -2347,17 +2356,18 @@ async function exerciseCheckout(
         if (name === "claim checkout announcement" && interrupt === "after")
           throw new Error("lost announcement claim response");
         if (scenario === "late-cancellation" && name === "load current subscription billing") {
+          // The buyer cancels before the checkout row exists. An hour-old
+          // subscription retries all the same (PR 236 dropped the window).
           stripeSub.status = "canceled";
           stripeSub.created = now - 3_600;
-          const cancellation = await signedDelivery({
+          lateCancellation = await signedDelivery({
             id: `evt_late_end_${key}`,
             type: "customer.subscription.deleted",
             created: now + 1,
             data: { object: stripeSub },
           });
-          assert.deepEqual(await reconcileDeliveredBilling(cancellation, run), {
-            status: "skipped",
-            reason: "no-local-subscription",
+          await assert.rejects(reconcileDeliveredBilling(lateCancellation, cancellationRun), {
+            name: "SubscriptionNotReadyError",
           });
         }
         return JSON.parse(JSON.stringify(result));
@@ -2421,10 +2431,31 @@ async function exerciseCheckout(
       });
       const event = delivery.data.stripeEvent;
       if (scenario === "late-cancellation") {
+        // The checkout is delivered: its refresh reads the cancellation.
         await runCheckoutCreation(event, steps, "late");
         assert.equal((await access()).granted, false);
         assert.equal(sent.length, 0);
         assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
+        // Then the cancellation's retry finds the row, already canceled, and
+        // ends there: no access, and no alert for a buyer who simply canceled.
+        assert.ok(lateCancellation);
+        const alerts = mock.method(console, "error", () => {});
+        try {
+          const retried = await reconcileDeliveredBilling(lateCancellation, cancellationRun);
+          assert.equal(retried.status, "unchanged");
+          assert.deepEqual(
+            alerts.mock.calls.map((call) => String(call.arguments[0])),
+            [],
+          );
+        } finally {
+          alerts.mock.restore();
+        }
+        assert.equal((await access()).granted, false);
+        const [row] = await rows(
+          "SELECT s.status FROM egghead_Subscription s JOIN egghead_MerchantSubscription m ON m.id = s.merchantSubscriptionId WHERE m.identifier = ?",
+          [id.subscription],
+        );
+        assert.equal(row?.["status"], "canceled");
         return;
       }
       if (scenario === "interrupted" || scenario === "abandoned") {

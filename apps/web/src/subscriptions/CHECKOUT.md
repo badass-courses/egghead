@@ -470,20 +470,23 @@ purpose. Each Stripe event about it retries for its row, then alerts once when
 Inngest's retries run out, about 4 to 10 minutes after the event. Every one
 names the subscription (`stripeSubscriptionId`).
 
-| When                        | Event                                                  | Alert                               |
-| --------------------------- | ------------------------------------------------------ | ----------------------------------- |
-| Payment, before anyone acts | `customer.subscription.created`                        | `not-ready-retries-exhausted`       |
-| Payment                     | `invoice.paid`                                         | `not-ready-retries-exhausted`       |
-| Payment                     | `invoice.payment_succeeded`                            | `not-ready-retries-exhausted`       |
-| Payment                     | `customer.subscription.updated` (incomplete to active) | `not-ready-retries-exhausted`       |
-| Step 2, the cancel          | `customer.subscription.deleted`                        | `not-ready-retries-exhausted`       |
-| Step 3, the refund          | `charge.refunded`                                      | `unmatched-billing-signal`, at once |
+| When                        | Event                                                  | Alert                                     |
+| --------------------------- | ------------------------------------------------------ | ----------------------------------------- |
+| Payment, before anyone acts | `customer.subscription.created`                        | `not-ready-retries-exhausted`, if paid \* |
+| Payment                     | `invoice.paid`                                         | `not-ready-retries-exhausted`             |
+| Payment                     | `invoice.payment_succeeded`                            | `not-ready-retries-exhausted`             |
+| Payment                     | `customer.subscription.updated` (incomplete to active) | `not-ready-retries-exhausted`, if paid \* |
+| Step 2, the cancel          | `customer.subscription.deleted`                        | `not-ready-retries-exhausted`             |
+| Step 3, the refund          | `charge.refunded`                                      | `unmatched-billing-signal`, at once       |
 
-The fulfilment's own park alert comes on top. So one held signup gives about
-four alerts before anyone acts and six by the time it is refunded; Stripe may
-send more updates, each one more. These are expected when they name the
-subscription that was held or just canceled. If one names any other
-subscription, treat it as a new alarm.
+\* Each event reads the subscription from Stripe when it runs. A created or
+update event that still reads `incomplete` (not paid yet) leaves the quiet
+`never-paid-subscription` receipt instead of retrying, so it raises no alert.
+
+The fulfilment's own park alert comes on top, and Stripe may send more updates,
+each one more alert. These are expected when they name the subscription that
+was held or just canceled. If one names any other subscription, treat it as a
+new alarm.
 
 A signup session closes 35 minutes after it is created, at full price or
 discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
