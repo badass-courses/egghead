@@ -480,7 +480,16 @@ The alerts:
 was charged twice. It names the intent and the sessions. The daily run raises it
 for an intent still in `opening`, so neither payment has been delivered. Resend
 both deliveries: the first gives access, and the second parks as
-`signup-park-overlap` for a refund. In any other case that park is the signal.
+`signup-park-overlap` for a refund.
+
+**That alert does not cover every double payment:**
+
+- For a `session_open` intent the daily run reads only the recorded session. A
+  second paid session shows up only when its own delivery parks, so list every
+  session before resending one ("Find every session of an intent" below).
+- An `opening` intent from before reserved expiries has no session expiry, so the
+  daily run never reads it. If it was paid, once or twice, and no delivery
+  arrived, nothing alerts.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -700,8 +709,9 @@ this run never sees it. Everything else is only counted. These alerts carry
 counts alone:
 
 - `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
-  arrived. A buyer paid and has no access. Find the failed webhook delivery in
-  Stripe and resend it. That works until the row is deleted, 37 days after the
+  arrived. A buyer paid and has no access. List every session of the intent, as
+  below, and resend the delivery of each paid one: the count covers one session
+  per intent. That works until the row is deleted, 37 days after the
   session expired, even if the address here is already cleared: delivery reads
   it from Stripe. After that a delivery is held for buyer review. The alert
   repeats daily until the delivery lands or the row goes, even if the payment
@@ -752,20 +762,95 @@ a `native-signup-retention` receipt with its batch count.
 #### A buyer stuck at already paid
 
 The buyer paid, no delivery arrived, and each click says they already paid.
-Support finds the payment in Stripe by the intent's `signup_intent_id` first.
 
-1. **The payment stands.** Resend its `checkout.session.completed` delivery in
-   Stripe. The buyer gets access, or a `signup-park-*` hold says why not.
+##### Find every session of an intent
+
+Finding one payment proves nothing about the others. Each attempt can have its
+own Stripe customer, so one intent's sessions can sit under several.
+
+1. List every Stripe customer with the buyer's exact address. Use the customer
+   list, not Stripe's search, which can lag.
+2. List every Checkout Session of each of those customers.
+3. Keep each session whose `metadata.signup_intent_id` is the intent's id.
+
+Follow every page to the end. This is the walk `findSignupSession` does.
+
+##### What to do
+
+1. **A payment stands.** Resend the `checkout.session.completed` delivery of every
+   paid session that is not refunded. The first gives access, or a
+   `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`
+   for a refund.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
    saying this. Follow the hold code above.
-3. **It was refunded and they want to buy again.** No command frees the address
-   yet, and it frees itself 37 days after the session expired. To do it sooner,
-   first confirm in Stripe that every payment of that intent is refunded and its
-   subscriptions are canceled, and that no session is still open. Then ask Lockjaw
-   to delete that one intent and its checkout token, only while it is still
-   `opening` or `session_open`. Never set it back to `started`: the next lookup
-   can find the old payment again. A delivery resent after that is held for buyer
-   review and gives no access.
+3. **It was refunded, and they ask to buy again.** Free the address by hand, as
+   below. Left alone, it frees itself 37 days after the session expired.
+
+##### Free a refunded buyer's address
+
+Only for a refunded buyer who asks to buy again. If a payment stands, use step 1.
+One record at a time, never a batch or a script.
+
+**Read the intent, then Stripe, in that order.** Write down the intent's `state`,
+`attempt` and `sessionId` first, so an attempt that starts during the check is
+caught later. Then find every session of the intent, as above. Each one must be
+either:
+
+- `expired`; or
+- `complete` and paid, with the payment refunded in full, its subscription
+  `canceled`, and no `checkout.session.completed` delivery still retrying in
+  Stripe.
+
+A double payment has two `complete` sessions, and both must pass.
+
+**Get approval.** Piston or Yolk approves this one record, with those values.
+
+**Lockjaw deletes it in one transaction:**
+
+1. Lock the row by `intentId`.
+2. Compare it with the approved values:
+
+   | State          | Must still match                                                                        |
+   | -------------- | --------------------------------------------------------------------------------------- |
+   | `session_open` | `state`, `attempt` and `sessionId`, which must be one of the sessions checked in Stripe |
+   | `opening`      | `state` and `attempt`, and `sessionId` must still be `NULL`                             |
+
+   With a double payment the row names one session or none, and the same rule
+   applies. The other session is covered by the Stripe check.
+
+3. Check that `sessionExpiresAt` is set and more than five minutes ago.
+4. Delete the intent, and its token: `egghead_VerificationToken` with the
+   `identifier` `signup-checkout:` plus the row's `identityHmac`. There may be no
+   token.
+5. Commit only if exactly one intent was deleted. Otherwise roll back and start
+   again from the first check, with a new approval.
+
+This is safe because a refunded or expired session can't be paid again, and a new
+one needs a new `attempt`. A delivery that arrives first changes `state`. One that
+arrives after is held for buyer review and gives no access.
+
+**Not eligible.** Leave the row for retention if any of these is true:
+
+- `sessionExpiresAt` is `NULL` or not yet five minutes past. A session could still
+  appear.
+- A session is still `open`, or Stripe's list is incomplete.
+- A `complete` session has `payment_status: unpaid`. Its payment can still go
+  through.
+- A `complete` session has no full refund to point to, for example because it was
+  disputed or paid from credit.
+- A `checkout.session.completed` delivery for any of its sessions is still
+  retrying in Stripe.
+- The row's `sessionId` is not among the sessions checked.
+- The state is anything but `opening` or `session_open`. A `parked` intent follows
+  its hold code.
+
+Never set the row back to `started` instead: the next lookup can find the old
+payment again.
+
+**Keep a receipt with no email address:** intent id, state, attempt, every session
+id, each refund id, each subscription's status, who approved it and when.
+
+**Tell the buyer** once it is done, with the link to buy.
 
 ### Proof
 
