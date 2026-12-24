@@ -7,6 +7,7 @@
     "./content-return": "./src/content-return.ts",
     "./membership-offer": "./src/membership-offer.ts",
     "./team-offer": "./src/team-offer.ts",
+    "./session-billing": "./src/session-billing.ts",
     "./team-session": "./src/team-session.ts",
     "./membership-request": "./src/membership-request.ts",
     "./erasure-read-indexes": "./src/erasure-read-indexes.ts",

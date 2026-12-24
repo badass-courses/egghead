@@ -14,7 +14,12 @@ import {
   type TeamExpiryRequest,
 } from "@egghead/core/membership-request";
 import { checkedTeamQuote, teamOrderKey } from "@egghead/core/team-offer";
-import { matchesTeamTerms, readTeamSession } from "@egghead/core/team-session";
+import { isSessionSettled, readSessionBilling } from "@egghead/core/session-billing";
+import {
+  matchesTeamTerms,
+  readTeamSession,
+  readTriedTeamSession,
+} from "@egghead/core/team-session";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
 import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
 import { FixedMessageError } from "./alerts";
@@ -286,7 +291,9 @@ export async function builderTeamCheckout(start: TeamStart) {
   const raw = await services.payments.stripe.checkout.sessions.retrieve(id, {
     expand: ["line_items"],
   });
-  const row = readTeamSession(raw, request, customerId, volume.stripePrice.product);
+  // Only a recorded session can have had a card tried. Its page is handed back.
+  const readSession = start.sessionId ? readTriedTeamSession : readTeamSession;
+  const row = readSession(raw, request, customerId, volume.stripePrice.product);
   if (
     !row ||
     row.id !== id ||
@@ -332,7 +339,13 @@ export async function expireBuilderTeamCheckout(input: TeamExpiryRequest) {
   const raw = await services.payments.stripe.checkout.sessions.retrieve(input.sessionId, {
     expand: ["line_items"],
   });
-  const row = readTeamSession(raw, input, input.customerId, product);
-  if (row?.status !== result.data.status) unavailable();
+  const row = readTriedTeamSession(raw, input, input.customerId, product);
+  if (!row || row.status !== result.data.status) unavailable();
+  // After a declined card, an expired session proves nothing by itself.
+  if (
+    row.status === "expired" &&
+    !isSessionSettled(await readSessionBilling(services.payments.stripe, row))
+  )
+    unavailable();
   return result.data.status;
 }

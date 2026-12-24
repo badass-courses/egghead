@@ -605,6 +605,20 @@ unpaid expiry of the previous session. A completion freezes starts until
 fulfillment or review. The organization holds only a pending reservation
 with an opaque reference, so older signed-in readers also wait.
 
+A declined card, or an unanswered bank prompt, leaves an `incomplete`
+subscription on the open team session. The buyer gets the same page back and can
+try another card. If they change seats or plan, builder closes the session under
+the same rules as a signup one: only if every invoice is `open`, and then it
+reads both back. After that, or once the session has timed out, the buyer reviews
+the order and starts again.
+
+An expired session where a card was tried counts as expired only once its
+subscription has ended and every invoice is `void`. Builder and web each check
+that in Stripe. Until then the buyer gets the Support page, and the attempt
+recovers by itself once Stripe ends the subscription. Builder has a team version
+of both signup alerts: `team-expired-still-payable` (act now) and
+`team-invoices-forbidden`.
+
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
 Opening, open, paid-pending and parked attempts keep their lock. Erasure
