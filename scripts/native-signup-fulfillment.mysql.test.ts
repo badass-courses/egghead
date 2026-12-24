@@ -347,7 +347,12 @@ for (const moved of ["released to started", "replaced by attempt 2"] as const)
     const buyer = await guest("moved", undefined, false);
     if (moved === "released to started") {
       const later = new Date(Date.now() + 2 * 3600_000);
-      await store.releaseExpiredSignupSessions(writer, later, { find, status: async () => null });
+      // Nothing found for this intent. Any other test's row stays where it is.
+      await store.releaseExpiredSignupSessions(writer, later, {
+        find: async ({ intentId }) =>
+          intentId === buyer.intentId ? null : { id: "cs_test_other", paid: false },
+        status: async () => null,
+      });
     } else {
       const now = new Date();
       const again = await store.issueSignupCheckoutLink(writer, {
@@ -374,6 +379,48 @@ for (const moved of ["released to started", "replaced by attempt 2"] as const)
       ["fulfilled", buyer.sessionId],
     );
   });
+
+void test("attempts 1 and 2 both paid: one user, one subscription, and the second payment alerts and parks", async () => {
+  const first = await guest("both-paid", undefined, false);
+  const now = new Date();
+  const link = await store.issueSignupCheckoutLink(writer, {
+    identityHmac: first.identityHmac,
+    emailNormalized: first.email,
+    now,
+  });
+  assert.equal(link.kind, "issued");
+  const claimed = await store.claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now });
+  assert.ok(claimed);
+  const next = await store.beginSignupCheckoutAttempt(writer, { claimed, now });
+  assert.equal(next?.attempt, 2);
+  const second = secondSession(first);
+  // Attempt 2's own session is the recorded one. Attempt 1's lands late.
+  assert.equal(
+    await store.recordSignupCheckoutSession(writer, {
+      claimed: next,
+      sessionId: second.sessionId,
+      sessionExpiresAt: new Date(now.getTime() + 2_100_000),
+      now,
+    }),
+    true,
+  );
+  const stamped = (buyer: Guest, attempt: string) =>
+    expanded(buyer, { metadata: { signup_attempt: attempt } });
+  const paid = await alertsDuring(() => deliver(first, stamped(first, "1"), { realAlarm: true }));
+  assert.ok("subscriptionId" in paid.result.outcome);
+  assert.deepEqual([paid.result.held, alertCodes(paid.lines)], [[], []]);
+  const again = await alertsDuring(() =>
+    deliver(second, stamped(second, "2"), { realAlarm: true }),
+  );
+  assert.deepEqual(again.result.held, ["signup-park-overlap"]);
+  assert.deepEqual(alertCodes(again.lines), ["signup-parked", "paid-checkout-without-access"]);
+  assert.match(again.lines.join("\n"), /"reason":"signup-park-overlap"/);
+  const users = await usersFor(first.email);
+  assert.equal(users.length, 1);
+  assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+  const settled = await state(first);
+  assert.deepEqual([settled?.["state"], settled?.["sessionId"]], ["fulfilled", first.sessionId]);
+});
 
 void test("one Rails hit: the new user is linked to that Rails id", async () => {
   const buyer = await guest("linked");
@@ -2379,6 +2426,9 @@ for (const [selection, duration, credit, swap] of [
         });
         assert.ok(second);
         assert.equal(second.step.kind, swap === "unsent" || lost ? "recover" : "reuse");
+        // Unsent means nothing was reserved, so there is no deadline to reuse.
+        if (swap === "unsent")
+          assert.deepEqual("deadline" in second.step ? second.step.deadline : undefined, undefined);
         const reclicked = Math.floor(Date.now() / 1000);
         const firstDeadline = open.expires_at;
         const fresh = {
@@ -2426,7 +2476,6 @@ for (const [selection, duration, credit, swap] of [
             // Its own 35 minutes from this click, not the first attempt's deadline.
             const at = body.expires_at - 35 * 60;
             assert.ok(at >= reclicked && at <= Date.now() / 1000, `clicked at ${at}`);
-            // An unsent attempt never reserved one to confuse it with.
             if (swap !== "unsent") assert.notEqual(body.expires_at, firstDeadline);
             fresh.expires_at = body.expires_at;
             replacements++;

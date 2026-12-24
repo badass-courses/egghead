@@ -563,9 +563,12 @@ function stripeWorld(
   ): SignupSessionPorts => ({
     live: false,
     recoverSession: async (owner) => {
-      const id = keys.get(signupCheckoutIdempotencyKey(owner.intentId, owner.attempt))?.id;
+      // A paid session of any attempt comes first, as in findSignupSession.
+      const paid = [...sessions.values()].find((session) => session.status === "complete");
+      const id =
+        paid?.id ?? keys.get(signupCheckoutIdempotencyKey(owner.intentId, owner.attempt))?.id;
       log.push(`lookup:${id ?? "none"}`);
-      return id ?? null;
+      return id ? { id, paid: paid !== undefined } : null;
     },
     retrieve: async (id) => {
       const session = sessions.get(id);
@@ -948,26 +951,64 @@ void test("a discounted row whose old session cannot be closed gets no second on
   assert.equal(world.payable().length, 1);
 });
 
-void test("a create too near its expiry for Stripe refuses the click, and a later one opens a new attempt", async (t) => {
-  const clock = t.mock.method(Date, "now", () => T0);
-  const world = stripeWorld();
-  const late = {
-    ...world.ports(),
-    create: async () => ({ kind: "refused", reason: "checkout-retry" }) as const,
-  };
-  assert.equal(
-    outcome(await openSignupSession(world.claim(), MONTHLY, late)),
-    "refused:checkout-retry",
-  );
-  assert.deepEqual(world.log, []);
-  assert.deepEqual([world.intent.state, world.intent.sessionId], ["opening", null]);
-  clock.mock.mockImplementation(() => T0 + 360_000);
+// The reply to a create that landed can be lost, and look too near by the time
+// Stripe's clock is read. So a retry never means that nothing landed.
+for (const [landed, seconds, attempt, log] of [
+  [true, 120, 2, ["replay:2", "record:cs_test_1"]],
+  [true, 330, 2, ["lookup:cs_test_1", "record:cs_test_1"]],
+  [true, 400, 2, ["lookup:cs_test_1", "record:cs_test_1"]],
+  [false, 120, 2, ["create:2:egghead-pro-monthly", "record:cs_test_1"]],
+  [false, 360, 3, ["lookup:none", "begin:3", "create:3:egghead-pro-monthly", "record:cs_test_1"]],
+] as const)
+  void test(`a retry whose create ${landed ? "landed" : "never landed"} opens one session ${seconds} s later, on attempt ${attempt}`, async (t) => {
+    const clock = t.mock.method(Date, "now", () => T0);
+    const world = stripeWorld();
+    const ports = world.ports();
+    const late: SignupSessionPorts = {
+      ...ports,
+      create: async (...sent) => {
+        if (landed) await ports.create(...sent);
+        return { kind: "refused", reason: "checkout-retry" };
+      },
+    };
+    assert.equal(
+      outcome(await openSignupSession(world.claim(), MONTHLY, late)),
+      "refused:checkout-retry",
+    );
+    // Still this attempt, reserved and pinned.
+    assert.deepEqual(world.intent, {
+      attempt: 2,
+      state: "opening",
+      order: MONTHLY,
+      sessionId: null,
+    });
+    assert.equal(world.deadline(), T0 / 1000 + SIGNUP_SESSION_SECONDS);
+    world.log.length = 0;
+    clock.mock.mockImplementation(() => T0 + seconds * 1000);
+    assert.equal(
+      outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+      "opened:cs_test_1",
+    );
+    assert.deepEqual(world.log, log);
+    assert.equal(world.intent.attempt, attempt);
+    assert.equal(world.payable().length, 1);
+  });
+
+void test("a lookup that finds an earlier attempt's paid session is already paid, and changes nothing", async (t) => {
+  t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
+  world.lost(400, null);
+  // Attempt 1's session closed at another time than attempt 2 reserved.
+  world.add({ id: "cs_test_first", status: "complete", expiresAt: T0 / 1000 - 60 });
+  const before = { ...world.intent };
   assert.equal(
     outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
-    "opened:cs_test_1",
+    "refused:already-paid",
   );
-  assert.equal(world.intent.attempt, 3);
-  assert.equal(world.payable().length, 1);
+  assert.deepEqual(world.log, ["lookup:cs_test_first"]);
+  assert.deepEqual(world.intent, before);
+  assert.deepEqual([before.attempt, before.sessionId], [2, null]);
+  assert.equal(world.payable().length, 0);
 });
 
 void test("a discounted order pinned without an expiry was never sent: taken over, and the slow click cannot reserve", async () => {

@@ -269,15 +269,37 @@ it.each([
 });
 
 it("reports a paid session of any attempt, so it is counted and held, never released", async () => {
-  await expect(lookup([guest], [listed("cs_1", "complete", "1")], null)).resolves.toBe("cs_1");
+  await expect(lookup([guest], [listed("cs_1", "complete", "1")], null)).resolves.toEqual({
+    id: "cs_1",
+    paid: true,
+  });
   await expect(
     lookup([guest], [listed("cs_2", "expired", "2"), listed("cs_1", "complete", "1")], null),
-  ).resolves.toBe("cs_1");
+  ).resolves.toEqual({ id: "cs_1", paid: true });
+});
+
+it("alerts when one intent has two paid sessions, and still reports it paid", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  await expect(
+    lookup([guest], [listed("cs_2", "complete", "2"), listed("cs_1", "complete", "1")], null),
+  ).resolves.toEqual({ id: "cs_2", paid: true });
+  expect(log.mock.calls).toEqual([
+    ['[egghead-subscriptions] alert=signup-sessions-paid-twice {"paid":2}'],
+  ]);
+  // One is not worth an alert here.
+  await lookup([guest], [listed("cs_1", "complete", "1")], null);
+  expect(log).toHaveBeenCalledOnce();
 });
 
 it("reports this attempt's own expired session, and nothing for an earlier one", async () => {
-  await expect(lookup([guest], [listed("cs_2", "expired", "2")], null)).resolves.toBe("cs_2");
+  await expect(lookup([guest], [listed("cs_2", "expired", "2")], null)).resolves.toEqual({
+    id: "cs_2",
+    paid: false,
+  });
+  // An open one too: this attempt began only once that create could not land,
+  // or was closed, so it is a stray that closes itself within 35 minutes.
   await expect(lookup([guest], [listed("cs_1", "expired", "1")], null)).resolves.toBeNull();
+  await expect(lookup([guest], [listed("cs_1", "open", "1")], null)).resolves.toBeNull();
 });
 
 it.each(["customers", "sessions"] as const)(
@@ -301,8 +323,8 @@ it("finds an attempt's unrecorded session by its stamp, or an unstamped one a bu
   };
   await expect(
     found(listed("cs_1", "expired", "1"), listed("cs_2", "complete", "2")),
-  ).resolves.toBe("cs_2");
-  await expect(found(listed("cs_old", "complete"))).resolves.toBe("cs_old");
+  ).resolves.toEqual({ id: "cs_2", paid: true });
+  await expect(found(listed("cs_old", "complete"))).resolves.toEqual({ id: "cs_old", paid: true });
   await expect(found(listed("cs_1", "expired", "1"), listed("cs_old", "expired"))).resolves.toBe(
     null,
   );
@@ -346,7 +368,7 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   expect(io.retrieve).toHaveBeenCalledExactlyOnceWith("cs_live_9");
   io.customers.mockResolvedValueOnce({ has_more: false, data: [guest] });
   io.sessions.mockResolvedValueOnce({ has_more: false, data: [listed("cs_2", "open", "2")] });
-  await expect(passed?.find(attempt, order)).resolves.toBe("cs_2");
+  await expect(passed?.find(attempt, order)).resolves.toEqual({ id: "cs_2", paid: false });
   expect(io.sweep).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
 });
 

@@ -48,6 +48,7 @@ import {
   recordSignupCheckoutSession,
   reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
+  type FoundSignupSession,
   type SignupCheckoutOrder,
 } from "./native-signup-intent-store";
 import { runtimeSignupStartDeps } from "./native-signup-runtime";
@@ -94,6 +95,21 @@ async function openLocalSession(
   return { id: session.id, url: session.url, livemode: session.livemode };
 }
 
+/** This server's last clock alerts. A bad clock fails every click alike, so
+ * each code goes out once in five minutes.
+ */
+const clockAlerts = new Map<string, number>();
+const CLOCK_ALERT_INTERVAL_MS = 5 * 60 * 1000;
+function alertClock(code: string, detail: Record<string, number> = {}) {
+  const now = performance.now();
+  const last = clockAlerts.get(code);
+  if (last !== undefined && now - last < CLOCK_ALERT_INTERVAL_MS) return;
+  clockAlerts.set(code, now);
+  reportSubscriptionAlert(code, detail);
+}
+/** Synced clocks differ by milliseconds. A minute means this one is broken. */
+const BROKEN_CLOCK_SECONDS = 60;
+
 /** Whether a failed create failed because its expiry is now under Stripe's 30
  * minutes, judged by Stripe's own clock: the Date header of one read. The
  * builder's reply never says why, and this web's clock may be the fault. No
@@ -103,13 +119,19 @@ async function expiryTooNear(stripe: Stripe, owner: ClaimedSignupCheckout, expir
   const read = await stripe.customers
     .list({ email: owner.emailNormalized, limit: 1 })
     .catch(() => null);
-  const stripeNow = Math.floor(Date.parse(read?.lastResponse?.headers["date"] ?? "") / 1000);
+  if (!read) return false;
+  const stripeNow = Math.floor(Date.parse(read.lastResponse?.headers["date"] ?? "") / 1000);
+  if (Number.isNaN(stripeNow)) {
+    alertClock("signup-stripe-clock-unreadable");
+    return false;
+  }
   const secondsLeft = expiresAt - stripeNow;
-  if (!(secondsLeft < MIN_STRIPE_SESSION_SECONDS)) return false;
-  reportSubscriptionAlert("signup-session-expiry-too-near", {
-    secondsLeft,
-    webClockBehindSeconds: stripeNow - Math.floor(Date.now() / 1000),
-  });
+  // Exactly 30 minutes is enough for Stripe.
+  if (secondsLeft >= MIN_STRIPE_SESSION_SECONDS) return false;
+  const webClockBehindSeconds = stripeNow - Math.floor(Date.now() / 1000);
+  const detail = { secondsLeft, webClockBehindSeconds };
+  if (webClockBehindSeconds >= BROKEN_CLOCK_SECONDS) alertClock("signup-web-clock-behind", detail);
+  else reportSubscriptionAlert("signup-session-expiry-too-near", detail);
   return true;
 }
 
@@ -166,13 +188,14 @@ function readSession(session: StripeSession): SignupStripeSession {
 
 /** The session this attempt's own create made, or null if Stripe has none. A
  * paid session of any attempt comes first: an intent still open has not
- * delivered it, so its buyer must neither pay again nor be forgotten.
+ * delivered it, so its buyer must neither pay again nor be forgotten. Two paid
+ * ones mean the buyer was charged twice, which always alerts.
  */
 export async function findSignupSession(
   { payments: { stripe }, configuration: { live } }: Services,
   owner: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
   pinned: SignupCheckoutOrder,
-): Promise<string | null> {
+): Promise<FoundSignupSession | null> {
   // Only this intent's guest customers can own its missing session.
   // Never use a partial history or a search result as proof of absence.
   const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
@@ -194,8 +217,10 @@ export async function findSignupSession(
         session.client_reference_id === owner.intentId &&
         session.metadata?.["signup_intent_id"] === owner.intentId,
     );
-  const paid = sessions.find((session) => session.status === "complete");
-  if (paid) return paid.id;
+  const completed = sessions.filter((session) => session.status === "complete");
+  if (completed.length > 1)
+    reportSubscriptionAlert("signup-sessions-paid-twice", { paid: completed.length });
+  if (completed[0]) return { id: completed[0].id, paid: true };
   const matches = sessions.filter((session) => {
     const attempt = session.metadata?.["signup_attempt"];
     // Pre-stamp sessions have no attempt number. Only a still-live session for
@@ -206,7 +231,7 @@ export async function findSignupSession(
       : attempt === String(owner.attempt);
   });
   if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
-  return matches[0]?.id ?? null;
+  return matches[0] ? { id: matches[0].id, paid: false } : null;
 }
 
 type ClosableSession = { readonly id: string; readonly status: string | null };

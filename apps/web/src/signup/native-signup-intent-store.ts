@@ -882,7 +882,8 @@ export async function sweepNativeSignupIntents(
 /** Rows read, and Stripe calls in flight, at once. */
 export const RELEASE_PAGE = 10;
 /** A run stops here and alerts. Rows it cannot settle are read first again the
- * next day, so enough of them would hide the rest.
+ * next day, so enough of them would hide the rest. Held paid rows are not
+ * among those: they are read last.
  */
 export const RELEASE_MAX_ROWS = 500;
 /** A session just past its expiry can still read open, or be paid with its
@@ -895,14 +896,19 @@ export const RELEASE_SETTLE_MS = 5 * 60 * 1000;
  */
 export type RecordedSessionStatus = "open" | "complete" | "expired" | "missing" | null;
 
+/** A session looked up by its intent. `paid` can be any attempt's. */
+export type FoundSignupSession = { readonly id: string; readonly paid: boolean };
+
 /** What the release reads from Stripe. */
 export type SignupSessionReader = {
   readonly status: (sessionId: string) => Promise<RecordedSessionStatus>;
-  /** The session this attempt's create made, or null if none landed. */
+  /** A paid session of any attempt, else the one this attempt's create made, or
+   * null if none landed.
+   */
   readonly find: (
     attempt: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
     order: SignupCheckoutOrder,
-  ) => Promise<string | null>;
+  ) => Promise<FoundSignupSession | null>;
 };
 
 /** How many intents ended each way. Only `released` ones left their state. */
@@ -947,7 +953,8 @@ async function lapsedStatus(
   if (!order) return "expired";
   if (!row.email) return "unchecked";
   const found = await stripe.find({ ...row, emailNormalized: row.email }, order);
-  return found ? stripe.status(found) : "expired";
+  if (!found) return "expired";
+  return found.paid ? "complete" : stripe.status(found.id);
 }
 
 /**
@@ -956,10 +963,10 @@ async function lapsedStatus(
  * a new link opens from, but only when Stripe shows nothing payable or paid.
  * That covers an `opening` attempt too: its session can be paid without ever
  * being recorded here. A paid one is left for its delivery, however late, and
- * counted. One intent's failure never stops the rest. Oldest session first,
- * since those are the closest to deletion: a paid one is seen, and held, before
- * newer rows can fill the run. `identityHmac` is the primary key, so the pair
- * pages without skipping a row.
+ * counted. One intent's failure never stops the rest. Rows go in the order
+ * retention would delete them, so a paid one is held before it can go, and one
+ * already held waits behind every row that is not. `identityHmac` is the
+ * primary key, so the pair pages without skipping a row.
  */
 export async function releaseExpiredSignupSessions(
   database: Database,
@@ -981,8 +988,9 @@ export async function releaseExpiredSignupSessions(
       () => "failed",
     );
   };
+  const seen = new Set<string>();
   /** True when the run stopped at its cap. */
-  const page = async (after: { at: Date; id: string }, before: number): Promise<boolean> => {
+  const page = async (after: { at: Date; id: string }): Promise<boolean> => {
     const rows = await database
       .select({
         identityHmac: nativeSignupIntents.identityHmac,
@@ -993,6 +1001,7 @@ export async function releaseExpiredSignupSessions(
         attemptOrder: nativeSignupIntents.attemptOrder,
         sessionId: nativeSignupIntents.sessionId,
         sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
+        expiresAt: nativeSignupIntents.expiresAt,
       })
       .from(nativeSignupIntents)
       .where(
@@ -1000,25 +1009,25 @@ export async function releaseExpiredSignupSessions(
           inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           lt(nativeSignupIntents.sessionExpiresAt, settled),
           or(
-            gt(nativeSignupIntents.sessionExpiresAt, after.at),
+            gt(nativeSignupIntents.expiresAt, after.at),
             and(
-              eq(nativeSignupIntents.sessionExpiresAt, after.at),
+              eq(nativeSignupIntents.expiresAt, after.at),
               gt(nativeSignupIntents.identityHmac, after.id),
             ),
           ),
         ),
       )
-      .orderBy(asc(nativeSignupIntents.sessionExpiresAt), asc(nativeSignupIntents.identityHmac))
+      .orderBy(asc(nativeSignupIntents.expiresAt), asc(nativeSignupIntents.identityHmac))
       .limit(RELEASE_PAGE);
-    outcomes.push(...(await Promise.all(rows.map(settle))));
+    // A row this run just held has moved back, so the run can meet it again.
+    const unseen = rows.filter((row) => !seen.has(row.identityHmac));
+    for (const row of unseen) seen.add(row.identityHmac);
+    outcomes.push(...(await Promise.all(unseen.map(settle))));
     const last = rows.at(-1);
-    if (!last?.sessionExpiresAt || rows.length < RELEASE_PAGE) return false;
-    const read = before + rows.length;
-    return (
-      read >= RELEASE_MAX_ROWS || page({ at: last.sessionExpiresAt, id: last.identityHmac }, read)
-    );
+    if (!last || rows.length < RELEASE_PAGE) return false;
+    return seen.size >= RELEASE_MAX_ROWS || page({ at: last.expiresAt, id: last.identityHmac });
   };
-  const capped = await page({ at: new Date(0), id: "" }, 0);
+  const capped = await page({ at: new Date(0), id: "" });
   const count = (outcome: ReleaseOutcome) => outcomes.filter((each) => each === outcome).length;
   return {
     released: count("released"),

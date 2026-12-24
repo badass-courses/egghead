@@ -1,5 +1,6 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { discountKey, resolveDiscount } from "@egghead/discounts/catalog";
+import { signupGuestCustomerMetadata } from "@egghead/core/membership-offer";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ClaimedSignupCheckout } from "../../src/signup/native-signup-intent-store";
 
@@ -12,6 +13,7 @@ const io = vi.hoisted(() => ({
   create: vi.fn(),
   retrieve: vi.fn(),
   list: vi.fn(),
+  sessions: vi.fn(),
   close: vi.fn(),
 }));
 vi.mock("../../src/subscriptions/catalog", () => ({
@@ -76,7 +78,11 @@ function setup(live: boolean) {
     retrieve: async () => customer(),
     list: io.list,
   });
-  Object.assign(stripe.checkout.sessions, { create: io.create, retrieve: io.retrieve });
+  Object.assign(stripe.checkout.sessions, {
+    create: io.create,
+    retrieve: io.retrieve,
+    list: io.sessions,
+  });
   io.services.mockReturnValue({ payments: { stripe }, configuration: { live } });
   const store = {
     begin: vi.fn(async () => null),
@@ -254,6 +260,41 @@ it("a reply the parser refuses records nothing, and the next click replays the s
   expect(store.reserveExpiry).toHaveBeenCalledOnce();
 });
 
+it.each([1, 2])(
+  "a click past the replay window that finds %i paid session(s) is already paid and touches nothing",
+  async (paid) => {
+    const { ports, store } = setup(true);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    // Attempt 1's session, and perhaps attempt 2's. This click is on attempt 3,
+    // which reserved another expiry.
+    io.list.mockResolvedValue({
+      has_more: false,
+      data: [
+        { id: "cus_guest", email, livemode: true, metadata: signupGuestCustomerMetadata(intentId) },
+      ],
+    });
+    const sessions = [1, 2].slice(0, paid).map((attempt) =>
+      Object.assign(live(NOW - 600), {
+        id: `cs_live_${attempt}`,
+        status: "complete",
+        metadata: { signup_intent_id: intentId, signup_attempt: String(attempt) },
+      }),
+    );
+    io.sessions.mockResolvedValue({ has_more: false, data: sessions });
+    const owner = { ...claimed, step: { kind: "recover", order, deadline: NOW + 1500 } } as const;
+    expect(await openSignupSession(owner, order, ports)).toEqual({
+      kind: "refused",
+      reason: "already-paid",
+    });
+    for (const untouched of [io.retrieve, io.close, io.open, ...Object.values(store)])
+      expect(untouched).not.toHaveBeenCalled();
+    // One paid session is no expiry mismatch. Two are a double charge.
+    expect(log.mock.calls).toEqual(
+      paid === 1 ? [] : [['[egghead-subscriptions] alert=signup-sessions-paid-twice {"paid":2}']],
+    );
+  },
+);
+
 /** One Stripe read, `ahead` seconds in front of web's clock. */
 const stripeClock = (ahead: number) => ({
   data: [],
@@ -261,9 +302,17 @@ const stripeClock = (ahead: number) => ({
   lastResponse: { headers: { date: new Date((NOW + ahead) * 1000).toUTCString() } },
 });
 
+/** Alerts about a clock repeat every five minutes. Each test starts later. */
+let uptime = 0;
+const later = (minutes: number) => {
+  uptime += minutes * 60_000;
+  vi.spyOn(performance, "now").mockReturnValue(uptime);
+};
+
 it.each([true, false])(
   "a create Stripe finds too near its expiry asks for a retry and measures the clocks (live %s)",
   async (isLive) => {
+    later(60);
     const { ports, store } = setup(isLive);
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const create = isLive ? io.open : io.create;
@@ -277,29 +326,76 @@ it.each([true, false])(
     expect(create).toHaveBeenCalledOnce();
     expect(log.mock.calls).toEqual([
       [
-        '[egghead-subscriptions] alert=signup-session-expiry-too-near {"secondsLeft":1740,"webClockBehindSeconds":360}',
+        '[egghead-subscriptions] alert=signup-web-clock-behind {"secondsLeft":1740,"webClockBehindSeconds":360}',
       ],
     ]);
-    // The attempt stays as it was: a create may still have landed.
+    // The attempt stays reserved and pinned: a create may still have landed.
+    expect(store.reserveExpiry).toHaveBeenCalledExactlyOnceWith(claimed, EXPIRY);
+    expect(store.pin).toHaveBeenCalledExactlyOnceWith(claimed, order);
     expect(store.record).not.toHaveBeenCalled();
     expect(store.begin).not.toHaveBeenCalled();
   },
 );
+
+it("a slow clock refuses every click and alerts at most every five minutes; a slow trip alerts each time", async () => {
+  later(60);
+  const { ports } = setup(true);
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  io.open.mockRejectedValue(new Error("Membership payments are unavailable"));
+  const retry = async (deadline: number) =>
+    expect(
+      await openSignupSession(
+        { ...claimed, step: { kind: "recover", order, deadline } },
+        order,
+        ports,
+      ),
+    ).toEqual({ kind: "refused", reason: "checkout-retry" });
+  const codes = () => log.mock.calls.map(([line]) => /alert=([a-z-]+)/.exec(String(line))?.[1]);
+  io.list.mockResolvedValue(stripeClock(360));
+  await retry(EXPIRY);
+  await retry(EXPIRY);
+  later(4);
+  await retry(EXPIRY);
+  expect(codes()).toEqual(["signup-web-clock-behind"]);
+  later(1);
+  await retry(EXPIRY);
+  expect(codes()).toEqual(["signup-web-clock-behind", "signup-web-clock-behind"]);
+  // Clocks under a minute apart: this replay just left it late.
+  log.mockClear();
+  io.list.mockResolvedValue(stripeClock(59));
+  await retry(NOW + 1801);
+  await retry(NOW + 1801);
+  expect(codes()).toEqual(["signup-session-expiry-too-near", "signup-session-expiry-too-near"]);
+  io.list.mockResolvedValue(stripeClock(60));
+  later(5);
+  await retry(NOW + 1801);
+  expect(codes().at(-1)).toBe("signup-web-clock-behind");
+});
 
 it("a create that failed with enough time left at Stripe keeps its own error", async () => {
   const { ports } = setup(true);
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const failed = async () =>
     expect(openSignupSession(claimed, order, ports)).rejects.toThrow("unavailable");
+  later(60);
   io.open.mockRejectedValue(new Error("Membership payments are unavailable"));
-  io.list.mockResolvedValueOnce(stripeClock(299));
+  // Exactly 30 minutes left is enough for Stripe. One second less is not.
+  io.list.mockResolvedValueOnce(stripeClock(300));
   await failed();
-  // Nor when Stripe cannot say what time it is.
-  io.list.mockResolvedValueOnce({ data: [], has_more: false });
-  await failed();
+  // Nor is it the clock when Stripe can't be read at all.
   io.list.mockRejectedValueOnce(new Error("Stripe is unavailable"));
   await failed();
   expect(log).not.toHaveBeenCalled();
+  io.list.mockResolvedValueOnce(stripeClock(301));
+  expect((await openSignupSession(claimed, order, ports)).kind).toBe("refused");
+  log.mockClear();
+  // A reply that names no time would switch all this off, so it says so, once.
+  io.list.mockResolvedValue({ data: [], has_more: false, lastResponse: { headers: {} } });
+  await failed();
+  await failed();
+  expect(log.mock.calls).toEqual([
+    ["[egghead-subscriptions] alert=signup-stripe-clock-unreadable {}"],
+  ]);
 });
 
 it("a builder that drops the expiry gets its 24-hour session alerted, closed and refused", async () => {

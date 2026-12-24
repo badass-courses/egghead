@@ -461,12 +461,24 @@ buyer sees a checkout error on each click for up to a day. They are never
 charged twice.
 
 When a create fails and Stripe's own clock shows its expiry was under 30 minutes
-away, the buyer is asked to try again in a few minutes and web alerts
-`signup-session-expiry-too-near`. Read `webClockBehindSeconds`: near zero means
-a slow trip or a late replay, and a few in a day need nothing. Large and on
-every click means web's clock is behind Stripe's by more than the five minutes,
-and no new signup can open until it is right. Any other failed create stays
-`signup-checkout-failed`.
+away, the buyer is asked to try again in a few minutes. The attempt stays as it
+was, because the create may have landed: the next click replays it or looks it
+up before any new one. Any other failed create stays `signup-checkout-failed`.
+The alerts:
+
+- `signup-session-expiry-too-near`: one slow trip or late replay. A few in a day
+  need nothing.
+- **`signup-web-clock-behind`: act now.** Web's clock is at least a minute behind
+  Stripe's. Past five minutes every new signup is refused, and none can open
+  until the clock is right. Each server repeats it at most every five minutes, so
+  the count does not show how many buyers were refused.
+- `signup-stripe-clock-unreadable`: Stripe's reply had no usable `Date` header, so
+  web can't tell any of this and the buyer sees the general checkout error. Also
+  at most every five minutes from each server.
+
+`signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
+was charged twice. The first delivery gives access and the second is parked for
+a refund. Check that both arrived, and refund the extra one.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -708,10 +720,11 @@ alone:
 
 The next run looks at each unsettled row again, so it alerts daily until
 retention deletes it: a week after the intent expires, or 37 days after the
-session did for a paid one. Each run starts from the oldest session. A capped
-run that released rows is a backlog the next one continues; one that released
-none has 500 stuck rows hiding newer ones, which could then be deleted unseen.
-Fix those within the week.
+session did for a paid one. Each run reads rows in the order retention would
+delete them, so paid rows already held come last and never hide others. A capped
+run that released rows is a backlog the next one continues. One that released
+none has 500 rows it can't settle, and newer ones behind them could be deleted
+unseen, unless its `paid` count shows most are held. Fix the rest within the week.
 Each run logs every count, and `capped`, in a `native-signup-session-release`
 receipt.
 
@@ -762,7 +775,7 @@ session. If the response is lost and the offer changes, web checks the
 intent’s guest customers for that attempt and retrieves its current status.
 An unsent attempt can be replaced immediately. If a create may still be in
 flight and Stripe has no visible session, a retry waits until the session
-appears or Stripe would refuse the create, six minutes after the first click.
+appears or Stripe would refuse the create, six minutes after it was sent.
 
 Builder reads the guest customer from Stripe before creating Checkout, even
 when Stripe replays an earlier customer creation. A positive balance sends

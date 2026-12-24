@@ -1,6 +1,10 @@
 import type { signupDebitRefusal } from "@egghead/core/membership-offer";
 import type { ProInterval } from "../subscriptions/public-offer";
-import type { ClaimedSignupCheckout, SignupCheckoutOrder } from "./native-signup-intent-store";
+import type {
+  ClaimedSignupCheckout,
+  FoundSignupSession,
+  SignupCheckoutOrder,
+} from "./native-signup-intent-store";
 import type { SignupRoute } from "./signup-route";
 
 /** What the buyer picked on the click page. The quote is re-checked against
@@ -30,7 +34,10 @@ export type SignupCheckoutRefusal =
   | "already-paid"
   /** Another click owns the current attempt and has not shown its session yet. */
   | "checkout-pending"
-  /** Stripe takes no create for this attempt any more. A later click opens a new one. */
+  /** Stripe took no create this close to the attempt's expiry. The attempt stays
+   * as it was, since that create may have landed: the next click replays it or
+   * looks it up before any new one.
+   */
   | "checkout-retry"
   /** A recorded session is open but not this intent's: refused and alerted. */
   | "needs-support";
@@ -135,12 +142,13 @@ export type SignupSessionPorts = {
     expiresAt: number | undefined,
   ) => Promise<string | null | SignupCreateRefusal>;
   /** Finds this attempt's own session at Stripe when its create cannot be
-   * replayed: the coupon changed, or too little time is left for a create.
+   * replayed: the coupon changed, or too little time is left for a create. A
+   * `paid` one may be an earlier attempt's, so it is never recorded here.
    */
   readonly recoverSession: (
     owner: ClaimedSignupCheckout,
     pinned: SignupCheckoutOrder,
-  ) => Promise<string | null>;
+  ) => Promise<FoundSignupSession | null>;
   /** Close an open, unpaid session of this intent (live: through the builder).
    * `complete` means the buyer paid before it closed (Sol r3 pay p2).
    */
@@ -339,8 +347,9 @@ export async function openSignupSession(
       !step.deadline ||
       step.deadline <= now + MIN_STRIPE_SESSION_SECONDS)
   ) {
-    const id = await ports.recoverSession(claimed, step.order);
-    if (id) return settle(claimed, id, MAX_NEW_ATTEMPTS, step.deadline);
+    const found = await ports.recoverSession(claimed, step.order);
+    if (found?.paid) return refused("already-paid");
+    if (found) return settle(claimed, found.id, MAX_NEW_ATTEMPTS, step.deadline);
     // No list result alone can rule out a create still in flight. Either win
     // the race before dispatch (a discounted create always reserved first), or
     // wait until Stripe would refuse that create: it carries the reserved
