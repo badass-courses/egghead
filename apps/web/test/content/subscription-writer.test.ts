@@ -824,6 +824,11 @@ describe("Payments from the production membership writer", () => {
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );
+    // A session reply must say when it expires. Web then checks that with Stripe.
+    send.mockImplementationOnce(reply({ ...hosted, expires_at: undefined }));
+    await expect(builderSignupCheckout(request)).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {

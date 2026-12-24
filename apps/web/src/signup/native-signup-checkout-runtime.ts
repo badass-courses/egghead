@@ -47,6 +47,7 @@ import {
   recordSignupCheckoutSession,
   reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
+  type SignupCheckoutOrder,
 } from "./native-signup-intent-store";
 import { runtimeSignupStartDeps } from "./native-signup-runtime";
 import { mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
@@ -148,6 +149,46 @@ function readSession(session: StripeSession): SignupStripeSession {
   };
 }
 
+/** The session this attempt's own create made, or null if Stripe has none. */
+export async function findSignupSession(
+  { payments: { stripe }, configuration: { live } }: Services,
+  owner: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
+  pinned: SignupCheckoutOrder,
+): Promise<string | null> {
+  // Only this intent's guest customers can own its missing session.
+  // Never use a partial history or a search result as proof of absence.
+  const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
+  if (customers.has_more) throw new FixedMessageError("Incomplete guest history");
+  const guests = customers.data.filter(
+    (customer) =>
+      customer.livemode === live &&
+      customer.email === owner.emailNormalized &&
+      isSignupGuestCustomer(customer.metadata, owner.intentId),
+  );
+  const pages = await Promise.all(
+    guests.map((customer) => stripe.checkout.sessions.list({ customer: customer.id, limit: 10 })),
+  );
+  if (pages.some((page) => page.has_more)) throw new FixedMessageError("Incomplete guest history");
+  const matches = pages
+    .flatMap((page) => page.data)
+    .filter((session) => {
+      if (
+        session.client_reference_id !== owner.intentId ||
+        session.metadata?.["signup_intent_id"] !== owner.intentId
+      )
+        return false;
+      const attempt = session.metadata["signup_attempt"];
+      // Pre-stamp sessions have no attempt number. Only a still-live
+      // or paid session for the pinned offer can be its missing reply. Full
+      // price needs this too: a builder that drops the expiry drops the stamp.
+      return attempt === undefined
+        ? session.status !== "expired" && readSession(session).discountKey === pinned.discountKey
+        : attempt === String(owner.attempt);
+    });
+  if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
+  return matches[0]?.id ?? null;
+}
+
 type ClosableSession = { readonly id: string; readonly status: string | null };
 type SessionCloser = {
   readonly checkout: {
@@ -218,43 +259,7 @@ export function signupSessionPorts(
   return {
     live,
     retrieve: async (sessionId) => readSession(await stripe.checkout.sessions.retrieve(sessionId)),
-    recoverSession: async (owner, pinned) => {
-      // Only this intent's guest customers can own its missing session.
-      // Never use a partial history or a search result as proof of absence.
-      const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
-      if (customers.has_more) throw new FixedMessageError("Incomplete guest history");
-      const guests = customers.data.filter(
-        (customer) =>
-          customer.livemode === live &&
-          customer.email === owner.emailNormalized &&
-          isSignupGuestCustomer(customer.metadata, owner.intentId),
-      );
-      const pages = await Promise.all(
-        guests.map((customer) =>
-          stripe.checkout.sessions.list({ customer: customer.id, limit: 10 }),
-        ),
-      );
-      if (pages.some((page) => page.has_more))
-        throw new FixedMessageError("Incomplete guest history");
-      const matches = pages
-        .flatMap((page) => page.data)
-        .filter((session) => {
-          if (
-            session.client_reference_id !== owner.intentId ||
-            session.metadata?.["signup_intent_id"] !== owner.intentId
-          )
-            return false;
-          const attempt = session.metadata["signup_attempt"];
-          // Pre-stamp sessions have no attempt number. Only a still-live
-          // or paid session for the pinned offer can be its missing reply.
-          return attempt === undefined
-            ? session.status !== "expired" &&
-                readSession(session).discountKey === pinned.discountKey
-            : attempt === String(owner.attempt);
-        });
-      if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
-      return matches[0]?.id ?? null;
-    },
+    recoverSession: (owner, pinned) => findSignupSession(services, owner, pinned),
     create: async (owner, order, expiresAt) => {
       // Everything here comes from the pinned order and reserved expiry or is
       // fixed, so a replay sends the same request under the same idempotency key.

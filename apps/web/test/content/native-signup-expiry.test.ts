@@ -73,6 +73,10 @@ function setup(live: boolean) {
       return customer();
     },
     retrieve: async () => customer(),
+    // No click here has a session to look for.
+    list: async () => {
+      throw new Error("unexpected lookup");
+    },
   });
   Object.assign(stripe.checkout.sessions, { create: io.create, retrieve: io.retrieve });
   io.services.mockReturnValue({ payments: { stripe }, configuration: { live } });
@@ -117,12 +121,22 @@ beforeEach(() => {
     expires_at: NOW + 1860,
     livemode: false,
   };
-  io.open.mockResolvedValue({ ...session, livemode: true });
-  io.create.mockResolvedValue(session);
+  // Stripe refuses a new session that would close within 30 minutes.
+  const taken = (expiry: number | undefined) => {
+    if (expiry !== undefined && expiry < NOW + 30 * 60) throw new Error("expires_at too near");
+  };
+  io.open.mockImplementation(async (body: { expiresAt?: number }) => {
+    taken(body.expiresAt);
+    return { ...session, livemode: true };
+  });
+  io.create.mockImplementation(async (body: { expires_at?: number }) => {
+    taken(body.expires_at);
+    return session;
+  });
 });
 afterEach(() => {
   vi.restoreAllMocks();
-  vi.clearAllMocks();
+  vi.resetAllMocks();
 });
 
 const EXPIRY = NOW + 31 * 60;
@@ -194,7 +208,46 @@ it("a click reserves 31 minutes, pins, then sends that expiry and records the se
   const sequence = [store.reserveExpiry, store.pin, io.open, io.retrieve, store.record].map(
     (step) => step.mock.invocationCallOrder[0],
   );
+  expect(sequence.every(Number.isInteger)).toBe(true);
   expect(sequence).toEqual(sequence.toSorted((a = 0, b = 0) => a - b));
+});
+
+/** What a live replay of attempt 3 sends the builder. */
+const request = {
+  action: "signup-checkout",
+  signupIntentId: intentId,
+  attempt: 3,
+  email,
+  ...order,
+};
+
+it.each([undefined, NOW + 86_400])(
+  "Stripe's own expiry decides, whatever the builder's reply says (%s)",
+  async (expires_at) => {
+    const { ports, store } = setup(true);
+    io.open.mockResolvedValue({ id: "cs_test_1", expires_at });
+    io.retrieve.mockResolvedValue(live(EXPIRY));
+    expect((await openSignupSession(claimed, order, ports)).kind).toBe("opened");
+    expect(store.record).toHaveBeenCalledExactlyOnceWith(
+      claimed,
+      expect.objectContaining({ id: "cs_test_1", expiresAt: new Date(EXPIRY * 1000) }),
+    );
+  },
+);
+
+it("a reply the parser refuses records nothing, and the next click replays the same request", async () => {
+  const { ports, store } = setup(true);
+  io.open.mockRejectedValueOnce(new Error("Membership payments are unavailable"));
+  await expect(openSignupSession(claimed, order, ports)).rejects.toThrow("unavailable");
+  expect(store.record).not.toHaveBeenCalled();
+  io.retrieve.mockResolvedValue(live(EXPIRY));
+  const next = { ...claimed, step: { kind: "recover", order, deadline: EXPIRY } } as const;
+  expect((await openSignupSession(next, order, ports)).kind).toBe("opened");
+  expect(io.open.mock.calls).toEqual([
+    [{ ...request, expiresAt: EXPIRY }],
+    [{ ...request, expiresAt: EXPIRY }],
+  ]);
+  expect(store.record).toHaveBeenCalledOnce();
 });
 
 it("a builder that drops the expiry gets its 24-hour session alerted, closed and refused", async () => {
@@ -218,6 +271,23 @@ it("a builder that drops the expiry gets its 24-hour session alerted, closed and
   expect(JSON.stringify(log.mock.calls)).not.toContain("cs_test_1");
 });
 
+it("a mismatched session paid as it closes is already paid; one that cannot be closed fails; both alert", async () => {
+  const { ports, store } = setup(true);
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  io.retrieve.mockResolvedValue(live(NOW + 86_400));
+  io.close.mockResolvedValueOnce("complete");
+  expect(await openSignupSession(claimed, order, ports)).toEqual({
+    kind: "refused",
+    reason: "already-paid",
+  });
+  io.close.mockRejectedValueOnce(new Error("Membership payments are unavailable"));
+  await expect(openSignupSession(claimed, order, ports)).rejects.toThrow("unavailable");
+  const alert = [expect.stringContaining("alert=signup-session-expiry-mismatch")];
+  expect(log.mock.calls).toEqual([alert, alert]);
+  expect(store.record).not.toHaveBeenCalled();
+  expect(store.begin).not.toHaveBeenCalled();
+});
+
 it("a replay sends the expiry reserved before it, and reserves nothing new", async () => {
   const { ports, store } = setup(true);
   const deadline = NOW + 1830;
@@ -225,7 +295,8 @@ it("a replay sends the expiry reserved before it, and reserves nothing new", asy
   const owner = { ...claimed, step: { kind: "recover", order, deadline } } as const;
   expect((await openSignupSession(owner, order, ports)).kind).toBe("opened");
   expect(store.reserveExpiry).not.toHaveBeenCalled();
-  expect(io.open).toHaveBeenCalledWith(expect.objectContaining({ expiresAt: deadline }));
+  expect(store.begin).not.toHaveBeenCalled();
+  expect(io.open).toHaveBeenCalledExactlyOnceWith({ ...request, expiresAt: deadline });
 });
 
 it.each([true, false])(
@@ -236,7 +307,15 @@ it.each([true, false])(
     const owner = { ...claimed, step: { kind: "recover", order } } as const;
     expect((await openSignupSession(owner, order, ports)).kind).toBe("opened");
     expect(store.reserveExpiry).not.toHaveBeenCalled();
-    const sent = JSON.stringify((isLive ? io.open : io.create).mock.calls[0]?.[0]);
+    expect(store.begin).not.toHaveBeenCalled();
+    const create = isLive ? io.open : io.create;
+    expect(create).toHaveBeenCalledOnce();
+    if (isLive) expect(io.open).toHaveBeenCalledWith(request);
+    else
+      expect(io.create.mock.calls[0]?.[1]).toEqual({
+        idempotencyKey: `egghead-signup-checkout:${intentId}:3`,
+      });
+    const sent = JSON.stringify(create.mock.calls[0]?.[0]);
     expect(sent).toContain(intentId);
     expect(sent).not.toMatch(/expiresAt|expires_at|signup_attempt/);
   },

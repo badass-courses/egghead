@@ -98,9 +98,12 @@ const membershipStatements = new Set([
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?)) for update",
   "select `identityHmac` from `egghead_NativeSignupIntent` where ((`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
   "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
-  // Abandoned checkouts (releaseExpiredSignupSessions): candidates only. The
-  // lock and the write reuse the click's own statements below.
-  "select `identityHmac`, `intentId`, `attempt`, `sessionId` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` < ? and `egghead_NativeSignupIntent`.`identityHmac` > ?) order by `egghead_NativeSignupIntent`.`identityHmac` asc limit ?",
+  // Abandoned checkouts (releaseExpiredSignupSessions): the candidates, and the
+  // longer life of a paid one. The release itself reuses the click's intent
+  // lock and its new-attempt update below (lockSignupLinkIntent,
+  // beginSignupCheckoutAttempt).
+  "update `egghead_NativeSignupIntent` set `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`expiresAt` < ?)",
+  "select `identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptOrder`, `sessionId`, `sessionExpiresAt` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`sessionExpiresAt` < ? and `egghead_NativeSignupIntent`.`identityHmac` > ?) order by `egghead_NativeSignupIntent`.`identityHmac` asc limit ?",
   // Native signup fulfilment: the intent lock, the buyer's user, the guest
   // customer row, the offer lookup, and the fulfilled or parked intent.
   "insert into `egghead_MerchantCustomer` (`id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status`) values (?, default, ?, ?, ?, ?, ?)",

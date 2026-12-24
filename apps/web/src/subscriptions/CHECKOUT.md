@@ -453,7 +453,10 @@ the builder is not sending `expires_at`: check its deployed version. **Builder
 must be live first.** A builder from before this change accepts the field and
 drops it, so new web in front of it refuses every new full-price signup
 checkout. Discounted ones still work. To roll back, revert web first, then
-builder.
+builder. The older web replays a full-price attempt left in `opening` without
+its expiry, under the same key, and Stripe refuses the changed request. That
+buyer sees a checkout error on each click for up to a day. They are never
+charged twice.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -647,7 +650,10 @@ whatever the traffic and whether or not native signup is on. It works in
 batches of 100 until none are left:
 
 - an unpaid intent loses its address at link or session expiry;
-- it is deleted 7 days after that;
+- it is deleted 7 days after that, whether `started`, `opening` or
+  `session_open`;
+- an intent the release step below finds paid but undelivered gets 30 days from
+  its session's expiry first, because fulfilment needs the row;
 - an intent whose address is erasure-suppressed is deleted at once;
 - a parked intent keeps its address for 30 days after parking, so Support can
   find the case, then follows the same two rules;
@@ -658,27 +664,41 @@ A new start at the address of a fulfilled intent begins a new intent. It keeps
 no link to the old account, so erasing that account later leaves the new
 guest's checkout alone.
 
-The same run then reads Stripe for each `session_open` intent more than five
-minutes past its recorded session expiry. If Stripe says the session expired,
-the intent goes back to `started`, so an abandoned checkout can read
-`session_open` for up to a day. This is a read because the live endpoint does
-not subscribe to `checkout.session.expired`. Nothing else is changed, only
-counted. Alerts carry counts alone:
+The same run then reads Stripe for each `session_open` or `opening` intent more
+than five minutes past its session expiry. An `opening` one never recorded a
+session, so the run looks for it the way a returning click does. If the session
+expired, or none was made, the intent goes back to `started`, so an abandoned
+checkout can stay in either state for up to a day. This is a read because the
+live endpoint does not subscribe to `checkout.session.expired`. A full-price
+attempt left in `opening` from before reserved expiries has no expiry here, so
+this run never sees it. Everything else is only counted. Alerts carry counts
+alone:
 
 - `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
   arrived. A buyer paid and has no access. Find the failed webhook delivery in
-  Stripe and resend it.
+  Stripe and resend it. It works for 30 days after the session's expiry, and
+  for the 7 days before the row is deleted. After that the row is gone and the
+  delivery is held for buyer review. The count stays until the delivery lands
+  or the row goes, even if the payment was refunded.
 - `native-signup.sessions.mismatch`: a session is still open past the expiry we
   recorded (`open`), or the recorded id is another session or the other Stripe
   mode (`mismatched`).
 - `native-signup.sessions.missing`: Stripe has no such session.
 - `native-signup.sessions.unread`: Stripe could not be read.
-- `native-signup.sessions.release-failed`: the database write failed.
+- `native-signup.sessions.unchecked`: an `opening` intent already lost the
+  address the lookup needs. Search Stripe customers by the intent's
+  `signup_intent_id` metadata.
+- `native-signup.sessions.release-failed`: a database write failed.
+- `native-signup.sessions.capped`: the run stopped at 500 rows.
+- `native-signup.sessions.no-stripe`: writes are on but Stripe is not
+  configured, so nothing was read.
 
-The next run looks at each of those rows again, so an unsettled one alerts
-daily until retention deletes it. A run stops at 500 rows and the next one
-continues. Each run logs every count, and `capped`, in a
-`native-signup-session-release` receipt.
+The next run looks at each unsettled row again, so it alerts daily until
+retention deletes it, about a week later. Each run starts from the same end. A
+capped run that released rows is a backlog the next one continues; one that
+released none has 500 stuck rows hiding the rest, and those need fixing first.
+Each run logs every count, and `capped`, in a `native-signup-session-release`
+receipt.
 
 The release step runs only after the retention sweep succeeds. If the sweep
 exhausts its retries, that day's release is skipped too, under the sweep's own

@@ -8,6 +8,7 @@ import { nativeSignupIntents } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
 import {
+  NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
   signupCheckoutIdentifier,
 } from "./native-signup-identifiers";
@@ -878,96 +879,135 @@ export async function sweepNativeSignupIntents(
   return run(0);
 }
 
-/** Stripe reads in flight at once. */
-const RELEASE_PAGE = 10;
-/** A run stops here; the next day's run continues. */
+/** Rows read, and Stripe calls in flight, at once. */
+export const RELEASE_PAGE = 10;
+/** A run stops here and alerts. Rows it cannot settle are read first again the
+ * next day, so enough of them would hide the rest.
+ */
 export const RELEASE_MAX_ROWS = 500;
 /** A session just past its expiry can still read open, or be paid with its
  * delivery on the way. Neither is worth an alert yet.
  */
 export const RELEASE_SETTLE_MS = 5 * 60 * 1000;
 
-/** Stripe's status for a recorded session. `missing`: Stripe has no such
- * session. Null: another session, or the other mode.
+/** Stripe's status for one session. `missing`: Stripe has no such session.
+ * Null: another session, or the other mode.
  */
 export type RecordedSessionStatus = "open" | "complete" | "expired" | "missing" | null;
 
-/** How many intents ended each way. Only `released` ones changed. */
+/** What the release reads from Stripe. */
+export type SignupSessionReader = {
+  readonly status: (sessionId: string) => Promise<RecordedSessionStatus>;
+  /** The session this attempt's create made, or null if none landed. */
+  readonly find: (
+    attempt: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
+    order: SignupCheckoutOrder,
+  ) => Promise<string | null>;
+};
+
+/** How many intents ended each way. Only `released` ones left their state. */
 export type SignupSessionRelease = {
   readonly released: number;
   /** A click or a delivery changed the intent since its session was read. */
   readonly moved: number;
-  /** Paid at Stripe, never delivered here. */
+  /** Paid at Stripe, never delivered here. Kept for Support (holdPaidSignup). */
   readonly paid: number;
-  /** Still payable past the expiry we recorded. */
+  /** Still payable past the expiry we reserved. */
   readonly open: number;
   readonly mismatched: number;
   readonly missing: number;
   /** Stripe could not be read. */
   readonly unread: number;
-  /** The release write failed. */
+  /** Never recorded, and retention already cleared the address the lookup needs. */
+  readonly unchecked: number;
+  /** A write failed. */
   readonly failed: number;
   /** The run stopped at RELEASE_MAX_ROWS, so there may be more. */
   readonly capped: boolean;
 };
 type ReleaseOutcome = Exclude<keyof SignupSessionRelease, "capped">;
 
+/** An attempt past its session expiry, recorded (`session_open`) or not. */
+type LapsedAttempt = Pick<
+  typeof nativeSignupIntents.$inferSelect,
+  "identityHmac" | "intentId" | "attempt" | "state" | "sessionId" | "sessionExpiresAt"
+>;
+
+/** `expired` also covers an attempt with no session: its create, if one was
+ * ever sent, carried an expiry now past, so none can still land.
+ */
+async function lapsedStatus(
+  row: LapsedAttempt & { readonly email: string | null; readonly attemptOrder: string | null },
+  stripe: SignupSessionReader,
+): Promise<RecordedSessionStatus | "unchecked"> {
+  if (row.state === "session_open") return row.sessionId ? stripe.status(row.sessionId) : null;
+  // Nothing is sent before the order is pinned.
+  const { order } = readSignupOrder(row.attemptOrder);
+  if (!order) return "expired";
+  if (!row.email) return "unchecked";
+  const found = await stripe.find({ ...row, emailNormalized: row.email }, order);
+  return found ? stripe.status(found) : "expired";
+}
+
 /**
  * Abandoned checkouts, run by the scheduled native-signup-retention function.
- * An intent past its recorded session expiry goes back to `started`, the state
- * a new link opens from, but only when Stripe itself says that session expired.
- * A completed one is left for its delivery, however late, and counted. One
- * intent's failure never stops the rest. `identityHmac` is the primary key, so
- * it alone pages without skipping a row.
+ * An intent past its reserved session expiry goes back to `started`, the state
+ * a new link opens from, but only when Stripe shows nothing payable or paid.
+ * That covers an `opening` attempt too: its session can be paid without ever
+ * being recorded here. A paid one is left for its delivery, however late, and
+ * counted. One intent's failure never stops the rest. `identityHmac` is the
+ * primary key, so it alone pages without skipping a row.
  */
 export async function releaseExpiredSignupSessions(
   database: Database,
   now: Date,
-  readStatus: (sessionId: string) => Promise<RecordedSessionStatus>,
+  stripe: SignupSessionReader,
 ): Promise<SignupSessionRelease> {
   const settled = new Date(now.getTime() - RELEASE_SETTLE_MS);
   const outcomes: ReleaseOutcome[] = [];
-  const settle = async (
-    sessionId: string | null,
-    attempt: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt">,
-  ): Promise<ReleaseOutcome> => {
-    if (sessionId === null) return "mismatched";
-    const status = await readStatus(sessionId).catch(() => "unread" as const);
+  const settle = async (row: Parameters<typeof lapsedStatus>[0]): Promise<ReleaseOutcome> => {
+    const status = await lapsedStatus(row, stripe).catch(() => "unread" as const);
     if (status === null) return "mismatched";
-    if (status === "complete") return "paid";
+    if (status === "complete") {
+      await holdPaidSignup(database, row, now).catch(() => outcomes.push("failed"));
+      return "paid";
+    }
     if (status !== "expired") return status;
-    return releaseSignupSession(database, { ...attempt, sessionId }, now).then(
+    return releaseSignupAttempt(database, row, now).then(
       (released) => (released ? "released" : "moved"),
       () => "failed",
     );
   };
   /** True when the run stopped at its cap. */
-  const page = async (after: string): Promise<boolean> => {
+  const page = async (after: string, before: number): Promise<boolean> => {
     const rows = await database
       .select({
         identityHmac: nativeSignupIntents.identityHmac,
         intentId: nativeSignupIntents.intentId,
+        email: nativeSignupIntents.email,
+        state: nativeSignupIntents.state,
         attempt: nativeSignupIntents.attempt,
+        attemptOrder: nativeSignupIntents.attemptOrder,
         sessionId: nativeSignupIntents.sessionId,
+        sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
       })
       .from(nativeSignupIntents)
       .where(
         and(
-          eq(nativeSignupIntents.state, "session_open"),
+          inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           lt(nativeSignupIntents.sessionExpiresAt, settled),
           gt(nativeSignupIntents.identityHmac, after),
         ),
       )
       .orderBy(asc(nativeSignupIntents.identityHmac))
       .limit(RELEASE_PAGE);
-    outcomes.push(
-      ...(await Promise.all(rows.map(({ sessionId, ...attempt }) => settle(sessionId, attempt)))),
-    );
+    outcomes.push(...(await Promise.all(rows.map(settle))));
     const last = rows.at(-1);
     if (!last || rows.length < RELEASE_PAGE) return false;
-    return outcomes.length >= RELEASE_MAX_ROWS || page(last.identityHmac);
+    const read = before + rows.length;
+    return read >= RELEASE_MAX_ROWS || page(last.identityHmac, read);
   };
-  const capped = await page("");
+  const capped = await page("", 0);
   const count = (outcome: ReleaseOutcome) => outcomes.filter((each) => each === outcome).length;
   return {
     released: count("released"),
@@ -977,26 +1017,49 @@ export async function releaseExpiredSignupSessions(
     mismatched: count("mismatched"),
     missing: count("missing"),
     unread: count("unread"),
+    unchecked: count("unchecked"),
     failed: count("failed"),
     capped,
   };
 }
 
-/** Under the intent lock, and only while this exact session is still the
- * recorded one: a click or a delivery since the read wins. The attempt number
- * stays, so the next one has fresh Stripe idempotency keys. So does the quote
- * of an unclicked link.
+/** Fulfilment needs this row, and retention deletes an open intent a week
+ * after it expires. A paid one gets the 30 days a parked one does, once, for
+ * Support to resend its delivery.
  */
-async function releaseSignupSession(
-  database: Database,
-  lapsed: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt"> & {
-    readonly sessionId: string;
-  },
-  now: Date,
-) {
+async function holdPaidSignup(database: Database, paid: LapsedAttempt, now: Date) {
+  const until = new Date(
+    (paid.sessionExpiresAt ?? now).getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS,
+  );
+  await database
+    .update(nativeSignupIntents)
+    .set({ expiresAt: until, updatedAt: now })
+    .where(
+      and(
+        eq(nativeSignupIntents.identityHmac, paid.identityHmac),
+        eq(nativeSignupIntents.intentId, paid.intentId),
+        eq(nativeSignupIntents.attempt, paid.attempt),
+        eq(nativeSignupIntents.state, paid.state),
+        lt(nativeSignupIntents.expiresAt, until),
+      ),
+    );
+}
+
+/** Under the intent lock, and only while this attempt still stands as read: a
+ * click or a delivery since then wins. The attempt number stays, so the next
+ * one has fresh Stripe idempotency keys. So does the quote of an unclicked
+ * link. The lock and this update are the allowlisted statements
+ * lockSignupLinkIntent and beginSignupCheckoutAttempt already use, which is why
+ * it sets `attempt` to itself.
+ */
+async function releaseSignupAttempt(database: Database, lapsed: LapsedAttempt, now: Date) {
   return database.transaction(async (tx) => {
     const current = await lockSignupAttempt(tx, lapsed);
-    if (current?.intent.state !== "session_open" || current.intent.sessionId !== lapsed.sessionId)
+    if (
+      !current ||
+      current.intent.state !== lapsed.state ||
+      current.intent.sessionId !== lapsed.sessionId
+    )
       return false;
     await tx
       .update(nativeSignupIntents)
@@ -1014,7 +1077,7 @@ async function releaseSignupSession(
           eq(nativeSignupIntents.identityHmac, lapsed.identityHmac),
           eq(nativeSignupIntents.intentId, lapsed.intentId),
           eq(nativeSignupIntents.attempt, lapsed.attempt),
-          inArray(nativeSignupIntents.state, ["session_open"]),
+          inArray(nativeSignupIntents.state, [lapsed.state]),
         ),
       );
     return true;

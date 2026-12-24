@@ -10,10 +10,12 @@ import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
 import { getMembershipServices } from "../subscriptions/catalog";
 import {
+  RELEASE_MAX_ROWS,
   releaseExpiredSignupSessions,
   sweepNativeSignupIntents,
-  type RecordedSessionStatus,
+  type SignupSessionReader,
 } from "../signup/native-signup-intent-store";
+import { findSignupSession } from "../signup/native-signup-checkout-runtime";
 import { intentStoreReady } from "../signup/native-signup-runtime";
 
 export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
@@ -63,58 +65,70 @@ export async function runNativeSignupRetention(
   return { kind: "swept", ...result } as const;
 }
 
-/** Reads Stripe's current status for one recorded session. */
-export function runtimeSessionStatus() {
+/** The release's Stripe reads: one session's status, and an attempt's own
+ * session by the same lookup a returning click uses.
+ */
+export function runtimeSessionReader(): SignupSessionReader | null {
   const services = getMembershipServices();
   if (!services) return null;
   const { configuration, payments } = services;
-  return async (sessionId: string): Promise<RecordedSessionStatus> => {
-    try {
-      const session = await payments.stripe.checkout.sessions.retrieve(sessionId);
-      return session.id === sessionId && session.livemode === configuration.live
-        ? session.status
-        : null;
-    } catch (error) {
-      if (safeErrorSummary(error).code === "resource_missing") return "missing";
-      throw error;
-    }
+  return {
+    find: (attempt, order) => findSignupSession(services, attempt, order),
+    status: async (sessionId) => {
+      try {
+        const session = await payments.stripe.checkout.sessions.retrieve(sessionId);
+        return session.id === sessionId && session.livemode === configuration.live
+          ? session.status
+          : null;
+      } catch (error) {
+        if (safeErrorSummary(error).code === "resource_missing") return "missing";
+        throw error;
+      }
+    },
   };
 }
 
 /** Moves intents off sessions Stripe has expired. The live endpoint does not
  * subscribe to checkout.session.expired, so this reads Stripe instead. It is
- * also the one place that sees a paid session whose delivery never came. Every
- * alert is counts only. A row it cannot settle alerts again each day until
- * retention deletes it, about a week later.
+ * also the one place that sees a paid session whose delivery never came,
+ * recorded or not. Every alert is counts only. A row it cannot settle alerts
+ * again each day until retention deletes it: a week after the intent expires,
+ * or 30 days later for a paid one.
  */
 export async function runSignupSessionRelease(
   deps: {
     readonly writesAllowed: () => boolean;
     readonly ready: () => Promise<boolean>;
-    readonly sessionStatus: typeof runtimeSessionStatus;
+    readonly reader: typeof runtimeSessionReader;
     readonly release: typeof releaseExpiredSignupSessions;
     readonly now: () => Date;
   } = {
     writesAllowed: membershipWritesAllowed,
     ready: () => intentStoreReady(getMembershipSqlClient()),
-    sessionStatus: runtimeSessionStatus,
+    reader: runtimeSessionReader,
     release: releaseExpiredSignupSessions,
     now: () => new Date(),
   },
 ) {
   if (!deps.writesAllowed()) return { kind: "skipped", reason: "writes-blocked" } as const;
   if (!(await deps.ready())) return { kind: "skipped", reason: "no-intent-table" } as const;
-  const readStatus = deps.sessionStatus();
-  if (!readStatus) return { kind: "skipped", reason: "no-stripe" } as const;
-  const result = await deps.release(getMembershipDatabase(), deps.now(), readStatus);
+  const reader = deps.reader();
+  if (!reader) {
+    // Writes are on but nothing is watched, so say so.
+    reportSubscriptionAlert("native-signup.sessions.no-stripe");
+    return { kind: "skipped", reason: "no-stripe" } as const;
+  }
+  const result = await deps.release(getMembershipDatabase(), deps.now(), reader);
   const { capped, ...counts } = result;
-  const { paid, open, mismatched, missing, unread, failed } = counts;
+  const { paid, open, mismatched, missing, unread, unchecked, failed } = counts;
   if (paid) reportSubscriptionAlert("native-signup.sessions.paid-undelivered", { paid });
   if (open || mismatched)
     reportSubscriptionAlert("native-signup.sessions.mismatch", { open, mismatched });
   if (missing) reportSubscriptionAlert("native-signup.sessions.missing", { missing });
   if (unread) reportSubscriptionAlert("native-signup.sessions.unread", { unread });
+  if (unchecked) reportSubscriptionAlert("native-signup.sessions.unchecked", { unchecked });
   if (failed) reportSubscriptionAlert("native-signup.sessions.release-failed", { failed });
+  if (capped) reportSubscriptionAlert("native-signup.sessions.capped", { rows: RELEASE_MAX_ROWS });
   reportSubscriptionReceipt("native-signup-session-release", {
     ...counts,
     capped: capped ? 1 : 0,

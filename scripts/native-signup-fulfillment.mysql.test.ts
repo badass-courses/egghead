@@ -86,7 +86,7 @@ async function rows(sql: string, values: unknown[] = []) {
 }
 
 /** One guest: a started intent with a recorded session, as the click leaves it. */
-async function guest(label: string, address?: string) {
+async function guest(label: string, address?: string, recorded = true) {
   const n = ++sequence;
   const email = address ?? `${RUN}-${label}-${n}@example.invalid`;
   const identityHmac = await signupIdentityHmac(email);
@@ -103,12 +103,18 @@ async function guest(label: string, address?: string) {
       : null;
   assert.ok(claimed);
   const sessionId = `cs_test_${RUN}_${n}`;
-  await store.recordSignupCheckoutSession(writer, {
-    claimed,
-    sessionId,
-    sessionExpiresAt: new Date(now.getTime() + 3600_000),
-    now,
-  });
+  const sessionExpiresAt = new Date(now.getTime() + 3600_000);
+  if (recorded)
+    await store.recordSignupCheckoutSession(writer, { claimed, sessionId, sessionExpiresAt, now });
+  else
+    assert.equal(
+      await store.reserveSignupSessionExpiry(
+        writer,
+        claimed,
+        Math.floor(sessionExpiresAt.getTime() / 1000),
+      ),
+      true,
+    );
   return {
     email,
     identityHmac,
@@ -292,14 +298,20 @@ void test("fresh buyer: one user, personal org, guest customer and subscription;
   });
 });
 
+/** The release's lookup, for tests that leave no unrecorded session. */
+const find = async () => null;
+
 void test("a session paid while its release is in flight stays fulfilled; a paid one still undelivered waits for delivery", async () => {
   const later = new Date(Date.now() + 2 * 3600_000);
   // The release picked this intent as expired; payment is delivered before its write.
   const racing = await guest("release-race");
-  const paid = await store.releaseExpiredSignupSessions(writer, later, async (sessionId) => {
-    if (sessionId !== racing.sessionId) return null;
-    await fulfil(racing);
-    return "expired";
+  const paid = await store.releaseExpiredSignupSessions(writer, later, {
+    find,
+    status: async (sessionId) => {
+      if (sessionId !== racing.sessionId) return null;
+      await fulfil(racing);
+      return "expired";
+    },
   });
   assert.deepEqual([paid.released, paid.moved, paid.failed], [0, 1, 0]);
   const fulfilled = await state(racing);
@@ -308,13 +320,23 @@ void test("a session paid while its release is in flight stays fulfilled; a paid
   assert.ok(fulfilled?.["userId"]);
   // Paid, but the webhook is late: Stripe says complete, so nothing moves and delivery works.
   const late = await guest("release-late");
-  const kept = await store.releaseExpiredSignupSessions(writer, later, async (sessionId) =>
-    sessionId === late.sessionId ? "complete" : null,
-  );
+  const kept = await store.releaseExpiredSignupSessions(writer, later, {
+    find,
+    status: async (sessionId) => (sessionId === late.sessionId ? "complete" : null),
+  });
   assert.deepEqual([kept.released, kept.paid], [0, 1]);
   assert.equal((await state(late))?.["state"], "session_open");
   await fulfil(late);
   assert.equal((await state(late))?.["state"], "fulfilled");
+});
+
+void test("a session paid before it was ever recorded still fulfils from opening", async () => {
+  const buyer = await guest("unrecorded", undefined, false);
+  const opening = await state(buyer);
+  assert.deepEqual([opening?.["state"], opening?.["sessionId"]], ["opening", null]);
+  await fulfil(buyer);
+  const paid = await state(buyer);
+  assert.deepEqual([paid?.["state"], paid?.["sessionId"]], ["fulfilled", buyer.sessionId]);
 });
 
 void test("one Rails hit: the new user is linked to that Rails id", async () => {
@@ -1945,7 +1967,9 @@ for (const [selection, duration, credit, swap] of [
       duration,
       amount,
       interval: "monthly",
-      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      // The sale ends before its session does. The price quoted at the click
+      // still stands: the paid order is judged by when its session was made.
+      expiresAt: Math.floor(Date.now() / 1000) + (selection === "sale" ? 600 : 3600),
       coupon: "synthetic",
     };
     const env = {
@@ -2156,6 +2180,14 @@ for (const [selection, duration, credit, swap] of [
         assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
       }
       if (swap) {
+        if (swap !== "unsent") {
+          // The first click was five minutes ago.
+          open.expires_at -= 300;
+          await pool.query(
+            "UPDATE egghead_NativeSignupIntent SET sessionExpiresAt = ? WHERE identityHmac = ?",
+            [new Date(open.expires_at * 1000), identityHmac],
+          );
+        }
         process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
         const next = await store.issueSignupCheckoutLink(writer, {
           identityHmac,
@@ -2169,6 +2201,8 @@ for (const [selection, duration, credit, swap] of [
         });
         assert.ok(second);
         assert.equal(second.step.kind, swap === "unsent" || lost ? "recover" : "reuse");
+        const reclicked = Math.floor(Date.now() / 1000);
+        const firstDeadline = open.expires_at;
         const fresh = {
           ...expanded(secondSession(buyer)),
           status: "open",
@@ -2211,6 +2245,10 @@ for (const [selection, duration, credit, swap] of [
             assert.equal(body.discounts, undefined);
             assert.equal(body.metadata.egghead_discount, undefined);
             assert.ok(body.expires_at);
+            // Its own 31 minutes from this click, not the first attempt's deadline.
+            const at = body.expires_at - 31 * 60;
+            assert.ok(at >= reclicked && at <= Date.now() / 1000, `clicked at ${at}`);
+            assert.notEqual(body.expires_at, firstDeadline);
             fresh.expires_at = body.expires_at;
             replacements++;
             return fresh;
