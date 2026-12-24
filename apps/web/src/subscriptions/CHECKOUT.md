@@ -465,8 +465,10 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
    Void any of its invoices that is still `open`, so nothing can collect it later.
    For a `draft` one, leave it alone and page Piston and Yolk at once, as for an
-   expired session: Stripe can finalize and charge a draft. If there is one to
-   keep, the buyer must still have access through it.
+   expired session: Stripe can finalize and charge a draft. Then list its
+   invoices once more. If any has become `paid` since step 3, refund it the same
+   way. Do this again once a `draft` one is settled. If there is one to keep, the
+   buyer must still have access through it.
 
 #### What a held signup raises
 
@@ -535,7 +537,7 @@ still looks open.
   session, not the first. The `checkout-holds` report in
   [A payment without access](#a-payment-without-access) shows only the first
   reason, so `retries-exhausted` there can hide a hold from a later delivery,
-  such as a resend.
+  such as a resend after 24 hours.
 
 Then:
 
@@ -566,13 +568,17 @@ Where each hold code goes:
 
 - **`expired`:** cancel and refund it, as in
   [Cancel and refund an extra subscription](#cancel-and-refund-an-extra-subscription).
-- **`complete`, and the buyer has their seat:** the row arrived late. Nothing
-  to do.
-- **`complete`, no seat, and the intent is `parked`:** it's held. Follow its
-  hold code in [What fulfilment does](#what-fulfilment-does).
-- **`complete`, no seat, and not parked:** the delivery was missed. Resend it,
+- **`complete`, and the buyer has a seat from this subscription** (the one the
+  alert names): the row arrived late. Nothing to do.
+- **`complete`, no seat from this subscription, and the intent is `parked`:**
+  it's held. Follow its hold code in
+  [What fulfilment does](#what-fulfilment-does).
+- **`complete`, no seat from this subscription, and not parked:** the delivery
+  was missed. Resend it,
   as in [A buyer stuck at already paid](#a-buyer-stuck-at-already-paid) (step 1
   of "What to do").
+
+A seat from another subscription doesn't count. This may be a second payment.
 
 A signup session closes 35 minutes after it is created, at full price or
 discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
