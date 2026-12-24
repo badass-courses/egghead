@@ -2866,19 +2866,32 @@ void test("a guest whose old customer vanished still parks on Rails, suppression
 // are supplied.
 const { handleSubscriptionBillingEvent } =
   await import("../apps/web/src/inngest/subscription-billing");
-const { SUBSCRIPTION_DELETED_EVENT, BILLING_SIGNAL_EVENT } =
+const { SUBSCRIPTION_DELETED_EVENT } =
   await import("../apps/web/src/subscriptions/webhook-contract");
 const { membershipTopic } = await import("../apps/web/src/subscriptions/membership-events");
+const { dispatchBillingSignal } = await import("../apps/web/src/subscriptions/webhook");
+const { resolveBillingSignal } = await import("../apps/web/src/subscriptions/billing-signals");
+const { persistCheckoutSubscription } = await import("../apps/web/src/subscriptions/checkout-row");
+const { verifyTeamPurchase } = await import("../apps/web/src/subscriptions/team-fulfillment");
 const { hasLibraryAccess } = await import("../apps/web/src/subscriptions/status");
 
 const unexpected = async () => {
   throw new Error("No dispute cancel expected");
 };
-type Extra = { subscriptionId: string; customerId: string };
-/** A cancel or a refund an hour after checkout, once Stripe reads `canceled`. */
-async function afterCancel({ subscriptionId, customerId }: Extra, signal?: string) {
+type Paid = { subscriptionId: string; customerId: string; seats?: number };
+type Step = "canceled" | "refunded";
+// Stripe doesn't promise an order. The cancel still came first, so Stripe reads
+// `canceled` even when the refund's event arrives before the cancel's.
+const orders: Step[][] = [
+  ["canceled", "refunded"],
+  ["refunded", "canceled"],
+];
+
+/** One of those two events, delivered after support has canceled in Stripe. */
+async function afterCancel({ subscriptionId, customerId, seats = 1 }: Paid, step: Step) {
   const id = `evt_${randomUUID()}`;
   const now = Math.floor(Date.now() / 1000);
+  const created = now - (step === "canceled" ? 60 : 30);
   const routing = {
     stamp: {
       eventId: id,
@@ -2887,82 +2900,140 @@ async function afterCancel({ subscriptionId, customerId }: Extra, signal?: strin
       markerGeneration: 1,
       decidedAt: 1,
     },
-    eventCreated: now,
+    eventCreated: created,
     stripeCustomerId: customerId,
   };
-  const { result, lines } = await alertsDuring(() =>
-    handleSubscriptionBillingEvent(
+  const handle = (event: Parameters<typeof handleSubscriptionBillingEvent>[0]) =>
+    handleSubscriptionBillingEvent(event, async (_name, work) => work(), {
+      writesAllowed: () => true,
+      routeEvent: async () => routing,
+      loadSnapshot: async (stripeSubscriptionId, about) => ({
+        stripeSubscriptionId,
+        status: "canceled",
+        seats,
+        seatsReported: true,
+        currentPeriodEnd: now + 30 * 86400,
+        stripeCustomerId: customerId,
+        checkoutCreatedAt: now - 3600,
+        event: { id: about.id, kind: about.kind, createdAt: created, observedAt: Date.now() },
+      }),
+      reconcile: (current, ownership) => teamStore.reconcile(current, ownership),
+      ownsCustomerNow: async () => true,
+      cancelDisputedSubscription: unexpected,
+      planDisputeCancel: unexpected,
+    });
+  const results: Awaited<ReturnType<typeof handle>>[] = [];
+  const { lines } = await alertsDuring(async () => {
+    if (step === "canceled") {
+      results.push(
+        await handle({
+          name: membershipTopic(SUBSCRIPTION_DELETED_EVENT),
+          data: { stripeEvent: { id, created, data: { object: { id: subscriptionId } } }, routing },
+        }),
+      );
+      return;
+    }
+    // A refund names only its charge. The real lookup goes from there to the
+    // invoice, and from the invoice to the subscription.
+    const charge = { id: `ch_${subscriptionId}`, customer: customerId };
+    const invoice = `in_${subscriptionId}`;
+    const dispatched = await dispatchBillingSignal(
+      { id, created, type: "charge.refunded", data: { object: charge } },
       {
-        name: membershipTopic(signal ? BILLING_SIGNAL_EVENT : SUBSCRIPTION_DELETED_EVENT),
-        data: {
-          stripeEvent: { id, created: now, data: { object: { id: subscriptionId } } },
-          routing,
-          ...(signal ? { signal: { type: signal } } : {}),
+        resolve: (verified) =>
+          resolveBillingSignal(verified, {
+            charges: {
+              retrieve: async (chargeId) => {
+                assert.equal(chargeId, charge.id);
+                return { ...charge, invoice };
+              },
+            },
+            invoices: {
+              retrieve: async (invoiceId) => {
+                assert.equal(invoiceId, invoice);
+                return { id: invoice, customer: customerId, subscription: subscriptionId };
+              },
+            },
+          }),
+        route: async () => routing,
+        publish: async (event) => {
+          results.push(await handle({ ...event, name: membershipTopic(event.name) }));
         },
       },
-      async (_name, work) => work(),
-      {
-        writesAllowed: () => true,
-        routeEvent: async () => routing,
-        loadSnapshot: async (stripeSubscriptionId, event) => ({
-          stripeSubscriptionId,
-          status: "canceled",
-          seats: 5,
-          currentPeriodEnd: now + 30 * 86400,
-          stripeCustomerId: customerId,
-          checkoutCreatedAt: now - 3600,
-          event: { id: event.id, kind: event.kind, createdAt: now, observedAt: Date.now() },
-        }),
-        reconcile: (current, ownership) => teamStore.reconcile(current, ownership),
-        ownsCustomerNow: async () => true,
-        cancelDisputedSubscription: unexpected,
-        planDisputeCancel: unexpected,
-      },
-    ),
-  );
-  return { status: result.status, alerts: alertCodes(lines) };
+    );
+    assert.equal(dispatched, "dispatched");
+  });
+  assert.equal(results.length, 1);
+  return { status: results[0]?.status, alerts: alertCodes(lines) };
 }
 
-/** A second paid subscription for the same buyer, giving access beside `kept`. */
-async function extraOf(kept: string, seats: number, sameCustomer: boolean) {
+/**
+ * A second paid subscription for the same buyer, giving access beside `kept`. The
+ * real checkout insert writes its row, so nothing is copied from the kept one.
+ */
+async function extraOf(kept: string, sameCustomer: boolean, team?: ReturnType<typeof paidTeam>) {
   const key = randomUUID();
-  const [row] = await rows(
-    "SELECT c.id, c.identifier, c.userId FROM egghead_Subscription s JOIN egghead_MerchantSubscription m ON m.id=s.merchantSubscriptionId JOIN egghead_MerchantCustomer c ON c.id=CAST(m.merchantCustomerId AS BINARY) WHERE s.id=?",
+  const [found] = await rows(
+    "SELECT c.id AS customerRow, c.identifier AS customerId, c.userId, s.organizationId, s.productId, m.merchantProductId, CAST(JSON_EXTRACT(s.fields,'$.membershipState.currentPeriodEnd') AS SIGNED) AS periodEnd FROM egghead_Subscription s JOIN egghead_MerchantSubscription m ON m.id=s.merchantSubscriptionId JOIN egghead_MerchantCustomer c ON c.id=CAST(m.merchantCustomerId AS BINARY) WHERE s.id=?",
     [kept],
   );
-  const customerId = sameCustomer ? z.string().parse(row?.["identifier"]) : `cus_${key}`;
+  const text = z.string();
+  const row = z
+    .object({
+      customerRow: text,
+      customerId: text,
+      userId: text,
+      organizationId: text,
+      productId: text,
+      merchantProductId: text,
+      periodEnd: z.number(),
+    })
+    .parse(found);
+  const customerId = sameCustomer ? row.customerId : `cus_${key}`;
+  const customerRow = sameCustomer ? row.customerRow : `mc-${key}`;
   if (!sameCustomer)
     await pool.query(
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
-      ["mc-" + key, row?.["userId"], customerId],
+      [customerRow, row.userId, customerId],
     );
-  const subscriptionId = `sub_${key}`;
+  const subscriptionId = team?.subscription.id ?? `sub_${key}`;
   await pool.query(
-    "INSERT INTO egghead_MerchantSubscription (id,merchantAccountId,identifier,merchantCustomerId,merchantProductId) SELECT ?,merchantAccountId,?,?,merchantProductId FROM egghead_MerchantSubscription WHERE id=(SELECT merchantSubscriptionId FROM egghead_Subscription WHERE id=?)",
-    ["ms-" + key, subscriptionId, sameCustomer ? row?.["id"] : "mc-" + key, kept],
+    "INSERT INTO egghead_MerchantSubscription (id,merchantAccountId,identifier,merchantCustomerId,merchantProductId) VALUES (?,'it-preview',?,?,?)",
+    [`ms-${key}`, subscriptionId, customerRow, row.merchantProductId],
   );
-  await pool.query(
-    "INSERT INTO egghead_Subscription (id,organizationId,productId,merchantSubscriptionId,status,fields) SELECT ?,organizationId,productId,?,'incomplete',JSON_SET(fields,'$.membershipState.revision',CAST('null' AS JSON),'$.membershipState.status','incomplete') FROM egghead_Subscription WHERE id=?",
-    [key, "ms-" + key, kept],
-  );
-  const [period] = await rows(
-    "SELECT CAST(JSON_EXTRACT(fields,'$.membershipState.currentPeriodEnd') AS SIGNED) AS ends FROM egghead_Subscription WHERE id=?",
-    [kept],
-  );
-  await teamStore.reconcile(
+  const seats = team?.quote.quantity ?? 1;
+  const paid = {
+    stripeSubscriptionId: subscriptionId,
+    status: "active" as const,
+    seats,
+    seatsReported: true,
+    initialKind: team ? ("team" as const) : ("individual" as const),
+    currentPeriodEnd: team?.snapshot.currentPeriodEnd ?? row.periodEnd,
+    stripeCustomerId: customerId,
+    event: { id: `evt_${key}`, createdAt: 1, observedAt: 1, kind: "checkout" as const },
+  };
+  const { id } = await persistCheckoutSubscription(
     {
-      stripeSubscriptionId: subscriptionId,
-      status: "active",
-      seats,
-      seatsReported: true,
-      currentPeriodEnd: z.number().parse(period?.["ends"]),
-      stripeCustomerId: customerId,
-      event: { id: `evt_${key}`, createdAt: 1, observedAt: 1, kind: "subscription_update" },
+      merchantSubscriptionId: `ms-${key}`,
+      organizationId: row.organizationId,
+      productId: row.productId,
+      buyerId: row.userId,
+      ...(team
+        ? { teamCheckout: verifyTeamPurchase(team.signed, team.snapshot, team.expanded).receipt }
+        : {}),
+      snapshot: { ...paid, status: "incomplete", currentPeriodEnd: null },
     },
-    { owner: "cb", stripeCustomerId: customerId },
+    writer,
   );
-  return { id: key, subscriptionId, customerId };
+  const activated = await teamStore.reconcile(paid, {
+    owner: "cb",
+    stripeCustomerId: customerId,
+  });
+  assert.equal(activated.status, "applied");
+  return { id, subscriptionId, customerId, seats };
 }
+/** The kept subscription's whole row, to show that nothing in it moved. */
+const storedRow = (id: string) => rows("SELECT * FROM egghead_Subscription WHERE id=?", [id]);
 const liveSeats = async (userId: string) =>
   (
     await rows("SELECT sourceId FROM egghead_Entitlement WHERE userId=? AND deletedAt IS NULL", [
@@ -2972,67 +3043,84 @@ const liveSeats = async (userId: string) =>
 const membershipsOf = (userId: string) =>
   rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=? ORDER BY id", [userId]);
 
-void test("canceling a held duplicate leaves the fulfilled seat, and alerts because it has no row", async () => {
-  const buyer = await guest("cancel-held");
-  const extra = secondSession(buyer);
-  await deliver(buyer);
-  assert.deepEqual((await deliver(extra)).held, ["signup-park-overlap"]);
-  const [user] = await usersFor(buyer.email);
-  const userId = z.string().parse(user?.["id"]);
-  const seats = await liveSeats(userId);
-  assert.equal(seats.length, 1);
-  const noRow = { status: "skipped", alerts: ["checkout-row-window-expired"] };
-  assert.deepEqual(await afterCancel(extra), noRow);
-  assert.deepEqual(await afterCancel(extra, "charge.refunded"), noRow);
-  assert.deepEqual((await deliver(extra)).held, ["signup-park-overlap"]);
-  assert.deepEqual(await liveSeats(userId), seats);
-  assert.equal(await hasLibraryAccess(userId), true);
-  // Canceling the kept one does end access.
-  assert.deepEqual(await afterCancel(buyer), { status: "applied", alerts: [] });
-  assert.equal(await hasLibraryAccess(userId), false);
-});
-
-for (const sameCustomer of [true, false])
-  void test(`canceling one of two individual subscriptions keeps the other's seat (same customer ${sameCustomer})`, async () => {
-    const buyer = await guest("cancel-extra");
+for (const order of orders)
+  void test(`a held duplicate ${order.join(", then ")} leaves the fulfilled seat, and alerts because it has no row`, async () => {
+    const buyer = await guest("cancel-held");
+    const extra = secondSession(buyer);
     await deliver(buyer);
+    assert.deepEqual((await deliver(extra)).held, ["signup-park-overlap"]);
     const [user] = await usersFor(buyer.email);
     const userId = z.string().parse(user?.["id"]);
-    const [kept] = await liveSeats(userId);
-    const keptId = z.string().parse(kept);
-    const extra = await extraOf(keptId, 1, sameCustomer);
-    assert.deepEqual(new Set(await liveSeats(userId)), new Set([keptId, extra.id]));
-    const memberships = await membershipsOf(userId);
-    assert.deepEqual(await afterCancel(extra), { status: "applied", alerts: [] });
-    assert.deepEqual(await liveSeats(userId), [keptId]);
-    assert.deepEqual(await membershipsOf(userId), memberships);
-    assert.equal(await hasLibraryAccess(userId), true);
+    const seats = await liveSeats(userId);
+    assert.equal(seats.length, 1);
+    await mapInOrder(order, async (step) => {
+      assert.deepEqual(await afterCancel(extra, step), {
+        status: "skipped",
+        alerts: ["checkout-row-window-expired"],
+      });
+      assert.deepEqual(await liveSeats(userId), seats);
+      assert.equal(await hasLibraryAccess(userId), true);
+    });
+    assert.deepEqual((await deliver(extra)).held, ["signup-park-overlap"]);
+    assert.deepEqual(await liveSeats(userId), seats);
+    // Canceling the kept one does end access.
+    assert.deepEqual(await afterCancel(buyer, "canceled"), { status: "applied", alerts: [] });
+    assert.equal(await hasLibraryAccess(userId), false);
   });
 
+for (const sameCustomer of [true, false])
+  for (const order of orders)
+    void test(`one of two individual subscriptions ${order.join(", then ")} keeps the other's seat (same customer ${sameCustomer})`, async () => {
+      const buyer = await guest("cancel-extra");
+      await deliver(buyer);
+      const [user] = await usersFor(buyer.email);
+      const userId = z.string().parse(user?.["id"]);
+      const [kept] = await liveSeats(userId);
+      const keptId = z.string().parse(kept);
+      const extra = await extraOf(keptId, sameCustomer);
+      assert.deepEqual(new Set(await liveSeats(userId)), new Set([keptId, extra.id]));
+      const memberships = await membershipsOf(userId);
+      const keptRow = await storedRow(keptId);
+      await mapInOrder(order, async (step) => {
+        assert.deepEqual(await afterCancel(extra, step), { status: "applied", alerts: [] });
+        assert.deepEqual(await liveSeats(userId), [keptId]);
+        assert.deepEqual(await membershipsOf(userId), memberships);
+        assert.deepEqual(await storedRow(keptId), keptRow);
+        assert.equal(await hasLibraryAccess(userId), true);
+      });
+    });
+
 for (const signedIn of [true, false])
-  void test(`canceling one of two teams keeps the other's owner and member (signed in ${signedIn})`, async () => {
-    const order = await teamFixture(signedIn);
-    const { subscriptionId, userId } = await order.fulfill();
-    await teamStore.reconcile(order.snapshot, order.ownership);
-    const extra = await extraOf(subscriptionId, 5, true);
-    const [member, onlyExtra] = [randomUUID(), randomUUID()];
-    await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?),(?,?)", [
-      member,
-      `${member}@example.invalid`,
-      onlyExtra,
-      `${onlyExtra}@example.invalid`,
-    ]);
-    const seat = (id: string, to: string) =>
-      teamStore.assignSeat({ subscriptionId: id, ownerId: userId, userId: to });
-    assert.equal((await seat(subscriptionId, member)).status, "assigned");
-    assert.equal((await seat(extra.id, member)).status, "assigned");
-    assert.equal((await seat(extra.id, onlyExtra)).status, "assigned");
-    const access = () => Promise.all([userId, member, onlyExtra].map((id) => hasLibraryAccess(id)));
-    assert.deepEqual(await access(), [true, true, true]);
-    const memberships = await membershipsOf(member);
-    assert.deepEqual(await afterCancel(extra), { status: "applied", alerts: [] });
-    // Someone invited only to the canceled team loses their seat.
-    assert.deepEqual(await access(), [true, true, false]);
-    assert.deepEqual(await membershipsOf(member), memberships);
-    assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
-  });
+  for (const sameCustomer of [true, false])
+    for (const order of orders)
+      void test(`one of two teams ${order.join(", then ")} keeps the other's owner and member (signed in ${signedIn}, same customer ${sameCustomer})`, async () => {
+        const bought = await teamFixture(signedIn);
+        const { subscriptionId, userId } = await bought.fulfill();
+        await teamStore.reconcile(bought.snapshot, bought.ownership);
+        const extra = await extraOf(subscriptionId, sameCustomer, paidTeam(bought.quote));
+        const [member, onlyExtra] = [randomUUID(), randomUUID()];
+        await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?),(?,?)", [
+          member,
+          `${member}@example.invalid`,
+          onlyExtra,
+          `${onlyExtra}@example.invalid`,
+        ]);
+        const seat = (id: string, to: string) =>
+          teamStore.assignSeat({ subscriptionId: id, ownerId: userId, userId: to });
+        assert.equal((await seat(subscriptionId, member)).status, "assigned");
+        assert.equal((await seat(extra.id, member)).status, "assigned");
+        assert.equal((await seat(extra.id, onlyExtra)).status, "assigned");
+        const access = () =>
+          Promise.all([userId, member, onlyExtra].map((id) => hasLibraryAccess(id)));
+        assert.deepEqual(await access(), [true, true, true]);
+        const memberships = await membershipsOf(member);
+        const keptRow = await storedRow(subscriptionId);
+        await mapInOrder(order, async (step) => {
+          assert.deepEqual(await afterCancel(extra, step), { status: "applied", alerts: [] });
+          // Someone invited only to the canceled team loses their seat.
+          assert.deepEqual(await access(), [true, true, false]);
+          assert.deepEqual(await membershipsOf(member), memberships);
+          assert.deepEqual(await storedRow(subscriptionId), keptRow);
+          assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
+        });
+      });
