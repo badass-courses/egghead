@@ -25,7 +25,6 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   continueSignupCheckout,
   openSignupSession,
-  SIGNUP_SESSION_SECONDS,
   type SignupSessionPorts,
   type SignupStripeSession,
   signupCheckoutIdempotencyKey,
@@ -36,6 +35,7 @@ import type {
   ClaimedSignupCheckout,
   SignupCheckoutOrder,
 } from "../apps/web/src/signup/native-signup-intent-store";
+import { CHECKOUT_SESSION_SECONDS } from "../packages/core/src/checkout-session";
 import {
   hostedSignupCheckout,
   isSignupGuestCustomer,
@@ -530,7 +530,7 @@ function stripeWorld(
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
-      expiresAt: Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS,
+      expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       paymentStarted: false,
       livemode: false,
       ...patch,
@@ -688,7 +688,7 @@ function stripeWorld(
       }: { order?: SignupCheckoutOrder; reserved?: boolean } = {},
     ) => {
       const sent = Math.floor(Date.now() / 1000) - seconds;
-      const at = sent + SIGNUP_SESSION_SECONDS;
+      const at = sent + CHECKOUT_SESSION_SECONDS;
       intent.state = "opening";
       intent.order = order;
       deadline = reserved ? at : null;
@@ -879,7 +879,7 @@ for (const [seconds, landed, result, log] of [
   ],
   // Past that expiry, the session that landed has closed itself.
   [
-    SIGNUP_SESSION_SECONDS,
+    CHECKOUT_SESSION_SECONDS,
     "expired",
     "opened:cs_test_2",
     ["lookup:cs_test_1", "begin:3", "create:3:egghead-pro-monthly", "record:cs_test_2"],
@@ -989,7 +989,7 @@ for (const [landed, seconds, attempt, log] of [
       order: MONTHLY,
       sessionId: null,
     });
-    assert.equal(world.deadline(), T0 / 1000 + SIGNUP_SESSION_SECONDS);
+    assert.equal(world.deadline(), T0 / 1000 + CHECKOUT_SESSION_SECONDS);
     world.log.length = 0;
     clock.mock.mockImplementation(() => T0 + seconds * 1000);
     assert.equal(
@@ -1268,7 +1268,7 @@ for (const [name, left, reused] of [
     assert.equal(world.intent.attempt, reused ? 2 : 3);
     assert.equal(
       world.payable()[0]?.expiresAt,
-      T0 / 1000 + (reused ? left : SIGNUP_SESSION_SECONDS),
+      T0 / 1000 + (reused ? left : CHECKOUT_SESSION_SECONDS),
     );
     assert.equal(world.payable().length, 1);
   });
@@ -1288,7 +1288,7 @@ for (const [left, result, log] of [
   ],
 ] as const)
   void test(`reuse window: a session found again after a lost reply, ${left} s left`, async (t) => {
-    const click = await clickAfter(t, SIGNUP_SESSION_SECONDS - left, "open");
+    const click = await clickAfter(t, CHECKOUT_SESSION_SECONDS - left, "open");
     assert.equal(click.result, result);
     assert.deepEqual(click.world.log, log);
     assert.equal(click.world.payable().length, 1);
@@ -1329,7 +1329,7 @@ void test("reuse window: a card declined between the read and the close creates 
 void test("reuse window: a short session found after a lost reply is recorded, not closed, if a card was tried", async (t) => {
   t.mock.method(Date, "now", () => T0);
   const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
-  world.lost(SIGNUP_SESSION_SECONDS - 120, "open");
+  world.lost(CHECKOUT_SESSION_SECONDS - 120, "open");
   world.add({ id: "cs_test_1", expiresAt: T0 / 1000 + 120, paymentStarted: true });
   assert.equal(
     outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),

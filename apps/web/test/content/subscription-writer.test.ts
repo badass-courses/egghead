@@ -7,6 +7,7 @@ import {
   sealMembershipReply,
   MEMBER_PATH,
 } from "@egghead/core/membership-request";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import {
@@ -626,7 +627,7 @@ describe("Payments from the production membership writer", () => {
       };
       const input = {
         ...teamCheckoutRequest(start),
-        expiresAt: Math.floor(Date.now() / 1000) + 1860,
+        expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       };
       const params = hostedTeamCheckout(input, buyer.customerId);
       const price = {
@@ -752,6 +753,11 @@ describe("Payments from the production membership writer", () => {
       };
       expect(await builderTeamCheckout(start)).toMatchObject(expected);
       expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject(expected);
+      // 35 minutes, plus 15 seconds for web's clock, and no more.
+      retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2115 });
+      expect(await builderTeamCheckout(start)).toMatchObject(expected);
+      retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2116 });
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
       // A card declined on the recorded session: the same page, still unpaid. A new
       // session can't have one.
       retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
