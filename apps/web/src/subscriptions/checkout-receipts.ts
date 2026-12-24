@@ -22,15 +22,14 @@ export const checkoutReceiptId = (kind: CheckoutReceiptKind, key: string) =>
 
 /** Redacted, app-owned audit receipts, not copies of foreign Stripe events.
  * The merchant-account lock serializes claims across pooled connections/hosts.
- * `also` is a companion receipt written in the same transaction, if absent, so
- * the two never exist apart.
+ * A `held` receipt records when it was first claimed; a later claim leaves it,
+ * and its time, alone.
  */
 export async function claimCheckoutReceipt(
   kind: CheckoutReceiptKind,
   key: string,
   reason: string,
   db = getMembershipDatabase(),
-  also?: { kind: "held"; key: string },
 ) {
   return db.transaction(async (tx) => {
     const [account] = await tx
@@ -50,25 +49,6 @@ export async function claimCheckoutReceipt(
         "incomplete-subscription-row",
         "Stripe receipt account is missing",
       );
-    if (also) {
-      const companion = checkoutReceiptId(also.kind, also.key);
-      const [present] = await tx
-        .select({ id: merchantEvents.id })
-        .from(merchantEvents)
-        .where(eq(merchantEvents.id, companion));
-      if (!present)
-        await tx.insert(merchantEvents).values({
-          id: companion,
-          identifier: companion,
-          merchantAccountId: account.id,
-          payload: {
-            type: "egghead/subscription-receipt",
-            kind: also.kind,
-            suffix: checkoutSupportReference(also.key),
-            reason,
-          },
-        });
-    }
     const id = checkoutReceiptId(kind, key);
     const [existing] = await tx
       .select({ payload: merchantEvents.payload })
@@ -79,7 +59,7 @@ export async function claimCheckoutReceipt(
       kind,
       suffix: checkoutSupportReference(key),
       reason,
-      ...(kind === "activation" ? { claimedAt: Date.now() } : {}),
+      ...(kind === "activation" || kind === "held" ? { claimedAt: Date.now() } : {}),
     };
     if (kind === "activation") {
       // A verified seat is a pending send. The same Inngest run can resume
@@ -123,19 +103,46 @@ export async function hasCheckoutReceipt(
     .limit(1);
   return Boolean(row);
 }
+/** When the checkout function held this subscription: its `held` receipt's
+ * `claimedAt`. Null when there is no receipt, or its time is missing or
+ * unreadable, so a damaged receipt never quiets an alert.
+ */
+export async function heldCheckoutSince(
+  stripeSubscriptionId: string,
+  db = getMembershipDatabase(),
+) {
+  const [row] = await db
+    .select({ payload: merchantEvents.payload })
+    .from(merchantEvents)
+    .where(eq(merchantEvents.id, checkoutReceiptId("held", stripeSubscriptionId)));
+  if (!row) return null;
+  const parsed = z.object({ claimedAt: z.number().int().nonnegative() }).safeParse(row.payload);
+  return parsed.success ? parsed.data.claimedAt : null;
+}
 /** The durable receipt is the authoritative alarm; console is its projection.
- * `heldSubscriptionId` names a paid checkout held with no row: its `held`
- * receipt is written with the alarm, and billing then acknowledges that
- * subscription's own events quietly instead of exhausting retries.
+ * `heldSubscriptionId` names a paid checkout held with no row. Its `held`
+ * receipt quiets that subscription's own billing events, so it is written only
+ * after the alert line: a held receipt means the alert was logged. A crash
+ * before it leaves billing loud, and the retry logs again. So the line repeats
+ * until `held` exists, even when the alarm was claimed before (an earlier
+ * `retries-exhausted`, or a crash after the claim). A redelivery of a finished
+ * hold logs nothing. A rare duplicate line is the accepted cost.
  */
 export async function reportCheckoutFailure(
   event: unknown,
   reason: string,
   claim = claimCheckoutReceipt,
   heldSubscriptionId?: string,
+  heldExists = (stripeSubscriptionId: string) => hasCheckoutReceipt("held", stripeSubscriptionId),
 ) {
   const sessionId = checkoutFailureSession(event);
-  const held = heldSubscriptionId ? { kind: "held" as const, key: heldSubscriptionId } : undefined;
-  if (sessionId && (await claim("access-alarm", sessionId, reason, undefined, held)))
-    reportPaidCheckoutWithoutAccess(event, reason);
+  if (!sessionId) return;
+  const fresh = await claim("access-alarm", sessionId, reason);
+  if (!heldSubscriptionId) {
+    if (fresh) reportPaidCheckoutWithoutAccess(event, reason);
+    return;
+  }
+  const held = await heldExists(heldSubscriptionId);
+  if (fresh || !held) reportPaidCheckoutWithoutAccess(event, reason);
+  if (!held) await claim("held", heldSubscriptionId, reason);
 }

@@ -8,6 +8,7 @@ import {
 } from "../apps/web/src/inngest/stripe-subscription";
 import {
   alertOnRetriesExhausted,
+  HELD_QUIET_MS,
   handleSubscriptionBillingEvent,
   HANDED_OVER_ROW_WAIT_MS,
   MAX_HANDED_OVER_ROW_WAITS,
@@ -866,9 +867,9 @@ await test("completed checkout with null subscription acknowledges before reads 
   }
 });
 
-// Every hold the checkout function records leaves the same two receipts, in
-// one claim: the session's access alarm and the subscription's held receipt.
-// The park alert itself stays loud.
+// Every hold the checkout function records leaves the same two receipts: the
+// session's access alarm, then, after the alert line, the subscription's held
+// receipt. The park alert itself stays loud.
 await mapInOrder(
   [
     ...SUBSCRIPTION_DATA_ERROR_CODES.filter((code) => code !== "not-egghead").map((code) => ({
@@ -878,18 +879,19 @@ await mapInOrder(
     { code: "unsupported-stripe-shape" as const, at: "billing read" as const },
   ],
   ({ code, at }) =>
-    test(`a checkout held at ${at} (${code}) claims its alarm and its held receipt together, and alerts`, async () => {
+    test(`a checkout held at ${at} (${code}) claims its alarm, alerts, then claims its held receipt`, async () => {
       const fixture = checkoutHarness({});
       const claimed: unknown[] = [];
       fixture.deps.reportFailure = (event, reason, _claim, held) =>
         reportCheckoutFailure(
           event,
           reason,
-          async (kind, key, _reason, _db, also) => {
-            claimed.push({ kind, key, also });
+          async (kind, key) => {
+            claimed.push({ kind, key });
             return true;
           },
           held,
+          async () => false,
         );
       const fail = async () => {
         throw new SubscriptionDataError(code, "hold fixture");
@@ -903,11 +905,8 @@ await mapInOrder(
           { status: "skipped", reason: code },
         );
         assert.deepEqual(claimed, [
-          {
-            kind: "access-alarm",
-            key: "cs_synthetic",
-            also: { kind: "held", key: "sub_synthetic" },
-          },
+          { kind: "access-alarm", key: "cs_synthetic" },
+          { kind: "held", key: "sub_synthetic" },
         ]);
         assert.ok(
           alerts.mock.calls.some((call) =>
@@ -927,11 +926,12 @@ await test("a checkout failure with rows, or with no subscription, writes no hel
     reportCheckoutFailure(
       event,
       reason,
-      async (kind, key, _reason, _db, also) => {
-        claimed.push({ kind, key, also });
+      async (kind, key) => {
+        claimed.push({ kind, key });
         return true;
       },
       held,
+      async () => false,
     );
   const alerts = mock.method(console, "error", () => {});
   try {
@@ -946,7 +946,88 @@ await test("a checkout failure with rows, or with no subscription, writes no hel
   } finally {
     alerts.mock.restore();
   }
-  assert.deepEqual(claimed, [{ kind: "access-alarm", key: "cs_synthetic", also: undefined }]);
+  assert.deepEqual(claimed, [{ kind: "access-alarm", key: "cs_synthetic" }]);
+});
+
+// A held receipt quiets billing, so it means the alert was logged: it is
+// written after the line, and the line repeats until it exists (Opus, PR 252).
+function receiptStore(failHeld = false) {
+  const kept = new Map<string, string>();
+  return {
+    kept,
+    claim: async (kind: string, key: string, reason: string) => {
+      if (kind === "held" && failHeld) throw new Error("crash before the held receipt");
+      if (kept.has(`${kind}:${key}`)) return false;
+      kept.set(`${kind}:${key}`, reason);
+      return true;
+    },
+    heldExists: async (key: string) => kept.has(`held:${key}`),
+  };
+}
+async function reportHold(store: ReturnType<typeof receiptStore>, reason: string) {
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    const outcome = await reportCheckoutFailure(
+      completedCheckout,
+      reason,
+      store.claim,
+      "sub_synthetic",
+      store.heldExists,
+    ).then(
+      () => "done",
+      (error: unknown) => (error instanceof Error ? error.message : "unknown"),
+    );
+    const lines = alerts.mock.calls
+      .map((call) => String(call.arguments[0]))
+      .filter((line) => line.includes("alert=paid-checkout-without-access"));
+    return { outcome, lines: lines.map((line) => line.includes(reason)) };
+  } finally {
+    alerts.mock.restore();
+  }
+}
+
+await test("a retry after a crash between the alarm claim and its line still alerts, then holds", async () => {
+  const store = receiptStore();
+  // The crashed attempt claimed the alarm and logged nothing.
+  await store.claim("access-alarm", "cs_synthetic", "signup-park-overlap");
+  assert.deepEqual(await reportHold(store, "signup-park-overlap"), {
+    outcome: "done",
+    lines: [true],
+  });
+  assert.equal(store.kept.get("held:sub_synthetic"), "signup-park-overlap");
+});
+
+await test("a crash after the line and before the held receipt leaves billing loud, and the retry alerts again", async () => {
+  const crashing = receiptStore(true);
+  assert.deepEqual(await reportHold(crashing, "checkout-buyer-unverified"), {
+    outcome: "crash before the held receipt",
+    lines: [true],
+  });
+  assert.equal(await crashing.heldExists("sub_synthetic"), false, "billing stays loud");
+  const store = receiptStore();
+  store.kept.set("access-alarm:cs_synthetic", "checkout-buyer-unverified");
+  assert.deepEqual(await reportHold(store, "checkout-buyer-unverified"), {
+    outcome: "done",
+    lines: [true],
+  });
+  assert.equal(await store.heldExists("sub_synthetic"), true);
+});
+
+await test("a hold after an earlier retries-exhausted alarm alerts once with its hold code, and its redelivery is quiet", async () => {
+  const store = receiptStore();
+  store.kept.set("access-alarm:cs_synthetic", "retries-exhausted");
+  assert.deepEqual(await reportHold(store, "checkout-offer-mismatch"), {
+    outcome: "done",
+    lines: [true],
+  });
+  assert.deepEqual(await reportHold(store, "checkout-offer-mismatch"), {
+    outcome: "done",
+    lines: [],
+  });
+  assert.deepEqual(
+    [store.kept.get("access-alarm:cs_synthetic"), store.kept.get("held:sub_synthetic")],
+    ["retries-exhausted", "checkout-offer-mismatch"],
+  );
 });
 
 await test("checkout tenant refusal happens before merchant, organization, subscription and announcement writes", async () => {
@@ -1720,12 +1801,17 @@ await test("the cancel of a paid checkout with no row and no hold retries, then 
 // and never exhaust retries; the park alert is the one alarm.
 const heldReceipt = (signal: string) =>
   `[egghead-subscriptions] receipt=held-checkout {"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"${signal ? `,"signal":"${signal}"` : ""}}`;
-function heldHarness(status: SubscriptionSnapshot["status"], nowMs: number, heldAfter = 0) {
+function heldHarness(
+  status: SubscriptionSnapshot["status"],
+  nowMs: number,
+  heldAfter = 0,
+  heldAt: number | null = nowMs,
+) {
   const h = guestIndividualHarness(status, nowMs);
   const asked: string[] = [];
-  h.deps.checkoutHeld = async (stripeSubscriptionId) => {
+  h.deps.checkoutHeldSince = async (stripeSubscriptionId) => {
     asked.push(stripeSubscriptionId);
-    return asked.length > heldAfter;
+    return asked.length > heldAfter ? heldAt : null;
   };
   return { ...h, asked };
 }
@@ -1814,6 +1900,54 @@ await test("an event that beats the park retries, and goes quiet on the retry af
     lines.filter((line) => line.includes("alert=")),
     [],
   );
+});
+
+// A hold stays quiet for 7 days. The shortest plan is monthly, so a renewal on
+// a hold nobody finished alerts: the buyer was charged again (Yolk, PR 252).
+const DAY = 24 * 60 * 60 * 1000;
+const paidOutcome = async (nowMs: number, heldAt: number | null) => {
+  const h = heldHarness("active", nowMs, 0, heldAt);
+  const { result, lines } = await capturedErrors(() =>
+    settle(
+      handleSubscriptionBillingEvent(
+        billingEvent("invoice.paid"),
+        h.run,
+        h.deps,
+        undefined,
+        h.wait,
+      ),
+    ),
+  );
+  return { result, alerts: lines.filter((line) => line.includes("alert=")).length };
+};
+const quiet = { result: { settled: { status: "skipped", reason: "held-checkout" } }, alerts: 0 };
+const retries = { result: { thrown: "SubscriptionNotReadyError" }, alerts: 0 };
+
+await test("a held subscription's invoice.paid is quiet on day 1 and throws to retry on day 30", async () => {
+  const heldAt = minute(2);
+  assert.deepEqual(
+    await mapInOrder([heldAt + DAY, heldAt + 30 * DAY], (nowMs) => paidOutcome(nowMs, heldAt)),
+    [quiet, retries],
+  );
+});
+
+await test("a hold is quiet until just before 7 days, and not from 7 days on", async () => {
+  const heldAt = minute(2);
+  assert.deepEqual(
+    await mapInOrder([heldAt, heldAt + HELD_QUIET_MS - 1, heldAt + HELD_QUIET_MS], (nowMs) =>
+      paidOutcome(nowMs, heldAt),
+    ),
+    [quiet, quiet, retries],
+  );
+  assert.equal(HELD_QUIET_MS, 7 * DAY);
+});
+
+await test("a held receipt with no readable time, or a time after now, stays loud", async () => {
+  const nowMs = minute(2);
+  assert.deepEqual(await mapInOrder([null, nowMs + 1], (heldAt) => paidOutcome(nowMs, heldAt)), [
+    retries,
+    retries,
+  ]);
 });
 
 await test("a held receipt never quiets a row that exists or a never-paid event", async () => {

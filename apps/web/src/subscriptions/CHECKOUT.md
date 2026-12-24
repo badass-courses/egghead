@@ -15,7 +15,7 @@ The app already offered hosted checkout, reservations, an ownership timeline and
 - A completed paid or no-payment-required subscription must match a fresh Stripe read and the existing account, customer, personal organization, membership and offer. Delivery rechecks erasure suppression, the exact Stripe price and product, matching account and organization stamps, and other Egghead billing that appeared while the buyer was on Stripe. Only the purchased subscription on its original customer is excluded from the second billing check. It never matches by email or silently replaces a missing buyer. The app locks the customer, stores the session and subscription, and saves the initial seat with the subscription. Existing rosters stay intact.
 - The subscription starts as incomplete. The app reads Stripe again once the row is visible, so a cancellation that arrived before the row cannot leave the buyer with stale access. A hold for conflicting identities blocks grants and still allows cancellation and nonpayment to revoke seats.
 - The first reconciliation writes `stripe_subscription` access. A separate writer handles imported `rails_account_subscription` grants. The app checks the buyer’s seat even when an invoice granted it first. An activation receipt lets the same worker resume a pending announcement. A different run retries when the 15-minute claim expires and checks the seat and sent receipt again. The announcement uses a stable event ID and gets its own receipt after Inngest accepts it. Closing new sales leaves both in-flight checkout and renewal handling running.
-- Subscription creation, updates, final cancellation and paid invoice events prompt a current Stripe read. For a known checkout subscription a missing row retries at any age, so a payment late in a long session still finds its row. When Inngest's retries run out (about 4 to 10 minutes), `alert=not-ready-retries-exhausted` names the subscription. A held checkout's own events log `receipt=held-checkout` instead ("What a held signup raises"). Older and duplicate observations leave the stored access alone. A past-due subscriber keeps access through the paid period. Final cancellation closes access.
+- Subscription creation, updates, final cancellation and paid invoice events prompt a current Stripe read. For a known checkout subscription a missing row retries at any age, so a payment late in a long session still finds its row. When Inngest's retries run out (about 4 to 10 minutes), `alert=not-ready-retries-exhausted` names the subscription. A held checkout's own events log `receipt=held-checkout` instead, for 7 days from the hold ("What a held signup raises"). Older and duplicate observations leave the stored access alone. A past-due subscriber keeps access through the paid period. Final cancellation closes access.
 
 ## A payment without access
 
@@ -456,10 +456,12 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
    to keep.
 2. **Cancel the extra one immediately,** not at the end of the period, with no
    proration and no final invoice. That can't end the seats of the one they keep.
-3. **Refund its payment in full.** Its `succeeded` refunds must add up to the
-   amount paid. `pending` and `requires_action` ones aren't done yet: read them
-   again. If one ends `failed` or `canceled`, refund only what is still missing: the
-   amount paid, less every refund that succeeded or is still under way.
+3. **Refund every payment it took, in full:** its first invoice and every
+   renewal since. List all of its invoices, following every page, and do this
+   for each `paid` one. Its `succeeded` refunds must add up to the amount paid.
+   `pending` and `requires_action` ones aren't done yet: read them again. If one
+   ends `failed` or `canceled`, refund only what is still missing: the amount
+   paid, less every refund that succeeded or is still under way.
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
    If there is one to keep, the buyer must still have access through it.
 
@@ -467,13 +469,26 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
 
 A held payment has paid and has no row here on purpose. When the checkout
 function holds it (any hold code: a `signup-park-*` park, an unverified buyer,
-a mismatched offer, an identity collision), it writes a `held` receipt for the
-subscription in the same transaction as the session's `access-alarm` receipt.
-The park alert (`paid-checkout-without-access`, plus `signup-parked` for a park)
-is then the one alarm. Each of the held subscription's own Stripe events finds
-the receipt and logs a plain `receipt=held-checkout` line naming the
-subscription, with no alert. An event that arrives before the park retries, and
-goes quiet on the retry after it.
+a mismatched offer, an identity collision), it claims the session's
+`access-alarm` receipt, logs `paid-checkout-without-access` (plus
+`signup-parked` for a park), and only then writes a `held` receipt for the
+subscription, with the time. So a `held` receipt means the alert was logged. A
+crash before it leaves the billing events loud, and the retry logs the alert
+again. Two deliveries at once can each log it once.
+
+For 7 days from the hold, each of the held subscription's own Stripe events
+finds the receipt and logs a plain `receipt=held-checkout` line naming the
+subscription, with no alert. A redelivered park keeps the first time, so the 7
+days never restart. An event that arrives before the park retries, and goes
+quiet on the retry after it. If the park lands only after that event's retries
+ran out (about 4 to 10 minutes), the event still alerts
+`not-ready-retries-exhausted`.
+
+From 7 days on, the hold no longer quiets anything. The shortest plan is
+monthly, so every renewal alerts. **A renewal on an old hold means the buyer has
+been charged again with no access.** Cancel the subscription and refund every
+payment it took, not only the first, as in
+[Cancel and refund an extra subscription](#cancel-and-refund-an-extra-subscription).
 
 | When                        | Event                                                  | Logs                                      |
 | --------------------------- | ------------------------------------------------------ | ----------------------------------------- |
@@ -481,25 +496,56 @@ goes quiet on the retry after it.
 | Payment                     | `invoice.paid`                                         | `receipt=held-checkout`                   |
 | Payment                     | `invoice.payment_succeeded`                            | `receipt=held-checkout`                   |
 | Payment                     | `customer.subscription.updated` (incomplete to active) | `receipt=held-checkout` \*                |
-| Step 2, the cancel          | `customer.subscription.deleted`                        | `receipt=held-checkout`                   |
+| Step 2, the cancel          | `customer.subscription.deleted`                        | `receipt=held-checkout` †                 |
 | Step 3, the refund          | `charge.refunded`                                      | alert `unmatched-billing-signal`, at once |
+| A renewal, 7 days on        | `invoice.paid`                                         | `not-ready-retries-exhausted`             |
 
 \* Each event reads the subscription from Stripe on its first attempt, and its
 retries reuse that read. A created or update event whose read says
 `incomplete` (not paid yet) leaves the quiet `never-paid-subscription` receipt
 instead.
 
+† Within 7 days of the hold. A cancel after that alerts
+`not-ready-retries-exhausted`. Expect it when it names the subscription you
+just canceled.
+
 The refund still alerts. A refund can't race a checkout, so it never looks for
 the hold. Expect it when it names the subscription just canceled; if it names
 any other, treat it as a new alarm.
 
 **So `not-ready-retries-exhausted` on a checkout subscription always needs a
-look.** Something paid that nothing held: a payment on an expired session, which
-nothing parks, a delivery that never ran, or a row that arrived late. Each names
-the subscription, about 4 to 10 minutes after its event.
+look.** Something paid that nothing held within the last 7 days: a payment on an
+expired session, which nothing parks, a delivery that never ran or failed, a row
+that arrived late, or a renewal on an old hold. Each names the subscription,
+about 4 to 10 minutes after its event.
 
-**If you don't already know this payment is held,** find the subscription's
-Checkout session in Stripe.
+**First, is it held?** Look for a `receipt=held-checkout` line, a `held`
+receipt, or a `paid-checkout-without-access` alert for its session. The
+`checkout-holds` report in [A payment without access](#a-payment-without-access)
+shows the alert's reason. Only a park marks the intent `parked`, so an
+unverified buyer, a mismatched offer or an identity collision is held while the
+intent still looks open.
+
+- **The reason is a hold code:** it's held, whatever the intent says. Follow
+  the code, below. If this alert is a renewal more than 7 days after the hold,
+  the buyer was charged again: cancel and refund every payment, as above.
+- **The reason is `retries-exhausted`:** the delivery arrived and its run
+  failed. Fix what failed it, then rerun the run from the Inngest dashboard. A
+  resend from Stripe within 24 hours of the first delivery does nothing, because
+  Inngest ignores the repeated event for that long.
+- **Neither:** go on to the Checkout session, below.
+
+Where each hold code goes:
+
+| Hold code                                              | Go to                                                                         |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `signup-park-overlap`, `-rails`, `-existing-billing`   | [What fulfilment does](#what-fulfilment-does)                                 |
+| `checkout-billing-overlap`                             | [Monitor and pause](#monitor-and-pause), the `checkout-billing-overlap` alarm |
+| `checkout-buyer-unverified`, `checkout-offer-mismatch` | No written steps yet: tell Piston                                             |
+| `subscription-identity-collision`                      | No written steps yet: tell Piston                                             |
+| Any other code                                         | No written steps yet: tell Piston                                             |
+
+**If it isn't held,** find the subscription's Checkout session in Stripe.
 
 - **`expired`:** cancel and refund it, as in
   [Cancel and refund an extra subscription](#cancel-and-refund-an-extra-subscription).

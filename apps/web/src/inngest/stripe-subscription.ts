@@ -139,8 +139,8 @@ export async function handleCheckoutSessionCompleted(
   deps: CheckoutCompletedDeps,
 ) {
   // `held` names a paid subscription left with no row: its held receipt is
-  // written with the alarm, in one transaction (CHECKOUT.md "What a held signup
-  // raises").
+  // written after the alert line, so it always means the alert was logged
+  // (CHECKOUT.md "What a held signup raises").
   const reportFailure = (reason: string, held?: string) =>
     run("record checkout access hold", async () => {
       await (deps.reportFailure ?? reportCheckoutFailure)(
