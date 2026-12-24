@@ -29,6 +29,7 @@ import { productionWriterRequested } from "../subscriptions/production";
 import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
+  MIN_STRIPE_SESSION_SECONDS,
   openSignupSession,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
@@ -54,7 +55,7 @@ import { mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 type Stripe = Services["payments"]["stripe"];
-type Opened = { id: string; url: string; expires_at: number; livemode: boolean };
+type Opened = { id: string; url: string; livemode: boolean };
 type SignupResult = Opened | typeof signupDebitRefusal;
 type SessionBody = Parameters<typeof hostedSignupCheckout>[0];
 
@@ -90,12 +91,26 @@ async function openLocalSession(
     { idempotencyKey: signupCheckoutIdempotencyKey(claimed.intentId, claimed.attempt) },
   );
   if (!session.url) throw new FixedMessageError("Invalid Stripe checkout session");
-  return {
-    id: session.id,
-    url: session.url,
-    expires_at: session.expires_at,
-    livemode: session.livemode,
-  };
+  return { id: session.id, url: session.url, livemode: session.livemode };
+}
+
+/** Whether a failed create failed because its expiry is now under Stripe's 30
+ * minutes, judged by Stripe's own clock: the Date header of one read. The
+ * builder's reply never says why, and this web's clock may be the fault. No
+ * answer means no, so the first error stands.
+ */
+async function expiryTooNear(stripe: Stripe, owner: ClaimedSignupCheckout, expiresAt: number) {
+  const read = await stripe.customers
+    .list({ email: owner.emailNormalized, limit: 1 })
+    .catch(() => null);
+  const stripeNow = Math.floor(Date.parse(read?.lastResponse?.headers["date"] ?? "") / 1000);
+  const secondsLeft = expiresAt - stripeNow;
+  if (!(secondsLeft < MIN_STRIPE_SESSION_SECONDS)) return false;
+  reportSubscriptionAlert("signup-session-expiry-too-near", {
+    secondsLeft,
+    webClockBehindSeconds: stripeNow - Math.floor(Date.now() / 1000),
+  });
+  return true;
 }
 
 /** Live Stripe: the builder holds the write key and creates both objects. */
@@ -149,7 +164,10 @@ function readSession(session: StripeSession): SignupStripeSession {
   };
 }
 
-/** The session this attempt's own create made, or null if Stripe has none. */
+/** The session this attempt's own create made, or null if Stripe has none. A
+ * paid session of any attempt comes first: an intent still open has not
+ * delivered it, so its buyer must neither pay again nor be forgotten.
+ */
 export async function findSignupSession(
   { payments: { stripe }, configuration: { live } }: Services,
   owner: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
@@ -169,22 +187,24 @@ export async function findSignupSession(
     guests.map((customer) => stripe.checkout.sessions.list({ customer: customer.id, limit: 10 })),
   );
   if (pages.some((page) => page.has_more)) throw new FixedMessageError("Incomplete guest history");
-  const matches = pages
+  const sessions = pages
     .flatMap((page) => page.data)
-    .filter((session) => {
-      if (
-        session.client_reference_id !== owner.intentId ||
-        session.metadata?.["signup_intent_id"] !== owner.intentId
-      )
-        return false;
-      const attempt = session.metadata["signup_attempt"];
-      // Pre-stamp sessions have no attempt number. Only a still-live
-      // or paid session for the pinned offer can be its missing reply. Full
-      // price needs this too: a builder that drops the expiry drops the stamp.
-      return attempt === undefined
-        ? session.status !== "expired" && readSession(session).discountKey === pinned.discountKey
-        : attempt === String(owner.attempt);
-    });
+    .filter(
+      (session) =>
+        session.client_reference_id === owner.intentId &&
+        session.metadata?.["signup_intent_id"] === owner.intentId,
+    );
+  const paid = sessions.find((session) => session.status === "complete");
+  if (paid) return paid.id;
+  const matches = sessions.filter((session) => {
+    const attempt = session.metadata?.["signup_attempt"];
+    // Pre-stamp sessions have no attempt number. Only a still-live session for
+    // the pinned offer can be its missing reply. Full price needs this too: a
+    // builder that drops the expiry drops the stamp.
+    return attempt === undefined
+      ? session.status !== "expired" && readSession(session).discountKey === pinned.discountKey
+      : attempt === String(owner.attempt);
+  });
   if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
   return matches[0]?.id ?? null;
 }
@@ -283,10 +303,16 @@ export function signupSessionPorts(
         origin,
         signupIntentId: owner.intentId,
       };
-      const created = live
-        ? await openLiveSession(owner, body)
-        : await openLocalSession(stripe, owner, body);
-      return "kind" in created ? created : created.id;
+      try {
+        const created = live
+          ? await openLiveSession(owner, body)
+          : await openLocalSession(stripe, owner, body);
+        return "kind" in created ? created : created.id;
+      } catch (error) {
+        if (expiresAt && (await expiryTooNear(stripe, owner, expiresAt)))
+          return { kind: "refused", reason: "checkout-retry" };
+        throw error;
+      }
     },
     // The close's own result: a buyer who paid meanwhile is `complete` (Sol r3 pay p2).
     expire: async (sessionId) => {

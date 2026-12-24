@@ -38,6 +38,7 @@ import { FixedMessageError } from "../subscriptions/alerts";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.resetAllMocks();
 });
 
 it("registers daily retention (Sol r1 data-1) on the existing client with one worker and retries", async () => {
@@ -225,20 +226,74 @@ const listed = (id: string, status: string, stamp?: string) => ({
   metadata: { signup_intent_id: INTENT, ...(stamp ? { signup_attempt: stamp } : {}) },
 });
 
+const guest = {
+  id: "cus_guest",
+  livemode: true,
+  email: EMAIL,
+  metadata: signupGuestCustomerMetadata(INTENT),
+};
+/** The runtime lookup of attempt 2, over what Stripe lists. */
+function lookup(customers: object[], sessions: object[], more: "customers" | "sessions" | null) {
+  io.services.mockReturnValueOnce(stripeServices);
+  const find = runtimeSessionReader()?.find;
+  if (!find) throw new Error("Missing Stripe");
+  io.customers.mockResolvedValue({ has_more: more === "customers", data: customers });
+  io.sessions.mockResolvedValue({ has_more: more === "sessions", data: sessions });
+  return find(attempt, order);
+}
+const other = "99999999-2222-4333-8444-555555555555";
+
+it.each([
+  ["another intent's customer", { metadata: signupGuestCustomerMetadata(other) }],
+  ["a customer this flow did not make", { metadata: {} }],
+  ["the other Stripe mode", { livemode: false }],
+  ["another address", { email: "other@example.invalid" }],
+])("never lists the sessions of %s", async (_name, patch) => {
+  await expect(
+    lookup([{ ...guest, ...patch }], [listed("cs_2", "complete", "2")], null),
+  ).resolves.toBeNull();
+  expect(io.sessions).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["another client reference", { client_reference_id: other }],
+  [
+    "another intent in its metadata",
+    { metadata: { signup_intent_id: other, signup_attempt: "2" } },
+  ],
+])("ignores a session with %s, even a paid one", async (_name, patch) => {
+  await expect(
+    lookup([guest], [{ ...listed("cs_2", "complete", "2"), ...patch }], null),
+  ).resolves.toBeNull();
+  expect(io.sessions).toHaveBeenCalledExactlyOnceWith({ customer: "cus_guest", limit: 10 });
+});
+
+it("reports a paid session of any attempt, so it is counted and held, never released", async () => {
+  await expect(lookup([guest], [listed("cs_1", "complete", "1")], null)).resolves.toBe("cs_1");
+  await expect(
+    lookup([guest], [listed("cs_2", "expired", "2"), listed("cs_1", "complete", "1")], null),
+  ).resolves.toBe("cs_1");
+});
+
+it("reports this attempt's own expired session, and nothing for an earlier one", async () => {
+  await expect(lookup([guest], [listed("cs_2", "expired", "2")], null)).resolves.toBe("cs_2");
+  await expect(lookup([guest], [listed("cs_1", "expired", "1")], null)).resolves.toBeNull();
+});
+
+it.each(["customers", "sessions"] as const)(
+  "a partial list of %s is an error, never proof that none exists",
+  async (more) => {
+    await expect(lookup([guest], [], more)).rejects.toThrow("Incomplete guest history");
+  },
+);
+
 it("finds an attempt's unrecorded session by its stamp, or an unstamped one a builder made without the expiry", async () => {
   io.services.mockReturnValueOnce(stripeServices);
   const find = runtimeSessionReader()?.find;
   if (!find) throw new Error("Missing Stripe");
   io.customers.mockResolvedValue({
     has_more: false,
-    data: [
-      {
-        id: "cus_guest",
-        livemode: true,
-        email: EMAIL,
-        metadata: signupGuestCustomerMetadata(INTENT),
-      },
-    ],
+    data: [guest],
   });
   const found = async (...data: ReturnType<typeof listed>[]) => {
     io.sessions.mockResolvedValueOnce({ has_more: false, data });
@@ -286,8 +341,13 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   io.retrieve
     .mockReset()
     .mockResolvedValueOnce({ id: "cs_live_9", livemode: true, status: "open" });
-  await expect(io.release.mock.calls[0]?.[2].status("cs_live_9")).resolves.toBe("open");
+  const passed = io.release.mock.calls[0]?.[2];
+  await expect(passed?.status("cs_live_9")).resolves.toBe("open");
   expect(io.retrieve).toHaveBeenCalledExactlyOnceWith("cs_live_9");
+  io.customers.mockResolvedValueOnce({ has_more: false, data: [guest] });
+  io.sessions.mockResolvedValueOnce({ has_more: false, data: [listed("cs_2", "open", "2")] });
+  await expect(passed?.find(attempt, order)).resolves.toBe("cs_2");
+  expect(io.sweep).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
 });
 
 it("logs fixed messages on retries exhausted while stripping plain Error text", () => {

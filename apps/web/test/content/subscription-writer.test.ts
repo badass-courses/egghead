@@ -824,8 +824,15 @@ describe("Payments from the production membership writer", () => {
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );
-    // A session reply must say when it expires. Web then checks that with Stripe.
-    send.mockImplementationOnce(reply({ ...hosted, expires_at: undefined }));
+    // Web reads the expiry from Stripe, so a reply without it, or with a bad
+    // one, must not strand a session the builder already made.
+    const { id, url, livemode } = hosted;
+    send
+      .mockImplementationOnce(reply({ id, url, livemode }))
+      .mockImplementationOnce(reply({ ...hosted, expires_at: "soon" }));
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    send.mockImplementationOnce(reply({ ...hosted, livemode: false }));
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );

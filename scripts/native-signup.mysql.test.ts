@@ -875,6 +875,21 @@ function fakeStripe(
   return { sessions, create, expire, alerts };
 }
 
+// The floor and every reserved expiry read the same clock, Date.now():
+// `openSignupSession` reserves from it, not from the click's own `now`.
+void test("the fake refuses a new create under 30 minutes from its expiry, but replays an old one", async (t) => {
+  const { create } = fakeStripe();
+  const first = await claim(issued(await issue(hmac(195))));
+  assert.ok(first);
+  const start = Date.now();
+  const clock = t.mock.method(Date, "now", () => start);
+  const deadline = Math.floor(start / 1000) + 35 * 60;
+  const id = await create(first, MONTHLY, deadline);
+  clock.mock.mockImplementation(() => start + 6 * 60_000);
+  assert.equal(await create(first, MONTHLY, deadline), id);
+  await assert.rejects(create({ ...first, attempt: 2 }, MONTHLY, deadline), /under 30 minutes/);
+});
+
 function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
   return (linkToken: string) =>
     continueSignupCheckout(
@@ -1279,6 +1294,30 @@ for (const [n, condition] of [
     assert.equal(await pin(next), true);
   });
 
+void test("once reserved and pinned, no click can take the attempt as unsent or unpinned", async () => {
+  const id = hmac(196);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  const deadline = Math.floor(NOW.getTime() / 1000) + 35 * 60;
+  assert.equal(await store.reserveSignupSessionExpiry(writer, first, deadline), true);
+  const begin = (condition: "unsent" | "unpinned") =>
+    store.beginSignupCheckoutAttempt(writer, { claimed: first, now: NOW, condition });
+  // Its create may be on the way from the moment it reserves.
+  assert.equal(await begin("unsent"), null);
+  assert.equal(await pin(first), true);
+  const order = await orderOf(id);
+  assert.equal(await begin("unsent"), null);
+  assert.equal(await begin("unpinned"), null);
+  assert.deepEqual(await sessionOf(id), {
+    state: "opening",
+    attempt: 1,
+    sessionId: null,
+    sessionExpiresAt: new Date(deadline * 1000),
+  });
+  assert.notEqual(order, null);
+  assert.equal(await orderOf(id), order);
+});
+
 for (const [n, closes, reason] of [
   [193, "expired", "checkout-closed"],
   [194, "complete", "already-paid"],
@@ -1307,6 +1346,12 @@ for (const [n, closes, reason] of [
     assert.deepEqual(
       stripe.sessions.map((session) => session.status),
       ["expired", "open"],
+    );
+    // The new one took its own reserved expiry: no second alert.
+    assert.equal(stripe.alerts.length, 1);
+    assert.deepEqual(
+      (await sessionOf(id))?.["sessionExpiresAt"],
+      new Date((stripe.sessions[1]?.expiresAt ?? 0) * 1000),
     );
   });
 
@@ -1468,7 +1513,28 @@ void test("release: an attempt that never recorded its session is looked up, and
     unpinned: await unrecorded(205, false),
     unmailed: await unrecorded(206),
     raced: await unrecorded(207),
+    garbled: await unrecorded(208),
+    unknown: await unrecorded(209),
   };
+  // An order from another release: sent, perhaps paid, and unreadable here.
+  await mapInOrder(
+    [
+      [rows.garbled.id, "not json"],
+      [rows.unknown.id, JSON.stringify({ ...MONTHLY, seats: 1 })],
+    ],
+    (values) =>
+      db.query("UPDATE egghead_NativeSignupIntent SET attemptOrder = ? WHERE identityHmac = ?", [
+        values[1],
+        values[0],
+      ]),
+  );
+  const [lapsed] = await db.query(
+    "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE state IN ('opening', 'session_open') AND sessionExpiresAt <= ?",
+    [sessionEnd],
+  );
+  const leftovers =
+    (z.array(z.object({ n: z.coerce.number() })).parse(lapsed)[0]?.n ?? 0) -
+    Object.keys(rows).length;
   await db.query("UPDATE egghead_NativeSignupIntent SET email = NULL WHERE identityHmac = ?", [
     rows.unmailed.id,
   ]);
@@ -1484,6 +1550,7 @@ void test("release: an attempt that never recorded its session is looked up, and
       const name = names.get(attempt.intentId);
       if (!name) return "cs_test_other";
       asked.push(name);
+      assert.equal(attempt.attempt, 1);
       assert.deepEqual(order, MONTHLY);
       assert.ok(attempt.emailNormalized.endsWith("@example.invalid"));
       if (name === "down") throw new Error("Stripe is unavailable");
@@ -1504,19 +1571,15 @@ void test("release: an attempt that never recorded its session is looked up, and
   );
   assert.equal(early.released, 0);
   assert.deepEqual(asked, []);
-  const { mismatched, ...result } = await store.releaseExpiredSignupSessions(
-    writer,
-    releaseAt,
-    reader,
-  );
-  assert.ok(mismatched >= 0);
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
   assert.deepEqual(result, {
+    mismatched: leftovers,
     released: 3,
     moved: 1,
     paid: 1,
     open: 1,
     missing: 0,
-    unread: 1,
+    unread: 3,
     unchecked: 1,
     failed: 0,
     capped: false,
@@ -1536,6 +1599,12 @@ void test("release: an attempt that never recorded its session is looked up, and
     "started 1",
     "opening 1",
     "opening 2",
+    "opening 1",
+    "opening 1",
+  ]);
+  await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?, ?)", [
+    rows.garbled.id,
+    rows.unknown.id,
   ]);
 });
 
@@ -1549,11 +1618,11 @@ void test("release: a paid intent outlives retention for 30 days so its delivery
       at,
       readerOf(
         async (sessionId) => {
-          if (sessionId === "cs_test_held") return "complete";
+          if (sessionId === "cs_test_held" || sessionId === "cs_test_unrecorded") return "complete";
           return sessionId === "cs_test_vanished" ? "missing" : null;
         },
         async ({ intentId }) =>
-          intentId === opening.first.intentId ? "cs_test_held" : "cs_test_other",
+          intentId === opening.first.intentId ? "cs_test_unrecorded" : "cs_test_other",
       ),
     );
   const first = await run(releaseAt);
@@ -1589,11 +1658,21 @@ void test("release: one run stops at 500 rows and says so, since rows it cannot 
        (SELECT 0 AS d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) c) numbers`,
     [sessionEnd, new Date(releaseAt.getTime() + DAY)],
   );
+  // Last of all by key, but its session expired first and it is paid.
+  const paidId = "f".repeat(64);
+  const paidEnd = new Date(sessionEnd.getTime() - 60 * 60 * 1000);
+  await db.query(
+    `INSERT INTO egghead_NativeSignupIntent
+       (identityHmac, intentId, email, state, attempt, sessionId, sessionExpiresAt, expiresAt)
+     VALUES (?, UUID(), 'bulk-paid@example.invalid', 'session_open', 1, 'cs_test_paid_first', ?, ?)`,
+    [paidId, paidEnd, new Date(releaseAt.getTime() + DAY)],
+  );
   const reads: string[] = [];
   const run = (kept: Status) => {
     reads.length = 0;
     const reader = readerOf(async (sessionId) => {
       reads.push(sessionId);
+      if (sessionId === "cs_test_paid_first") return "complete";
       if (sessionId === "cs_test_bulk_599") return "expired";
       return sessionId.startsWith("cs_test_bulk_") ? kept : null;
     });
@@ -1603,6 +1682,15 @@ void test("release: one run stops at 500 rows and says so, since rows it cannot 
   // the run must report the cap: the job alerts on it.
   const stuck = await run("open");
   assert.deepEqual([stuck.released, stuck.capped], [0, true]);
+  // The paid one is read before them all, and held.
+  assert.equal(stuck.paid, 1);
+  assert.equal(
+    (await intent(paidId))?.expiresAt,
+    new Date(paidEnd.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS)
+      .toISOString()
+      .replace("T", " ")
+      .replace("Z", ""),
+  );
   assert.equal(reads.length, store.RELEASE_MAX_ROWS);
   const bulk = reads.filter((id) => id.startsWith("cs_test_bulk_"));
   assert.deepEqual(

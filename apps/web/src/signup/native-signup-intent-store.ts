@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -941,7 +941,8 @@ async function lapsedStatus(
   stripe: SignupSessionReader,
 ): Promise<RecordedSessionStatus | "unchecked"> {
   if (row.state === "session_open") return row.sessionId ? stripe.status(row.sessionId) : null;
-  // Nothing is sent before the order is pinned.
+  // Nothing is sent before the order is pinned. An order this release cannot
+  // read throws, so the row counts as unread and is never released.
   const { order } = readSignupOrder(row.attemptOrder);
   if (!order) return "expired";
   if (!row.email) return "unchecked";
@@ -955,8 +956,10 @@ async function lapsedStatus(
  * a new link opens from, but only when Stripe shows nothing payable or paid.
  * That covers an `opening` attempt too: its session can be paid without ever
  * being recorded here. A paid one is left for its delivery, however late, and
- * counted. One intent's failure never stops the rest. `identityHmac` is the
- * primary key, so it alone pages without skipping a row.
+ * counted. One intent's failure never stops the rest. Oldest session first,
+ * since those are the closest to deletion: a paid one is seen, and held, before
+ * newer rows can fill the run. `identityHmac` is the primary key, so the pair
+ * pages without skipping a row.
  */
 export async function releaseExpiredSignupSessions(
   database: Database,
@@ -979,7 +982,7 @@ export async function releaseExpiredSignupSessions(
     );
   };
   /** True when the run stopped at its cap. */
-  const page = async (after: string, before: number): Promise<boolean> => {
+  const page = async (after: { at: Date; id: string }, before: number): Promise<boolean> => {
     const rows = await database
       .select({
         identityHmac: nativeSignupIntents.identityHmac,
@@ -996,18 +999,26 @@ export async function releaseExpiredSignupSessions(
         and(
           inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           lt(nativeSignupIntents.sessionExpiresAt, settled),
-          gt(nativeSignupIntents.identityHmac, after),
+          or(
+            gt(nativeSignupIntents.sessionExpiresAt, after.at),
+            and(
+              eq(nativeSignupIntents.sessionExpiresAt, after.at),
+              gt(nativeSignupIntents.identityHmac, after.id),
+            ),
+          ),
         ),
       )
-      .orderBy(asc(nativeSignupIntents.identityHmac))
+      .orderBy(asc(nativeSignupIntents.sessionExpiresAt), asc(nativeSignupIntents.identityHmac))
       .limit(RELEASE_PAGE);
     outcomes.push(...(await Promise.all(rows.map(settle))));
     const last = rows.at(-1);
-    if (!last || rows.length < RELEASE_PAGE) return false;
+    if (!last?.sessionExpiresAt || rows.length < RELEASE_PAGE) return false;
     const read = before + rows.length;
-    return read >= RELEASE_MAX_ROWS || page(last.identityHmac, read);
+    return (
+      read >= RELEASE_MAX_ROWS || page({ at: last.sessionExpiresAt, id: last.identityHmac }, read)
+    );
   };
-  const capped = await page("", 0);
+  const capped = await page({ at: new Date(0), id: "" }, 0);
   const count = (outcome: ReleaseOutcome) => outcomes.filter((each) => each === outcome).length;
   return {
     released: count("released"),
@@ -1024,8 +1035,10 @@ export async function releaseExpiredSignupSessions(
 }
 
 /** Fulfilment needs this row, and retention deletes an open intent a week
- * after it expires. A paid one gets the 30 days a parked one does, once, for
- * Support to resend its delivery.
+ * after it expires. A paid one's expiry moves to 30 days after its session's,
+ * as long as a parked one gets, so Support can resend its delivery until
+ * retention deletes it at 37. Delivery reads the address from Stripe, so it
+ * works even if the sweep has already cleared the one here.
  */
 async function holdPaidSignup(database: Database, paid: LapsedAttempt, now: Date) {
   const until = new Date(

@@ -432,19 +432,21 @@ Follow the hold steps above: Support verifies the person and payment, and
 Lockjaw issues an approved refund. Nothing refunds or emails the buyer
 automatically. A redelivered park keeps the first park's 30-day window.
 
-A signup session closes 31 minutes after it is created, at full price or
-discounted. Stripe's minimum is 30. An open session accepts one card after
-another, so a long one invites card testing. A buyer whose session expired
-starts again from pricing and gets a new one. This never moves a discount's own
-end date.
+A signup session closes 35 minutes after it is created, at full price or
+discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
+five minutes cover a slow builder and a web clock behind Stripe's. An open
+session accepts one card after another, so a long one invites card testing. A
+buyer whose session expired starts again from pricing and gets a new one. This
+never moves a discount's own end date.
 
 Before every create, web reserves that expiry on the attempt, and a replay
-sends the same one. Replays stop once Stripe would refuse the expiry as too
-near, 60 seconds later. From then on a click looks up the attempt's session
-at Stripe and reuses it. If there is none, it opens a new attempt from 120
-seconds after the lost create. A full-price attempt pinned before this shipped
-has no reserved expiry: a click replays it under its own key as it was first
-sent, so it can still get one 24-hour session.
+sends the same one. If a create's reply is lost, a click in the next five
+minutes replays it and gets its session at once. After that Stripe would refuse
+the expiry as too near, so a click looks up the attempt's session and reuses
+it. If there is none, a click in the sixth minute is told to try again shortly,
+and one after that opens a new attempt. A full-price attempt pinned before this
+shipped has no reserved expiry: a click replays it under its own key as it was
+first sent, so it can still get one 24-hour session.
 
 That recovery is safe only if the session really has the reserved expiry, so
 web compares them. On a difference it alerts `signup-session-expiry-mismatch`,
@@ -457,6 +459,14 @@ builder. The older web replays a full-price attempt left in `opening` without
 its expiry, under the same key, and Stripe refuses the changed request. That
 buyer sees a checkout error on each click for up to a day. They are never
 charged twice.
+
+When a create fails and Stripe's own clock shows its expiry was under 30 minutes
+away, the buyer is asked to try again in a few minutes and web alerts
+`signup-session-expiry-too-near`. Read `webClockBehindSeconds`: near zero means
+a slow trip or a late replay, and a few in a day need nothing. Large and on
+every click means web's clock is behind Stripe's by more than the five minutes,
+and no new signup can open until it is right. Any other failed create stays
+`signup-checkout-failed`.
 
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
@@ -474,7 +484,7 @@ no recorded session still payable at the old Price:
   idempotency key with its pinned Price. Builder refuses that once the Price
   is gone, and Stripe would refuse a different Price under that key anyway
   (Piston, Sol r4 pay p1).
-- A recorded session stays payable at Stripe for up to 31 minutes. Fulfilment
+- A recorded session stays payable at Stripe for up to 35 minutes. Fulfilment
   checks the paid Price against the configured one, so a buyer who pays an
   old-Price session after the rotation is held for Support (Piston, Sol r5
   pay p3).
@@ -491,7 +501,7 @@ FROM egghead_NativeSignupIntent;
 An attempt sits in `opening` only for the seconds between a click and its
 recorded session, so recheck after a minute if `opening` isn't 0. If
 `payable_sessions` isn't 0, wait for those sessions to expire. Sessions opened
-before the 31-minute expiry shipped last 24 hours, so trust the count, not the
+before the 35-minute expiry shipped last 24 hours, so trust the count, not the
 clock. Turn the flag back on after both projects carry the new price IDs.
 
 ### Pause and roll back
@@ -652,8 +662,9 @@ batches of 100 until none are left:
 - an unpaid intent loses its address at link or session expiry;
 - it is deleted 7 days after that, whether `started`, `opening` or
   `session_open`;
-- an intent the release step below finds paid but undelivered gets 30 days from
-  its session's expiry first, because fulfilment needs the row;
+- an intent the release step below finds paid but undelivered has its expiry
+  moved to 30 days after its session's, because fulfilment needs the row. It is
+  deleted 7 days after that, 37 days after its session expired;
 - an intent whose address is erasure-suppressed is deleted at once;
 - a parked intent keeps its address for 30 days after parking, so Support can
   find the case, then follows the same two rules;
@@ -676,27 +687,31 @@ alone:
 
 - `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
   arrived. A buyer paid and has no access. Find the failed webhook delivery in
-  Stripe and resend it. It works for 30 days after the session's expiry, and
-  for the 7 days before the row is deleted. After that the row is gone and the
-  delivery is held for buyer review. The count stays until the delivery lands
-  or the row goes, even if the payment was refunded.
+  Stripe and resend it. That works until the row is deleted, 37 days after the
+  session expired, even if the address here is already cleared: delivery reads
+  it from Stripe. After that a delivery is held for buyer review. The alert
+  repeats daily until the delivery lands or the row goes, even if the payment
+  was refunded. Until then a new signup at that address is told it is already
+  paid, so a refunded buyer who wants to buy again needs Support.
 - `native-signup.sessions.mismatch`: a session is still open past the expiry we
   recorded (`open`), or the recorded id is another session or the other Stripe
   mode (`mismatched`).
 - `native-signup.sessions.missing`: Stripe has no such session.
 - `native-signup.sessions.unread`: Stripe could not be read.
 - `native-signup.sessions.unchecked`: an `opening` intent already lost the
-  address the lookup needs. Search Stripe customers by the intent's
-  `signup_intent_id` metadata.
+  address the lookup needs, so it may be paid and is not held. Search Stripe
+  customers by the intent's `signup_intent_id` metadata within the week.
 - `native-signup.sessions.release-failed`: a database write failed.
 - `native-signup.sessions.capped`: the run stopped at 500 rows.
 - `native-signup.sessions.no-stripe`: writes are on but Stripe is not
   configured, so nothing was read.
 
 The next run looks at each unsettled row again, so it alerts daily until
-retention deletes it, about a week later. Each run starts from the same end. A
-capped run that released rows is a backlog the next one continues; one that
-released none has 500 stuck rows hiding the rest, and those need fixing first.
+retention deletes it: a week after the intent expires, or 37 days after the
+session did for a paid one. Each run starts from the oldest session. A capped
+run that released rows is a backlog the next one continues; one that released
+none has 500 stuck rows hiding newer ones, which could then be deleted unseen.
+Fix those within the week.
 Each run logs every count, and `capped`, in a `native-signup-session-release`
 receipt.
 
@@ -747,7 +762,7 @@ session. If the response is lost and the offer changes, web checks the
 intent’s guest customers for that attempt and retrieves its current status.
 An unsent attempt can be replaced immediately. If a create may still be in
 flight and Stripe has no visible session, a retry waits until the session
-appears or Stripe would refuse the create, about two minutes.
+appears or Stripe would refuse the create, six minutes after the first click.
 
 Builder reads the guest customer from Stripe before creating Checkout, even
 when Stripe replays an earlier customer creation. A positive balance sends

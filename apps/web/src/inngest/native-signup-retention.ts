@@ -93,7 +93,7 @@ export function runtimeSessionReader(): SignupSessionReader | null {
  * also the one place that sees a paid session whose delivery never came,
  * recorded or not. Every alert is counts only. A row it cannot settle alerts
  * again each day until retention deletes it: a week after the intent expires,
- * or 30 days later for a paid one.
+ * which for a paid one is 37 days after its session did.
  */
 export async function runSignupSessionRelease(
   deps: {

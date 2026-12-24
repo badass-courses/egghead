@@ -677,7 +677,8 @@ function stripeWorld(
         reserved = true,
       }: { order?: SignupCheckoutOrder; reserved?: boolean } = {},
     ) => {
-      const at = Math.floor(Date.now() / 1000) - seconds + SIGNUP_SESSION_SECONDS;
+      const sent = Math.floor(Date.now() / 1000) - seconds;
+      const at = sent + SIGNUP_SESSION_SECONDS;
       intent.state = "opening";
       intent.order = order;
       deadline = reserved ? at : null;
@@ -685,13 +686,14 @@ function stripeWorld(
       made += 1;
       add({
         id: "cs_test_1",
-        expiresAt: at,
+        // Sent without an expiry, it gets Stripe's own 24 hours.
+        expiresAt: reserved ? at : sent + 86_400,
         status: landed,
         ...(order.discountKey ? { discountKey: order.discountKey } : {}),
       });
       keys.set(signupCheckoutIdempotencyKey(INTENT, intent.attempt), {
         order,
-        expiresAt: at,
+        expiresAt: reserved ? at : undefined,
         id: "cs_test_1",
       });
     },
@@ -830,7 +832,7 @@ void test("p2: recovery replays the attempt's own key with its pinned order and 
 const inMinutes = (minutes: number) => Math.floor(Date.now() / 1000) + minutes * 60;
 
 /** Stripe refuses a create whose expiry is under 30 minutes away. A create
- * carries its reserved 31 minutes, so a lost one can land for 60 seconds. Each
+ * carries its reserved 35 minutes, so a lost one can land for 5 minutes. Each
  * click below comes `seconds` after a create whose reply was lost.
  */
 const T0 = Date.UTC(2027, 0, 5, 12);
@@ -847,20 +849,20 @@ const clickAfter = async (
 };
 
 for (const [seconds, landed, result, log] of [
-  // Under 60 s Stripe still takes the create: replay its key, landed or not.
+  // Under 300 s Stripe still takes the create: replay its key, landed or not.
   [0, "open", "opened:cs_test_1", ["replay:2", "record:cs_test_1"]],
-  [59, "open", "opened:cs_test_1", ["replay:2", "record:cs_test_1"]],
-  [59, null, "opened:cs_test_1", ["create:2:egghead-pro-monthly", "record:cs_test_1"]],
-  // From 60 s only a lookup: a session that landed is used.
-  [60, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
-  [119, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
-  [120, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
-  // None yet: one accepted at the last moment may not be listed. Wait to 120 s.
-  [60, null, "refused:checkout-pending", ["lookup:none"]],
-  [119, null, "refused:checkout-pending", ["lookup:none"]],
+  [299, "open", "opened:cs_test_1", ["replay:2", "record:cs_test_1"]],
+  [299, null, "opened:cs_test_1", ["create:2:egghead-pro-monthly", "record:cs_test_1"]],
+  // From 300 s only a lookup: a session that landed is used.
+  [300, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  [359, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  [360, "open", "opened:cs_test_1", ["lookup:cs_test_1", "record:cs_test_1"]],
+  // None yet: one accepted at the last moment may not be listed. Wait to 360 s.
+  [300, null, "refused:checkout-pending", ["lookup:none"]],
+  [359, null, "refused:checkout-pending", ["lookup:none"]],
   // Then none can come: a new attempt, long before the reserved expiry itself.
   [
-    120,
+    360,
     null,
     "opened:cs_test_1",
     ["lookup:none", "begin:3", "create:3:egghead-pro-monthly", "record:cs_test_1"],
@@ -936,6 +938,38 @@ for (const [name, landed, selected, result, attempt, log] of [
     assert.equal(world.payable().length, landed === "open" ? 1 : 0);
   });
 
+void test("a discounted row whose old session cannot be closed gets no second one", async () => {
+  const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
+  world.lost(90, "open", { order: DISCOUNTED, reserved: false });
+  const failing = world.ports({ expireFails: true });
+  await assert.rejects(openSignupSession(world.claim(), MONTHLY, failing), /unavailable/);
+  assert.deepEqual(world.log, ["lookup:cs_test_1"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("a create too near its expiry for Stripe refuses the click, and a later one opens a new attempt", async (t) => {
+  const clock = t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld();
+  const late = {
+    ...world.ports(),
+    create: async () => ({ kind: "refused", reason: "checkout-retry" }) as const,
+  };
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, late)),
+    "refused:checkout-retry",
+  );
+  assert.deepEqual(world.log, []);
+  assert.deepEqual([world.intent.state, world.intent.sessionId], ["opening", null]);
+  clock.mock.mockImplementation(() => T0 + 360_000);
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.equal(world.intent.attempt, 3);
+  assert.equal(world.payable().length, 1);
+});
+
 void test("a discounted order pinned without an expiry was never sent: taken over, and the slow click cannot reserve", async () => {
   const pinned = DISCOUNTED;
   const world = stripeWorld({ attempt: 2, state: "opening", order: pinned, sessionId: null });
@@ -1002,13 +1036,20 @@ void test("a mismatched session that cannot be closed is alerted, never recorded
   );
   assert.deepEqual(world.log.slice(2), ["replay:2", alert, "expire:cs_test_1"]);
   assert.equal(world.payable().length, 0);
+  // A third click is not stuck: it finds that one expired and opens another.
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_2",
+  );
+  assert.equal(world.intent.attempt, 3);
+  assert.equal(world.payable().length, 1);
 });
 
 void test("a looked-up session with another expiry is refused too; one paid as it closes is already paid", async (t) => {
   t.mock.method(Date, "now", () => T0);
   const lookedUp = () => {
     const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
-    world.lost(90, "open");
+    world.lost(330, "open");
     world.add({ id: "cs_test_1", expiresAt: T0 / 1000 + 86_400 });
     return world;
   };

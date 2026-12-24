@@ -30,6 +30,8 @@ export type SignupCheckoutRefusal =
   | "already-paid"
   /** Another click owns the current attempt and has not shown its session yet. */
   | "checkout-pending"
+  /** Stripe takes no create for this attempt any more. A later click opens a new one. */
+  | "checkout-retry"
   /** A recorded session is open but not this intent's: refused and alerted. */
   | "needs-support";
 
@@ -114,6 +116,11 @@ export type SignupStripeSession = {
   readonly livemode: boolean;
 };
 
+/** `checkout-retry`: too little of the reserved expiry is left for Stripe. */
+export type SignupCreateRefusal =
+  | typeof signupDebitRefusal
+  | { readonly kind: "refused"; readonly reason: "checkout-retry" };
+
 export type SignupSessionPorts = {
   readonly live: boolean;
   /** Stripe's current view. A create's own reply can be a cached replay. */
@@ -126,7 +133,7 @@ export type SignupSessionPorts = {
     owner: ClaimedSignupCheckout,
     order: SignupCheckoutOrder,
     expiresAt: number | undefined,
-  ) => Promise<string | null | typeof signupDebitRefusal>;
+  ) => Promise<string | null | SignupCreateRefusal>;
   /** Finds this attempt's own session at Stripe when its create cannot be
    * replayed: the coupon changed, or too little time is left for a create.
    */
@@ -166,12 +173,13 @@ const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason })
 /** Bounds the new attempts one click may begin (expired or wrong-plan sessions). */
 const MAX_NEW_ATTEMPTS = 2;
 // Stripe refuses a new session with less than 30 minutes remaining.
-const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
-/** How long a new session stays payable. As short as Stripe allows, because an
- * open session accepts one card after another (card testing, 2026-12-23). The
- * extra minute covers the trip through the builder to Stripe.
+export const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
+/** How long a new session stays payable. Short, because an open session accepts
+ * one card after another (card testing, 2026-12-23). The five minutes over
+ * Stripe's minimum cover a slow trip through the builder and a web clock
+ * behind Stripe's. They are also how long a lost create can be replayed.
  */
-export const SIGNUP_SESSION_SECONDS = MIN_STRIPE_SESSION_SECONDS + 60;
+export const SIGNUP_SESSION_SECONDS = MIN_STRIPE_SESSION_SECONDS + 5 * 60;
 /** Clock skew plus a create already on its way, past the last moment Stripe accepts one. */
 const CREATE_SETTLE_SECONDS = 60;
 
@@ -287,7 +295,7 @@ export async function openSignupSession(
   /** Check the created or recovered session before recording or replacing it. */
   const settle = async (
     owner: ClaimedSignupCheckout,
-    id: string | null | typeof signupDebitRefusal,
+    id: string | null | SignupCreateRefusal,
     left: number,
     reserved: number | undefined,
   ): Promise<SignupCheckoutOpen> => {
