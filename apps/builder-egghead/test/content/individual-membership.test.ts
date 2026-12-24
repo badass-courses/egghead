@@ -543,7 +543,10 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 
 it('native signup checkout: a full-price session closes at the expiry web reserved', async () => {
 	const f = signupFixture()
-	const expiresAt = Math.floor(Date.now() / 1000) + 1860
+	const now = Math.floor(Date.now() / 1000)
+	vi.spyOn(Date, 'now').mockReturnValue(now * 1000 + 500)
+	const expiresAt = now + 1860
+	f.open.mockResolvedValue({ ...f.signupSession, expires_at: expiresAt })
 	for (let i = 0; i < 2; i++) expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(200)
 	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt) }
 	expect(f.open.mock.calls[0]).toEqual([
@@ -551,9 +554,30 @@ it('native signup checkout: a full-price session closes at the expiry web reserv
 		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
 	])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
-	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null])
+	// The past and anything over Stripe's 24 hours never reach Stripe, discounted or not.
+	const env = { ...signupLive, EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1' }
+	const discount = { selection: 'sale', key: '0'.repeat(64) }
+	// Well formed: only the bad expiry below can earn it a 400.
+	expect((await f.send({ ...signup, discount, expiresAt }, env)).status).toBe(503)
+	f.provider.mockClear()
+	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null, now - 60, now, now + 86_401]) {
 		expect((await f.send({ ...signup, expiresAt: bad }, signupLive)).status).toBe(400)
+		expect((await f.send({ ...signup, discount, expiresAt: bad }, env)).status).toBe(400)
+	}
+	expect(f.provider).not.toHaveBeenCalled()
 	expect(f.open).toHaveBeenCalledTimes(2)
+	// The full 24 hours is allowed. So is under 30 minutes: Stripe decides, since
+	// it still answers a replay of a session it already made.
+	for (const good of [now + 86_400, now + 1799, now + 1]) {
+		f.open.mockResolvedValue({ ...f.signupSession, expires_at: good })
+		expect((await f.send({ ...signup, expiresAt: good }, signupLive)).status).toBe(200)
+		expect(f.open.mock.lastCall?.[0]).toMatchObject({ expires_at: good })
+	}
+	expect(f.open).toHaveBeenCalledTimes(5)
+	// A session that would close at any other time is refused, never handed out.
+	f.open.mockResolvedValue({ ...f.signupSession, expires_at: now + 86_400 })
+	expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(6)
 })
 
 it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
@@ -976,7 +1000,7 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt), egghead_discount: JSON.stringify(terms) }
 	const session = {
 		...f.signupSession, metadata, created: 1234, payment_method_types: ['card'],
-		amount_subtotal: terms.subtotal, amount_total: terms.total,
+		expires_at: request.expiresAt, amount_subtotal: terms.subtotal, amount_total: terms.total,
 		total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
 	}
 	f.readCustomer.mockResolvedValueOnce({ ...guest, balance: 1 })
