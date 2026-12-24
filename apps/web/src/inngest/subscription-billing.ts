@@ -525,6 +525,22 @@ export type SubscriptionBillingEvent = {
   };
 };
 
+/**
+ * A subscription whose first invoice was never paid: a declined first card, or
+ * someone testing cards. Stripe keeps it `incomplete` for 23 hours, then
+ * `incomplete_expired`. The first payment makes it active, and it never goes
+ * back, so the status alone proves it. A handed-over team has always paid. An
+ * event that says money moved contradicts the status, so it is not covered.
+ */
+function neverPaid(status: SubscriptionSnapshot["status"], signalType: string | undefined) {
+  return (
+    (status === "incomplete" || status === "incomplete_expired") &&
+    (signalType === undefined ||
+      signalType === "customer.subscription.created" ||
+      signalType === "invoice.payment_failed")
+  );
+}
+
 function customerOf(value: unknown) {
   if (typeof value === "string" && value) return value;
   const id = objectField(value, "id");
@@ -606,6 +622,7 @@ export async function handleSubscriptionBillingEvent(
   // Native guest teams carry a validated checkout time before an owner
   // exists. Only the absence of that clock permits the separate handover wait.
   const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
+  const unpaid = neverPaid(snapshot.status, signal ? (event.data.signal?.type ?? "") : undefined);
   const checkoutWindowExpired =
     snapshot.checkoutCreatedAt !== undefined &&
     (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
@@ -614,9 +631,16 @@ export async function handleSubscriptionBillingEvent(
     "reconcile subscription",
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
-    canRaceCheckout && nativeCheckout && !checkoutWindowExpired ? "retry" : "acknowledge",
+    canRaceCheckout && nativeCheckout && !checkoutWindowExpired && !unpaid
+      ? "retry"
+      : "acknowledge",
   );
   if (reconciled.status === "not-ready") {
+    // No row is due before a payment, and a payment sends its own events.
+    if (unpaid) {
+      reportSubscriptionReceipt("never-paid-subscription", detail);
+      return { status: "skipped", reason: "never-paid-subscription" } as const;
+    }
     // Not a checkout: a handed-over team whose adoption has not written its row.
     const customer = routing.stripeCustomerId;
     const handedOver =
