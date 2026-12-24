@@ -7,6 +7,7 @@ import {
   sealMembershipReply,
   MEMBER_PATH,
 } from "@egghead/core/membership-request";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import {
@@ -626,7 +627,7 @@ describe("Payments from the production membership writer", () => {
       };
       const input = {
         ...teamCheckoutRequest(start),
-        expiresAt: Math.floor(Date.now() / 1000) + 1860,
+        expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       };
       const params = hostedTeamCheckout(input, buyer.customerId);
       const price = {
@@ -660,6 +661,11 @@ describe("Payments from the production membership writer", () => {
         },
       };
       const retrieve = vi.fn().mockResolvedValue(row);
+      const tried = { subscription: "incomplete", invoice: "open" };
+      const invoices = vi.fn(async () => ({
+        has_more: false,
+        data: [{ livemode: true, subscription: "sub_tried", status: tried.invoice }],
+      }));
       const mapping = vi.fn().mockResolvedValue({
         userId: buyer.userId,
         identifier: buyer.customerId,
@@ -673,6 +679,15 @@ describe("Payments from the production membership writer", () => {
           stripe: {
             checkout: { sessions: { retrieve } },
             customers: { retrieve: vi.fn().mockResolvedValue(customer) },
+            subscriptions: {
+              retrieve: async () => ({
+                id: "sub_tried",
+                livemode: true,
+                customer: buyer.customerId,
+                status: tried.subscription,
+              }),
+            },
+            invoices: { list: invoices },
           },
         },
       };
@@ -738,6 +753,26 @@ describe("Payments from the production membership writer", () => {
       };
       expect(await builderTeamCheckout(start)).toMatchObject(expected);
       expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject(expected);
+      // 35 minutes, plus 15 seconds for web's clock, and no more.
+      retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2115 });
+      expect(await builderTeamCheckout(start)).toMatchObject(expected);
+      retrieve.mockClear();
+      retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2116 });
+      await expect(builderTeamCheckout(start)).rejects.toThrow(
+        "Membership payments are unavailable",
+      );
+      // Refused for the session it read, not for anything before that.
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      // A card declined on the recorded session: the same page, still unpaid. A new
+      // session can't have one.
+      retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
+      expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject({
+        ...expected,
+        observation: { ...expected.observation, status: "open", paymentStatus: "unpaid" },
+      });
+      retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      expect(invoices).not.toHaveBeenCalled();
       const apex = "https://egghead.io";
       vi.stubEnv("NEXT_PUBLIC_APP_URL", apex);
       expect(await builderTeamCheckout({ ...start, requestOrigin: apex })).toMatchObject(expected);
@@ -767,12 +802,53 @@ describe("Payments from the production membership writer", () => {
       await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
       retrieve.mockResolvedValueOnce({ ...row, status: "expired", url: null });
       expect(await expireBuilderTeamCheckout(cleanup)).toBe("expired");
+      expect(invoices).not.toHaveBeenCalled();
       const call = send.mock.calls[0];
       if (!call) throw new Error("Missing signed request");
       const signed = await verifyMembershipRequest(new Request(...call), MEMBER_PATH, key);
       expect(signed?.input).toEqual(cleanup);
       await expect(expireBuilderTeamCheckout({ ...cleanup, quantity: 1 })).rejects.toThrow();
       expect(send).toHaveBeenCalledTimes(2);
+      // After a declined card web needs its own proof that nothing is left to pay,
+      // whatever builder says.
+      retrieve.mockResolvedValue({
+        ...row,
+        status: "expired",
+        url: null,
+        subscription: "sub_tried",
+      });
+      const leaving = (subscription: string, invoice: string) => {
+        Object.assign(tried, { subscription, invoice });
+        return expireBuilderTeamCheckout(cleanup);
+      };
+      await expect(leaving("incomplete", "open")).rejects.toThrow();
+      await expect(leaving("incomplete", "void")).rejects.toThrow();
+      await expect(leaving("incomplete_expired", "open")).rejects.toThrow();
+      await expect(leaving("active", "paid")).rejects.toThrow();
+      expect(await leaving("incomplete_expired", "void")).toBe("expired");
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      // The buyer gets the fixed message, never Stripe's.
+      const fixed = "Membership payments are unavailable";
+      const down = new Stripe.errors.StripeConnectionError({
+        type: "api_error",
+        message: "Stripe is down",
+      });
+      retrieve.mockRejectedValueOnce(down);
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow(fixed);
+      invoices.mockRejectedValueOnce(down);
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow(fixed);
+      expect(log).not.toHaveBeenCalled();
+      // Web's own key can't read invoices. Stripe's text stays out of the log.
+      invoices.mockRejectedValueOnce(
+        new Stripe.errors.StripePermissionError({
+          type: "invalid_request_error",
+          message: "rk_live_x",
+        }),
+      );
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow(fixed);
+      expect(log.mock.calls).toEqual([
+        ["[egghead-subscriptions] alert=team-web-invoices-forbidden {}"],
+      ]);
     },
   );
   afterEach(() => {
@@ -821,6 +897,21 @@ describe("Payments from the production membership writer", () => {
     const refusal = { kind: "refused", reason: "debit-balance" };
     send.mockImplementationOnce(reply(refusal)).mockResolvedValueOnce(Response.json(refusal));
     expect(await builderSignupCheckout(request)).toEqual(refusal);
+    await expect(builderSignupCheckout(request)).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
+    // Web reads the expiry from Stripe, so a reply without it, or with a bad
+    // one, must not strand a session the builder already made.
+    const { id, url, livemode } = hosted;
+    // First, exactly what the deployed builder sends.
+    send.mockImplementationOnce(reply({ id, url, expires_at: 1900000000, livemode: true }));
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    send
+      .mockImplementationOnce(reply({ id, url, livemode }))
+      .mockImplementationOnce(reply({ ...hosted, expires_at: "soon" }));
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    send.mockImplementationOnce(reply({ ...hosted, livemode: false }));
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );

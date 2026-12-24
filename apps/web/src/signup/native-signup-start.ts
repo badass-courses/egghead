@@ -27,6 +27,8 @@ export type SignupStartPlanDeps = {
     readonly userId: string;
     readonly now: Date;
   }) => Promise<string>;
+  /** The origin sign-in links are built on: the one the click check uses. */
+  readonly signInOrigin: () => Promise<string>;
   readonly now: () => Date;
 };
 
@@ -101,7 +103,15 @@ export async function planSignupStartEmail(
     const secret = await deps.issueSignInLink({ userId, now });
     return {
       kind: "sign_in",
-      url: signInLinkUrl(input.origin, secret, input.plan, input.team, input.quote?.selection),
+      // The sign-in link alone is built on the sign-in origin; the checkout
+      // and support links stay on input.origin, the site URL.
+      url: signInLinkUrl(
+        await deps.signInOrigin(),
+        secret,
+        input.plan,
+        input.team,
+        input.quote?.selection,
+      ),
     };
   };
   if (route.kind === "existing_cb_account") return signIn();

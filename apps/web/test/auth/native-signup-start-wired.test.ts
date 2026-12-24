@@ -83,6 +83,8 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("signin");
       return "s".repeat(43);
     },
+    signInOrigin: async () =>
+      (await import("../../src/signup/signin-origin")).runtimeSignInOrigin(),
     now: () => new Date("2026-12-15T12:00:00.000Z"),
   });
   return { ...actual, runtimeSignupStartDeps: deps };

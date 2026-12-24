@@ -19,6 +19,8 @@ import {
   type CustomerMarkerRead,
   type RoutedEvent,
 } from "../apps/web/src/subscriptions/ownership-seam";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import {
   BILLING_SIGNAL_EVENT,
@@ -1087,7 +1089,8 @@ await test("S5 retry: the handed-over row wait spans at least two hours", () => 
 function handedOverHarness(input: {
   ownsAt: (check: number) => boolean;
   readyAfterWait?: number;
-  checkoutCreatedAt?: number;
+  checkoutCreatedAt?: number | undefined;
+  status?: SubscriptionSnapshot["status"];
 }) {
   const waits: number[] = [];
   let checks = 0;
@@ -1109,6 +1112,7 @@ function handedOverHarness(input: {
   h.deps.loadSnapshot = async (...args) => ({
     ...(await load(...args)),
     checkoutCreatedAt: input.checkoutCreatedAt,
+    ...(input.status ? { status: input.status } : {}),
   });
   const wait = async (attempt: number) => {
     waits.push(attempt);
@@ -1276,9 +1280,162 @@ await test("S5 retry: waits that run out raise a value-free alert naming the eve
   assert.equal(/cus_synthetic|@|example/.test(alerts[0] ?? ""), false);
 });
 
+/** `updated` when no type is given, a final cancellation for `deleted`, or the
+ * billing signal of that type.
+ */
+const billingEvent = (type?: string) => {
+  if (!type) return updated(100);
+  if (type === "deleted") return { ...updated(100), name: SUBSCRIPTION_DELETED_EVENT };
+  return { name: BILLING_SIGNAL_EVENT, data: { ...updated(100).data, signal: { type } } };
+};
+
+// One at a time: each captures the console. CB owns the customer, as it does for
+// a card tester's guest checkout. A team checkout inside its window is the same.
+await mapInOrder(
+  (["incomplete", "incomplete_expired"] as const).flatMap((status) =>
+    ["invoice.payment_failed", "customer.subscription.created", undefined].flatMap((type) =>
+      [undefined, 100].map((checkoutCreatedAt) => ({ status, type, checkoutCreatedAt })),
+    ),
+  ),
+  ({ status, type, checkoutCreatedAt }) =>
+    test(`never paid: ${type ?? "an update"} for an ${status} ${checkoutCreatedAt ? "team checkout" : "subscription"} with no row is a quiet receipt, at once`, async () => {
+      const h = handedOverHarness({ ownsAt: () => true, status, checkoutCreatedAt });
+      const { result, lines } = await capturedErrors(() =>
+        handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+      );
+      assert.deepEqual(result, { status: "skipped", reason: "never-paid-subscription" });
+      assert.deepEqual(lines, [
+        `[egghead-subscriptions] receipt=never-paid-subscription {"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"${
+          type ? `,"signal":"${type}"` : ""
+        }}`,
+      ]);
+      assert.deepEqual([h.waits, h.checks()], [[], 0]);
+    }),
+);
+
+await test("never paid: a row that does exist is still reconciled", async () => {
+  const h = handedOverHarness({
+    ownsAt: () => true,
+    status: "incomplete_expired",
+    readyAfterWait: 0,
+  });
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.equal(result.status, "applied");
+  assert.deepEqual(lines, []);
+});
+
+// Everything else with no row keeps its wait and its alert: any other status,
+// and any event saying money moved, whatever status was read.
+await mapInOrder(
+  [
+    ...(["active", "trialing", "past_due", "unpaid", "paused", "canceled"] as const).flatMap(
+      (each) => [
+        [each, undefined] as const,
+        [each, "customer.subscription.created"] as const,
+        [each, "invoice.payment_failed"] as const,
+      ],
+    ),
+    ...(["incomplete", "incomplete_expired"] as const).flatMap((each) => [
+      [each, "invoice.paid"] as const,
+      [each, "invoice.payment_succeeded"] as const,
+      [each, "charge.refunded"] as const,
+      [each, "charge.dispute.created"] as const,
+    ]),
+    ["canceled", "deleted"] as const,
+  ],
+  ([status, type]) =>
+    test(`never paid does not cover ${type ?? "an update"} for ${status}: it waits, then alerts`, async () => {
+      const h = handedOverHarness({ ownsAt: () => true, status });
+      const { result, lines } = await capturedErrors(() =>
+        handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+      );
+      assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+      assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
+      assert.deepEqual(
+        lines.filter((line) => line.includes("alert=")),
+        [
+          '[egghead-subscriptions] alert=handed-over-row-wait-exhausted {"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"}',
+        ],
+      );
+    }),
+);
+
+// Stripe reports the 23-hour expiry as an update, which is quiet above. A
+// deletion in any status but `canceled` is refused before the quiet rule.
+await mapInOrder(["incomplete_expired", "active"] as const, (status) =>
+  test(`never paid does not cover a deletion still ${status}: it is refused, and alerts`, async () => {
+    const h = handedOverHarness({ ownsAt: () => true });
+    const read = (event: Parameters<typeof h.deps.loadSnapshot>[1]) =>
+      normalizeStripeBillingSnapshot(stripeSubscription(status), {
+        ...event,
+        createdAt: event.createdAt ?? 50,
+        observedAt: 1000,
+      });
+    // Only the deletion is refused: the same subscription reads as an update.
+    assert.equal(read({ id: "evt_synthetic", kind: "subscription_update" }).status, status);
+    h.deps.loadSnapshot = async (_id, event) => read(event);
+    const { result, lines } = await capturedErrors(() =>
+      handleSubscriptionBillingEvent(billingEvent("deleted"), h.run, h.deps, undefined, h.wait),
+    );
+    assert.deepEqual(result, { status: "skipped", reason: "unsupported-stripe-shape" });
+    assert.deepEqual(lines, [
+      '[egghead-subscriptions] skipped reason=unsupported-stripe-shape {"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"} alert=true',
+    ]);
+  }),
+);
+
+await test("never paid does not cover a signal with no type, even for an incomplete subscription: it waits, then alerts", async () => {
+  const h = handedOverHarness({ ownsAt: () => true, status: "incomplete" });
+  const event = { name: BILLING_SIGNAL_EVENT, data: updated(100).data };
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(event, h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
+  assert.equal(lines.filter((line) => line.includes("alert=handed-over-row-wait")).length, 1);
+});
+
+await test("never paid: the first card is declined quietly, then a payment with no row waits and alerts", async () => {
+  const deliver = async (type: string, status: SubscriptionSnapshot["status"]) => {
+    const h = handedOverHarness({ ownsAt: () => true, status });
+    const { result, lines } = await capturedErrors(() =>
+      handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+    );
+    return { reason: "reason" in result && result.reason, lines, waits: h.waits.length };
+  };
+  const ids = '{"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"';
+  assert.deepEqual(await deliver("customer.subscription.created", "incomplete"), {
+    reason: "never-paid-subscription",
+    lines: [
+      `[egghead-subscriptions] receipt=never-paid-subscription ${ids},"signal":"customer.subscription.created"}`,
+    ],
+    waits: 0,
+  });
+  // The buyer's next card works. Someone has now paid and has no access.
+  assert.deepEqual(await deliver("invoice.paid", "active"), {
+    reason: "no-local-subscription",
+    lines: [
+      `[egghead-subscriptions] receipt=no-local-subscription ${ids},"signal":"invoice.paid"}`,
+      `[egghead-subscriptions] alert=handed-over-row-wait-exhausted ${ids}}`,
+    ],
+    waits: MAX_HANDED_OVER_ROW_WAITS,
+  });
+});
+
+await test("never paid: a paid team checkout with no row still retries inside its window", async () => {
+  const h = handedOverHarness({ ownsAt: () => true, status: "active", checkoutCreatedAt: 100 });
+  await assert.rejects(
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+    { name: "SubscriptionNotReadyError" },
+  );
+});
+
 // Native guest individual checkouts (signup=native plus signup_intent_id)
 // get the checkout window, never the handed-over-team wait. The snapshot is
-// the real normalizer over a stamped Stripe subscription.
+// the real normaliser over a stamped Stripe subscription, and CB owns the
+// customer, so only the stamp keeps the handover wait off.
 const GUEST_INTENT = "8b0a3c55-1f2e-4d6a-9b7c-2e5f8a1d3c4b";
 const guestIndividualTags = {
   site: "egghead.io",
@@ -1299,7 +1456,7 @@ const guestIndividualSubscription = (status: string, metadata: Record<string, st
   metadata,
 });
 function guestIndividualHarness(
-  status: string,
+  status: SubscriptionSnapshot["status"],
   nowMs: number,
   metadata: Record<string, string> = guestIndividualTags,
 ) {
@@ -1308,7 +1465,6 @@ function guestIndividualHarness(
   const h = harness({
     now: () => nowMs,
     reconcile: async () => ({ status: "not-ready" }),
-    // CB owns the customer now, so only the stamp keeps the handover wait off.
     ownsCustomerNow: async () => {
       checks += 1;
       return true;
@@ -1327,6 +1483,7 @@ function guestIndividualHarness(
 }
 const insideWindow = CHECKOUT_CREATED * 1000 + 60 * 1000;
 const pastWindow = CHECKOUT_CREATED * 1000 + 15 * 60 * 1000;
+const guestIds = '{"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"}';
 
 await test("a native guest individual stamp gives the snapshot its checkout time; a broken stamp does not", () => {
   const event = {
@@ -1353,56 +1510,97 @@ await test("a native guest individual stamp gives the snapshot its checkout time
     );
 });
 
-await test("a native guest individual checkout inside its window retries for its row, with no handover wait", async () => {
+await test("a paid native guest individual still being set up retries inside its window, with no handover wait", async () => {
   const h = guestIndividualHarness("active", insideWindow);
   await assert.rejects(
     handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
     { name: "SubscriptionNotReadyError" },
   );
-  assert.deepEqual(h.waits, []);
-  assert.equal(h.checks(), 0);
+  assert.deepEqual([h.waits, h.checks()], [[], 0]);
 });
 
-for (const status of ["incomplete", "incomplete_expired"]) {
-  void test(`an abandoned or 3DS-failed native guest individual checkout (${status}) ends its window without an alert`, async () => {
-    const h = guestIndividualHarness(status, pastWindow);
-    const { result, lines } = await capturedErrors(() =>
-      handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
-    );
-    assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
-    assert.deepEqual(h.waits, []);
-    assert.equal(h.checks(), 0);
-    assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
-    assert.deepEqual(
-      lines.filter((line) => line.includes("alert=")),
-      [],
-    );
-  });
-}
-
-await test("a paid native guest individual checkout still without a row past its window alerts checkout-row-window-expired", async () => {
+await test("a paid native guest individual with no row past its window alerts checkout-row-window-expired, at once", async () => {
   const h = guestIndividualHarness("active", pastWindow);
   const { result, lines } = await capturedErrors(() =>
     handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
   );
   assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
-  assert.deepEqual(h.waits, []);
-  const alerts = lines.filter((line) => line.includes("alert="));
-  assert.equal(alerts.length, 1);
-  assert.match(alerts[0] ?? "", /alert=checkout-row-window-expired/);
+  assert.deepEqual([h.waits, h.checks()], [[], 0]);
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [`[egghead-subscriptions] alert=checkout-row-window-expired ${guestIds}`],
+  );
 });
 
-await test("an unstamped customer CB owns still takes the handover wait and alerts when it runs out", async () => {
-  // The same subscription with no checkout stamp: a real handed-over customer.
+// CHECKOUT.md "Cancel and refund an extra subscription": a held signup payment
+// has no row, and its cancel and its refund may raise only
+// checkout-row-window-expired or unmatched-billing-signal.
+await mapInOrder(
+  [
+    {
+      step: "cancel",
+      type: "deleted",
+      status: "canceled",
+      now: pastWindow,
+      alert: "checkout-row-window-expired",
+    },
+    {
+      step: "refund",
+      type: "charge.refunded",
+      status: "canceled",
+      now: pastWindow,
+      alert: "checkout-row-window-expired",
+    },
+    {
+      step: "refund",
+      type: "charge.refunded",
+      status: "canceled",
+      now: insideWindow,
+      alert: "unmatched-billing-signal",
+    },
+    {
+      step: "refund",
+      type: "charge.refunded",
+      status: "active",
+      now: insideWindow,
+      alert: "unmatched-billing-signal",
+    },
+  ] as const,
+  ({ step, type, status, now, alert }) =>
+    test(`a held native guest individual's ${step} (${type}, ${status}, ${now === pastWindow ? "past" : "inside"} its window) raises only ${alert}, with no handover wait`, async () => {
+      const h = guestIndividualHarness(status, now);
+      const { result, lines } = await capturedErrors(() =>
+        handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+      );
+      assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+      assert.deepEqual([h.waits, h.checks()], [[], 0]);
+      assert.deepEqual(
+        lines.filter((line) => line.includes("alert=")),
+        [`[egghead-subscriptions] alert=${alert} ${guestIds}`],
+      );
+    }),
+);
+
+await test("a stamped native guest individual that never paid keeps main's quiet receipt", async () => {
+  const h = guestIndividualHarness("incomplete", pastWindow);
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "never-paid-subscription" });
+  assert.deepEqual(lines, [`[egghead-subscriptions] receipt=never-paid-subscription ${guestIds}`]);
+});
+
+await test("an unstamped customer CB owns, a real handed-over team, still takes the long wait and its alert", async () => {
   const h = guestIndividualHarness("active", pastWindow, {});
   const { result, lines } = await capturedErrors(() =>
     handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
   );
   assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
   assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
-  const alerts = lines.filter((line) => line.includes("alert="));
-  assert.equal(alerts.length, 1);
-  assert.match(alerts[0] ?? "", /alert=handed-over-row-wait-exhausted/);
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [`[egghead-subscriptions] alert=handed-over-row-wait-exhausted ${guestIds}`],
+  );
 });
 
 const markerRead =

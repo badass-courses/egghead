@@ -35,7 +35,7 @@ function fakeDeps(overrides: Partial<NativeSignupWelcomeDeps> = {}) {
       calls.push("send");
       sent.push(email);
     },
-    origin: () => "https://egghead.example",
+    signInOrigin: async () => "https://egghead.example",
     from: () => "egghead <x@egghead.example>",
     now: () => new Date(0),
     ...overrides,

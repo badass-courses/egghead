@@ -1,5 +1,6 @@
 import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { reportSubscriptionAlert } from "../subscriptions/alerts";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
@@ -102,8 +103,13 @@ async function guarded<T>(code: SignupRouteReadCode, read: () => Promise<T>) {
   }
 }
 
+type IndexReadFailure = "run_read_failed" | "key_refused" | "lookup_failed";
+
 type IndexResult =
-  | { readonly kind: "unavailable" }
+  | {
+      readonly kind: "unavailable";
+      readonly cause: IndexReadFailure | "no_run" | "stale" | "future" | "key_mismatch";
+    }
   | { readonly kind: "hits"; readonly hits: readonly LegacyIdentityHit[] };
 
 async function readIndex(
@@ -111,23 +117,24 @@ async function readIndex(
   emailNormalized: string,
   now: number,
 ): Promise<IndexResult> {
+  let failure: IndexReadFailure = "run_read_failed";
   try {
     const run = await readers.legacyIndex.newestCompletedRun();
-    if (
-      run === null ||
-      now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS ||
-      run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS
-    )
-      return { kind: "unavailable" };
+    if (run === null) return { kind: "unavailable", cause: "no_run" };
+    if (now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS)
+      return { kind: "unavailable", cause: "stale" };
+    if (run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS)
+      return { kind: "unavailable", cause: "future" };
     // Loaded under a different key: every lookup would miss and send live Rails
     // subscribers to a new CB account. Treat it as no index.
+    failure = "key_refused";
     if (run.keyFingerprint !== (await readers.legacyIndex.keyFingerprint()))
-      return { kind: "unavailable" };
+      return { kind: "unavailable", cause: "key_mismatch" };
+    failure = "lookup_failed";
     return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.seq) };
   } catch {
-    // Missing key, missing table or a failed read: keep the buyer moving on
-    // Rails. The error is dropped, never surfaced.
-    return { kind: "unavailable" };
+    // Only the stage is safe to report. Driver errors can include query values.
+    return { kind: "unavailable", cause: failure };
   }
 }
 
@@ -148,7 +155,14 @@ export async function resolveMembershipIdentity(
   // a live Rails subscription or an unresolved Rails identity still goes to
   // Rails. The browser response is identical either way.
   const index = await readIndex(readers, emailNormalized, now);
-  if (index.kind === "unavailable") return rails("index_unavailable");
+  if (index.kind === "unavailable") {
+    try {
+      reportSubscriptionAlert("signup-index-unavailable", { cause: index.cause });
+    } catch {
+      // A logging failure must not interrupt the fallback.
+    }
+    return rails("index_unavailable");
+  }
   const ids = new Set(index.hits.map((hit) => hit.railsUserId));
   if (ids.size > 1) return rails("ambiguous_index");
   if (index.hits.some((hit) => hit.hasLiveRailsSubscription))

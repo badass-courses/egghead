@@ -1,6 +1,14 @@
+import {
+  CHECKOUT_SESSION_SECONDS,
+  MIN_STRIPE_SESSION_SECONDS,
+} from "@egghead/core/checkout-session";
 import type { signupDebitRefusal } from "@egghead/core/membership-offer";
 import type { ProInterval } from "../subscriptions/public-offer";
-import type { ClaimedSignupCheckout, SignupCheckoutOrder } from "./native-signup-intent-store";
+import type {
+  ClaimedSignupCheckout,
+  FoundSignupSession,
+  SignupCheckoutOrder,
+} from "./native-signup-intent-store";
 import type { SignupRoute } from "./signup-route";
 
 /** What the buyer picked on the click page. The quote is re-checked against
@@ -30,6 +38,11 @@ export type SignupCheckoutRefusal =
   | "already-paid"
   /** Another click owns the current attempt and has not shown its session yet. */
   | "checkout-pending"
+  /** Stripe took no create this close to the attempt's expiry. The attempt stays
+   * as it was, since that create may have landed: the next click replays it or
+   * looks it up before any new one.
+   */
+  | "checkout-retry"
   /** A recorded session is open but not this intent's: refused and alerted. */
   | "needs-support";
 
@@ -111,25 +124,37 @@ export type SignupStripeSession = {
   readonly metadataStripePriceId: string | null;
   /** Unix seconds. */
   readonly expiresAt: number;
+  /** Stripe has a subscription or payment for it: a card was tried. */
+  readonly paymentStarted: boolean;
   readonly livemode: boolean;
 };
+
+/** `checkout-retry`: too little of the reserved expiry is left for Stripe. */
+export type SignupCreateRefusal =
+  | typeof signupDebitRefusal
+  | { readonly kind: "refused"; readonly reason: "checkout-retry" };
 
 export type SignupSessionPorts = {
   readonly live: boolean;
   /** Stripe's current view. A create's own reply can be a cached replay. */
   readonly retrieve: (sessionId: string) => Promise<SignupStripeSession>;
   /** Create, or replay, the session for this attempt under its idempotency
-   * keys with exactly this order. Returns the session id.
+   * keys with exactly this order and reserved expiry. Returns the session id.
+   * No expiry replays an attempt from before full price reserved one.
    */
   readonly create: (
     owner: ClaimedSignupCheckout,
     order: SignupCheckoutOrder,
-  ) => Promise<string | null | typeof signupDebitRefusal>;
-  /** A changed coupon cannot be replayed through the live catalog. */
-  readonly recoverDiscount: (
+    expiresAt: number | undefined,
+  ) => Promise<string | null | SignupCreateRefusal>;
+  /** Finds this attempt's own session at Stripe when its create cannot be
+   * replayed: the coupon changed, or too little time is left for a create. A
+   * `paid` one may be an earlier attempt's, so it is never recorded here.
+   */
+  readonly recoverSession: (
     owner: ClaimedSignupCheckout,
     pinned: SignupCheckoutOrder,
-  ) => Promise<string | null>;
+  ) => Promise<FoundSignupSession | null>;
   /** Close an open, unpaid session of this intent (live: through the builder).
    * `complete` means the buyer paid before it closed (Sol r3 pay p2).
    */
@@ -144,6 +169,8 @@ export type SignupSessionPorts = {
     claimed: ClaimedSignupCheckout,
     condition?: "unpinned" | "unsent",
   ) => Promise<ClaimedSignupCheckout | null>;
+  /** reserveSignupSessionExpiry: false if the attempt moved or already has one. */
+  readonly reserveExpiry: (owner: ClaimedSignupCheckout, deadline: number) => Promise<boolean>;
   /** pinSignupCheckoutOrder: false if the attempt moved or is already pinned. */
   readonly pin: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<boolean>;
   /** recordSignupCheckoutSession: compare-and-set on the attempt and `opening`. */
@@ -159,8 +186,12 @@ export type SignupSessionPorts = {
 const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason }) as const;
 /** Bounds the new attempts one click may begin (expired or wrong-plan sessions). */
 const MAX_NEW_ATTEMPTS = 2;
-// Stripe refuses a new session with less than 30 minutes remaining.
-const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
+/** A buyer sent to a session needs time to pay there, and their link is spent.
+ * One about to close is replaced instead.
+ */
+const MIN_REUSE_SECONDS = 10 * 60;
+/** Clock skew plus a create already on its way, past the last moment Stripe accepts one. */
+const CREATE_SETTLE_SECONDS = 60;
 
 /**
  * Turn a claim into exactly one recorded, payable session for the intent, at
@@ -171,20 +202,25 @@ const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
  * - paid: already paid;
  * - expired: a new attempt;
  * - open for another CB price or Stripe Price: closed, then a new attempt
- *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2);
+ *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2), and one
+ *   that fails throws: never a second session beside one that may be open;
+ * - open with under ten minutes left: the same as another price, unless a card
+ *   was tried. A payment may be in progress, and builder refuses to close it,
+ *   so it is used as it is;
  * - open for this price: used.
  * Steps:
- * - `open`: check billing, pin the order (p2), create, record by
- *   compare-and-set. A lost record closes the session just created unless it
- *   is the one recorded, then reuses the recorded one (p1).
+ * - `open`: check billing, reserve the expiry, pin the order (p2), create,
+ *   record by compare-and-set. A session Stripe gave another expiry is closed
+ *   and refused: the builder must send the one reserved. A lost record closes
+ *   the session just created unless it is the one recorded, then reuses the
+ *   recorded one (p1).
  * - `reuse`: the recorded session, checked as above.
  * - `recover`: an attempt another click owns. No pinned order means nothing
  *   was created under it, so begin a new attempt, but only while it is still
- *   unpinned (r3 p1); otherwise wait. A pinned order is replayed
- *   under the attempt's own idempotency key: Stripe returns the original
- *   session, or, past its 24-hour key window when that session has expired
- *   anyway, the one new one. A changed discount uses the original guest
- *   session and its fixed Stripe expiry instead of recreating a stale offer.
+ *   unpinned (r3 p1); otherwise wait. A pinned order is replayed under the
+ *   attempt's own idempotency key with its reserved expiry, so Stripe returns
+ *   the original session. A changed discount, or an expiry too near for Stripe
+ *   to accept a create, looks up the original session instead.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,
@@ -209,10 +245,11 @@ export async function openSignupSession(
     | { readonly kind: "replace" }
     | SignupCheckoutOpen;
   /** Stripe's current view of a session this click reached. `own` is false
-   * for another click's recorded session: a price mismatch then waits instead
-   * of closing that click's checkout.
+   * for another click's recorded session: that click's checkout is never closed
+   * from here, so a price mismatch waits and a short one is used. `reserved` is
+   * the expiry its create carried, if this click knows it.
    */
-  const check = async (id: string, own = true): Promise<Check> => {
+  const check = async (id: string, own = true, reserved?: number): Promise<Check> => {
     const session = await ports.retrieve(id);
     if (session.id !== id || session.livemode !== ports.live)
       throw new Error("Invalid Stripe checkout session");
@@ -230,12 +267,22 @@ export async function openSignupSession(
     }
     if (session.status === "expired") return { kind: "replace" };
     if (session.status !== "open" || !session.url) return refused("checkout-pending");
-    if (
+    // Recovery relies on Stripe refusing a late create, which holds only if
+    // the create really carried the reserved expiry.
+    if (reserved !== undefined && session.expiresAt !== reserved) {
+      ports.alert("signup-session-expiry-mismatch", session.id);
+      return refused(
+        (await ports.expire(session.id)) === "complete" ? "already-paid" : "checkout-closed",
+      );
+    }
+    const otherPrice =
       session.discountKey !== order.discountKey ||
       session.metadataPriceId !== order.priceId ||
-      session.metadataStripePriceId !== order.stripePriceId
-    ) {
-      if (!own) return refused("checkout-pending");
+      session.metadataStripePriceId !== order.stripePriceId;
+    if (otherPrice && !own) return refused("checkout-pending");
+    const tooShort =
+      !session.paymentStarted && session.expiresAt < Date.now() / 1000 + MIN_REUSE_SECONDS;
+    if (otherPrice || (tooShort && own)) {
       if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }
@@ -264,12 +311,13 @@ export async function openSignupSession(
   /** Check the created or recovered session before recording or replacing it. */
   const settle = async (
     owner: ClaimedSignupCheckout,
-    id: string | null | typeof signupDebitRefusal,
+    id: string | null | SignupCreateRefusal,
     left: number,
+    reserved: number | undefined,
   ): Promise<SignupCheckoutOpen> => {
     if (!id) return refused("checkout-pending");
     if (typeof id !== "string") return id;
-    const result = await check(id);
+    const result = await check(id, true, reserved);
     if (result.kind === "replace") return replace(owner, left);
     if (result.kind !== "use") return result;
     if (await ports.record(owner, opened(result.session).session)) return opened(result.session);
@@ -277,8 +325,12 @@ export async function openSignupSession(
   };
   async function fresh(owner: ClaimedSignupCheckout, left: number): Promise<SignupCheckoutOpen> {
     if (await ports.billingElsewhere(owner.emailNormalized)) return refused("billing-elsewhere");
-    if (!(await ports.pin(owner, order))) return refused("checkout-pending");
-    return settle(owner, await ports.create(owner, order), left);
+    // Reserve, then pin: a pinned order without an expiry is then always an
+    // attempt from before full price reserved one, never a click paused here.
+    const reserved = Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS;
+    if (!(await ports.reserveExpiry(owner, reserved)) || !(await ports.pin(owner, order)))
+      return refused("checkout-pending");
+    return settle(owner, await ports.create(owner, order, reserved), left, reserved);
   }
 
   const step = claimed.step;
@@ -289,23 +341,38 @@ export async function openSignupSession(
     return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
   if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS, "unpinned");
-  // The catalog may no longer sell the pinned coupon. Reconcile its original
-  // session without creating it again or sending today's offer under its key.
+  // The catalog may no longer sell the pinned coupon, and Stripe refuses a
+  // create this close to its expiry. Reconcile the original session without
+  // creating it again or sending today's offer under its key.
+  // A full-price order without a reserved expiry predates them. Its create may
+  // be in flight and would last 24 hours, so only its own key is safe: replay
+  // the request as it was sent, without an expiry.
+  const now = Date.now() / 1000;
+  const legacy = !step.order.discountKey && !step.deadline;
   if (
-    step.order.discountKey &&
-    (step.order.discountKey !== order.discountKey ||
+    !legacy &&
+    ((step.order.discountKey && step.order.discountKey !== order.discountKey) ||
       !step.deadline ||
-      step.deadline <= Date.now() / 1000 + MIN_STRIPE_SESSION_SECONDS)
+      step.deadline <= now + MIN_STRIPE_SESSION_SECONDS)
   ) {
-    const id = await ports.recoverDiscount(claimed, step.order);
-    if (id) return settle(claimed, id, MAX_NEW_ATTEMPTS);
-    // No list result alone can rule out a create still in flight. Either
-    // win the race before dispatch or wait out Stripe's hard expiry.
+    const found = await ports.recoverSession(claimed, step.order);
+    if (found?.paid) return refused("already-paid");
+    if (found) return settle(claimed, found.id, MAX_NEW_ATTEMPTS, step.deadline);
+    // No list result alone can rule out a create still in flight. Either win
+    // the race before dispatch (a discounted create always reserved first), or
+    // wait until Stripe would refuse that create: it carries the reserved
+    // expiry, now under Stripe's 30-minute minimum.
     if (!step.deadline) return replace(claimed, MAX_NEW_ATTEMPTS, "unsent");
-    if (step.deadline > Date.now() / 1000) return refused("checkout-pending");
+    if (step.deadline > now + MIN_STRIPE_SESSION_SECONDS - CREATE_SETTLE_SECONDS)
+      return refused("checkout-pending");
     return replace(claimed, MAX_NEW_ATTEMPTS);
   }
   // A replay can create the attempt's first session: billing first.
   if (await ports.billingElsewhere(claimed.emailNormalized)) return refused("billing-elsewhere");
-  return settle(claimed, await ports.create(claimed, step.order), MAX_NEW_ATTEMPTS);
+  return settle(
+    claimed,
+    await ports.create(claimed, step.order, step.deadline),
+    MAX_NEW_ATTEMPTS,
+    step.deadline,
+  );
 }

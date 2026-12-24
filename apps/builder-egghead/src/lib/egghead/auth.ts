@@ -4,6 +4,7 @@ import { db } from '@/db'
 import { users } from '@/db/schema'
 import { EggheadApiError } from '@/errors/egghead-api-error'
 import { eq } from 'drizzle-orm'
+import { NonRetriableError } from 'inngest'
 
 import { EggheadCurrentUserSchema } from './types'
 
@@ -114,16 +115,41 @@ export async function getEggheadUserProfile(userId: string) {
 }
 
 /**
- * Gets a user from egghead API by email
+ * The Rails support bot's token, scoped to read-only lookups (Rails
+ * `support_bot_read_only_permissions`: `can :search, User`). Missing means the
+ * lookup can't work, so say so instead of sending `Bearer undefined`.
+ */
+function supportBotToken(): string {
+	const token = process.env.EGGHEAD_SUPPORT_BOT_TOKEN
+	// Retrying can't conjure a token: stop the run instead of burning retries,
+	// and say so in the logs, not only as an Inngest failure.
+	if (!token) {
+		console.error(
+			JSON.stringify({
+				event: 'egghead_user_by_email_failed',
+				alert: 'egghead-support-bot-token-missing',
+			}),
+		)
+		throw new NonRetriableError('EGGHEAD_SUPPORT_BOT_TOKEN is not set')
+	}
+	return token
+}
+
+/**
+ * Gets a user from egghead API by email. `minimal=true` returns the `id` and
+ * `email` the invite flow needs (Rails `_minimal_user.json.jbuilder`) without
+ * the support view's view-as link and per-call short-URL write, and `{}` when no
+ * user has the email.
  * @param email - The user's email
  * @returns The user's egghead profile
  */
 export async function getEggheadUserByEmail(email: string) {
+	const token = supportBotToken()
 	return await fetch(
-		`https://app.egghead.io/api/v1/users/${encodeURIComponent(email)}?by_email=true&support=true`,
+		`https://app.egghead.io/api/v1/users/${encodeURIComponent(email)}?by_email=true&minimal=true`,
 		{
 			headers: {
-				Authorization: `Bearer ${process.env.EGGHEAD_ADMIN_TOKEN}`,
+				Authorization: `Bearer ${token}`,
 				Accept: 'application/json',
 				'Content-Type': 'application/json',
 			},
@@ -132,13 +158,21 @@ export async function getEggheadUserByEmail(email: string) {
 		if (!res.ok) {
 			// The status code only: the headers can carry cookies, the URL holds the
 			// email, and the status text is whatever the upstream chose to send.
+			// A 401 or 403 means the support bot token is expired, revoked or
+			// lacks the role: say so as its own alert, and stop instead of retrying.
+			// Rerun: have the secret desk replace EGGHEAD_SUPPORT_BOT_TOKEN on
+			// builder-egghead Production and redeploy, then replay the failed
+			// `instructor-invite-completed` runs from Inngest; every step is idempotent.
+			const rejected = res.status === 401 || res.status === 403
 			console.error(
 				JSON.stringify({
 					event: 'egghead_user_by_email_failed',
 					status: res.status,
+					...(rejected ? { alert: 'egghead-support-bot-token-rejected' } : {}),
 				}),
 			)
-			throw new Error(`Failed to get egghead user: ${res.status}`)
+			const message = `Failed to get egghead user: ${res.status}`
+			throw rejected ? new NonRetriableError(message) : new Error(message)
 		}
 		return await res.json()
 	})
@@ -161,9 +195,8 @@ export async function createEggheadUser(email: string) {
 		}),
 	}).then(async (res) => {
 		if (!res.ok) {
-			throw new Error(
-				`Failed to create egghead user: ${res.status} ${res.statusText}`,
-			)
+			// The status code only: status text is whatever the upstream chose to send.
+			throw new Error(`Failed to create egghead user: ${res.status}`)
 		}
 		const data = await res.json()
 		if (!data) {

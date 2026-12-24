@@ -4,7 +4,7 @@
 // the membership writer, so every statement is checked against its allowlist.
 // SIGNUP_MYSQL_TEST_URL=mysql://root@127.0.0.1:3306/ pnpm signup:mysql-test
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { quoteTeam } from "@egghead/core/team-offer";
 import type {
   PaymentOrder,
@@ -823,16 +823,37 @@ type StripeSession = import("../apps/web/src/signup/native-signup-checkout").Sig
 /** In-memory Stripe: one session per (intent, attempt) idempotency key, and a
  * replay must carry the same order.
  */
-function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: () => void } = {}) {
+function fakeStripe(
+  hooks: {
+    beforeCreate?: () => Promise<void>;
+    afterCreate?: () => void;
+    /** A builder that drops the expiry: Stripe then applies its own 24 hours. */
+    dropsExpiry?: boolean;
+    /** What a close finds. Without it, nothing should be closed. */
+    closes?: "expired" | "complete";
+  } = {},
+) {
   const sessions: StripeSession[] = [];
-  const orders = new Map<string, Order>();
-  const create = async (claimed: Claimed, order: Order) => {
+  const alerts: string[] = [];
+  const expire = async (id: string) => {
+    const { closes } = hooks;
+    const at = sessions.findIndex((session) => session.id === id);
+    const session = sessions[at];
+    if (!closes || !session) throw new Error("nothing here should be closed");
+    sessions[at] = { ...session, status: closes };
+    return closes;
+  };
+  const sent = new Map<string, { order: Order; expiresAt: number | undefined }>();
+  const create = async (claimed: Claimed, order: Order, expiresAt: number | undefined) => {
     await hooks.beforeCreate?.();
     const id = `cs_test_${claimed.intentId.slice(0, 8)}_${claimed.attempt}`;
-    const prior = orders.get(id);
-    if (prior) assert.deepEqual(prior, order);
+    const prior = sent.get(id);
+    if (prior) assert.deepEqual(prior, { order, expiresAt });
     else {
-      orders.set(id, order);
+      // Stripe refuses a new session that would close within 30 minutes.
+      if (expiresAt !== undefined && expiresAt < Date.now() / 1000 + 30 * 60)
+        throw new Error("expires_at is under 30 minutes away");
+      sent.set(id, { order, expiresAt });
       sessions.push({
         id,
         url: `https://checkout.stripe.com/c/pay/${id}`,
@@ -842,15 +863,33 @@ function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: (
         metadataPriceId: order.priceId,
         metadataStripePriceId: order.stripePriceId,
         ...(order.discountKey ? { discountKey: order.discountKey } : {}),
-        expiresAt: Math.floor((NOW.getTime() + DAY) / 1000),
+        // Stripe's own default is 24 hours.
+        expiresAt:
+          expiresAt && !hooks.dropsExpiry ? expiresAt : Math.floor(Date.now() / 1000) + 86_400,
+        paymentStarted: false,
         livemode: false,
       });
     }
     hooks.afterCreate?.();
     return id;
   };
-  return { sessions, create };
+  return { sessions, create, expire, alerts };
 }
+
+// The floor and every reserved expiry read the same clock, Date.now():
+// `openSignupSession` reserves from it, not from the click's own `now`.
+void test("the fake refuses a new create under 30 minutes from its expiry, but replays an old one", async (t) => {
+  const { create } = fakeStripe();
+  const first = await claim(issued(await issue(hmac(195))));
+  assert.ok(first);
+  const start = Date.now();
+  const clock = t.mock.method(Date, "now", () => start);
+  const deadline = Math.floor(start / 1000) + 35 * 60;
+  const id = await create(first, MONTHLY, deadline);
+  clock.mock.mockImplementation(() => start + 6 * 60_000);
+  assert.equal(await create(first, MONTHLY, deadline), id);
+  await assert.rejects(create({ ...first, attempt: 2 }, MONTHLY, deadline), /under 30 minutes/);
+});
 
 function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
   return (linkToken: string) =>
@@ -881,17 +920,17 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
                 return found;
               },
               create: stripe.create,
-              recoverDiscount: async (owner) =>
-                stripe.sessions.find(
-                  (session) =>
-                    session.id === `cs_test_${owner.intentId.slice(0, 8)}_${owner.attempt}`,
-                )?.id ?? null,
-              expire: async () => {
-                throw new Error("nothing here should be closed");
+              recoverSession: async (owner) => {
+                const id = `cs_test_${owner.intentId.slice(0, 8)}_${owner.attempt}`;
+                const session = stripe.sessions.find((each) => each.id === id);
+                return session ? { id, paid: session.status === "complete" } : null;
               },
+              expire: stripe.expire,
               billingElsewhere: async () => false,
               begin: (owner, condition) =>
                 store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at, condition }),
+              reserveExpiry: (owner, deadline) =>
+                store.reserveSignupSessionExpiry(writer, owner, deadline),
               pin: (owner, order) =>
                 store.pinSignupCheckoutOrder(writer, { claimed: owner, order, now: at }),
               record: (owner, session) =>
@@ -902,7 +941,7 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
                   now: at,
                 }),
               current: (owner) => store.currentSignupCheckout(writer, owner),
-              alert: () => undefined,
+              alert: (code) => stripe.alerts.push(code),
             },
           ),
         now: () => at,
@@ -998,7 +1037,8 @@ void test("replacing an attempt preserves a newer unclicked discount link throug
   });
   assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), quote);
   const stripe = fakeStripe();
-  const sessionId = await stripe.create(replacement, order);
+  const sessionId = await stripe.create(replacement, order, undefined);
+  assert.ok(sessionId);
   assert.equal(await record(replacement, sessionId), true);
   assert.deepEqual(await click(stripe, NOW)(link), {
     kind: "redirect",
@@ -1101,6 +1141,60 @@ void test("two fresh links, the first create still in flight: both clicks land o
   assert.equal(stripe.sessions.length, 1);
 });
 
+void test(
+  "two clicks on a session about to close: one replacement is recorded, and the slower click opens nothing",
+  { timeout: 30_000 },
+  async (t) => {
+    const id = hmac(197);
+    const start = Date.now();
+    const clock = t.mock.method(Date, "now", () => start);
+    let resolveGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    let reachedClose: (() => void) | undefined;
+    const closing = new Promise<void>((resolve) => {
+      reachedClose = resolve;
+    });
+    const stripe = fakeStripe({ closes: "expired" });
+    // Only the slow click's close waits, so the quick one replaces the session first.
+    const held = {
+      ...stripe,
+      expire: async (sessionId: string) => {
+        reachedClose?.();
+        await gate;
+        return stripe.expire(sessionId);
+      },
+    };
+    const opened = await click(stripe, NOW)(issued(await issue(id)));
+    assert.equal(opened.kind, "redirect");
+    // 33 of its 35 minutes gone.
+    clock.mock.mockImplementation(() => start + 33 * 60_000);
+    const later = new Date(NOW.getTime() + 33 * 60_000);
+    const slow = click(held, later)(issued(await issue(id, later)));
+    // If it never closes the session, go on and fail below instead of hanging.
+    await Promise.race([closing, slow]);
+    clock.mock.mockImplementation(() => start + 34 * 60_000);
+    const soon = new Date(NOW.getTime() + 34 * 60_000);
+    const quick = await click(
+      stripe,
+      soon,
+    )(issued(await issue(id, soon))).finally(() => resolveGate?.());
+    assert.deepEqual(await slow, { kind: "refused", reason: "checkout-pending" });
+    assert.deepEqual(quick, { kind: "redirect", url: stripe.sessions[1]?.url });
+    assert.deepEqual(
+      stripe.sessions.map((session) => session.status),
+      ["expired", "open"],
+    );
+    assert.deepEqual(await sessionOf(id), {
+      state: "session_open",
+      attempt: 2,
+      sessionId: stripe.sessions[1]?.id,
+      sessionExpiresAt: new Date((Math.floor(start / 1000) + (34 + 35) * 60) * 1000),
+    });
+  },
+);
+
 void test("a pinned create that never reached Stripe is replayed at once under the same attempt", async () => {
   const id = hmac(109);
   let fail = true;
@@ -1158,6 +1252,583 @@ void test("r4 p3: past the recorded expiry, Stripe decides: a paid session is al
   assert.equal(other.sessions.length, 2);
   assert.equal((await attemptOf(expiredId))?.attempt, 2);
   assert.equal(other.sessions.filter((session) => session.status === "open").length, 1);
+});
+
+/** An intent whose click left a recorded session, two days from its expiry. */
+async function abandoned(n: number, sessionId: string) {
+  const id = hmac(n);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  assert.equal(await pin(first), true);
+  assert.equal(await record(first, sessionId), true);
+  assert.deepEqual((await sessionOf(id))?.["sessionExpiresAt"], sessionEnd);
+  return { id, first };
+}
+const sessionEnd = new Date(NOW.getTime() + 2 * DAY);
+const releaseAt = new Date(sessionEnd.getTime() + store.RELEASE_SETTLE_MS + 1);
+type Status = import("../apps/web/src/signup/native-signup-intent-store").RecordedSessionStatus;
+type Reader = import("../apps/web/src/signup/native-signup-intent-store").SignupSessionReader;
+/** Earlier tests leave their own lapsed attempts behind. Those find a session
+ * that reads null, so they only ever count as mismatched.
+ */
+const readerOf = (status: Reader["status"], find?: Reader["find"]): Reader => ({
+  status,
+  find: find ?? (async () => ({ id: "cs_test_other", paid: false })),
+});
+const releaseWith = (statuses: Record<string, Status>, at = releaseAt) =>
+  store.releaseExpiredSignupSessions(
+    writer,
+    at,
+    readerOf(async (sessionId) => statuses[sessionId] ?? null),
+  );
+/** The database's own view, past every parser. */
+async function sessionOf(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT state, attempt, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [identityHmac],
+  );
+  return z.array(z.record(z.string(), z.unknown())).parse(rows)[0];
+}
+
+void test("a new attempt clears the expiry the last one reserved, so its own can be reserved", async () => {
+  const { id, first } = await abandoned(149, "cs_test_last");
+  assert.notEqual((await sessionOf(id))?.["sessionExpiresAt"], null);
+  const next = await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: NOW });
+  assert.ok(next);
+  assert.deepEqual(await sessionOf(id), {
+    state: "opening",
+    attempt: 2,
+    sessionId: null,
+    sessionExpiresAt: null,
+  });
+  const deadline = Math.floor(NOW.getTime() / 1000) + 1860;
+  assert.equal(await store.reserveSignupSessionExpiry(writer, next, deadline), true);
+  // Reserved once: a later expiry is refused and the first one stays.
+  assert.equal(await store.reserveSignupSessionExpiry(writer, next, deadline + 60), false);
+  assert.deepEqual((await sessionOf(id))?.["sessionExpiresAt"], new Date(deadline * 1000));
+  // Reserved, then pinned: the next click can replay exactly this request.
+  assert.equal(await pin(next), true);
+  assert.deepEqual((await claim(issued(await issue(id))))?.step, {
+    kind: "recover",
+    order: MONTHLY,
+    deadline,
+  });
+});
+
+// Every checkout reserves before it pins. If one of these statements needed the
+// other's column, every buyer would be told their checkout is pending.
+for (const [n, condition] of [
+  [190, undefined],
+  [191, "unpinned"],
+  [192, "unsent"],
+] as const)
+  void test(`reserve needs no pin, pin allows a reserved expiry, and a new attempt (${condition ?? "any"}) clears it`, async () => {
+    const id = hmac(n);
+    const first = await claim(issued(await issue(id)));
+    assert.ok(first);
+    assert.equal(await orderOf(id), null);
+    const deadline = Math.floor(Date.now() / 1000) + 1860;
+    // An attempt can be taken unsent only before it reserves.
+    if (condition !== "unsent")
+      assert.equal(await store.reserveSignupSessionExpiry(writer, first, deadline), true);
+    if (condition !== "unpinned") assert.equal(await pin(first), true);
+    const next = await store.beginSignupCheckoutAttempt(writer, {
+      claimed: first,
+      now: NOW,
+      condition,
+    });
+    assert.ok(next);
+    assert.deepEqual(await sessionOf(id), {
+      state: "opening",
+      attempt: 2,
+      sessionId: null,
+      sessionExpiresAt: null,
+    });
+    assert.equal(await orderOf(id), null);
+    assert.equal(await store.reserveSignupSessionExpiry(writer, next, deadline), true);
+    assert.equal(await pin(next), true);
+  });
+
+void test("once reserved and pinned, no click can take the attempt as unsent or unpinned", async () => {
+  const id = hmac(196);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  const deadline = Math.floor(NOW.getTime() / 1000) + 35 * 60;
+  assert.equal(await store.reserveSignupSessionExpiry(writer, first, deadline), true);
+  const begin = (condition: "unsent" | "unpinned") =>
+    store.beginSignupCheckoutAttempt(writer, { claimed: first, now: NOW, condition });
+  // Its create may be on the way from the moment it reserves.
+  assert.equal(await begin("unsent"), null);
+  assert.equal(await pin(first), true);
+  const order = await orderOf(id);
+  assert.equal(await begin("unsent"), null);
+  assert.equal(await begin("unpinned"), null);
+  assert.deepEqual(await sessionOf(id), {
+    state: "opening",
+    attempt: 1,
+    sessionId: null,
+    sessionExpiresAt: new Date(deadline * 1000),
+  });
+  assert.notEqual(order, null);
+  assert.equal(await orderOf(id), order);
+});
+
+for (const [n, closes, reason] of [
+  [193, "expired", "checkout-closed"],
+  [194, "complete", "already-paid"],
+] as const)
+  void test(`a session without the reserved expiry is refused and never recorded, even when its close finds it ${closes}`, async () => {
+    const id = hmac(n);
+    const builder = { dropsExpiry: true, closes };
+    const stripe = fakeStripe(builder);
+    const refused = { kind: "refused", reason };
+    assert.deepEqual(await click(stripe, NOW)(issued(await issue(id))), refused);
+    assert.deepEqual(stripe.alerts, ["signup-session-expiry-mismatch"]);
+    assert.equal(stripe.sessions[0]?.status, closes);
+    const row = await sessionOf(id);
+    assert.deepEqual([row?.["state"], row?.["attempt"], row?.["sessionId"]], ["opening", 1, null]);
+    // The next click: still paid, or a new attempt once the builder is right.
+    const later = new Date(NOW.getTime() + 60_000);
+    const link = issued(await issue(id, later));
+    if (closes === "complete") {
+      assert.deepEqual(await click(stripe, later)(link), refused);
+      assert.equal(stripe.sessions.length, 1);
+      return;
+    }
+    builder.dropsExpiry = false;
+    assert.equal((await click(stripe, later)(link)).kind, "redirect");
+    assert.equal((await attemptOf(id))?.attempt, 2);
+    assert.deepEqual(
+      stripe.sessions.map((session) => session.status),
+      ["expired", "open"],
+    );
+    // The new one took its own reserved expiry: no second alert.
+    assert.equal(stripe.alerts.length, 1);
+    assert.deepEqual(
+      (await sessionOf(id))?.["sessionExpiresAt"],
+      new Date((stripe.sessions[1]?.expiresAt ?? 0) * 1000),
+    );
+  });
+
+void test("release: a session Stripe expired leaves session_open for started, and the next click opens a new attempt", async () => {
+  const { id, first } = await abandoned(150, "cs_test_expired");
+  // Until five minutes past the recorded expiry it is not even read.
+  const early = new Date(sessionEnd.getTime() + store.RELEASE_SETTLE_MS);
+  assert.equal((await releaseWith({ cs_test_expired: "expired" }, early)).released, 0);
+  assert.equal((await attemptOf(id))?.state, "session_open");
+  // A new link, unclicked, survives the release with its quote.
+  const quote = {
+    selection: "coupon:NEW",
+    key: "b".repeat(64),
+    interval: "monthly",
+    total: 2000,
+  } as const;
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: first.emailNormalized,
+      now: releaseAt,
+      quote,
+    }),
+  );
+  assert.equal((await releaseWith({ cs_test_expired: "expired" })).released, 1);
+  assert.deepEqual(await sessionOf(id), {
+    state: "started",
+    attempt: 1,
+    sessionId: null,
+    sessionExpiresAt: null,
+  });
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, releaseAt), quote);
+  // Released once: the second run finds nothing.
+  assert.equal((await releaseWith({ cs_test_expired: "expired" })).released, 0);
+  // The returning buyer gets a fresh session under fresh idempotency keys.
+  const stripe = fakeStripe();
+  assert.equal((await click(stripe, releaseAt)(link)).kind, "redirect");
+  assert.equal(stripe.sessions.length, 1);
+  const reopened = await attemptOf(id);
+  assert.equal(reopened?.state, "session_open");
+  assert.equal(reopened?.attempt, 2);
+});
+
+void test("release: every session Stripe does not call expired keeps its intent, counted by why, and none stops the rest", async () => {
+  const kept = {
+    cs_test_release_paid: await abandoned(151, "cs_test_release_paid"),
+    cs_test_release_open: await abandoned(152, "cs_test_release_open"),
+    cs_test_release_down: await abandoned(153, "cs_test_release_down"),
+    cs_test_release_gone: await abandoned(155, "cs_test_release_gone"),
+    cs_test_release_other: await abandoned(156, "cs_test_release_other"),
+  };
+  // More than a page, all after the failure in key order: `hmac` pads a number.
+  const expired = await mapInOrder(
+    Array.from({ length: store.RELEASE_PAGE + 2 }, (_, index) => index),
+    (index) => abandoned(160 + index, `cs_test_release_expired_${index}`),
+  );
+  const statuses: Record<string, Status> = {
+    cs_test_release_paid: "complete",
+    cs_test_release_open: "open",
+    cs_test_release_gone: "missing",
+  };
+  let others = 0;
+  const reader = readerOf(async (sessionId) => {
+    if (sessionId === "cs_test_release_down") throw new Error("Stripe is unavailable");
+    if (sessionId.startsWith("cs_test_release_expired_")) return "expired";
+    const status = statuses[sessionId] ?? null;
+    if (status === null) others += 1;
+    return status;
+  });
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
+  assert.ok(others > 0);
+  assert.deepEqual(result, {
+    released: store.RELEASE_PAGE + 2,
+    moved: 0,
+    paid: 1,
+    open: 1,
+    mismatched: others,
+    missing: 1,
+    unread: 1,
+    unchecked: 0,
+    failed: 0,
+    capped: false,
+  });
+  await mapInOrder(Object.entries(kept), async ([sessionId, { id }]) => {
+    const row = await attemptOf(id);
+    assert.deepEqual([row?.state, row?.sessionId], ["session_open", sessionId]);
+  });
+  await mapInOrder(expired, async ({ id }) =>
+    assert.equal((await attemptOf(id))?.state, "started"),
+  );
+});
+
+void test("release: a click that replaced the expired session during the Stripe read keeps its new one", async () => {
+  const { id, first } = await abandoned(154, "cs_test_replaced");
+  const reader = readerOf(async (sessionId) => {
+    if (sessionId !== "cs_test_replaced") return null;
+    const next = await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: releaseAt });
+    assert.ok(next);
+    assert.equal(await pin(next, releaseAt), true);
+    assert.equal(await record(next, "cs_test_replacement", releaseAt), true);
+    return "expired";
+  });
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
+  assert.deepEqual([result.released, result.moved], [0, 1]);
+  const row = await attemptOf(id);
+  assert.deepEqual(
+    [row?.state, row?.attempt, row?.sessionId],
+    ["session_open", 2, "cs_test_replacement"],
+  );
+});
+
+void test("release: a failed write is counted, the rest are still released, and the next run retries it", async () => {
+  const rows = await mapInOrder([181, 182, 183], (n) => abandoned(n, `cs_test_write_${n}`));
+  const run = (database: typeof writer) =>
+    store.releaseExpiredSignupSessions(
+      database,
+      releaseAt,
+      readerOf(async (sessionId) => (sessionId.startsWith("cs_test_write_") ? "expired" : null)),
+    );
+  const first = await run(flakyWriter(1, () => driverError(1213)));
+  assert.deepEqual([first.released, first.failed], [2, 1]);
+  const second = await run(writer);
+  assert.deepEqual([second.released, second.failed], [1, 0]);
+  await mapInOrder(rows, async ({ id }) => assert.equal((await attemptOf(id))?.state, "started"));
+});
+
+void test("release: its exact lock and update pass the real writer allowlist, which refuses any other", async () => {
+  const { id } = await abandoned(184, "cs_test_allowlist");
+  // `writer` sends every statement through this same guarded pool.
+  assert.equal((await releaseWith({ cs_test_allowlist: "expired" })).released, 1);
+  assert.equal((await attemptOf(id))?.state, "started");
+  await assert.rejects(
+    getMembershipSqlClient().query(
+      "update `egghead_NativeSignupIntent` set `state` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+      ["started", id],
+    ),
+    /Statement outside the membership writer/,
+  );
+});
+
+/** An attempt that reserved its expiry and sent its create, but never recorded a session. */
+async function unrecorded(n: number, pinned = true) {
+  const id = hmac(n);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  const deadline = sessionEnd.getTime() / 1000;
+  assert.equal(await store.reserveSignupSessionExpiry(writer, first, deadline), true);
+  if (pinned) assert.equal(await pin(first), true);
+  return { id, first };
+}
+
+void test("release: an attempt that never recorded its session is looked up, and one paid at Stripe is counted", async (t) => {
+  const rows = {
+    paid: await unrecorded(200),
+    open: await unrecorded(201),
+    down: await unrecorded(202),
+    none: await unrecorded(203),
+    expired: await unrecorded(204),
+    unpinned: await unrecorded(205, false),
+    unmailed: await unrecorded(206),
+    raced: await unrecorded(207),
+    garbled: await unrecorded(208),
+    unknown: await unrecorded(209),
+  };
+  // An order from another release: sent, perhaps paid, and unreadable here.
+  await mapInOrder(
+    [
+      [rows.garbled.id, "not json"],
+      [rows.unknown.id, JSON.stringify({ ...MONTHLY, seats: 1 })],
+    ],
+    (values) =>
+      db.query("UPDATE egghead_NativeSignupIntent SET attemptOrder = ? WHERE identityHmac = ?", [
+        values[1],
+        values[0],
+      ]),
+  );
+  t.after(() =>
+    db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      Object.values(rows).map(({ id }) => id),
+    ]),
+  );
+  await db.query("UPDATE egghead_NativeSignupIntent SET email = NULL WHERE identityHmac = ?", [
+    rows.unmailed.id,
+  ]);
+  const names = new Map(Object.entries(rows).map(([name, row]) => [row.first.intentId, name]));
+  const asked: string[] = [];
+  // Other tests' lapsed rows, each settled as mismatched and left alone.
+  const strangers: string[] = [];
+  const reader = readerOf(
+    async (sessionId) => {
+      // A paid one is settled by the lookup, whoever's attempt it was.
+      assert.notEqual(sessionId, "cs_test_paid");
+      if (sessionId === "cs_test_open") return "open";
+      if (sessionId === "cs_test_expired") return "expired";
+      strangers.push(sessionId);
+      return null;
+    },
+    async (attempt, order) => {
+      const name = names.get(attempt.intentId);
+      if (!name) return { id: "cs_test_other", paid: false };
+      asked.push(name);
+      assert.equal(attempt.attempt, 1);
+      assert.deepEqual(order, MONTHLY);
+      assert.ok(attempt.emailNormalized.endsWith("@example.invalid"));
+      if (name === "down") throw new Error("Stripe is unavailable");
+      if (name === "raced")
+        assert.ok(
+          await store.beginSignupCheckoutAttempt(writer, {
+            claimed: rows.raced.first,
+            now: releaseAt,
+          }),
+        );
+      if (name === "none" || name === "raced") return null;
+      return { id: `cs_test_${name}`, paid: name === "paid" };
+    },
+  );
+  const early = await store.releaseExpiredSignupSessions(
+    writer,
+    new Date(sessionEnd.getTime() + store.RELEASE_SETTLE_MS),
+    reader,
+  );
+  assert.equal(early.released, 0);
+  assert.deepEqual(asked, []);
+  strangers.length = 0;
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
+  assert.deepEqual(result, {
+    // None of these rows.
+    mismatched: strangers.length,
+    released: 3,
+    moved: 1,
+    paid: 1,
+    open: 1,
+    missing: 0,
+    unread: 3,
+    unchecked: 1,
+    failed: 0,
+    capped: false,
+  });
+  // No order means nothing was sent, and no address means nothing to ask with.
+  assert.deepEqual(asked, ["paid", "open", "down", "none", "expired", "raced"]);
+  const states = await mapInOrder(Object.values(rows), async ({ id }) => {
+    const row = await attemptOf(id);
+    return `${row?.state} ${row?.attempt}`;
+  });
+  assert.deepEqual(states, [
+    "opening 1",
+    "opening 1",
+    "opening 1",
+    "started 1",
+    "started 1",
+    "started 1",
+    "opening 1",
+    "opening 2",
+    "opening 1",
+    "opening 1",
+  ]);
+});
+
+void test("release: a paid intent outlives retention for 30 days so its delivery can be resent; a missing one goes in a week", async () => {
+  const recorded = await abandoned(210, "cs_test_held");
+  const opening = await unrecorded(211);
+  const missing = await abandoned(212, "cs_test_vanished");
+  const run = (at: Date) =>
+    store.releaseExpiredSignupSessions(
+      writer,
+      at,
+      readerOf(
+        async (sessionId) => {
+          if (sessionId === "cs_test_held") return "complete";
+          return sessionId === "cs_test_vanished" ? "missing" : null;
+        },
+        async ({ intentId }) =>
+          intentId === opening.first.intentId
+            ? { id: "cs_test_unrecorded", paid: true }
+            : { id: "cs_test_other", paid: false },
+      ),
+    );
+  const first = await run(releaseAt);
+  assert.deepEqual([first.paid, first.missing, first.failed], [2, 1, 0]);
+  const held = new Date(sessionEnd.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS);
+  const expiry = async (id: string) => (await intent(id))?.expiresAt;
+  const heldText = held.toISOString().replace("T", " ").replace("Z", "");
+  assert.equal(await expiry(recorded.id), heldText);
+  assert.equal(await expiry(opening.id), heldText);
+  // The hold is set once, from the session's own expiry: a run a week later
+  // holds both again and moves neither.
+  const week = new Date(sessionEnd.getTime() + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1000);
+  assert.equal((await run(week)).paid, 2);
+  assert.equal(await expiry(recorded.id), heldText);
+  assert.equal(await expiry(opening.id), heldText);
+  await sweep(week);
+  assert.equal((await attemptOf(recorded.id))?.state, "session_open");
+  assert.equal((await attemptOf(opening.id))?.state, "opening");
+  assert.equal(await attemptOf(missing.id), null);
+  await sweep(new Date(held.getTime() + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1000));
+  assert.equal(await attemptOf(recorded.id), null);
+  assert.equal(await attemptOf(opening.id), null);
+});
+
+void test("release: 500 held rows never hide a newer paid one, and a row held mid-run counts once", async (t) => {
+  const clean = () => db.query("DELETE FROM egghead_NativeSignupIntent WHERE email LIKE 'crowd-%'");
+  t.after(clean);
+  const crowd = (count: number, label: "a" | "b", ends: Date, expires: Date) =>
+    db.query(
+      `INSERT INTO egghead_NativeSignupIntent
+         (identityHmac, intentId, email, state, attempt, sessionId, sessionExpiresAt, expiresAt)
+       VALUES ?`,
+      [
+        Array.from({ length: count }, (_, n) => [
+          `f${label}${String(n).padStart(62, "0")}`,
+          randomUUID(),
+          `crowd-${label}-${n}@example.invalid`,
+          "session_open",
+          1,
+          `cs_test_crowd_${label}_${n}`,
+          ends,
+          expires,
+        ]),
+      ],
+    );
+  const heldUntil = (ends: Date) => new Date(ends.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS);
+  const run = async () => {
+    const reads: string[] = [];
+    const reader = readerOf(async (sessionId) => {
+      if (!sessionId.startsWith("cs_test_crowd_")) return null;
+      reads.push(sessionId);
+      return "complete";
+    });
+    const result = await store.releaseExpiredSignupSessions(writer, releaseAt, reader);
+    assert.equal(new Set(reads).size, reads.length);
+    assert.equal(result.paid, reads.length);
+    return { result, newer: reads.filter((id) => id.startsWith("cs_test_crowd_b_")).length };
+  };
+  /** Rows still open and held until exactly their session's own deadline. */
+  const held = async (label: "a" | "b", ends: Date) => {
+    const [found] = await db.query(
+      "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE email LIKE ? AND state = 'session_open' AND expiresAt = ?",
+      [`crowd-${label}-%`, heldUntil(ends)],
+    );
+    return z.array(z.object({ n: z.coerce.number() })).parse(found)[0]?.n;
+  };
+  // An outage two days ago left 500 paid rows, each held. Twelve more are paid
+  // since. Their sessions expired later and their keys sort last.
+  const outage = new Date(sessionEnd.getTime() - 2 * DAY);
+  await crowd(500, "a", outage, heldUntil(outage));
+  await crowd(12, "b", sessionEnd, new Date(releaseAt.getTime() + DAY));
+  const crowded = await run();
+  assert.equal(crowded.result.capped, true);
+  assert.equal(crowded.newer, 12);
+  assert.equal(await held("b", sessionEnd), 12);
+  // The run held most of the old ones again. All 500 are as they were.
+  assert.ok(crowded.result.paid > 400);
+  assert.equal(await held("a", outage), 500);
+  // Alone, the same twelve take two pages. The first ten move back as they are
+  // held, so the run meets them again and must not count them twice.
+  await clean();
+  await crowd(12, "b", sessionEnd, new Date(releaseAt.getTime() + DAY));
+  const alone = await run();
+  assert.deepEqual([alone.result.capped, alone.result.paid, alone.newer], [false, 12, 12]);
+  assert.equal(await held("b", sessionEnd), 12);
+});
+
+void test("release: one run stops at 500 rows and says so, since rows it cannot settle hide the rest", async (t) => {
+  t.after(() => db.query("DELETE FROM egghead_NativeSignupIntent WHERE email LIKE 'bulk-%'"));
+  // After every other row in this suite: `hmac` pads small numbers with zeros.
+  await db.query(
+    `INSERT INTO egghead_NativeSignupIntent
+       (identityHmac, intentId, email, state, attempt, sessionId, sessionExpiresAt, expiresAt)
+     SELECT CONCAT('f', LPAD(n, 63, '0')), UUID(), CONCAT('bulk-', n, '@example.invalid'),
+            'session_open', 1, CONCAT('cs_test_bulk_', n), ?, ?
+     FROM (SELECT a.d * 100 + b.d * 10 + c.d AS n FROM
+       (SELECT 0 AS d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5) a,
+       (SELECT 0 AS d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) b,
+       (SELECT 0 AS d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) c) numbers`,
+    [sessionEnd, new Date(releaseAt.getTime() + DAY)],
+  );
+  // Last of all by key, but it is paid and would be deleted first.
+  const paidId = "f".repeat(64);
+  const paidEnd = new Date(sessionEnd.getTime() - 60 * 60 * 1000);
+  await db.query(
+    `INSERT INTO egghead_NativeSignupIntent
+       (identityHmac, intentId, email, state, attempt, sessionId, sessionExpiresAt, expiresAt)
+     VALUES (?, UUID(), 'bulk-paid@example.invalid', 'session_open', 1, 'cs_test_paid_first', ?, ?)`,
+    [paidId, paidEnd, new Date(releaseAt.getTime() + DAY - 60 * 60 * 1000)],
+  );
+  const reads: string[] = [];
+  const run = (kept: Status) => {
+    reads.length = 0;
+    const reader = readerOf(async (sessionId) => {
+      reads.push(sessionId);
+      if (sessionId === "cs_test_paid_first") return "complete";
+      if (sessionId === "cs_test_bulk_599") return "expired";
+      return sessionId.startsWith("cs_test_bulk_") ? kept : null;
+    });
+    return store.releaseExpiredSignupSessions(writer, releaseAt, reader);
+  };
+  // 599 rows stay open ahead of the one expired row. It is never reached, so
+  // the run must report the cap: the job alerts on it.
+  const stuck = await run("open");
+  assert.deepEqual([stuck.released, stuck.capped], [0, true]);
+  // The paid one is read before them all, and held.
+  assert.equal(stuck.paid, 1);
+  assert.equal(
+    (await intent(paidId))?.expiresAt,
+    new Date(paidEnd.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS)
+      .toISOString()
+      .replace("T", " ")
+      .replace("Z", ""),
+  );
+  assert.equal(reads.length, store.RELEASE_MAX_ROWS);
+  const bulk = reads.filter((id) => id.startsWith("cs_test_bulk_"));
+  assert.deepEqual(
+    bulk,
+    bulk.map((_, index) => `cs_test_bulk_${index}`),
+  );
+  // Once those settle, one run and the next finish the backlog.
+  const first = await run("expired");
+  assert.equal(reads.length, store.RELEASE_MAX_ROWS);
+  assert.equal(first.capped, true);
+  const second = await run("expired");
+  assert.equal(second.capped, false);
+  assert.equal(first.released + second.released, 600);
 });
 
 void test("PR 172 H6: recording a session never shortens an expiry a start refreshed since the claim", async () => {
@@ -1625,7 +2296,7 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.ok(start.kind === "create");
   const afterPreflight = new Date(NOW.getTime() + 120000);
   const first = await pinTeamExpiry(writer, start.attempt, undefined, () => afterPreflight);
-  assert.equal(first, afterPreflight.getTime() / 1000 + 1860);
+  assert.equal(first, afterPreflight.getTime() / 1000 + 35 * 60);
   const retry = await b.signed(team(), afterPreflight);
   assert.ok(retry.kind === "recover");
   assert.equal(
@@ -1753,7 +2424,7 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     Object.assign(stripe.invoices, { list: async () => ({ data: [], has_more: false }) });
     const created = new Map<string, object>();
     Object.assign(stripe.checkout.sessions, {
-      create: async (body: { customer: string }) => {
+      create: async (body: { customer: string; expires_at: number }) => {
         calls.sessions += 1;
         calls.customer = body.customer;
         const session = {
@@ -1761,7 +2432,7 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
           url: "https://checkout.stripe.com/synthetic",
           status: "open",
           livemode: false,
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          expires_at: body.expires_at,
           client_reference_id: calls.intent,
           metadata: {
             signup_intent_id: calls.intent,

@@ -1,4 +1,5 @@
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
+import { createRequire } from 'node:module'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
 	MEMBERSHIP_ORIGIN,
@@ -7,7 +8,9 @@ import {
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import { BUILDER_HOST, MEMBER_PATH, SETUP_PATH, openMembershipReply } from '@egghead/core/membership-request'
+import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
+import { BILLING_ALERTS } from '../../src/server/membership/session-billing'
 import { decideAccess } from '../../src/server/access-policy'
 
 import {
@@ -452,12 +455,14 @@ it('native signup expire (Sol r2 pay): only an open unpaid signup session of thi
 		{ metadata: { ...f.params.metadata, signup: 'rails' } },
 		{ payment_status: 'paid' },
 		{ payment_intent: 'pi_processing' },
-		{ subscription: 'sub_created' },
 	]) {
 		f.lookup.mockResolvedValueOnce({ ...session, ...patch })
 		expect((await f.send(request, signupLive)).status).toBe('status' in patch ? 200 : 503)
 	}
 	expect(f.close).not.toHaveBeenCalled()
+	// No card was tried, so there is nothing more to read.
+	expect(f.readPlan).not.toHaveBeenCalled()
+	expect(f.invoices).not.toHaveBeenCalled()
 	// Another intent's metadata on this intent's session (p3) is still closed.
 	f.lookup.mockResolvedValueOnce({
 		...session,
@@ -489,6 +494,206 @@ it('native signup expire (Sol r4 pay p2): a payment that lands before the expire
 	expect((await f.send(request, signupLive)).status).toBe(503)
 	expect(f.lookup).toHaveBeenCalledTimes(4)
 })
+/** The SDK the payment adapter pins. This app has no `stripe` of its own. */
+const adapter = createRequire(import.meta.url).resolve('@coursebuilder/commerce/stripe-provider')
+const sdk: { errors: { StripePermissionError: new (raw: { message: string }) => Error } } =
+	createRequire(adapter)('stripe')
+
+/** Stripe after a declined card, or with a bank prompt still waiting: the open
+ * session has an `incomplete` subscription with an `open` invoice. An expire
+ * ends the one and voids the other.
+ */
+function declinedSession() {
+	const f = signupFixture()
+	const state = {
+		session: 'open',
+		subscription: 'incomplete',
+		invoices: ['open'],
+		/** Runs as the expire reaches Stripe. */
+		onExpire: () => {
+			state.session = 'expired'
+			state.subscription = 'incomplete_expired'
+			state.invoices = ['void']
+		},
+	}
+	const session = () => ({
+		...f.signupSession,
+		status: state.session,
+		payment_status: state.session === 'complete' ? 'paid' : 'unpaid',
+		payment_intent: null,
+		subscription: 'sub_declined',
+	})
+	f.lookup.mockImplementation(async () => session())
+	f.readPlan.mockImplementation(async () => ({
+		id: 'sub_declined', livemode: true, customer: guest.id, status: state.subscription,
+	}))
+	f.invoices.mockImplementation(async () => ({
+		has_more: false,
+		data: state.invoices.map((status) => ({ livemode: true, subscription: 'sub_declined', status })),
+	}))
+	f.close.mockImplementation(async () => {
+		state.onExpire()
+		if (state.session !== 'expired') throw new Error('This Checkout Session is no longer open')
+		return session()
+	})
+	const send = async () => {
+		const reply = await f.send(
+			{ action: 'signup-expire', signupIntentId: intentId, sessionId: 'cs_live_guest' },
+			signupLive
+		)
+		return reply.ok ? reply.json() : reply.status
+	}
+	return { ...f, state, session, send }
+}
+
+it('native signup expire: a session is closed after a declined card or with a bank prompt waiting, then read back', async () => {
+	const f = declinedSession()
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close.mock.calls).toEqual([
+		['cs_live_guest', {}, { idempotencyKey: 'egghead-signup-expire:cs_live_guest' }],
+	])
+	// Before the close and again after it, always from Stripe.
+	expect(f.readPlan.mock.calls).toEqual([['sub_declined'], ['sub_declined']])
+	const all = { subscription: 'sub_declined', limit: 100 }
+	expect(f.invoices.mock.calls).toEqual([[all], [all]])
+	const order = [f.readPlan, f.invoices, f.close].flatMap((call) => call.mock.invocationCallOrder)
+	expect(order[4]).toBeGreaterThan(Math.max(order[0] ?? 0, order[2] ?? 0))
+	expect(order[4]).toBeLessThan(Math.min(order[1] ?? 0, order[3] ?? 0))
+	// The reply was lost: a second close finds it closed, and checks it again.
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledTimes(1)
+	expect(f.readPlan).toHaveBeenCalledTimes(3)
+	expect(f.invoices).toHaveBeenCalledTimes(3)
+})
+it.each(['active', 'trialing', 'past_due', 'unpaid', 'paused', 'canceled', 'incomplete_expired'])(
+	'native signup expire: an open session whose subscription is %s is never closed',
+	async (status) => {
+		const f = declinedSession()
+		f.state.subscription = status
+		expect(await f.send()).toBe(503)
+		// Not even with nothing left to pay: the session itself is still open.
+		f.state.invoices = ['void']
+		expect(await f.send()).toBe(503)
+		expect(f.close).not.toHaveBeenCalled()
+	}
+)
+it('native signup expire: if the subscription or its invoices cannot be read or are not this session\'s, nothing is closed', async () => {
+	const f = declinedSession()
+	const plan = { id: 'sub_declined', livemode: true, customer: guest.id, status: 'incomplete' }
+	const invoice = { livemode: true, subscription: 'sub_declined', status: 'open' }
+	for (const patch of [{ id: 'sub_other' }, { livemode: false }, { customer: 'cus_other' }]) {
+		f.readPlan.mockResolvedValueOnce({ ...plan, ...patch })
+		expect(await f.send()).toBe(503)
+	}
+	for (const page of [
+		{ has_more: true, data: [invoice] },
+		{ has_more: false, data: [] },
+		{ has_more: false, data: [{ ...invoice, livemode: false }] },
+		{ has_more: false, data: [invoice, { ...invoice, subscription: 'sub_other' }] },
+	]) {
+		f.invoices.mockResolvedValueOnce(page)
+		expect(await f.send()).toBe(503)
+	}
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	// Stripe down is an ordinary refusal, with no alert.
+	for (const type of ['StripeConnectionError', 'StripeAPIError', 'StripeRateLimitError']) {
+		f.invoices.mockRejectedValueOnce(Object.assign(new Error('Stripe is unavailable'), { type }))
+		expect(await f.send()).toBe(503)
+	}
+	expect(log).not.toHaveBeenCalled()
+	// A key without permission to read invoices has its own line, without Stripe's text.
+	f.invoices.mockRejectedValueOnce(
+		new sdk.errors.StripePermissionError({ message: 'key rk_live_x lacks rak_invoice_read' })
+	)
+	expect(await f.send()).toBe(503)
+	expect(log.mock.calls).toEqual([[BILLING_ALERTS.signup.forbidden]])
+	f.readPlan.mockRejectedValueOnce(new Error('Stripe is unavailable'))
+	expect(await f.send()).toBe(503)
+	expect(f.close).not.toHaveBeenCalled()
+})
+it.each([
+	['the subscription is still incomplete', 'incomplete', ['void']],
+	['the subscription is active', 'active', ['void']],
+	['the invoice is still open', 'incomplete_expired', ['open']],
+	['the invoice is uncollectible', 'incomplete_expired', ['uncollectible']],
+	['the invoice was paid', 'incomplete_expired', ['paid']],
+	['an older invoice is still open', 'canceled', ['void', 'open']],
+])('native signup expire: refused, and logged, when after the close %s', async (_, subscription, invoices) => {
+	const f = declinedSession()
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	f.state.onExpire = () => Object.assign(f.state, { session: 'expired', subscription, invoices })
+	expect(await f.send()).toBe(503)
+	expect(f.close).toHaveBeenCalledTimes(1)
+	// The next close finds it expired, and refuses it for the same reason.
+	expect(await f.send()).toBe(503)
+	expect(f.close).toHaveBeenCalledTimes(1)
+	const detail = { stripeSubscriptionId: 'sub_declined', subscription, invoices }
+	const line = [`${BILLING_ALERTS.signup.payable} ${JSON.stringify(detail)}`]
+	expect(log.mock.calls).toEqual([line, line])
+})
+it('native signup expire: a retry that is paid during the close, or just before it, is complete', async () => {
+	const during = declinedSession()
+	const pays = { session: 'complete', subscription: 'active', invoices: ['paid'] }
+	during.state.onExpire = () => Object.assign(during.state, pays)
+	expect(await during.send()).toEqual({ status: 'complete' })
+	expect(during.close).toHaveBeenCalledTimes(1)
+	// Read as open, and paid by the time its subscription is read.
+	const before = declinedSession()
+	before.lookup.mockResolvedValueOnce(before.session())
+	Object.assign(before.state, pays)
+	expect(await before.send()).toEqual({ status: 'complete' })
+	expect(before.close).not.toHaveBeenCalled()
+})
+it.each([[['paid']], [['open', 'paid']], [['void']], [['draft']], [['uncollectible']]])(
+	'native signup expire: an incomplete subscription with invoices %j is never closed',
+	async (invoices) => {
+		// The invoices are read after the subscription, so a payment can land between.
+		const f = declinedSession()
+		f.state.invoices = invoices
+		expect(await f.send()).toBe(503)
+		f.lookup.mockResolvedValueOnce(f.session())
+		f.state.session = 'complete'
+		expect(await f.send()).toEqual({ status: 'complete' })
+		expect(f.close).not.toHaveBeenCalled()
+	}
+)
+it('native signup expire: a close Stripe refuses because another is in flight reports what the session became', async () => {
+	const f = declinedSession()
+	const busy = new Error('There is another in-progress request using this idempotency key')
+	f.close.mockRejectedValueOnce(busy)
+	expect(await f.send()).toBe(503)
+	// The other close lands before this one looks again.
+	f.close.mockImplementationOnce(async () => {
+		f.state.onExpire()
+		throw busy
+	})
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledTimes(2)
+})
+it('native signup expire: a session another click closed after it was read is reported closed', async () => {
+	const f = declinedSession()
+	// Read as open, and closed by the other click by the time its subscription is read.
+	f.lookup.mockResolvedValueOnce(f.session())
+	f.state.onExpire()
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close).not.toHaveBeenCalled()
+})
+it('native signup expire: a card declined after the session was read is still checked after the close', async () => {
+	const f = declinedSession()
+	f.lookup.mockResolvedValue({ ...f.session(), subscription: null })
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.readPlan).toHaveBeenCalledTimes(1)
+	const stuck = declinedSession()
+	stuck.lookup.mockResolvedValue({ ...stuck.session(), subscription: null })
+	stuck.state.onExpire = () => Object.assign(stuck.state, { session: 'expired' })
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	expect(await stuck.send()).toBe(503)
+	expect(log.mock.calls).toEqual([
+		[
+			`${BILLING_ALERTS.signup.payable} {"stripeSubscriptionId":"sub_declined","subscription":"incomplete","invoices":["open"]}`,
+		],
+	])
+})
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
 	for (let i = 0; i < 2; i++) {
@@ -512,6 +717,24 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.params.metadata).not.toHaveProperty('userId')
+	// Exactly what a request without an expiry sent before web reserved one.
+	// Web replays those under their own key, and Stripe refuses any difference.
+	const metadata = {
+		site: 'egghead.io', country: 'US', productId: 'egghead-pro', priceId: 'egghead-pro-annual',
+		stripePriceId: 'price_annual', bulk: 'false', egghead_owner: 'cb', egghead_checkout: 'membership-v1',
+		egghead_checkout_id: intentId, signup: 'native', signup_intent_id: intentId,
+	}
+	expect(f.open.mock.calls[0]?.[0]).toStrictEqual({
+		mode: 'subscription',
+		payment_method_types: ['card'],
+		line_items: [{ price: 'price_annual', quantity: 1 }],
+		customer: guest.id,
+		client_reference_id: intentId,
+		metadata,
+		subscription_data: { metadata },
+		success_url: MEMBERSHIP_ORIGIN + '/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+		cancel_url: MEMBERSHIP_ORIGIN + '/pricing?checkout=individual&cancelled=1',
+	})
 	expect(f.params.line_items).toEqual([{ price: 'price_annual', quantity: 1 }])
 	await f.send({ ...signup, attempt: 3 }, signupLive)
 	expect(f.open.mock.calls[2]?.[1]).toEqual({
@@ -521,6 +744,46 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	f.createCustomer.mockResolvedValueOnce({ ...guest, metadata: membershipCustomerMetadata(userId) })
 	expect((await f.send(signup, signupLive)).status).toBe(503)
 	expect(f.open).toHaveBeenCalledTimes(3)
+})
+
+it('native signup checkout: a full-price session closes at the expiry web reserved', async () => {
+	const f = signupFixture()
+	const now = Math.floor(Date.now() / 1000)
+	// A whole second, so `now` is the exact edge. afterEach restores the clock.
+	vi.spyOn(Date, 'now').mockReturnValue(now * 1000)
+	const expiresAt = now + 1860
+	f.open.mockResolvedValue({ ...f.signupSession, expires_at: expiresAt })
+	for (let i = 0; i < 2; i++) expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(200)
+	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt) }
+	expect(f.open.mock.calls[0]).toEqual([
+		{ ...f.params, expires_at: expiresAt, metadata, subscription_data: { metadata } },
+		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
+	])
+	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
+	// A malformed or past expiry never reaches Stripe, discounted or not.
+	const env = { ...signupLive, EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1' }
+	const discount = { selection: 'sale', key: '0'.repeat(64) }
+	// Well formed: only the bad expiry below can earn it a 400.
+	expect((await f.send({ ...signup, discount, expiresAt }, env)).status).toBe(503)
+	f.provider.mockClear()
+	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null, now - 60, now]) {
+		expect((await f.send({ ...signup, expiresAt: bad }, signupLive)).status).toBe(400)
+		expect((await f.send({ ...signup, discount, expiresAt: bad }, env)).status).toBe(400)
+	}
+	expect(f.provider).not.toHaveBeenCalled()
+	expect(f.open).toHaveBeenCalledTimes(2)
+	// Stripe judges its own limits: it still answers a replay with under 30 minutes
+	// left, and 24 hours by web's clock can be a little more by this one.
+	for (const good of [now + 1, now + 1799, now + 86_400, now + 86_402]) {
+		f.open.mockResolvedValue({ ...f.signupSession, expires_at: good })
+		expect((await f.send({ ...signup, expiresAt: good }, signupLive)).status).toBe(200)
+		expect(f.open.mock.lastCall?.[0]).toMatchObject({ expires_at: good })
+	}
+	expect(f.open).toHaveBeenCalledTimes(6)
+	// A session that would close at any other time is refused, never handed out.
+	f.open.mockResolvedValue({ ...f.signupSession, expires_at: now + 86_400 })
+	expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(7)
 })
 
 it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
@@ -926,7 +1189,10 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const terms = resolveDiscount(row.selection, 'annual', signup.country, env)
 	if (!terms) throw new Error('Missing discount')
 	const discount = { selection: row.selection, key: discountKey(terms) }
-	const request = { ...signup, discount, expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+	// Exactly what live web asks for: 24 hours by its clock, here 2 seconds ahead.
+	const webNow = Date.now()
+	vi.spyOn(Date, 'now').mockReturnValue(webNow - 2000)
+	const request = { ...signup, discount, expiresAt: Math.floor(webNow / 1000) + 86_400 }
 	expect((await f.send(request, signupLive)).status).toBe(503)
 	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
 	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
@@ -943,7 +1209,7 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt), egghead_discount: JSON.stringify(terms) }
 	const session = {
 		...f.signupSession, metadata, created: 1234, payment_method_types: ['card'],
-		amount_subtotal: terms.subtotal, amount_total: terms.total,
+		expires_at: request.expiresAt, amount_subtotal: terms.subtotal, amount_total: terms.total,
 		total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
 	}
 	f.readCustomer.mockResolvedValueOnce({ ...guest, balance: 1 })
@@ -956,6 +1222,15 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect(f.open.mock.calls[1]?.[0]).toEqual({
 		...f.params, expires_at: request.expiresAt, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
 	})
+	// Without an expiry it keeps the attempt stamp, as it always has.
+	expect((await f.send({ ...signup, discount }, env)).status).toBe(200)
+	expect(f.open.mock.calls[2]?.[0]).toStrictEqual({
+		...f.params, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
+	})
+	// One that would close at another time is refused here too.
+	f.open.mockResolvedValue({ ...session, expires_at: request.expiresAt - 1 })
+	expect((await f.send(request, env)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(4)
 })
 
 it.each([false, true])('accepts individual checkout with returnTo present=%s on both configured origins', async (withReturn) => {
@@ -975,5 +1250,211 @@ it.each([false, true])('accepts individual checkout with returnTo present=%s on 
 			cancel_url: origin + '/pricing?checkout=individual&cancelled=1' + suffix,
 			metadata: f.order.metadata,
 		})
+	}
+})
+
+/** The team session after a declined card, or with a bank prompt still waiting. */
+function declinedTeam(signedIn: boolean) {
+	const f = teamFixture(signedIn)
+	const state = {
+		session: 'open',
+		subscription: 'incomplete',
+		invoices: ['open'],
+		/** Runs as the expire reaches Stripe. */
+		onExpire: () => {
+			state.session = 'expired'
+			state.subscription = 'incomplete_expired'
+			state.invoices = ['void']
+		},
+	}
+	const session = () => ({
+		...f.session,
+		status: state.session,
+		payment_status: state.session === 'complete' ? 'paid' : 'unpaid',
+		url: state.session === 'open' ? f.session.url : null,
+		subscription: 'sub_declined',
+	})
+	const plan = () => ({
+		id: 'sub_declined',
+		livemode: true,
+		customer: f.buyer.id,
+		metadata: f.params.metadata,
+		status: state.subscription,
+	})
+	f.lookup.mockImplementation(async () => session())
+	f.plans.mockImplementation(async () => ({ data: [plan()], has_more: false }))
+	f.readPlan.mockImplementation(async () => plan())
+	f.invoices.mockImplementation(async () => ({
+		has_more: false,
+		data: state.invoices.map((status) => ({ livemode: true, subscription: 'sub_declined', status })),
+	}))
+	f.close.mockImplementation(async () => {
+		state.onExpire()
+		if (state.session !== 'expired') throw new Error('This Checkout Session is no longer open')
+		return session()
+	})
+	const cleanup = async () => {
+		const reply = await f.send(f.cleanup, pausedTeam)
+		return reply.ok ? reply.json() : reply.status
+	}
+	return { ...f, state, session, plan, cleanup }
+}
+// Log alerts and CHECKOUT.md match on these words.
+it('the billing alert codes do not change', () => {
+	expect(BILLING_ALERTS).toEqual({
+		signup: {
+			payable: '[signup] Expired signup checkout may still be payable alert=signup-expired-still-payable',
+			forbidden: '[signup] Stripe key cannot read invoices alert=signup-invoices-forbidden',
+		},
+		team: {
+			payable: '[team] Expired team checkout may still be payable alert=team-expired-still-payable',
+			forbidden: '[team] Stripe key cannot read invoices alert=team-invoices-forbidden',
+		},
+	})
+})
+for (const signedIn of [true, false]) {
+	const flow = signedIn ? 'signed-in' : 'guest'
+	it(`team ${flow}: a declined card gets the same page back, without reading an invoice`, async () => {
+		const f = declinedTeam(signedIn)
+		const reply = await f.send(f.resume, teamLive)
+		expect(reply.status).toBe(200)
+		expect(await reply.json()).toMatchObject({ id: f.session().id, url: f.session().url })
+		expect(f.open).not.toHaveBeenCalled()
+		expect(f.close).not.toHaveBeenCalled()
+		expect(f.invoices).not.toHaveBeenCalled()
+	})
+	it(`team ${flow}: the page is not handed back beside any other plan, or once this one has moved on`, async () => {
+		const f = declinedTeam(signedIn)
+		const plan = f.plan()
+		for (const data of [
+			[],
+			[{ ...plan, status: 'active' }],
+			[{ ...plan, status: 'incomplete_expired' }],
+			[plan, { ...plan, id: 'sub_other' }],
+			[plan, { ...plan, id: 'sub_other', status: 'active' }],
+			[{ ...plan, metadata: { ...plan.metadata, egghead_owner: 'rails' } }],
+		]) {
+			f.plans.mockResolvedValueOnce({ data, has_more: false })
+			expect((await f.send(f.resume, teamLive)).status).toBe(503)
+		}
+		// More plans than one page may hide another.
+		f.plans.mockResolvedValueOnce({ data: [plan], has_more: true })
+		expect((await f.send(f.resume, teamLive)).status).toBe(503)
+		// A new attempt has no page to go back to, so an unfinished plan still blocks it.
+		expect((await f.send(f.input, teamLive)).status).toBe(503)
+		expect(f.open).not.toHaveBeenCalled()
+		// Nor can a session just created already have a tried card.
+		f.plans.mockResolvedValueOnce({ data: [], has_more: false })
+		expect((await f.send(f.input, teamLive)).status).toBe(503)
+		expect(f.open).toHaveBeenCalledTimes(1)
+	})
+	it(`team ${flow}: a declined session is closed, then read back, and a second close checks it again`, async () => {
+		const f = declinedTeam(signedIn)
+		expect(await f.cleanup()).toEqual({ status: 'expired' })
+		expect(f.close).toHaveBeenCalledTimes(1)
+		expect(f.readPlan).toHaveBeenCalledTimes(2)
+		expect(f.invoices).toHaveBeenCalledTimes(2)
+		expect(await f.cleanup()).toEqual({ status: 'expired' })
+		expect(f.close).toHaveBeenCalledTimes(1)
+		expect(f.readPlan).toHaveBeenCalledTimes(3)
+	})
+	it(`team ${flow}: a session whose subscription or invoice has moved on is never closed`, async () => {
+		for (const patch of [
+			{ subscription: 'active' },
+			{ subscription: 'incomplete_expired', invoices: ['void'] },
+			{ invoices: ['paid'] },
+			{ invoices: ['open', 'paid'] },
+			{ invoices: [] },
+		]) {
+			const f = declinedTeam(signedIn)
+			Object.assign(f.state, patch)
+			expect(await f.cleanup()).toBe(503)
+			expect(f.close).not.toHaveBeenCalled()
+		}
+		// Read as open, and paid by the time its subscription is read.
+		const paid = declinedTeam(signedIn)
+		paid.lookup.mockResolvedValueOnce(paid.session())
+		Object.assign(paid.state, { session: 'complete', subscription: 'active', invoices: ['paid'] })
+		expect(await paid.cleanup()).toEqual({ status: 'complete' })
+		expect(paid.close).not.toHaveBeenCalled()
+	})
+	it(`team ${flow}: a declined card retried and paid during the close is complete`, async () => {
+		const f = declinedTeam(signedIn)
+		f.state.onExpire = () =>
+			Object.assign(f.state, { session: 'complete', subscription: 'active', invoices: ['paid'] })
+		expect(await f.cleanup()).toEqual({ status: 'complete' })
+		expect(f.close).toHaveBeenCalledTimes(1)
+	})
+	it.each([
+		['incomplete', ['open']],
+		['incomplete', ['void']],
+		['incomplete_expired', ['open']],
+		['incomplete_expired', ['uncollectible']],
+		['active', ['paid']],
+	])(`team ${flow}: an expired session with a %s subscription and invoices %j is refused, and logged`, async (subscription, invoices) => {
+		const f = declinedTeam(signedIn)
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+		// Closed by us, then found expired.
+		f.state.onExpire = () => Object.assign(f.state, { session: 'expired', subscription, invoices })
+		for (let i = 0; i < 2; i++) expect(await f.cleanup()).toBe(503)
+		expect(f.close).toHaveBeenCalledTimes(1)
+		const detail = { stripeSubscriptionId: 'sub_declined', subscription, invoices }
+		const line = [`${BILLING_ALERTS.team.payable} ${JSON.stringify(detail)}`]
+		expect(log.mock.calls).toEqual([line, line])
+	})
+	it(`team ${flow}: a key that cannot read invoices closes nothing, and says so`, async () => {
+		const f = declinedTeam(signedIn)
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+		f.invoices.mockRejectedValueOnce(new sdk.errors.StripePermissionError({ message: 'rk_live_x' }))
+		expect(await f.cleanup()).toBe(503)
+		expect(log.mock.calls).toEqual([[BILLING_ALERTS.team.forbidden]])
+		f.invoices.mockRejectedValueOnce(new Error('Stripe is unavailable'))
+		expect(await f.cleanup()).toBe(503)
+		expect(log).toHaveBeenCalledTimes(1)
+		expect(f.close).not.toHaveBeenCalled()
+	})
+}
+
+it.each([true, false])('team checkout: builder allows up to five minutes over Stripe\'s minimum, signed in %s', async (signedIn) => {
+	const now = Math.floor(Date.now() / 1000)
+	vi.spyOn(Date, 'now').mockReturnValue(now * 1000)
+	expect(CHECKOUT_SESSION_SECONDS).toBe(35 * 60)
+	// How far off the expiry is when it reaches the builder, how much later Stripe
+	// makes the session, and whether the buyer gets it.
+	for (const [left, late, opens] of [
+		// The limit, and web's clock 15 seconds ahead, but no more.
+		[2100, 0, true],
+		[2115, 0, true],
+		[2116, 0, false],
+		// Five minutes lost on the way, but no more.
+		[2100, 300, true],
+		[2100, 301, false],
+		// What web pinned until it moved to 35 minutes.
+		[1860, 0, true],
+		[1860, 60, true],
+	] as const) {
+		const f = teamFixture(signedIn)
+		const input = { ...f.input, expiresAt: now + left }
+		const session = { ...f.session, created: now + late, expires_at: now + left }
+		f.open.mockResolvedValue(session)
+		f.lookup.mockResolvedValue(session)
+		const label = `${left} left, ${late} late`
+		expect((await f.send(input, teamLive)).status, label).toBe(opens ? 200 : 503)
+		// Too far off is refused before Stripe is asked for anything.
+		expect(f.open, label).toHaveBeenCalledTimes(left > 2115 ? 0 : 1)
+	}
+})
+
+// CHECKOUT.md, "Rolling back?": waiting for a session to close doesn't help,
+// because its whole length is checked however long ago it closed.
+it.each([true, false])('team checkout: a buyer who left a 35-minute session days ago can still be released, signed in %s', async (signedIn) => {
+	const f = teamFixture(signedIn)
+	const created = Math.floor(Date.now() / 1000) - 3 * 86400
+	for (const [length, released] of [
+		[2115, true],
+		[2116, false],
+	] as const) {
+		f.lookup.mockResolvedValue({ ...f.session, created, expires_at: created + length, status: 'expired', url: null })
+		expect((await f.send(f.cleanup, teamLive)).status, `${length} long`).toBe(released ? 200 : 503)
 	}
 })

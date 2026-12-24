@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { quoteTeam, teamOrderKey } from '@egghead/core/team-offer'
 import type { TeamCheckoutRequest } from '@egghead/core/membership-request'
 import {
@@ -205,7 +206,10 @@ export function fixture(interval: ProInterval = 'annual') {
 		url: 'https://billing.stripe.com/p/session/synthetic',
 	})
 	Object.assign(stripe.customers, { retrieve: readCustomer, create: createCustomer })
-	Object.assign(stripe.subscriptions, { list: plans })
+	const readPlan = vi.fn()
+	const invoices = vi.fn()
+	Object.assign(stripe.subscriptions, { list: plans, retrieve: readPlan })
+	Object.assign(stripe.invoices, { list: invoices })
 	Object.assign(stripe.prices, { retrieve: readPrice })
 	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close })
 	Object.assign(stripe.billingPortal.sessions, { create: openPortal })
@@ -238,6 +242,8 @@ export function fixture(interval: ProInterval = 'annual') {
 		readCustomer,
 		plans,
 		plan,
+		readPlan,
+		invoices,
 		provider,
 		send,
 		provision,
@@ -333,7 +339,7 @@ export function teamFixture(signedIn: boolean, interval: ProInterval = 'annual',
 				userId,
 				organizationId,
 				customerId,
-				expiresAt: created + 1860,
+				expiresAt: created + CHECKOUT_SESSION_SECONDS,
 			}
 		: {
 				...terms,
@@ -341,7 +347,7 @@ export function teamFixture(signedIn: boolean, interval: ProInterval = 'annual',
 				signupIntentId: intentId,
 				attempt: 2,
 				email: guestEmail,
-				expiresAt: created + 1860,
+				expiresAt: created + CHECKOUT_SESSION_SECONDS,
 			}
 	const params = hostedTeamCheckout(input, buyer.id)
 	const amounts = {

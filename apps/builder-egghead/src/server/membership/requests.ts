@@ -45,6 +45,14 @@ const teamStart = {
 	expiresAt: z.int().positive(),
 	sessionId: sessionId.optional(),
 }
+/** Only the past is refused here. Stripe enforces its own 30 minutes to 24 hours
+ * on a new session, and a second copy of either limit would refuse a real buyer:
+ * - 24 hours: web asks for exactly that on a discounted checkout, by its own
+ *   clock, so a builder a second behind would see too much.
+ * - 30 minutes: Stripe answers a replay under the same idempotency key with the
+ *   session it already made, however little time is left.
+ */
+const signupExpiresAt = z.int().refine((expiresAt) => expiresAt > Date.now() / 1000)
 const payment = z.discriminatedUnion('action', [
 	z.strictObject({ action: z.literal('team-checkout'), ...order, ...teamStart }),
 	z.strictObject({
@@ -89,7 +97,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
-		expiresAt: z.int().positive().optional(),
+		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),

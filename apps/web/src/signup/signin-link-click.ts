@@ -8,14 +8,9 @@ import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floo
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
 import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
+import { runtimeSignInOrigin } from "./signin-origin";
 
 export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed alert=signin-link-failed";
-
-/** The same origin Auth.js uses for its own callback URLs. */
-function authOrigin(request: Request) {
-  const configured = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
-  return new URL(configured || request.url).origin;
-}
 
 const noStore = (response: Response) => {
   const headers = new Headers(response.headers);
@@ -45,8 +40,12 @@ function verificationFailed(origin: string) {
  * refused. The signup flag is not consulted: a paid buyer's welcome link keeps
  * working while new signups are paused.
  */
-export async function handleSignInLinkPost(request: NextRequest): Promise<Response> {
-  const origin = authOrigin(request);
+export async function handleSignInLinkPost(
+  request: NextRequest,
+  signInOrigin: () => Promise<string> = runtimeSignInOrigin,
+): Promise<Response> {
+  // The origin every sign-in link is built on, never the request's own host.
+  const origin = await signInOrigin();
   if (!signInLinksAvailable()) return noStore(Response.redirect(new URL("/login", origin), 303));
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });

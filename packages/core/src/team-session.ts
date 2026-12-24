@@ -1,13 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
 import * as Option from "effect/Option";
 import * as S from "effect/Schema";
+import { CHECKOUT_SESSION_SECONDS, MIN_STRIPE_SESSION_SECONDS } from "./checkout-session";
 import { proInterval, teamCheckoutMetadata } from "./membership-offer";
 import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
 import { checkedTeamQuote, teamOrderKey } from "./team-offer";
 
-// One minute for Builder checks and the Stripe round trip, plus clock skew.
-export const TEAM_CHECKOUT_TTL_SECONDS = 1800 + 60;
-export const MAX_TEAM_CHECKOUT_TTL_SECONDS = TEAM_CHECKOUT_TTL_SECONDS + 15;
+// The most either app accepts. Web pins CHECKOUT_SESSION_SECONDS, and 15 more
+// cover its clock running ahead. Never lower this: both apps check the length of
+// an old session too, so a buyer who left a longer one unpaid could not start again.
+export const MAX_TEAM_CHECKOUT_TTL_SECONDS = CHECKOUT_SESSION_SECONDS + 15;
 
 type Operation = TeamCheckoutRequest | TeamExpiryRequest;
 
@@ -89,9 +91,11 @@ const session = S.Struct({
 });
 const decode = S.decodeUnknownOption(session);
 
-/** A Stripe idempotency replay can contain a stale open URL. Both apps
- * check a fresh read before redirecting. Terminal sessions have no URL. */
-export function readTeamSession(
+/** Like readTeamSession, but also accepts an unpaid session where a card was
+ * tried. Stripe then names a subscription on it, even after it expires. That
+ * says nothing about whether it can still be paid: before treating one as
+ * closed, or opening another, check readSessionBilling. */
+export function readTriedTeamSession(
   raw: unknown,
   input: Operation,
   customerId: string,
@@ -117,13 +121,20 @@ export function readTeamSession(
       (cents) => cents === quote.totalCents,
     ) ||
     ("expiresAt" in input && row.expires_at !== input.expiresAt) ||
-    row.expires_at - row.created < 1800 ||
+    row.expires_at - row.created < MIN_STRIPE_SESSION_SECONDS ||
     row.expires_at - row.created > MAX_TEAM_CHECKOUT_TTL_SECONDS ||
     (row.url !== null &&
       (!URL.canParse(row.url) || new URL(row.url).origin !== "https://checkout.stripe.com")) ||
     (row.status === "open" && !row.url) ||
-    (row.status !== "complete" && (row.payment_status !== "unpaid" || row.subscription))
+    (row.status !== "complete" && row.payment_status !== "unpaid")
   )
     return null;
   return row;
+}
+
+/** A Stripe idempotency replay can contain a stale open URL. Both apps
+ * check a fresh read before redirecting. Terminal sessions have no URL. */
+export function readTeamSession(...args: Parameters<typeof readTriedTeamSession>) {
+  const row = readTriedTeamSession(...args);
+  return row && row.status !== "complete" && row.subscription ? null : row;
 }

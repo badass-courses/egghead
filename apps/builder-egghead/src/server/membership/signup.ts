@@ -1,5 +1,6 @@
 import { verifyDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
+import { canCloseSession } from '@egghead/core/session-billing'
 import {
 	checkSignupCustomer,
 	hostedSignupCheckout,
@@ -12,6 +13,7 @@ import {
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import type { Client, Environment } from './requests'
+import { assertSettled, readBilling } from './session-billing'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
@@ -69,7 +71,11 @@ export async function runSignupCheckout(
 	if (refusal) return refusal
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
-			...(terms ? { attempt: input.attempt, expiresAt: input.expiresAt, discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+			// Web reserves an expiry before every create. A request without one comes
+			// from a web release before that and must stay byte-identical on replay:
+			// only a discounted one was stamped with its attempt.
+			...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
+			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 			signupIntentId: input.signupIntentId,
 			productId: PRO_PRODUCT,
 			priceId: input.priceId,
@@ -87,6 +93,7 @@ export async function runSignupCheckout(
 		session.customer !== customer.id ||
 		session.client_reference_id !== input.signupIntentId ||
 		session.metadata?.['signup_intent_id'] !== input.signupIntentId ||
+		(input.expiresAt !== undefined && session.expires_at !== input.expiresAt) ||
 		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||
@@ -96,11 +103,29 @@ export async function runSignupCheckout(
 	return { id: session.id, url: session.url, expires_at: session.expires_at, livemode: true }
 }
 
+type Session = Awaited<ReturnType<Client['checkout']['sessions']['retrieve']>>
+
+/** What to report for a session that is no longer open. An expired one must
+ * have nothing left to pay. Refusing it doesn't block the buyer: web reads
+ * `expired` itself on the next click.
+ */
+async function finished(stripe: Client, session: Session) {
+	if (session.status === 'complete') return { status: session.status }
+	if (session.status !== 'expired') refuse()
+	await assertSettled(stripe, session, 'signup')
+	return { status: session.status }
+}
+
 /** Close a native signup session web can no longer use: a duplicate from a
  * lost race, one for another plan, or one whose intent metadata is wrong
  * (Sol r2 pay p1, p3, p4). Only a live subscription session that names this
  * intent as its client reference and carries the signup mark, and only while
  * it is open and unpaid. A finished session reports its status untouched.
+ *
+ * A declined card, or a bank prompt still waiting, leaves an `incomplete`
+ * subscription on the open session. Stripe's expire ends that subscription and
+ * voids its invoice, so it can be closed too. Its invoices are read before the
+ * close as well: if they can't be read, nothing is closed.
  */
 export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 	const session = await stripe.checkout.sessions.retrieve(input.sessionId)
@@ -115,35 +140,27 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 		'orderKey' in session.metadata
 	)
 		refuse()
-	if (session.status === 'complete' || session.status === 'expired')
-		return { status: session.status }
-	if (
-		session.status !== 'open' ||
-		session.payment_status !== 'unpaid' ||
-		session.payment_intent ||
-		session.subscription
-	)
-		refuse()
+	if (session.status !== 'open') return finished(stripe, session)
+	if (session.payment_status !== 'unpaid' || session.payment_intent) refuse()
+	// Paid, or closed by another click, since the session was read.
+	if (!canCloseSession(await readBilling(stripe, session, 'signup')))
+		return finished(stripe, await readAgain(stripe, session.id))
 	const closed = await stripe.checkout.sessions
 		.expire(session.id, {}, { idempotencyKey: `egghead-signup-expire:${session.id}` })
-		.catch((error: unknown) => settledAfterExpireError(stripe, session.id, error))
+		.catch(async (error: unknown) => {
+			// Sol r4 pay p2: the buyer may pay between the retrieve and the expire,
+			// and Stripe then refuses the expire. A finished session reports its
+			// status, so web shows already paid; anything else stays an error.
+			const again = await readAgain(stripe, session.id)
+			if (again.status === 'open') throw error
+			return again
+		})
 	if (closed.id !== session.id || !closed.livemode) refuse()
-	if (closed.status === 'complete') return { status: closed.status }
-	if (closed.status !== 'expired') refuse()
-	return { status: closed.status }
+	return finished(stripe, closed)
 }
 
-/** Sol r4 pay p2: the buyer may pay between the retrieve and the expire, and
- * Stripe then refuses the expire. Read the session again: a finished session
- * reports its status, so web shows already paid; anything else stays an error.
- */
-async function settledAfterExpireError(stripe: Client, sessionId: string, error: unknown) {
+async function readAgain(stripe: Client, sessionId: string) {
 	const session = await stripe.checkout.sessions.retrieve(sessionId)
-	if (
-		session.id === sessionId &&
-		session.livemode &&
-		(session.status === 'complete' || session.status === 'expired')
-	)
-		return session
-	throw error
+	if (session.id !== sessionId || !session.livemode) refuse()
+	return session
 }
