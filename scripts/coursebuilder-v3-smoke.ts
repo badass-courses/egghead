@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolveAuthSecret } from "../apps/web/src/coursebuilder/auth-secret";
 import { createAuthJsAdapter } from "../apps/web/src/server/auth-js-adapter";
 import { formResolver } from "../apps/builder-egghead/src/utils/form-resolver";
@@ -61,4 +62,32 @@ const invalid = await resolver(
   resolverOptions,
 );
 assert.ok(invalid.errors.title && invalid.errors.amount);
+// One Next version everywhere. @coursebuilder/next peers on an exact version, so
+// a stale override would install a second Next beside the apps' own.
+const rootFile = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+const nextPins = z.object({
+  dependencies: z.object({ next: z.string(), "@next/mdx": z.string().optional() }),
+});
+const web = nextPins.parse(JSON.parse(rootFile("apps/web/package.json"))).dependencies;
+const builder = nextPins.parse(
+  JSON.parse(rootFile("apps/builder-egghead/package.json")),
+).dependencies;
+const override = /^ {2}"@coursebuilder\/next>next": "([^"]+)"$/m.exec(
+  rootFile("pnpm-workspace.yaml"),
+);
+assert.match(web.next, /^\d+\.\d+\.\d+$/, "apps/web pins one exact next version");
+assert.deepEqual(
+  {
+    "apps/builder-egghead next": builder.next,
+    "apps/builder-egghead @next/mdx": builder["@next/mdx"],
+    "pnpm-workspace.yaml @coursebuilder/next>next": override?.[1],
+  },
+  {
+    "apps/builder-egghead next": web.next,
+    "apps/builder-egghead @next/mdx": web.next,
+    "pnpm-workspace.yaml @coursebuilder/next>next": web.next,
+  },
+  "every next pin must equal apps/web's; change them together",
+);
+console.log(`Next ${web.next} is pinned the same in both apps and the workspace override`);
 console.log("CourseBuilder v3 auth and form boundaries passed (offline)");
