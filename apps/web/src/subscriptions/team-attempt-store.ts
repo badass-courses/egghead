@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
-import { TEAM_CHECKOUT_TTL_SECONDS } from "@egghead/core/team-session";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -268,7 +268,7 @@ export async function pinTeamExpiry(
         return null;
       if (row.sessionExpiresAt) return Math.floor(row.sessionExpiresAt.getTime() / 1000);
       if (sessionId !== undefined) return null;
-      const expiresAt = Math.floor(current.getTime() / 1000) + TEAM_CHECKOUT_TTL_SECONDS;
+      const expiresAt = Math.floor(current.getTime() / 1000) + CHECKOUT_SESSION_SECONDS;
       await tx
         .update(intents)
         .set({ sessionExpiresAt: new Date(expiresAt * 1000), updatedAt: current })

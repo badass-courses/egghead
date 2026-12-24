@@ -756,8 +756,13 @@ describe("Payments from the production membership writer", () => {
       // 35 minutes, plus 15 seconds for web's clock, and no more.
       retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2115 });
       expect(await builderTeamCheckout(start)).toMatchObject(expected);
+      retrieve.mockClear();
       retrieve.mockResolvedValueOnce({ ...row, created: input.expiresAt - 2116 });
-      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      await expect(builderTeamCheckout(start)).rejects.toThrow(
+        "Membership payments are unavailable",
+      );
+      // Refused for the session it read, not for anything before that.
+      expect(retrieve).toHaveBeenCalledTimes(1);
       // A card declined on the recorded session: the same page, still unpaid. A new
       // session can't have one.
       retrieve.mockResolvedValueOnce({ ...row, subscription: "sub_tried" });
