@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -8,6 +8,7 @@ import { nativeSignupIntents } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
 import {
+  NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
   signupCheckoutIdentifier,
 } from "./native-signup-identifiers";
@@ -340,7 +341,9 @@ export type SignupCheckoutStep =
   /** An earlier click owns the current attempt and recorded no session. With
    * a pinned order, replay that attempt's create under its own idempotency
    * key. With none, nothing was ever created under it (the pin comes first),
-   * so a new attempt may begin at once.
+   * so a new attempt may begin at once. `deadline` is the expiry reserved for
+   * the create, in unix seconds. Without one nothing was sent, except by a
+   * full-price attempt from before those reserved theirs.
    */
   | {
       readonly kind: "recover";
@@ -453,7 +456,7 @@ export async function claimSignupCheckoutLink(
           step: {
             kind: "recover",
             order,
-            ...(order?.discountKey && intent.sessionExpiresAt
+            ...(order && intent.sessionExpiresAt
               ? { deadline: Math.floor(intent.sessionExpiresAt.getTime() / 1000) }
               : {}),
           },
@@ -478,7 +481,10 @@ export async function claimSignupCheckoutLink(
 
 // A new email can arrive between a claim and either write. Read the current
 // link under the same lock as issuance, never from the earlier claim.
-async function lockSignupAttempt(tx: Transaction, claimed: ClaimedSignupCheckout) {
+async function lockSignupAttempt(
+  tx: Transaction,
+  claimed: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt">,
+) {
   const intent = await lockSignupLinkIntent(tx, claimed.intentId);
   if (
     !intent ||
@@ -505,8 +511,8 @@ export async function beginSignupCheckoutAttempt(
     readonly now: Date;
     /** Sol r3 pay p1: a recovery that saw no order begins only while the
      * attempt is still `opening` with no order, so a claimant that pinned
-     * (and maybe recorded) since keeps its session. A pinned discounted
-     * attempt can be taken unsent only before it reserves an expiry.
+     * (and maybe recorded) since keeps its session. A pinned attempt can be
+     * taken unsent only before it reserves an expiry.
      */
     readonly condition?: "unpinned" | "unsent" | undefined;
   },
@@ -579,7 +585,7 @@ export async function pinSignupCheckoutOrder(
   }
 }
 
-/** Fence a discounted create against an offer swap. Until this write wins,
+/** Fence a create against a replacement. Until this write wins,
  * a replacement can take the unsent attempt. After it wins, even a lost
  * response is bounded by the very same expires_at sent to Stripe.
  */
@@ -871,4 +877,237 @@ export async function sweepNativeSignupIntents(
     return run(done);
   };
   return run(0);
+}
+
+/** Rows read, and Stripe calls in flight, at once. */
+export const RELEASE_PAGE = 10;
+/** A run stops here and alerts. Rows it cannot settle are read first again the
+ * next day, so enough of them would hide the rest. Held paid rows are not
+ * among those: they are read last.
+ */
+export const RELEASE_MAX_ROWS = 500;
+/** A session just past its expiry can still read open, or be paid with its
+ * delivery on the way. Neither is worth an alert yet.
+ */
+export const RELEASE_SETTLE_MS = 5 * 60 * 1000;
+
+/** Stripe's status for one session. `missing`: Stripe has no such session.
+ * Null: another session, or the other mode.
+ */
+export type RecordedSessionStatus = "open" | "complete" | "expired" | "missing" | null;
+
+/** A session looked up by its intent. `paid` can be any attempt's. */
+export type FoundSignupSession = {
+  readonly id: string;
+  readonly paid: boolean;
+  /** Every paid session, when there is more than one: the buyer was charged twice. */
+  readonly paidTwice?: readonly string[];
+};
+
+/** What the release reads from Stripe. */
+export type SignupSessionReader = {
+  readonly status: (sessionId: string) => Promise<RecordedSessionStatus>;
+  /** A paid session of any attempt, else the one this attempt's create made, or
+   * null if none landed.
+   */
+  readonly find: (
+    attempt: Pick<ClaimedSignupCheckout, "emailNormalized" | "intentId" | "attempt">,
+    order: SignupCheckoutOrder,
+  ) => Promise<FoundSignupSession | null>;
+};
+
+/** How many intents ended each way. Only `released` ones left their state. */
+export type SignupSessionRelease = {
+  readonly released: number;
+  /** A click or a delivery changed the intent since its session was read. */
+  readonly moved: number;
+  /** Paid at Stripe, never delivered here. Kept for Support (holdPaidSignup). */
+  readonly paid: number;
+  /** Still payable past the expiry we reserved. */
+  readonly open: number;
+  readonly mismatched: number;
+  readonly missing: number;
+  /** Stripe could not be read. */
+  readonly unread: number;
+  /** Never recorded, and retention already cleared the address the lookup needs. */
+  readonly unchecked: number;
+  /** A write failed. */
+  readonly failed: number;
+  /** The run stopped at RELEASE_MAX_ROWS, so there may be more. */
+  readonly capped: boolean;
+};
+type ReleaseOutcome = Exclude<keyof SignupSessionRelease, "capped">;
+
+/** An attempt past its session expiry, recorded (`session_open`) or not. */
+type LapsedAttempt = Pick<
+  typeof nativeSignupIntents.$inferSelect,
+  "identityHmac" | "intentId" | "attempt" | "state" | "sessionId" | "sessionExpiresAt"
+>;
+
+/** `expired` also covers an attempt with no session: its create, if one was
+ * ever sent, carried an expiry now past, so none can still land.
+ */
+async function lapsedStatus(
+  row: LapsedAttempt & { readonly email: string | null; readonly attemptOrder: string | null },
+  stripe: SignupSessionReader,
+): Promise<RecordedSessionStatus | "unchecked"> {
+  if (row.state === "session_open") return row.sessionId ? stripe.status(row.sessionId) : null;
+  // Nothing is sent before the order is pinned. An order this release cannot
+  // read throws, so the row counts as unread and is never released.
+  const { order } = readSignupOrder(row.attemptOrder);
+  if (!order) return "expired";
+  if (!row.email) return "unchecked";
+  const found = await stripe.find({ ...row, emailNormalized: row.email }, order);
+  if (!found) return "expired";
+  return found.paid ? "complete" : stripe.status(found.id);
+}
+
+/**
+ * Abandoned checkouts, run by the scheduled native-signup-retention function.
+ * An intent past its reserved session expiry goes back to `started`, the state
+ * a new link opens from, but only when Stripe shows nothing payable or paid.
+ * That covers an `opening` attempt too: its session can be paid without ever
+ * being recorded here. A paid one is left for its delivery, however late, and
+ * counted. One intent's failure never stops the rest. Rows go in the order
+ * retention would delete them, so a paid one is held before it can go, and one
+ * already held waits behind every row that is not. `identityHmac` is the
+ * primary key, so the pair pages without skipping a row.
+ */
+export async function releaseExpiredSignupSessions(
+  database: Database,
+  now: Date,
+  stripe: SignupSessionReader,
+): Promise<SignupSessionRelease> {
+  const settled = new Date(now.getTime() - RELEASE_SETTLE_MS);
+  const outcomes: ReleaseOutcome[] = [];
+  const settle = async (row: Parameters<typeof lapsedStatus>[0]): Promise<ReleaseOutcome> => {
+    const status = await lapsedStatus(row, stripe).catch(() => "unread" as const);
+    if (status === null) return "mismatched";
+    if (status === "complete") {
+      await holdPaidSignup(database, row, now).catch(() => outcomes.push("failed"));
+      return "paid";
+    }
+    if (status !== "expired") return status;
+    return releaseSignupAttempt(database, row, now).then(
+      (released) => (released ? "released" : "moved"),
+      () => "failed",
+    );
+  };
+  const seen = new Set<string>();
+  /** True when the run stopped at its cap. */
+  const page = async (after: { at: Date; id: string }): Promise<boolean> => {
+    const rows = await database
+      .select({
+        identityHmac: nativeSignupIntents.identityHmac,
+        intentId: nativeSignupIntents.intentId,
+        email: nativeSignupIntents.email,
+        state: nativeSignupIntents.state,
+        attempt: nativeSignupIntents.attempt,
+        attemptOrder: nativeSignupIntents.attemptOrder,
+        sessionId: nativeSignupIntents.sessionId,
+        sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
+        expiresAt: nativeSignupIntents.expiresAt,
+      })
+      .from(nativeSignupIntents)
+      .where(
+        and(
+          inArray(nativeSignupIntents.state, ["opening", "session_open"]),
+          lt(nativeSignupIntents.sessionExpiresAt, settled),
+          or(
+            gt(nativeSignupIntents.expiresAt, after.at),
+            and(
+              eq(nativeSignupIntents.expiresAt, after.at),
+              gt(nativeSignupIntents.identityHmac, after.id),
+            ),
+          ),
+        ),
+      )
+      .orderBy(asc(nativeSignupIntents.expiresAt), asc(nativeSignupIntents.identityHmac))
+      .limit(RELEASE_PAGE);
+    // A row this run just held has moved back, so the run can meet it again.
+    const unseen = rows.filter((row) => !seen.has(row.identityHmac));
+    for (const row of unseen) seen.add(row.identityHmac);
+    outcomes.push(...(await Promise.all(unseen.map(settle))));
+    const last = rows.at(-1);
+    if (!last || rows.length < RELEASE_PAGE) return false;
+    return seen.size >= RELEASE_MAX_ROWS || page({ at: last.expiresAt, id: last.identityHmac });
+  };
+  const capped = await page({ at: new Date(0), id: "" });
+  const count = (outcome: ReleaseOutcome) => outcomes.filter((each) => each === outcome).length;
+  return {
+    released: count("released"),
+    moved: count("moved"),
+    paid: count("paid"),
+    open: count("open"),
+    mismatched: count("mismatched"),
+    missing: count("missing"),
+    unread: count("unread"),
+    unchecked: count("unchecked"),
+    failed: count("failed"),
+    capped,
+  };
+}
+
+/** Fulfilment needs this row, and retention deletes an open intent a week
+ * after it expires. A paid one's expiry moves to 30 days after its session's,
+ * as long as a parked one gets, so Support can resend its delivery until
+ * retention deletes it at 37. Delivery reads the address from Stripe, so it
+ * works even if the sweep has already cleared the one here. The date comes from
+ * the session alone, so holding a held row again changes nothing.
+ */
+async function holdPaidSignup(database: Database, paid: LapsedAttempt, now: Date) {
+  // The release only reads rows that have one.
+  if (!paid.sessionExpiresAt) return;
+  const until = new Date(paid.sessionExpiresAt.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS);
+  await database
+    .update(nativeSignupIntents)
+    .set({ expiresAt: until, updatedAt: now })
+    .where(
+      and(
+        eq(nativeSignupIntents.identityHmac, paid.identityHmac),
+        eq(nativeSignupIntents.intentId, paid.intentId),
+        eq(nativeSignupIntents.attempt, paid.attempt),
+        eq(nativeSignupIntents.state, paid.state),
+        lt(nativeSignupIntents.expiresAt, until),
+      ),
+    );
+}
+
+/** Under the intent lock, and only while this attempt still stands as read: a
+ * click or a delivery since then wins. The attempt number stays, so the next
+ * one has fresh Stripe idempotency keys. So does the quote of an unclicked
+ * link. The lock and this update are the allowlisted statements
+ * lockSignupLinkIntent and beginSignupCheckoutAttempt already use, which is why
+ * it sets `attempt` to itself.
+ */
+async function releaseSignupAttempt(database: Database, lapsed: LapsedAttempt, now: Date) {
+  return database.transaction(async (tx) => {
+    const current = await lockSignupAttempt(tx, lapsed);
+    if (
+      !current ||
+      current.intent.state !== lapsed.state ||
+      current.intent.sessionId !== lapsed.sessionId
+    )
+      return false;
+    await tx
+      .update(nativeSignupIntents)
+      .set({
+        state: "started",
+        attempt: lapsed.attempt,
+        attemptStartedAt: null,
+        attemptOrder: encodeSignupOrder(current.pending, null),
+        sessionId: null,
+        sessionExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, lapsed.identityHmac),
+          eq(nativeSignupIntents.intentId, lapsed.intentId),
+          eq(nativeSignupIntents.attempt, lapsed.attempt),
+          inArray(nativeSignupIntents.state, [lapsed.state]),
+        ),
+      );
+    return true;
+  });
 }
