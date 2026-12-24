@@ -46,7 +46,7 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 - egghead-next's own static files (icons, `site.webmanifest`, `opensearch.xml`, `/images`, `/emojis`) are copied into `apps/web/public`. `/tags-sitemap-<n>.xml` and `/bitmovin/*` are retired.
 - `/redirect` goes to `/`. egghead-next's `/redirect` page read no query parameter: it sent visitors to the path in its last-resource cookie, or `/`.
 - Retired APIs answer `OPTIONS` with a 410 and no CORS headers. A browser preflight fails either way; a 204 would only tell non-browser clients the endpoint is alive.
-- Malformed percent-encoding (`/%E0%A4%A`) gets a plain 500 from Next 16.2.5's router before any app code runs. Next means to answer 400 but cannot render `/400` in this app-router-only build. The smoke reports it.
+- Malformed percent-encoding (`/%E0%A4%A`) gets a plain 500 from Next's router (still true on 16.5.3) before any app code runs. Next means to answer 400 but cannot render `/400` in this app-router-only build. The smoke reports it.
 - The first, uncached render of a page-level `permanentRedirect()` (the `/blog/<slug>` alias) sends the same `Location` header twice. Cached hits send it once. Browsers accept identical duplicates; the smoke reports them.
 - Unknown content URLs answer a real 404. A server-side session read in the root layout used to turn every `notFound()` on a `generateStaticParams` route into a 500; the nav now reads account state from `/api/nav-account` in the browser.
 - These pages still answer a soft 200 for unknown ids, because they call `notFound()` inside their own `<Suspense>`: `workshops/[id]`, `workshops/[id]/thanks`, `profile/[publicId]`, `profile`, `team/invite/[token]` and the `local/workshops` pages.

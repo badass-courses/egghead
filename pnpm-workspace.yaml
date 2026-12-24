@@ -4,6 +4,10 @@ packages:
 
 overrides:
   "@internationalized/date": "3.12.2"
+  # @coursebuilder/next 0.0.42 peers on exactly next 16.2.5, so pnpm installs
+  # that old copy at the root. Keep this equal to the apps' next version and
+  # remove it when @coursebuilder/next accepts a range.
+  "@coursebuilder/next>next": "16.5.3"
 
 onlyBuiltDependencies:
   - "@swc/core"
