@@ -793,7 +793,11 @@ moves exactly that attempt to `pay_expired` under the identity lock and clears
 the organization's pending reservation. The buyer can then start again with
 any seats, at any time; a guest needs a new link. Web logs `[team] Released a
 checkout attempt that never reached Stripe` with only the refusal reason. A
-pinned attempt is never released: its create may have reached Stripe.
+pinned attempt is never released: its create may have reached Stripe. That
+decline is silent. Any other decline logs `[team] Kept a refused checkout
+attempt` with the refusal reason and `kept`: `not-current` (the row is now
+another attempt) or `mirror-mismatch` (the organization no longer holds this
+attempt's mirror). Look at that buyer: they may still be blocked.
 Read an open session back before resuming. A new order needs confirmed
 unpaid expiry of the previous session. A completion freezes starts until
 fulfillment or review. The organization holds only a pending reservation
