@@ -30,6 +30,7 @@ const f = vi.hoisted(() => ({
   route: vi.fn(),
   reserve: vi.fn(),
   advance: vi.fn(),
+  settle: vi.fn(),
   open: vi.fn(),
   expire: vi.fn(),
   retrieve: vi.fn<(id: string, ...args: unknown[]) => Promise<Record<string, unknown>>>(),
@@ -128,6 +129,11 @@ vi.mock("../../src/subscriptions/pilot", () => ({
   hasOverlappingBilling: async () => false,
   membershipPortalConfiguration: vi.fn(),
 }));
+// Settling an old individual reservation is proven on the real writer in
+// team-checkout.mysql.test.ts; here only its answer matters.
+vi.mock("../../src/subscriptions/individual-settle", () => ({
+  settleIndividualReservation: f.settle,
+}));
 vi.mock("../../src/subscriptions/team-attempt-store", () => ({
   reservePaymentAttempt: f.reserve,
   advancePaymentAttempt: f.advance,
@@ -223,6 +229,7 @@ beforeEach(() => {
   f.subscription.mockResolvedValue(null);
   f.products.mockResolvedValue([{ id: "egghead-pro", name: "Pro", fields: {}, prices }]);
   f.route.mockResolvedValue({ kind: "existing_cb_account" });
+  f.settle.mockResolvedValue("proceed");
   f.reserve.mockResolvedValue({ kind: "create", attempt: attempt() });
   f.open.mockResolvedValue({
     url: "https://checkout.stripe.com/synthetic",
@@ -361,6 +368,23 @@ it("carries the selection through lost login and signed-in resume", async () => 
     buyer: { userId: owner.id, customerId: "cus_synthetic" },
   });
   expect(f.advance).toHaveBeenCalledOnce();
+});
+it("settles an old individual checkout before reserving a signed-in team", async () => {
+  f.settle.mockResolvedValue("pending");
+  const pending = teamPricing(choice) + "&error=checkout-pending";
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:" + pending);
+  expect(f.settle.mock.calls[0]?.[1]).toEqual({
+    kind: "signed",
+    userId: owner.id,
+    organizationId: "org",
+  });
+  // The individual flow's own words. As for any pending checkout, no form is offered.
+  const html = await page(Object.fromEntries(new URL(pending, origin).searchParams));
+  expect(html).toContain("Another checkout is still open or being processed. Try again shortly.");
+  expect(html).not.toContain("Subscribe for");
+  f.settle.mockResolvedValue("support");
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.reserve).not.toHaveBeenCalled();
 });
 it("does not expose a hosted URL when the lock is lost or billing is ambiguous", async () => {
   f.advance.mockResolvedValue(null);

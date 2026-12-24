@@ -756,6 +756,28 @@ readers and retention first, reconcile old individual reservations and switch
 all entry points together. The individual checkout paths still use their existing
 writers. A missing or unrecognised binding requires review.
 
+An individual checkout leaves its reservation on the personal organization after
+expiry and after payment. Before reserving a signed-in team purchase,
+`settleIndividualReservation` settles a v2 individual reservation from Stripe,
+never from its age alone. Stripe is read outside any transaction. The reservation
+is cleared under the organization lock, and only if it still holds the same
+token and session.
+
+| Reservation                                                                                                            | Result                                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session `expired`, no subscription, or one `canceled` or `incomplete_expired` with no `draft` or `open` latest invoice | Cleared, team checkout continues                                                                                                                                                                   |
+| Session `open`                                                                                                         | Closed through builder (`closeIndividualCheckout`, the individual flow's own close and checks), then cleared once it reads back `expired`                                                          |
+| Session `complete`, subscription ended as above                                                                        | Cleared. The buyer then meets the other-billing check, which still counts an ended plan, so a past member goes to support with nothing stuck                                                       |
+| Session `complete` and still running, or anything still payable                                                        | Kept, support                                                                                                                                                                                      |
+| No session, inside its two minutes                                                                                     | Kept, the team pricing page with `error=checkout-pending`                                                                                                                                          |
+| No session, past its two minutes                                                                                       | The saved customer's sessions are listed for this token, in case the create's reply was lost. A match is settled as above. With no match, or no saved customer (a create needs one), it is cleared |
+| A list with more pages, a list or read that fails, a session for another reservation, a token that changed meanwhile   | Kept, support                                                                                                                                                                                      |
+| A team mirror, an older reservation shape, anything unrecognised                                                       | Left alone; team checkout decides as before                                                                                                                                                        |
+
+Web logs `[team] Cleared an old individual checkout reservation` or `[team] Kept
+an old individual checkout reservation` with only the outcome or reason. A kept
+reservation needs support to check that payment in Stripe.
+
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.

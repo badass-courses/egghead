@@ -25,6 +25,7 @@ import { ensurePersonalOrganization } from "./personal-organization";
 import { hasOverlappingBilling, membershipPortalConfiguration } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
 import { safeErrorSummary } from "./alerts";
+import { settleIndividualReservation } from "./individual-settle";
 import {
   advancePaymentAttempt,
   releaseUnpinnedAttempt,
@@ -144,6 +145,13 @@ export async function openTeamCheckout(input: {
           userId: buyer.user.id,
           organizationId: (await ensurePersonalOrganization(buyer.user)).organization.id,
         };
+  // An old individual checkout holds the personal organization. Settle it from
+  // Stripe first, so a finished or abandoned one does not block a team.
+  if (identity.kind === "signed") {
+    const settled = await settleIndividualReservation(services, identity);
+    if (settled === "pending") return teamPricing(quote) + "&error=checkout-pending";
+    if (settled === "support") return support;
+  }
   const decision = await reservePaymentAttempt(db, {
     buyer: identity,
     email,
