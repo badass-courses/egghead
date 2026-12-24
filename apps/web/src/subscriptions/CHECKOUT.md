@@ -2,7 +2,7 @@
 
 The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
-The default is closed. Local Docker can rehearse teams and seat assignment. Beta keeps team changes closed; production keeps team changes closed unless `EGGHEAD_TEAM_WRITES_ENABLED=1` is explicitly set alongside the constrained membership writer.
+The default is closed. Local Docker can rehearse teams and seat assignment. Beta keeps team changes closed; production keeps team changes closed unless `EGGHEAD_TEAM_WRITES_ENABLED=1` is explicitly set alongside the constrained membership writer. **Team sales and team changes have been on in production since 2026-12-22.**
 
 ## What changed
 
@@ -539,8 +539,14 @@ Two of those refusals alert, in the builder project's logs:
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
   able to pay it. The next click opens a new checkout without this check, so they
-  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and check
-  its invoices.
+  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and read
+  its invoices fresh:
+  - **`open` or `uncollectible`:** ask Lockjaw to void it. If Stripe expired the
+    session by itself, it should clear about 23 hours after the subscription was
+    created, but void it anyway.
+  - **`paid`:** look for a payment on a newer checkout. If there is one, refund the
+    extra payment in full. If not, make sure the buyer has access.
+  - **All `void` by now:** nothing is left to pay.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -579,10 +585,10 @@ after web, so a click already past web's check is not refused mid-way. Keep
 the worker, writer, webhook and retention job running exactly as for a sales
 pause.
 
-### Shared buyer lock (local rehearsal only)
+### Shared buyer lock
 
-Team sales remain off. The local `team-attempt-store.ts` writer uses the
-existing 0002 table. Its versioned order fits the 512-byte ASCII column.
+Team checkout uses this lock in production. The `team-attempt-store.ts` writer uses
+the existing 0002 table. Its versioned order fits the 512-byte ASCII column.
 The lock itself needs no new table. Manual recovery requires a separate
 operator deploy request for `../signup/migrations/0003-payment-resolution.sql`.
 Verify the six columns, primary key and attempt index before accepting a
@@ -593,7 +599,7 @@ entry. Keep manual recovery closed if the table is absent or differs.
 
 Before enabling a producer, deploy compatible
 readers and retention first, reconcile old individual reservations and switch
-all entry points together. The live checkout paths still use their existing
+all entry points together. The individual checkout paths still use their existing
 writers. A missing or unrecognised binding requires review.
 
 Reserve under the normalized identity lock, then check the buyer and personal
@@ -617,7 +623,9 @@ subscription has ended and every invoice is `void`. Builder and web each check
 that in Stripe. Until then the buyer gets the Support page, and the attempt
 recovers by itself once Stripe ends the subscription. Builder has a team version
 of both signup alerts: `team-expired-still-payable` (act now) and
-`team-invoices-forbidden`.
+`team-invoices-forbidden`. The steps are the same as for the signup ones. A team
+buyer can't open a second checkout meanwhile, so clearing the old one is also what
+lets them continue.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
@@ -718,7 +726,7 @@ worker, roster readback, and the constrained-writer allowlist proof across
 team roster mutations and payment recovery. Passing it does not authorize
 enabling production flags.
 
-Team creation stays off. The signed delivery consumer expects both session
+The signed delivery consumer expects both session
 and subscription metadata to carry `egghead_team=team-volume-v1`,
 `bulk=true`, decimal `quantity`, `orderKey`, `stripePriceId` and the existing
 membership, offer and actor stamps. Guests use the intent UUID for the
@@ -871,9 +879,9 @@ canceled ones unless you ask for `status=all`.
 - Every invoice, not only the latest, must be `void` or `paid`, so nothing is left
   to pay.
 - Every `paid` invoice from this intent, meaning from its sessions or any of their
-  subscriptions, must also be refunded in full: its refunds add up to the amount
-  paid, and Stripe shows each of them as `succeeded`. A `pending` refund can still
-  fail, so it doesn't count yet. If you can't tell whether an invoice is from this
+  subscriptions, must also be refunded in full: its `succeeded` refunds add up to the
+  amount paid. `pending` ones don't count yet, because they can still fail. Ignore
+  `failed` and `canceled` ones. If you can't tell whether an invoice is from this
   intent, treat it as if it is.
 
 A past member's old paid invoice from something else doesn't need a refund.
@@ -918,7 +926,7 @@ no access.
   `open` and `uncollectible` all fail: Stripe still lets an uncollectible invoice
   be paid.
 - A `paid` invoice from this intent, or one you can't tie either way, is not
-  refunded in full, or a refund it relies on is not `succeeded`.
+  refunded in full, as defined above.
 - A `complete` session has `payment_status: unpaid`. Its payment can still go
   through.
 - A `complete` session has no full refund to point to, for example because it was

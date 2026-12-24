@@ -685,7 +685,13 @@ it('native signup expire: a card declined after the session was read is still ch
 	const stuck = declinedSession()
 	stuck.lookup.mockResolvedValue({ ...stuck.session(), subscription: null })
 	stuck.state.onExpire = () => Object.assign(stuck.state, { session: 'expired' })
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
 	expect(await stuck.send()).toBe(503)
+	expect(log.mock.calls).toEqual([
+		[
+			`${BILLING_ALERTS.signup.payable} {"stripeSubscriptionId":"sub_declined","subscription":"incomplete","invoices":["open"]}`,
+		],
+	])
 })
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
