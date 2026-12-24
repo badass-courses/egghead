@@ -513,6 +513,13 @@ the close fails, no second session is made: the click alerts
 `signup-checkout-failed`, and the buyer sees the general checkout error and needs
 a new link.
 
+Once a card has been tried on a session, it is never closed for being short,
+because a payment may still be in progress. A declined card leaves a
+`subscription` on the session. The buyer gets the same page back with the time it
+has left, and can try another card. A plan or price change still tries to close
+such a session. Builder refuses, so that buyer sees the general checkout error on
+each click until the session expires.
+
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
 no recorded session still payable at the old Price:

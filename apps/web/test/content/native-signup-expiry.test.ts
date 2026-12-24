@@ -157,6 +157,8 @@ const live = (expires_at: number) => ({
     priceId: order.priceId,
     stripePriceId: order.stripePriceId,
   },
+  subscription: null as string | null,
+  payment_intent: null as string | null,
   created: NOW,
   expires_at,
   livemode: true,
@@ -494,6 +496,20 @@ it("a recorded session about to close is closed through the builder first; if th
   });
   expect(store.begin).not.toHaveBeenCalled();
   expect(io.open).not.toHaveBeenCalled();
+});
+
+// After a declined card Stripe sets `subscription` and leaves `payment_intent` null.
+it.each([
+  ["a subscription", { subscription: "sub_declined" }],
+  ["only a payment intent", { payment_intent: "pi_declined" }],
+])("a recorded session about to close that has %s is reused, never closed", async (_, tried) => {
+  const { ports, store } = setup(true);
+  const reuse = { ...claimed, step: { kind: "reuse", sessionId: "cs_test_1" } } as const;
+  io.retrieve.mockResolvedValue({ ...live(NOW + 60), ...tried });
+  const result = await openSignupSession(reuse, order, ports);
+  expect(result).toMatchObject({ kind: "opened", session: { id: "cs_test_1" } });
+  for (const untouched of [io.close, io.open, ...Object.values(store)])
+    expect(untouched).not.toHaveBeenCalled();
 });
 
 it("a click that lost its attempt pins and sends nothing", async () => {

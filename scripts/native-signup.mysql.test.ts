@@ -868,6 +868,7 @@ function fakeStripe(
         // Stripe's own default is 24 hours.
         expiresAt:
           expiresAt && !hooks.dropsExpiry ? expiresAt : Math.floor(Date.now() / 1000) + 86_400,
+        paymentStarted: false,
         livemode: false,
       });
     }

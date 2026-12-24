@@ -120,6 +120,8 @@ export type SignupStripeSession = {
   readonly metadataStripePriceId: string | null;
   /** Unix seconds. */
   readonly expiresAt: number;
+  /** Stripe has a subscription or payment for it: a card was tried. */
+  readonly paymentStarted: boolean;
   readonly livemode: boolean;
 };
 
@@ -206,7 +208,9 @@ const CREATE_SETTLE_SECONDS = 60;
  * - open for another CB price or Stripe Price: closed, then a new attempt
  *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2), and one
  *   that fails throws: never a second session beside one that may be open;
- * - open with under ten minutes left: the same as another price;
+ * - open with under ten minutes left: the same as another price, unless a card
+ *   was tried. A payment may be in progress, and builder refuses to close it,
+ *   so it is used as it is;
  * - open for this price: used.
  * Steps:
  * - `open`: check billing, reserve the expiry, pin the order (p2), create,
@@ -280,8 +284,9 @@ export async function openSignupSession(
       session.metadataPriceId !== order.priceId ||
       session.metadataStripePriceId !== order.stripePriceId;
     if (otherPrice && !own) return refused("checkout-pending");
-    const closing = session.expiresAt < Date.now() / 1000 + MIN_REUSE_SECONDS;
-    if (otherPrice || (closing && own)) {
+    const tooShort =
+      !session.paymentStarted && session.expiresAt < Date.now() / 1000 + MIN_REUSE_SECONDS;
+    if (otherPrice || (tooShort && own)) {
       if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }

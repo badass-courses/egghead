@@ -531,6 +531,7 @@ function stripeWorld(
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
       expiresAt: Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS,
+      paymentStarted: false,
       livemode: false,
       ...patch,
     });
@@ -619,6 +620,8 @@ function stripeWorld(
         log.push(`expire-found-expired:${id}`);
         return "expired";
       }
+      // Builder never closes one that has a subscription or a payment.
+      if (session?.paymentStarted) throw new Error("Membership payments are unavailable");
       assert.equal(session?.status, "open", "only an open session is expired");
       if (session) sessions.set(id, { ...session, status: "expired" });
       log.push(`expire:${id}`);
@@ -1291,6 +1294,60 @@ for (const [left, result, log] of [
     assert.equal(click.world.payable().length, 1);
   });
 
+void test("reuse window: a short session where a card was tried is reused as it is, never closed", async (t) => {
+  const world = recordedWith(t, 120);
+  world.add({ id: "cs_test_old", expiresAt: T0 / 1000 + 120, paymentStarted: true });
+  const before = { ...world.intent };
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_old",
+  );
+  assert.deepEqual(world.log, []);
+  assert.deepEqual(world.intent, before);
+  assert.equal(world.sessions.size, 1);
+});
+
+void test("reuse window: a card declined between the read and the close creates nothing; the next click gets the page back", async (t) => {
+  const world = recordedWith(t, 120);
+  const before = { ...world.intent };
+  const declines = (id: string) =>
+    world.add({ id, expiresAt: T0 / 1000 + 120, paymentStarted: true });
+  await assert.rejects(
+    openSignupSession(world.claim(), MONTHLY, world.ports({ beforeExpire: declines })),
+    /unavailable/,
+  );
+  assert.deepEqual(world.intent, before);
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_old",
+  );
+  assert.deepEqual(world.log, []);
+  assert.deepEqual(world.intent, before);
+  assert.equal(world.sessions.size, 1);
+});
+
+void test("reuse window: a short session found after a lost reply is recorded, not closed, if a card was tried", async (t) => {
+  t.mock.method(Date, "now", () => T0);
+  const world = stripeWorld({ attempt: 2, state: "started", order: null, sessionId: null });
+  world.lost(SIGNUP_SESSION_SECONDS - 120, "open");
+  world.add({ id: "cs_test_1", expiresAt: T0 / 1000 + 120, paymentStarted: true });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, ["lookup:cs_test_1", "record:cs_test_1"]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("another price still tries to close a session where a card was tried, and creates nothing if refused", async (t) => {
+  const world = recordedWith(t, 1200);
+  world.add({ id: "cs_test_old", expiresAt: T0 / 1000 + 1200, paymentStarted: true });
+  const before = { ...world.intent };
+  await assert.rejects(openSignupSession(world.claim(), ANNUAL, world.ports()), /unavailable/);
+  assert.deepEqual(world.intent, before);
+  assert.equal(world.sessions.size, 1);
+});
+
 void test("reuse window: a buyer who pays as the session is closed is already paid; nothing is created", async (t) => {
   const world = recordedWith(t, 120);
   const before = { ...world.intent };
@@ -1387,6 +1444,7 @@ function stripeSession(): SignupStripeSession {
     metadataPriceId: null,
     metadataStripePriceId: null,
     expiresAt: 0,
+    paymentStarted: false,
     livemode: false,
   };
 }
