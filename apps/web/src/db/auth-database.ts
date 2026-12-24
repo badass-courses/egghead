@@ -230,7 +230,11 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
     // without limit. Overflow is refused through the existing private signals.
     ...(isLoginOnlyCanary() ? { queueLimit: 50 } : {}),
     multipleStatements: false,
-    ...(isLoginOnlyCanary() ? { timezone: "Z" } : {}),
+    // Every pool, canary or not: a JS Date parameter is written as the UTC wall
+    // clock, as the token readers decode it (server/login-only-token.ts).
+    // Without this, mysql2 writes in the process's zone and a link or send
+    // window is shifted by the offset off UTC. Drizzle writes strings itself.
+    timezone: "Z",
   });
   // Drizzle decodes timestamps as UTC; the SQL session must agree, even when
   // MySQL's global default is non-UTC. mysql2 queues this before borrower work.
