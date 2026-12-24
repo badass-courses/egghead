@@ -989,6 +989,11 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect(f.open.mock.calls[1]?.[0]).toEqual({
 		...f.params, expires_at: request.expiresAt, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
 	})
+	// Without an expiry it keeps the attempt stamp, as it always has.
+	expect((await f.send({ ...signup, discount }, env)).status).toBe(200)
+	expect(f.open.mock.calls[2]?.[0]).toStrictEqual({
+		...f.params, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
+	})
 })
 
 it.each([false, true])('accepts individual checkout with returnTo present=%s on both configured origins', async (withReturn) => {
