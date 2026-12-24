@@ -580,9 +580,9 @@ Two of those refusals alert, in the builder project's logs:
     customer. If there is one, confirm it gave them access. If there is none, Yolk
     writes to them with an apology, when to expect the refund, and the link to buy
     again.
-  - **Anything else, such as `draft`:** leave that invoice alone and ask Piston or
-    Yolk. Wait for their answer before the last step. Stripe can finalize and charge
-    a draft within about an hour, so if nobody answers in 30 minutes, page Piston.
+  - **Anything else, such as `draft`:** leave that invoice alone and page Piston and
+    Yolk at once. Stripe can finalize and charge a draft about an hour after creating
+    it. Wait for their answer before the last step.
   - **Last, read the subscription again,** even if every invoice was already
     `void`. `incomplete_expired` or `canceled` is done. `active` or `past_due`:
     ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so whoever
@@ -695,11 +695,13 @@ apps refuse one longer than 35 minutes plus 15 seconds.
   raised the limit. Waiting for open sessions to close doesn't make that safe: both
   apps check a session's whole length even after it closes. A buyer who left a
   35-minute session unpaid couldn't start again, however long ago they left it. Paid
-  sessions are still delivered, because delivery doesn't check the length.
+  sessions are still delivered: `verifyTeamPurchase` in `team-fulfillment.ts` never
+  looks at the length.
 - **If an app has to go back that far anyway,** first pause new team sales, as in
   "Pause new team sales first" under "Paid team delivery and production team writes".
   That doesn't help buyers who already have an unpaid attempt, so also list every
-  attempt still `pay_opening` or `pay_open` for Piston before rolling back.
+  attempt still `pay_opening` or `pay_open` before rolling back. Piston uses the
+  list to get those buyers unstuck afterwards.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
