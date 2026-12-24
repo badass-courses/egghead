@@ -815,8 +815,21 @@ describe("Payments from the production membership writer", () => {
       await expect(leaving("incomplete_expired", "open")).rejects.toThrow();
       await expect(leaving("active", "paid")).rejects.toThrow();
       expect(await leaving("incomplete_expired", "void")).toBe("expired");
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
       invoices.mockRejectedValueOnce(new Error("Stripe is unavailable"));
       await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
+      expect(log).not.toHaveBeenCalled();
+      // Web's own key can't read invoices. Stripe's text stays out of the log.
+      invoices.mockRejectedValueOnce(
+        new Stripe.errors.StripePermissionError({
+          type: "invalid_request_error",
+          message: "rk_live_x",
+        }),
+      );
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
+      expect(log.mock.calls).toEqual([
+        ["[egghead-subscriptions] alert=team-invoices-forbidden {}"],
+      ]);
     },
   );
   afterEach(() => {
