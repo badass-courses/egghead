@@ -162,6 +162,8 @@ type StripeSession = Pick<
   | "status"
   | "client_reference_id"
   | "metadata"
+  | "subscription"
+  | "payment_intent"
   | "expires_at"
   | "livemode"
   | "created"
@@ -182,6 +184,7 @@ function readSession(session: StripeSession): SignupStripeSession {
     metadataPriceId: session.metadata?.["priceId"] ?? null,
     metadataStripePriceId: session.metadata?.["stripePriceId"] ?? null,
     expiresAt: session.expires_at,
+    paymentStarted: Boolean(session.subscription ?? session.payment_intent),
     livemode: session.livemode,
   };
 }
