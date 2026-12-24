@@ -399,6 +399,69 @@ function driverError() {
   );
 }
 
+const failRead = async () => {
+  throw driverError();
+};
+const unavailableCases: Record<string, Partial<SignupRouteReaders["legacyIndex"]>> = {
+  no_run: { newestCompletedRun: async () => null },
+  stale: {
+    newestCompletedRun: async () => ({ ...RUN, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 }),
+  },
+  future: {
+    newestCompletedRun: async () => ({ ...RUN, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }),
+  },
+  key_mismatch: { keyFingerprint: async () => "0".repeat(64) },
+  key_refused: { keyFingerprint: failRead },
+  run_read_failed: { newestCompletedRun: failRead },
+  lookup_failed: { lookup: failRead },
+};
+
+for (const [cause, overrides] of Object.entries(unavailableCases)) {
+  void test(`index fallback: ${cause} logs only the fixed cause, never driver details`, async (t) => {
+    const log = t.mock.method(console, "error", () => {});
+    const { readers } = fakeReaders({});
+    const result = await on(() =>
+      resolveSignupRoute(
+        { emailNormalized: LEAK, now: NOW },
+        {
+          ...readers,
+          legacyIndex: { ...readers.legacyIndex, ...overrides },
+        },
+      ),
+    );
+    assert.deepEqual(result, { kind: "rails", reason: "index_unavailable" });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [[`[egghead-subscriptions] alert=signup-index-unavailable {"cause":"${cause}"}`]],
+    );
+  });
+}
+
+void test("healthy, suppressed and live Rails routes do not alert", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  assert.deepEqual((await route({})).result, { kind: "cb_new" });
+  assert.deepEqual((await route({ suppressed: true })).result, {
+    kind: "rails",
+    reason: "suppressed",
+  });
+  assert.deepEqual((await route({ hits: [hit(1, true)] })).result, {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  assert.equal(log.mock.callCount(), 0);
+});
+
+void test("a failed index alert still routes to Rails", async (t) => {
+  const log = t.mock.method(console, "error", () => {
+    throw new Error("log unavailable");
+  });
+  assert.deepEqual((await route({ run: null })).result, {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.equal(log.mock.callCount(), 1);
+});
+
 function assertValueFree(error: unknown, expected: new (...args: never[]) => Error, code: string) {
   assert.ok(error instanceof expected);
   assert.ok("code" in error && error.code === code);
