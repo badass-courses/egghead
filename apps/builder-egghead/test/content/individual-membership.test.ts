@@ -1429,7 +1429,7 @@ it.each([true, false])('team checkout: builder allows up to five minutes over St
 		// Five minutes lost on the way, but no more.
 		[2100, 300, true],
 		[2100, 301, false],
-		// What web pins today.
+		// What web pinned until it moved to 35 minutes.
 		[1860, 0, true],
 		[1860, 60, true],
 	] as const) {
@@ -1442,5 +1442,19 @@ it.each([true, false])('team checkout: builder allows up to five minutes over St
 		expect((await f.send(input, teamLive)).status, label).toBe(opens ? 200 : 503)
 		// Too far off is refused before Stripe is asked for anything.
 		expect(f.open, label).toHaveBeenCalledTimes(left > 2115 ? 0 : 1)
+	}
+})
+
+// CHECKOUT.md, "Rolling back?": waiting for a session to close doesn't help,
+// because its whole length is checked however long ago it closed.
+it.each([true, false])('team checkout: a buyer who left a 35-minute session days ago can still be released, signed in %s', async (signedIn) => {
+	const f = teamFixture(signedIn)
+	const created = Math.floor(Date.now() / 1000) - 3 * 86400
+	for (const [length, released] of [
+		[2115, true],
+		[2116, false],
+	] as const) {
+		f.lookup.mockResolvedValue({ ...f.session, created, expires_at: created + length, status: 'expired', url: null })
+		expect((await f.send(f.cleanup, teamLive)).status, `${length} long`).toBe(released ? 200 : 503)
 	}
 })

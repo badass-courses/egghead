@@ -457,8 +457,9 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
 2. **Cancel the extra one immediately,** not at the end of the period, with no
    proration and no final invoice. That can't end the seats of the one they keep.
 3. **Refund its payment in full.** Its `succeeded` refunds must add up to the
-   amount paid. `pending` and `requires_action` ones don't count yet: read them
-   again. Refund again only if one ends `failed` or `canceled`.
+   amount paid. `pending` and `requires_action` ones aren't done yet: read them
+   again. If one ends `failed` or `canceled`, refund only what is still missing: the
+   amount paid, less every refund that succeeded or is still under way.
 4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
    If there is one to keep, the buyer must still have access through it.
 
@@ -579,8 +580,9 @@ Two of those refusals alert, in the builder project's logs:
     customer. If there is one, confirm it gave them access. If there is none, Yolk
     writes to them with an apology, when to expect the refund, and the link to buy
     again.
-  - **Anything else, such as `draft`:** leave that invoice alone and ask Piston or
-    Yolk. Wait for their answer before the last step.
+  - **Anything else, such as `draft`:** leave that invoice alone and page Piston and
+    Yolk at once. Stripe can finalize and charge a draft about an hour after creating
+    it. Wait for their answer before the last step.
   - **Last, read the subscription again,** even if every invoice was already
     `void`. `incomplete_expired` or `canceled` is done. `active` or `past_due`:
     ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so whoever
@@ -679,22 +681,27 @@ read access to Invoices. The line names no buyer. Until it is fixed, a buyer who
 card was declined can go back to the same page, but gets the Support page once that
 session has closed.
 
-A team session closes 31 minutes after web pins its expiry. Both apps refuse one
-longer than 35 minutes plus 15 seconds.
+A team session closes 35 minutes after web pins its expiry, like a signup one. Both
+apps refuse one longer than 35 minutes plus 15 seconds.
 
-- **Web must never pin more than 35 minutes** (`CHECKOUT_SESSION_SECONDS`), and only
-  once both live apps accept 35 minutes plus 15 seconds. Those 15 seconds are for
-  web's clock running ahead, not for web to use.
-- **To go longer, raise the limit in one merge and what web pins in a later one.** A
-  merge deploys the two apps minutes apart, in either order, and a builder with the
-  old limit refuses every new team checkout.
+- **Web may pin up to 35 minutes** (`CHECKOUT_SESSION_SECONDS`), **never more.** The
+  other 15 seconds are for web's clock running ahead, not for web to use.
+- **Any increase, up to 35, takes two merges:** raise the limit first, then what web
+  pins, once the new limit is live on both apps. A merge deploys the two apps minutes
+  apart, in either order, and a builder with the old limit refuses every new team
+  checkout.
 - **To roll back, roll web back first,** to 31 minutes, and keep the limit where it
   is. Once web has pinned 35, don't take either app back to before PR 250, which
   raised the limit. Waiting for open sessions to close doesn't make that safe: both
   apps check a session's whole length even after it closes. A buyer who left a
-  35-minute session unpaid couldn't start again, however long ago they left it. If
-  an app has to go back that far anyway, pause new team sales first (below) and tell
-  Piston.
+  35-minute session unpaid couldn't start again, however long ago they left it. Paid
+  sessions are still delivered: `verifyTeamPurchase` in `team-fulfillment.ts` never
+  looks at the length.
+- **If an app has to go back that far anyway,** first pause new team sales, as in
+  "Pause new team sales first" under "Paid team delivery and production team writes".
+  That doesn't help buyers who already have an unpaid attempt, so also list every
+  attempt still `pay_opening` or `pay_open` before rolling back. Piston uses the
+  list to get those buyers unstuck afterwards.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.

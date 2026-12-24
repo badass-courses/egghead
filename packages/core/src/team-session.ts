@@ -6,10 +6,9 @@ import { proInterval, teamCheckoutMetadata } from "./membership-offer";
 import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
 import { checkedTeamQuote, teamOrderKey } from "./team-offer";
 
-// What web pins: one minute for Builder checks and the Stripe round trip.
-// Raise it to CHECKOUT_SESSION_SECONDS only once a builder that allows it is live.
-export const TEAM_CHECKOUT_TTL_SECONDS = MIN_STRIPE_SESSION_SECONDS + 60;
-// The most either app accepts. 15 seconds cover web's clock running ahead.
+// The most either app accepts. Web pins CHECKOUT_SESSION_SECONDS, and 15 more
+// cover its clock running ahead. Never lower this: both apps check the length of
+// an old session too, so a buyer who left a longer one unpaid could not start again.
 export const MAX_TEAM_CHECKOUT_TTL_SECONDS = CHECKOUT_SESSION_SECONDS + 15;
 
 type Operation = TeamCheckoutRequest | TeamExpiryRequest;

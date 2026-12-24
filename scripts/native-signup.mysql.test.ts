@@ -2296,7 +2296,7 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.ok(start.kind === "create");
   const afterPreflight = new Date(NOW.getTime() + 120000);
   const first = await pinTeamExpiry(writer, start.attempt, undefined, () => afterPreflight);
-  assert.equal(first, afterPreflight.getTime() / 1000 + 1860);
+  assert.equal(first, afterPreflight.getTime() / 1000 + 35 * 60);
   const retry = await b.signed(team(), afterPreflight);
   assert.ok(retry.kind === "recover");
   assert.equal(
