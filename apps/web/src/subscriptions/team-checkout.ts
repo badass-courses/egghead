@@ -165,8 +165,10 @@ export async function openTeamCheckout(input: {
     try {
       const result = await releaseUnpinnedAttempt(db, decision.attempt);
       if (result === "released") console.warn(TEAM_ATTEMPT_RELEASED, { reason });
-      // Past the pin is the normal answer; anything else may leave the buyer blocked.
-      else if (result !== "pinned") console.warn(TEAM_ATTEMPT_KEPT, { reason, kept: result });
+      // Past the pin, or another tab released it first: normal. Anything else
+      // may leave the buyer blocked.
+      else if (result !== "pinned" && result !== "already-released")
+        console.warn(TEAM_ATTEMPT_KEPT, { reason, kept: result });
     } catch (error) {
       console.warn(TEAM_ATTEMPT_RELEASE_FAILED, { reason, error: safeErrorSummary(error) });
     }

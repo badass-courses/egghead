@@ -283,11 +283,17 @@ export async function pinTeamExpiry(
  * - `released`: done;
  * - `pinned`: the attempt reached the pin, or a session, so it may have reached
  *   Stripe. The normal answer after a late refusal or on the resume path;
+ * - `already-released`: another request on the same order released it first;
  * - `not-current`: the row is now another attempt, or no longer opening;
  * - `mirror-mismatch`: the personal organization no longer holds this
  *   attempt's mirror, so the buyer may stay blocked and needs a look.
  */
-export type ReleaseResult = "released" | "pinned" | "not-current" | "mirror-mismatch";
+export type ReleaseResult =
+  | "released"
+  | "pinned"
+  | "already-released"
+  | "not-current"
+  | "mirror-mismatch";
 
 /**
  * Give back an attempt that a refusal stopped before it could reach Stripe.
@@ -321,6 +327,9 @@ export async function releaseUnpinnedAttempt(
         (row.state === "pay_opening" && (row.sessionId !== null || row.sessionExpiresAt !== null))
       )
         return "pinned";
+      // A release leaves no session and no pinned expiry; a recorded expiry keeps its session.
+      if (row.state === "pay_expired" && row.sessionId === null && row.sessionExpiresAt === null)
+        return "already-released";
       if (row.state !== "pay_opening") return "not-current";
       const writeMirror =
         userId === null ? null : await lockOrganization(tx, userId, attempt.pin.id);

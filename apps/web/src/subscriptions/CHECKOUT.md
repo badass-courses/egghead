@@ -774,9 +774,24 @@ token and session.
 | A list with more pages, a list or read that fails, a session for another reservation, a token that changed meanwhile   | Kept, support                                                                                                                                                                                      |
 | A team mirror, an older reservation shape, anything unrecognised                                                       | Left alone; team checkout decides as before                                                                                                                                                        |
 
-Web logs `[team] Cleared an old individual checkout reservation` or `[team] Kept
-an old individual checkout reservation` with only the outcome or reason. A kept
-reservation needs support to check that payment in Stripe.
+The settle step runs before the team refusals are checked. So a buyer whose
+open individual session was just closed can still be refused, for example at
+other billing, and has lost that session. They start the individual checkout
+again if they want it.
+
+Web logs `[team] Cleared an old individual checkout reservation` with the
+outcome. `[team] Kept an old individual checkout reservation` carries `reason`
+and a reference that names no one: `reference` (the session's support
+reference, as on `checkout-opened`) when there is a session, otherwise
+`reservationFingerprint` (as individual checkout's own failure log). The reason
+says who acts:
+
+- `plan-running`: a running or just-paid plan. Normal; the buyer is a member.
+- `unpaid-invoice`: Stripe can still take a payment. Support chases it.
+- `not-this-reservation` or `unknown-state`: a bug. Tell the engineers.
+- `unreadable-history` (more than one page of sessions, or two for one token),
+  `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
+  `database-error` for whichever step failed. A retry may settle it.
 
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
@@ -794,7 +809,8 @@ the organization's pending reservation. The buyer can then start again with
 any seats, at any time; a guest needs a new link. Web logs `[team] Released a
 checkout attempt that never reached Stripe` with only the refusal reason. A
 pinned attempt is never released: its create may have reached Stripe. That
-decline is silent. Any other decline logs `[team] Kept a refused checkout
+decline is silent, as is `already-released` (another tab on the same order
+released it first). Any other decline logs `[team] Kept a refused checkout
 attempt` with the refusal reason and `kept`: `not-current` (the row is now
 another attempt) or `mirror-mismatch` (the organization no longer holds this
 attempt's mirror). Look at that buyer: they may still be blocked.
