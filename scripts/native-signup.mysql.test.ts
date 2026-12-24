@@ -1170,7 +1170,8 @@ void test("two clicks on a session about to close: one replacement is recorded, 
   clock.mock.mockImplementation(() => start + 33 * 60_000);
   const later = new Date(NOW.getTime() + 33 * 60_000);
   const slow = click(stripe, later)(issued(await issue(id, later)));
-  await closing;
+  // If it never closes the session, go on and fail below instead of hanging.
+  await Promise.race([closing, slow]);
   const soon = new Date(later.getTime() + 60_000);
   const quick = await click(
     stripe,
