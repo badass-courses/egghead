@@ -45,16 +45,14 @@ const teamStart = {
 	expiresAt: z.int().positive(),
 	sessionId: sessionId.optional(),
 }
-/** Stripe keeps a Checkout session open for at most 24 hours. There is no lower
- * bound here but the past: Stripe wants 30 minutes on a new session, but it
- * answers a replay under the same idempotency key with the session it already
- * made, however little time is left. A floor here would refuse that replay.
+/** Only the past is refused here. Stripe enforces its own 30 minutes to 24 hours
+ * on a new session, and a second copy of either limit would refuse a real buyer:
+ * - 24 hours: web asks for exactly that on a discounted checkout, by its own
+ *   clock, so a builder a second behind would see too much.
+ * - 30 minutes: Stripe answers a replay under the same idempotency key with the
+ *   session it already made, however little time is left.
  */
-const MAX_SESSION_SECONDS = 24 * 60 * 60
-const signupExpiresAt = z.int().refine((expiresAt) => {
-	const left = expiresAt - Date.now() / 1000
-	return left > 0 && left <= MAX_SESSION_SECONDS
-})
+const signupExpiresAt = z.int().refine((expiresAt) => expiresAt > Date.now() / 1000)
 const payment = z.discriminatedUnion('action', [
 	z.strictObject({ action: z.literal('team-checkout'), ...order, ...teamStart }),
 	z.strictObject({

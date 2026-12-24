@@ -544,7 +544,8 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 it('native signup checkout: a full-price session closes at the expiry web reserved', async () => {
 	const f = signupFixture()
 	const now = Math.floor(Date.now() / 1000)
-	vi.spyOn(Date, 'now').mockReturnValue(now * 1000 + 500)
+	// A whole second, so `now` is the exact edge. afterEach restores the clock.
+	vi.spyOn(Date, 'now').mockReturnValue(now * 1000)
 	const expiresAt = now + 1860
 	f.open.mockResolvedValue({ ...f.signupSession, expires_at: expiresAt })
 	for (let i = 0; i < 2; i++) expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(200)
@@ -554,30 +555,30 @@ it('native signup checkout: a full-price session closes at the expiry web reserv
 		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
 	])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
-	// The past and anything over Stripe's 24 hours never reach Stripe, discounted or not.
+	// A malformed or past expiry never reaches Stripe, discounted or not.
 	const env = { ...signupLive, EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1' }
 	const discount = { selection: 'sale', key: '0'.repeat(64) }
 	// Well formed: only the bad expiry below can earn it a 400.
 	expect((await f.send({ ...signup, discount, expiresAt }, env)).status).toBe(503)
 	f.provider.mockClear()
-	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null, now - 60, now, now + 86_401]) {
+	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null, now - 60, now]) {
 		expect((await f.send({ ...signup, expiresAt: bad }, signupLive)).status).toBe(400)
 		expect((await f.send({ ...signup, discount, expiresAt: bad }, env)).status).toBe(400)
 	}
 	expect(f.provider).not.toHaveBeenCalled()
 	expect(f.open).toHaveBeenCalledTimes(2)
-	// The full 24 hours is allowed. So is under 30 minutes: Stripe decides, since
-	// it still answers a replay of a session it already made.
-	for (const good of [now + 86_400, now + 1799, now + 1]) {
+	// Stripe judges its own limits: it still answers a replay with under 30 minutes
+	// left, and 24 hours by web's clock can be a little more by this one.
+	for (const good of [now + 1, now + 1799, now + 86_400, now + 86_402]) {
 		f.open.mockResolvedValue({ ...f.signupSession, expires_at: good })
 		expect((await f.send({ ...signup, expiresAt: good }, signupLive)).status).toBe(200)
 		expect(f.open.mock.lastCall?.[0]).toMatchObject({ expires_at: good })
 	}
-	expect(f.open).toHaveBeenCalledTimes(5)
+	expect(f.open).toHaveBeenCalledTimes(6)
 	// A session that would close at any other time is refused, never handed out.
 	f.open.mockResolvedValue({ ...f.signupSession, expires_at: now + 86_400 })
 	expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(503)
-	expect(f.open).toHaveBeenCalledTimes(6)
+	expect(f.open).toHaveBeenCalledTimes(7)
 })
 
 it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
@@ -983,7 +984,10 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const terms = resolveDiscount(row.selection, 'annual', signup.country, env)
 	if (!terms) throw new Error('Missing discount')
 	const discount = { selection: row.selection, key: discountKey(terms) }
-	const request = { ...signup, discount, expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+	// Exactly what live web asks for: 24 hours by its clock, here 2 seconds ahead.
+	const webNow = Date.now()
+	vi.spyOn(Date, 'now').mockReturnValue(webNow - 2000)
+	const request = { ...signup, discount, expiresAt: Math.floor(webNow / 1000) + 86_400 }
 	expect((await f.send(request, signupLive)).status).toBe(503)
 	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
 	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
@@ -1018,6 +1022,10 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect(f.open.mock.calls[2]?.[0]).toStrictEqual({
 		...f.params, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
 	})
+	// One that would close at another time is refused here too.
+	f.open.mockResolvedValue({ ...session, expires_at: request.expiresAt - 1 })
+	expect((await f.send(request, env)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(4)
 })
 
 it.each([false, true])('accepts individual checkout with returnTo present=%s on both configured origins', async (withReturn) => {
