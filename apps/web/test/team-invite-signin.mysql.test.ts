@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { closeEggheadDatabase } from "../src/db/adapter";
+import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
 import type { SignupRoute } from "../src/signup/signup-route";
@@ -22,12 +23,23 @@ import {
   type BoundTeamInvite,
 } from "../src/subscriptions/team-invite-link";
 
-vi.mock("../src/db/auth-database", () => ({
-  getAuthMysqlPool: () => {
-    localOnly();
-    return getEggheadMysqlPool();
-  },
-}));
+// The auth pool, as the app builds it: its own pool with `timezone: "Z"`, so a
+// Date parameter is written as the UTC wall clock the token readers decode.
+vi.mock("../src/db/auth-database", async () => {
+  const { default: mysql } = await import("mysql2/promise");
+  const { mysqlConnectionOptionsFromUrl } = await import("../src/db/local-docker");
+  let authPool: ReturnType<typeof mysql.createPool> | undefined;
+  return {
+    getAuthMysqlPool: () => {
+      localOnly();
+      authPool ??= mysql.createPool({
+        ...mysqlConnectionOptionsFromUrl(z.string().parse(process.env["SUBSCRIPTION_MYSQL_URL"])),
+        timezone: "Z",
+      });
+      return authPool;
+    },
+  };
+});
 vi.mock("../src/subscriptions/write-policy", async (original) => ({
   ...(await original<object>()),
   assertTeamWritesAllowed: () => localOnly(),
@@ -50,11 +62,13 @@ beforeAll(async () => {
   );
 });
 afterAll(async () => {
+  await getAuthMysqlPool().end();
   await closeEggheadDatabase();
   vi.unstubAllEnvs();
 });
 
 const pool = () => getEggheadMysqlPool();
+const auth = () => getAuthMysqlPool();
 const RUN = `inv${Date.now().toString(36)}`;
 let sequence = 0;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));
@@ -141,7 +155,7 @@ describe("invitee link binding", () => {
   it("opens only for the exact secret, subscription and address, once", async () => {
     const t = await team(3);
     const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
-    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const now = new Date();
     // Another address or another team finds no row and leaves the real one intact.
     expect(
@@ -173,14 +187,14 @@ describe("invitee link binding", () => {
   it("refuses an expired link and a row whose token names another team, burning both", async () => {
     const t = await team(3);
     const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
-    const stale = await issueTeamInviteLink(pool(), {
+    const stale = await issueTeamInviteLink(auth(), {
       ...invite,
       now: new Date(Date.now() - 25 * 3600 * 1000),
     });
     expect(await ConsumedTeamInviteLink.consume(stale, invite, new Date())).toBeNull();
     const forged = "forged-secret-value";
     const identifier = teamInviteLinkIdentifier(forged, invite);
-    await pool().execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+    await auth().execute(AUTH_QUERY_FINGERPRINTS.createToken, [
       identifier,
       "subscription-other",
       new Date(Date.now() + 3600 * 1000),
@@ -206,7 +220,7 @@ describe("invitee seat claim", () => {
     expect(
       await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId = ?", [result.userId]),
     ).not.toEqual([]);
-    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
     assert.ok(consumed);
     const minted = await ConsumedTeamInviteLink.mint(consumed, result.userId, new Date());
@@ -232,7 +246,7 @@ describe("invitee seat claim", () => {
       userId: existing,
     });
     expect(await usersWith(t.email)).toEqual([existing]);
-    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
     assert.ok(consumed);
     expect((await ConsumedTeamInviteLink.mint(consumed, existing, new Date()))?.email).toBe(
@@ -263,7 +277,7 @@ describe("invitee seat claim", () => {
   it("never mints for an account whose address is not the invite's", async () => {
     const t = await team(3);
     const invite = { subscriptionId: t.subscriptionId, email: t.email };
-    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
     assert.ok(consumed);
     expect(await ConsumedTeamInviteLink.mint(consumed, t.ownerId, new Date())).toBeNull();
@@ -341,7 +355,7 @@ describe("invitee claim after the mail went out (Opus B1)", () => {
     async (_, edit, answer) => {
       const t = await team(3);
       const invite = { subscriptionId: t.subscriptionId, email: t.email };
-      const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+      const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
       await editTeamState(
         t.subscriptionId,
         edit === "canceled"
@@ -418,14 +432,14 @@ describe("invitee send window", () => {
     const email = `window-${RUN}@example.invalid`;
     const now = new Date();
     const results = await Promise.all([
-      reserveTeamInviteSend(pool(), email, now),
-      reserveTeamInviteSend(pool(), email, now),
+      reserveTeamInviteSend(auth(), email, now),
+      reserveTeamInviteSend(auth(), email, now),
     ]);
     expect(results.filter(Boolean)).toHaveLength(1);
-    expect(await reserveTeamInviteSend(pool(), email, now)).toBe(false);
-    expect(await reserveTeamInviteSend(pool(), `other-${email}`, now)).toBe(true);
+    expect(await reserveTeamInviteSend(auth(), email, now)).toBe(false);
+    expect(await reserveTeamInviteSend(auth(), `other-${email}`, now)).toBe(true);
     const later = new Date(now.getTime() + 5 * 60 * 1000 + 1000);
-    expect(await reserveTeamInviteSend(pool(), email, later)).toBe(true);
+    expect(await reserveTeamInviteSend(auth(), email, later)).toBe(true);
     // The marker names no address.
     const marks = await rows(
       "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%'",
@@ -439,11 +453,11 @@ describe("invitee send window", () => {
   it("a request that read an expired window can't delete the fresh one another just wrote", async () => {
     const email = `renew-${RUN}@example.invalid`;
     const start = new Date();
-    expect(await reserveTeamInviteSend(pool(), email, start)).toBe(true);
+    expect(await reserveTeamInviteSend(auth(), email, start)).toBe(true);
     const later = new Date(start.getTime() + 5 * 60 * 1000 + 1000);
     const read = gate();
     const held = gate();
-    const base = pool();
+    const base = auth();
     const real = base.execute.bind(base);
     let paused = false;
     const gated = new Proxy(base, {
@@ -467,11 +481,11 @@ describe("invitee send window", () => {
     });
     const late = reserveTeamInviteSend(gated, email, later);
     await read.promise;
-    expect(await reserveTeamInviteSend(pool(), email, later)).toBe(true);
+    expect(await reserveTeamInviteSend(auth(), email, later)).toBe(true);
     held.open();
     expect(await late).toBe(false);
     // A's renewed window still holds.
-    expect(await reserveTeamInviteSend(pool(), email, new Date(later.getTime() + 1000))).toBe(
+    expect(await reserveTeamInviteSend(auth(), email, new Date(later.getTime() + 1000))).toBe(
       false,
     );
   });
@@ -479,10 +493,10 @@ describe("invitee send window", () => {
   it("an expired window renews exactly once when many requests race", async () => {
     const email = `race-${RUN}@example.invalid`;
     const start = new Date();
-    expect(await reserveTeamInviteSend(pool(), email, start)).toBe(true);
+    expect(await reserveTeamInviteSend(auth(), email, start)).toBe(true);
     const later = new Date(start.getTime() + 5 * 60 * 1000 + 1000);
     const results = await Promise.all(
-      Array.from({ length: 8 }, () => reserveTeamInviteSend(pool(), email, later)),
+      Array.from({ length: 8 }, () => reserveTeamInviteSend(auth(), email, later)),
     );
     expect(results.filter(Boolean)).toHaveLength(1);
   });

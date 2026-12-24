@@ -96,9 +96,11 @@ describe("separate auth database capability", () => {
       ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
     });
     expect(driver.execute).toHaveBeenCalledOnce();
-    // Canary-unset beta retains its existing connection setup byte-for-byte.
+    // Canary-unset beta keeps its connection setup, but its Date parameters
+    // are written as UTC like the canary's: the token readers decode UTC.
     expect(driver.pool.pool.on).not.toHaveBeenCalled();
-    expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("timezone");
+    expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
+    expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("queueLimit");
   });
 
   it("initializes canary SQL connections to UTC and closes failed setup without exposing causes", async () => {
