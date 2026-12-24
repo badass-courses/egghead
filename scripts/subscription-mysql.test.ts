@@ -1886,6 +1886,121 @@ await test("durable trial/paid alarm claims survive duplicate sessions and later
   }
 });
 
+await test("a held checkout's receipt is written with its alarm, and only its own billing events go quiet", async () => {
+  const { checkoutReceiptId, hasCheckoutReceipt, reportCheckoutFailure } =
+    await import("../apps/web/src/subscriptions/checkout-receipts");
+  const { defaultSubscriptionBillingDeps, handleSubscriptionBillingEvent } =
+    await import("../apps/web/src/inngest/subscription-billing");
+  const { BILLING_SIGNAL_EVENT } = await import("../apps/web/src/subscriptions/webhook-contract");
+  // Neither has a row: one parked, one whose delivery was missed (or paid on an
+  // expired session), which nothing parked.
+  const held = await seed({
+    seats: 1,
+    assigned: [],
+    insertSubscription: false,
+    kind: "individual",
+  });
+  const missed = await seed({
+    seats: 1,
+    assigned: [],
+    insertSubscription: false,
+    kind: "individual",
+  });
+  const parked = {
+    ...completedCheckout,
+    id: `evt-held-${RUN}`,
+    data: {
+      object: {
+        ...completedCheckout.data.object,
+        id: `cs-held-${RUN}`,
+        customer: customerFor(held.stripeSubscriptionId),
+        subscription: held.stripeSubscriptionId,
+      },
+    },
+  };
+  const alarms = mock.method(console, "error", () => {});
+  const info = mock.method(console, "info", () => {});
+  try {
+    await reportCheckoutFailure(
+      parked,
+      "signup-park-overlap",
+      undefined,
+      held.stripeSubscriptionId,
+    );
+    // A redelivered park claims nothing new and alarms once.
+    await reportCheckoutFailure(
+      parked,
+      "signup-park-overlap",
+      undefined,
+      held.stripeSubscriptionId,
+    );
+    assert.deepEqual(
+      [
+        await hasCheckoutReceipt("access-alarm", parked.data.object.id),
+        await hasCheckoutReceipt("held", held.stripeSubscriptionId),
+        await hasCheckoutReceipt("held", missed.stripeSubscriptionId),
+      ],
+      [true, true, false],
+    );
+    const [count] = await rows(
+      "SELECT COUNT(*) AS n FROM egghead_MerchantEvents WHERE identifier IN (?, ?)",
+      [
+        checkoutReceiptId("held", held.stripeSubscriptionId),
+        checkoutReceiptId("access-alarm", parked.data.object.id),
+      ],
+    );
+    assert.equal(Number(count?.["n"]), 2);
+    assert.equal(
+      alarms.mock.calls.filter((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ).length,
+      1,
+      "the park alert stays loud, once",
+    );
+    const paid = (seeded: Seeded) =>
+      handleSubscriptionBillingEvent(
+        {
+          name: BILLING_SIGNAL_EVENT,
+          data: {
+            stripeEvent: {
+              id: `evt-paid-${seeded.stripeSubscriptionId}`,
+              created: 100,
+              data: { object: { id: seeded.stripeSubscriptionId } },
+            },
+            routing: {
+              stamp: {
+                eventId: `evt-paid-${seeded.stripeSubscriptionId}`,
+                owner: "cb",
+                basis: "customer_timeline",
+                markerGeneration: 1,
+                decidedAt: 1,
+              },
+              eventCreated: 100,
+              stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
+            },
+            signal: { type: "invoice.paid" },
+          },
+        },
+        run,
+        {
+          ...defaultSubscriptionBillingDeps,
+          writesAllowed: () => true,
+          loadSnapshot: async () => ({
+            ...billing(seeded, {
+              event: { id: `evt-paid-${seeded.stripeSubscriptionId}`, createdAt: 100 },
+            }),
+            checkoutCreatedAt: Math.floor(Date.now() / 1000),
+          }),
+        },
+      );
+    assert.deepEqual(await paid(held), { status: "skipped", reason: "held-checkout" });
+    await assert.rejects(paid(missed), { name: "SubscriptionNotReadyError" });
+  } finally {
+    alarms.mock.restore();
+    info.mock.restore();
+  }
+});
+
 async function exerciseHeldRevocation(status: "canceled" | "unpaid") {
   await test(`an identity hold still revokes an existing ${status} subscription`, async () => {
     const { claimCheckoutReceipt } =

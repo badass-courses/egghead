@@ -98,6 +98,11 @@ export type SubscriptionBillingDeps = {
     stripeCustomerId: string | null;
     disputedSubscriptionId: string;
   }) => Promise<{ disputeId: string } & DisputeCancelPlan>;
+  /**
+   * Whether the checkout function held this paid subscription with no row
+   * (its `held` receipt, written with the park's alarm). Omitted: never held.
+   */
+  checkoutHeld?: (stripeSubscriptionId: string) => Promise<boolean>;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -141,6 +146,7 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     return getSubscriptionStore().reconcile(snapshot, ownership);
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
+  checkoutHeld: (stripeSubscriptionId) => hasCheckoutReceipt("held", stripeSubscriptionId),
   cancelDisputedSubscription: (stripeSubscriptionId) => {
     const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
@@ -400,6 +406,9 @@ export async function loadSnapshotStep(
  * own throws (and retries); not-owner and bad data are acknowledged. With
  * `stillOwned`, the step reads ownership first, inside its own body, so every
  * Inngest retry of the step reads it again; not owned returns `handed-back`.
+ * With `held`, a missing row that would retry is first checked against the
+ * checkout's hold, on every attempt, since the event can arrive before the
+ * park: a held one returns `held` instead of throwing.
  */
 export async function reconcileStep(
   run: StepRun,
@@ -408,14 +417,17 @@ export async function reconcileStep(
   detail: Detail,
   notReady: "retry" | "acknowledge" = "retry",
   stillOwned?: () => Promise<boolean>,
+  held?: () => Promise<boolean>,
 ) {
   const outcome = reconciledSchema.parse(
     await run(name, async () => {
       if (stillOwned && !(await stillOwned()))
         return { ok: true as const, value: { status: "handed-back" } };
       const result = await captureDataError(reconcile);
-      if (result.ok && result.value.status === "not-ready" && notReady === "retry")
+      if (result.ok && result.value.status === "not-ready" && notReady === "retry") {
+        if (held && (await held())) return { ok: true as const, value: { status: "held" } };
         throw new SubscriptionNotReadyError();
+      }
       return result;
     }),
   );
@@ -636,6 +648,7 @@ export async function handleSubscriptionBillingEvent(
   // individuals) carry a validated checkout time before their row exists.
   // Only the absence of that clock permits the separate handover wait.
   const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
+  const checkoutHeld = deps.checkoutHeld;
   const unpaid = neverPaid(snapshot.status, signal ? (event.data.signal?.type ?? "") : undefined);
   // A checkout event retries for its row at any age, so a payment late in a
   // long session still finds it (Yolk, PR 236). Inngest's retries bound it, and
@@ -651,7 +664,18 @@ export async function handleSubscriptionBillingEvent(
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
     canRaceCheckout && nativeCheckout && !unpaid ? "retry" : "acknowledge",
+    undefined,
+    checkoutHeld ? () => checkoutHeld(snapshot.stripeSubscriptionId) : undefined,
   );
+  // A held signup (parked, or otherwise held by the checkout function) has paid
+  // and has no row on purpose; its park already alerted. Its own events say so
+  // in a receipt instead of exhausting retries. Only the retry path checks, so a
+  // refund still alerts unmatched-billing-signal, and a payment on an expired
+  // session or a missed delivery, which leave no held receipt, still alert.
+  if (reconciled.status === "held") {
+    reportSubscriptionReceipt("held-checkout", { ...detail, signal: event.data.signal?.type });
+    return { status: "skipped", reason: "held-checkout" } as const;
+  }
   if (reconciled.status === "not-ready") {
     // No row is due before a payment, and a payment sends its own events.
     if (unpaid) {

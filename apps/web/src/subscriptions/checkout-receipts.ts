@@ -15,18 +15,22 @@ export type CheckoutReceiptKind =
   | "access-alarm"
   | "announcement"
   | "activation"
-  | "identity-collision";
+  | "identity-collision"
+  | "held";
 export const checkoutReceiptId = (kind: CheckoutReceiptKind, key: string) =>
   `cb_checkout_${createHash("sha256").update(`${kind}:${key}`).digest("hex")}`;
 
 /** Redacted, app-owned audit receipts, not copies of foreign Stripe events.
  * The merchant-account lock serializes claims across pooled connections/hosts.
+ * `also` is a companion receipt written in the same transaction, if absent, so
+ * the two never exist apart.
  */
 export async function claimCheckoutReceipt(
   kind: CheckoutReceiptKind,
   key: string,
   reason: string,
   db = getMembershipDatabase(),
+  also?: { kind: "held"; key: string },
 ) {
   return db.transaction(async (tx) => {
     const [account] = await tx
@@ -46,6 +50,25 @@ export async function claimCheckoutReceipt(
         "incomplete-subscription-row",
         "Stripe receipt account is missing",
       );
+    if (also) {
+      const companion = checkoutReceiptId(also.kind, also.key);
+      const [present] = await tx
+        .select({ id: merchantEvents.id })
+        .from(merchantEvents)
+        .where(eq(merchantEvents.id, companion));
+      if (!present)
+        await tx.insert(merchantEvents).values({
+          id: companion,
+          identifier: companion,
+          merchantAccountId: account.id,
+          payload: {
+            type: "egghead/subscription-receipt",
+            kind: also.kind,
+            suffix: checkoutSupportReference(also.key),
+            reason,
+          },
+        });
+    }
     const id = checkoutReceiptId(kind, key);
     const [existing] = await tx
       .select({ payload: merchantEvents.payload })
@@ -100,13 +123,19 @@ export async function hasCheckoutReceipt(
     .limit(1);
   return Boolean(row);
 }
-/** The durable receipt is the authoritative alarm; console is its projection. */
+/** The durable receipt is the authoritative alarm; console is its projection.
+ * `heldSubscriptionId` names a paid checkout held with no row: its `held`
+ * receipt is written with the alarm, and billing then acknowledges that
+ * subscription's own events quietly instead of exhausting retries.
+ */
 export async function reportCheckoutFailure(
   event: unknown,
   reason: string,
   claim = claimCheckoutReceipt,
+  heldSubscriptionId?: string,
 ) {
   const sessionId = checkoutFailureSession(event);
-  if (sessionId && (await claim("access-alarm", sessionId, reason)))
+  const held = heldSubscriptionId ? { kind: "held" as const, key: heldSubscriptionId } : undefined;
+  if (sessionId && (await claim("access-alarm", sessionId, reason, undefined, held)))
     reportPaidCheckoutWithoutAccess(event, reason);
 }

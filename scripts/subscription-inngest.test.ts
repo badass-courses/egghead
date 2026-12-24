@@ -34,7 +34,11 @@ import {
 } from "../apps/web/src/subscriptions/webhook-contract";
 
 import { reportCheckoutFailure } from "../apps/web/src/subscriptions/checkout-receipts";
-import { FixedMessageError } from "../apps/web/src/subscriptions/alerts";
+import {
+  FixedMessageError,
+  SUBSCRIPTION_DATA_ERROR_CODES,
+  SubscriptionDataError,
+} from "../apps/web/src/subscriptions/alerts";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const UPDATED = "stripe/customer-subscription-updated";
@@ -208,7 +212,6 @@ await test("a multi-item subscription is acknowledged with an alert instead of r
 });
 
 await test("store data errors are acknowledged; only an owned missing row retries", async () => {
-  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
   const corrupt = harness({
     reconcile: async () => {
       throw new SubscriptionDataError("unsupported-stripe-shape", "synthetic");
@@ -811,7 +814,6 @@ await test("a cancellation before checkout commits its row wins over the first S
 });
 
 await test("trial and paid checkout skips alarm once per session, including identity collisions", async () => {
-  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
   const fixture = checkoutHarness({});
   fixture.deps.createRows = async () => {
     throw new SubscriptionDataError("subscription-identity-collision", "fixture collision");
@@ -864,8 +866,90 @@ await test("completed checkout with null subscription acknowledges before reads 
   }
 });
 
+// Every hold the checkout function records leaves the same two receipts, in
+// one claim: the session's access alarm and the subscription's held receipt.
+// The park alert itself stays loud.
+await mapInOrder(
+  [
+    ...SUBSCRIPTION_DATA_ERROR_CODES.filter((code) => code !== "not-egghead").map((code) => ({
+      code,
+      at: "fulfilment" as const,
+    })),
+    { code: "unsupported-stripe-shape" as const, at: "billing read" as const },
+  ],
+  ({ code, at }) =>
+    test(`a checkout held at ${at} (${code}) claims its alarm and its held receipt together, and alerts`, async () => {
+      const fixture = checkoutHarness({});
+      const claimed: unknown[] = [];
+      fixture.deps.reportFailure = (event, reason, _claim, held) =>
+        reportCheckoutFailure(
+          event,
+          reason,
+          async (kind, key, _reason, _db, also) => {
+            claimed.push({ kind, key, also });
+            return true;
+          },
+          held,
+        );
+      const fail = async () => {
+        throw new SubscriptionDataError(code, "hold fixture");
+      };
+      if (at === "fulfilment") fixture.deps.createRows = fail;
+      else fixture.deps.loadSnapshot = fail;
+      const alerts = mock.method(console, "error", () => {});
+      try {
+        assert.deepEqual(
+          await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps),
+          { status: "skipped", reason: code },
+        );
+        assert.deepEqual(claimed, [
+          {
+            kind: "access-alarm",
+            key: "cs_synthetic",
+            also: { kind: "held", key: "sub_synthetic" },
+          },
+        ]);
+        assert.ok(
+          alerts.mock.calls.some((call) =>
+            String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+          ),
+        );
+      } finally {
+        alerts.mock.restore();
+      }
+    }),
+);
+
+await test("a checkout failure with rows, or with no subscription, writes no held receipt", async () => {
+  const fixture = checkoutHarness({});
+  const claimed: unknown[] = [];
+  fixture.deps.reportFailure = (event, reason, _claim, held) =>
+    reportCheckoutFailure(
+      event,
+      reason,
+      async (kind, key, _reason, _db, also) => {
+        claimed.push({ kind, key, also });
+        return true;
+      },
+      held,
+    );
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    await handleCheckoutSessionCompleted(
+      {
+        ...completedCheckout,
+        data: { object: { ...completedCheckout.data.object, subscription: null } },
+      },
+      fixture.run,
+      fixture.deps,
+    );
+  } finally {
+    alerts.mock.restore();
+  }
+  assert.deepEqual(claimed, [{ kind: "access-alarm", key: "cs_synthetic", also: undefined }]);
+});
+
 await test("checkout tenant refusal happens before merchant, organization, subscription and announcement writes", async () => {
-  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
   const fixture = checkoutHarness({});
   fixture.deps.loadSnapshot = async () => {
     throw new SubscriptionDataError("not-egghead", "tenant fixture");
@@ -911,7 +995,6 @@ await test("checkout completion: blocked or Rails-owned creates no rows and a ne
   assert.equal(rails.claims.size, 0);
   assert.deepEqual([rails.created, rails.announced], [[], []]);
   // Reconcile skips undecodable data or finds another owner: rows exist, no announcement.
-  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
   const skipped = checkoutHarness({
     reconcile: async () => {
       throw new SubscriptionDataError("unsupported-stripe-shape", "synthetic");
@@ -1596,10 +1679,11 @@ async function untilRetriesRunOut(
 const exhausted = (signal: string) =>
   `[egghead-subscriptions] alert=not-ready-retries-exhausted {"function":"${signal}","stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic","error":"SubscriptionNotReadyError"}`;
 
-// A held signup (parked at fulfilment) has paid and has no row on purpose.
-// Each of its normal Stripe events retries, runs out and alerts once, naming
-// the subscription. CHECKOUT.md "What a held signup raises" lists them.
-await test("a held signup's own events each alert not-ready-retries-exhausted once, naming the subscription", async () => {
+// A paid checkout with no row and no held receipt: a payment on an expired
+// session (nothing parks) or a missed delivery (paid, no seat, not parked).
+// Each of its Stripe events retries, runs out and alerts once, naming the
+// subscription, because someone paid and needs help.
+await test("a paid checkout with no row and no hold (expired session, missed delivery) alerts not-ready-retries-exhausted for each event", async () => {
   const lines: string[] = [];
   await mapInOrder(
     ["customer.subscription.created", "invoice.paid", "invoice.payment_succeeded", undefined],
@@ -1620,7 +1704,7 @@ await test("a held signup's own events each alert not-ready-retries-exhausted on
   ]);
 });
 
-await test("a held signup's cancel soon after payment retries, then alerts not-ready-retries-exhausted naming it", async () => {
+await test("the cancel of a paid checkout with no row and no hold retries, then alerts not-ready-retries-exhausted naming it", async () => {
   const h = guestIndividualHarness("canceled", minute(10));
   const event = billingEvent("deleted");
   const run = await untilRetriesRunOut(event, h);
@@ -1629,6 +1713,136 @@ await test("a held signup's cancel soon after payment retries, then alerts not-r
     run.lines.filter((line) => line.includes("alert=")),
     [exhausted(SUBSCRIPTION_DELETED_EVENT)],
   );
+});
+
+// A held signup: the checkout function parked it (any hold code) and wrote its
+// held receipt with the park's alarm. Its own events then say so in a receipt
+// and never exhaust retries; the park alert is the one alarm.
+const heldReceipt = (signal: string) =>
+  `[egghead-subscriptions] receipt=held-checkout {"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"${signal ? `,"signal":"${signal}"` : ""}}`;
+function heldHarness(status: SubscriptionSnapshot["status"], nowMs: number, heldAfter = 0) {
+  const h = guestIndividualHarness(status, nowMs);
+  const asked: string[] = [];
+  h.deps.checkoutHeld = async (stripeSubscriptionId) => {
+    asked.push(stripeSubscriptionId);
+    return asked.length > heldAfter;
+  };
+  return { ...h, asked };
+}
+const settle = (promise: Promise<unknown>) =>
+  promise.then(
+    (value) => ({ settled: value }),
+    (error: unknown) => ({ thrown: error instanceof Error ? error.name : "unknown" }),
+  );
+
+await test("a held signup's own events and its cancel are acknowledged with a receipt, never an alert", async () => {
+  const seen: unknown[] = [];
+  const lines: string[] = [];
+  await mapInOrder(
+    [
+      { type: "customer.subscription.created", status: "active" },
+      { type: "invoice.paid", status: "active" },
+      { type: "invoice.payment_succeeded", status: "active" },
+      { type: undefined, status: "active" },
+      { type: "deleted", status: "canceled" },
+    ] as const,
+    async ({ type, status }) => {
+      const h = heldHarness(status, minute(2));
+      const run = await capturedErrors(() =>
+        settle(
+          handleSubscriptionBillingEvent(billingEvent(type), h.run, h.deps, undefined, h.wait),
+        ),
+      );
+      seen.push(run.result);
+      assert.deepEqual(h.asked, ["sub_synthetic"]);
+      assert.deepEqual([h.waits, h.checks()], [[], 0]);
+      lines.push(...run.lines);
+    },
+  );
+  assert.deepEqual(
+    seen,
+    Array.from({ length: 5 }, () => ({ settled: { status: "skipped", reason: "held-checkout" } })),
+  );
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [],
+  );
+});
+
+await test("a held signup's receipt line is plain and names the subscription and signal", async () => {
+  const h = heldHarness("active", minute(2));
+  const info: string[] = [];
+  const spy = mock.method(console, "info", (line: unknown) => {
+    info.push(String(line));
+  });
+  try {
+    await handleSubscriptionBillingEvent(
+      billingEvent("invoice.paid"),
+      h.run,
+      h.deps,
+      undefined,
+      h.wait,
+    );
+  } finally {
+    spy.mock.restore();
+  }
+  assert.deepEqual(
+    info.filter((line) => line.includes("held-checkout")),
+    [heldReceipt("invoice.paid")],
+  );
+});
+
+await test("an event that beats the park retries, and goes quiet on the retry after the park", async () => {
+  // The hold check runs inside the retrying step, on every attempt.
+  const h = heldHarness("active", minute(1), 1);
+  const event = billingEvent("invoice.paid");
+  const memo = new Map<string, unknown>();
+  const run: StepRun = async (name, work) => {
+    if (!memo.has(name)) memo.set(name, JSON.parse(JSON.stringify(await work())));
+    return memo.get(name);
+  };
+  const { result, lines } = await capturedErrors(async () => [
+    await settle(handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait)),
+    await settle(handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait)),
+  ]);
+  assert.deepEqual(result, [
+    { thrown: "SubscriptionNotReadyError" },
+    { settled: { status: "skipped", reason: "held-checkout" } },
+  ]);
+  assert.equal(h.asked.length, 2);
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [],
+  );
+});
+
+await test("a held receipt never quiets a row that exists or a never-paid event", async () => {
+  const applied = heldHarness("active", minute(2));
+  applied.deps.reconcile = async () => ({
+    status: "applied",
+    subscriptionId: "local",
+    assignedSeats: 1,
+  });
+  assert.equal(
+    (
+      await handleSubscriptionBillingEvent(
+        updated(100),
+        applied.run,
+        applied.deps,
+        undefined,
+        applied.wait,
+      )
+    ).status,
+    "applied",
+  );
+  const unpaid = heldHarness("incomplete", minute(2));
+  assert.deepEqual(
+    await capturedErrors(() =>
+      handleSubscriptionBillingEvent(updated(100), unpaid.run, unpaid.deps, undefined, unpaid.wait),
+    ).then(({ result }) => result),
+    { status: "skipped", reason: "never-paid-subscription" },
+  );
+  assert.deepEqual([applied.asked, unpaid.asked], [[], []]);
 });
 
 // Inngest memoizes a step that returned, so a retry reuses the first Stripe
@@ -1703,17 +1917,19 @@ await test("a paid event retrying with an old active read leaves a row canceled 
   );
 });
 
-// A refund can't race a checkout, so it never retries: at any age it alerts
-// unmatched-billing-signal at once, naming the subscription.
+// A refund can't race a checkout, so it never retries: at any age, held or
+// not, it alerts unmatched-billing-signal at once, naming the subscription.
 await mapInOrder(
   [
-    { status: "canceled", at: 10 },
-    { status: "active", at: 10 },
-    { status: "canceled", at: 24 * 60 },
+    { status: "canceled", at: 10, held: false },
+    { status: "active", at: 10, held: false },
+    { status: "canceled", at: 24 * 60, held: false },
+    { status: "canceled", at: 10, held: true },
+    { status: "active", at: 24 * 60, held: true },
   ] as const,
-  ({ status, at }) =>
-    test(`a held signup's refund (${status}, minute ${at}) alerts only unmatched-billing-signal, at once`, async () => {
-      const h = guestIndividualHarness(status, minute(at));
+  ({ status, at, held }) =>
+    test(`a ${held ? "held" : "paid, unheld"} checkout's refund (${status}, minute ${at}) alerts only unmatched-billing-signal, at once`, async () => {
+      const h = held ? heldHarness(status, minute(at)) : guestIndividualHarness(status, minute(at));
       const { result, lines } = await capturedErrors(() =>
         handleSubscriptionBillingEvent(
           billingEvent("charge.refunded"),

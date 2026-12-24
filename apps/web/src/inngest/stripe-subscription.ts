@@ -138,9 +138,17 @@ export async function handleCheckoutSessionCompleted(
   run: StepRun,
   deps: CheckoutCompletedDeps,
 ) {
-  const reportFailure = (reason: string) =>
+  // `held` names a paid subscription left with no row: its held receipt is
+  // written with the alarm, in one transaction (CHECKOUT.md "What a held signup
+  // raises").
+  const reportFailure = (reason: string, held?: string) =>
     run("record checkout access hold", async () => {
-      await (deps.reportFailure ?? reportCheckoutFailure)(stripeEventInput, reason);
+      await (deps.reportFailure ?? reportCheckoutFailure)(
+        stripeEventInput,
+        reason,
+        undefined,
+        held,
+      );
       return { reason };
     });
   // The published schema cannot represent subscription-mode null references.
@@ -209,7 +217,8 @@ export async function handleCheckoutSessionCompleted(
     });
   const { snapshot, skipped } = await loadSnapshotStep(run, loadBilling, detail);
   if (!snapshot) {
-    if (skipped.reason !== "not-egghead") await reportFailure(skipped.reason);
+    if (skipped.reason !== "not-egghead")
+      await reportFailure(skipped.reason, stripeCheckoutSession.subscription);
     return skipped;
   }
   // Capture permanent data errors *inside* a durable step. A thrown error
@@ -229,7 +238,7 @@ export async function handleCheckoutSessionCompleted(
         return { recorded: true };
       });
     }
-    await reportFailure(result.code);
+    await reportFailure(result.code, stripeCheckoutSession.subscription);
     reportSubscriptionSkip(result.code, detail);
     return { status: "skipped", reason: result.code } as const;
   }
