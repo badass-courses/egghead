@@ -2458,9 +2458,12 @@ async function exerciseCheckout(
     // the retry, one that threw runs again.
     let lateCancellation: Parameters<typeof reconcileDeliveredBilling>[0] | null = null;
     const cancellationSteps = new Map<string, unknown>();
+    let cancellationReads = 0;
     const cancellationRun: StepRun = async (name, work) => {
-      if (!cancellationSteps.has(name))
+      if (!cancellationSteps.has(name)) {
+        if (name === "load current subscription billing") cancellationReads++;
         cancellationSteps.set(name, JSON.parse(JSON.stringify(await work())));
+      }
       return cancellationSteps.get(name);
     };
     const steps: Parameters<typeof runCheckoutCreation>[1] = {
@@ -2481,9 +2484,19 @@ async function exerciseCheckout(
             created: now + 1,
             data: { object: stripeSub },
           });
-          await assert.rejects(reconcileDeliveredBilling(lateCancellation, cancellationRun), {
-            name: "SubscriptionNotReadyError",
-          });
+          const firstAlerts = mock.method(console, "error", () => {});
+          try {
+            await assert.rejects(reconcileDeliveredBilling(lateCancellation, cancellationRun), {
+              name: "SubscriptionNotReadyError",
+            });
+            assert.deepEqual(
+              firstAlerts.mock.calls.map((call) => String(call.arguments[0])),
+              [],
+              "the first attempt only throws to retry",
+            );
+          } finally {
+            firstAlerts.mock.restore();
+          }
         }
         return JSON.parse(JSON.stringify(result));
       },
@@ -2558,6 +2571,7 @@ async function exerciseCheckout(
         try {
           const retried = await reconcileDeliveredBilling(lateCancellation, cancellationRun);
           assert.equal(retried.status, "unchanged");
+          assert.equal(cancellationReads, 1, "the retry reuses the first attempt's Stripe read");
           assert.deepEqual(
             alerts.mock.calls.map((call) => String(call.arguments[0])),
             [],

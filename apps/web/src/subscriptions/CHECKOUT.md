@@ -484,9 +484,10 @@ goes quiet on the retry after it.
 | Step 2, the cancel          | `customer.subscription.deleted`                        | `receipt=held-checkout`                   |
 | Step 3, the refund          | `charge.refunded`                                      | alert `unmatched-billing-signal`, at once |
 
-\* Each event reads the subscription from Stripe when it runs. A created or
-update event that still reads `incomplete` (not paid yet) leaves the quiet
-`never-paid-subscription` receipt instead.
+\* Each event reads the subscription from Stripe on its first attempt, and its
+retries reuse that read. A created or update event whose read says
+`incomplete` (not paid yet) leaves the quiet `never-paid-subscription` receipt
+instead.
 
 The refund still alerts. A refund can't race a checkout, so it never looks for
 the hold. Expect it when it names the subscription just canceled; if it names
