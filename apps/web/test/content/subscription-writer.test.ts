@@ -674,7 +674,7 @@ describe("Payments from the production membership writer", () => {
       });
       const services = {
         configuration: { live: true },
-        adapter: { getMerchantCustomerForUserId: mapping },
+        db: {},
         payments: {
           stripe: {
             checkout: { sessions: { retrieve } },
@@ -708,6 +708,9 @@ describe("Payments from the production membership writer", () => {
       }));
       vi.doMock("../../src/subscriptions/checkout", () => ({
         verifyHostedMembershipPrice: async () => ({}),
+        // The account-scoped lookup the writer allows, for this merchant only.
+        findMembershipCustomer: async (_db: unknown, userId: string, account: string) =>
+          account === "merchant" ? mapping(userId) : null,
       }));
       vi.doMock("../../src/signup/native-signup-runtime", () => ({
         nativeSignupStartAvailable: () => process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] === "1",

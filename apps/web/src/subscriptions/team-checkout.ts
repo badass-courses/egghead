@@ -14,6 +14,7 @@ import {
 } from "./builder-payments";
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import {
+  findMembershipCustomer,
   membershipBuyerRefusal,
   membershipCheckoutCustomer,
   verifyHostedMembershipPrice,
@@ -162,7 +163,9 @@ export async function openTeamCheckout(input: {
     volume,
   });
   const stripe = services.payments.stripe;
-  const mapping = user ? await services.adapter.getMerchantCustomerForUserId(user.id) : null;
+  const mapping = user
+    ? await findMembershipCustomer(services.db, user.id, volume.merchantProduct.merchantAccountId)
+    : null;
   const resuming = "sessionId" in decision;
   if (!resuming && (await hasOverlappingBilling(stripe, email, mapping?.identifier)))
     return support;

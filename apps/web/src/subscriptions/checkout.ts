@@ -324,6 +324,25 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
   return null;
 }
 
+/**
+ * The buyer's saved Stripe customer for one merchant account. The membership
+ * writer allows only this account-scoped lookup, never CourseBuilder's
+ * `getMerchantCustomerForUserId`, which filters by user alone.
+ */
+export async function findMembershipCustomer(
+  db: MembershipServices["db"],
+  userId: string,
+  merchantAccountId: string,
+) {
+  const mapping = await db.query.merchantCustomer.findFirst({
+    where: and(
+      eq(merchantCustomer.userId, userId),
+      eq(merchantCustomer.merchantAccountId, merchantAccountId),
+    ),
+  });
+  return mapping ? { ...mapping, status: mapping.status ?? 0 } : null;
+}
+
 export async function membershipCheckoutCustomer(
   services: MembershipServices,
   user: { id: string; email: string },
@@ -335,15 +354,8 @@ export async function membershipCheckoutCustomer(
     merchantAccountId,
     live: configuration.live,
     adapter: {
-      getMerchantCustomerForUserId: async (userId) => {
-        const mapping = await db.query.merchantCustomer.findFirst({
-          where: and(
-            eq(merchantCustomer.userId, userId),
-            eq(merchantCustomer.merchantAccountId, merchantAccountId),
-          ),
-        });
-        return mapping ? { ...mapping, status: mapping.status ?? 0 } : null;
-      },
+      getMerchantCustomerForUserId: (userId) =>
+        findMembershipCustomer(db, userId, merchantAccountId),
       createMerchantCustomer: adapter.createMerchantCustomer.bind(adapter),
     },
     customers: configuration.live
@@ -422,12 +434,11 @@ export async function createMembershipCheckout(input: {
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
-    const customer = await db.query.merchantCustomer.findFirst({
-      where: and(
-        eq(merchantCustomer.userId, user.id),
-        eq(merchantCustomer.merchantAccountId, volume?.merchantProduct.merchantAccountId ?? ""),
-      ),
-    });
+    const customer = await findMembershipCustomer(
+      db,
+      user.id,
+      volume?.merchantProduct.merchantAccountId ?? "",
+    );
     // A lapsed Rails payer buys on a fresh CB customer only after routing's own
     // suppression and legacy-index checks also clear the address; the session
     // is then stamped so fulfilment routes again (PR 230 r3).
