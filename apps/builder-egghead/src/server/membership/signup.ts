@@ -69,7 +69,10 @@ export async function runSignupCheckout(
 	if (refusal) return refusal
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
-			...(terms ? { attempt: input.attempt, expiresAt: input.expiresAt, discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+			// Web reserves an expiry before every create. A request without one comes
+			// from a web release before that and must stay byte-identical on replay.
+			...(input.expiresAt ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
+			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 			signupIntentId: input.signupIntentId,
 			productId: PRO_PRODUCT,
 			priceId: input.priceId,

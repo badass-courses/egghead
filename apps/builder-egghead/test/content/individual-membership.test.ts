@@ -512,6 +512,9 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.params.metadata).not.toHaveProperty('userId')
+	// Web replays creates from before full price had an expiry: send neither field.
+	expect(f.params).not.toHaveProperty('expires_at')
+	expect(f.params.metadata).not.toHaveProperty('signup_attempt')
 	expect(f.params.line_items).toEqual([{ price: 'price_annual', quantity: 1 }])
 	await f.send({ ...signup, attempt: 3 }, signupLive)
 	expect(f.open.mock.calls[2]?.[1]).toEqual({
@@ -521,6 +524,18 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	f.createCustomer.mockResolvedValueOnce({ ...guest, metadata: membershipCustomerMetadata(userId) })
 	expect((await f.send(signup, signupLive)).status).toBe(503)
 	expect(f.open).toHaveBeenCalledTimes(3)
+})
+
+it('native signup checkout: a full-price session closes at the expiry web reserved', async () => {
+	const f = signupFixture()
+	const expiresAt = Math.floor(Date.now() / 1000) + 1860
+	for (let i = 0; i < 2; i++) expect((await f.send({ ...signup, expiresAt }, signupLive)).status).toBe(200)
+	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt) }
+	expect(f.open.mock.calls[0]).toEqual([
+		{ ...f.params, expires_at: expiresAt, metadata, subscription_data: { metadata } },
+		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
+	])
+	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 })
 
 it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
