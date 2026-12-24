@@ -837,9 +837,10 @@ async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?
     wiring?.run ?? (async (_name, work) => work()),
     {
       writesAllowed: () => true,
-      reportFailure: async (failed, reason) => {
+      reportFailure: async (failed, reason, _claim, heldSubscriptionId) => {
         held.push(reason);
-        if (wiring?.realAlarm) await reportCheckoutFailure(failed, reason);
+        if (wiring?.realAlarm)
+          await reportCheckoutFailure(failed, reason, undefined, heldSubscriptionId);
       },
       routeEvent: async () =>
         ({
@@ -1021,6 +1022,7 @@ void test("r3 p4: a redelivery of the fulfilling session returns the same rows: 
   assert.ok("subscriptionId" in again.result.outcome);
   assert.deepEqual(alertCodes([...direct.lines, ...again.lines]), []);
   assert.equal(await hasCheckoutReceipt("access-alarm", buyer.sessionId), false);
+  assert.equal(await hasCheckoutReceipt("held", buyer.subscriptionId), false);
   assert.equal((await state(buyer))?.["state"], "fulfilled");
   assert.equal((await usersFor(buyer.email)).length, 1);
   assert.equal((await subscriptionsFor(userId)).length, 1);
@@ -1081,6 +1083,8 @@ void test("r3 (unverified): a bound park and an unverified buyer each leave one 
   assert.deepEqual(park.result.outcome, { status: "skipped", reason: "signup-park-rails" });
   assert.deepEqual(alertCodes(park.lines), ["signup-parked", "paid-checkout-without-access"]);
   assert.equal(await hasCheckoutReceipt("access-alarm", parked.sessionId), true);
+  // The park also holds its subscription, so its own billing events go quiet.
+  assert.equal(await hasCheckoutReceipt("held", parked.subscriptionId), true);
   assert.equal((await state(parked))?.["state"], "parked");
   const unverified = await guest("r3-alarm-unverified");
   const held = await alertsDuring(() =>
@@ -1092,6 +1096,8 @@ void test("r3 (unverified): a bound park and an unverified buyer each leave one 
   });
   assert.deepEqual(alertCodes(held.lines), ["paid-checkout-without-access"]);
   assert.equal(await hasCheckoutReceipt("access-alarm", unverified.sessionId), true);
+  // Every hold code holds the same way, not only a park.
+  assert.equal(await hasCheckoutReceipt("held", unverified.subscriptionId), true);
   // An unverified buyer changes no intent.
   assert.notEqual((await state(unverified))?.["state"], "parked");
   // Value-free: no address or customer id on any line, and no session id on an
@@ -1127,6 +1133,7 @@ void test("r3 (unverified): the worker path with Rails unreachable: fulfils on C
     assert.deepEqual(done.held, []);
     assert.ok("subscriptionId" in done.outcome);
     assert.equal((await state(fresh))?.["state"], "fulfilled");
+    assert.equal(await hasCheckoutReceipt("held", fresh.subscriptionId), false);
     // The production readers, on a database with no legacy index: the route
     // degrades to Rails (index unavailable) and parks, without a network call.
     const degraded = await guest("r3-rails-down-index");
@@ -1137,6 +1144,7 @@ void test("r3 (unverified): the worker path with Rails unreachable: fulfils on C
     assert.deepEqual(parked.outcome, { status: "skipped", reason: "signup-park-rails" });
     assert.equal((await state(degraded))?.["state"], "parked");
     assert.equal(await hasCheckoutReceipt("access-alarm", degraded.sessionId), true);
+    assert.equal(await hasCheckoutReceipt("held", degraded.subscriptionId), true);
   } finally {
     globalThis.fetch = realFetch;
   }

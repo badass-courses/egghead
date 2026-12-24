@@ -127,6 +127,8 @@ const getBillingSubscriptionForUser = readAtNow(subscriptionStatus.getBillingSub
 const getOwnedTeamSubscription = readAtNow(subscriptionTeam.getOwnedTeamSubscription);
 const getTeamInviteDetails = readAtNow(subscriptionTeam.getTeamInviteDetails);
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 async function rows(sql: string, values: unknown[] = []) {
   const [result] = await pool.query(sql, values);
   return rowsSchema.parse(result);
@@ -1886,6 +1888,145 @@ await test("durable trial/paid alarm claims survive duplicate sessions and later
   }
 });
 
+await test("a held checkout's receipt follows its alarm, and only its own billing events go quiet, for 7 days", async () => {
+  const { checkoutReceiptId, hasCheckoutReceipt, heldCheckoutSince, reportCheckoutFailure } =
+    await import("../apps/web/src/subscriptions/checkout-receipts");
+  const { defaultSubscriptionBillingDeps, handleSubscriptionBillingEvent } =
+    await import("../apps/web/src/inngest/subscription-billing");
+  const { BILLING_SIGNAL_EVENT } = await import("../apps/web/src/subscriptions/webhook-contract");
+  // Neither has a row: one parked, one whose delivery was missed (or paid on an
+  // expired session), which nothing parked.
+  const held = await seed({
+    seats: 1,
+    assigned: [],
+    insertSubscription: false,
+    kind: "individual",
+  });
+  const missed = await seed({
+    seats: 1,
+    assigned: [],
+    insertSubscription: false,
+    kind: "individual",
+  });
+  const parked = {
+    ...completedCheckout,
+    id: `evt-held-${RUN}`,
+    data: {
+      object: {
+        ...completedCheckout.data.object,
+        id: `cs-held-${RUN}`,
+        customer: customerFor(held.stripeSubscriptionId),
+        subscription: held.stripeSubscriptionId,
+      },
+    },
+  };
+  const alarms = mock.method(console, "error", () => {});
+  const info = mock.method(console, "info", () => {});
+  try {
+    await reportCheckoutFailure(
+      parked,
+      "signup-park-overlap",
+      undefined,
+      held.stripeSubscriptionId,
+    );
+    const heldAt = await heldCheckoutSince(held.stripeSubscriptionId);
+    assert.equal(typeof heldAt, "number");
+    // A redelivered park three days later claims nothing new, alarms once, and
+    // keeps the hold's first time: the 7 days never restart.
+    const later = mock.method(Date, "now", () => (heldAt ?? 0) + 3 * DAY_MS);
+    try {
+      await reportCheckoutFailure(
+        parked,
+        "signup-park-overlap",
+        undefined,
+        held.stripeSubscriptionId,
+      );
+    } finally {
+      later.mock.restore();
+    }
+    assert.equal(await heldCheckoutSince(held.stripeSubscriptionId), heldAt);
+    assert.deepEqual(
+      [
+        await hasCheckoutReceipt("access-alarm", parked.data.object.id),
+        await hasCheckoutReceipt("held", held.stripeSubscriptionId),
+        await hasCheckoutReceipt("held", missed.stripeSubscriptionId),
+      ],
+      [true, true, false],
+    );
+    const [count] = await rows(
+      "SELECT COUNT(*) AS n FROM egghead_MerchantEvents WHERE identifier IN (?, ?)",
+      [
+        checkoutReceiptId("held", held.stripeSubscriptionId),
+        checkoutReceiptId("access-alarm", parked.data.object.id),
+      ],
+    );
+    assert.equal(Number(count?.["n"]), 2);
+    assert.equal(
+      alarms.mock.calls.filter((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ).length,
+      1,
+      "the park alert stays loud, once",
+    );
+    const paid = (seeded: Seeded) =>
+      handleSubscriptionBillingEvent(
+        {
+          name: BILLING_SIGNAL_EVENT,
+          data: {
+            stripeEvent: {
+              id: `evt-paid-${seeded.stripeSubscriptionId}`,
+              created: 100,
+              data: { object: { id: seeded.stripeSubscriptionId } },
+            },
+            routing: {
+              stamp: {
+                eventId: `evt-paid-${seeded.stripeSubscriptionId}`,
+                owner: "cb",
+                basis: "customer_timeline",
+                markerGeneration: 1,
+                decidedAt: 1,
+              },
+              eventCreated: 100,
+              stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
+            },
+            signal: { type: "invoice.paid" },
+          },
+        },
+        run,
+        {
+          ...defaultSubscriptionBillingDeps,
+          writesAllowed: () => true,
+          loadSnapshot: async () => ({
+            ...billing(seeded, {
+              event: { id: `evt-paid-${seeded.stripeSubscriptionId}`, createdAt: 100 },
+            }),
+            checkoutCreatedAt: Math.floor(Date.now() / 1000),
+          }),
+        },
+      );
+    assert.deepEqual(await paid(held), { status: "skipped", reason: "held-checkout" });
+    await assert.rejects(paid(missed), { name: "SubscriptionNotReadyError" });
+    // Eight days on, a renewal on the same hold is loud again.
+    const renewal = mock.method(Date, "now", () => (heldAt ?? 0) + 8 * DAY_MS);
+    try {
+      await assert.rejects(paid(held), { name: "SubscriptionNotReadyError" });
+    } finally {
+      renewal.mock.restore();
+    }
+    // A held receipt that lost its time stays loud.
+    await pool.query(
+      "UPDATE egghead_MerchantEvents SET payload = JSON_REMOVE(payload, '$.claimedAt') WHERE identifier = ?",
+      [checkoutReceiptId("held", held.stripeSubscriptionId)],
+    );
+    assert.equal(await hasCheckoutReceipt("held", held.stripeSubscriptionId), true);
+    assert.equal(await heldCheckoutSince(held.stripeSubscriptionId), null);
+    await assert.rejects(paid(held), { name: "SubscriptionNotReadyError" });
+  } finally {
+    alarms.mock.restore();
+    info.mock.restore();
+  }
+});
+
 async function exerciseHeldRevocation(status: "canceled" | "unpaid") {
   await test(`an identity hold still revokes an existing ${status} subscription`, async () => {
     const { claimCheckoutReceipt } =
@@ -2343,9 +2484,12 @@ async function exerciseCheckout(
     // the retry, one that threw runs again.
     let lateCancellation: Parameters<typeof reconcileDeliveredBilling>[0] | null = null;
     const cancellationSteps = new Map<string, unknown>();
+    let cancellationReads = 0;
     const cancellationRun: StepRun = async (name, work) => {
-      if (!cancellationSteps.has(name))
+      if (!cancellationSteps.has(name)) {
+        if (name === "load current subscription billing") cancellationReads++;
         cancellationSteps.set(name, JSON.parse(JSON.stringify(await work())));
+      }
       return cancellationSteps.get(name);
     };
     const steps: Parameters<typeof runCheckoutCreation>[1] = {
@@ -2366,9 +2510,19 @@ async function exerciseCheckout(
             created: now + 1,
             data: { object: stripeSub },
           });
-          await assert.rejects(reconcileDeliveredBilling(lateCancellation, cancellationRun), {
-            name: "SubscriptionNotReadyError",
-          });
+          const firstAlerts = mock.method(console, "error", () => {});
+          try {
+            await assert.rejects(reconcileDeliveredBilling(lateCancellation, cancellationRun), {
+              name: "SubscriptionNotReadyError",
+            });
+            assert.deepEqual(
+              firstAlerts.mock.calls.map((call) => String(call.arguments[0])),
+              [],
+              "the first attempt only throws to retry",
+            );
+          } finally {
+            firstAlerts.mock.restore();
+          }
         }
         return JSON.parse(JSON.stringify(result));
       },
@@ -2443,6 +2597,7 @@ async function exerciseCheckout(
         try {
           const retried = await reconcileDeliveredBilling(lateCancellation, cancellationRun);
           assert.equal(retried.status, "unchanged");
+          assert.equal(cancellationReads, 1, "the retry reuses the first attempt's Stripe read");
           assert.deepEqual(
             alerts.mock.calls.map((call) => String(call.arguments[0])),
             [],
