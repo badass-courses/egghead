@@ -278,6 +278,56 @@ export async function pinTeamExpiry(
   );
 }
 
+/**
+ * Give back an attempt that a refusal stopped before it could reach Stripe.
+ * `builderTeamCheckout` pins the session expiry before its only create, and the
+ * builder accepts no team create without that expiry. So a `pay_opening` row
+ * with neither a session nor a pinned expiry cannot have a Stripe session.
+ * Anything else stays as it is: a pinned attempt may have reached Stripe.
+ * A second tab is safe either way: if it pinned first, nothing is released;
+ * if the release came first, `pinTeamExpiry` finds no `pay_opening` row.
+ */
+export async function releaseUnpinnedAttempt(
+  db: Database,
+  attempt: PaymentAttempt,
+  now: () => Date = () => new Date(),
+) {
+  assertTeamWritesAllowed();
+  const { identityHmac, userId } = attempt;
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, identityHmac);
+      if (
+        !row ||
+        row.intentId !== attempt.intentId ||
+        row.attempt !== attempt.attempt ||
+        row.userId !== userId ||
+        row.attemptOrder !== attempt.pin.raw ||
+        row.state !== "pay_opening" ||
+        row.sessionId !== null ||
+        row.sessionExpiresAt !== null
+      )
+        return false;
+      const writeMirror =
+        userId === null ? null : await lockOrganization(tx, userId, attempt.pin.id);
+      if (userId !== null && !writeMirror) return false;
+      const current = now();
+      await tx
+        .update(intents)
+        .set({
+          email: null,
+          state: "pay_expired",
+          sessionId: null,
+          expiresAt: current,
+          updatedAt: current,
+        })
+        .where(eq(intents.identityHmac, identityHmac));
+      await writeMirror?.(null);
+      return true;
+    }),
+  );
+}
+
 type Evidence =
   | { kind: "review"; proof: PaymentResolution }
   | { kind: "readback"; session: PaymentObservation }
