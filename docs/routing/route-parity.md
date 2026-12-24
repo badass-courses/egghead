@@ -12,10 +12,10 @@ Every URL that egghead.io answers today must work on the CourseBuilder app, redi
   - `not-found-guards.test.ts` keeps unknown content URLs on real 404s: no layout's module tree may read the session, no `loading.tsx` or `<Suspense>` may sit above a `notFound()` (except the listed known soft-404 pages), and no middleware may run outside the route model.
 - `pnpm routing:not-found:smoke --base <url>` checks a running server over HTTP: unknown content URLs 404, known URLs 200, every redirect row 308s to its Location, trailing slashes take one hop, an incoming query merges into the destination query, every retire row 410s (HTML for pages, JSON for APIs, also on POST, HEAD and OPTIONS), and `/api/nav-account` answers signed out and, with `--session-cookie`, signed in. It also reports, without failing, what every build row answers today; on the local fixture 40 of 41 build rows 404 and `/feed` answers its one-item placeholder.
 
-  Against beta, include an unknown entry under a known collection:
+  Against egghead-web, include an unknown entry under a known collection:
 
   ```sh
-  pnpm routing:not-found:smoke --base https://beta.egghead.io \
+  pnpm routing:not-found:smoke --base https://egghead-web.vercel.app \
     --known /effective-runtime-type-checks-with-zod-22abf5f9 \
     --known /cloud-infrastructure-fundamentals-with-aws-ee4bb845/aws-write-and-test-your-first-aws-lambda-function \
     --unknown /effective-runtime-type-checks-with-zod-22abf5f9/zz-missing-lesson \
@@ -24,7 +24,7 @@ Every URL that egghead.io answers today must work on the CourseBuilder app, redi
 
   Add `--session-cookie 'authjs.session-token=<a test session>'` to check the signed-in nav. Never paste a real customer's session.
 
-- `pnpm routing:redirect-targets --base <url>` fetches every redirect destination that has no `:param` and fails unless each answers 200. The parity test cannot do this, because `/[slug]` matches any slug. Run it against beta after content changes and before the flip. On 2026-11-19 all 27 targets answered 200 on beta.
+- `pnpm routing:redirect-targets --base <url>` fetches every redirect destination that has no `:param` and fails unless each answers 200. The parity test cannot do this, because `/[slug]` matches any slug. Run it against egghead-web (the default) after content changes and before the flip. On 2026-11-19 all 27 targets answered 200 on beta.
 
 ## Classes
 
