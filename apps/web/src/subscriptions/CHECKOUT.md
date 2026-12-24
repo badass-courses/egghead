@@ -2,7 +2,7 @@
 
 The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
-The default is closed. Local Docker can rehearse teams and seat assignment. Beta keeps team changes closed; production keeps team changes closed unless `EGGHEAD_TEAM_WRITES_ENABLED=1` is explicitly set alongside the constrained membership writer. **Team sales and team changes have been on in production since 2026-12-22.**
+**Team sales and team changes have been on in production since 2026-12-22.** Every switch defaults to closed: production refuses team changes without `EGGHEAD_TEAM_WRITES_ENABLED=1` alongside the constrained membership writer. Beta keeps them closed. Local Docker can rehearse teams and seat assignment.
 
 ## What changed
 
@@ -265,7 +265,8 @@ holds, and any duplicate provisioning or invoice. Reconcile the first ten
 even when the log counts match. A quiet log window cannot prove the checkout works.
 The billing operator confirms delivery and the desk verifies access. If a
 payment lacks access, pause new sessions immediately and escalate for an
-approved repair or refund within the hour. Never wait for another sale.
+approved repair or refund within the hour. A refund also needs the subscription
+canceled first. Never wait for another sale.
 
 The web app locks the buyer's personal organization to reserve a checkout.
 Retries of a selection reuse its Stripe idempotency key. A different plan
@@ -312,9 +313,10 @@ appeared before fulfillment. Check for concurrent purchases on Rails even
 when the alarm is absent, since either payment can arrive last. The Egghead
 desk owns the case until resolved. Verify identity, both payments, any
 cancellations and current lesson access. The billing operator (Lockjaw)
-performs the approved access repair or refund after the desk identifies
-the duplicate or unfulfilled purchase. Confirm exactly one intended plan,
-one source of ongoing billing and working access. The front desk records
+performs the approved access repair, or cancels and refunds the extra
+subscription as in "Cancel and refund an extra subscription", after the desk
+identifies the duplicate or unfulfilled purchase. Confirm exactly one intended
+plan, one source of ongoing billing and working access. The front desk records
 the outcome. Do not automatically issue a refund or contact the customer.
 The same alarm on a session stamped `egghead_lapsed_returner=1` means a
 lapsed Rails payer's purchase that routing no longer clears at fulfilment
@@ -426,18 +428,41 @@ is marked `parked`, and the usual `access-alarm` receipt and
 hold codes are:
 
 - `signup-park-overlap`: this address already got a seat from another
-  session. Usually a second tab. Refund the duplicate payment.
+  session. Usually a second tab. Cancel the new subscription and refund it.
 - `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
   subscription appeared), or the address was erasure-suppressed. Suppression
   found inside the fulfilment transaction also parks here (reason
-  `suppressed`). Refund, or move the buyer by hand with approval.
+  `suppressed`). Cancel the new subscription and refund it, or move the buyer by
+  hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
-  this address mid-checkout, already has a membership. Refund the new
-  payment.
+  this address mid-checkout, already has a membership. Cancel the new
+  subscription and refund it.
 
 Follow the hold steps above: Support verifies the person and payment, and
-Lockjaw issues an approved refund. Nothing refunds or emails the buyer
-automatically. A redelivered park keeps the first park's 30-day window.
+Lockjaw does the approved cancel and refund, as below. Nothing cancels, refunds
+or emails the buyer automatically. A redelivered park keeps the first park's
+30-day window.
+
+#### Cancel and refund an extra subscription
+
+**A refund alone leaves the subscription running, so it renews and charges the
+buyer again.** Once the desk approves, Lockjaw does this in order:
+
+1. **Choose the one to keep:** the subscription that already gives the buyer
+   access. For a team, keep the one its members are in. Anyone invited only to the
+   other team loses their seat. After `signup-park-rails`, or a payment on an
+   expired session, there may be none to keep.
+2. **Cancel the extra one immediately,** not at the end of the period, with no
+   proration and no final invoice. That can't end the seats of the one they keep.
+3. **Refund its payment in full.** Its `succeeded` refunds must add up to the
+   amount paid.
+4. **Read both again.** The extra one must be `canceled`, with nothing left to pay.
+   If there is one to keep, the buyer must still have access through it.
+
+A held payment, or one on an expired session, has no row here. Its cancel and its
+refund can each raise `checkout-row-window-expired` or
+`unmatched-billing-signal`. Those are expected if they name the subscription just
+canceled.
 
 A signup session closes 35 minutes after it is created, at full price or
 discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
@@ -487,7 +512,7 @@ The alerts:
 was charged twice. It names the intent and the sessions. The daily run raises it
 for an intent still in `opening`, so neither payment has been delivered. Resend
 both deliveries: the first gives access, and the second parks as
-`signup-park-overlap` for a refund.
+`signup-park-overlap`. Cancel and refund that one.
 
 **That alert does not cover every double payment:**
 
@@ -540,13 +565,23 @@ Two of those refusals alert, in the builder project's logs:
   subscription has not ended or an invoice is not void, so the buyer may still be
   able to pay it. The next click opens a new checkout without this check, so they
   could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and read
-  its invoices fresh:
-  - **`open` or `uncollectible`:** ask Lockjaw to void it. If Stripe expired the
-    session by itself, it should clear about 23 hours after the subscription was
-    created, but void it anyway.
-  - **`paid`:** look for a payment on a newer checkout. If there is one, refund the
-    extra payment in full. If not, make sure the buyer has access.
-  - **All `void` by now:** nothing is left to pay.
+  that subscription's invoices fresh. The buyer's other invoices are not part of
+  this. If some are open and some paid, do both steps:
+  - **`open` or `uncollectible`:** ask Lockjaw to void it. If the void fails
+    because it is now `paid`, do the next step.
+  - **`paid`:** an expired session never delivers, so this payment can't give
+    access. Always cancel this subscription and refund it, as in "Cancel and
+    refund an extra subscription". Then search every Stripe customer with the
+    buyer's address for a newer paid checkout, because each attempt can make a new
+    customer. If there is one, confirm it gave them access. If there is none, Yolk
+    writes to them with an apology, when to expect the refund, and the link to buy
+    again.
+  - **Anything else, such as `draft`:** change nothing, and ask Piston or Yolk.
+  - **Last, read the subscription again,** even if every invoice was already
+    `void`. `incomplete_expired` or `canceled` is done. `active` or `past_due`:
+    ask Lockjaw to cancel it. `incomplete`: Stripe refuses to cancel it, so check
+    again about 23 hours after it was created. Any other status: ask Piston or
+    Yolk.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -597,7 +632,7 @@ codes, attempt UUID, decision UUID and timestamp in the same transaction
 as the state change. Erasure removes the buyer link and retains the audit
 entry. Keep manual recovery closed if the table is absent or differs.
 
-Before enabling a producer, deploy compatible
+Team checkout is the only live producer. Before enabling another, deploy compatible
 readers and retention first, reconcile old individual reservations and switch
 all entry points together. The individual checkout paths still use their existing
 writers. A missing or unrecognised binding requires review.
@@ -623,10 +658,21 @@ subscription has ended and every invoice is `void`. Builder and web each check
 that in Stripe. Until then the buyer gets the Support page, and the attempt
 recovers by itself once Stripe ends the subscription. Builder has a team version
 of both signup alerts: `team-expired-still-payable` (act now) and
-`team-invoices-forbidden`. The steps are the same as for the signup ones. A team
-buyer can't open a second checkout meanwhile, so clearing the old one is also what
-lets them continue. `team-web-invoices-forbidden` comes from web, and means web's
-own Stripe key needs the same access.
+`team-invoices-forbidden`. The steps are the same as for the signup ones, with two
+differences:
+
+- **Voiding stops a double payment, but doesn't let the buyer continue.** They
+  wait until the subscription has ended too, about 23 hours after it was created.
+  Don't free the attempt by hand.
+- **After a payment on an expired session is canceled and refunded, the buyer is
+  still locked out of team checkout.** There is no release for this yet, so tell
+  Piston, and don't send them the link to buy again. Also check whether they
+  already have a plan elsewhere.
+
+`team-web-invoices-forbidden` is in web's logs, not builder's. Give web's Stripe key
+read access to Invoices. The line names no buyer. Until it is fixed, a buyer whose
+card was declined can go back to the same page, but gets the Support page once that
+session has closed.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
@@ -725,7 +771,7 @@ schema and catalog, then exercises signed Builder requests, Stripe SDK
 calls over a fake HTTP transport, signed webhook delivery, the checkout
 worker, roster readback, and the constrained-writer allowlist proof across
 team roster mutations and payment recovery. Passing it does not authorize
-enabling production flags.
+changing production flags.
 
 The signed delivery consumer expects both session
 and subscription metadata to carry `egghead_team=team-volume-v1`,
@@ -845,8 +891,8 @@ Follow every page to the end. This is the walk `findSignupSession` does.
 
 1. **A payment stands.** Resend the `checkout.session.completed` delivery of every
    paid session that is not refunded. The first gives access, or a
-   `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`
-   for a refund.
+   `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`:
+   cancel and refund it.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
    saying this. Follow the hold code above.
 3. **It was refunded, and they ask to buy again.** Free the address by hand, as
@@ -881,9 +927,9 @@ canceled ones unless you ask for `status=all`.
   to pay.
 - Every `paid` invoice from this intent, meaning from its sessions or any of their
   subscriptions, must also be refunded in full: its `succeeded` refunds add up to the
-  amount paid. `pending` ones don't count yet, because they can still fail. Ignore
-  `failed` and `canceled` ones. If you can't tell whether an invoice is from this
-  intent, treat it as if it is.
+  amount paid. `pending` and `requires_action` ones don't count yet, because they can
+  still fail. Ignore `failed` and `canceled` ones. If you can't tell whether an
+  invoice is from this intent, treat it as if it is.
 
 A past member's old paid invoice from something else doesn't need a refund.
 
@@ -942,8 +988,8 @@ Never set the row back to `started` instead: the next lookup can find the old
 payment again.
 
 **Keep a receipt with no email address:** intent id, state, attempt, every session
-id, each refund id, the id and status of every subscription and invoice checked,
-who approved it and when.
+id, each refund id and status, the id and status of every subscription and invoice
+checked, who approved it and when.
 
 **Tell the buyer** once it is done, with the link to buy.
 
