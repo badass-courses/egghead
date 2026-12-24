@@ -77,7 +77,11 @@ import {
   releaseUnpinnedAttempt,
   reservePaymentAttempt,
 } from "../src/subscriptions/team-attempt-store";
-import { openTeamCheckout, TEAM_ATTEMPT_RELEASED } from "../src/subscriptions/team-checkout";
+import {
+  openTeamCheckout,
+  TEAM_ATTEMPT_KEPT,
+  TEAM_ATTEMPT_RELEASED,
+} from "../src/subscriptions/team-checkout";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
@@ -812,6 +816,7 @@ async function start(
   const closes = () => calls.filter((call) => call.endsWith("/expire")).length;
   return {
     click,
+    quoteFor,
     leaveIndividual,
     individual,
     signUp,
@@ -1335,14 +1340,14 @@ for (const [guest, customer] of [
       // The other tab pinned first: nothing is released.
       const { checkout, attempt } = await ready();
       expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toEqual(expect.any(Number));
-      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(false);
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe("pinned");
       expect((await checkout.intentRow())?.state).toBe("pay_opening");
       if (!guest) expect(await checkout.marker()).not.toBeNull();
     }
     {
       // The release came first: the other tab cannot pin, so it cannot reach Stripe.
       const { checkout, attempt } = await ready();
-      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(true);
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe("released");
       expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toBeNull();
       expect((await checkout.intentRow())?.state).toBe("pay_expired");
     }
@@ -1353,12 +1358,114 @@ for (const [guest, customer] of [
         releaseUnpinnedAttempt(checkout.db, attempt),
         pinTeamExpiry(checkout.db, attempt, undefined),
       ]);
-      expect(released).toBe(pinned === null);
-      expect((await checkout.intentRow())?.state).toBe(released ? "pay_expired" : "pay_opening");
-      if (!guest) expect((await checkout.marker()) === null).toBe(released);
+      expect(released).toBe(pinned === null ? "released" : "pinned");
+      const won = released === "released";
+      expect((await checkout.intentRow())?.state).toBe(won ? "pay_expired" : "pay_opening");
+      if (!guest) expect((await checkout.marker()) === null).toBe(won);
     }
   });
 }
+/** A gate one tab holds until another reaches a point. */
+function gate() {
+  const state: { resolve?: () => void } = {};
+  const passed = new Promise<void>((resolve) => {
+    state.resolve = resolve;
+  });
+  return { passed, open: () => state.resolve?.() };
+}
+it("a signed-in buyer's refused tab releases first, and the other tab on the same order makes no session", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const order = {
+    buyer: { user: { id: checkout.userId, email: checkout.email } },
+    quote: checkout.quoteFor(7),
+    requestOrigin: MEMBERSHIP_ORIGIN,
+  };
+  // Tab A creates the attempt and is refused, but only once tab B has reserved
+  // (recovering the same attempt). Tab B waits until tab A has released it.
+  const bReserved = gate();
+  const aReleased = gate();
+  let reads = 0;
+  fixture.route.mockImplementation(async () => {
+    reads += 1;
+    if (reads === 1) {
+      await bReserved.passed;
+      return { kind: "rails" };
+    }
+    bReserved.open();
+    await aReleased.passed;
+    return { kind: "existing_cb_account" };
+  });
+  const tabA = openTeamCheckout(order).finally(aReleased.open);
+  // Let tab A reserve before tab B arrives.
+  await vi.waitFor(() => expect(reads).toBe(1));
+  const tabB = openTeamCheckout(order);
+  expect(await tabA).toBe(support);
+  // Tab B got past every web check, then could not pin: the builder was never asked.
+  await expect(tabB).rejects.toThrow("Membership payments are unavailable");
+  expect(reads).toBe(2);
+  expect(checkout.creates()).toBe(1);
+  expect(await checkout.intentRow()).toMatchObject({
+    state: "pay_expired",
+    sessionId: null,
+    sessionExpiresAt: null,
+  });
+  expect(await checkout.marker()).toBeNull();
+});
+it("a refused signed-in buyer whose mirror changed keeps the attempt and says why", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const stranger = paymentMirror(randomUUID());
+  fixture.route.mockImplementation(async () => {
+    // After reserving, something else replaces this attempt's mirror.
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout', CAST(? AS JSON)) WHERE id = ?",
+      [JSON.stringify(stranger), personalOrgId(checkout.userId)],
+    );
+    return { kind: "rails" };
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(
+      await openTeamCheckout({
+        buyer: { user: { id: checkout.userId, email: checkout.email } },
+        quote: checkout.quoteFor(7),
+        requestOrigin: MEMBERSHIP_ORIGIN,
+      }),
+    ).toBe(support);
+    expect(warn).toHaveBeenCalledWith(TEAM_ATTEMPT_KEPT, {
+      reason: "identity",
+      kept: "mirror-mismatch",
+    });
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, expect.anything());
+    const logged = JSON.stringify(warn.mock.calls);
+    for (const secret of [checkout.email, checkout.userId, checkout.identityHmac])
+      expect(logged.includes(secret)).toBe(false);
+  } finally {
+    warn.mockRestore();
+  }
+  expect((await checkout.intentRow())?.state).toBe("pay_opening");
+  expect(await checkout.marker()).toEqual(stranger);
+});
+it("a release after the pin stays quiet", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // Pinned, then the create fails: the release declines as `pinned`, silently.
+    await expect(checkout.click(6)).rejects.toThrow();
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_KEPT, expect.anything());
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, expect.anything());
+  } finally {
+    warn.mockRestore();
+  }
+});
 it("a signed-in buyer whose click finds no saved customer gets one, then a checkout", async () => {
   const checkout = await start("annual", 5, false, "new");
   expect(await checkout.click(6)).toBe(

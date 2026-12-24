@@ -163,8 +163,10 @@ export async function openTeamCheckout(input: {
   // attempt that never pinned its Stripe expiry is given back.
   const release = async (reason: TeamRefusal) => {
     try {
-      if (await releaseUnpinnedAttempt(db, decision.attempt))
-        console.warn(TEAM_ATTEMPT_RELEASED, { reason });
+      const result = await releaseUnpinnedAttempt(db, decision.attempt);
+      if (result === "released") console.warn(TEAM_ATTEMPT_RELEASED, { reason });
+      // Past the pin is the normal answer; anything else may leave the buyer blocked.
+      else if (result !== "pinned") console.warn(TEAM_ATTEMPT_KEPT, { reason, kept: result });
     } catch (error) {
       console.warn(TEAM_ATTEMPT_RELEASE_FAILED, { reason, error: safeErrorSummary(error) });
     }
@@ -190,6 +192,7 @@ export async function openTeamCheckout(input: {
 }
 
 export const TEAM_ATTEMPT_RELEASED = "[team] Released a checkout attempt that never reached Stripe";
+export const TEAM_ATTEMPT_KEPT = "[team] Kept a refused checkout attempt";
 const TEAM_ATTEMPT_RELEASE_FAILED = "[team] Could not release a refused checkout attempt";
 type TeamRefusal =
   | "identity"

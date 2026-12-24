@@ -287,11 +287,22 @@ export async function pinTeamExpiry(
  * A second tab is safe either way: if it pinned first, nothing is released;
  * if the release came first, `pinTeamExpiry` finds no `pay_opening` row.
  */
+/**
+ * Why a release did or did not happen:
+ * - `released`: done;
+ * - `pinned`: the attempt reached the pin, or a session, so it may have reached
+ *   Stripe. The normal answer after a late refusal or on the resume path;
+ * - `not-current`: the row is now another attempt, or no longer opening;
+ * - `mirror-mismatch`: the personal organization no longer holds this
+ *   attempt's mirror, so the buyer may stay blocked and needs a look.
+ */
+export type ReleaseResult = "released" | "pinned" | "not-current" | "mirror-mismatch";
+
 export async function releaseUnpinnedAttempt(
   db: Database,
   attempt: PaymentAttempt,
   now: () => Date = () => new Date(),
-) {
+): Promise<ReleaseResult> {
   assertTeamWritesAllowed();
   const { identityHmac, userId } = attempt;
   return retryIdentityWrite(() =>
@@ -302,15 +313,18 @@ export async function releaseUnpinnedAttempt(
         row.intentId !== attempt.intentId ||
         row.attempt !== attempt.attempt ||
         row.userId !== userId ||
-        row.attemptOrder !== attempt.pin.raw ||
-        row.state !== "pay_opening" ||
-        row.sessionId !== null ||
-        row.sessionExpiresAt !== null
+        row.attemptOrder !== attempt.pin.raw
       )
-        return false;
+        return "not-current";
+      if (
+        row.state === "pay_open" ||
+        (row.state === "pay_opening" && (row.sessionId !== null || row.sessionExpiresAt !== null))
+      )
+        return "pinned";
+      if (row.state !== "pay_opening") return "not-current";
       const writeMirror =
         userId === null ? null : await lockOrganization(tx, userId, attempt.pin.id);
-      if (userId !== null && !writeMirror) return false;
+      if (userId !== null && !writeMirror) return "mirror-mismatch";
       const current = now();
       await tx
         .update(intents)
@@ -323,7 +337,7 @@ export async function releaseUnpinnedAttempt(
         })
         .where(eq(intents.identityHmac, identityHmac));
       await writeMirror?.(null);
-      return true;
+      return "released";
     }),
   );
 }
