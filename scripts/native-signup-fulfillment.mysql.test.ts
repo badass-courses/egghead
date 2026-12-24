@@ -2903,7 +2903,7 @@ async function afterCancel({ subscriptionId, customerId, seats = 1 }: Paid, step
     eventCreated: created,
     stripeCustomerId: customerId,
   };
-  const handle = (event: Parameters<typeof handleSubscriptionBillingEvent>[0]) =>
+  const handled = (event: Parameters<typeof handleSubscriptionBillingEvent>[0]) =>
     handleSubscriptionBillingEvent(event, async (_name, work) => work(), {
       writesAllowed: () => true,
       routeEvent: async () => routing,
@@ -2921,6 +2921,13 @@ async function afterCancel({ subscriptionId, customerId, seats = 1 }: Paid, step
       ownsCustomerNow: async () => true,
       cancelDisputedSubscription: unexpected,
       planDisputeCancel: unexpected,
+    });
+  // A checkout event with no row throws for Inngest to retry; record it as such.
+  const handle = (event: Parameters<typeof handleSubscriptionBillingEvent>[0]) =>
+    handled(event).catch((error: unknown) => {
+      if (error instanceof Error && error.name === "SubscriptionNotReadyError")
+        return { status: "retry" as const };
+      throw error;
     });
   const results: Awaited<ReturnType<typeof handle>>[] = [];
   const { lines } = await alertsDuring(async () => {
@@ -3044,7 +3051,7 @@ const membershipsOf = (userId: string) =>
   rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=? ORDER BY id", [userId]);
 
 for (const order of orders)
-  void test(`a held duplicate ${order.join(", then ")} leaves the fulfilled seat, and alerts because it has no row`, async () => {
+  void test(`a held duplicate ${order.join(", then ")} leaves the fulfilled seat; its cancel retries and its refund alerts, because it has no row`, async () => {
     const buyer = await guest("cancel-held");
     const extra = secondSession(buyer);
     await deliver(buyer);
@@ -3054,10 +3061,14 @@ for (const order of orders)
     const seats = await liveSeats(userId);
     assert.equal(seats.length, 1);
     await mapInOrder(order, async (step) => {
-      assert.deepEqual(await afterCancel(extra, step), {
-        status: "skipped",
-        alerts: ["checkout-row-window-expired"],
-      });
+      // The cancel retries until Inngest's retries run out, then alerts
+      // not-ready-retries-exhausted (subscription-inngest.test.ts covers that).
+      assert.deepEqual(
+        await afterCancel(extra, step),
+        step === "canceled"
+          ? { status: "retry", alerts: [] }
+          : { status: "skipped", alerts: ["unmatched-billing-signal"] },
+      );
       assert.deepEqual(await liveSeats(userId), seats);
       assert.equal(await hasLibraryAccess(userId), true);
     });

@@ -40,15 +40,14 @@ import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
 import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
 import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
-export const CHECKOUT_ROW_WAIT_MS = 15 * 60 * 1000;
-
 /**
- * A handed-over team (team seats S5) has no checkout metadata, so the checkout
- * window above never covers it. While CB owns its customer and has no row yet,
- * the billing function sleeps this long and reconciles again, at most
- * MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min = 2 h 15 min. That is past a
- * handback's flip (written 15 minutes ahead) and the adoption runner's retries,
- * so the wait ends with the row, with the handback, or with an alert.
+ * A handed-over team (team seats S5) has no checkout metadata, so it never
+ * takes the checkout retry in handleSubscriptionBillingEvent. While CB owns its
+ * customer and has no row yet, the billing function sleeps this long and
+ * reconciles again, at most MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min =
+ * 2 h 15 min. That is past a handback's flip (written 15 minutes ahead) and the
+ * adoption runner's retries, so the wait ends with the row, with the handback,
+ * or with an alert.
  */
 export const HANDED_OVER_ROW_WAIT_MS = 15 * 60 * 1000;
 export const MAX_HANDED_OVER_ROW_WAITS = 9;
@@ -443,6 +442,12 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   const original = objectField(objectField(event, "data"), "event");
   const stripeEvent = objectField(objectField(original, "data"), "stripeEvent");
   const stripeEventId = objectField(stripeEvent, "id");
+  // Name the subscription, so the desk can match the alert to the one it
+  // canceled. Subscription events and the billing signals this app publishes
+  // carry the subscription id there; a `sub_` check keeps any other object's id
+  // (a receipt or renewal run's) out of the field.
+  const objectId = objectField(objectField(stripeEvent, "data"), "object");
+  const subscriptionId = objectField(objectId, "id");
   const name = objectField(error, "name");
   const message = objectField(error, "message");
   const fixedMessage = safeFixedErrorMessage(error, event);
@@ -455,6 +460,9 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
         ? String(objectField(original, "name"))
         : null,
     stripeEventId: typeof stripeEventId === "string" ? stripeEventId : null,
+    ...(typeof subscriptionId === "string" && /^sub_[A-Za-z0-9]+$/.test(subscriptionId)
+      ? { stripeSubscriptionId: subscriptionId }
+      : {}),
     error: typeof name === "string" ? name : "UnknownError",
     ...(fixedMessage !== null ? { message: fixedMessage } : {}),
   });
@@ -624,21 +632,25 @@ export async function handleSubscriptionBillingEvent(
     ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"].includes(
       event.data.signal?.type ?? "",
     );
-  // Native guest teams carry a validated checkout time before an owner
-  // exists. Only the absence of that clock permits the separate handover wait.
+  // CourseBuilder checkouts (signed-in, native guest teams and native guest
+  // individuals) carry a validated checkout time before their row exists.
+  // Only the absence of that clock permits the separate handover wait.
   const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
   const unpaid = neverPaid(snapshot.status, signal ? (event.data.signal?.type ?? "") : undefined);
-  const checkoutWindowExpired =
-    snapshot.checkoutCreatedAt !== undefined &&
-    (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
+  // A checkout event retries for its row at any age, so a payment late in a
+  // long session still finds it (Yolk, PR 236). Inngest's retries bound it, and
+  // an event that still has no row then alerts not-ready-retries-exhausted
+  // naming its subscription. A waiting retry holds no concurrency slot. It does
+  // not read Stripe again: the snapshot is its own memoized step, so a retry
+  // reconciles the first read. That is safe because reconcileBilling ignores a
+  // read older than the row's last observation and never reopens a canceled
+  // row, so a late retry can't undo what later events wrote.
   const reconciled = await reconcileStep(
     run,
     "reconcile subscription",
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
-    canRaceCheckout && nativeCheckout && !checkoutWindowExpired && !unpaid
-      ? "retry"
-      : "acknowledge",
+    canRaceCheckout && nativeCheckout && !unpaid ? "retry" : "acknowledge",
   );
   if (reconciled.status === "not-ready") {
     // No row is due before a payment, and a payment sends its own events.
@@ -670,7 +682,6 @@ export async function handleSubscriptionBillingEvent(
     });
     if (handedOver?.kind === "exhausted")
       reportSubscriptionAlert("handed-over-row-wait-exhausted", detail);
-    else if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
     else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
     return { status: "skipped", reason: "no-local-subscription" } as const;
   }

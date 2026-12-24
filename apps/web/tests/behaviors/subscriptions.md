@@ -29,8 +29,8 @@ changes ownership at checkout.
   roster, and atomically updates that projection and the authoritative state. Both prior grant
   identity schemes are retired in favor of one subscription/beneficiary ID.
 - Inngest retries transient failures. A subscription event or paid invoice arriving before
-  the first checkout row can retry within 15 minutes of a known checkout subscription's
-  creation. Other missing rows leave a receipt. Duplicate or older observations leave the
+  the first checkout row retries at any age for a known checkout subscription, until Inngest's
+  retries run out. Other missing rows leave a receipt. Duplicate or older observations leave the
   locked state untouched. Final cancellation cannot reactivate the same subscription.
 - Billing ownership is read separately from access eligibility, so an unpaid or canceled owner
   can still open billing. Team beneficiaries do not receive another person's billing portal.
@@ -323,7 +323,8 @@ Open, with sizes (agent hours; each can run in parallel unless noted):
   database and every other error logs no message.
 - A local row that stays missing (`SubscriptionNotReadyError`) retries; when Inngest gives up, the
   failure handler logs `alert=not-ready-retries-exhausted` (any other exhausted failure logs
-  `alert=retries-exhausted`), with the event ID and error name, plus `message` only for an exact
+  `alert=retries-exhausted`), with the event ID, the subscription ID when the event's object
+  is a subscription, and the error name, plus `message` only for an exact
   match in the closed `KNOWN_FIXED_ERROR_MESSAGES` catalog (enforced on both in-process
   `FixedMessageError` instances and post-serialization payloads), never arbitrary error messages.
 - Every skip logs one `[egghead-subscriptions] skipped reason=...` line; data errors add

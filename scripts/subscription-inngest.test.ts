@@ -20,7 +20,13 @@ import {
   type RoutedEvent,
 } from "../apps/web/src/subscriptions/ownership-seam";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
-import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
+import { teamCheckoutMetadata } from "@egghead/core/membership-offer";
+import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
+import {
+  reconcileBilling,
+  type SubscriptionSnapshot,
+  type SubscriptionState,
+} from "../apps/web/src/subscriptions/lifecycle";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import {
   BILLING_SIGNAL_EVENT,
@@ -704,7 +710,7 @@ function checkoutHarness(input: {
 }
 
 for (const type of ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"]) {
-  void test(`${type}: unknown rows ack, checkout races retry only inside their bounded window`, async () => {
+  void test(`${type}: unknown rows ack, and checkout races retry at any age`, async () => {
     let clock = 100_000;
     let ready = false;
     const h = harness({
@@ -739,18 +745,14 @@ for (const type of ["invoice.paid", "invoice.payment_succeeded", "customer.subsc
       "billing before checkout converges after the row appears",
     );
     ready = false;
-    clock += 15 * 60 * 1000 + 1;
+    // A day later the race still retries: Inngest's retries bound it, then alert.
+    clock += 24 * 60 * 60 * 1000;
     const alerts = mock.method(console, "error", () => {});
     try {
-      assert.deepEqual(await handleSubscriptionBillingEvent(input, h.run, h.deps), {
-        status: "skipped",
-        reason: "no-local-subscription",
+      await assert.rejects(handleSubscriptionBillingEvent(input, h.run, h.deps), {
+        name: "SubscriptionNotReadyError",
       });
-      assert.ok(
-        alerts.mock.calls.some((call) =>
-          String(call.arguments[0]).includes("checkout-row-window-expired"),
-        ),
-      );
+      assert.equal(alerts.mock.calls.length, 0);
     } finally {
       alerts.mock.restore();
     }
@@ -1248,10 +1250,10 @@ await test("S5 retry: a customer CB does not own now, and a checkout-born row, k
     "one ownership read, nothing else added",
   );
   assert.deepEqual(withWaiter.lines, today.lines);
-  // A checkout-born subscription past its 15-minute window keeps its own alert.
+  // A checkout-born subscription, however old, retries for its row instead.
   const checkout = handedOverHarness({ ownsAt: () => true, checkoutCreatedAt: 1 });
-  checkout.deps.now = () => 1000 + 15 * 60 * 1000;
-  const expired = await capturedErrors(() =>
+  checkout.deps.now = () => 1000 + 24 * 60 * 60 * 1000;
+  await assert.rejects(
     handleSubscriptionBillingEvent(
       updated(100),
       checkout.run,
@@ -1259,11 +1261,10 @@ await test("S5 retry: a customer CB does not own now, and a checkout-born row, k
       undefined,
       checkout.wait,
     ),
+    { name: "SubscriptionNotReadyError" },
   );
-  assert.deepEqual(expired.result, { status: "skipped", reason: "no-local-subscription" });
   assert.deepEqual(checkout.waits, []);
   assert.equal(checkout.checks(), 0);
-  assert.ok(expired.lines.some((line) => line.includes("checkout-row-window-expired")));
 });
 
 await test("S5 retry: waits that run out raise a value-free alert naming the event and subscription", async () => {
@@ -1429,6 +1430,356 @@ await test("never paid: a paid team checkout with no row still retries inside it
   await assert.rejects(
     handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
     { name: "SubscriptionNotReadyError" },
+  );
+});
+
+// Native guest individual checkouts (signup=native plus signup_intent_id)
+// get the checkout window, never the handed-over-team wait. The snapshot is
+// the real normaliser over a stamped Stripe subscription, and CB owns the
+// customer, so only the stamp keeps the handover wait off.
+const GUEST_INTENT = "8b0a3c55-1f2e-4d6a-9b7c-2e5f8a1d3c4b";
+const guestIndividualTags = {
+  site: "egghead.io",
+  egghead_owner: "cb",
+  egghead_checkout: "membership-v1",
+  egghead_checkout_id: GUEST_INTENT,
+  signup: "native",
+  signup_intent_id: GUEST_INTENT,
+  productId: "egghead-pro",
+  priceId: "egghead-pro-annual",
+  bulk: "false",
+};
+const CHECKOUT_CREATED = 1;
+const guestIndividualSubscription = (status: string, metadata: Record<string, string>) => ({
+  ...stripeSubscription(status),
+  created: CHECKOUT_CREATED,
+  livemode: false,
+  metadata,
+});
+function guestIndividualHarness(
+  status: SubscriptionSnapshot["status"],
+  nowMs: number,
+  metadata: Record<string, string> = guestIndividualTags,
+) {
+  const waits: number[] = [];
+  let checks = 0;
+  const h = harness({
+    now: () => nowMs,
+    reconcile: async () => ({ status: "not-ready" }),
+    ownsCustomerNow: async () => {
+      checks += 1;
+      return true;
+    },
+    loadSnapshot: async (_id, event) =>
+      normalizeStripeBillingSnapshot(guestIndividualSubscription(status, metadata), {
+        ...event,
+        createdAt: event.createdAt ?? 50,
+        observedAt: 1000,
+      }),
+  });
+  const wait = async (attempt: number) => {
+    waits.push(attempt);
+  };
+  return { ...h, waits, wait, checks: () => checks };
+}
+const guestIds = '{"stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic"}';
+
+// The three checkout stamps the snapshot knows. A Stripe subscription's
+// `created` is the first card tried, so a session open 35 minutes (24 hours
+// signed in) can take its payment long after it.
+const teamQuote = quoteTeam(
+  { interval: "annual", quantity: 5 },
+  { mode: "test", country: "US", pinnedPrice: "price_annual" },
+);
+assert.ok(teamQuote);
+const checkoutKinds = {
+  "signed-in": {
+    site: "egghead.io",
+    egghead_owner: "cb",
+    egghead_checkout: "membership-v1",
+    egghead_checkout_id: GUEST_INTENT,
+    userId: "buyer",
+    organizationId: "org",
+    productId: "egghead-pro",
+    priceId: "egghead-pro-annual",
+    bulk: "false",
+  },
+  "guest team": teamCheckoutMetadata({
+    action: "team-signup-checkout",
+    quote: teamQuote,
+    quantity: teamQuote.quantity,
+    orderKey: teamOrderKey(teamQuote),
+    expiresAt: 1,
+    signupIntentId: GUEST_INTENT,
+    attempt: 1,
+    email: "buyer@example.invalid",
+  }),
+  "guest individual": guestIndividualTags,
+};
+const minute = (n: number) => CHECKOUT_CREATED * 1000 + n * 60 * 1000;
+
+await mapInOrder(Object.entries(checkoutKinds), ([kind, tags]) =>
+  test(`a ${kind} payment at minute 20 whose event beats its row retries, with no alert and no handover wait`, async () => {
+    const h = guestIndividualHarness("active", minute(20), tags);
+    assert.equal(
+      normalizeStripeBillingSnapshot(guestIndividualSubscription("active", tags), {
+        id: "evt_synthetic",
+        kind: "subscription_update",
+        createdAt: 50,
+        observedAt: 1000,
+      }).checkoutCreatedAt,
+      CHECKOUT_CREATED,
+      "the stamp is recognised",
+    );
+    const { result, lines } = await capturedErrors(() =>
+      handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait).then(
+        (value) => ({ settled: value }),
+        (error: unknown) => ({ thrown: error instanceof Error ? error.name : "unknown" }),
+      ),
+    );
+    assert.deepEqual(result, { thrown: "SubscriptionNotReadyError" });
+    assert.deepEqual(lines, []);
+    assert.deepEqual([h.waits, h.checks()], [[], 0]);
+  }),
+);
+
+await test("a native guest individual stamp gives the snapshot its checkout time; a broken stamp does not", () => {
+  const event = {
+    id: "evt_synthetic",
+    kind: "subscription_update" as const,
+    createdAt: 50,
+    observedAt: 1000,
+  };
+  const stamped = normalizeStripeBillingSnapshot(
+    guestIndividualSubscription("active", guestIndividualTags),
+    event,
+  );
+  assert.equal(stamped.checkoutCreatedAt, CHECKOUT_CREATED);
+  for (const broken of [
+    { ...guestIndividualTags, signup_intent_id: "0c0a3c55-1f2e-4d6a-9b7c-2e5f8a1d3c4b" },
+    { ...guestIndividualTags, egghead_team: "1" },
+    { ...guestIndividualTags, userId: "user" },
+    { ...guestIndividualTags, egghead_owner: "rails" },
+  ])
+    assert.equal(
+      normalizeStripeBillingSnapshot(guestIndividualSubscription("active", broken), event)
+        .checkoutCreatedAt,
+      undefined,
+    );
+});
+
+/** Inngest's default: the first attempt and 4 retries, each throwing while
+ * the row is missing, then the function's failure handler. */
+async function untilRetriesRunOut(
+  event: Parameters<typeof handleSubscriptionBillingEvent>[0],
+  h: ReturnType<typeof guestIndividualHarness>,
+) {
+  return capturedErrors(async () => {
+    const thrown: unknown[] = [];
+    await mapInOrder([1, 2, 3, 4, 5], () =>
+      handleSubscriptionBillingEvent(event, h.run, h.deps, undefined, h.wait).then(
+        () => assert.fail("a missing row must throw for Inngest to retry"),
+        (error: unknown) => {
+          thrown.push(error);
+        },
+      ),
+    );
+    const last = thrown.at(-1);
+    assert.equal(last instanceof Error && last.name, "SubscriptionNotReadyError");
+    alertOnRetriesExhausted({
+      error: last,
+      event: { name: "inngest/function.failed", data: { event } },
+    });
+    return thrown.length;
+  });
+}
+const exhausted = (signal: string) =>
+  `[egghead-subscriptions] alert=not-ready-retries-exhausted {"function":"${signal}","stripeEventId":"evt_synthetic","stripeSubscriptionId":"sub_synthetic","error":"SubscriptionNotReadyError"}`;
+
+// A held signup (parked at fulfilment) has paid and has no row on purpose.
+// Each of its normal Stripe events retries, runs out and alerts once, naming
+// the subscription. CHECKOUT.md "What a held signup raises" lists them.
+await test("a held signup's own events each alert not-ready-retries-exhausted once, naming the subscription", async () => {
+  const lines: string[] = [];
+  await mapInOrder(
+    ["customer.subscription.created", "invoice.paid", "invoice.payment_succeeded", undefined],
+    async (type) => {
+      const h = guestIndividualHarness("active", minute(2));
+      const event = billingEvent(type);
+      const run = await untilRetriesRunOut(event, h);
+      assert.equal(run.result, 5);
+      assert.deepEqual([h.waits, h.checks()], [[], 0]);
+      lines.push(...run.lines.filter((line) => line.includes("alert=")));
+    },
+  );
+  assert.deepEqual(lines, [
+    exhausted(BILLING_SIGNAL_EVENT),
+    exhausted(BILLING_SIGNAL_EVENT),
+    exhausted(BILLING_SIGNAL_EVENT),
+    exhausted(UPDATED),
+  ]);
+});
+
+await test("a held signup's cancel soon after payment retries, then alerts not-ready-retries-exhausted naming it", async () => {
+  const h = guestIndividualHarness("canceled", minute(10));
+  const event = billingEvent("deleted");
+  const run = await untilRetriesRunOut(event, h);
+  assert.deepEqual([h.waits, h.checks()], [[], 0]);
+  assert.deepEqual(
+    run.lines.filter((line) => line.includes("alert=")),
+    [exhausted(SUBSCRIPTION_DELETED_EVENT)],
+  );
+});
+
+// Inngest memoizes a step that returned, so a retry reuses the first Stripe
+// read. A retry that runs after its row appeared and was canceled therefore
+// carries an old `active` read; reconcileBilling must leave the row canceled.
+await test("a paid event retrying with an old active read leaves a row canceled since", async () => {
+  const h = guestIndividualHarness("active", minute(2));
+  let loads = 0;
+  const load = h.deps.loadSnapshot;
+  h.deps.loadSnapshot = async (id, about) => {
+    loads += 1;
+    return load(id, about);
+  };
+  let row: SubscriptionState | null = null;
+  let outcome = "";
+  h.deps.reconcile = async (snapshot) => {
+    if (!row) return { status: "not-ready" };
+    const result = reconcileBilling(row, snapshot);
+    row = result.state;
+    outcome = result.status;
+    return { status: result.status, subscriptionId: "local", assignedSeats: 1 };
+  };
+  // As Inngest does: a step that returned is replayed, one that threw runs again.
+  const memo = new Map<string, unknown>();
+  const run: StepRun = async (name, work) => {
+    if (!memo.has(name)) memo.set(name, JSON.parse(JSON.stringify(await work())));
+    return memo.get(name);
+  };
+  const event = billingEvent("invoice.paid");
+  await assert.rejects(handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait), {
+    name: "SubscriptionNotReadyError",
+  });
+  // Fulfilment writes the row, then support cancels it, both seen after the
+  // first read (observedAt 1000).
+  const fulfilled = reconcileBilling(
+    {
+      ownerId: "buyer",
+      kind: "individual",
+      seats: 1,
+      status: "active",
+      currentPeriodEnd: 5000,
+      revision: null,
+      reduction: null,
+      assignments: [{ userId: "buyer", assignedAt: 1 }],
+    },
+    {
+      stripeSubscriptionId: "sub_synthetic",
+      status: "active",
+      seats: 1,
+      currentPeriodEnd: 5000,
+      event: { id: "evt_checkout", kind: "checkout", createdAt: 60, observedAt: 1500 },
+    },
+  ).state;
+  row = reconcileBilling(fulfilled, {
+    stripeSubscriptionId: "sub_synthetic",
+    status: "canceled",
+    seats: 1,
+    currentPeriodEnd: null,
+    event: { id: "evt_deleted", kind: "subscription_deleted", createdAt: 70, observedAt: 2000 },
+  }).state;
+  assert.equal(row.status, "canceled");
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait),
+  );
+  assert.equal(loads, 1, "the retry reused the first Stripe read");
+  assert.equal(outcome, "unchanged");
+  assert.equal(row.status, "canceled");
+  assert.deepEqual(result, { status: "unchanged", subscriptionId: "local" });
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [],
+  );
+});
+
+// A refund can't race a checkout, so it never retries: at any age it alerts
+// unmatched-billing-signal at once, naming the subscription.
+await mapInOrder(
+  [
+    { status: "canceled", at: 10 },
+    { status: "active", at: 10 },
+    { status: "canceled", at: 24 * 60 },
+  ] as const,
+  ({ status, at }) =>
+    test(`a held signup's refund (${status}, minute ${at}) alerts only unmatched-billing-signal, at once`, async () => {
+      const h = guestIndividualHarness(status, minute(at));
+      const { result, lines } = await capturedErrors(() =>
+        handleSubscriptionBillingEvent(
+          billingEvent("charge.refunded"),
+          h.run,
+          h.deps,
+          undefined,
+          h.wait,
+        ),
+      );
+      assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+      assert.deepEqual([h.waits, h.checks()], [[], 0]);
+      assert.deepEqual(
+        lines.filter((line) => line.includes("alert=")),
+        [`[egghead-subscriptions] alert=unmatched-billing-signal ${guestIds}`],
+      );
+    }),
+);
+
+await test("the alert names only a sub_ object id", () => {
+  const lines: string[] = [];
+  const error = mock.method(console, "error", (line: unknown) => {
+    lines.push(String(line));
+  });
+  try {
+    for (const objectId of ["in_synthetic", "not a sub_ id", 7])
+      alertOnRetriesExhausted({
+        error: { name: "SubscriptionNotReadyError" },
+        event: {
+          name: "inngest/function.failed",
+          data: {
+            event: {
+              name: BILLING_SIGNAL_EVENT,
+              data: { stripeEvent: { id: "evt_synthetic", data: { object: { id: objectId } } } },
+            },
+          },
+        },
+      });
+  } finally {
+    error.mock.restore();
+  }
+  assert.equal(lines.length, 3);
+  assert.equal(
+    lines.some((line) => line.includes("stripeSubscriptionId")),
+    false,
+  );
+});
+
+await test("a stamped native guest individual that never paid keeps main's quiet receipt", async () => {
+  const h = guestIndividualHarness("incomplete", minute(15));
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "never-paid-subscription" });
+  assert.deepEqual(lines, [`[egghead-subscriptions] receipt=never-paid-subscription ${guestIds}`]);
+});
+
+await test("an unstamped customer CB owns, a real handed-over team, still takes the long wait and its alert", async () => {
+  const h = guestIndividualHarness("active", minute(15), {});
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [`[egghead-subscriptions] alert=handed-over-row-wait-exhausted ${guestIds}`],
   );
 });
 
