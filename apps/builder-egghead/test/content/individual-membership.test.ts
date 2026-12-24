@@ -512,9 +512,24 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.params.metadata).not.toHaveProperty('userId')
-	// Web replays creates from before full price had an expiry: send neither field.
-	expect(f.params).not.toHaveProperty('expires_at')
-	expect(f.params.metadata).not.toHaveProperty('signup_attempt')
+	// Exactly what a request without an expiry sent before web reserved one.
+	// Web replays those under their own key, and Stripe refuses any difference.
+	const metadata = {
+		site: 'egghead.io', country: 'US', productId: 'egghead-pro', priceId: 'egghead-pro-annual',
+		stripePriceId: 'price_annual', bulk: 'false', egghead_owner: 'cb', egghead_checkout: 'membership-v1',
+		egghead_checkout_id: intentId, signup: 'native', signup_intent_id: intentId,
+	}
+	expect(f.open.mock.calls[0]?.[0]).toStrictEqual({
+		mode: 'subscription',
+		payment_method_types: ['card'],
+		line_items: [{ price: 'price_annual', quantity: 1 }],
+		customer: guest.id,
+		client_reference_id: intentId,
+		metadata,
+		subscription_data: { metadata },
+		success_url: MEMBERSHIP_ORIGIN + '/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+		cancel_url: MEMBERSHIP_ORIGIN + '/pricing?checkout=individual&cancelled=1',
+	})
 	expect(f.params.line_items).toEqual([{ price: 'price_annual', quantity: 1 }])
 	await f.send({ ...signup, attempt: 3 }, signupLive)
 	expect(f.open.mock.calls[2]?.[1]).toEqual({
@@ -536,6 +551,9 @@ it('native signup checkout: a full-price session closes at the expiry web reserv
 		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
 	])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
+	for (const bad of [0, -1, expiresAt + 0.5, String(expiresAt), null])
+		expect((await f.send({ ...signup, expiresAt: bad }, signupLive)).status).toBe(400)
+	expect(f.open).toHaveBeenCalledTimes(2)
 })
 
 it('stamps a lapsed returner on the session alone, and refuses a session Stripe returns without it', async () => {
