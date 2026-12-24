@@ -42,11 +42,12 @@ import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
 /**
  * A handed-over team (team seats S5) has no checkout metadata, so it never
- * takes the checkout retry in handleSubscriptionBillingEvent. While CB owns its customer and has no row yet,
- * the billing function sleeps this long and reconciles again, at most
- * MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min = 2 h 15 min. That is past a
- * handback's flip (written 15 minutes ahead) and the adoption runner's retries,
- * so the wait ends with the row, with the handback, or with an alert.
+ * takes the checkout retry in handleSubscriptionBillingEvent. While CB owns its
+ * customer and has no row yet, the billing function sleeps this long and
+ * reconciles again, at most MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min =
+ * 2 h 15 min. That is past a handback's flip (written 15 minutes ahead) and the
+ * adoption runner's retries, so the wait ends with the row, with the handback,
+ * or with an alert.
  */
 export const HANDED_OVER_ROW_WAIT_MS = 15 * 60 * 1000;
 export const MAX_HANDED_OVER_ROW_WAITS = 9;
@@ -637,8 +638,11 @@ export async function handleSubscriptionBillingEvent(
   // A checkout event retries for its row at any age, so a payment late in a
   // long session still finds it (Yolk, PR 236). Inngest's retries bound it, and
   // an event that still has no row then alerts not-ready-retries-exhausted
-  // naming its subscription. A waiting retry holds no concurrency slot, and
-  // each attempt reads Stripe afresh, so later events neither queue nor reorder.
+  // naming its subscription. A waiting retry holds no concurrency slot. It does
+  // not read Stripe again: the snapshot is its own memoized step, so a retry
+  // reconciles the first read. That is safe because reconcileBilling ignores a
+  // read older than the row's last observation and never reopens a canceled
+  // row, so a late retry can't undo what later events wrote.
   const reconciled = await reconcileStep(
     run,
     "reconcile subscription",

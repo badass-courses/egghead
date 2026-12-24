@@ -22,7 +22,11 @@ import {
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { teamCheckoutMetadata } from "@egghead/core/membership-offer";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
-import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
+import {
+  reconcileBilling,
+  type SubscriptionSnapshot,
+  type SubscriptionState,
+} from "../apps/web/src/subscriptions/lifecycle";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import {
   BILLING_SIGNAL_EVENT,
@@ -1624,6 +1628,78 @@ await test("a held signup's cancel soon after payment retries, then alerts not-r
   assert.deepEqual(
     run.lines.filter((line) => line.includes("alert=")),
     [exhausted(SUBSCRIPTION_DELETED_EVENT)],
+  );
+});
+
+// Inngest memoizes a step that returned, so a retry reuses the first Stripe
+// read. A retry that runs after its row appeared and was canceled therefore
+// carries an old `active` read; reconcileBilling must leave the row canceled.
+await test("a paid event retrying with an old active read leaves a row canceled since", async () => {
+  const h = guestIndividualHarness("active", minute(2));
+  let loads = 0;
+  const load = h.deps.loadSnapshot;
+  h.deps.loadSnapshot = async (id, about) => {
+    loads += 1;
+    return load(id, about);
+  };
+  let row: SubscriptionState | null = null;
+  let outcome = "";
+  h.deps.reconcile = async (snapshot) => {
+    if (!row) return { status: "not-ready" };
+    const result = reconcileBilling(row, snapshot);
+    row = result.state;
+    outcome = result.status;
+    return { status: result.status, subscriptionId: "local", assignedSeats: 1 };
+  };
+  // As Inngest does: a step that returned is replayed, one that threw runs again.
+  const memo = new Map<string, unknown>();
+  const run: StepRun = async (name, work) => {
+    if (!memo.has(name)) memo.set(name, JSON.parse(JSON.stringify(await work())));
+    return memo.get(name);
+  };
+  const event = billingEvent("invoice.paid");
+  await assert.rejects(handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait), {
+    name: "SubscriptionNotReadyError",
+  });
+  // Fulfilment writes the row, then support cancels it, both seen after the
+  // first read (observedAt 1000).
+  const fulfilled = reconcileBilling(
+    {
+      ownerId: "buyer",
+      kind: "individual",
+      seats: 1,
+      status: "active",
+      currentPeriodEnd: 5000,
+      revision: null,
+      reduction: null,
+      assignments: [{ userId: "buyer", assignedAt: 1 }],
+    },
+    {
+      stripeSubscriptionId: "sub_synthetic",
+      status: "active",
+      seats: 1,
+      currentPeriodEnd: 5000,
+      event: { id: "evt_checkout", kind: "checkout", createdAt: 60, observedAt: 1500 },
+    },
+  ).state;
+  row = reconcileBilling(fulfilled, {
+    stripeSubscriptionId: "sub_synthetic",
+    status: "canceled",
+    seats: 1,
+    currentPeriodEnd: null,
+    event: { id: "evt_deleted", kind: "subscription_deleted", createdAt: 70, observedAt: 2000 },
+  }).state;
+  assert.equal(row.status, "canceled");
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(event, run, h.deps, undefined, h.wait),
+  );
+  assert.equal(loads, 1, "the retry reused the first Stripe read");
+  assert.equal(outcome, "unchanged");
+  assert.equal(row.status, "canceled");
+  assert.deepEqual(result, { status: "unchanged", subscriptionId: "local" });
+  assert.deepEqual(
+    lines.filter((line) => line.includes("alert=")),
+    [],
   );
 });
 
