@@ -625,7 +625,8 @@ recovers by itself once Stripe ends the subscription. Builder has a team version
 of both signup alerts: `team-expired-still-payable` (act now) and
 `team-invoices-forbidden`. The steps are the same as for the signup ones. A team
 buyer can't open a second checkout meanwhile, so clearing the old one is also what
-lets them continue.
+lets them continue. Web logs `team-invoices-forbidden` too, about its own key: the
+project on the line says which key needs the access.
 
 A team session closes 31 minutes after web pins its expiry. Both apps refuse one
 further off than a signup session's 35 minutes plus 15 seconds. **Never raise what
