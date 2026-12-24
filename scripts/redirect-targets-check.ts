@@ -1,6 +1,6 @@
 // Checks that every hardcoded redirect target answers 200 on a running site.
 //
-//   pnpm routing:redirect-targets --base https://beta.egghead.io
+//   pnpm routing:redirect-targets --base https://egghead-web.vercel.app
 //
 // The parity test proves a target matches an app route, but /[slug] matches
 // any slug. This asks the real site: each LEGACY_REDIRECTS destination with no
@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 import { LEGACY_REDIRECTS } from "../apps/web/src/routing/legacy-redirects";
 
 const { values } = parseArgs({
-  options: { base: { type: "string", default: "https://beta.egghead.io" } },
+  options: { base: { type: "string", default: "https://egghead-web.vercel.app" } },
 });
 
 const targets = new Map<string, string[]>();
