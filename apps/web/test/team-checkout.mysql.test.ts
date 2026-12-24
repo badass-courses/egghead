@@ -2,7 +2,7 @@
 // schema. Builder accepts only live-shaped orders. Fake that environment and
 // intercept both HTTP transports, keeping the real SQL writer on local MySQL.
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Stripe from "stripe";
 import {
   getMembershipStripeProvider,
@@ -55,6 +55,10 @@ import {
   builderTeamCheckout,
   expireBuilderTeamCheckout,
 } from "../src/subscriptions/builder-payments";
+import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
+import { mysqlTable } from "../src/db/mysql-table";
+import { getMembershipServices } from "../src/subscriptions/catalog";
+import { membershipCheckoutCustomer } from "../src/subscriptions/checkout";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import { handleMembershipWebhook } from "../src/subscriptions/membership-webhook";
 import { ensurePersonalOrganization } from "../src/subscriptions/personal-organization";
@@ -197,7 +201,12 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         return Response.json({ data: [customer], has_more: false });
       if (path === "/v1/customers") {
         // Each guest attempt has its own key. Only the first attempt's is known.
-        if (status === "open") expect(request.headers.get("idempotency-key")).toBe(keys.customer);
+        // A signed-in buyer's customer is keyed by user, as the builder makes it.
+        const owner = "userId" in session.metadata ? session.metadata.userId : null;
+        const expected = owner
+          ? "egghead-pro-customer-" + createHash("sha256").update(owner).digest("hex")
+          : keys.customer;
+        if (status === "open") expect(request.headers.get("idempotency-key")).toBe(expected);
         expect(form.get("email") === customer.email).toBe(true);
         return Response.json(customer);
       }
@@ -294,7 +303,14 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   };
 }
 
-async function start(interval: TeamQuoteV1["interval"], quantity: number, guest: boolean) {
+/** A signed-in buyer either already has a saved Stripe customer or gets one now. */
+type Customer = "saved" | "new";
+async function start(
+  interval: TeamQuoteV1["interval"],
+  quantity: number,
+  guest: boolean,
+  customer: Customer = "saved",
+) {
   const price = proFixturePrice(interval);
   const priceKey = "EGGHEAD_PRO_" + interval.toUpperCase() + "_PRICE";
   const key = randomBytes(32).toString("hex");
@@ -354,7 +370,7 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
     buyer.kind === "signed" ? { userId, organizationId: buyer.organizationId } : undefined;
   const order = paidTeam(quote, actor, guest ? attempt.intentId : attempt.pin.id, email, id);
   const customerId = order.customer.id;
-  if (actor)
+  if (actor && customer === "saved")
     await pool.query(
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
       ["mc-" + id, userId, customerId],
@@ -370,20 +386,23 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
   paymentsAdapter.stripe = stripe;
   fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
   const mapping = { merchantAccountId: "it-preview", status: 1 };
+  // Saved customers go through the real membership writer and CourseBuilder's
+  // adapter on it, as in production: the writer refuses any statement outside
+  // its allowlist. Only the catalogue rows, which this database lacks, are stubbed.
+  const writer = getMembershipDatabase();
+  const real = mySqlDrizzleAdapter(writer, mysqlTable);
   fixture.services.mockReturnValue({
     configuration: { live: true, productId: quote.product },
     payments: paymentsAdapter,
     db: {
       query: {
         merchantAccount: { findFirst: async () => mapping },
-        merchantCustomer: {
-          findFirst: async () => ({ ...mapping, userId, identifier: customerId }),
-        },
+        merchantCustomer: writer.query.merchantCustomer,
       },
     },
     adapter: {
-      getMerchantCustomerForUserId: async () => ({ ...mapping, userId, identifier: customerId }),
-      createMerchantCustomer: async () => assert.fail("The buyer already has a customer"),
+      getMerchantCustomerForUserId: real.getMerchantCustomerForUserId.bind(real),
+      createMerchantCustomer: real.createMerchantCustomer.bind(real),
       getMerchantProductForProductId: async () => ({
         ...mapping,
         id: "mp",
@@ -434,6 +453,24 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
       STRIPE_SECRET_TOKEN: "sk_live_synthetic",
     });
   });
+  if (actor && customer === "new") {
+    const services = getMembershipServices();
+    assert.ok(services);
+    expect(await membershipCheckoutCustomer(services, { id: userId, email }, "it-preview")).toBe(
+      customerId,
+    );
+    const [saved] = z
+      .array(z.object({ identifier: z.string(), status: z.number() }))
+      .parse(
+        (
+          await pool.query(
+            "SELECT identifier, status FROM egghead_MerchantCustomer WHERE userId = ? AND merchantAccountId = 'it-preview'",
+            [userId],
+          )
+        )[0],
+      );
+    expect(saved).toEqual({ identifier: customerId, status: 1 });
+  }
   const opened = await builderTeamCheckout({
     attempt,
     buyer: actor ? { ...actor, customerId } : { email },
@@ -781,10 +818,18 @@ for (const interval of ["monthly", "quarterly", "annual"] as const) {
   }
 }
 const CHECKOUT_URL = "https://checkout.stripe.com/c/pay/fixture";
-for (const guest of [true, false]) {
-  const buyer = guest ? "guest" : "signed-in buyer";
+for (const [guest, customer] of [
+  [true, "saved"],
+  [false, "saved"],
+  [false, "new"],
+] as const) {
+  const buyer = guest
+    ? "guest"
+    : customer === "new"
+      ? "signed-in buyer with no saved customer"
+      : "signed-in buyer";
   it(`an undeclined ${buyer} gets the same page back, or starts again with other seats`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     expect(await checkout.click()).toBe(CHECKOUT_URL);
     expect(await checkout.click(6)).toBe(
       teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
@@ -794,14 +839,14 @@ for (const guest of [true, false]) {
     expect(checkout.creates()).toBe(2);
   });
   it(`a declined ${buyer} gets the same page back to try another card`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     checkout.decline();
     expect(await checkout.click()).toBe(CHECKOUT_URL);
     expect(await checkout.click()).toBe(CHECKOUT_URL);
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
   });
   it(`a declined ${buyer} who changes seats starts again`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     checkout.decline();
     expect(await checkout.click(6)).toBe(
       teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
@@ -812,7 +857,7 @@ for (const guest of [true, false]) {
     expect(checkout.creates()).toBe(2);
   });
   it(`a declined ${buyer} whose session timed out starts again`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     checkout.decline();
     checkout.lapse();
     expect(await checkout.click()).toBe(
@@ -827,7 +872,7 @@ for (const guest of [true, false]) {
   it.each(["active", "incomplete"])(
     `a ${buyer} with another %s plan is stopped before going back, declined or not, or starting again`,
     async (plan) => {
-      const checkout = await start("annual", 5, guest);
+      const checkout = await start("annual", 5, guest, customer);
       checkout.subscribeElsewhere(plan);
       expect(await checkout.click()).toBe(support);
       checkout.decline();
@@ -841,12 +886,12 @@ for (const guest of [true, false]) {
     },
   );
   it(`a ${buyer} who paid a moment ago is stopped, even if the session still reads as open`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     checkout.decline({ subscription: "active", invoices: ["paid"] });
     expect(await checkout.click()).toBe(support);
   });
   it(`a declined ${buyer} waits while the expired session can still be paid, then recovers`, async () => {
-    const checkout = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest, customer);
     checkout.decline();
     checkout.lapse({ subscription: "incomplete", invoices: ["open"] });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
