@@ -30,6 +30,7 @@ import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
   openSignupSession,
+  SIGNUP_SESSION_SECONDS,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
@@ -104,11 +105,9 @@ function openLiveSession(
 ): Promise<SignupResult> {
   return builderSignupCheckout({
     ...(body.discount && claimed.quote
-      ? {
-          expiresAt: body.expiresAt,
-          discount: { selection: claimed.quote.selection, key: claimed.quote.key },
-        }
+      ? { discount: { selection: claimed.quote.selection, key: claimed.quote.key } }
       : {}),
+    expiresAt: body.expiresAt,
     action: "signup-checkout",
     signupIntentId: claimed.intentId,
     attempt: claimed.attempt,
@@ -222,7 +221,7 @@ export function signupSessionPorts(
   return {
     live,
     retrieve: async (sessionId) => readSession(await stripe.checkout.sessions.retrieve(sessionId)),
-    recoverDiscount: async (owner, pinned) => {
+    recoverSession: async (owner, pinned) => {
       // Only this intent's guest customers can own its missing session.
       // Never use a partial history or a search result as proof of absence.
       const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
@@ -250,7 +249,7 @@ export function signupSessionPorts(
             return false;
           const attempt = session.metadata["signup_attempt"];
           // Pre-stamp sessions have no attempt number. Only a still-live
-          // or paid session for the pinned discount can be its missing reply.
+          // or paid session for the pinned offer can be its missing reply.
           return attempt === undefined
             ? session.status !== "expired" &&
                 readSession(session).discountKey === pinned.discountKey
@@ -272,16 +271,12 @@ export function signupSessionPorts(
       )
         throw new FixedMessageError("Invalid signup order");
       const reserved = owner.step.kind === "recover" ? owner.step.deadline : undefined;
-      const expiresAt = reserved ?? Math.floor(Date.now() / 1000) + 86400;
-      if (offer && !reserved && !(await store.reserveExpiry(owner, expiresAt))) return null;
+      const expiresAt = reserved ?? Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS;
+      if (!reserved && !(await store.reserveExpiry(owner, expiresAt))) return null;
       const body = {
-        ...(offer
-          ? {
-              attempt: owner.attempt,
-              expiresAt,
-              discount: { coupon: offer.coupon, snapshot: JSON.stringify(offer) },
-            }
-          : {}),
+        attempt: owner.attempt,
+        expiresAt,
+        ...(offer ? { discount: { coupon: offer.coupon, snapshot: JSON.stringify(offer) } } : {}),
         productId: PRO_PRODUCT,
         priceId: order.priceId,
         country: order.country,

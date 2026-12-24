@@ -814,7 +814,7 @@ void test("r3 p1: a recovery's unpinned begin loses to a claimant that pinned an
   assert.equal(await pin(stalled, later), false);
 });
 
-const { continueSignupCheckout, openSignupSession } =
+const { continueSignupCheckout, openSignupSession, SIGNUP_SESSION_SECONDS } =
   await import("../apps/web/src/signup/native-signup-checkout");
 type Claimed = import("../apps/web/src/signup/native-signup-intent-store").ClaimedSignupCheckout;
 type Order = import("../apps/web/src/signup/native-signup-intent-store").SignupCheckoutOrder;
@@ -827,6 +827,16 @@ function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: (
   const sessions: StripeSession[] = [];
   const orders = new Map<string, Order>();
   const create = async (claimed: Claimed, order: Order) => {
+    // As the runtime port does: the expiry is reserved before anything is sent.
+    if (
+      claimed.step.kind !== "recover" &&
+      !(await store.reserveSignupSessionExpiry(
+        writer,
+        claimed,
+        Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS,
+      ))
+    )
+      return null;
     await hooks.beforeCreate?.();
     const id = `cs_test_${claimed.intentId.slice(0, 8)}_${claimed.attempt}`;
     const prior = orders.get(id);
@@ -881,7 +891,7 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
                 return found;
               },
               create: stripe.create,
-              recoverDiscount: async (owner) =>
+              recoverSession: async (owner) =>
                 stripe.sessions.find(
                   (session) =>
                     session.id === `cs_test_${owner.intentId.slice(0, 8)}_${owner.attempt}`,
@@ -999,6 +1009,7 @@ void test("replacing an attempt preserves a newer unclicked discount link throug
   assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), quote);
   const stripe = fakeStripe();
   const sessionId = await stripe.create(replacement, order);
+  assert.ok(sessionId);
   assert.equal(await record(replacement, sessionId), true);
   assert.deepEqual(await click(stripe, NOW)(link), {
     kind: "redirect",
@@ -1158,6 +1169,107 @@ void test("r4 p3: past the recorded expiry, Stripe decides: a paid session is al
   assert.equal(other.sessions.length, 2);
   assert.equal((await attemptOf(expiredId))?.attempt, 2);
   assert.equal(other.sessions.filter((session) => session.status === "open").length, 1);
+});
+
+/** An intent whose click left a recorded session, two days from its expiry. */
+async function abandoned(n: number, sessionId: string) {
+  const id = hmac(n);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  assert.equal(await pin(first), true);
+  assert.equal(await record(first, sessionId), true);
+  return { id, first };
+}
+const releaseAt = new Date(NOW.getTime() + 2 * DAY + 1000);
+const releaseWith = (statuses: Record<string, string>, at = releaseAt) =>
+  store.releaseExpiredSignupSessions(writer, at, async (sessionId) => statuses[sessionId] ?? null);
+
+void test("release: a session Stripe expired leaves session_open for started, and the next click opens a new attempt", async () => {
+  const { id, first } = await abandoned(150, "cs_test_expired");
+  // Before the recorded expiry nothing is even read.
+  assert.equal((await releaseWith({ cs_test_expired: "expired" }, NOW)).released, 0);
+  assert.equal((await attemptOf(id))?.state, "session_open");
+  // A new link, unclicked, survives the release with its quote.
+  const quote = {
+    selection: "coupon:NEW",
+    key: "b".repeat(64),
+    interval: "monthly",
+    total: 2000,
+  } as const;
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: first.emailNormalized,
+      now: releaseAt,
+      quote,
+    }),
+  );
+  assert.equal((await releaseWith({ cs_test_expired: "expired" })).released, 1);
+  const [row] = z
+    .array(z.record(z.string(), z.unknown()))
+    .parse(
+      (
+        await db.query(
+          "SELECT state, attempt, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+          [id],
+        )
+      )[0],
+    );
+  assert.deepEqual(row, { state: "started", attempt: 1, sessionId: null, sessionExpiresAt: null });
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, releaseAt), quote);
+  // Released once: the second run finds nothing.
+  assert.equal((await releaseWith({ cs_test_expired: "expired" })).released, 0);
+  // The returning buyer gets a fresh session under fresh idempotency keys.
+  const stripe = fakeStripe();
+  assert.equal((await click(stripe, releaseAt)(link)).kind, "redirect");
+  assert.equal(stripe.sessions.length, 1);
+  const reopened = await attemptOf(id);
+  assert.equal(reopened?.state, "session_open");
+  assert.equal(reopened?.attempt, 2);
+});
+
+void test("release: a paid, open or unreadable session keeps its intent, and one failure never stops the rest", async () => {
+  const kept = {
+    cs_test_release_paid: await abandoned(151, "cs_test_release_paid"),
+    cs_test_release_open: await abandoned(152, "cs_test_release_open"),
+    cs_test_release_down: await abandoned(153, "cs_test_release_down"),
+  };
+  // More than a page, all after the failure in key order.
+  const expired = await mapInOrder(
+    Array.from({ length: 12 }, (_, index) => index),
+    (index) => abandoned(160 + index, `cs_test_release_expired_${index}`),
+  );
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, async (sessionId) => {
+    if (sessionId === "cs_test_release_down") throw new Error("Stripe is unavailable");
+    if (sessionId === "cs_test_release_paid") return "complete";
+    return sessionId.startsWith("cs_test_release_expired_") ? "expired" : "open";
+  });
+  assert.deepEqual(result, { released: 12, unread: 1 });
+  await mapInOrder(Object.entries(kept), async ([sessionId, { id }]) => {
+    const row = await attemptOf(id);
+    assert.deepEqual([row?.state, row?.sessionId], ["session_open", sessionId]);
+  });
+  await mapInOrder(expired, async ({ id }) =>
+    assert.equal((await attemptOf(id))?.state, "started"),
+  );
+});
+
+void test("release: a click that replaced the expired session during the Stripe read keeps its new one", async () => {
+  const { id, first } = await abandoned(154, "cs_test_replaced");
+  const result = await store.releaseExpiredSignupSessions(writer, releaseAt, async (sessionId) => {
+    if (sessionId !== "cs_test_replaced") return null;
+    const next = await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: releaseAt });
+    assert.ok(next);
+    assert.equal(await pin(next, releaseAt), true);
+    assert.equal(await record(next, "cs_test_replacement", releaseAt), true);
+    return "expired";
+  });
+  assert.equal(result.released, 0);
+  const row = await attemptOf(id);
+  assert.deepEqual(
+    [row?.state, row?.attempt, row?.sessionId],
+    ["session_open", 2, "cs_test_replacement"],
+  );
 });
 
 void test("PR 172 H6: recording a session never shortens an expiry a start refreshed since the claim", async () => {

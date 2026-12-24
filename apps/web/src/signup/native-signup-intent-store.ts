@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -340,7 +340,9 @@ export type SignupCheckoutStep =
   /** An earlier click owns the current attempt and recorded no session. With
    * a pinned order, replay that attempt's create under its own idempotency
    * key. With none, nothing was ever created under it (the pin comes first),
-   * so a new attempt may begin at once.
+   * so a new attempt may begin at once. `deadline` is the expiry reserved for
+   * the create, in unix seconds. Without one nothing was sent, except by a
+   * full-price attempt from before those reserved theirs.
    */
   | {
       readonly kind: "recover";
@@ -453,7 +455,7 @@ export async function claimSignupCheckoutLink(
           step: {
             kind: "recover",
             order,
-            ...(order?.discountKey && intent.sessionExpiresAt
+            ...(order && intent.sessionExpiresAt
               ? { deadline: Math.floor(intent.sessionExpiresAt.getTime() / 1000) }
               : {}),
           },
@@ -478,7 +480,10 @@ export async function claimSignupCheckoutLink(
 
 // A new email can arrive between a claim and either write. Read the current
 // link under the same lock as issuance, never from the earlier claim.
-async function lockSignupAttempt(tx: Transaction, claimed: ClaimedSignupCheckout) {
+async function lockSignupAttempt(
+  tx: Transaction,
+  claimed: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt">,
+) {
   const intent = await lockSignupLinkIntent(tx, claimed.intentId);
   if (
     !intent ||
@@ -505,8 +510,8 @@ export async function beginSignupCheckoutAttempt(
     readonly now: Date;
     /** Sol r3 pay p1: a recovery that saw no order begins only while the
      * attempt is still `opening` with no order, so a claimant that pinned
-     * (and maybe recorded) since keeps its session. A pinned discounted
-     * attempt can be taken unsent only before it reserves an expiry.
+     * (and maybe recorded) since keeps its session. A pinned attempt can be
+     * taken unsent only before it reserves an expiry.
      */
     readonly condition?: "unpinned" | "unsent" | undefined;
   },
@@ -579,7 +584,7 @@ export async function pinSignupCheckoutOrder(
   }
 }
 
-/** Fence a discounted create against an offer swap. Until this write wins,
+/** Fence a create against a replacement. Until this write wins,
  * a replacement can take the unsent attempt. After it wins, even a lost
  * response is bounded by the very same expires_at sent to Stripe.
  */
@@ -871,4 +876,104 @@ export async function sweepNativeSignupIntents(
     return run(done);
   };
   return run(0);
+}
+
+/** Stripe reads in flight at once. */
+const RELEASE_PAGE = 10;
+
+export type SignupSessionRelease = {
+  readonly released: number;
+  /** Sessions Stripe could not be read for; the next run tries them again. */
+  readonly unread: number;
+};
+
+/**
+ * Abandoned checkouts, run by the scheduled native-signup-retention function.
+ * An intent past its recorded session expiry goes back to `started`, the state
+ * a new link opens from, but only when Stripe itself says that session expired.
+ * A completed one is left for its delivery, however late.
+ */
+export async function releaseExpiredSignupSessions(
+  database: Database,
+  now: Date,
+  readStatus: (sessionId: string) => Promise<string | null>,
+): Promise<SignupSessionRelease> {
+  const page = async (after: string): Promise<SignupSessionRelease> => {
+    const rows = await database
+      .select({
+        identityHmac: nativeSignupIntents.identityHmac,
+        intentId: nativeSignupIntents.intentId,
+        attempt: nativeSignupIntents.attempt,
+        sessionId: nativeSignupIntents.sessionId,
+      })
+      .from(nativeSignupIntents)
+      .where(
+        and(
+          eq(nativeSignupIntents.state, "session_open"),
+          lt(nativeSignupIntents.sessionExpiresAt, now),
+          gt(nativeSignupIntents.identityHmac, after),
+        ),
+      )
+      .orderBy(asc(nativeSignupIntents.identityHmac))
+      .limit(RELEASE_PAGE);
+    const results = await Promise.all(
+      rows.map(async ({ sessionId, ...attempt }) => {
+        if (sessionId === null) return "kept";
+        const status = await readStatus(sessionId).catch(() => "unread");
+        if (status !== "expired") return status;
+        return (await releaseSignupSession(database, { ...attempt, sessionId }, now))
+          ? "released"
+          : "kept";
+      }),
+    );
+    const last = rows.at(-1);
+    const rest =
+      last && rows.length === RELEASE_PAGE
+        ? await page(last.identityHmac)
+        : { released: 0, unread: 0 };
+    return {
+      released: rest.released + results.filter((result) => result === "released").length,
+      unread: rest.unread + results.filter((result) => result === "unread").length,
+    };
+  };
+  return page("");
+}
+
+/** Under the intent lock, and only while this exact session is still the
+ * recorded one: a click or a delivery since the read wins. The attempt number
+ * stays, so the next one has fresh Stripe idempotency keys. So does the quote
+ * of an unclicked link.
+ */
+async function releaseSignupSession(
+  database: Database,
+  lapsed: Pick<ClaimedSignupCheckout, "identityHmac" | "intentId" | "attempt"> & {
+    readonly sessionId: string;
+  },
+  now: Date,
+) {
+  return database.transaction(async (tx) => {
+    const current = await lockSignupAttempt(tx, lapsed);
+    if (current?.intent.state !== "session_open" || current.intent.sessionId !== lapsed.sessionId)
+      return false;
+    await tx
+      .update(nativeSignupIntents)
+      .set({
+        state: "started",
+        attempt: lapsed.attempt,
+        attemptStartedAt: null,
+        attemptOrder: encodeSignupOrder(current.pending, null),
+        sessionId: null,
+        sessionExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, lapsed.identityHmac),
+          eq(nativeSignupIntents.intentId, lapsed.intentId),
+          eq(nativeSignupIntents.attempt, lapsed.attempt),
+          inArray(nativeSignupIntents.state, ["session_open"]),
+        ),
+      );
+    return true;
+  });
 }

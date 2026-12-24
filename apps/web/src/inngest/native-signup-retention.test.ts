@@ -5,11 +5,13 @@ vi.mock("../subscriptions/database", () => ({
   getMembershipDatabase: () => "writer",
   getMembershipSqlClient: () => "sql",
 }));
+vi.mock("../subscriptions/catalog", () => ({ getMembershipServices: () => null }));
 import {
   alertNativeSignupRetentionFailure,
   NATIVE_SIGNUP_RETENTION_CRON,
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
+  runSignupSessionRelease,
 } from "./native-signup-retention";
 import { FixedMessageError } from "../subscriptions/alerts";
 
@@ -74,6 +76,40 @@ it("touches nothing where membership writes are blocked or the intent table is a
     runNativeSignupRetention({ writesAllowed: () => true, ready, sweep, now: () => NOW }),
   ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
   expect(sweep).not.toHaveBeenCalled();
+});
+
+const status = async () => "expired";
+it("releases expired sessions on the writer; one Stripe cannot read warns by count alone", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const release = vi.fn(async () => ({ released: 2, unread: 1 }));
+  const deps = {
+    writesAllowed: () => true,
+    ready: async () => true,
+    sessionStatus: () => status,
+    release,
+    now: () => NOW,
+  };
+  await expect(runSignupSessionRelease(deps)).resolves.toEqual({
+    kind: "released",
+    released: 2,
+    unread: 1,
+  });
+  expect(release).toHaveBeenCalledExactlyOnceWith("writer", NOW, status);
+  expect(log.mock.calls).toEqual([
+    ['[egghead-subscriptions] alert=native-signup.sessions.unread {"unread":1}'],
+  ]);
+  const skipped = async (patch: Partial<typeof deps>, reason: string) =>
+    expect(runSignupSessionRelease({ ...deps, ...patch })).resolves.toEqual({
+      kind: "skipped",
+      reason,
+    });
+  await skipped({ writesAllowed: () => false }, "writes-blocked");
+  await skipped({ ready: async () => false }, "no-intent-table");
+  await expect(runSignupSessionRelease({ ...deps, sessionStatus: () => null })).resolves.toEqual({
+    kind: "skipped",
+    reason: "no-stripe",
+  });
+  expect(release).toHaveBeenCalledTimes(1);
 });
 
 it("logs fixed messages on retries exhausted while stripping plain Error text", () => {

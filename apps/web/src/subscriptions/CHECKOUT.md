@@ -432,6 +432,18 @@ Follow the hold steps above: Support verifies the person and payment, and
 Lockjaw issues an approved refund. Nothing refunds or emails the buyer
 automatically. A redelivered park keeps the first park's 30-day window.
 
+A signup session closes 31 minutes after it is created, at full price or
+discounted. Stripe's minimum is 30. An open session accepts one card after
+another, so a long one invites card testing. A buyer whose session expired
+starts again from pricing and gets a new one. This never moves a discount's own
+end date.
+
+Before every create, web reserves that expiry on the attempt, and a replay
+sends the same one. Replays stop once Stripe would refuse the expiry as too
+near, about a minute later. From then on a click looks up the attempt's session
+at Stripe and reuses it. If there is none, it opens a new attempt, about two
+minutes after the lost create.
+
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
 the old session and opens one at the current Price. If the buyer pays while
@@ -448,7 +460,7 @@ no recorded session still payable at the old Price:
   idempotency key with its pinned Price. Builder refuses that once the Price
   is gone, and Stripe would refuse a different Price under that key anyway
   (Piston, Sol r4 pay p1).
-- A recorded session stays payable at Stripe for up to 24 hours. Fulfilment
+- A recorded session stays payable at Stripe for up to 31 minutes. Fulfilment
   checks the paid Price against the configured one, so a buyer who pays an
   old-Price session after the rotation is held for Support (Piston, Sol r5
   pay p3).
@@ -464,9 +476,9 @@ FROM egghead_NativeSignupIntent;
 
 An attempt sits in `opening` only for the seconds between a click and its
 recorded session, so recheck after a minute if `opening` isn't 0. If
-`payable_sessions` isn't 0, wait for those sessions to expire, or simply wait
-24 hours after turning the flag off, which covers both. Turn the flag back on
-after both projects carry the new price IDs.
+`payable_sessions` isn't 0, wait for those sessions to expire. Sessions opened
+before the 31-minute expiry shipped last 24 hours, so trust the count, not the
+clock. Turn the flag back on after both projects carry the new price IDs.
 
 ### Pause and roll back
 
@@ -635,6 +647,14 @@ A new start at the address of a fulfilled intent begins a new intent. It keeps
 no link to the old account, so erasing that account later leaves the new
 guest's checkout alone.
 
+The same run then reads Stripe for each `session_open` intent past its recorded
+session expiry. If Stripe says the session expired, the intent goes back to
+`started`, so an abandoned checkout can read `session_open` for up to a day. A
+paid session is left for its delivery. This is a read because the live endpoint
+does not subscribe to `checkout.session.expired`. A session Stripe cannot read
+raises `native-signup.sessions.unread` with a count, and the next run retries
+it. Each run logs a `native-signup-session-release` receipt.
+
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:
 an address or row can outlive its retention point by up to a day, until the
@@ -671,13 +691,13 @@ review pricing and confirm their email again. Reconfirming a different offer
 closes the earlier unpaid session before opening another. If payment wins
 the race, the original order still fulfils.
 
-Before sending a discounted create, web reserves the Stripe expiry on the
+Before sending any signup create, web reserves the Stripe expiry on the
 attempt. Builder sends that expiry and stamps the attempt number on the
 session. If the response is lost and the offer changes, web checks the
 intent’s guest customers for that attempt and retrieves its current status.
 An unsent attempt can be replaced immediately. If a create may still be in
 flight and Stripe has no visible session, a retry waits until the session
-appears or the reserved expiry passes (at most 24 hours).
+appears or Stripe would refuse the create, about two minutes.
 
 Builder reads the guest customer from Stripe before creating Checkout, even
 when Stripe replays an earlier customer creation. A positive balance sends

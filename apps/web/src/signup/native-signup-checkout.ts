@@ -125,8 +125,10 @@ export type SignupSessionPorts = {
     owner: ClaimedSignupCheckout,
     order: SignupCheckoutOrder,
   ) => Promise<string | null | typeof signupDebitRefusal>;
-  /** A changed coupon cannot be replayed through the live catalog. */
-  readonly recoverDiscount: (
+  /** Finds this attempt's own session at Stripe when its create cannot be
+   * replayed: the coupon changed, or too little time is left for a create.
+   */
+  readonly recoverSession: (
     owner: ClaimedSignupCheckout,
     pinned: SignupCheckoutOrder,
   ) => Promise<string | null>;
@@ -161,6 +163,13 @@ const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason })
 const MAX_NEW_ATTEMPTS = 2;
 // Stripe refuses a new session with less than 30 minutes remaining.
 const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
+/** How long a new session stays payable. As short as Stripe allows, because an
+ * open session accepts one card after another (card testing, 2026-12-23). The
+ * extra minute covers the trip through the builder to Stripe.
+ */
+export const SIGNUP_SESSION_SECONDS = MIN_STRIPE_SESSION_SECONDS + 60;
+/** Clock skew plus a create already on its way, past the last moment Stripe accepts one. */
+const CREATE_SETTLE_SECONDS = 60;
 
 /**
  * Turn a claim into exactly one recorded, payable session for the intent, at
@@ -180,11 +189,10 @@ const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
  * - `reuse`: the recorded session, checked as above.
  * - `recover`: an attempt another click owns. No pinned order means nothing
  *   was created under it, so begin a new attempt, but only while it is still
- *   unpinned (r3 p1); otherwise wait. A pinned order is replayed
- *   under the attempt's own idempotency key: Stripe returns the original
- *   session, or, past its 24-hour key window when that session has expired
- *   anyway, the one new one. A changed discount uses the original guest
- *   session and its fixed Stripe expiry instead of recreating a stale offer.
+ *   unpinned (r3 p1); otherwise wait. A pinned order is replayed under the
+ *   attempt's own idempotency key with its reserved expiry, so Stripe returns
+ *   the original session. A changed discount, or an expiry too near for Stripe
+ *   to accept a create, looks up the original session instead.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,
@@ -289,20 +297,23 @@ export async function openSignupSession(
     return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
   if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS, "unpinned");
-  // The catalog may no longer sell the pinned coupon. Reconcile its original
-  // session without creating it again or sending today's offer under its key.
+  // The catalog may no longer sell the pinned coupon, and Stripe refuses a
+  // create this close to its expiry. Reconcile the original session without
+  // creating it again or sending today's offer under its key.
+  const now = Date.now() / 1000;
   if (
-    step.order.discountKey &&
-    (step.order.discountKey !== order.discountKey ||
-      !step.deadline ||
-      step.deadline <= Date.now() / 1000 + MIN_STRIPE_SESSION_SECONDS)
+    (step.order.discountKey && step.order.discountKey !== order.discountKey) ||
+    !step.deadline ||
+    step.deadline <= now + MIN_STRIPE_SESSION_SECONDS
   ) {
-    const id = await ports.recoverDiscount(claimed, step.order);
+    const id = await ports.recoverSession(claimed, step.order);
     if (id) return settle(claimed, id, MAX_NEW_ATTEMPTS);
-    // No list result alone can rule out a create still in flight. Either
-    // win the race before dispatch or wait out Stripe's hard expiry.
+    // No list result alone can rule out a create still in flight. Either win
+    // the race before dispatch, or wait until Stripe would refuse that create:
+    // it carries the reserved expiry, now under Stripe's 30-minute minimum.
     if (!step.deadline) return replace(claimed, MAX_NEW_ATTEMPTS, "unsent");
-    if (step.deadline > Date.now() / 1000) return refused("checkout-pending");
+    if (step.deadline > now + MIN_STRIPE_SESSION_SECONDS - CREATE_SETTLE_SECONDS)
+      return refused("checkout-pending");
     return replace(claimed, MAX_NEW_ATTEMPTS);
   }
   // A replay can create the attempt's first session: billing first.

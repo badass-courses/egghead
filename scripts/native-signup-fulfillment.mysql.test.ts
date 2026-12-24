@@ -292,6 +292,31 @@ void test("fresh buyer: one user, personal org, guest customer and subscription;
   });
 });
 
+void test("a session paid while its release is in flight stays fulfilled; a paid one still undelivered waits for delivery", async () => {
+  const later = new Date(Date.now() + 2 * 3600_000);
+  // The release picked this intent as expired; payment is delivered before its write.
+  const racing = await guest("release-race");
+  const paid = await store.releaseExpiredSignupSessions(writer, later, async (sessionId) => {
+    if (sessionId !== racing.sessionId) return null;
+    await fulfil(racing);
+    return "expired";
+  });
+  assert.deepEqual(paid, { released: 0, unread: 0 });
+  const fulfilled = await state(racing);
+  assert.equal(fulfilled?.["state"], "fulfilled");
+  assert.equal(fulfilled?.["sessionId"], racing.sessionId);
+  assert.ok(fulfilled?.["userId"]);
+  // Paid, but the webhook is late: Stripe says complete, so nothing moves and delivery works.
+  const late = await guest("release-late");
+  const kept = await store.releaseExpiredSignupSessions(writer, later, async (sessionId) =>
+    sessionId === late.sessionId ? "complete" : null,
+  );
+  assert.equal(kept.released, 0);
+  assert.equal((await state(late))?.["state"], "session_open");
+  await fulfil(late);
+  assert.equal((await state(late))?.["state"], "fulfilled");
+});
+
 void test("one Rails hit: the new user is linked to that Rails id", async () => {
   const buyer = await guest("linked");
   const railsUserId = parseRailsUserId(railsId());
@@ -2063,6 +2088,9 @@ for (const [selection, duration, credit, swap] of [
           assert.deepEqual(body.metadata, metadata);
           assert.deepEqual(body.subscription_data.metadata, metadata);
           assert.ok(body.expires_at);
+          // Short, whatever the offer's own end date, and never under Stripe's minimum.
+          const minutes = (body.expires_at - Date.now() / 1000) / 60;
+          assert.ok(minutes > 30 && minutes <= 31, `${minutes} minutes`);
           open.expires_at = body.expires_at;
           if (lost) throw new Error("Stripe response lost");
           return open;
