@@ -760,6 +760,18 @@ Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.
 After that, reconcile the original attempt. Never release it on a timeout.
+
+A refusal after reserving gives the attempt back, as long as it never reached
+Stripe. Examples are an address that now routes elsewhere or has an account, a
+changed price, other billing, or an error before the builder pins the session.
+`builderTeamCheckout` pins the session expiry before its only create, and the
+builder takes no team create without it. So a `pay_opening` attempt with no
+session and no pinned expiry has no Stripe session. `releaseUnpinnedAttempt`
+moves exactly that attempt to `pay_expired` under the identity lock and clears
+the organization's pending reservation. The buyer can then start again with
+any seats, at any time; a guest needs a new link. Web logs `[team] Released a
+checkout attempt that never reached Stripe` with only the refusal reason. A
+pinned attempt is never released: its create may have reached Stripe.
 Read an open session back before resuming. A new order needs confirmed
 unpaid expiry of the previous session. A completion freezes starts until
 fulfillment or review. The organization holds only a pending reservation
