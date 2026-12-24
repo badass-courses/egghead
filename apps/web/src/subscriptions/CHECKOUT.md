@@ -370,8 +370,15 @@ links (`egghead_VerificationToken` rows whose identifier starts with
    Builder refuses to open a signup checkout session without it, so a web-only
    flag sends links whose button cannot open checkout.
 3. Load the legacy identity index under the production key, and keep it fresh.
-   With a stale, missing or wrong-key index, every start goes to the existing
-   site.
+   If the index is unavailable, individual starts fall back to the existing
+   site. Check `cause` on `alert=signup-index-unavailable`:
+   - `no_run`: confirm the loader completed a run on the web database.
+   - `stale`: check why the last completed load is over 72 hours old and refresh it.
+   - `future`: check loader and web clocks (more than 5 minutes ahead).
+   - `key_mismatch`: verify web and the latest load use the same key version.
+   - `key_refused`: check the web key is set, valid and distinct from the suppression key.
+   - `run_read_failed`: check database connectivity and read access to the runs table.
+   - `lookup_failed`: check index table access and schema. Never log keys or query values.
 4. Keep the individual pilot open (see above). The flag adds guest buyers to
    that pilot. It does not open sales by itself.
 5. Turn on constrained auth (the login-only canary) first. The start stores

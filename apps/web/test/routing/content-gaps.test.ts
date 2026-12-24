@@ -444,7 +444,7 @@ void test("the live search predicate rejects empty cards and missing markers, ev
 });
 
 // Explicit read-only acceptance run (not a deployment):
-// EGGHEAD_REDIRECT_PROOF_BASE=https://beta.egghead.io pnpm routing:parity-contract
+// EGGHEAD_REDIRECT_PROOF_BASE=https://egghead-web.vercel.app pnpm routing:parity-contract
 // Applies the candidate's actual config/proxy, then fetches its destination on
 // the live CB app. Native aliases are followed by the live server, not mocked.
 // One start queue covers all real requests, including followed redirects.
