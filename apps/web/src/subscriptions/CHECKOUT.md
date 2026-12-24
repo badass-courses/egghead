@@ -838,8 +838,13 @@ in every status, and follow every page to the end. Subscription lists leave out
 canceled ones unless you ask for `status=all`.
 
 - Every subscription must be `incomplete_expired` or `canceled`.
-- Every invoice, not only the latest, must be `void`, or `paid` and refunded in
-  full.
+- Every invoice, not only the latest, must be `void` or `paid`, so nothing is left
+  to pay.
+- Every `paid` invoice from this intent, meaning from its sessions or any of their
+  subscriptions, must also be refunded in full. If you can't tell whether an
+  invoice is from this intent, treat it as if it is.
+
+A past member's old paid invoice from something else doesn't need a refund.
 
 **Get approval.** Piston or Yolk approves this one record, with those values.
 Whoever did the Stripe check can't be the one who approves it.
@@ -864,8 +869,8 @@ Whoever did the Stripe check can't be the one who approves it.
 5. Commit only if exactly one intent was deleted. Otherwise roll back and start
    again from the first check, with a new approval.
 
-This is safe because none of the buyer's sessions, subscriptions or invoices can be
-paid any more, and a new session needs a new `attempt`. A delivery that arrives
+This is safe because none of this intent's sessions, and none of the buyer's
+subscriptions or invoices, can be paid any more, and a new session needs a new `attempt`. A delivery that arrives
 first changes `state`. One that arrives after is held for buyer review and gives
 no access.
 
@@ -877,9 +882,11 @@ no access.
 - Any subscription of any of those customers is anything but `incomplete_expired`
   or `canceled`. An `incomplete` one is not eligible yet: Stripe should end it
   about 23 hours after it was created. Then start again from the first check.
-- Any invoice of any of those customers is anything but `void`, or `paid` and
-  refunded in full. `draft`, `open` and `uncollectible` all fail: Stripe still lets
-  an uncollectible invoice be paid.
+- Any invoice of any of those customers is anything but `void` or `paid`. `draft`,
+  `open` and `uncollectible` all fail: Stripe still lets an uncollectible invoice
+  be paid.
+- A `paid` invoice from this intent, or one you can't tie either way, is not
+  refunded in full.
 - A `complete` session has `payment_status: unpaid`. Its payment can still go
   through.
 - A `complete` session has no full refund to point to, for example because it was
