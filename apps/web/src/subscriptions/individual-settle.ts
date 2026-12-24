@@ -30,8 +30,9 @@ const INDIVIDUAL_RESERVATION_KEPT = "[team] Kept an old individual checkout rese
 const fieldsSchema = z.record(z.string(), z.unknown());
 // Ended for good: Stripe never bills or reactivates these.
 const ENDED = new Set(["canceled", "incomplete_expired"]);
-// Any invoice that can still take money keeps the reservation.
-const PAYABLE = new Set(["draft", "open"]);
+// Only a settled invoice clears the reservation. `draft`, `open` and
+// `uncollectible` can all still take money, and an unknown state keeps it too.
+const SETTLED = new Set(["paid", "void"]);
 
 /** Settle the reservation from Stripe's answer, never from its age alone. Stripe
  * is read outside any transaction; the reservation is cleared under the
@@ -162,7 +163,7 @@ async function sessionOutcome(services: Services, owner: Owner, token: string, s
       : subscription.latest_invoice?.id;
   if (invoiceId) {
     const invoice = await stripe.invoices.retrieve(invoiceId);
-    if (invoice.status === null || PAYABLE.has(invoice.status)) return "keep";
+    if (invoice.status === null || !SETTLED.has(invoice.status)) return "keep";
   }
   return "ended";
 }

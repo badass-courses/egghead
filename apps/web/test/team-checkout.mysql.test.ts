@@ -1576,6 +1576,28 @@ for (const customer of ["saved", "new"] as const) {
     old.invoice = "void";
     await through(checkout);
   });
+  it(`a ${buyer} whose ended individual plan left an uncollectible invoice keeps the reservation`, async () => {
+    const checkout = await ready();
+    // Stripe can still collect an uncollectible invoice.
+    const { token } = await checkout.leaveIndividual({
+      status: "expired",
+      plan: "canceled",
+      invoice: "uncollectible",
+    });
+    await kept(checkout, token);
+  });
+  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation`, async () => {
+    const checkout = await ready();
+    // A declined card leaves an incomplete subscription on the open session, and
+    // builder's individual close refuses any session with a subscription.
+    const { token } = await checkout.leaveIndividual({
+      status: "open",
+      plan: "incomplete",
+      invoice: "open",
+    });
+    await kept(checkout, token);
+    expect(checkout.individual()?.closes).toBe(0);
+  });
   it(`a ${buyer} whose individual checkout is a moment old is asked to try again`, async () => {
     const checkout = await ready();
     const { token } = await checkout.leaveIndividual({ session: "none", age: 30 });

@@ -279,15 +279,6 @@ export async function pinTeamExpiry(
 }
 
 /**
- * Give back an attempt that a refusal stopped before it could reach Stripe.
- * `builderTeamCheckout` pins the session expiry before its only create, and the
- * builder accepts no team create without that expiry. So a `pay_opening` row
- * with neither a session nor a pinned expiry cannot have a Stripe session.
- * Anything else stays as it is: a pinned attempt may have reached Stripe.
- * A second tab is safe either way: if it pinned first, nothing is released;
- * if the release came first, `pinTeamExpiry` finds no `pay_opening` row.
- */
-/**
  * Why a release did or did not happen:
  * - `released`: done;
  * - `pinned`: the attempt reached the pin, or a session, so it may have reached
@@ -298,6 +289,15 @@ export async function pinTeamExpiry(
  */
 export type ReleaseResult = "released" | "pinned" | "not-current" | "mirror-mismatch";
 
+/**
+ * Give back an attempt that a refusal stopped before it could reach Stripe.
+ * `builderTeamCheckout` pins the session expiry before its only create, and the
+ * builder accepts no team create without that expiry. So a `pay_opening` row
+ * with neither a session nor a pinned expiry cannot have a Stripe session.
+ * Anything else stays as it is: a pinned attempt may have reached Stripe.
+ * A second tab is safe either way: if it pinned first, nothing is released;
+ * if the release came first, `pinTeamExpiry` finds no `pay_opening` row.
+ */
 export async function releaseUnpinnedAttempt(
   db: Database,
   attempt: PaymentAttempt,
