@@ -506,6 +506,26 @@ session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
 
+A link is spent by its click, so it does not send a buyer to a session with under
+ten minutes left, except in two cases:
+
+- a card has already been tried on that session (below);
+- another click has just recorded that session. This click uses it and never
+  closes it.
+
+Otherwise the click closes that session and opens a new one with a full 35
+minutes. If the buyer had it open in another tab, that tab stops working. If
+the close fails, no second session is made: the click alerts
+`signup-checkout-failed`, and the buyer sees the general checkout error and needs
+a new link.
+
+Once a card has been tried on a session, it is never closed for being short,
+because a payment may still be in progress. A declined card leaves a
+`subscription` on the session. The buyer gets the same page back with the time it
+has left, and can try another card. A plan or price change still tries to close
+such a session. Builder refuses, so that buyer sees the general checkout error on
+each click until the session expires.
+
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
 no recorded session still payable at the old Price:
@@ -800,17 +820,34 @@ One record at a time, never a batch or a script.
 
 **Read the intent, then Stripe, in that order.** Write down the intent's `state`,
 `attempt` and `sessionId` first, so an attempt that starts during the check is
-caught later. Then find every session of the intent, as above. Each one must be
-either:
+caught later.
+
+**Every session of the intent**, found as above, must be either:
 
 - `expired`; or
-- `complete` and paid, with the payment refunded in full, its subscription
-  `canceled`, and no `checkout.session.completed` delivery still retrying in
-  Stripe.
+- `complete` and paid, with no `checkout.session.completed` delivery still
+  retrying in Stripe.
 
 A double payment has two `complete` sessions, and both must pass.
 
+**Then every subscription and invoice of every customer with the buyer's
+address**, the customers from step 1 of that search. Sessions are not enough: one
+can be `expired` while its invoice can still be paid, and a customer can have a
+subscription or invoice that no session points to. Read them fresh from Stripe,
+in every status, and follow every page to the end. Subscription lists leave out
+canceled ones unless you ask for `status=all`.
+
+- Every subscription must be `incomplete_expired` or `canceled`.
+- Every invoice, not only the latest, must be `void` or `paid`, so nothing is left
+  to pay.
+- Every `paid` invoice from this intent, meaning from its sessions or any of their
+  subscriptions, must also be refunded in full. If you can't tell whether an
+  invoice is from this intent, treat it as if it is.
+
+A past member's old paid invoice from something else doesn't need a refund.
+
 **Get approval.** Piston or Yolk approves this one record, with those values.
+Whoever did the Stripe check can't be the one who approves it.
 
 **Lockjaw deletes it in one transaction:**
 
@@ -832,15 +869,24 @@ A double payment has two `complete` sessions, and both must pass.
 5. Commit only if exactly one intent was deleted. Otherwise roll back and start
    again from the first check, with a new approval.
 
-This is safe because a refunded or expired session can't be paid again, and a new
-one needs a new `attempt`. A delivery that arrives first changes `state`. One that
-arrives after is held for buyer review and gives no access.
+This is safe because none of this intent's sessions, and none of the buyer's
+subscriptions or invoices, can be paid any more, and a new session needs a new `attempt`. A delivery that arrives
+first changes `state`. One that arrives after is held for buyer review and gives
+no access.
 
 **Not eligible.** Leave the row for retention if any of these is true:
 
 - `sessionExpiresAt` is `NULL` or not yet five minutes past. A session could still
   appear.
-- A session is still `open`, or Stripe's list is incomplete.
+- A session is still `open`, or any of Stripe's lists is incomplete.
+- Any subscription of any of those customers is anything but `incomplete_expired`
+  or `canceled`. An `incomplete` one is not eligible yet: Stripe should end it
+  about 23 hours after it was created. Then start again from the first check.
+- Any invoice of any of those customers is anything but `void` or `paid`. `draft`,
+  `open` and `uncollectible` all fail: Stripe still lets an uncollectible invoice
+  be paid.
+- A `paid` invoice from this intent, or one you can't tie either way, is not
+  refunded in full.
 - A `complete` session has `payment_status: unpaid`. Its payment can still go
   through.
 - A `complete` session has no full refund to point to, for example because it was
@@ -855,7 +901,8 @@ Never set the row back to `started` instead: the next lookup can find the old
 payment again.
 
 **Keep a receipt with no email address:** intent id, state, attempt, every session
-id, each refund id, each subscription's status, who approved it and when.
+id, each refund id, the id and status of every subscription and invoice checked,
+who approved it and when.
 
 **Tell the buyer** once it is done, with the link to buy.
 
