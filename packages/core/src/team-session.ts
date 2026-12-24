@@ -1,13 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import * as Option from "effect/Option";
 import * as S from "effect/Schema";
+import { CHECKOUT_SESSION_SECONDS, MIN_STRIPE_SESSION_SECONDS } from "./checkout-session";
 import { proInterval, teamCheckoutMetadata } from "./membership-offer";
 import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
 import { checkedTeamQuote, teamOrderKey } from "./team-offer";
 
-// One minute for Builder checks and the Stripe round trip, plus clock skew.
-export const TEAM_CHECKOUT_TTL_SECONDS = 1800 + 60;
-export const MAX_TEAM_CHECKOUT_TTL_SECONDS = TEAM_CHECKOUT_TTL_SECONDS + 15;
+// What web pins: one minute for Builder checks and the Stripe round trip.
+// Raise it to CHECKOUT_SESSION_SECONDS only once a builder that allows it is live.
+export const TEAM_CHECKOUT_TTL_SECONDS = MIN_STRIPE_SESSION_SECONDS + 60;
+// The most either app accepts. 15 seconds cover web's clock running ahead.
+export const MAX_TEAM_CHECKOUT_TTL_SECONDS = CHECKOUT_SESSION_SECONDS + 15;
 
 type Operation = TeamCheckoutRequest | TeamExpiryRequest;
 
@@ -119,7 +122,7 @@ export function readTriedTeamSession(
       (cents) => cents === quote.totalCents,
     ) ||
     ("expiresAt" in input && row.expires_at !== input.expiresAt) ||
-    row.expires_at - row.created < 1800 ||
+    row.expires_at - row.created < MIN_STRIPE_SESSION_SECONDS ||
     row.expires_at - row.created > MAX_TEAM_CHECKOUT_TTL_SECONDS ||
     (row.url !== null &&
       (!URL.canParse(row.url) || new URL(row.url).origin !== "https://checkout.stripe.com")) ||

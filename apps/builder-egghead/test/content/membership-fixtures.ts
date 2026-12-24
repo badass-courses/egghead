@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { quoteTeam, teamOrderKey } from '@egghead/core/team-offer'
 import type { TeamCheckoutRequest } from '@egghead/core/membership-request'
 import {
@@ -338,7 +339,7 @@ export function teamFixture(signedIn: boolean, interval: ProInterval = 'annual',
 				userId,
 				organizationId,
 				customerId,
-				expiresAt: created + 1860,
+				expiresAt: created + CHECKOUT_SESSION_SECONDS,
 			}
 		: {
 				...terms,
@@ -346,7 +347,7 @@ export function teamFixture(signedIn: boolean, interval: ProInterval = 'annual',
 				signupIntentId: intentId,
 				attempt: 2,
 				email: guestEmail,
-				expiresAt: created + 1860,
+				expiresAt: created + CHECKOUT_SESSION_SECONDS,
 			}
 	const params = hostedTeamCheckout(input, buyer.id)
 	const amounts = {

@@ -1,3 +1,7 @@
+import {
+  CHECKOUT_SESSION_SECONDS,
+  MIN_STRIPE_SESSION_SECONDS,
+} from "@egghead/core/checkout-session";
 import type { signupDebitRefusal } from "@egghead/core/membership-offer";
 import type { ProInterval } from "../subscriptions/public-offer";
 import type {
@@ -182,14 +186,6 @@ export type SignupSessionPorts = {
 const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason }) as const;
 /** Bounds the new attempts one click may begin (expired or wrong-plan sessions). */
 const MAX_NEW_ATTEMPTS = 2;
-// Stripe refuses a new session with less than 30 minutes remaining.
-export const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
-/** How long a new session stays payable. Short, because an open session accepts
- * one card after another (card testing, 2026-12-23). The five minutes over
- * Stripe's minimum cover a slow trip through the builder and a web clock
- * behind Stripe's. They are also how long a lost create can be replayed.
- */
-export const SIGNUP_SESSION_SECONDS = MIN_STRIPE_SESSION_SECONDS + 5 * 60;
 /** A buyer sent to a session needs time to pay there, and their link is spent.
  * One about to close is replaced instead.
  */
@@ -331,7 +327,7 @@ export async function openSignupSession(
     if (await ports.billingElsewhere(owner.emailNormalized)) return refused("billing-elsewhere");
     // Reserve, then pin: a pinned order without an expiry is then always an
     // attempt from before full price reserved one, never a click paused here.
-    const reserved = Math.floor(Date.now() / 1000) + SIGNUP_SESSION_SECONDS;
+    const reserved = Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS;
     if (!(await ports.reserveExpiry(owner, reserved)) || !(await ports.pin(owner, order)))
       return refused("checkout-pending");
     return settle(owner, await ports.create(owner, order, reserved), left, reserved);

@@ -7,6 +7,7 @@ import {
   sealMembershipReply,
   MEMBER_PATH,
 } from "@egghead/core/membership-request";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import {
@@ -626,7 +627,7 @@ describe("Payments from the production membership writer", () => {
       };
       const input = {
         ...teamCheckoutRequest(start),
-        expiresAt: Math.floor(Date.now() / 1000) + 1860,
+        expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       };
       const params = hostedTeamCheckout(input, buyer.customerId);
       const price = {

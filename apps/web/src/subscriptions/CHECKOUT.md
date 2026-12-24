@@ -627,6 +627,12 @@ of both signup alerts: `team-expired-still-payable` (act now) and
 buyer can't open a second checkout meanwhile, so clearing the old one is also what
 lets them continue.
 
+A team session closes 31 minutes after web pins its expiry. Both apps refuse one
+further off than a signup session's 35 minutes plus 15 seconds. **Never raise what
+web pins above the limit of the builder that is live:** builder would refuse every
+new team checkout. One merge deploys both apps at once, so raise the limit in one
+merge and what web pins in a later one.
+
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
 Opening, open, paid-pending and parked attempts keep their lock. Erasure

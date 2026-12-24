@@ -1,3 +1,4 @@
+import { MIN_STRIPE_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
 import { matchesDiscountSession } from "@egghead/discounts/stripe";
 import { currentSignupDiscount } from "./signup-discount";
@@ -29,7 +30,6 @@ import { productionWriterRequested } from "../subscriptions/production";
 import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
-  MIN_STRIPE_SESSION_SECONDS,
   openSignupSession,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,

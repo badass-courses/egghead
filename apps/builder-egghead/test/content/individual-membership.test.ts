@@ -8,6 +8,7 @@ import {
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import { BUILDER_HOST, MEMBER_PATH, SETUP_PATH, openMembershipReply } from '@egghead/core/membership-request'
+import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
 import { BILLING_ALERTS } from '../../src/server/membership/session-billing'
 import { decideAccess } from '../../src/server/access-policy'
@@ -1397,3 +1398,33 @@ for (const signedIn of [true, false]) {
 		expect(f.close).not.toHaveBeenCalled()
 	})
 }
+
+it.each([true, false])('team checkout: builder allows up to five minutes over Stripe\'s minimum, signed in %s', async (signedIn) => {
+	const now = Math.floor(Date.now() / 1000)
+	vi.spyOn(Date, 'now').mockReturnValue(now * 1000)
+	expect(CHECKOUT_SESSION_SECONDS).toBe(35 * 60)
+	// How far off the expiry is when it reaches the builder, how much later Stripe
+	// makes the session, and whether the buyer gets it.
+	for (const [left, late, opens] of [
+		// The limit, and web's clock 15 seconds ahead, but no more.
+		[2100, 0, true],
+		[2115, 0, true],
+		[2116, 0, false],
+		// Five minutes lost on the way, but no more.
+		[2100, 300, true],
+		[2100, 301, false],
+		// What web pins today.
+		[1860, 0, true],
+		[1860, 60, true],
+	] as const) {
+		const f = teamFixture(signedIn)
+		const input = { ...f.input, expiresAt: now + left }
+		const session = { ...f.session, created: now + late, expires_at: now + left }
+		f.open.mockResolvedValue(session)
+		f.lookup.mockResolvedValue(session)
+		const label = `${left} left, ${late} late`
+		expect((await f.send(input, teamLive)).status, label).toBe(opens ? 200 : 503)
+		// Too far off is refused before Stripe is asked for anything.
+		expect(f.open, label).toHaveBeenCalledTimes(left > 2115 ? 0 : 1)
+	}
+})
