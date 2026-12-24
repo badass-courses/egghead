@@ -1,20 +1,44 @@
 import { afterEach, expect, it, vi } from "vitest";
-const io = vi.hoisted(() => ({ create: vi.fn() }));
+import type { SignupSessionReader } from "../signup/native-signup-intent-store";
+const io = vi.hoisted(() => ({
+  create: vi.fn(),
+  retrieve: vi.fn(),
+  customers: vi.fn(),
+  sessions: vi.fn(),
+  services: vi.fn((): object | null => null),
+  sweep: vi.fn(),
+  release: vi.fn<(database: unknown, now: Date, stripe: SignupSessionReader) => Promise<object>>(),
+}));
 vi.mock("./client", () => ({ inngest: { createFunction: io.create } }));
 vi.mock("../subscriptions/database", () => ({
   getMembershipDatabase: () => "writer",
   getMembershipSqlClient: () => "sql",
 }));
+vi.mock("../subscriptions/catalog", () => ({ getMembershipServices: io.services }));
+vi.mock("../subscriptions/write-policy", () => ({
+  membershipWritesAllowed: () => true,
+  assertMembershipWritesAllowed: () => undefined,
+}));
+vi.mock("../signup/native-signup-runtime", () => ({ intentStoreReady: async () => true }));
+vi.mock("../signup/native-signup-intent-store", async (original) => ({
+  ...(await original<object>()),
+  sweepNativeSignupIntents: io.sweep,
+  releaseExpiredSignupSessions: io.release,
+}));
+import { signupGuestCustomerMetadata } from "@egghead/core/membership-offer";
 import {
   alertNativeSignupRetentionFailure,
   NATIVE_SIGNUP_RETENTION_CRON,
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
+  runSignupSessionRelease,
+  runtimeSessionReader,
 } from "./native-signup-retention";
 import { FixedMessageError } from "../subscriptions/alerts";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.resetAllMocks();
 });
 
 it("registers daily retention (Sol r1 data-1) on the existing client with one worker and retries", async () => {
@@ -74,6 +98,281 @@ it("touches nothing where membership writes are blocked or the intent table is a
     runNativeSignupRetention({ writesAllowed: () => true, ready, sweep, now: () => NOW }),
   ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
   expect(sweep).not.toHaveBeenCalled();
+});
+
+const reader = {
+  status: async () => "expired" as const,
+  find: async () => null,
+};
+const quiet = {
+  released: 2,
+  moved: 1,
+  paid: 0,
+  open: 0,
+  mismatched: 0,
+  missing: 0,
+  unread: 0,
+  unchecked: 0,
+  failed: 0,
+  capped: false,
+};
+it("releases expired sessions on the writer and logs every count; what it could not settle alerts", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const receipt = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const release = vi.fn(async () => quiet);
+  const deps = {
+    writesAllowed: () => true,
+    ready: async () => true,
+    reader: () => reader,
+    release,
+    now: () => NOW,
+  };
+  await expect(runSignupSessionRelease(deps)).resolves.toEqual({ kind: "released", ...quiet });
+  expect(release).toHaveBeenCalledExactlyOnceWith("writer", NOW, reader);
+  expect(log).not.toHaveBeenCalled();
+  expect(receipt).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining(JSON.stringify({ ...quiet, capped: 0 })),
+  );
+  const troubled = {
+    ...quiet,
+    paid: 3,
+    open: 4,
+    mismatched: 5,
+    missing: 6,
+    unread: 7,
+    unchecked: 8,
+    failed: 9,
+    capped: true,
+  };
+  release.mockResolvedValueOnce(troubled);
+  await runSignupSessionRelease(deps);
+  expect(log.mock.calls).toEqual(
+    [
+      'paid-undelivered {"paid":3}',
+      'mismatch {"open":4,"mismatched":5}',
+      'missing {"missing":6}',
+      'unread {"unread":7}',
+      'unchecked {"unchecked":8}',
+      'release-failed {"failed":9}',
+      'capped {"rows":500}',
+    ].map((line) => [`[egghead-subscriptions] alert=native-signup.sessions.${line}`]),
+  );
+  expect(receipt).toHaveBeenLastCalledWith(
+    expect.stringContaining(JSON.stringify({ ...troubled, capped: 1 })),
+  );
+  release.mockClear();
+  log.mockClear();
+  const skipped = async (patch: Partial<typeof deps>, reason: string) =>
+    expect(runSignupSessionRelease({ ...deps, ...patch })).resolves.toEqual({
+      kind: "skipped",
+      reason,
+    });
+  await skipped({ writesAllowed: () => false }, "writes-blocked");
+  await skipped({ ready: async () => false }, "no-intent-table");
+  expect(log).not.toHaveBeenCalled();
+  // Writes are on, so a run that reads nothing must say so.
+  await expect(runSignupSessionRelease({ ...deps, reader: () => null })).resolves.toEqual({
+    kind: "skipped",
+    reason: "no-stripe",
+  });
+  expect(log.mock.calls).toEqual([
+    ["[egghead-subscriptions] alert=native-signup.sessions.no-stripe {}"],
+  ]);
+  expect(release).not.toHaveBeenCalled();
+});
+
+const stripeServices = {
+  payments: {
+    stripe: {
+      checkout: { sessions: { retrieve: io.retrieve, list: io.sessions } },
+      customers: { list: io.customers },
+    },
+  },
+  configuration: { live: true },
+};
+
+it("reads one session's status, null for another session or mode, missing when Stripe has none", async () => {
+  io.services.mockReturnValueOnce(null);
+  expect(runtimeSessionReader()).toBeNull();
+  io.services.mockReturnValueOnce(stripeServices);
+  const read = runtimeSessionReader()?.status;
+  if (!read) throw new Error("Missing Stripe");
+  const session = { id: "cs_live_1", livemode: true, status: "complete" };
+  io.retrieve.mockResolvedValueOnce(session);
+  await expect(read("cs_live_1")).resolves.toBe("complete");
+  expect(io.retrieve).toHaveBeenCalledExactlyOnceWith("cs_live_1");
+  io.retrieve.mockResolvedValueOnce({ ...session, id: "cs_live_2" });
+  await expect(read("cs_live_1")).resolves.toBeNull();
+  io.retrieve.mockResolvedValueOnce({ ...session, livemode: false });
+  await expect(read("cs_live_1")).resolves.toBeNull();
+  io.retrieve.mockRejectedValueOnce(
+    Object.assign(new Error("No such session"), { code: "resource_missing" }),
+  );
+  await expect(read("cs_live_1")).resolves.toBe("missing");
+  // Anything else is thrown, which the release counts as unread.
+  io.retrieve.mockRejectedValueOnce(new Error("Stripe is unavailable"));
+  await expect(read("cs_live_1")).rejects.toThrow("Stripe is unavailable");
+});
+
+const EMAIL = "buyer@example.invalid";
+const INTENT = "11111111-2222-4333-8444-555555555555";
+const attempt = { emailNormalized: EMAIL, intentId: INTENT, attempt: 2 };
+const order = { priceId: "egghead-pro-monthly", stripePriceId: "price_monthly", country: "US" };
+/** A session of this intent's guest customer, as Stripe lists it. */
+const listed = (id: string, status: string, stamp?: string) => ({
+  id,
+  status,
+  client_reference_id: INTENT,
+  metadata: { signup_intent_id: INTENT, ...(stamp ? { signup_attempt: stamp } : {}) },
+});
+
+const guest = {
+  id: "cus_guest",
+  livemode: true,
+  email: EMAIL,
+  metadata: signupGuestCustomerMetadata(INTENT),
+};
+/** The runtime lookup of attempt 2, over what Stripe lists. */
+function lookup(customers: object[], sessions: object[], more: "customers" | "sessions" | null) {
+  io.services.mockReturnValueOnce(stripeServices);
+  const find = runtimeSessionReader()?.find;
+  if (!find) throw new Error("Missing Stripe");
+  io.customers.mockResolvedValue({ has_more: more === "customers", data: customers });
+  io.sessions.mockResolvedValue({ has_more: more === "sessions", data: sessions });
+  return find(attempt, order);
+}
+const other = "99999999-2222-4333-8444-555555555555";
+
+it.each([
+  ["another intent's customer", { metadata: signupGuestCustomerMetadata(other) }],
+  ["a customer this flow did not make", { metadata: {} }],
+  ["the other Stripe mode", { livemode: false }],
+  ["another address", { email: "other@example.invalid" }],
+])("never lists the sessions of %s", async (_name, patch) => {
+  await expect(
+    lookup([{ ...guest, ...patch }], [listed("cs_2", "complete", "2")], null),
+  ).resolves.toBeNull();
+  expect(io.sessions).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["another client reference", { client_reference_id: other }],
+  [
+    "another intent in its metadata",
+    { metadata: { signup_intent_id: other, signup_attempt: "2" } },
+  ],
+])("ignores a session with %s, even a paid one", async (_name, patch) => {
+  await expect(
+    lookup([guest], [{ ...listed("cs_2", "complete", "2"), ...patch }], null),
+  ).resolves.toBeNull();
+  expect(io.sessions).toHaveBeenCalledExactlyOnceWith({ customer: "cus_guest", limit: 10 });
+});
+
+it("reports a paid session of any attempt, so it is counted and held, never released", async () => {
+  await expect(lookup([guest], [listed("cs_1", "complete", "1")], null)).resolves.toEqual({
+    id: "cs_1",
+    paid: true,
+  });
+  await expect(
+    lookup([guest], [listed("cs_2", "expired", "2"), listed("cs_1", "complete", "1")], null),
+  ).resolves.toEqual({ id: "cs_1", paid: true });
+});
+
+it("names both paid sessions of one intent in an alert, and still reports it paid", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  await expect(
+    lookup([guest], [listed("cs_2", "complete", "2"), listed("cs_1", "complete", "1")], null),
+  ).resolves.toEqual({ id: "cs_2", paid: true, paidTwice: ["cs_2", "cs_1"] });
+  // Ids only: the address never reaches the log.
+  expect(log.mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] alert=signup-sessions-paid-twice {"intentId":"${INTENT}","sessionIds":"cs_2 cs_1"}`,
+    ],
+  ]);
+  // One is not worth an alert here.
+  await lookup([guest], [listed("cs_1", "complete", "1")], null);
+  expect(log).toHaveBeenCalledOnce();
+});
+
+it("reports this attempt's own expired session, and nothing for an earlier one", async () => {
+  await expect(lookup([guest], [listed("cs_2", "expired", "2")], null)).resolves.toEqual({
+    id: "cs_2",
+    paid: false,
+  });
+  // An open one too: this attempt began only once that create could not land,
+  // or was closed, so it is a stray that closes itself within 35 minutes.
+  await expect(lookup([guest], [listed("cs_1", "expired", "1")], null)).resolves.toBeNull();
+  await expect(lookup([guest], [listed("cs_1", "open", "1")], null)).resolves.toBeNull();
+});
+
+it.each(["customers", "sessions"] as const)(
+  "a partial list of %s is an error, never proof that none exists",
+  async (more) => {
+    await expect(lookup([guest], [], more)).rejects.toThrow("Incomplete guest history");
+  },
+);
+
+it("finds an attempt's unrecorded session by its stamp, or an unstamped one a builder made without the expiry", async () => {
+  io.services.mockReturnValueOnce(stripeServices);
+  const find = runtimeSessionReader()?.find;
+  if (!find) throw new Error("Missing Stripe");
+  io.customers.mockResolvedValue({
+    has_more: false,
+    data: [guest],
+  });
+  const found = async (...data: ReturnType<typeof listed>[]) => {
+    io.sessions.mockResolvedValueOnce({ has_more: false, data });
+    return find(attempt, order);
+  };
+  await expect(
+    found(listed("cs_1", "expired", "1"), listed("cs_2", "complete", "2")),
+  ).resolves.toEqual({ id: "cs_2", paid: true });
+  await expect(found(listed("cs_old", "complete"))).resolves.toEqual({ id: "cs_old", paid: true });
+  await expect(found(listed("cs_1", "expired", "1"), listed("cs_old", "expired"))).resolves.toBe(
+    null,
+  );
+  await expect(found(listed("cs_2", "open", "2"), listed("cs_old", "open"))).rejects.toThrow(
+    "Ambiguous guest history",
+  );
+  expect(io.customers).toHaveBeenCalledWith({ email: EMAIL, limit: 25 });
+});
+
+it("the registered daily job sweeps, then releases on the real writer with the runtime Stripe reader", async () => {
+  vi.resetModules();
+  io.create.mockClear();
+  vi.spyOn(console, "info").mockImplementation(() => undefined);
+  await import("./native-signup-retention");
+  const handler: unknown = io.create.mock.calls[0]?.[2];
+  if (typeof handler !== "function") throw new Error("Missing handler");
+  io.services.mockReturnValue(stripeServices);
+  io.sweep.mockResolvedValueOnce(sweepResult(true));
+  io.release.mockResolvedValueOnce(quiet);
+  const steps: string[] = [];
+  const step = {
+    run: async (name: string, work: () => Promise<unknown>) => {
+      steps.push(name);
+      return work();
+    },
+  };
+  await expect(handler({ step })).resolves.toEqual({
+    swept: { kind: "swept", ...sweepResult(true) },
+    released: { kind: "released", ...quiet },
+  });
+  expect(steps).toEqual(["sweep-native-signup-intents", "release-expired-signup-sessions"]);
+  expect(io.release).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date), {
+    status: expect.any(Function),
+    find: expect.any(Function),
+  });
+  io.retrieve
+    .mockReset()
+    .mockResolvedValueOnce({ id: "cs_live_9", livemode: true, status: "open" });
+  const passed = io.release.mock.calls[0]?.[2];
+  await expect(passed?.status("cs_live_9")).resolves.toBe("open");
+  expect(io.retrieve).toHaveBeenCalledExactlyOnceWith("cs_live_9");
+  io.customers.mockResolvedValueOnce({ has_more: false, data: [guest] });
+  io.sessions.mockResolvedValueOnce({ has_more: false, data: [listed("cs_2", "open", "2")] });
+  await expect(passed?.find(attempt, order)).resolves.toEqual({ id: "cs_2", paid: false });
+  expect(io.sweep).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
 });
 
 it("logs fixed messages on retries exhausted while stripping plain Error text", () => {

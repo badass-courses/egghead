@@ -432,6 +432,65 @@ Follow the hold steps above: Support verifies the person and payment, and
 Lockjaw issues an approved refund. Nothing refunds or emails the buyer
 automatically. A redelivered park keeps the first park's 30-day window.
 
+A signup session closes 35 minutes after it is created, at full price or
+discounted. Stripe's minimum is 30, counted when the create reaches Stripe, so
+five minutes cover a slow builder and a web clock behind Stripe's. An open
+session accepts one card after another, so a long one invites card testing. A
+buyer whose session expired starts again from pricing and gets a new one. This
+never moves a discount's own end date.
+
+Before every create, web reserves that expiry on the attempt, and a replay
+sends the same one. If a create's reply is lost, a click in the next five
+minutes replays it and gets its session at once. After that Stripe would refuse
+the expiry as too near, so a click looks up the attempt's session and reuses
+it. If there is none, a click in the sixth minute is told to try again shortly,
+and one after that opens a new attempt. A full-price attempt pinned before this
+shipped has no reserved expiry: a click replays it under its own key as it was
+first sent, so it can still get one 24-hour session.
+
+That recovery is safe only if the session really has the reserved expiry, so
+web compares them. On a difference it alerts `signup-session-expiry-mismatch`,
+closes the session, records nothing and refuses the click. An alert here means
+the builder is not sending `expires_at`: check its deployed version. **Builder
+must be live first.** A builder from before this change accepts the field and
+drops it, so new web in front of it refuses every new full-price signup
+checkout. Discounted ones still work. To roll back, revert web first, then
+builder. The older web replays a full-price attempt left in `opening` without
+its expiry, under the same key, and Stripe refuses the changed request. That
+buyer sees a checkout error on each click for up to a day. They are never
+charged twice.
+
+When a create fails and Stripe's own clock shows its expiry was under 30 minutes
+away, the buyer is asked to try again in a few minutes. The attempt stays as it
+was, because the create may have landed: the next click replays it or looks it
+up before any new one. Any other failed create stays `signup-checkout-failed`.
+The alerts:
+
+- `signup-session-expiry-too-near`: one slow trip or late replay. A few in a day
+  need nothing.
+- **`signup-web-clock-behind`: act now.** Web's clock is at least a minute behind
+  Stripe's. Past five minutes every new signup is refused, and none can open
+  until the clock is right. Each server repeats it at most every five minutes, so
+  the count does not show how many buyers were refused.
+- `signup-stripe-clock-unreadable`: Stripe's reply had no usable `Date` header, so
+  web can't tell any of this and the buyer sees the general checkout error. Also
+  at most every five minutes from each server.
+
+`signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
+was charged twice. It names the intent and the sessions. The daily run raises it
+for an intent still in `opening`, so neither payment has been delivered. Resend
+both deliveries: the first gives access, and the second parks as
+`signup-park-overlap` for a refund.
+
+**That alert does not cover every double payment:**
+
+- For a `session_open` intent the daily run reads only the recorded session. A
+  second paid session shows up only when its own delivery parks, so list every
+  session before resending one ("Find every session of an intent" below).
+- An `opening` intent from before reserved expiries has no session expiry, so the
+  daily run never reads it. If it was paid, once or twice, and no delivery
+  arrived, nothing alerts.
+
 A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
 the old session and opens one at the current Price. If the buyer pays while
@@ -448,7 +507,7 @@ no recorded session still payable at the old Price:
   idempotency key with its pinned Price. Builder refuses that once the Price
   is gone, and Stripe would refuse a different Price under that key anyway
   (Piston, Sol r4 pay p1).
-- A recorded session stays payable at Stripe for up to 24 hours. Fulfilment
+- A recorded session stays payable at Stripe for up to 35 minutes. Fulfilment
   checks the paid Price against the configured one, so a buyer who pays an
   old-Price session after the rotation is held for Support (Piston, Sol r5
   pay p3).
@@ -464,9 +523,9 @@ FROM egghead_NativeSignupIntent;
 
 An attempt sits in `opening` only for the seconds between a click and its
 recorded session, so recheck after a minute if `opening` isn't 0. If
-`payable_sessions` isn't 0, wait for those sessions to expire, or simply wait
-24 hours after turning the flag off, which covers both. Turn the flag back on
-after both projects carry the new price IDs.
+`payable_sessions` isn't 0, wait for those sessions to expire. Sessions opened
+before the 35-minute expiry shipped last 24 hours, so trust the count, not the
+clock. Turn the flag back on after both projects carry the new price IDs.
 
 ### Pause and roll back
 
@@ -624,7 +683,11 @@ whatever the traffic and whether or not native signup is on. It works in
 batches of 100 until none are left:
 
 - an unpaid intent loses its address at link or session expiry;
-- it is deleted 7 days after that;
+- it is deleted 7 days after that, whether `started`, `opening` or
+  `session_open`;
+- an intent the release step below finds paid but undelivered has its expiry
+  moved to 30 days after its session's, because fulfilment needs the row. It is
+  deleted 7 days after that, 37 days after its session expired;
 - an intent whose address is erasure-suppressed is deleted at once;
 - a parked intent keeps its address for 30 days after parking, so Support can
   find the case, then follows the same two rules;
@@ -634,6 +697,53 @@ batches of 100 until none are left:
 A new start at the address of a fulfilled intent begins a new intent. It keeps
 no link to the old account, so erasing that account later leaves the new
 guest's checkout alone.
+
+The same run then reads Stripe for each `session_open` or `opening` intent more
+than five minutes past its session expiry. An `opening` one never recorded a
+session, so the run looks for it the way a returning click does. If the session
+expired, or none was made, the intent goes back to `started`, so an abandoned
+checkout can stay in either state for up to a day. This is a read because the
+live endpoint does not subscribe to `checkout.session.expired`. A full-price
+attempt left in `opening` from before reserved expiries has no expiry here, so
+this run never sees it. Everything else is only counted. These alerts carry
+counts alone:
+
+- `native-signup.sessions.paid-undelivered`: Stripe says paid, and no delivery
+  arrived. A buyer paid and has no access. List every session of the intent, as
+  below, and resend the delivery of each paid one: the count covers one session
+  per intent. That works until the row is deleted, 37 days after the
+  session expired, even if the address here is already cleared: delivery reads
+  it from Stripe. After that a delivery is held for buyer review. The alert
+  repeats daily until the delivery lands or the row goes, even if the payment
+  was refunded. Until then a new signup at that address is told it is already
+  paid. See "A buyer stuck at already paid" below.
+- `native-signup.sessions.mismatch`: a session is still open past the expiry we
+  recorded (`open`), or the recorded id is another session or the other Stripe
+  mode (`mismatched`).
+- `native-signup.sessions.missing`: Stripe has no such session.
+- `native-signup.sessions.unread`: Stripe could not be read.
+- `native-signup.sessions.unchecked`: an `opening` intent already lost the
+  address the lookup needs, so it may be paid and is not held. Search Stripe
+  customers by the intent's `signup_intent_id` metadata within the week.
+- `native-signup.sessions.release-failed`: a database write failed.
+- `native-signup.sessions.capped`: the run stopped at 500 rows.
+- `native-signup.sessions.no-stripe`: writes are on but Stripe is not
+  configured, so nothing was read.
+
+The next run looks at each unsettled row again, so it alerts daily until
+retention deletes it: a week after the intent expires, or 37 days after the
+session did for a paid one. Each run reads rows in the order retention would
+delete them, so paid rows already held come last and never hide others. A capped
+run that released rows is a backlog the next one continues. One that released
+none has 500 rows it can't settle, and newer ones behind them could be deleted
+unseen, unless its `paid` count shows most are held. Fix the rest within the week.
+Each run logs every count, and `capped`, in a `native-signup-session-release`
+receipt.
+
+The release step runs only after the retention sweep succeeds. If the sweep
+exhausts its retries, that day's release is skipped too, under the sweep's own
+`native-signup-retention-retries-exhausted` alert. A failed release never undoes
+a sweep.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:
@@ -648,6 +758,99 @@ at 1,000 batches with work left; the run fails so Inngest retries it) and
 `native-signup-retention-retries-exhausted` (the run failed three times; rerun
 it from the Inngest dashboard once the cause is fixed). Each completed run logs
 a `native-signup-retention` receipt with its batch count.
+
+#### A buyer stuck at already paid
+
+The buyer paid, no delivery arrived, and each click says they already paid.
+
+##### Find every session of an intent
+
+Finding one payment proves nothing about the others. Each attempt can have its
+own Stripe customer, so one intent's sessions can sit under several.
+
+1. List every Stripe customer with the buyer's exact address. Use the customer
+   list, not Stripe's search, which can lag.
+2. List every Checkout Session of each of those customers.
+3. Keep each session whose `metadata.signup_intent_id` is the intent's id.
+
+Follow every page to the end. This is the walk `findSignupSession` does.
+
+##### What to do
+
+1. **A payment stands.** Resend the `checkout.session.completed` delivery of every
+   paid session that is not refunded. The first gives access, or a
+   `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`
+   for a refund.
+2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
+   saying this. Follow the hold code above.
+3. **It was refunded, and they ask to buy again.** Free the address by hand, as
+   below. Left alone, it frees itself 37 days after the session expired.
+
+##### Free a refunded buyer's address
+
+Only for a refunded buyer who asks to buy again. If a payment stands, use step 1.
+One record at a time, never a batch or a script.
+
+**Read the intent, then Stripe, in that order.** Write down the intent's `state`,
+`attempt` and `sessionId` first, so an attempt that starts during the check is
+caught later. Then find every session of the intent, as above. Each one must be
+either:
+
+- `expired`; or
+- `complete` and paid, with the payment refunded in full, its subscription
+  `canceled`, and no `checkout.session.completed` delivery still retrying in
+  Stripe.
+
+A double payment has two `complete` sessions, and both must pass.
+
+**Get approval.** Piston or Yolk approves this one record, with those values.
+
+**Lockjaw deletes it in one transaction:**
+
+1. Lock the row by `intentId`.
+2. Compare it with the approved values:
+
+   | State          | Must still match                                                                        |
+   | -------------- | --------------------------------------------------------------------------------------- |
+   | `session_open` | `state`, `attempt` and `sessionId`, which must be one of the sessions checked in Stripe |
+   | `opening`      | `state` and `attempt`, and `sessionId` must still be `NULL`                             |
+
+   With a double payment the row names one session or none, and the same rule
+   applies. The other session is covered by the Stripe check.
+
+3. Check that `sessionExpiresAt` is set and more than five minutes ago.
+4. Delete the intent, and its token: `egghead_VerificationToken` with the
+   `identifier` `signup-checkout:` plus the row's `identityHmac`. There may be no
+   token.
+5. Commit only if exactly one intent was deleted. Otherwise roll back and start
+   again from the first check, with a new approval.
+
+This is safe because a refunded or expired session can't be paid again, and a new
+one needs a new `attempt`. A delivery that arrives first changes `state`. One that
+arrives after is held for buyer review and gives no access.
+
+**Not eligible.** Leave the row for retention if any of these is true:
+
+- `sessionExpiresAt` is `NULL` or not yet five minutes past. A session could still
+  appear.
+- A session is still `open`, or Stripe's list is incomplete.
+- A `complete` session has `payment_status: unpaid`. Its payment can still go
+  through.
+- A `complete` session has no full refund to point to, for example because it was
+  disputed or paid from credit.
+- A `checkout.session.completed` delivery for any of its sessions is still
+  retrying in Stripe.
+- The row's `sessionId` is not among the sessions checked.
+- The state is anything but `opening` or `session_open`. A `parked` intent follows
+  its hold code.
+
+Never set the row back to `started` instead: the next lookup can find the old
+payment again.
+
+**Keep a receipt with no email address:** intent id, state, attempt, every session
+id, each refund id, each subscription's status, who approved it and when.
+
+**Tell the buyer** once it is done, with the link to buy.
 
 ### Proof
 
@@ -671,13 +874,13 @@ review pricing and confirm their email again. Reconfirming a different offer
 closes the earlier unpaid session before opening another. If payment wins
 the race, the original order still fulfils.
 
-Before sending a discounted create, web reserves the Stripe expiry on the
+Before sending any signup create, web reserves the Stripe expiry on the
 attempt. Builder sends that expiry and stamps the attempt number on the
 session. If the response is lost and the offer changes, web checks the
 intent’s guest customers for that attempt and retrieves its current status.
 An unsent attempt can be replaced immediately. If a create may still be in
 flight and Stripe has no visible session, a retry waits until the session
-appears or the reserved expiry passes (at most 24 hours).
+appears or Stripe would refuse the create, six minutes after it was sent.
 
 Builder reads the guest customer from Stripe before creating Checkout, even
 when Stripe replays an earlier customer creation. A positive balance sends

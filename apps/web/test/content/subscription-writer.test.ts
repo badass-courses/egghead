@@ -824,6 +824,21 @@ describe("Payments from the production membership writer", () => {
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );
+    // Web reads the expiry from Stripe, so a reply without it, or with a bad
+    // one, must not strand a session the builder already made.
+    const { id, url, livemode } = hosted;
+    // First, exactly what the deployed builder sends.
+    send.mockImplementationOnce(reply({ id, url, expires_at: 1900000000, livemode: true }));
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    send
+      .mockImplementationOnce(reply({ id, url, livemode }))
+      .mockImplementationOnce(reply({ ...hosted, expires_at: "soon" }));
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    expect(await builderSignupCheckout(request)).toEqual({ id, url, livemode });
+    send.mockImplementationOnce(reply({ ...hosted, livemode: false }));
+    await expect(builderSignupCheckout(request)).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {

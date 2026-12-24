@@ -117,7 +117,9 @@ export async function builderSignupCheckout(
   const session = z
     .union([
       z.strictObject({ kind: z.literal("refused"), reason: z.literal("debit-balance") }),
-      hostedSession,
+      // Web reads the session's expiry from Stripe, so a builder that leaves it
+      // out of the reply must not strand a session it has already made.
+      hostedSession.omit({ expires_at: true }),
     ])
     .safeParse(await submit(input));
   if (!session.success) unavailable();

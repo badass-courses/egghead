@@ -99,6 +99,8 @@ function pricingNotice(
     return "You may already have an egghead subscription. Check your membership or contact support before paying again.";
   if (error === "checkout-pending")
     return "Another checkout is still open or being processed. Try again shortly.";
+  if (error === "checkout-retry")
+    return "We couldn’t start checkout just now. Please try again in a few minutes.";
   if (query["cancelled"]) return "Checkout cancelled. Choose a billing option to try again.";
   return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
 }

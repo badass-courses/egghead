@@ -212,7 +212,13 @@ it.each(offers)(
   },
 );
 
-it.each(["checkout", "checkout-pending", "invalid-product"])(
+it("asks a buyer whose create came too late for Stripe to try again in a few minutes", async () => {
+  mocks.user.mockResolvedValue({ id: "member" });
+  const html = await page({ checkout: "individual", plan: "monthly", error: "checkout-retry" });
+  expect(html).toContain("Please try again in a few minutes.");
+});
+
+it.each(["checkout", "checkout-pending", "checkout-retry", "invalid-product"])(
   "does not suggest a second payment path after %s",
   async (error) => {
     mocks.user.mockResolvedValue({ id: "member" });
