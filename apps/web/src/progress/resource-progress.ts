@@ -200,21 +200,21 @@ export async function completeResourceForUser(input: {
   });
 }
 
-export async function completeResourcesForUser(input: {
+/** Complete only the resources this member has no row for. Finished or taken
+ * back, what they already have is newer or their own choice, so it stays.
+ */
+export async function completeNewResourcesForUser(input: {
   userId: string;
   resourceIds: readonly string[];
   source: string;
 }) {
   // In one order, so two saves of the same lessons rarely wait on each other.
-  const resourceIds = [...new Set(input.resourceIds.filter(Boolean))].toSorted();
-  if (resourceIds.length === 0) return { affectedRows: 0 };
-
+  const resourceIds = [...new Set(input.resourceIds)].toSorted();
   const fields = JSON.stringify({ source: input.source, localOnly: true });
   return progressTransaction(async ({ write }) => {
-    const changed = await Promise.all(
-      resourceIds.map((resourceId) => write("complete", [input.userId, resourceId, fields])),
+    await Promise.all(
+      resourceIds.map((resourceId) => write("completeIfNew", [input.userId, resourceId, fields])),
     );
-    return { affectedRows: changed.reduce((total, rows) => total + rows, 0) };
   });
 }
 
