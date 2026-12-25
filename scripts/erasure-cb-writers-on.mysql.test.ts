@@ -3,7 +3,8 @@
 // on with the next one. Real MySQL 8, real locks, real writer code. Native
 // fixture only; never consumes a DATABASE_URL.
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -28,6 +29,7 @@ import {
   count,
   grantWriter,
   localStatus,
+  pausing,
   seedEndedPlan,
   seedRailsGrant,
   seedSubscription,
@@ -54,6 +56,20 @@ const journal = async (f: Fixture) =>
 type Journal = Awaited<ReturnType<typeof journal>>;
 /** What the last scan found about people the run had erased. */
 const leftOver = (rows: Journal) => rows.find((row) => row.event === "rediscovery")?.["remaining"];
+/** Who a later scan says is done, and why the others aren't. */
+const peopleDone = (rows: Journal) => {
+  const event = z
+    .object({
+      done: z.array(z.string()),
+      notDone: z.array(z.object({ subject: z.string(), why: z.array(z.string()) })),
+    })
+    .parse(rows.find((row) => row.event === "people_done"));
+  return {
+    done: event.done.toSorted(),
+    notDone: Object.fromEntries(event.notDone.map((person) => [person.subject, person.why])),
+  };
+};
+const prefixOf = async (email: string) => (await suppressionHmac(email, key)).slice(0, 16);
 /** The held people it noticed a change on, so it did compare them. */
 const compared = (rows: Journal) =>
   rows.filter((row) => row.event === "held_data_changed").map((row) => row.subject);
@@ -93,6 +109,15 @@ async function refreshEvidence(f: Fixture) {
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
 }
+/** The person's own organization, with their one membership in it. */
+async function personalOrganization(f: Fixture) {
+  await f.db.query(
+    "INSERT INTO egghead_Organization (id,name,personalOrganizationUserId,createdAt) VALUES ('personal','Synthetic','target','2020-01-02 00:00:00')",
+  );
+  await f.db.query(
+    "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById,role,createdAt) VALUES ('seat','personal','target','target','owner','2020-01-02 00:00:00')",
+  );
+}
 async function twoPeople(f: Fixture) {
   await addSecond(f);
   await refreshEvidence(f);
@@ -102,10 +127,11 @@ async function twoPeople(f: Fixture) {
 const apply = (f: Fixture, argv: string[], deps: CliDependencies = {}) =>
   runCli(argv, f.env, { http, emit, ...deps });
 
-/** The read-only look that can follow any apply, from the plan the apply saved. */
+/** The read-only look that can follow any apply, from the plan the apply saved.
+ * Fifteen minutes are over, unless a test says otherwise. */
 async function readbackLater(f: Fixture, deps: CliDependencies = {}) {
   const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
-  const out = path.join(f.dir, "resume.jsonl");
+  const out = path.join(f.dir, `resume-${randomUUID()}.jsonl`);
   const argv = [
     ...f.args.slice(0, 6),
     "--readback-only",
@@ -115,8 +141,8 @@ async function readbackLater(f: Fixture, deps: CliDependencies = {}) {
     "--out",
     out,
   ];
-  const outcome = await runCli(argv, f.env, { http, emit, ...deps }).catch((error: unknown) =>
-    error instanceof ErasureError ? error.code : Promise.reject(error),
+  const outcome = await runCli(argv, f.env, { http, emit, laterScanMs: 0, ...deps }).catch(
+    (error: unknown) => (error instanceof ErasureError ? error.code : Promise.reject(error)),
   );
   const rows = z.array(entry).parse(
     (await readFile(out, "utf8"))
@@ -715,14 +741,17 @@ void test("a row about an erased person that lands after the pass's last look at
     await saveProgress(f, "target", "late");
     const later = await readbackLater(f);
     assert.equal(later.outcome, "FINAL_SUPPRESSION_REDISCOVERY_FAILED");
-    assert.deepEqual(leftOver(later.rows), [
-      {
-        prefix: f.hmac.slice(0, 16),
-        table: "egghead_ResourceProgress",
-        rows: 1,
-        ofErasedAccount: 1,
-      },
-    ]);
+    const [left, ...more] = z
+      .array(z.looseObject({ table: z.string() }))
+      .parse(leftOver(later.rows));
+    assert.deepEqual(more, []);
+    assert.equal(left?.table, "egghead_ResourceProgress");
+    assert.equal(left?.["ofErasedAccount"], 1);
+    // New or not, it names the deleted account.
+    assert.deepEqual(peopleDone(later.rows), {
+      done: [await prefixOf("second@example.invalid")],
+      notDone: { [subject("target")]: ["rows_left"] },
+    });
   }));
 
 void test("a row added to a table between the second read and COMMIT is caught by the final scan", async () =>
@@ -745,8 +774,221 @@ void test("a row added to a table between the second read and COMMIT is caught b
         table: "egghead_ResourceProgress",
         rows: 1,
         ofErasedAccount: 1,
+        notAfterDelete: 1,
       },
     ]);
+  }));
+
+void test("a sign-in link asked for just before COMMIT is not taken for a new sign-in", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let asked = false;
+    await assert.rejects(
+      apply(f, argv, {
+        commit: async (db) => {
+          // The second connection has read this table by now. The row has only the address.
+          if (!asked)
+            await f.db.execute(
+              "INSERT INTO egghead_VerificationToken (identifier,token,expires) VALUES ('erase@example.invalid','synthetic',DATE_ADD(NOW(),INTERVAL 1 DAY))",
+            );
+          asked = true;
+          await db.query("COMMIT");
+        },
+      }),
+      { code: "FINAL_SUPPRESSION_REDISCOVERY_FAILED" },
+    );
+    const left = [
+      {
+        prefix: f.hmac.slice(0, 16),
+        table: "egghead_VerificationToken",
+        rows: 1,
+        ofErasedAccount: 0,
+        notAfterDelete: 1,
+      },
+    ];
+    assert.deepEqual(leftOver(await journal(f)), left);
+    const look = async () => {
+      const later = await readbackLater(f);
+      return { left: leftOver(later.rows), people: peopleDone(later.rows) };
+    };
+    const second = await prefixOf("second@example.invalid");
+    const notDone = { done: [second], notDone: { [subject("target")]: ["rows_left"] } };
+    assert.deepEqual(await look(), { left, people: notDone });
+    // One without a date says nothing either way.
+    await f.db.execute("UPDATE egghead_VerificationToken SET createdAt = NULL");
+    assert.deepEqual(await look(), { left, people: notDone });
+  }));
+
+void test("nobody is done while requests from before the delete can still be under way", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(await apply(f, argv), 0);
+    const early = await readbackLater(f, { laterScanMs: 60000 });
+    assert.equal(early.outcome, 0);
+    assert.deepEqual(peopleDone(early.rows), {
+      done: [],
+      notDone: { [subject("target")]: ["too_soon"], [subject("second")]: ["too_soon"] },
+    });
+    assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
+      done: [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted(),
+      notDone: {},
+    });
+  }));
+
+void test("a late row that names only a deleted membership is found", async () =>
+  fixture(async (f) => {
+    await personalOrganization(f);
+    const { argv } = await twoPeople(f);
+    let added = false;
+    await assert.rejects(
+      apply(f, argv, {
+        commit: async (db) => {
+          if (!added)
+            await f.db.query(
+              "INSERT INTO egghead_OrganizationMembershipRole (organizationMembershipId,roleId,organizationId,active) VALUES ('seat','owner','personal',1)",
+            );
+          added = true;
+          await db.query("COMMIT");
+        },
+      }),
+      { code: "FINAL_SUPPRESSION_REDISCOVERY_FAILED" },
+    );
+    const left = [
+      {
+        prefix: f.hmac.slice(0, 16),
+        table: "egghead_OrganizationMembershipRole",
+        rows: 1,
+        ofErasedAccount: 1,
+        notAfterDelete: 1,
+      },
+    ];
+    assert.deepEqual(leftOver(await journal(f)), left);
+    assert.deepEqual(leftOver((await readbackLater(f)).rows), left);
+  }));
+
+void test("a COMMIT the database answers with an error stops the run too", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          assert.equal(candidate.id, "target", "nobody after them is touched");
+        },
+        commit: () =>
+          Promise.reject(
+            Object.assign(new Error("synthetic"), {
+              code: "ER_LOCK_DEADLOCK",
+              errno: 1213,
+              sqlState: "40001",
+            }),
+          ),
+      }),
+    );
+    assert.equal(await holdOf(f, "target"), undefined, "never held as if it were rolled back");
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, 2);
+    assert.equal(later.rows.find((row) => row.event === "unanswered_commit")?.["deleted"], false);
+    assert.deepEqual(peopleDone(later.rows), {
+      done: [],
+      notDone: { [subject("target")]: ["not_deleted"], [subject("second")]: ["not_deleted"] },
+    });
+  }));
+
+void test("a COMMIT without an answer doesn't keep the others from being shown done", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let commits = 0;
+    await assert.rejects(
+      apply(f, argv, {
+        commit: async (db) => {
+          await db.query("COMMIT");
+          // The second person's landed as well, but the answer is lost.
+          if (++commits === 2) throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
+        },
+      }),
+      { code: "COMMIT_TRANSPORT_TIMEOUT" },
+    );
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, 0);
+    const both = [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted();
+    assert.deepEqual(peopleDone(later.rows), { done: both, notDone: {} });
+    // When theirs landed isn't known, so nothing found later can be called new.
+    await f.db.execute(
+      "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES ('second@example.invalid','synthetic',DATE_ADD(NOW(),INTERVAL 1 DAY),DATE_ADD(NOW(),INTERVAL 1 HOUR))",
+    );
+    assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
+      done: [f.hmac.slice(0, 16)],
+      notDone: { [subject("second")]: ["rows_left"] },
+    });
+  }));
+
+void test("a plan that was saved is still named when the journal fails after it", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    const file = path.join(f.dir, "apply.jsonl");
+    const events: unknown[] = [];
+    await assert.rejects(
+      apply(f, argv, {
+        emit: (event) => events.push(event),
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+        // The last reads before the plan is saved are the held person's billing.
+        http: async (...request) => {
+          const written = await readFile(file, "utf8").catch(() => "");
+          if (written.includes('"rediscovery"')) await chmod(file, 0o400);
+          return http(...request);
+        },
+      }),
+    );
+    assert.ok(events.some((event) => JSON.stringify(event).includes("journal_failed")));
+    assert.ok(!events.some((event) => JSON.stringify(event).includes("readback_plan_failed")));
+    await chmod(file, 0o600);
+    assert.equal((await readbackLater(f)).outcome, 2);
+  }));
+
+void test("a held person's rows moving under the last reads leaves no transaction open", async () =>
+  fixture(async (f) => {
+    await personalOrganization(f);
+    const { argv } = await twoPeople(f);
+    let reading: Db | undefined,
+      moved = false,
+      open: number | undefined;
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+        beforeRead: async (phase, _id, db) => {
+          if (phase === "held-readback") reading = db;
+        },
+        // Their membership is read by its member first, then by who invited them.
+        connect: pausing(async (sql) => {
+          if (!reading || moved || !/egghead_OrganizationMembership`.*`invitedById` IN/s.test(sql))
+            return;
+          moved = true;
+          await f.db.query(
+            "UPDATE egghead_OrganizationMembership SET role = 'member' WHERE id = 'seat'",
+          );
+        }),
+        http: async (...request) => {
+          if (moved)
+            open = await count(
+              f,
+              "SELECT COUNT(*) AS n FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?",
+              [String(reading?.threadId)],
+            );
+          return http(...request);
+        },
+      }),
+      2,
+    );
+    assert.ok(
+      (await journal(f)).some(
+        (row) => row.event === "readback_pending" && row.code === "TARGET_CLOSURE_DRIFT",
+      ),
+    );
+    assert.equal(open, 0);
   }));
 
 void test("a person who asks for a link while the pass deletes them gets a new, empty account", async () =>
@@ -784,9 +1026,17 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         table,
         rows: 1,
         ofErasedAccount: 0,
+        notAfterDelete: 0,
       });
       const stopped = await journal(f);
-      assert.deepEqual(leftOver(stopped), [signedIn("egghead_VerificationToken")]);
+      // This link was made in the second of the delete itself, or soon after.
+      // Which of the two depends on the machine, so that isn't compared here.
+      assert.deepEqual(
+        z
+          .array(z.object({ table: z.string(), ofErasedAccount: z.number() }))
+          .parse(leftOver(stopped)),
+        [{ table: "egghead_VerificationToken", ofErasedAccount: 0 }],
+      );
       assert.deepEqual(compared(stopped), [subject("third")]);
 
       const clicked = await signIn.clickLink();
@@ -801,6 +1051,15 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         );
       assert.equal(await joined("egghead_Session"), 1);
       assert.equal(await joined("egghead_Purchase"), 0);
+      // In a real run a minute has passed since the delete.
+      await f.db.execute(
+        "UPDATE egghead_VerificationToken SET createdAt = DATE_ADD(createdAt, INTERVAL 1 MINUTE) WHERE identifier = ?",
+        [email],
+      );
+      await f.db.execute(
+        "UPDATE egghead_User SET createdAt = DATE_ADD(createdAt, INTERVAL 1 MINUTE) WHERE email = ?",
+        [email],
+      );
       // The later scan names every row the sign-in made, and nothing else.
       const later = await readbackLater(f);
       assert.equal(later.outcome, "FINAL_SUPPRESSION_REDISCOVERY_FAILED");
@@ -811,6 +1070,23 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         signedIn("egghead_VerificationToken"),
       ]);
       assert.deepEqual(compared(later.rows), [subject("third")]);
+      const done = [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted();
+      assert.deepEqual(peopleDone(later.rows), {
+        done,
+        notDone: { [subject("third")]: ["not_deleted"] },
+      });
+      // An account from before the delete isn't new, and then neither is its session.
+      await f.db.execute(
+        "UPDATE egghead_User SET createdAt = '2022-01-01 00:00:00' WHERE email = ?",
+        [email],
+      );
+      const older = await readbackLater(f);
+      assert.deepEqual(leftOver(older.rows), [
+        { ...signedIn("egghead_Session"), notAfterDelete: 1 },
+        { ...signedIn("egghead_User"), notAfterDelete: 1 },
+        signedIn("egghead_VerificationToken"),
+      ]);
+      assert.deepEqual(peopleDone(older.rows).notDone[subject("target")], ["rows_left"]);
     } finally {
       await pool.end();
     }
