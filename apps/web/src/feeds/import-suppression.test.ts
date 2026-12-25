@@ -242,6 +242,17 @@ describe("addresses lifted for one Rails account", () => {
     });
     expect(await progress()).toBe(0);
   });
+  it.each(["source", "target"] as const)(
+    "a held member who signed in with only the %s address is counted",
+    async (side) => {
+      fixture.lifts = [lift(fixture[side], { railsReturnedAt: null, railsReturnedUserId: null })];
+      expect(await feedBatch()).toMatchObject({
+        matched: 0,
+        held: 1,
+        liftedButHeldRailsIds: ["1"],
+      });
+    },
+  );
   it("feed writes in one transaction, after reading the lifts again", async () => {
     fixture.query.mockResolvedValue([{ affectedRows: 1 }]);
     expect(await feedBatch(["1"], true)).toMatchObject({ matched: 1, affectedRows: 1 });

@@ -14,19 +14,30 @@ Apply `scripts/sql/returned-payer-lift.sql` only after checking the target's exi
 
 ## Once a lift is active: every later deletion
 
-A lift gives an address its access back. If that person is deleted later, the lift must end first, or their access stays. These rules hold **from the first lift on**. The tool can't enforce them, so agree who does each one before you apply a lift.
+A lift gives an address its access back. If that person is deleted later, the lift must end first, or their access stays. These rules hold **from the first lift on**. The tool can't enforce them.
+
+**Don't apply any lift until one named person owns the check before each deletion, and one named person owns the comparison below.** Both names must be in the lift's approval.
 
 **Before any deletion by hand, in Rails or here:**
 
 1. Run the [lift check](#before-any-new-erasure-read-only-lift-check) on exactly those people's hashes, at most 30 minutes before the deletion.
-2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it.
+2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it. In Rails, start from the operator's erase template: it refuses to run without that result.
 3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete.
 
 **Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
 
-So **once a day, compare every lifted row with the deletions since its lift.** Look at the Rails account the lift names (`railsReturnedUserId`): was it deleted after `liftedAt`? A lift from a sign-in names no account, so compare its address with the addresses in the deletion events. Don't look for new opt-outs. The earlier opt-out is still active, so Rails doesn't write another one.
+So **compare every lifted row with Rails: once right after every apply, before an import or anything else uses the lift, and then once a day.**
 
-Report a match the same day to whoever handles support and to whoever owns the lifts, and re-arm the address.
+- **A lift that names a Rails account** (`railsReturnedUserId`) matches if either of these is true:
+  - The account is deleted now. Rails has replaced its address with one made from the account's own id.
+  - There is a deletion event for the account since `railsReturnedAt`.
+- **A lift from a sign-in** names no account. It matches if its address is in a deletion event since `liftedAt`.
+
+For a named account, don't ask only what happened after `liftedAt`. Someone can delete their account after the fresh proof and before the lift is written. That deletion is older than the lift, so the question would never find it.
+
+Don't look for new opt-outs either. The earlier opt-out is still active, so Rails doesn't write another one.
+
+Report a match the same day to whoever handles support and to whoever owns the lifts, and re-arm the address. If the deletion is older than the lift, re-arm refuses its completion event. Use a [custodian's receipt](#explicit-approved-re-arm) instead.
 
 ## Two kinds of lift
 
@@ -149,7 +160,7 @@ The operator configures separate reader/writer username pins and an approved `RE
 
    The report separates current Rails payer counts, and counts each kind and `moveProof`. The private held list contains source IDs and bounded reasons, not addresses. No users, grants or consent are created. Plans include at most 100 reviewed operations, paying subjects first; overflow is held with a reason and can be reviewed in a later plan. Historical counts are never hard-coded acceptance criteria.
 
-4. Switchboard reads the private plan and held set. Approval names its exact hash and target. `--command apply` without `--apply` is a reader-only report of the frozen plan, not fresh source validation.
+4. Switchboard reads the private plan and held set. Approval names its exact hash and target, and the two people who own [the check and the comparison](#once-a-lift-is-active-every-later-deletion). `--command apply` without `--apply` is a reader-only report of the frozen plan, not fresh source validation.
 
 5. With the separately approved writer capability, apply that exact plan:
 
@@ -164,6 +175,8 @@ The operator configures separate reader/writer username pins and an approved `RE
    An empty flag value is refused too. It usually means that a shell variable isn't set.
 
    The reader wrapper receives a fresh random challenge. It must collect new source proof, not replay the plan's file. The target writer URL is removed from its environment. Capture precedes target locks; proof freshness is checked again after locking. Source facts, target identity and row state must still match. The transaction writes only lift/provenance metadata plus audit, reads back exactly and preserves earlier verified self-sign-in time/source. `railsReturnedAt` records the proved Rails account creation time, or the deletion's upper bound for a kept account, never proof capture time. The audit row names the kind, and for a kept account its `moveProof`. A repeated committed plan is an audited no-op; changed/re-armed rows refuse replay.
+
+   Then run [the comparison](#once-a-lift-is-active-every-later-deletion) before an import or anything else uses the lift.
 
    Receipt output is reserved before writes. A commit acknowledgment or receipt I/O failure can leave an uncertain outcome. Do not assume rollback: independently read the approved subject state and audit before retrying. Refused runs can leave an empty reserved receipt file; use a new receipt path rather than overwriting it.
 
@@ -193,7 +206,7 @@ The command opens a read-only connection, reads suppression state only and repor
 Only two authority adapters are accepted:
 
 - Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start.
-- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
+- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. When the comparison finds a deletion older than the lift, the authority event is the custodian's own recorded confirmation that the account is deleted, and `confirmedAt` is the time of that confirmation. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
 
 With the reader capability, pin the authority bytes and generate the private scope plan:
 
