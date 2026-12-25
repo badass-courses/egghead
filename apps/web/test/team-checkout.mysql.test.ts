@@ -33,8 +33,6 @@ import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/loc
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
-import { continueSignupCheckout } from "../src/signup/native-signup-checkout";
-import { runtimeSignupCheckoutDeps } from "../src/signup/native-signup-checkout-runtime";
 import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import {
   claimSignupCheckoutLink,
@@ -2125,9 +2123,10 @@ for (const customer of ["saved", "new"] as const) {
   it(`a ${buyer} whose team session completed is refused a second payment`, async () => {
     const checkout = await start("annual", 5, false, customer);
     checkout.pay();
+    // The paid order is the earlier-payment check's to answer: Support.
     expect(await checkout.buyIndividual()).toEqual({
       status: "refused",
-      reason: "billing-elsewhere",
+      reason: "contact-support",
     });
     expect(checkout.creates()).toBe(1);
   });
@@ -2751,7 +2750,9 @@ for (const form of ["the same team form", "a team form with more seats", "the in
           },
           runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
         ),
-      ).toEqual({ kind: "link_invalid" });
+        // The click settles the link's team attempt first, finds it paid, and
+        // stops before the claim: the link isn't spent and nothing is sold.
+      ).toEqual({ kind: "refused", reason: "billing-elsewhere" });
     else {
       // Their paid session is found and can't be closed. The form's own action
       // sends that to Support (test/content/team-checkout.test.tsx).
