@@ -1,0 +1,158 @@
+# Change a member's email
+
+`pnpm member:email-change` moves one member to a new email address, or undoes a
+move it made. It is an operator script. There is no page for it, and it takes
+one member at a time.
+
+Support decides who may ask and checks that the person controls the new address.
+This page starts after that.
+
+## What it changes
+
+1. The account's email. It counts as unverified until the member signs in
+   through the new address.
+2. Every Stripe customer that is mapped to the account and that CourseBuilder
+   owns.
+3. Every session, and every unused sign-in or sign-up link. The member signs in
+   again with the new address.
+4. A row in `egghead_MemberEmailChange`, with hashes instead of addresses. From
+   then on nobody can sign up with the old address, and the Rails import can't
+   put it back.
+
+It leaves alone linked GitHub accounts, feed URLs, team seats and Stripe
+customers that Rails owns.
+
+It prints counts, codes and short hashes. It never prints an address, a name or
+a Stripe id.
+
+## Before you start
+
+- `egghead_MemberEmailChange` exists in the target database
+  (`apps/web/src/signup/migrations/0004-member-email-change.sql`).
+- A short-lived database login that can read and write, never the app's own.
+- A Stripe key for the same mode as the database. It needs to read and write
+  customers, and read subscriptions.
+- These environment variables, from approved credential injection and never from
+  shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
+  `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
+- A new private folder for each attempt, outside the repository, with mode 0700.
+  Every file in it has mode 0600.
+
+The script checks that the suppression key is the one the erasure pass last
+used, and that a live Stripe key only ever meets the production database.
+
+## Change an address
+
+1. Write `request.json` in the private folder:
+
+   ```json
+   {
+     "version": 1,
+     "userId": "the account id",
+     "oldEmail": "old@example.com",
+     "newEmail": "new@example.com",
+     "supportReference": "case-123",
+     "reviewer": "Who approved it"
+   }
+   ```
+
+2. Dry run. It writes only `plan.json`.
+
+   ```sh
+   pnpm member:email-change --request "$PRIVATE/request.json" \
+     --plan "$PRIVATE/plan.json" --database <name> --branch <branch>
+   ```
+
+3. Read the result.
+   - `refusals` must be empty. If it isn't, there is no plan. See the table
+     below.
+   - `linkedAccounts` lists each GitHub account that can sign in to this member.
+     The script keeps them. If the old mailbox isn't the member's any more, ask
+     Support whether each linked account still is. Stop if one isn't.
+   - `customersToChange` and `customersLeft` should match what Support knows
+     about their billing.
+
+4. Apply that exact plan. `--expect-plan` is `planSha256` from the dry run, and
+   `--confirm-linked-accounts` is the number of accounts you checked.
+
+   ```sh
+   EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED=true pnpm member:email-change \
+     --request "$PRIVATE/request.json" --plan "$PRIVATE/plan.json" \
+     --database <name> --branch <branch> --apply \
+     --expect-plan <sha256> --confirm-linked-accounts <n> \
+     --receipt "$PRIVATE/receipt.json"
+   ```
+
+   `"state":"done"` means everything agrees.
+
+5. Keep `receipt.json`. It is the only way to undo. It holds both addresses, so
+   it stays private.
+
+## If it stops partway
+
+Run the same command again, with the same files. It picks up where it stopped,
+and running it after it finished changes nothing.
+
+`STRIPE_FAILED` means our database has the new address and Stripe may not. The
+old address is already out. Run it again soon, because checkout stays shut for
+the member until the two agree.
+
+If any refusal other than `STRIPE_FAILED` or `TRY_AGAIN` comes back from an
+apply, start over with a new folder and a new dry run.
+
+## Undo
+
+Use it for a mistyped address, or when Support finds the request was wrong.
+
+```sh
+pnpm member:email-change --undo "$PRIVATE/receipt.json" \
+  --plan "$PRIVATE/undo-plan.json" --database <name> --branch <branch>
+```
+
+Then apply it as above: `--undo` in place of `--request`, and no `--receipt`. It
+ends every session again. It runs only while nothing else about the member
+changed: the same address, linked accounts and Stripe customers, and nobody else
+on the old address.
+
+## Refusals
+
+| Code                                                                                                       | What to do                                                                                                                                          |
+| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again.                                |
+| `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed. |
+| `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first.                                                                                    |
+| `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                               |
+| `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides.                                                   |
+| `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire.                                                                                     |
+| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop.                                                                                                                           |
+| `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                   |
+| `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support.                                                                                                        |
+| `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look.                                            |
+| `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                  |
+| `ANOTHER_CHANGE_UNFINISHED`                                                                                | Finish or undo the earlier change first.                                                                                                            |
+| `PLAN_MISMATCH`, `CHANGED_SINCE`                                                                           | Something changed since the dry run or the original change. Dry run again.                                                                          |
+| `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. Nothing was written.                                                                           |
+
+## Prove it once in production
+
+Before the first real member, run the whole thing on a throwaway member.
+
+**Never use the permanent test member.** Its mailbox is tied to its exact
+address, and our sign-in tests depend on it.
+
+Use a separate member that exists only on the new site and has no Rails account.
+It needs two test addresses whose mail you can read.
+
+1. Sign in as the member with the first address. Keep that browser open. Ask for
+   a second sign-in link and don't click it.
+2. Dry run, then apply, from the first address to the second.
+3. Check that:
+   - the open browser is signed out;
+   - the unused link doesn't sign in;
+   - asking for a link with the first address sends no sign-in link;
+   - asking with the second address does, and it opens the same account.
+4. Run the apply again. It reports `alreadyDone` and changes nothing.
+5. Undo it from the receipt. Check that the first address signs in and the
+   second doesn't.
+6. Leave the member on its first address, or remove it with the erasure runbook.
+7. Delete the private folder.

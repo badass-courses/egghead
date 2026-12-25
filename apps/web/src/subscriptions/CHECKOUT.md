@@ -355,12 +355,10 @@ support@egghead.io.
 
 A sign-in link belongs to the CourseBuilder user it was minted for, not the
 mailbox it went to. It works once within 24 hours, and the click re-reads
-that user, so an erased or suppressed user is refused. If Support changes a
-user's address while a link is outstanding, the link still signs that same
-user in, under the new address. When the change is because the old mailbox
-is not the user's, first have an engineer delete that user's outstanding
-links (`egghead_VerificationToken` rows whose identifier starts with
-`signup-link:` and whose token is the user id), then change the address.
+that user, so an erased or suppressed user is refused. An outstanding link
+therefore survives a bare change of the user's address. Change an address only
+with `pnpm member:email-change` (`docs/runbooks/member-email-change.md`),
+which also ends every session and unused link.
 
 ### Before turning it on
 
