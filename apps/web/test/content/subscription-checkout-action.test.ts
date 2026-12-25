@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -406,6 +407,35 @@ it("the named local-preview test catalogue can start a test-mode checkout", asyn
     expect.objectContaining({ line_items: [{ price: "price_local_test", quantity: 5 }] }),
     expect.any(Object),
   );
+});
+
+it("a preview checkout asks Stripe for the expiry its new reservation pinned", async () => {
+  const { CHECKOUT_SESSION_SECONDS } = await import("@egghead/core/checkout-session");
+  const services = fixture.services();
+  fixture.services.mockReturnValueOnce({
+    ...services,
+    configuration: { live: false, localPreview: true },
+  });
+  fixture.resolvePrice.mockResolvedValue({
+    stripePrice: {
+      id: "price_local_test",
+      product: "prod_local_test",
+      livemode: false,
+      recurring: { interval: "month" },
+    },
+    merchantProduct: {
+      id: "local-mapping",
+      identifier: "prod_local_test",
+      merchantAccountId: "merchant",
+    },
+  });
+  const before = Math.floor(Date.now() / 1000);
+  expect(await createMembershipCheckout(input)).toMatchObject({ status: "ready" });
+  const after = Math.floor(Date.now() / 1000);
+  const calls: unknown[][] = fixture.createSession.mock.calls;
+  const asked = z.object({ expires_at: z.number() }).parse(calls.at(-1)?.[0]).expires_at;
+  expect(asked).toBeGreaterThanOrEqual(before + CHECKOUT_SESSION_SECONDS);
+  expect(asked).toBeLessThanOrEqual(after + CHECKOUT_SESSION_SECONDS);
 });
 
 it("local preview refuses a Stripe price whose own product differs from the merchant mapping", async () => {
