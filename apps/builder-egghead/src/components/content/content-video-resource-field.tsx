@@ -5,12 +5,13 @@ import { Suspense } from 'react'
 import Image from 'next/image'
 import { useRouter } from 'next/navigation'
 import { LessonPlayer } from '@/app/(content)/_components/lesson-player'
-import { NewLessonVideoForm } from '@/app/(content)/_components/new-lesson-video-form'
 import { SimplePostPlayer } from '@/app/(content)/posts/_components/post-player'
+import { VideoIsSlow } from '@/components/content/video-is-slow'
+import { VideoUploader } from '@/components/resources-crud/video-uploader'
 import Spinner from '@/components/spinner'
-import { useTranscript } from '@/transcript-editor/use-transcript'
+import { useEditorVideo } from '@/hooks/use-editor-video'
+import { TranscriptDialog } from '@/transcript-editor/transcript-dialog'
 import { api } from '@/trpc/react'
-import { videoRefetchInterval } from '@/utils/video-refetch-interval'
 import type { MuxPlayerRefAttributes } from '@mux/mux-player-react'
 import { Shuffle, TrashIcon, Unlink } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
@@ -125,16 +126,8 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 		setVideoResourceId(initialVideoResource?.id)
 	}, [initialVideoResource?.id])
 
-	const { data: videoResource, refetch } = api.videoResources.get.useQuery(
-		{
-			videoResourceId: videoResourceId,
-		},
-		{
-			enabled: Boolean(videoResourceId),
-			refetchInterval: ({ state }) =>
-				videoRefetchInterval(videoResourceId, state.data),
-		},
-	)
+	const { videoResource, waitingFor, slow, reprocess } =
+		useEditorVideo(videoResourceId)
 
 	const [videoUploadStatus, setVideoUploadStatus] = React.useState<
 		'loading' | 'finalizing upload'
@@ -144,11 +137,6 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	const [showDetachConfirmation, setShowDetachConfirmation] =
 		React.useState(false)
 
-	const { transcript, TranscriptDialog } = useTranscript({
-		videoResourceId: videoResource?.id,
-		initialTranscript: videoResource?.transcript,
-	})
-
 	// Reference for player when thumbnail functionality is enabled
 	const playerRef = React.useRef<MuxPlayerRefAttributes>(null)
 	const [thumbnailTime, setThumbnailTime] = React.useState(
@@ -157,6 +145,13 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 
 	const { mutateAsync: detachFromPost } =
 		api.videoResources.detachFromPost.useMutation()
+
+	const handleUploaded = (videoResourceId: string) => {
+		setReplacingVideo(false)
+		setVideoUploadStatus('finalizing upload')
+		setVideoResourceId(videoResourceId)
+		form.setValue('fields.videoResourceId', videoResourceId)
+	}
 
 	const handleDetachVideo = async () => {
 		if (videoResource?.id) {
@@ -182,18 +177,9 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 				{videoResource?.id || videoResourceId ? (
 					replacingVideo ? (
 						<div className="-mt-7">
-							<NewLessonVideoForm
+							<VideoUploader
 								parentResourceId={resource.id}
-								onVideoUploadCompleted={(videoResourceId) => {
-									setReplacingVideo(false)
-									setVideoUploadStatus('finalizing upload')
-									refetch()
-								}}
-								onVideoResourceCreated={(videoResourceId) => {
-									setVideoResourceId(videoResourceId)
-									form.setValue('fields.videoResourceId', videoResourceId)
-									refetch()
-								}}
+								setVideoResourceId={handleUploaded}
 							/>
 							<div className="flex items-center gap-1 border-b px-4 py-2">
 								<Button
@@ -241,7 +227,15 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 										>
 											Replace Video
 										</Button>
-										{showTranscript && transcript && TranscriptDialog}
+										{showTranscript && (
+											<TranscriptDialog
+												transcript={videoResource.transcript}
+												isProcessing={waitingFor === 'transcript'}
+												slow={slow}
+												onReprocess={reprocess}
+												videoResourceId={videoResource.id}
+											/>
+										)}
 										{thumbnailEnabled && (
 											<Tooltip delayDuration={0}>
 												<div className="flex items-center">
@@ -345,32 +339,22 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 										</AlertDialog>
 									</div>
 								</div>
-							) : videoResource ? (
-								<div className="bg-muted/75 -mt-5 mb-[42px] flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5 text-sm">
-									<Spinner className="h-5 w-5" />
-									<span>video is {videoResource.state}</span>
-								</div>
 							) : (
 								<div className="bg-muted/75 -mt-5 mb-[42px] flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5 text-sm">
 									<Spinner className="h-5 w-5" />
-									<span>video is {videoUploadStatus}</span>
+									<span>video is {videoResource?.state ?? videoUploadStatus}</span>
+									{waitingFor === 'video' && slow && (
+										<VideoIsSlow onReplace={() => setReplacingVideo(true)} />
+									)}
 								</div>
 							)}
 						</>
 					)
 				) : (
 					<div className="-mt-7">
-						<NewLessonVideoForm
+						<VideoUploader
 							parentResourceId={resource.id}
-							onVideoUploadCompleted={(videoResourceId) => {
-								setVideoUploadStatus('finalizing upload')
-								refetch()
-							}}
-							onVideoResourceCreated={(videoResourceId) => {
-								setVideoResourceId(videoResourceId)
-								form.setValue('fields.videoResourceId', videoResourceId)
-								refetch()
-							}}
+							setVideoResourceId={handleUploaded}
 						/>
 						{!videoResource?.id && (
 							<div className="flex items-baseline gap-3 border-b px-5 py-2">

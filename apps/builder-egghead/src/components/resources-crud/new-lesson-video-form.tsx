@@ -5,11 +5,9 @@ import { pollVideoResource } from '@/utils/poll-video-resource'
 
 export function NewLessonVideoForm({
 	parentResourceId,
-	onVideoResourceCreated,
 	onVideoUploadCompleted,
 }: {
 	parentResourceId: string
-	onVideoResourceCreated: (videoResourceId: string) => void
 	onVideoUploadCompleted: (videoResourceId: string) => void
 }) {
 	const router = useRouter()
@@ -18,7 +16,6 @@ export function NewLessonVideoForm({
 		try {
 			onVideoUploadCompleted(videoResourceId)
 			await pollVideoResource(videoResourceId).next()
-			onVideoResourceCreated(videoResourceId)
 			router.refresh()
 		} catch (error) {}
 	}

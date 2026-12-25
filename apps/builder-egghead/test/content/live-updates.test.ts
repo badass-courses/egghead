@@ -48,7 +48,6 @@ const { imageResourceCreated } = await import(
 const { videoResourceAttached, videoResourceDetached } = await import(
   "@/inngest/functions/video-resource-attached"
 );
-const { videoRefetchInterval } = await import("@/utils/video-refetch-interval");
 
 // None of these jobs has a reason to call out in these cases.
 const fetchMock = vi.fn(async () => {
@@ -197,23 +196,15 @@ describe("the builder has no live-update client", () => {
 
   it("opens no socket and reads no address", () => {
     expect(matching(/partysocket|y-partykit|use-socket|useSocket|PARTY_?KIT_/)).toEqual([]);
-    expect(matching(/(hostUrl|partykitUrl)=(?!"")/)).toEqual([]);
+    expect(matching(/\b(hostUrl|partykitUrl)\b/)).toEqual([
+      "components/resource-form/no-assistant.ts",
+    ]);
     expect(matching(/\bPartykitProvider|\bOpenAIProvider/)).toEqual([]);
   });
 
   it("offers no AI assistant, whose answers came over it", () => {
     expect(matching(/id: ["']assistant["']|ResourceChatAssistant/)).toEqual([]);
-  });
-});
-
-describe("a video that is still processing", () => {
-  it.each([
-    ["no video", null, undefined, false],
-    ["no row yet", "video_1", null, 5000],
-    ["processing", "video_1", { state: "processing" }, 5000],
-    ["ready", "video_1", { state: "ready" }, false],
-    ["errored", "video_1", { state: "errored" }, false],
-  ])("asks again until it settles: %s", (_, id, row, expected) => {
-    expect(videoRefetchInterval(id, row)).toBe(expected);
+    // The event types name the request; nothing sends one.
+    expect(matching(/RESOURCE_CHAT_REQUEST_EVENT/)).toEqual(["inngest/inngest.server.ts"]);
   });
 });
