@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { RenewalSql } from "../renewal/journal";
+import type { RenewalRecipient } from "../renewal/recipient";
 import { isUsableSuppressionKey, prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 
 const recipient = {
@@ -23,9 +24,13 @@ afterEach(() => {
 function postmark(status: number, body: unknown) {
   return vi.fn<typeof fetch>(async () => new Response(JSON.stringify(body), { status }));
 }
-const prepare = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
+const prepare = (
+  fetchEmail: typeof fetch,
+  db: RenewalSql = noTombstones,
+  to: RenewalRecipient = recipient,
+) =>
   prepareStripeReceipt({
-    recipient,
+    recipient: to,
     facts,
     subscriptionCreated: 1_700_000_000,
     db,
@@ -88,10 +93,67 @@ describe("receipt transport", () => {
     enable();
     const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
     const tombstoned = {
-      execute: async () => [[{ liftedAt: null, reErasedAt: null }], []],
+      execute: async () => [
+        [{ liftedAt: null, railsReturnedAt: null, railsReturnedUserId: null, reErasedAt: null }],
+        [],
+      ],
     };
     expect(await send(fetchEmail, tombstoned)).toEqual({ status: "erased" });
     expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  describe("a lifted owner whose plan is older than the lift", () => {
+    const lifted = {
+      liftedAt: new Date(1_790_000_000_000),
+      railsReturnedAt: new Date(1_780_000_000_000),
+      railsReturnedUserId: "20",
+      reErasedAt: null,
+    };
+    const rearmed = {
+      liftedAt: null,
+      railsReturnedAt: null,
+      railsReturnedUserId: null,
+      reErasedAt: new Date(1_795_000_000_000),
+    };
+    const ready = async (legacyUserId: string | null, execute: RenewalSql["execute"]) => {
+      enable();
+      const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+      const prepared = await prepare(fetchEmail, { execute }, { ...recipient, legacyUserId });
+      return { prepared, fetchEmail };
+    };
+    it("gets a receipt for the plan of the account the lift names", async () => {
+      const { prepared, fetchEmail } = await ready("20", async () => [[lifted], []]);
+      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
+      expect(await prepared.deliver()).toBe("sent");
+      expect(fetchEmail).toHaveBeenCalledTimes(1);
+    });
+    it.each([
+      ["another account", "21"],
+      ["nobody with a Rails id", null],
+    ])("gets nothing for a plan owned by %s", async (_case, legacyUserId) => {
+      const { prepared, fetchEmail } = await ready(legacyUserId, async () => [[lifted], []]);
+      expect(prepared).toEqual({ status: "erased" });
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
+    it("re-armed between the check and the send, gets nothing", async () => {
+      const execute = vi
+        .fn<RenewalSql["execute"]>()
+        .mockResolvedValueOnce([[lifted], []])
+        .mockResolvedValueOnce([[rearmed], []]);
+      const { prepared, fetchEmail } = await ready("20", execute);
+      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
+      expect(await prepared.deliver()).toBe("erased");
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
+    it("an unreadable last check sends nothing and guesses nothing", async () => {
+      const execute = vi
+        .fn<RenewalSql["execute"]>()
+        .mockResolvedValueOnce([[lifted], []])
+        .mockRejectedValueOnce(new Error("connection lost"));
+      const { prepared, fetchEmail } = await ready("20", execute);
+      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
+      expect(await prepared.deliver()).toBe("unchecked");
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
   });
   it.each([
     [401, {}, { status: "refused" }],

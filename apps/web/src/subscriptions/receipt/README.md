@@ -50,12 +50,16 @@ the event. `egghead-subscription-payment-receipt` then:
    A first invoice waits up to six five-minute sleeps for checkout to write the owner;
    a renewal never waits. No owner alerts `receipt-owner-missing`;
 4. in one step: re-reads the owner, checks erasure suppression and renders the mail,
-   then claims the invoice in `SubscriptionReceiptClaim`, calls Postmark once and records
-   the outcome. Only the Postmark call sits between the claim and the record:
+   then claims the invoice in `SubscriptionReceiptClaim`, checks suppression once more,
+   calls Postmark once and records the outcome. The suppression rule is
+   [the renewal notice's](../renewal/README.md#renewal-specific-suppression). Only that
+   last check and the Postmark call sit between the claim and the record:
    - a suppression lookup, render or configuration error throws before the claim, and
      the step retries;
-   - Postmark 401, 403 or 429 accepted nothing: the claim is `released` and the step
-     throws, so Inngest retries and takes the claim back (per-invoice concurrency 1).
+   - someone erased since the first check gets nothing: `erased`, which is final;
+   - Postmark 401, 403 or 429 accepted nothing, or the last check couldn't be read: the
+     claim is `released` and the step throws, so Inngest retries and takes the claim back
+     (per-invoice concurrency 1).
      When the retries run out, `onFailure` alerts and the row stays `released`;
    - a 5xx, a network error or an unreadable reply may have been accepted: `ambiguous`,
      never resent;

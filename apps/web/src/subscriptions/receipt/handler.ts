@@ -221,11 +221,14 @@ export async function attemptReceipt(
     // The request may have been accepted. Never mail this invoice again.
     return record(ports, planned.invoiceId, "ambiguous");
   }
-  if (delivered === "refused") {
-    // 401, 403 or 429: nothing was accepted. Hand the claim back and let Inngest retry;
-    // onFailure alerts when the retries run out. If the release fails, the row stays
-    // claimed and the retry reports stuck-claimed without mailing.
+  if (delivered === "refused" || delivered === "unchecked") {
+    // 401, 403 or 429, or the last suppression check failed: nothing left. Hand the claim
+    // back and let Inngest retry; onFailure alerts when the retries run out. If the
+    // release fails, the row stays claimed and the retry reports stuck-claimed without
+    // mailing.
     await ports.journal.release(planned.invoiceId);
+    if (delivered === "unchecked")
+      throw new FixedMessageError("Receipt suppression lookup unavailable");
     throw new FixedMessageError("Receipt provider refused the request; claim released");
   }
   return record(ports, planned.invoiceId, delivered);

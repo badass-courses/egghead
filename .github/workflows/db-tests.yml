@@ -29,6 +29,7 @@ on:
       - "scripts/access-delta*"
       - "scripts/access-bridge*"
       - "scripts/returned-payer-lift*"
+      - "scripts/lifted-plan-mail*"
       - "scripts/rails-returned-payer-proof.rb"
       - "scripts/erasure-cb-*"
       - "packages/core/**"

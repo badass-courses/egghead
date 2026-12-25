@@ -23,7 +23,15 @@ export function isUsableSuppressionKey(key: string | undefined): key is string {
 const accepted = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejected = z.object({ ErrorCode: z.number().int().positive() });
 
-export type ReceiptDelivery = "sent" | "rejected" | "refused";
+export type ReceiptDelivery =
+  | "sent"
+  | "rejected"
+  /** Postmark accepted nothing. */
+  | "refused"
+  /** The address was erased after prepare: nothing left. */
+  | "erased"
+  /** The last suppression check couldn't be read: nothing left. */
+  | "unchecked";
 /** Everything that can fail without mail leaving runs in prepare, before the journal
  * claim, so its errors retry. deliver is the only call that can leave a receipt
  * ambiguous: it throws when acceptance is unproved after the request may have landed. */
@@ -49,7 +57,8 @@ export async function prepareStripeReceipt(input: {
   const suppressionKey = input.suppressionKey;
   if (!isUsableSuppressionKey(suppressionKey))
     throw new FixedMessageError("Receipt suppression key missing or invalid");
-  // An erased person gets no mail; a lifted erasure covers only later subscriptions.
+  // An erased person gets no mail. A lifted one gets it for a plan started since, or for
+  // the plan of the Rails account the lift names (renewalSuppression).
   // The renewal check fails closed on a lookup error. Here that would record a permanent
   // 'erased' and drop the receipt, so a failed query throws before the claim and retries.
   let lookupFailed = false;
@@ -66,6 +75,7 @@ export async function prepareStripeReceipt(input: {
   const suppressed = renewalSuppression({
     db,
     key: suppressionKey,
+    ownerRailsUserId: input.recipient.legacyUserId,
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
   });
@@ -89,6 +99,11 @@ export async function prepareStripeReceipt(input: {
   return {
     status: "ready",
     async deliver() {
+      // Someone can be erased between prepare and the claim. Nothing has left yet, so a
+      // failed lookup gives the claim back instead of guessing.
+      const erasedSince = await suppressed(input.recipient.email);
+      if (lookupFailed) return "unchecked";
+      if (erasedSince) return "erased";
       const response = await fetchEmail("https://api.postmarkapp.com/email", {
         method: "POST",
         redirect: "error",

@@ -56,7 +56,9 @@ it("dry-run dependencies expose no sender, journal, raw database or writer/provi
     ]);
     expect(mocks.connect).toHaveBeenCalledWith(expect.objectContaining({ uri: readerUrl }));
     expect(await dryRunRenewals(runtime.deps, "2026-02-21", runtime.suppressed)).toEqual([]);
-    expect(await runtime.suppressed("reader-canary@example.invalid", 1)).toBe(false);
+    expect(
+      await runtime.suppressed({ email: "reader-canary@example.invalid", legacyUserId: null }, 1),
+    ).toBe(false);
     expect(mocks.execute.mock.calls[0]).toEqual(["SET SESSION TRANSACTION READ ONLY"]);
     expect(
       mocks.execute.mock.calls.every(([sql]) =>
