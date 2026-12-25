@@ -1,5 +1,7 @@
 // Instructor addresses that changed, and the one each uses now. Same list as
-// egghead-next. Add one only with the instructor's consent.
+// egghead-next. Add one only with the instructor's consent. The feeds use every
+// entry, but a new current address also needs its three rules in
+// legacy-redirects.ts.
 const FORMER_INSTRUCTOR_SLUGS: ReadonlyMap<string, string> = new Map([
   // egghead-next sent this to "hiroko", which finds nobody by name here.
   ["hiro", "hiroko-nishimura"],
