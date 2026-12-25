@@ -5,7 +5,6 @@ import { useRouter } from 'next/navigation'
 import { PostPlayer } from '@/app/(content)/posts/_components/post-player'
 import { reprocessTranscript } from '@/app/(content)/posts/[slug]/edit/actions'
 import { NewLessonVideoForm } from '@/components/resources-crud/new-lesson-video-form'
-import { env } from '@/env.mjs'
 import { useTranscript } from '@/hooks/use-transcript'
 import {
 	Post,
@@ -23,6 +22,7 @@ import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
 import { api } from '@/trpc/react'
 import { getOGImageUrlForResourceAPI } from '@/utils/get-og-image-url-for-resource'
+import { videoRefetchInterval } from '@/utils/video-refetch-interval'
 import { RefreshCcw } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
 import ReactMarkdown from 'react-markdown'
@@ -49,7 +49,6 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from '@coursebuilder/ui'
-import { useSocket } from '@coursebuilder/ui/hooks/use-socket'
 import { MetadataFieldState } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-state'
 import { MetadataFieldVisibility } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-visibility'
 import AdvancedTagSelectorWithPrimary from '@coursebuilder/ui/resources-crud/tag-selector-with-primary'
@@ -82,9 +81,13 @@ export const PostMetadataFormFields: React.FC<{
 		string | null | undefined
 	>(initialVideoResourceId)
 
-	const { data: videoResource, refetch } = api.videoResources.get.useQuery({
-		videoResourceId: videoResourceId,
-	})
+	const { data: videoResource } = api.videoResources.get.useQuery(
+		{ videoResourceId },
+		{
+			refetchInterval: ({ state }) =>
+				videoRefetchInterval(videoResourceId, state.data),
+		},
+	)
 
 	const [videoUploadStatus, setVideoUploadStatus] = React.useState<
 		'loading' | 'finalizing upload'
@@ -92,39 +95,9 @@ export const PostMetadataFormFields: React.FC<{
 
 	const [replacingVideo, setReplacingVideo] = React.useState(false)
 
-	const [transcript, setTranscript] = useTranscript({
+	const [transcript] = useTranscript({
 		videoResourceId,
 		initialTranscript: videoResource?.transcript,
-	})
-
-	useSocket({
-		room: videoResourceId,
-		host: env.NEXT_PUBLIC_PARTY_KIT_URL,
-		onMessage: async (messageEvent) => {
-			try {
-				const data = JSON.parse(messageEvent.data)
-
-				switch (data.name) {
-					case 'video.asset.ready':
-					case 'videoResource.created':
-						if (data.body.id) {
-							setVideoResourceId(data.body.id)
-						}
-
-						router.refresh()
-						refetch()
-						break
-					case 'transcript.ready':
-						setTranscript(data.body)
-						refetch()
-						break
-					default:
-						break
-				}
-			} catch (error) {
-				// nothing to do
-			}
-		},
 	})
 
 	const primaryTagImageUrl = post.tags?.find(
