@@ -104,6 +104,7 @@ let rails: RailsAccount[] = [];
 beforeEach(async () => {
   rails = [];
   githubOn = false;
+  siteChecks = 0;
   printed.length = 0;
   asked.length = 0;
   await mapInOrder(["Account", "User", "Session", "ErasureSuppression", "Entitlement"], (table) =>
@@ -178,6 +179,7 @@ type Hook = (connection: Connection) => void | Promise<void>;
 const asked: Parameters<Connect>[0][] = [];
 const SITE = "https://web.example.invalid";
 let githubOn = false;
+let siteChecks = 0;
 const connected =
   (hook: Hook = () => undefined, target = "f".repeat(64), url = schemaUrl): Connect =>
   async (options) => {
@@ -190,6 +192,7 @@ const connected =
       hash: (email) => suppressionHmac(email, KEY),
       githubIsOn: async (site) => {
         assert.equal(site, SITE);
+        siteChecks += 1;
         return githubOn;
       },
     };
@@ -282,13 +285,14 @@ async function plan(...answers: Answer[]) {
     cases: people,
   };
 }
-const tally = (removed: number, added: number, already = 0, skipped = 0, moved = 0) => ({
+const tally = (removed: number, added: number, already = 0, skipped = 0, moved = 0, busy = 0) => ({
   mode: "apply",
   removed,
   moved,
   added,
   already,
   skipped,
+  busy,
 });
 const refuses = (work: Promise<unknown>, code: RefusalCode) =>
   assert.rejects(work, (error: unknown) => {
@@ -532,6 +536,7 @@ void test("a link nobody can explain, or with a token, is listed and never touch
       pro: null,
       recentOnRails: null,
       signedInHere: null,
+      sameEmail: null,
     },
   ]);
   // Rails was read for this one. Use of the new site wasn't.
@@ -543,6 +548,7 @@ void test("a link nobody can explain, or with a token, is listed and never touch
       pro: null,
       recentOnRails: false,
       signedInHere: null,
+      sameEmail: true,
     },
   ]);
   assert.deepEqual((await planned.apply()).result, tally(0, 0));
@@ -566,9 +572,12 @@ void test("a link with any stored token counts as one the import didn't write", 
 
 void test("a different GitHub on Rails and a different address: nothing changes until a person says", async () => {
   await link(101, await member(1));
-  onRails(1, 110, { email: "moved@example.invalid" });
+  onRails(1, 110, { email: "moved@example.invalid", pro: true, recent: true });
   const planned = await plan();
   assert.deepEqual(planned.people, ["101 emailDiffers", "110 emailDiffers"]);
+  // What Rails says about the linked member, whose GitHub account is another one there.
+  const { pro, recentOnRails, sameEmail } = must(planned.cases[0]?.accounts[0]);
+  assert.deepEqual([pro, recentOnRails, sameEmail], [true, true, false]);
   assert.deepEqual((await planned.apply()).result, tally(0, 0));
   assert.deepEqual(await links(), { 101: "1" });
 
@@ -597,15 +606,29 @@ void test("a shared GitHub account stays where it is, and the others get nothing
 });
 
 void test("Pro on another account goes to a person, unless the linked one has it too", async () => {
-  await shared({ recent: true }, { pro: true });
+  await shared({ recent: true }, { pro: true, email: "moved@example.invalid" });
   await signIn("member-1");
   const planned = await plan();
   assert.deepEqual(planned.people, ["100 sharedProElsewhere"]);
   assert.deepEqual(
     planned.cases[0]?.accounts.map(({ railsId: _, ...account }) => account),
     [
-      { userId: "member-1", linked: true, pro: false, recentOnRails: true, signedInHere: true },
-      { userId: "member-2", linked: false, pro: true, recentOnRails: false, signedInHere: false },
+      {
+        userId: "member-1",
+        linked: true,
+        pro: false,
+        recentOnRails: true,
+        signedInHere: true,
+        sameEmail: true,
+      },
+      {
+        userId: "member-2",
+        linked: false,
+        pro: true,
+        recentOnRails: false,
+        signedInHere: false,
+        sameEmail: false,
+      },
     ],
   );
   await entitle("member-1");
@@ -724,6 +747,16 @@ void test("a move goes through once the other member's old link is out of the wa
   assert.deepEqual(planned.counts, { "remove.changedOnRails": 1, "move.decided": 1 });
   assert.deepEqual((await planned.apply()).result, tally(1, 0, 0, 0, 1));
   assert.deepEqual(await links(), { 100: "2" });
+});
+
+void test("an answer that can't be carried out doesn't cost the member their old link", async () => {
+  await link(100, await member(1), "synthetic-token");
+  await link(200, await member(2));
+  onRails(2, 100, { email: "moved@example.invalid" });
+  const planned = await plan({ github: 100, to: "member-2" });
+  assert.deepEqual(planned.people, ["100 hasToken", "200 emailDiffers"]);
+  assert.deepEqual((await planned.apply()).result, tally(0, 0));
+  assert.deepEqual(await links(), { 100: "1", 200: "2" });
 });
 
 void test("a Disconnect wins over an answer, even one that is refused", async () => {
@@ -856,6 +889,23 @@ void test("a move is off if its link got a token, or its old member lost it", as
   await db.query("DELETE FROM egghead_Account");
   assert.deepEqual((await planned.apply()).result, tally(0, 0, 0, 1));
   assert.deepEqual(await links(), {});
+});
+
+void test("a move that meets a locked row is undone, and the run goes on", async () => {
+  await shared({}, { pro: true });
+  await member(3);
+  onRails(3, 103);
+  const planned = await plan({ github: 100, to: "member-2" });
+  // MySQL gives up on the statement here and keeps the transaction open.
+  const timeout = Object.assign(new Error("Lock wait timeout exceeded"), { errno: 1205 });
+  const { result, receipt } = await planned.apply(connected(failsOn(INSERT, 1, timeout)));
+  assert.deepEqual(result, tally(0, 1, 0, 0, 0, 1));
+  assert.deepEqual(what(receipt), [
+    ["move", "busy"],
+    ["add", "done"],
+  ]);
+  assert.deepEqual(await links(), { 100: "1", 103: "3" });
+  assert.deepEqual((await planned.apply()).result, tally(0, 0, 1, 0, 1));
 });
 
 void test("a move that fails halfway leaves the link where it was", async () => {
@@ -1064,7 +1114,7 @@ void test("a run can stop between a removal and its copy, and the receipt says h
   assert.deepEqual(await links(), { 110: "1" });
 });
 
-void test("a deadlock skips that member, says so, and the next run does it", async () => {
+void test("a deadlock passes over that member, says so, and the next run does it", async () => {
   await mapInOrder([1, 2], (n) => member(n));
   for (const n of [1, 2]) onRails(n, 100 + n);
   const planned = await plan();
@@ -1074,12 +1124,12 @@ void test("a deadlock skips that member, says so, and the next run does it", asy
   assert.deepEqual(
     (await readReceipt(receipt)).slice(1).map((line) => [line["userId"], line["outcome"]]),
     [
-      ["member-1", "skipped"],
+      ["member-1", "busy"],
       ["member-2", "done"],
     ],
   );
   assert.equal(code, 1, "something is still undone");
-  assert.match(printed.join(), /"skipped":1/);
+  assert.match(printed.join(), /"busy":1/);
   assert.deepEqual(await links(), { 102: "2" });
   assert.deepEqual((await planned.apply()).result, tally(0, 1, 1));
 });
@@ -1186,29 +1236,63 @@ void test("once GitHub sign-in is on, links can't be planned or changed, but a n
   await member(1, { fields: NOTED });
   await member(2);
   onRails(2, 102);
+  await link(104, await member(4));
   const planned = await plan();
   githubOn = true;
   await refuses(plan(), "GITHUB_SIGN_IN_ON");
   await refuses(planned.apply(), "GITHUB_SIGN_IN_ON");
-  assert.deepEqual(await links(), {});
+  assert.deepEqual(await links(), { 104: "4" });
+  siteChecks = 0;
   assert.deepEqual((await (await clear()).apply()).result, { mode: "apply", clearNote: "done" });
+  assert.equal(siteChecks, 0);
+});
+
+void test("if it comes on during a run, no more links move or are added", async () => {
+  await shared({}, { pro: true });
+  await link(105, await member(5));
+  await member(3);
+  onRails(3, 103);
+  const planned = await plan({ github: 100, to: "member-2" });
+  /** Turns it on once this many links have been changed. */
+  const onAfter =
+    (changes: number): Hook =>
+    (connection) => {
+      githubOn = false;
+      const commit = connection.commit.bind(connection);
+      let seen = 0;
+      connection.commit = async () => {
+        await commit();
+        githubOn = ++seen === changes;
+      };
+    };
+  await refuses(planned.apply(connected(onAfter(1))), "GITHUB_SIGN_IN_ON");
+  assert.deepEqual(await links(), { 100: "1" }, "removed, but not moved");
+  await refuses(planned.apply(connected(onAfter(2))), "GITHUB_SIGN_IN_ON");
+  assert.deepEqual(await links(), { 100: "2" }, "moved, but nothing added");
 });
 
 void test("whether GitHub sign-in is on comes from the site, and no clear answer stops the run", async () => {
+  const email = { postmark: { id: "postmark" } };
   let answer: [status: number, body: string] = [200, ""];
   const site = createServer((request, response) => {
-    const known = request.url === "/api/auth/providers";
-    response.writeHead(known ? answer[0] : 404, { location: "/elsewhere" }).end(answer[1]);
+    const listing = request.url === "/api/auth/providers";
+    // Following a redirect would find a good list with no GitHub in it.
+    const [status, body] = listing ? answer : [200, JSON.stringify(email)];
+    response.writeHead(status, { location: "/elsewhere" }).end(body);
   }).listen(0, "127.0.0.1");
   await once(site, "listening");
   const { port } = z.object({ port: z.number() }).parse(site.address());
   const origin = `http://127.0.0.1:${port}`;
-  const email = { postmark: { id: "postmark" } };
   try {
     answer = [200, JSON.stringify(email)];
     assert.equal(await readGithubIsOn(origin), false);
     answer = [200, JSON.stringify({ ...email, github: { id: "github" } })];
     assert.equal(await readGithubIsOn(origin), true);
+    // The operator's own connection asks the site too.
+    const options = { database: schema, branch: "local", apply: false, site: origin };
+    const deps = await connectFromEnvironment(options);
+    await deps.db.end();
+    assert.equal(await deps.githubIsOn(origin), true);
     await mapInOrder(
       [
         [404, JSON.stringify(email)],
@@ -1246,11 +1330,11 @@ void test("a dry run needs only a login that can read, and says which it is", as
     await clear("member-2", readOnly);
     const options = { database: schema, branch: "local" };
     assert.deepEqual(asked, [
-      { ...options, apply: false },
-      { ...options, apply: false },
+      { ...options, apply: false, site: SITE },
+      { ...options, apply: false, site: null },
     ]);
     await assert.rejects(planned.apply(readOnly), /denied/);
-    assert.deepEqual(asked[2], { ...options, apply: true });
+    assert.deepEqual(asked[2], { ...options, apply: true, site: SITE });
     assert.deepEqual(await links(), {});
   } finally {
     await admin.query(`DROP USER '${reader}'@'%'`);
@@ -1314,6 +1398,7 @@ void test("the operator's login: right database, right key, and a second yes to 
       database: schema,
       branch: "local",
       apply: false,
+      site: SITE,
       ...options,
     });
     await deps.db.end();
@@ -1336,6 +1421,24 @@ void test("the operator's login: right database, right key, and a second yes to 
   } finally {
     process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = KEY;
     delete process.env["EGGHEAD_GITHUB_LINKS_APPROVED"];
+  }
+});
+
+const fromProduction = (site: string | null) =>
+  connectFromEnvironment({ database: "synthetic", branch: "local", apply: false, site });
+void test("the production database takes only the production site's word", async () => {
+  const kept = { ...process.env };
+  process.env["EGGHEAD_RUNTIME"] = "production";
+  process.env["DATABASE_URL"] = "mysql://nobody:nothing@synthetic.connect.psdb.cloud/synthetic";
+  // Missing on purpose: past the site, this stops it before it connects.
+  delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  try {
+    await refuses(fromProduction("https://preview.example.invalid"), "WRONG_SITE");
+    await mapInOrder(["https://egghead-web.vercel.app", "https://egghead.io", null], (site) =>
+      refuses(fromProduction(site), "INPUT_INVALID"),
+    );
+  } finally {
+    Object.assign(process.env, kept);
   }
 });
 

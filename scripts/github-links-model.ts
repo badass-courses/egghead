@@ -24,6 +24,7 @@ export type RefusalCode =
   | "APPROVAL_REQUIRED"
   /** The new site offers GitHub sign-in, so Rails no longer decides. */
   | "GITHUB_SIGN_IN_ON"
+  | "WRONG_SITE"
   | "SITE_UNREADABLE"
   /** Clearing one member's note. */
   | "ACCOUNT_NOT_FOUND"
@@ -60,6 +61,8 @@ const reference = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const personSchema = z.string().trim().min(1).max(120);
 /** The id of the message in which the second person posted the plan's hash. */
 export const messageSchema = z.string().regex(/^[A-Za-z0-9._:/#-]{6,200}$/);
+/** Where the production database's site answers, now and after it moves. */
+export const PRODUCTION_SITES = ["https://egghead-web.vercel.app", "https://egghead.io"];
 /** The new site's own address: an origin and nothing more. */
 export const siteSchema = z.string().refine((value) => {
   const url = URL.parse(value);
@@ -212,6 +215,8 @@ const personCase = z.strictObject({
       pro: z.boolean().nullable(),
       recentOnRails: z.boolean().nullable(),
       signedInHere: z.boolean().nullable(),
+      /** Whether both sites have the same address for them. */
+      sameEmail: z.boolean().nullable(),
     }),
   ),
 });
@@ -289,6 +294,9 @@ const knownPro = (row: RailsRow | null, member: Member | undefined) => {
   return row && member?.pro !== null ? false : null;
 };
 
+const sameEmail = (row: RailsRow | null, member: Member | undefined) =>
+  row?.emailSha256 && member ? row.emailSha256 === member.emailSha256 : null;
+
 const planned = ({ userId, railsId, emailSha256: address }: Receiver) => ({
   userId,
   railsId,
@@ -336,7 +344,10 @@ export function planLinks(facts: Facts) {
     const has = railsById.get(holder.railsId);
     if (!has) return { kind: "remove", why: "goneFromRails", from: holder };
     if (has.github !== link.github) {
-      const confirmed = receiver(decisionOf.get(has.github))?.userId === holder.userId;
+      // An answer can't bring them a link that has a token, so it doesn't count.
+      const confirmed =
+        receiver(decisionOf.get(has.github))?.userId === holder.userId &&
+        linkOf.get(has.github)?.token !== true;
       return confirmed || has.emailSha256 === holder.emailSha256
         ? { kind: "remove", why: "changedOnRails", from: holder }
         : { kind: "person", why: "emailDiffers" };
@@ -388,10 +399,12 @@ export function planLinks(facts: Facts) {
       pro: knownPro(row, member),
       recentOnRails: row?.recent ?? null,
       signedInHere: member?.signedIn ?? null,
+      sameEmail: sameEmail(row, member),
     });
     const accounts = rows.map((row) => describe(row, memberByRails.get(row.id)));
+    // Their own Rails account can have another GitHub account, or none.
     if (link && !accounts.some((account) => account.linked))
-      accounts.push(describe(null, holder, link.userId));
+      accounts.push(describe(railsById.get(holder?.railsId ?? "") ?? null, holder, link.userId));
     people.push({ github, why, accounts });
     count(`person.${why}`);
   };

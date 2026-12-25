@@ -37,6 +37,7 @@ import {
   personSchema,
   planLinks,
   planText,
+  PRODUCTION_SITES,
   refuseLinks,
   siteSchema,
   type Addition,
@@ -281,7 +282,7 @@ async function isSuppressed(deps: LinksDeps, email: string, lock: "" | " FOR SHA
   return rows.length > 0;
 }
 
-type Outcome = "done" | "already" | "skipped";
+type Outcome = "done" | "already" | "skipped" | "busy";
 
 async function deleteLink(db: Connection, github: string, userId: string) {
   const [result] = await db.query(
@@ -364,20 +365,25 @@ async function addLink(deps: LinksDeps, change: Addition): Promise<Outcome> {
   });
 }
 
+/** Once members sign in with GitHub here, Rails is no longer right about links. */
+async function requireGithubOff(deps: LinksDeps, site: string) {
+  if (await deps.githubIsOn(site)) refuseLinks("GITHUB_SIGN_IN_ON");
+}
+
 type Journal = Awaited<ReturnType<typeof openPaidJournal>>;
 
 /** Another run or a sign-in had the same rows. Running again finishes it. */
 const isBusy = (error: unknown) => [1062, 1205, 1213].includes(errno(error) ?? 0);
 
 async function applyLinks(deps: LinksDeps, plan: LinksPlan, journal: Journal) {
-  const tally = { removed: 0, moved: 0, added: 0, already: 0, skipped: 0 };
+  const tally = { removed: 0, moved: 0, added: 0, already: 0, skipped: 0, busy: 0 };
   const one = async (
     done: "removed" | "moved" | "added",
     change: Removal | Move | Addition,
     work: Promise<Outcome>,
   ) => {
     const outcome = await work.catch((error: unknown) => {
-      if (isBusy(error)) return "skipped" as const;
+      if (isBusy(error)) return "busy" as const;
       throw error;
     });
     tally[outcome === "done" ? done : outcome] += 1;
@@ -394,7 +400,10 @@ async function applyLinks(deps: LinksDeps, plan: LinksPlan, journal: Journal) {
   };
   // First, so a GitHub account that moves is free, and nobody has two.
   await mapInOrder(plan.removals, (change) => one("removed", change, removeLink(deps, change)));
+  // It can be turned on during a run. These two are what that would make wrong.
+  await requireGithubOff(deps, plan.site);
   await mapInOrder(plan.moves, (change) => one("moved", change, moveLink(deps, change)));
+  await requireGithubOff(deps, plan.site);
   await mapInOrder(plan.additions, (change) => one("added", change, addLink(deps, change)));
   return tally;
 }
@@ -461,16 +470,14 @@ const usable = async <T>(work: () => Promise<T>) => {
     return refuseLinks("INPUT_INVALID");
   }
 };
-/** Once members sign in with GitHub here, Rails is no longer right about links. */
-async function requireGithubOff(deps: LinksDeps, site: string) {
-  if (await deps.githubIsOn(site)) refuseLinks("GITHUB_SIGN_IN_ON");
-}
 const loadJson = async (path: string): Promise<unknown> => JSON.parse(await readPaidPrivate(path));
 
 export type Connect = (options: {
   database: string;
   branch: string;
   apply: boolean;
+  /** Null when clearing a note, which works whether or not sign-in is on. */
+  site: string | null;
 }) => Promise<LinksDeps>;
 
 export async function runGithubLinks(argv: string[], connect: Connect) {
@@ -527,7 +534,7 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
         : { version: 1, decisions: [] },
     }));
     if (values.rails) await usable(async () => parseRailsExport(files.railsText));
-    const deps = await connect({ ...where, apply: false });
+    const deps = await connect({ ...where, apply: false, site: site || null });
     try {
       if (!files.request) await requireGithubOff(deps, site);
       const plan = files.request
@@ -563,10 +570,11 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
   const readAt = plan.format === "egghead-github-links/v1" ? plan.railsTakenAt : plan.createdAt;
   if (!isFresh(readAt, Date.now())) refuseLinks("PLAN_EXPIRED");
   const receiptPath = required(values.receipt);
-  const deps = await connect({ ...where, apply: true });
+  const site = plan.format === "egghead-github-links/v1" ? plan.site : null;
+  const deps = await connect({ ...where, apply: true, site });
   try {
     if (plan.target !== deps.target) refuseLinks("WRONG_DATABASE");
-    if (plan.format === "egghead-github-links/v1") await requireGithubOff(deps, plan.site);
+    if (site !== null) await requireGithubOff(deps, site);
     await deps.db.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     const journal = await usable(() => openPaidJournal(receiptPath));
     try {
@@ -626,6 +634,13 @@ export const connectFromEnvironment: Connect = async (options) => {
     ? assertCommerceWritesAllowed(url)
     : assertDatabaseUrlForRuntime(url);
   if (safety.database !== options.database) refuseLinks("WRONG_DATABASE");
+  // Another site with GitHub off says nothing about this database's own.
+  if (
+    safety.runtime === "production" &&
+    options.site !== null &&
+    !PRODUCTION_SITES.includes(options.site)
+  )
+    refuseLinks("WRONG_SITE");
   if (
     options.apply &&
     (process.env["EGGHEAD_GITHUB_LINKS_APPROVED"] !== "true" ||
@@ -664,7 +679,7 @@ export async function printGithubLinks(
   try {
     const result = await runGithubLinks(...input);
     console.log(JSON.stringify(result));
-    return "skipped" in result && result.skipped > 0 ? 1 : 0;
+    return "skipped" in result && result.skipped + result.busy > 0 ? 1 : 0;
   } catch (error) {
     // Codes only: a driver or a parser can quote an address.
     const code = error instanceof GithubLinksRefused ? error.code : "UNEXPECTED_FAILURE";

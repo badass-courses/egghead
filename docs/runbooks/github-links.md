@@ -29,7 +29,7 @@ GitHub account. Those are in the private files.
 
 - **GitHub sign-in must still be off, for the first job.** The dry run and the apply
   both ask the new site and stop if it is on. Rails is no longer right about links
-  after that. Clearing a note works either way.
+  after that. Clearing a note works either way. **Don't turn it on during an apply.**
 - A database login: read-only for a dry run, one that can write for an apply, and
   never the app's own.
 - A read-only login for Rails, for the first job.
@@ -44,7 +44,7 @@ GitHub account. Those are in the private files.
   CUSTODY="/full/path/to/the/private/custody/folder"
   DATABASE="the database name"
   BRANCH="the branch name"
-  SITE="https:// and the production host that the new site answers on"
+  SITE="https://egghead-web.vercel.app"
   umask 077
   PRIVATE="$(mktemp -d "${CUSTODY:?}/github-links-XXXXXX")"
   ```
@@ -108,9 +108,11 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
 
 4. **Decide the shared ones and the different addresses.** `people` in `plan.json`
    lists each case, with the Rails account number and new-site id of every account
-   that has it, which has Pro and which was used lately. **`null` means it wasn't
-   read, not "no".** Look it up before you decide. To settle one, write
-   `decisions.json` in the private folder, then do step 2 again with
+   that has it, which has Pro and which was used lately. `sameEmail` says whether both
+   sites have the same address for them. Don't choose one where it is `false` without
+   a good reason. **`null` means it isn't known, not "no".** Look it up before you
+   decide. To settle one, write `decisions.json` in the private folder, then do step 2
+   again with
    `--decisions "$PRIVATE/decisions.json"` and a new `--plan` file:
 
    ```json
@@ -130,6 +132,9 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
    - It is refused unless that member's own Rails account has that GitHub account,
      and for anyone erased, suppressed, banned or who turned GitHub off.
    - A member who turned GitHub off loses the link whatever the file says.
+   - If the member who gets it has another link that Rails no longer shows, that one
+     goes first. If the move is then left undone, they have no link until the next
+     run. GitHub can still find them by their address.
    - A case nobody settles stays as it is. It doesn't hold up the others.
 
 5. **A second person reads the plan and approves it.** They check the hash of the
@@ -148,7 +153,8 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
    ```
 
    Each member is locked and checked again just before their change. Anyone who
-   isn't as they were in the plan is left alone and counted in `skipped`.
+   isn't as they were in the plan is left alone and counted in `skipped`. `busy`
+   means someone else had the same row: run the same apply again.
 
 6. **Do steps 1 and 2 once more.** `remove`, `move` and `add` should be 0, apart from
    anyone who changed something meanwhile.
@@ -198,20 +204,21 @@ after the note was cleared, then deletes the whole folder and crosses it off the
 
 ## Refusals
 
-| Code                                                  | What to do                                                                                                     |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `RAILS_EXPORT_INCOMPLETE`                             | The export was cut short, or Rails returned nobody. Do step 1 again.                                           |
-| `RAILS_EXPORT_EXPIRED`, `PLAN_EXPIRED`                | It is over 24 hours old. Start again in a new folder.                                                          |
-| `PLAN_MISMATCH`                                       | The plan file or `--expect-plan` isn't the one that was approved.                                              |
-| `SECOND_PERSON_REQUIRED`                              | The person who made the plan can't approve it.                                                                 |
-| `NO_NOTE`                                             | They haven't turned GitHub off. Nothing to clear.                                                              |
-| `CHANGED_SINCE`                                       | They turned GitHub off again after the plan was made. Ask Support.                                             |
-| `ACCOUNT_NOT_FOUND`                                   | The account id is wrong. Check it with Support.                                                                |
-| `ACCOUNT_ERASED`, `ADDRESS_SUPPRESSED`                | An erasure applies. Stop.                                                                                      |
-| `ACCOUNT_BANNED`                                      | Not handled here.                                                                                              |
-| `TRY_AGAIN`                                           | Someone else had the same row. Run the same command again with a new `--receipt` name.                         |
-| `INPUT_INVALID`                                       | A flag or file is missing or malformed, isn't private (folder 0700, file 0600), or the receipt exists.         |
-| `GITHUB_SIGN_IN_ON`                                   | The new site offers GitHub sign-in, so links can't be matched to Rails any more. Nothing was written.          |
-| `SITE_UNREADABLE`                                     | `--site` didn't list its ways to sign in. Check the address. Nothing was written.                              |
-| `WRONG_DATABASE`, `KEY_MISMATCH`, `APPROVAL_REQUIRED` | The credentials or environment are wrong. Nothing was written.                                                 |
-| `UNEXPECTED_FAILURE`                                  | The outcome is unknown. Run the same command again with a new `--receipt` name. If it repeats, a person looks. |
+| Code                                                  | What to do                                                                                                                              |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `RAILS_EXPORT_INCOMPLETE`                             | The export was cut short, or Rails returned nobody. Do step 1 again.                                                                    |
+| `RAILS_EXPORT_EXPIRED`, `PLAN_EXPIRED`                | It is over 24 hours old. Start again in a new folder.                                                                                   |
+| `PLAN_MISMATCH`                                       | The plan file or `--expect-plan` isn't the one that was approved.                                                                       |
+| `SECOND_PERSON_REQUIRED`                              | The person who made the plan can't approve it.                                                                                          |
+| `NO_NOTE`                                             | They haven't turned GitHub off. Nothing to clear.                                                                                       |
+| `CHANGED_SINCE`                                       | They turned GitHub off again after the plan was made. Ask Support.                                                                      |
+| `ACCOUNT_NOT_FOUND`                                   | The account id is wrong. Check it with Support.                                                                                         |
+| `ACCOUNT_ERASED`, `ADDRESS_SUPPRESSED`                | An erasure applies. Stop.                                                                                                               |
+| `ACCOUNT_BANNED`                                      | Not handled here.                                                                                                                       |
+| `TRY_AGAIN`                                           | Someone else had the same row. Run the same command again with a new `--receipt` name.                                                  |
+| `INPUT_INVALID`                                       | A flag or file is missing or malformed, isn't private (folder 0700, file 0600), or the receipt exists.                                  |
+| `GITHUB_SIGN_IN_ON`                                   | The new site offers GitHub sign-in, so links can't be matched to Rails any more. If an apply had begun, its receipt says what was done. |
+| `SITE_UNREADABLE`                                     | `--site` didn't list its ways to sign in. Check the address. If an apply had begun, its receipt says what was done.                     |
+| `WRONG_SITE`                                          | The production database needs the production site in `--site`. Nothing was written.                                                     |
+| `WRONG_DATABASE`, `KEY_MISMATCH`, `APPROVAL_REQUIRED` | The credentials or environment are wrong. Nothing was written.                                                                          |
+| `UNEXPECTED_FAILURE`                                  | The outcome is unknown. Run the same command again with a new `--receipt` name. If it repeats, a person looks.                          |
