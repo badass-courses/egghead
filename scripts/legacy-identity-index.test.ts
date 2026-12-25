@@ -9,7 +9,10 @@ import { test } from "node:test";
 import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
+import { normalizeEmail } from "../apps/web/src/access/rails-access-delta";
+import { FORMER_ADDRESS_STATES } from "../apps/web/src/db/member-email-changes";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import { allowedMembershipStatement } from "../apps/web/src/subscriptions/writer-statements";
 import {
   LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL,
   LegacyIdentityKeyRefused,
@@ -401,6 +404,7 @@ void test("read order and eligibility floor: the index lookup is bounded by the 
 });
 
 const LEAK = "leaky.person@example.test";
+const MIXED_CASE = " \tMixed.Case@Example.TEST\n ";
 const LEAK_HMAC = "d".repeat(64);
 /** A driver error shaped like mysql2's, quoting an address and a digest. */
 function driverError() {
@@ -680,6 +684,35 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
       assertValueFree(error, SignupRouteReadFailed, "index_read_failed"),
     ),
   );
+});
+
+void test("the former-address read names exactly FORMER_ADDRESS_STATES, and hashes as the import does", async () => {
+  const sent: { sql: string; values: readonly unknown[] | undefined }[] = [];
+  const client: SqlQueryClient = {
+    query: async (sql: string, values?: unknown[]) => {
+      sent.push({ sql, values });
+      return [[], []];
+    },
+  };
+  await withEnv(keyed, () =>
+    mysqlSignupRouteReaders(client).isFormerAddress(normalizeLegacyIdentityEmail(MIXED_CASE)),
+  );
+  const [read] = sent;
+  assert.ok(read);
+  const states = /state IN \(([^)]*)\)/.exec(read.sql)?.[1];
+  assert.deepEqual(
+    states?.split(", ").map((state) => state.replaceAll("'", "")),
+    [...FORMER_ADDRESS_STATES],
+  );
+  // The membership writer allows this exact statement, so its list is the same.
+  assert.equal(allowedMembershipStatement(read.sql), true);
+  // The import trims the Rails email, then takes the suppression HMAC.
+  assert.deepEqual(read.values, [
+    await suppressionHmac(normalizeEmail(MIXED_CASE), SUPPRESSION_KEY),
+  ]);
+  assert.deepEqual(read.values, [
+    await suppressionHmac("mixed.case@example.test", SUPPRESSION_KEY),
+  ]);
 });
 
 void test("through the router, driver errors never surface; index failures route to Rails", async () => {

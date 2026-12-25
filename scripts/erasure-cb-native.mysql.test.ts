@@ -662,10 +662,48 @@ void test("a request made before its address changed hands never erases the new 
   );
   // Their own request, made since, does.
   await checkOwner("passed@example.invalid", { ...named, at: "2026-11-20" });
-  // Undone: the first owner never really left it.
-  await db.execute("UPDATE egghead_MemberEmailChange SET state = 'undone' WHERE userId = 'first'");
-  await check("2026-11-01");
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
+});
+
+void test("a request made before someone was moved onto its address never erases them", async () => {
+  const x = "x@example.invalid";
+  const found = (at: string, userId?: string) =>
+    checkOwner(x, { at, owner: "late", ...(userId ? { userId } : {}) });
+  // Nobody ever left x. `late` was moved onto it on the 5th.
+  await plantEmailChange("late", "l@example.invalid", x, "stripe_pending", october(5));
+  await assert.rejects(found("2026-10-03"), FORMER);
+  await found("2026-10-05T00:00:00.000Z");
+  await found("2026-10-07");
+  // The same when an earlier member had left it before the request.
+  await plantEmailChange("early", x, "e@example.invalid", "done", october(1));
+  await assert.rejects(found("2026-10-03"), FORMER);
+  await found("2026-10-07");
+  // `late` asked under l, before the move. Filed again under x, they are named.
+  await found("2026-10-03", "late");
+  // Someone else's move onto x, before `late` had it, isn't about `late`.
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'late'");
+  await plantEmailChange("early", "e-0@example.invalid", x, "done", october(4));
+  await found("2026-10-03");
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'early'");
+});
+
+void test("an undo counts from when it happened, for both addresses", async () => {
+  const [home, typo] = ["home@example.invalid", "typo@example.invalid"];
+  // `back` was moved off home on the 2nd and back onto it on the 6th.
+  await plantEmailChange("back", home, typo, "undone", october(2));
+  await plantEmailChange("back", typo, home, "moved_back", october(6));
+  // Made while `back` wasn't there, so it could be anyone's.
+  await assert.rejects(checkOwner(home, { at: "2026-10-04", owner: "back" }), FORMER);
+  await checkOwner(home, { at: "2026-10-04", owner: "back", userId: "back" });
+  await checkOwner(home, { at: "2026-10-07", owner: "back" });
+  // The other address was `back`'s until the 6th, and someone else has it now.
+  const next = { owner: "next" };
+  await assert.rejects(checkOwner(typo, { ...next, at: "2026-10-04" }), FORMER);
+  await assert.rejects(checkOwner(typo, { ...next, at: "2026-10-04", userId: "next" }), FORMER);
+  await checkOwner(typo, { ...next, at: "2026-10-07" });
+  // Nobody has it: it may still be `back` asking.
+  await assert.rejects(checkOwner(typo, { at: "2026-10-04" }), FORMER);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'back'");
 });
 
 void test("a request filed by account needs that account to have the address now", async () => {
@@ -730,7 +768,14 @@ void test("the runbook's former-address query names every past owner, each with 
     "undone",
     october(5),
   );
-  // Undone: this member never left the shared address.
+  await plantEmailChange(
+    "second",
+    "s-2@example.invalid",
+    "s-1@example.invalid",
+    "moved_back",
+    october(7),
+  );
+  // Undone: this member is back on the shared address.
   await plantEmailChange(
     "third",
     "shared@example.invalid",
@@ -738,9 +783,20 @@ void test("the runbook's former-address query names every past owner, each with 
     "undone",
     october(6),
   );
+  await plantEmailChange(
+    "third",
+    "t-1@example.invalid",
+    "shared@example.invalid",
+    "moved_back",
+    october(8),
+  );
   assert.deepEqual(await owners("shared@example.invalid"), [
-    await now("second", "s-1@example.invalid"),
     await now("first", "f-2@example.invalid"),
+    await now("second", "s-1@example.invalid"),
+  ]);
+  // Asked while on an address a later undo took them off.
+  assert.deepEqual(await owners("t-1@example.invalid"), [
+    await now("third", "shared@example.invalid"),
   ]);
   assert.deepEqual(await owners("f-1@example.invalid"), [
     await now("first", "f-2@example.invalid"),
