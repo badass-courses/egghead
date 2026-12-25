@@ -39,9 +39,9 @@ export function isGithubCallback(pathname: string) {
 const SESSION_COOKIE = /^(?:__Secure-)?authjs\.session-token/;
 
 /** The session token Auth.js would read: split parts joined in order. */
-function sessionToken(request: Request) {
-  const cookies = (request.headers.get("cookie") ?? "").split(";").map((cookie) => cookie.trim());
-  const prefix = new URL(request.url).protocol === "https:" ? "__Secure-authjs" : "authjs";
+export function sessionToken(headers: Headers, secure: boolean) {
+  const cookies = (headers.get("cookie") ?? "").split(";").map((cookie) => cookie.trim());
+  const prefix = secure ? "__Secure-authjs" : "authjs";
   const parts = cookies
     .filter((cookie) => cookie.startsWith(`${prefix}.session-token`))
     .map((cookie) => {
@@ -127,7 +127,9 @@ export async function withGithubCallbackDeadline<T>(operation: () => Promise<T>,
   });
   try {
     const signal = AbortSignal.any([ended.signal, request.signal]);
-    const callback = { signal, replacedSession: sessionToken(request), memberId: null };
+    const secure = new URL(request.url).protocol === "https:";
+    const replacedSession = sessionToken(request.headers, secure);
+    const callback = { signal, replacedSession, memberId: null };
     return await Promise.race([callbacks.run(callback, operation), expired]);
   } finally {
     clearTimeout(timer);
