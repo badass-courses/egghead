@@ -1456,9 +1456,16 @@ await test("packet-1 valid CLI plan is byte-identical to the 31a25a9 golden arti
       resolve("scripts/fixtures/access-bridge/packet1-plan.golden.txt"),
       "utf8",
     );
+    // The golden was made from a v3 export. Its source hash proves that the
+    // export here is the same bytes but for the format its manifest names.
+    const asV3 = source.replace(f.rails.manifest.format, "egghead-rails-access-export/v3");
+    const v3Export = '"exportSha256":"' + bridgeHash(asV3) + '"';
+    assert.ok(golden.includes(v3Export));
     assert.equal(
       actual,
-      golden.replace('"target":"' + BRIDGE_TARGET + '"', '"target":"' + target.target + '"'),
+      golden
+        .replace('"target":"' + BRIDGE_TARGET + '"', '"target":"' + target.target + '"')
+        .replace(v3Export, '"exportSha256":"' + bridgeHash(source) + '"'),
     );
     assert.equal(result.stderr, "");
     assert.equal(

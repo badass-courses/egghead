@@ -10,7 +10,7 @@
 //   export, unless that would revoke more than MASS_REVOKE_FRACTION of active
 //   rows without --allow-mass-revoke. A member held by the suppression list isn't
 //   stamped either, so their active token is revoked. That is right for someone
-//   erased; `liftedButHeld` counts the members it would be wrong for.
+//   erased. `liftedButHeld` counts those with a lift, for whom it may be wrong.
 
 import { isImportIdentitySuppressed } from "@egghead/core/erasure-suppression";
 import { mysqlSuppressionLookup } from "../access/erasure-suppression";
@@ -39,7 +39,7 @@ type BatchOutcome = {
   matchedRailsIds: string[];
   /** Members here whom the suppression list keeps out. */
   held: number;
-  /** Of those, the ones a lift let through on one address but not on the other. */
+  /** Of those, the ones with a lift on at least one of their two addresses. */
   liftedButHeldRailsIds: string[];
   affectedRows: number;
 };
@@ -95,12 +95,12 @@ export async function importBatch(
     batch.map(async (row) => {
       const user = userByRailsId.get(row.railsUserId);
       if (!user) return null;
-      const { check, contains, usedLift } = lookup.forAccount(row.railsUserId);
+      const { check, contains, lifted } = lookup.forAccount(row.railsUserId);
       const held = await isImportIdentitySuppressed({
         identities: [{ hmac: row.emailHmac, contains }, { email: user.email }],
         check,
       });
-      return { ...row, userId: user.id, held, usedLift: usedLift() };
+      return { ...row, userId: user.id, held, lifted: lifted() };
     }),
   );
   const members = decisions.filter((row) => row !== null);
@@ -110,7 +110,7 @@ export async function importBatch(
     matchedRailsIds: matches.map((row) => row.railsUserId),
     held: members.length - matches.length,
     liftedButHeldRailsIds: members
-      .filter((row) => row.held && row.usedLift)
+      .filter((row) => row.held && row.lifted)
       .map((row) => row.railsUserId),
   };
   if (!input.apply || matches.length === 0) return { ...outcome, affectedRows: 0 };
@@ -208,7 +208,8 @@ export type LegacyFeedTokenImportSummary = {
   unmatchedRailsUsers: number;
   /** Members here whom the suppression list keeps out. */
   suppressedByErasure: number;
-  /** Of those, members whose lift covers one of their two addresses but not the other.
+  /** Of those, members with a lift that isn't enough for the import: it covers only one of
+   * their two addresses, or it came from a sign-in and names no Rails account.
    * `activeTokens` counts the ones who have a working feed today. The sync revokes it. */
   liftedButHeld: { members: number; activeTokens: number };
   affectedRows: number;

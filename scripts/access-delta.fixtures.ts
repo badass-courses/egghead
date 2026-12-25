@@ -320,7 +320,7 @@ export function railsUser(rails: string, email = `u${rails}@example.test`) {
   };
 }
 
-function member(
+export function member(
   accountUser: string | null,
   rails: string,
   roles: { member: boolean; owner: boolean },
@@ -334,7 +334,7 @@ function member(
   };
 }
 
-function subscription(
+export function subscription(
   sub: string,
   account: string,
   status: string,
@@ -413,12 +413,30 @@ export function proHolder(railsUserId: string) {
   return { kind: "pro_holder", railsUserId };
 }
 
+/** A legacy subscription whose Stripe customer has no Rails account. */
+function unmatchedAccount(): {
+  stripeCustomerIdPresent: boolean;
+  railsAccountIds: string[];
+  accountSubscriptionOnRecord: boolean;
+  stripeSubscriptionIdPresent: boolean;
+  railsAccountSubscriptionId: string | null;
+} {
+  return {
+    stripeCustomerIdPresent: true,
+    railsAccountIds: [],
+    accountSubscriptionOnRecord: false,
+    stripeSubscriptionIdPresent: false,
+    railsAccountSubscriptionId: null,
+  };
+}
+
 /** Live legacy backing for `pro` (gift, managed subscription, legacy subscription). */
 export function backingGrant(
   source: "gift" | "managed_subscription" | "legacy_subscription",
   railsSourceId: string,
   railsUserId: string,
   dates: { expiresAt?: string; currentPeriodEnd?: string } = {},
+  accountMatch: Partial<ReturnType<typeof unmatchedAccount>> = {},
 ) {
   return {
     kind: "backing_grant",
@@ -427,6 +445,8 @@ export function backingGrant(
     railsUserId,
     expiresAt: dates.expiresAt ?? null,
     currentPeriodEnd: dates.currentPeriodEnd ?? null,
+    accountMatch:
+      source === "legacy_subscription" ? Object.assign(unmatchedAccount(), accountMatch) : null,
   };
 }
 
@@ -505,7 +525,7 @@ export function novemberExportLines() {
   ];
   const manifest = {
     kind: "manifest",
-    format: "egghead-rails-access-export/v3",
+    format: "egghead-rails-access-export/v4",
     exportedAt: "2026-11-19T11:00:00.000Z",
     counts: {
       user: users.length,
