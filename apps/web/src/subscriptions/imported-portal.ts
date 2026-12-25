@@ -19,6 +19,7 @@ import { renewalRecipient } from "./renewal/recipient";
 export type OwnerRefusal =
   | "no_map_row"
   | "grants_closed"
+  | "only_seat_grants"
   | "several_teams"
   | "no_owner"
   | "several_owners"
@@ -35,15 +36,22 @@ export type ImportedRefusal =
   | "new_site_plan";
 
 /** One plan as Stripe has it now. */
-export type StripePlan = { id: string; customerId: string; customer: unknown; plan: unknown };
+export type StripePlan<Plan = unknown> = {
+  id: string;
+  customerId: string;
+  customer: unknown;
+  plan: Plan;
+};
 /** Null when Stripe has no running plan with this id. */
-export type ReadRunningPlan = (subscriptionId: string) => Promise<StripePlan | null>;
+export type ReadRunningPlan<Plan = unknown> = (
+  subscriptionId: string,
+) => Promise<StripePlan<Plan> | null>;
 
-export type ImportedPortal =
+export type ImportedPortal<Plan = unknown> =
   | { state: "none" }
   /** `subscriptionId` names the plan at fault; null when no single plan is. */
   | { state: "refused"; reason: ImportedRefusal; subscriptionId: string | null }
-  | { state: "open"; customerId: string; plans: StripePlan[] };
+  | { state: "open"; customerId: string; plans: StripePlan<Plan>[] };
 
 function rows<T extends z.ZodType>(row: T) {
   return z.tuple([z.array(row), z.unknown()]);
@@ -115,7 +123,18 @@ async function explainOwner(db: RenewalSql, subscriptionId: string): Promise<Own
       [IMPORTED_GRANT_SOURCE, sourceId, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
     ),
   )[0];
-  if (grants.length === 0) return "grants_closed";
+  if (grants.length === 0) {
+    // They have access through a seat, but no grant names who pays for the plan.
+    const [seat] = sourceRows.parse(
+      await db.execute(
+        `SELECT sourceId FROM egghead_Entitlement
+         WHERE sourceType = ? AND sourceId = ? AND entitlementType = ?
+           AND deletedAt IS NULL AND organizationMembershipId IS NOT NULL LIMIT 1`,
+        [IMPORTED_GRANT_SOURCE, sourceId, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
+      ),
+    )[0];
+    return seat ? "only_seat_grants" : "grants_closed";
+  }
   const teams = new Set(grants.map((grant) => grant.organizationId));
   if (teams.size > 1) return "several_teams";
   const [team] = teams;
@@ -181,18 +200,18 @@ async function hasNewSitePlan(db: RenewalSql, userId: string, imported: readonly
  * ask this, and so does the count of who gets one. A failed read throws; it is
  * never "none".
  */
-export async function importedPortal(
+export async function importedPortal<Plan>(
   db: RenewalSql,
-  readPlan: ReadRunningPlan,
+  readPlan: ReadRunningPlan<Plan>,
   userId: string,
   now = Math.floor(Date.now() / 1000),
-): Promise<ImportedPortal> {
+): Promise<ImportedPortal<Plan>> {
   const ids = await importedPlanIds(db, userId);
   const plans = (await mapInOrder(ids, readPlan)).filter((plan) => plan !== null);
   const [first] = plans;
   if (!first) return { state: "none" };
-  const checked = await mapInOrder(plans, async (plan): Promise<ImportedPortal | null> => {
-    const refuse = (reason: ImportedRefusal): ImportedPortal => ({
+  const checked = await mapInOrder(plans, async (plan): Promise<ImportedPortal<Plan> | null> => {
+    const refuse = (reason: ImportedRefusal): ImportedPortal<Plan> => ({
       state: "refused",
       reason,
       subscriptionId: plan.id,

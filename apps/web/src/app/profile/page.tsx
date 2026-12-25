@@ -21,7 +21,7 @@ import { getPrivateAccountProfile } from "../../profile/data";
 import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
 import { getEnv } from "../../env";
-import { getMembershipBillingSummary } from "../../subscriptions/billing";
+import { getMemberBilling } from "../../subscriptions/billing";
 import { pastDueNotice } from "../../subscriptions/past-due-notice";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
@@ -163,15 +163,14 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
   const teammateMembership =
     teamMembership && teamMembership.ownerId !== currentUser.id ? teamMembership : null;
   const membershipBilling =
-    isEggheadFreeMode() || teammateMembership
-      ? null
-      : await getMembershipBillingSummary(currentUser.id);
+    isEggheadFreeMode() || teammateMembership ? null : await getMemberBilling(currentUser.id);
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
-  // Manage Membership and cancel. A past-due member can lose library access
-  // while Stripe still retries the card, and is exactly who needs them.
-  const showsBillingControls =
-    !teammateMembership && (hasLibraryMembership || Boolean(membershipBilling?.pastDue));
+  // The plan, Manage Membership and cancel. Someone can pay for a plan without
+  // library access: a past-due member while Stripe still retries the card, or a
+  // team's owner without a seat. Both need them.
+  const hasRunningPlan = Boolean(membershipBilling?.running);
+  const showsBillingControls = !teammateMembership && (hasLibraryMembership || hasRunningPlan);
   // A past-due plan always shows both buttons the notice names (above). A
   // teammate's billing is null, so they never see it.
   const pastDueText = pastDueNotice(membershipBilling);
@@ -188,9 +187,13 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
           : // Not "subscribe": they have a plan, beside its notice and buttons.
             membershipBilling?.pastDue
             ? "Your membership has a payment problem."
-            : hasIncludedCourses
-              ? "Your included courses and free resources remain available. Subscribe for full library access."
-              : "Free resources remain available. Subscribe for full library access.";
+            : hasRunningPlan
+              ? hasIncludedCourses
+                ? "Your included courses and free resources remain available."
+                : "Free resources remain available."
+              : hasIncludedCourses
+                ? "Your included courses and free resources remain available. Subscribe for full library access."
+                : "Free resources remain available. Subscribe for full library access.";
 
   return (
     <main>
@@ -322,7 +325,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     ) : null}
                   </div>
                 </dl>
-              ) : hasLibraryMembership ? (
+              ) : hasLibraryMembership || hasRunningPlan ? (
                 <dl className="mt-5 grid max-w-2xl gap-x-8 gap-y-3 border-t border-border pt-4 sm:grid-cols-3">
                   <div className="min-w-0">
                     <dt className="text-xs font-extrabold text-muted-foreground">Active plan</dt>
@@ -341,14 +344,16 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                       {membershipBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
                     </dt>
                     <dd className="mt-1 font-extrabold">
-                      {membershipBilling
+                      {membershipBilling?.renewsAt
                         ? formatMembershipDate(membershipBilling.renewsAt)
                         : "Billing details unavailable"}
                     </dd>
                   </div>
                 </dl>
               ) : null}
-              {!teammateMembership && membershipBilling?.cancelAtPeriodEnd ? (
+              {!teammateMembership &&
+              membershipBilling?.cancelAtPeriodEnd &&
+              membershipBilling.renewsAt ? (
                 <p className="mt-3 text-sm font-bold text-rust">
                   Your membership is set to end on{" "}
                   {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.

@@ -124,7 +124,14 @@ async function member(organizationId: string, who: Person, owner: boolean) {
 /** What the import writes for one Rails account plan, owned by `owners`. */
 async function account(
   owners: Person[],
-  options: { seat?: boolean; mapped?: boolean; closed?: boolean; expired?: boolean } = {},
+  options: {
+    seat?: boolean;
+    mapped?: boolean;
+    closed?: boolean;
+    expired?: boolean;
+    /** False leaves only the owner's own seat, as an early import once did. */
+    team?: boolean;
+  } = {},
 ) {
   const sourceId = railsId();
   const organizationId = `org_${sourceId}`;
@@ -138,7 +145,7 @@ async function account(
     ...(options.closed ? { deleted: true } : {}),
     ...(options.expired ? { expiresAt: new Date((NOW - DAY) * 1000) } : {}),
   };
-  await grant({ sourceId, organizationId, ...ends });
+  if (options.team !== false) await grant({ sourceId, organizationId, ...ends });
   await mapInOrder(owners, async (owner) => {
     const membershipId = await member(organizationId, owner, true);
     if (options.seat !== false)
@@ -381,6 +388,8 @@ void test("each owner problem has its own reason", async () => {
   const cases: [string, string][] = [
     [(await account([await person()], { mapped: false })).plan, "no_map_row"],
     [(await account([await person()], { closed: true })).plan, "grants_closed"],
+    [(await account([await person()], { team: false })).plan, "only_seat_grants"],
+    [(await account([await person()], { team: false, closed: true })).plan, "grants_closed"],
     [(await account([])).plan, "no_owner"],
     [(await account([good, await person()])).plan, "several_owners"],
     [(await account([{ id: "user_not_imported", railsId: railsId() }])).plan, "owner_no_account"],

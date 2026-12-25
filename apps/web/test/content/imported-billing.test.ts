@@ -1,0 +1,261 @@
+import { inspect } from "node:util";
+import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
+import type { ImportedPortal, ReadRunningPlan } from "../../src/subscriptions/imported-portal";
+
+// Billing for a plan bought on the old site: which plan the profile shows, and
+// what the buttons ask builder for. Who owns the plan is proven on real MySQL
+// (scripts/old-site-billing.mysql.test.ts).
+const api = vi.hoisted(() => ({
+  provider: vi.fn(),
+  builder: vi.fn(),
+  native: vi.fn(),
+  regular: vi.fn(),
+  lookup: vi.fn(),
+  pool: { execute: vi.fn() },
+}));
+vi.mock("../../src/subscriptions/status", () => ({ getBillingSubscriptionForUser: api.native }));
+vi.mock("../../src/db/adapter", () => ({
+  getEggheadDatabase: () => ({
+    query: {
+      merchantSubscription: {
+        findFirst: async () => ({ identifier: "sub_new", merchantCustomerId: "buyer" }),
+      },
+      merchantCustomer: { findFirst: async () => ({ identifier: "cus_new" }) },
+    },
+  }),
+}));
+vi.mock("../../src/db/local-docker", () => ({ getEggheadMysqlPool: () => api.pool }));
+vi.mock("../../src/coursebuilder/stripe-provider", () => ({
+  getMembershipStripeProvider: api.provider,
+  getSiteUrl: () => "https://egghead-web.vercel.app",
+}));
+vi.mock("../../src/subscriptions/pilot", () => ({ membershipPortal: api.regular }));
+vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: api.builder }));
+vi.mock("../../src/subscriptions/imported-portal", () => ({ importedPortal: api.lookup }));
+
+const RENEWS = 1_900_000_000;
+type Plan = { status?: string; cancel_at_period_end?: boolean; quantity?: number };
+function stripePlan(id: string, change: Plan = {}) {
+  return {
+    id,
+    customer: id === "sub_new" ? "cus_new" : "cus_old",
+    status: change.status ?? "active",
+    cancel_at_period_end: change.cancel_at_period_end ?? false,
+    current_period_end: RENEWS,
+    latest_invoice: null,
+    metadata: {},
+    items: {
+      data: [
+        {
+          quantity: change.quantity ?? 1,
+          price: {
+            id: "price_list",
+            currency: "usd",
+            unit_amount: 25_000,
+            billing_scheme: "per_unit",
+            recurring: { interval: "year", interval_count: 1 },
+          },
+        },
+      ],
+    },
+  };
+}
+
+/** The member's plans on Stripe. The lookup reads the old ones through the same
+ * reader the site gives it, and opens for whatever is still running. */
+function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
+  const old = plans.old ?? {};
+  const customers = vi.fn(async (id: string) => ({ id }));
+  const upcoming = vi.fn(async (_: { subscription: string }) => ({
+    amount_due: 15_000,
+    currency: "usd",
+  }));
+  const payments = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  Object.assign(payments, {
+    getSubscription: async (id: string) => stripePlan(id, id === "sub_new" ? plans.new : old[id]),
+  });
+  Object.assign(payments.stripe.customers, { retrieve: customers });
+  Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
+  api.provider.mockReturnValue({ options: { paymentsAdapter: payments } });
+  api.native.mockResolvedValue(
+    plans.new ? { merchantSubscriptionId: "local", fields: { ownerId: "buyer" } } : null,
+  );
+  api.lookup.mockImplementation(
+    async (_db: unknown, read: ReadRunningPlan): Promise<ImportedPortal> => {
+      const found = await Promise.all(Object.keys(old).map((id) => read(id)));
+      const running = found.filter((plan) => plan !== null);
+      return running[0]
+        ? { state: "open", customerId: running[0].customerId, plans: running }
+        : { state: "none" };
+    },
+  );
+  return { customers, upcoming };
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.unstubAllEnvs();
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "1");
+  api.builder.mockResolvedValue("https://billing.stripe.com/p/session/old");
+  api.regular.mockResolvedValue("https://billing.stripe.com/p/session/new");
+});
+
+describe("what the profile shows", () => {
+  it("shows an old-site plan at its next invoice's price, not the list price", async () => {
+    const { upcoming } = member({ old: { sub_old: {} } });
+    expect(await getMemberBilling("buyer")).toEqual({
+      billingInterval: "Yearly",
+      cost: "$150.00",
+      renewsAt: new Date(RENEWS * 1000),
+      cancelAtPeriodEnd: false,
+      running: true,
+      pastDue: false,
+      team: false,
+    });
+    expect(upcoming).toHaveBeenCalledWith({ subscription: "sub_old" });
+    expect(api.lookup.mock.calls[0]?.[0]).toBe(api.pool);
+    expect(api.lookup.mock.calls[0]?.[2]).toBe("buyer");
+  });
+
+  it("says the price isn't known when Stripe has no next invoice, and keeps the date", async () => {
+    const { upcoming } = member({ old: { sub_old: {} } });
+    upcoming.mockRejectedValue(new Error("invoice_upcoming_none"));
+    expect(await getMemberBilling("buyer")).toMatchObject({
+      cost: null,
+      renewsAt: new Date(RENEWS * 1000),
+    });
+    const ending = member({ old: { sub_old: { cancel_at_period_end: true } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: null, cancelAtPeriodEnd: true });
+    expect(ending.upcoming).not.toHaveBeenCalled();
+  });
+
+  it("puts a running new-site plan first and doesn't look further", async () => {
+    member({ new: {}, old: { sub_old: {} } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", running: true });
+    expect(api.lookup).not.toHaveBeenCalled();
+  });
+
+  it("puts a running old-site plan before one that ended here", async () => {
+    member({ new: { status: "canceled" }, old: { sub_old: { status: "past_due", quantity: 5 } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({
+      cost: "$150.00",
+      running: true,
+      pastDue: true,
+      team: true,
+    });
+    member({ new: { status: "canceled" } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", running: false });
+  });
+
+  it("shows no single price or date for several plans on one customer", async () => {
+    const { upcoming } = member({ old: { sub_a: {}, sub_b: {} } });
+    expect(await getMemberBilling("buyer")).toEqual({
+      billingInterval: null,
+      cost: null,
+      renewsAt: null,
+      cancelAtPeriodEnd: false,
+      running: true,
+      pastDue: false,
+      team: false,
+    });
+    expect(upcoming).not.toHaveBeenCalled();
+  });
+
+  it("treats an ended old-site plan as no plan, without reading its customer", async () => {
+    const { customers } = member({ old: { sub_old: { status: "canceled" } } });
+    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(customers).not.toHaveBeenCalled();
+  });
+
+  it("shows nothing for a plan Support has to handle", async () => {
+    member({ old: { sub_old: {} } });
+    api.lookup.mockResolvedValue({
+      state: "refused",
+      reason: "several_customers",
+      subscriptionId: null,
+    });
+    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    expect(api.builder).not.toHaveBeenCalled();
+  });
+
+  it("logs a failed read without the member or the message", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    member({ old: { sub_old: {} } });
+    api.lookup.mockRejectedValue(new Error("buyer@example.invalid"));
+    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(log).toHaveBeenCalledOnce();
+    expect(inspect(log.mock.calls)).not.toMatch(/buyer|example/);
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+  });
+});
+
+describe("what the buttons ask for", () => {
+  it("opens Manage for the old-site plan after looking it up again", async () => {
+    member({ old: { sub_old: {} } });
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/old",
+    );
+    expect(api.lookup).toHaveBeenCalledOnce();
+    expect(api.builder).toHaveBeenCalledWith({
+      action: "rails-portal",
+      userId: "buyer",
+      customerId: "cus_old",
+      subscriptionId: "sub_old",
+    });
+  });
+
+  it("cancels the one past-due plan, even beside another", async () => {
+    member({ old: { sub_a: {}, sub_b: { status: "past_due" } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true });
+    await getMembershipBillingPortalUrl("buyer", "cancel");
+    expect(api.builder).toHaveBeenCalledWith({
+      action: "rails-portal",
+      userId: "buyer",
+      customerId: "cus_old",
+      subscriptionId: "sub_b",
+      flow: "cancel",
+    });
+  });
+
+  it.each([
+    ["an active plan", { sub_a: {} }],
+    ["a cancel already scheduled", { sub_a: { status: "past_due", cancel_at_period_end: true } }],
+    ["two past-due plans", { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } }],
+  ])("offers no cancel for %s", async (_, old: Record<string, Plan>) => {
+    member({ old });
+    expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
+    expect(api.builder).not.toHaveBeenCalled();
+  });
+
+  it("sends a running new-site plan down its own path", async () => {
+    member({ new: {}, old: { sub_old: {} } });
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/new",
+    );
+    expect(api.lookup).not.toHaveBeenCalled();
+    expect(api.builder).not.toHaveBeenCalled();
+  });
+
+  it("still opens billing for a plan that ended here when there is no old one", async () => {
+    member({ new: { status: "canceled" } });
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/new",
+    );
+    expect(api.builder).not.toHaveBeenCalled();
+  });
+
+  it("looks nothing up without the production writer, which alone can ask builder", async () => {
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "0");
+    member({ old: { sub_old: {} } });
+    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    expect(api.lookup).not.toHaveBeenCalled();
+  });
+});

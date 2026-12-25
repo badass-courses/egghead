@@ -167,7 +167,10 @@ export async function expireBuilderCheckout(
 }
 
 export async function builderPortal(
-  input: Extract<MembershipRequest, { action: "portal" | "adopted-portal" | "guest-portal" }>,
+  input: Extract<
+    MembershipRequest,
+    { action: "portal" | "adopted-portal" | "rails-portal" | "guest-portal" }
+  >,
 ) {
   const result = z
     .object({

@@ -253,8 +253,8 @@ a second payment route. Keep server headers and replies out of logs.
    tagged profile on retry and refuses duplicates. Verify the default stayed
    unchanged. The individual profile allows payment-method changes and
    cancellation at period end without proration. It disables plan switching
-   and buyer changes, and shows past invoices only at the apex. The member's latest invoice is on
-   `/profile`. The separate cancel-only profile is created by the billing
+   and buyer changes, and shows past invoices only at the apex.
+   The separate cancel-only profile is created by the billing
    operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
    `/api/egghead/membership-setup` returns 404 at the handler. Set

@@ -1,12 +1,12 @@
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { MembershipBillingSummary } from "../../src/subscriptions/billing";
+import type { MemberBilling } from "../../src/subscriptions/billing";
 import type { PrivateAccountProfile } from "../../src/profile/data";
 import type { OwnedTeamSubscription, TeamMembershipAccess } from "../../src/subscriptions/team";
 
 const deps = vi.hoisted(() => ({
-  billing: vi.fn<() => Promise<MembershipBillingSummary | null>>(),
+  billing: vi.fn<() => Promise<MemberBilling | null>>(),
   profile: vi.fn<() => Promise<PrivateAccountProfile | null>>(),
   owned: vi.fn<() => Promise<OwnedTeamSubscription | null>>(),
   seat: vi.fn<() => Promise<TeamMembershipAccess | null>>(),
@@ -30,7 +30,7 @@ vi.mock("../../src/coursebuilder/auth-config", () => ({
   isGithubConnectAvailable: () => false,
 }));
 vi.mock("../../src/profile/data", () => ({ getPrivateAccountProfile: deps.profile }));
-vi.mock("../../src/subscriptions/billing", () => ({ getMembershipBillingSummary: deps.billing }));
+vi.mock("../../src/subscriptions/billing", () => ({ getMemberBilling: deps.billing }));
 vi.mock("../../src/subscriptions/team", () => ({
   getTeamMembershipForUser: deps.seat,
   getOwnedTeamSubscription: deps.owned,
@@ -69,14 +69,14 @@ function profile(libraryWide: boolean): PrivateAccountProfile {
     learning: { lessonCount: 0, courseCount: 0, recentlyCompleted: [] },
   };
 }
-const billing = (team: boolean): MembershipBillingSummary => ({
+const billing = (team: boolean): MemberBilling => ({
   billingInterval: "Yearly",
   cost: "$300",
   renewsAt: new Date("2027-01-01T00:00:00Z"),
   cancelAtPeriodEnd: false,
+  running: true,
   pastDue: true,
   team,
-  invoicePdfUrl: null,
 });
 const ownedTeam: OwnedTeamSubscription = {
   availableSeats: 2,
@@ -157,9 +157,35 @@ it("a past-due member without access whose cancel is already scheduled can manag
   expect(subscribe(html)).toBe(false);
 });
 
-it("a member without library access and a plan in good standing gets no billing buttons", async () => {
+it("someone who pays for a plan without library access can see and manage it", async () => {
   deps.profile.mockResolvedValue(profile(false));
-  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false });
+  deps.billing.mockResolvedValue({ ...billing(true), pastDue: false });
+  const html = await render();
+  expect(html).toContain("Yearly");
+  expect(html).toContain("$300");
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(button(html, "Cancel Membership")).toBe(false);
+  expect(html).not.toContain("Subscribe for full library access.");
+  expect(subscribe(html)).toBe(false);
+});
+
+it("several plans on one customer show the buttons without a single price or date", async () => {
+  deps.billing.mockResolvedValue({
+    ...billing(false),
+    billingInterval: null,
+    cost: null,
+    renewsAt: null,
+    pastDue: false,
+  });
+  const html = await render();
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(html.match(/Billing details unavailable/g)).toHaveLength(2);
+  expect(html).toContain("Not available");
+});
+
+it("a member whose plan has ended gets no billing buttons", async () => {
+  deps.profile.mockResolvedValue(profile(false));
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false, running: false });
   const html = await render();
   expect(button(html, "Manage Membership")).toBe(false);
   expect(button(html, "Cancel Membership")).toBe(false);

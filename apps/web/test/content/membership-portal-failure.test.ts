@@ -34,7 +34,11 @@ it("returns the profile fallback when the member's portal is temporarily unavail
     stripeWebhookSecret: "synthetic",
   });
   Object.assign(adapter, {
-    getSubscription: async () => ({ id: "sub_fixture", customer: "cus_fixture" }),
+    getSubscription: async () => ({
+      id: "sub_fixture",
+      customer: "cus_fixture",
+      status: "active",
+    }),
   });
   api.provider.mockReturnValue({ options: { paymentsAdapter: adapter } });
   api.portal.mockRejectedValueOnce(new Error("synthetic provider rejection"));

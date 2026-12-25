@@ -54,6 +54,21 @@ changes ownership at checkout.
   as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the
   Stripe customer now and finally, no CB membership tag, an egghead plan on that customer in
   `active`, `past_due` or `trialing`, and no tag naming anyone else. It writes no metadata.
+- The owner of a plan bought on the old site, which Rails still bills, opens billing through the
+  builder's `rails-portal` action. Web goes from the member's owner memberships and direct grants
+  to their Stripe plans, and each running plan must name that same member as its one owner. An
+  ended or closed grant still counts, because a member whose payment failed needs billing most.
+  Several plans open together on one Stripe customer. Live plans on several customers, any plan
+  that fails a check, a running new-site plan beside an old one, or a banned or erased owner get
+  the Support text instead. A teammate never gets a button. Both buttons repeat the lookup.
+- The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
+  An old-site plan shows its next invoice's amount, because many carry a lifelong discount. With
+  no next invoice, or several plans, the price reads "Not available". The plan and its buttons
+  show for anyone who pays for a running plan, with or without library access.
+- The Manage page shows past invoices at `https://egghead.io` and not at the pilot address. Web
+  and builder both refuse the other setting. The cancel-only page never shows them.
+- `scripts/old-site-billing-count.ts` is a read-only count of who gets the button and why the
+  others don't. It asks the same lookup as the button.
 - Someone who bought while signed out opens billing through the builder's `guest-portal`
   action, for an individual or a team plan, in both the normal and the cancel flow. Web
   requires the renewal resolver to name this user as the plan's one native owner, an active
