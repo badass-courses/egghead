@@ -209,7 +209,11 @@ async function createLegacyPost(
 		})
 		await createNewPostVersion(post)
 		if (eggheadLessonId) {
-			await createEggheadLessonVersion(eggheadLessonId, 'Initial version')
+			await createEggheadLessonVersion({
+				eggheadLessonId,
+				eggheadUserId: input.eggheadUserId,
+				versionNote: 'Initial version',
+			})
 		}
 		return post
 	} catch (error) {

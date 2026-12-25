@@ -31,6 +31,7 @@ import {
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
 	endEggheadLesson,
+	getEggheadUserProfile,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -207,10 +208,12 @@ export async function writePostUpdateToDatabase(input: {
 		await createNewPostVersion(updatedPost, updatedById)
 		if (local) updatedPost.currentVersionId = `version~${newContentHash}`
 		else if (updatedPost.fields.eggheadLessonId) {
-			await createEggheadLessonVersion(
-				updatedPost.fields.eggheadLessonId,
-				'Post metadata updated',
-			)
+			const { id: eggheadUserId } = await getEggheadUserProfile(updatedById)
+			await createEggheadLessonVersion({
+				eggheadLessonId: updatedPost.fields.eggheadLessonId,
+				eggheadUserId,
+				versionNote: 'Post metadata updated',
+			})
 		}
 	}
 

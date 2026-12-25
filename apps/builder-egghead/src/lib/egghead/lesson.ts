@@ -289,25 +289,25 @@ export async function getEggheadLesson(eggheadLessonId: number) {
 }
 
 /**
- * Creates a new version of an Egghead lesson
+ * Creates a new version of an Egghead lesson. It checks no permission and must
+ * stay server-only: the caller has already checked that this person may create
+ * or edit the post, from a browser session or from an API token.
  * @param eggheadLessonId - The Egghead lesson ID
+ * @param eggheadUserId - The Egghead user who made the change
  * @param versionNote - The version note
  */
-export async function createEggheadLessonVersion(
-	eggheadLessonId: number,
-	versionNote: string,
-) {
-	const { ability, session } = await getServerAuthSession()
-
-	if (!session?.user?.id || ability.cannot('manage', 'all')) {
-		throw new Error('Unauthorized')
-	}
-
-	const eggheadUser = await getEggheadUserProfile(session?.user?.id)
-
+export async function createEggheadLessonVersion({
+	eggheadLessonId,
+	eggheadUserId,
+	versionNote,
+}: {
+	eggheadLessonId: number
+	eggheadUserId: number
+	versionNote: string
+}) {
 	const columns = ['lesson_id', 'notes', 'user_id', 'created_at']
 
-	const values = [eggheadLessonId, versionNote, eggheadUser.id, new Date()]
+	const values = [eggheadLessonId, versionNote, eggheadUserId, new Date()]
 
 	const placeholders = columns.map((_, index) => `$${index + 1}`).join(', ')
 
