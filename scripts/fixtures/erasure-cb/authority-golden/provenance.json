@@ -1,0 +1,13 @@
+{
+  "files": {
+    "collector.candidates.golden": "73af22dceb9b5a9744b587ff1527516dfae2566c5b43f34a5c77128c45c2190d",
+    "collector.authority.golden": "b60393c8bb46a9131a30236286a8362076447f56eebe4350d769583ff488624b",
+    "collector.receipt.golden": "f8a6ef55a0dbb3d90b6acb811541aefa467650ad3843ef09d95adcdc20565337",
+    "empty.candidates.golden": "3dc3bee872e1fe6f2ac87138125bf993b4911b56dbd67e138a72d7e80f98717a",
+    "empty.authority.golden": "2522b79dab341570de05c110d0f68c2550993be7de68f93a58566bd67630ba7e",
+    "empty.receipt.golden": "2e14f60e85e9983a2b3f805c70efdd8333cb923d4ac5e4815d5343dab1e38838",
+    "populated.candidates.golden": "aa542702ef9e97990bfccb0c8d17a239fa0af3ac3f986cd4a9ab6dcec402ed3a",
+    "populated.authority.golden": "7813ec5bedb0ad512b77c85694685e81aa5ec5071534cff30e3308990bbc0415",
+    "populated.receipt.golden": "516f82a902b34aea91fa2bc1a138222b64aafe988ce6dfe765d18afa06957195"
+  }
+}
