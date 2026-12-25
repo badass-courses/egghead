@@ -7,6 +7,15 @@ import { requireAuthSecret } from "./auth-secret";
 /** One email per address and purpose in this window. */
 export const SEND_WINDOW_MS = 5 * 60 * 1000;
 const SEND_TOKEN = "sent";
+const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
+
+/** The marker couldn't be saved. Value-free: never carries the driver's cause. */
+export class SendWindowError extends Error {
+  constructor() {
+    super("Send window: store failed");
+    this.name = "SendWindowError";
+  }
+}
 const markRows = z.array(
   z.object({
     // UTC, as the token reader decodes it (server/login-only-token.ts).
@@ -23,8 +32,9 @@ const markRows = z.array(
  * repeated request could otherwise mail one inbox without limit. A marker row
  * in the token table, keyed by an HMAC of the address under the auth secret
  * (no address or reversible hash), holds the window. Returns false when a
- * live marker exists or a concurrent request took it first. Uses only the
- * reviewed token statements.
+ * live marker exists or a concurrent request took it first, and throws when the
+ * marker can't be saved, because nothing was sent. Uses only the reviewed token
+ * statements.
  *
  * Renewal is atomic per address: an expired marker is removed only by a
  * delete conditioned on `expires <= now`, so a concurrent request can never
@@ -62,9 +72,10 @@ export async function reserveSend(
       SEND_TOKEN,
       new Date(now.getTime() + SEND_WINDOW_MS),
     ]);
-  } catch {
+  } catch (error) {
     // The key is (identifier, token): a concurrent request holds the window.
-    return false;
+    if (duplicateKey.safeParse(error).success) return false;
+    throw new SendWindowError();
   }
   return true;
 }

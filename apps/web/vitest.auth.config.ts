@@ -16,6 +16,7 @@ export default defineConfig({
       "test/auth/login-only-canary.test.ts",
       "test/auth/login-only-email-context.test.ts",
       "test/auth/github-callback.test.ts",
+      "test/auth/github-sign-in.test.ts",
     ],
     server: { deps: { inline: ["next-auth", "@coursebuilder/commerce"] } },
   },

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
-import { reserveSend } from "../coursebuilder/send-window";
+import { reserveSend, SendWindowError } from "../coursebuilder/send-window";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { SIGNIN_LINK_TTL_MS, signInLinksAvailable } from "../signup/signin-link";
@@ -56,13 +56,23 @@ export function emailScopedInvite(payload: TeamInvitePayload): BoundTeamInvite |
     : null;
 }
 
+/** An invitee got no email because its send limit couldn't be saved. */
+export const TEAM_INVITE_WINDOW_FAILURE =
+  "[team] Invitee send limit could not be saved alert=team-invite-window-failed";
+
 /** One invitee email per address in a short window, whatever team or link. */
-export function reserveTeamInviteSend(
+export async function reserveTeamInviteSend(
   client: Pick<AuthSqlPool, "execute">,
   email: string,
   now: Date,
 ) {
-  return reserveSend(client, "team-invite-send", email, now);
+  try {
+    return await reserveSend(client, "team-invite-send", email, now);
+  } catch (error) {
+    if (!(error instanceof SendWindowError)) throw error;
+    console.error(TEAM_INVITE_WINDOW_FAILURE);
+    return false;
+  }
 }
 
 export function teamInviteLinkIdentifier(secret: string, invite: BoundTeamInvite) {

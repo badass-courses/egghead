@@ -358,9 +358,13 @@ the address:
 - a link to the existing site for anyone Rails still owns, including live
   Rails subscribers.
 
-**An address a member was moved off is never sent to the existing site**, because
-their membership is here. It gets a short email that says we couldn't open
-checkout and gives Support's address. A team start still gets the Support link.
+**An address a member was moved off isn't sent to the existing site**, because
+their membership is here. It gets a sign-in link if someone has an account with it
+now. Otherwise it gets a short email that says we couldn't open checkout and gives
+Support's address. A team start still gets the Support link. Four checks come first,
+and while the existing site sells they still send the link to it: the sign-up flag
+is off, the index is stale, two Rails people share the address, or Rails has a live
+subscription for it.
 
 **Once this site is egghead.io, nobody is sent to the existing site.** A held
 address gets a sign-in link if it has an account here. Otherwise it gets that

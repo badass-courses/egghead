@@ -15,6 +15,8 @@ const links: string[] = [];
 let admin: mysql.Connection;
 let fetches = 0;
 let mailFails = false;
+const GITHUB_ID = 42_000_003;
+let githubEmails = new Array<string>();
 const safeLogs: unknown[][] = [];
 const platform = vi.hoisted(() => ({ afterTasks: new Array<() => Promise<void>>() }));
 vi.mock("next/server", async (importOriginal) => ({
@@ -86,6 +88,8 @@ beforeAll(async () => {
   await admin.query(
     "GRANT SELECT ON login_canary_test.egghead_ErasureSuppression TO 'canary_auth'@'%'",
   );
+  // Read only: GitHub sign-in finds a stored link and never writes one.
+  await admin.query("GRANT SELECT ON login_canary_test.egghead_Account TO 'canary_auth'@'%'");
   await admin.query(
     "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
     [EMAIL],
@@ -115,6 +119,14 @@ beforeAll(async () => {
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url === "https://github.com/login/oauth/access_token")
+      return Response.json({ access_token: "synthetic", token_type: "bearer", scope: "" });
+    if (url === "https://api.github.com/user")
+      return Response.json({ id: GITHUB_ID, login: "octo", name: null, email: null });
+    if (url.startsWith("https://api.github.com/user/emails"))
+      return Response.json(
+        githubEmails.map((email, index) => ({ email, primary: index === 0, verified: true })),
+      );
     if (url !== "https://api.postmarkapp.com/email")
       throw new Error("Unexpected physical-proof network");
     if (typeof init?.body !== "string") throw new Error("Missing synthetic mail");
@@ -140,10 +152,11 @@ beforeEach(async () => {
   links.length = 0;
   fetches = 0;
   mailFails = false;
+  githubEmails = [EMAIL];
   safeLogs.length = 0;
   platform.afterTasks.length = 0;
   await Promise.all(
-    ["Session", "VerificationToken", "ErasureSuppression", "User"].map((table) =>
+    ["Session", "VerificationToken", "ErasureSuppression", "Account", "User"].map((table) =>
       admin.query(`DELETE FROM egghead_${table}`),
     ),
   );
@@ -203,7 +216,7 @@ async function signIn(email: string, runAfter = true) {
     runAfter,
   );
 }
-async function count(table: "User" | "Session" | "VerificationToken") {
+async function count(table: "User" | "Session" | "VerificationToken" | "Account") {
   const [rows] = await admin.query<Array<mysql.RowDataPacket & { n: number }>>(
     `SELECT COUNT(*) AS n FROM egghead_${table}`,
   );
@@ -424,7 +437,7 @@ it("unknown and preissued-then-suppressed identities produce no session/mail", a
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(0);
   expect(await count("User")).toBe(1);
-  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
   const output = JSON.stringify(safeLogs);
   expect(output).not.toContain(EMAIL);
   for (const url of links) expect(output).not.toContain(url);
@@ -601,6 +614,85 @@ it("an unbound token is refused and burned", async () => {
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(0);
 });
+async function githubSignIn() {
+  const json: unknown = await (await request("csrf")).json();
+  const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
+  if (typeof csrf !== "string") throw new Error("Missing physical CSRF");
+  const start = await request(
+    "signin/github",
+    new URLSearchParams({ csrfToken: csrf, callbackUrl: `${BASE}/profile` }),
+  );
+  const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+  const answer = await request(`callback/github?${new URLSearchParams({ code: "c", state })}`);
+  const session: unknown = await (await request("session")).json();
+  return { location: answer.headers.get("location"), session };
+}
+async function seedSecondMember(email: string) {
+  await admin.execute(
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-second',?,'{}','2026-12-01 00:00:00')",
+    [email],
+  );
+}
+function seedGithubLink(userId: string) {
+  return admin.execute(
+    "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES (?,'oauth','github',?)",
+    [userId, String(GITHUB_ID)],
+  );
+}
+const NO_MEMBER = `${BASE}/login?error=GithubNoMember`;
+it.each([1, 2])("GitHub matches a verified address and writes no link (sign-in %i)", async () => {
+  githubEmails = ["physical-unknown@example.test", EMAIL.toUpperCase()];
+  expect(await githubSignIn()).toMatchObject({
+    location: `${BASE}/profile`,
+    session: { user: { id: "physical-member", email: EMAIL } },
+  });
+  expect(await count("Account")).toBe(0);
+  expect(await count("User")).toBe(1);
+  expect(await count("Session")).toBe(1);
+});
+it("a GitHub sign-in ends the session it replaces in that browser", async () => {
+  await githubSignIn();
+  await seedSecondMember("physical-second@example.test");
+  githubEmails = ["physical-second@example.test"];
+  expect(await githubSignIn()).toMatchObject({ session: { user: { id: "physical-second" } } });
+  expect(await count("Session")).toBe(1);
+});
+it("a GitHub link decides when the verified address belongs to another member", async () => {
+  await seedSecondMember("physical-second@example.test");
+  await seedGithubLink("physical-second");
+  expect(await githubSignIn()).toMatchObject({
+    location: `${BASE}/profile`,
+    session: { user: { id: "physical-second" } },
+  });
+  expect(await count("Account")).toBe(1);
+});
+const REFUSED = ["unknown", "look-alike", "two members", "suppressed", "linked and suppressed"];
+it.each([...REFUSED, "erased, link left behind"])(
+  "GitHub refuses with one answer and writes nothing: %s",
+  async (kind) => {
+    if (kind.startsWith("erased")) await seedGithubLink("physical-erased");
+    if (kind.startsWith("erased")) githubEmails = ["physical-erased@example.test"];
+    if (kind === "unknown") githubEmails = ["physical-unknown@example.test"];
+    // The database's own comparison matches this one to the member.
+    if (kind === "look-alike") githubEmails = ["physical-mémber@example.test"];
+    if (kind === "two members") {
+      await seedSecondMember("physical-second@example.test");
+      githubEmails = [EMAIL, "physical-second@example.test"];
+    }
+    if (kind.includes("suppressed"))
+      await admin.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+        [await suppressionHmac(EMAIL, KEY)],
+      );
+    if (kind === "linked and suppressed") {
+      await seedGithubLink("physical-member");
+      githubEmails = ["physical-unknown@example.test"];
+    }
+    expect(await githubSignIn()).toEqual({ location: NO_MEMBER, session: null });
+    expect(await count("Session")).toBe(0);
+    expect(JSON.stringify(safeLogs)).not.toContain("example.test");
+  },
+);
 it("auth reads UTC instants when the MySQL default and admin session are non-UTC", async () => {
   await admin.execute("UPDATE egghead_User SET emailVerified='2030-01-01 00:00:00' WHERE email=?", [
     EMAIL,

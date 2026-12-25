@@ -149,11 +149,16 @@ export async function planSignupStartEmail(
     }
     // Delivery refuses an erased address, so mint and count nothing for it.
     if (reason === "suppressed") return null;
-    reportSubscriptionWarning("signup-held", { reason, team: input.team ? "yes" : "no" });
+    try {
+      reportSubscriptionWarning("signup-held", { reason, team: input.team ? "yes" : "no" });
+    } catch {
+      // A logging failure must not cost them the email.
+    }
+    // Read before the window is taken: a failed read must not use it up.
+    const userId = paid || input.team ? null : await deps.existingUserId(input.emailNormalized);
     if (!(await deps.reserveSend(input.emailNormalized, now))) return null;
     if (paid) return { kind: "payment_received" };
     if (input.team) return support;
-    const userId = await deps.existingUserId(input.emailNormalized);
     if (userId) return signInAs(userId);
     return UNAVAILABLE.has(reason)
       ? { kind: "checkout_unavailable", url: page("/pricing") }

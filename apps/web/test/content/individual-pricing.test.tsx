@@ -1,4 +1,5 @@
 import { contentReturnPath } from "@egghead/core/content-return";
+import CheckEmailPage from "../../src/app/pricing/check-email/page";
 import SignInLinkPage from "../../src/app/signin/link/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
@@ -10,7 +11,7 @@ import {
 import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
 import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
-import { renderToReadableStream } from "react-dom/server";
+import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   individualPricing,
@@ -368,11 +369,19 @@ it("lets a new buyer sign up from an old classic link on the apex", async () => 
   expect(await page({})).toContain('id="native-signup-email"');
   const html = await page({ checkout: "classic", plan: "monthly" });
   expect(html).toContain('id="native-signup-email"');
+  // The form has the plan they chose: its sign-in link reads the same prop.
+  expect(html).toContain(individualSignIn("monthly"));
   expect(html).not.toContain("checkout=classic");
   mocks.user.mockResolvedValue({ id: "buyer" });
   expect(await page({ checkout: "classic", plan: "monthly" })).toContain(
     'name="priceId" value="egghead-pro-monthly"',
   );
+});
+
+it("tells everyone who asked for a link where to write if nothing comes", () => {
+  const html = renderToStaticMarkup(<CheckEmailPage />);
+  expect(html).toContain("Nothing after a few minutes? Email");
+  expect(html).toContain('href="mailto:support@egghead.io"');
 });
 
 it.each([{ checkout: "team" }, { checkout: "other" }, { checkout: ["classic", "individual"] }])(

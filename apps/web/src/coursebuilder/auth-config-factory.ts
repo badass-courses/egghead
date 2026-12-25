@@ -1,8 +1,13 @@
 import type { Adapter } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import { signInEmailRefusal } from "@egghead/core/email-identity";
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 
-import { GITHUB_EMAIL_UNVERIFIED_ERROR } from "./github-provider";
+import {
+  GITHUB_EMAIL_UNVERIFIED_ERROR,
+  GITHUB_NO_MEMBER_ERROR,
+  githubMemberError,
+} from "./github-provider";
 import { reportSignInEmailRefused } from "./sign-in-email-refusal";
 
 type CreateAuthConfigOptions = {
@@ -15,6 +20,8 @@ type CreateAuthConfigOptions = {
     phase: "request" | "callback",
   ) => Promise<boolean>;
   allowNewUsers?: boolean;
+  /** Refuse a GitHub sign-in that `findMember` did not decide. */
+  githubMembersOnly?: boolean;
   secret?: string | undefined;
 };
 
@@ -31,6 +38,7 @@ export function createAuthConfig({
   onVerifiedEmailSignIn,
   authorizeSignIn,
   allowNewUsers,
+  githubMembersOnly,
   secret,
 }: CreateAuthConfigOptions) {
   return {
@@ -62,6 +70,19 @@ export function createAuthConfig({
           return request
             ? `/api/auth/verify-request?${new URLSearchParams({ provider: account.provider, type: "email" })}`
             : false;
+        }
+        // Existing-member mode already decided who this GitHub account is.
+        // `user` is a separate read of the link, so it must be that member too.
+        // With no decision on the profile, that mode refuses as well.
+        const memberError = account?.provider === "github" ? githubMemberError(profile) : undefined;
+        if (memberError !== undefined || (githubMembersOnly && account?.provider === "github")) {
+          if (memberError) return `/login?error=${memberError}`;
+          const same =
+            memberError === null &&
+            user.email &&
+            profile?.email &&
+            normalizeSuppressionEmail(user.email) === normalizeSuppressionEmail(profile.email);
+          return same ? true : `/login?error=${GITHUB_NO_MEMBER_ERROR}`;
         }
         if (
           authorizeSignIn &&
