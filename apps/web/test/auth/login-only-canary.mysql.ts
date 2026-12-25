@@ -650,6 +650,13 @@ it.each([1, 2])("GitHub matches a verified address and writes no link (sign-in %
   expect(await count("User")).toBe(1);
   expect(await count("Session")).toBe(1);
 });
+it("a GitHub sign-in ends the session it replaces in that browser", async () => {
+  await githubSignIn();
+  await seedSecondMember("physical-second@example.test");
+  githubEmails = ["physical-second@example.test"];
+  expect(await githubSignIn()).toMatchObject({ session: { user: { id: "physical-second" } } });
+  expect(await count("Session")).toBe(1);
+});
 it("a GitHub link decides when the verified address belongs to another member", async () => {
   await seedSecondMember("physical-second@example.test");
   await seedGithubLink("physical-second");

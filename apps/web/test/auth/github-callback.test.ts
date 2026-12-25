@@ -418,7 +418,7 @@ it("a GitHub request made after the callback has ended is never sent", async () 
   const answer = await withGithubCallbackDeadline(async () => {
     late.push(AsyncLocalStorage.bind(() => githubFetch("https://api.github.com/user")));
     return "done";
-  }, new AbortController().signal);
+  }, new NextRequest(BASE));
   expect(answer).toBe("done");
   await expect(late[0]?.()).rejects.toThrow("sign-in has ended");
   expect(github.calls).toEqual([]);

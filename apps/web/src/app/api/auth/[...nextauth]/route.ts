@@ -92,7 +92,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
               await untilLoginOnlyAbort(answer, request.signal),
             );
             return githubCredentials() ? withUnfinishedGithubError(request, response) : response;
-          }, request.signal);
+          }, request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";

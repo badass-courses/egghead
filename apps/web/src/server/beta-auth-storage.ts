@@ -6,6 +6,7 @@ import { isLoginOnlySuppressed, createLoginOnlySuppressionCheck } from "./login-
 import { getAuthMysqlPool } from "../db/auth-database";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import { replacedGithubSession } from "../coursebuilder/github-callback";
 import { requireConstrainedAuth } from "../coursebuilder/login-only-canary";
 import {
   getAuthCourseBuilderAdapter,
@@ -163,6 +164,20 @@ export function getLoginOnlyAuthStorage() {
     },
     async createUser() {
       throw new Error("Login-only registration is closed");
+    },
+    // Auth.js never sees the session a GitHub callback replaces, so it is ended
+    // here: that browser can no longer use it. The new one is stored first, and
+    // stands even if the old row then stays until it expires.
+    async createSession(session: Parameters<NonNullable<typeof adapter.createSession>>[0]) {
+      if (!adapter.createSession) throw new Error("Auth session storage is unavailable");
+      const created = await adapter.createSession(session);
+      const replaced = replacedGithubSession();
+      try {
+        if (replaced) await adapter.deleteSession?.(replaced);
+      } catch {
+        console.error("[auth] GitHub sign-in could not end the replaced session");
+      }
+      return created;
     },
     // Auth.js links a GitHub account it matched by email. Nothing is written:
     // the next sign-in matches the same verified address again.

@@ -79,6 +79,7 @@ const ACCESS_TOKEN = "synthetic-private-access-token";
 const GITHUB_ID = 42_000_002;
 const NO_MEMBER = `${BASE}/login?error=GithubNoMember`;
 const UNVERIFIED = `${BASE}/login?error=GithubEmailUnverified`;
+const SESSION = "__Secure-authjs.session-token";
 const UNFINISHED = `${BASE}/login?error=OAuthCallbackError`;
 
 const Q = AUTH_QUERY_FINGERPRINTS;
@@ -123,6 +124,7 @@ db.run = (raw, values) => {
     db.sessions.set(String(first), { sessionToken: first, userId: second, expires: third });
     return 1;
   }
+  if (sql === Q.deleteSession) return db.sessions.delete(String(first)) ? 1 : 0;
   const session = db.sessions.get(String(first));
   if (sql === Q.sessionByToken) return session ? [columns("egghead_Session", session)] : [];
   if (sql === Q.sessionAndUser)
@@ -364,14 +366,40 @@ describe("existing members sign in", () => {
     github.emails = verified(OTHER);
     await expectSignedIn("member");
   });
-  it("and replace whoever was signed in", async () => {
+  it.each([
+    ["another member", OTHER, "other", false],
+    ["themselves", MEMBER, "member", false],
+    ["another member, in a split cookie", OTHER, "other", true],
+  ])("and end the session of %s in that browser", async (_who, email, id, split) => {
+    const elsewhere: Jar = new Map();
     const jar: Jar = new Map();
-    github.emails = verified(OTHER);
+    github.emails = verified(email);
+    await signIn(elsewhere);
     await signIn(jar);
-    expect(await sessionUser(jar)).toBe("other");
+    expect(await sessionUser(jar)).toBe(id);
+    const old = jar.get(SESSION) ?? "";
+    if (split) {
+      jar.delete(SESSION);
+      jar.set(`${SESSION}.1`, old.slice(20)).set(`${SESSION}.0`, old.slice(0, 20));
+    }
     github.emails = verified(MEMBER);
     await signIn(jar);
     expect(await sessionUser(jar)).toBe("member");
+    expect(db.sessions.has(old)).toBe(false);
+    // Only that browser's session ends.
+    expect(await sessionUser(elsewhere)).toBe(id);
+    expect(db.sessions.size).toBe(2);
+    expectPrivateLogs();
+  });
+  it("even when the old session cannot be ended", async () => {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    db.during = async (sql) => {
+      if (sql === Q.deleteSession) throw new Error(`failed for ${MEMBER}`);
+    };
+    expect((await signIn(jar)).location).toBe(`${BASE}/profile`);
+    expect(await sessionUser(jar)).toBe("member");
+    expect(logs).toEqual([["[auth] GitHub sign-in could not end the replaced session"]]);
   });
   it("until their own address is suppressed", async () => {
     const jar: Jar = new Map();
@@ -479,6 +507,18 @@ describe("everyone else is refused", () => {
 });
 
 describe("a sign-in that cannot finish", () => {
+  it.each([
+    ["refused", () => (github.emails = verified(UNKNOWN))],
+    ["GitHub down", () => (github.down = "user")],
+  ])("leaves the current session alone: %s", async (_why, arrange) => {
+    const jar: Jar = new Map();
+    github.emails = verified(OTHER);
+    await signIn(jar);
+    arrange();
+    await signIn(jar);
+    expect(await sessionUser(jar)).toBe("other");
+    expect(db.sql).not.toContain(Q.deleteSession);
+  });
   it("cancelled at GitHub", async () => {
     const { location, sql } = await signIn(new Map(), { error: "access_denied" });
     expect(location).toBe(UNFINISHED);

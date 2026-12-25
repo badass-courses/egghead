@@ -17,8 +17,13 @@ export class GithubCallbackTimeout extends Error {
   }
 }
 
-// Aborts when the running callback ends in any way, so its GitHub requests do.
-const callbacks = new AsyncLocalStorage<AbortSignal>();
+type RunningCallback = {
+  /** Aborts when the callback ends in any way, so its GitHub requests do. */
+  signal: AbortSignal;
+  /** The browser's session before it, which Auth.js never sees. */
+  replacedSession: string | null;
+};
+const callbacks = new AsyncLocalStorage<RunningCallback>();
 
 /**
  * Match the path the way Auth.js does. After its fixed `/api/auth` base it drops
@@ -30,6 +35,29 @@ export function isGithubCallback(pathname: string) {
 
 // By prefix, like Auth.js, which also reads split `.0`, `.1` cookies.
 const SESSION_COOKIE = /^(?:__Secure-)?authjs\.session-token/;
+
+/** The session token Auth.js would read: split parts joined in order. */
+function sessionToken(request: Request) {
+  const cookies = (request.headers.get("cookie") ?? "").split(";").map((cookie) => cookie.trim());
+  const prefix = new URL(request.url).protocol === "https:" ? "__Secure-authjs" : "authjs";
+  const parts = cookies
+    .filter((cookie) => cookie.startsWith(`${prefix}.session-token`))
+    .map((cookie) => {
+      const [name = "", ...value] = cookie.split("=");
+      return { part: Number.parseInt(name.split(".").pop() ?? "") || 0, value: value.join("=") };
+    });
+  return (
+    parts
+      .toSorted((left, right) => left.part - right.part)
+      .map(({ value }) => value)
+      .join("") || null
+  );
+}
+
+/** The session a GitHub callback is about to replace, or null outside one. */
+export function replacedGithubSession() {
+  return callbacks.getStore()?.replacedSession ?? null;
+}
 
 /**
  * The callback without the browser's current session. Given one, Auth.js
@@ -87,10 +115,7 @@ export function withReplacedSession(request: NextRequest, response: Response) {
  * failed, or the browser left), its GitHub request in flight is aborted and no
  * later one is sent, so nothing keeps working after its slot is released.
  */
-export async function withGithubCallbackDeadline<T>(
-  operation: () => Promise<T>,
-  client: AbortSignal,
-) {
+export async function withGithubCallbackDeadline<T>(operation: () => Promise<T>, request: Request) {
   const ended = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
@@ -99,8 +124,9 @@ export async function withGithubCallbackDeadline<T>(
     }, GITHUB_CALLBACK_TIMEOUT_MS);
   });
   try {
-    const signal = AbortSignal.any([ended.signal, client]);
-    return await Promise.race([callbacks.run(signal, operation), expired]);
+    const signal = AbortSignal.any([ended.signal, request.signal]);
+    const callback = { signal, replacedSession: sessionToken(request) };
+    return await Promise.race([callbacks.run(callback, operation), expired]);
   } finally {
     clearTimeout(timer);
     ended.abort(new Error("GitHub sign-in has ended"));
@@ -116,7 +142,7 @@ const GITHUB_ORIGINS = new Set(["https://github.com", "https://api.github.com"])
 export async function githubFetch(...[input, init]: Parameters<typeof fetch>) {
   const { origin } = new URL(input instanceof Request ? input.url : input);
   if (!GITHUB_ORIGINS.has(origin)) throw new Error("Refusing a request that is not to GitHub");
-  const callback = callbacks.getStore();
+  const callback = callbacks.getStore()?.signal;
   callback?.throwIfAborted();
   const limit = new AbortController();
   const timer = setTimeout(() => {
