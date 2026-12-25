@@ -681,7 +681,10 @@ Two of those refusals alert, in the builder project's logs:
   for a plan or price change.
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
-  able to pay it. The next click opens a new checkout without this check, so they
+  able to pay it. Stripe normally ends the plan and voids the invoice inside the
+  close. While the plan is `incomplete` or ended and every invoice is `open` or
+  `void`, builder reads it up to three more times, 500 ms apart, before raising
+  this, so a short delay at Stripe doesn't alert. Anything else alerts at once. The next click opens a new checkout without this check, so they
   could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and read
   that subscription's invoices fresh. The buyer's other invoices are not part of
   this. If some are open and some paid, do both steps:
