@@ -16,7 +16,8 @@ export const MEMBER_EMAIL_CHANGE_STATES = [
  * One row per operator-made change of a member's email: hashes only, never an
  * address. The reviewed DDL is apps/web/src/signup/migrations/
  * 0004-member-email-change.sql; this definition mirrors it. Until that DDL is
- * applied, every reader must tolerate the missing table.
+ * applied, every reader must tolerate the missing table. Character sets and
+ * collations are pinned by that SQL file only; Drizzle can't state them here.
  *
  * `oldHmac` and `newHmac` are erasure suppression HMACs of the normalised
  * addresses.

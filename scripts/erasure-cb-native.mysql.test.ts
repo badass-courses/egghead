@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import mysql from "mysql2/promise";
+import { z } from "zod";
 import { ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import {
@@ -40,7 +41,7 @@ import {
   parseNativeRequests,
   railsNeverKnew,
   readNativeRequests,
-  refuseFormerAddresses,
+  refuseWrongAccount,
   type NativeRequest,
 } from "./erasure-cb-native-request";
 import { sourceFingerprint } from "./erasure-cb-evidence";
@@ -326,14 +327,20 @@ async function seedNativeLife(id: string, hmac: string) {
 }
 
 /** An operator-made email change for `userId`: hashes only. */
-async function plantEmailChange(userId: string, from: string, to: string, state: string) {
+async function plantEmailChange(
+  userId: string,
+  from: string,
+  to: string,
+  state: string,
+  createdAt = beforeRequest,
+) {
   await insert("MemberEmailChange", {
     id: randomUUID(),
     userId,
     oldHmac: await suppressionHmac(from, key),
     newHmac: await suppressionHmac(to, key),
     state,
-    createdAt: beforeRequest,
+    createdAt,
   });
 }
 
@@ -399,6 +406,8 @@ before(async () => {
     resolvedAt: "2026-11-01 00:00:00.123",
   });
   await plantEmailChange("solo", "solo-before@example.invalid", "solo@example.invalid", "done");
+  // Another member once had solo's address. Their record outlives solo.
+  await plantEmailChange("team", "solo@example.invalid", "team@example.invalid", "done");
   await seedBuyer({ id: "team", subscriptionFields: fields("team", ["member"]) });
   await seedBuyer({
     id: "oddkey",
@@ -563,6 +572,10 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   assert.equal(text.includes('"solo"'), false);
   assert.equal(text.includes(await suppressionHmac("solo-before@example.invalid", key)), false);
   assert.equal(text.includes("solo@example.invalid"), false);
+  assert.deepEqual(
+    remaining["egghead_MemberEmailChange"]?.map((row) => [row["userId"], row["oldHmac"]]),
+    [["team", solo.hmac]],
+  );
   assert.ok(remaining["egghead_ErasureSuppression"]?.some((row) => row["hmac"] === solo.hmac));
   const subscription = remaining["egghead_Subscription"]?.find(
     (row) => row["id"] === `cb_sub_${solo.hmac.slice(0, 12)}`,
@@ -592,22 +605,134 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   );
 });
 
-void test("a request naming a former address stops for review; a current, undone or unknown one doesn't", async () => {
-  await plantEmailChange("norequest", "nr-1@example.invalid", "nr-2@example.invalid", "done");
-  await plantEmailChange("norequest", "nr-2@example.invalid", "nr-3@example.invalid", "undone");
-  const refuse = async (address: string) =>
-    refuseFormerAddresses(db, columns, [await suppressionHmac(address, key)]);
-  await assert.rejects(refuse("nr-1@example.invalid"), { code: "NATIVE_REQUEST_FORMER_ADDRESS" });
-  await refuse("nr-2@example.invalid");
-  await refuse("nr-3@example.invalid");
-  await refuse("stranger@example.invalid");
-  // Before the DDL is applied the table is absent, and nothing reads it.
-  await refuseFormerAddresses(
+const october = (day: number) => `2026-10-0${day} 00:00:00.000`;
+/** Runs the former-owner check for one request. `owner` has the address now. */
+async function checkOwner(
+  address: string,
+  input: { at?: string; owner?: string; userId?: string; tables?: Column[] } = {},
+) {
+  const hmac = await suppressionHmac(address, key);
+  await refuseWrongAccount(
     db,
-    columns.filter((column) => column.table !== "egghead_MemberEmailChange"),
-    [await suppressionHmac("nr-1@example.invalid", key)],
+    input.tables ?? columns,
+    [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId }],
+    new Map(input.owner ? [[input.owner, { hmac }]] : []),
   );
-  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'norequest'");
+}
+const FORMER = { code: "NATIVE_REQUEST_FORMER_ADDRESS" };
+const MISMATCH = { code: "NATIVE_REQUEST_ACCOUNT_MISMATCH" };
+
+void test("a request naming an address a member has left stops for review, whatever the change's progress", async () => {
+  // a -> b -> c, both finished; d -> e waits on Stripe; two others are undone.
+  await plantEmailChange("moved", "a@example.invalid", "b@example.invalid", "done");
+  await plantEmailChange("moved", "b@example.invalid", "c@example.invalid", "done");
+  await plantEmailChange("half", "d@example.invalid", "e@example.invalid", "stripe_pending");
+  await plantEmailChange("undoing", "f@example.invalid", "g@example.invalid", "undo_pending");
+  await plantEmailChange("back", "h@example.invalid", "i@example.invalid", "undone");
+  await sequence(["a", "b", "d"], async (name) => {
+    await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
+  });
+  // Current, going back, already back, and never seen.
+  await sequence(["c", "e", "f", "g", "h", "i", "stranger"], (name) =>
+    checkOwner(`${name}@example.invalid`),
+  );
+  // Before the DDL is applied the table is absent, and nothing reads it.
+  await checkOwner("a@example.invalid", {
+    tables: columns.filter((column) => column.table !== "egghead_MemberEmailChange"),
+  });
+  await db.execute(
+    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back')",
+  );
+});
+
+void test("a request made before its address changed hands never erases the new owner", async () => {
+  const moved = "2026-11-10 12:00:00.500";
+  await plantEmailChange("first", "passed@example.invalid", "f-1@example.invalid", "done", moved);
+  const check = (at: string) => checkOwner("passed@example.invalid", { at, owner: "second" });
+  // The first owner's requests, then the new owner's.
+  await assert.rejects(check("2026-11-01"), FORMER);
+  await assert.rejects(check("2026-11-10T12:00:00.499Z"), FORMER);
+  await check("2026-11-10T12:00:00.500Z");
+  await check("2026-11-20");
+  // Undone: the first owner never really left it.
+  await db.execute("UPDATE egghead_MemberEmailChange SET state = 'undone' WHERE userId = 'first'");
+  await check("2026-11-01");
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
+});
+
+void test("a request filed by account needs that account to have the address now", async () => {
+  await plantEmailChange("first", "x@example.invalid", "y@example.invalid", "done");
+  await plantEmailChange("first", "y@example.invalid", "x@example.invalid", "done");
+  // Back on an address it once left: only the account id can say who is meant.
+  const early = "2026-10-01";
+  await assert.rejects(checkOwner("x@example.invalid", { at: early, owner: "first" }), FORMER);
+  await checkOwner("x@example.invalid", { at: early, owner: "first", userId: "first" });
+  // Out of date: someone else has the address, or the account is gone.
+  const stale = { userId: "first" };
+  await assert.rejects(checkOwner("y@example.invalid", { ...stale, owner: "second" }), MISMATCH);
+  await assert.rejects(checkOwner("y@example.invalid", stale), MISMATCH);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
+});
+
+void test("the runbook's former-address query names every past owner, each with only their current hash", async () => {
+  const runbook = await readFile(
+    new URL("../docs/runbooks/erasure-cb-pass.md", import.meta.url),
+    "utf8",
+  );
+  const query = /```sql\n(SELECT latest\.userId[^`]*)```/.exec(runbook)?.[1];
+  assert.ok(query);
+  const placeholder = "<suppression HMAC of the address in the request>";
+  assert.equal(query.split(placeholder).length, 2);
+  const owners = async (address: string) => {
+    const hash = await suppressionHmac(address, key);
+    const [rows] = await db.query(query.replace(placeholder, hash));
+    return z.array(z.object({ userId: z.string(), newHmac: z.string() })).parse(rows);
+  };
+  const now = (userId: string, address: string) =>
+    suppressionHmac(address, key).then((newHmac) => ({ userId, newHmac }));
+  // `first` moved off the shared address, then moved again. `second` had it
+  // next and moved off it later; their newest change was undone.
+  await plantEmailChange(
+    "first",
+    "shared@example.invalid",
+    "f-1@example.invalid",
+    "done",
+    october(1),
+  );
+  await plantEmailChange("first", "f-1@example.invalid", "f-2@example.invalid", "done", october(4));
+  await plantEmailChange(
+    "second",
+    "shared@example.invalid",
+    "s-1@example.invalid",
+    "done",
+    october(3),
+  );
+  await plantEmailChange(
+    "second",
+    "s-1@example.invalid",
+    "s-2@example.invalid",
+    "undone",
+    october(5),
+  );
+  // Undone: this member never left the shared address.
+  await plantEmailChange(
+    "third",
+    "shared@example.invalid",
+    "t-1@example.invalid",
+    "undone",
+    october(6),
+  );
+  assert.deepEqual(await owners("shared@example.invalid"), [
+    await now("second", "s-1@example.invalid"),
+    await now("first", "f-2@example.invalid"),
+  ]);
+  assert.deepEqual(await owners("f-1@example.invalid"), [
+    await now("first", "f-2@example.invalid"),
+  ]);
+  assert.deepEqual(await owners("stranger@example.invalid"), []);
+  await db.execute(
+    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('first', 'second', 'third')",
+  );
 });
 
 void test("the change table joins to users whatever the database's default collation", async () => {
