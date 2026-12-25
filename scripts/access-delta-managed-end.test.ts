@@ -274,6 +274,8 @@ void describe("managed team grants end after the paid-to day", () => {
       const result = run([team(day(12), "cancelled")], before);
       assert.deepEqual(kinds(result), ["entitlement_update"]);
       assert.deepEqual(ended(result), [[TEAM, midnight(13)]]);
+      assert.equal(listed(result)[0]?.[1], "cancelled", "not shown as a team that pays");
+      assert.equal(receipt(result).changes.byClass[MANAGED_TEAM_NOT_PAID], 1);
       assert.equal(hasPro(result.after, NOW), true);
       assert.equal(hasPro(result.after, Date.parse(midnight(13)) - 1), true);
       assert.equal(hasPro(result.after, Date.parse(midnight(13))), false);
@@ -460,6 +462,10 @@ void describe("managed team grants end after the paid-to day", () => {
       assert.deepEqual(result.plan.ops, []);
       assert.deepEqual(ended(result), []);
       assert.equal(result.plan.heldManagedSubscriptions.length, 1);
+      // The same while a cancelled team still has paid days left.
+      const paidDays = run([team(day(12), "cancelled")], snapshot);
+      assert.deepEqual(paidDays.plan.ops, []);
+      assert.equal(paidDays.plan.heldManagedSubscriptions.length, 1);
     }
   });
 
