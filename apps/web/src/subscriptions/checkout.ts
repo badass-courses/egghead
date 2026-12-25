@@ -119,28 +119,13 @@ async function reserveSubscriptionCheckout(
   if (first.kind !== "expire") return first;
 
   try {
-    const expireLive = async () => {
-      const previous = await payments.stripe.checkout.sessions.retrieve(first.sessionId);
-      const customerId =
-        typeof previous.customer === "string" ? previous.customer : previous.customer?.id;
-      if (
-        !customerId ||
-        previous.metadata?.["userId"] !== userId ||
-        previous.metadata["organizationId"] !== organizationId ||
-        previous.metadata["egghead_checkout_id"] !== first.attempt
-      )
-        throw new FixedMessageError("Cannot verify the prior checkout");
-      return expireBuilderCheckout({
-        action: "expire",
-        userId,
-        customerId,
-        organizationId,
-        attempt: first.attempt,
-        sessionId: first.sessionId,
-      });
-    };
     const result = productionWriterRequested()
-      ? await expireLive()
+      ? await closeIndividualCheckout(payments, {
+          userId,
+          organizationId,
+          attempt: first.attempt,
+          sessionId: first.sessionId,
+        })
       : await expireStripeSubscriptionCheckoutSession(first.sessionId, payments);
     if (result !== "expired") return { kind: "pending" } as const;
   } catch (error) {
@@ -155,6 +140,37 @@ async function reserveSubscriptionCheckout(
 
   const next = await decide(first.sessionId);
   return next.kind === "expire" ? ({ kind: "pending" } as const) : next;
+}
+
+/**
+ * Close one of this buyer's individual checkout sessions through builder, after
+ * checking in Stripe that it is this reservation's. Returns the status builder
+ * read back: `expired`, or `complete` when it was already paid. Builder refuses
+ * (throws) an open session that already has a payment or a subscription.
+ */
+export async function closeIndividualCheckout(
+  payments: StripePaymentAdapter,
+  owner: { userId: string; organizationId: string; attempt: string; sessionId: string },
+) {
+  const { userId, organizationId, attempt, sessionId } = owner;
+  const previous = await payments.stripe.checkout.sessions.retrieve(sessionId);
+  const customerId =
+    typeof previous.customer === "string" ? previous.customer : previous.customer?.id;
+  if (
+    !customerId ||
+    previous.metadata?.["userId"] !== userId ||
+    previous.metadata["organizationId"] !== organizationId ||
+    previous.metadata["egghead_checkout_id"] !== attempt
+  )
+    throw new FixedMessageError("Cannot verify the prior checkout");
+  return expireBuilderCheckout({
+    action: "expire",
+    userId,
+    customerId,
+    organizationId,
+    attempt,
+    sessionId,
+  });
 }
 
 /** Drop a sessionless reservation after a refusal, so the next attempt is not "pending". */

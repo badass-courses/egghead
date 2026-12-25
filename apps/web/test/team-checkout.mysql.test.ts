@@ -58,14 +58,23 @@ import {
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { mysqlTable } from "../src/db/mysql-table";
 import { getMembershipServices } from "../src/subscriptions/catalog";
-import { membershipCheckoutCustomer } from "../src/subscriptions/checkout";
+import {
+  createMembershipCheckout,
+  membershipCheckoutCustomer,
+} from "../src/subscriptions/checkout";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import { handleMembershipWebhook } from "../src/subscriptions/membership-webhook";
 import { ensurePersonalOrganization } from "../src/subscriptions/personal-organization";
 import { createSubscriptionStore } from "../src/subscriptions/store";
 import { normalizeStripeBillingSnapshot } from "../src/subscriptions/stripe-billing";
 import { getOwnedTeamSubscription } from "../src/subscriptions/team";
-import { paymentKeys } from "../src/subscriptions/team-attempt";
+import { paymentKeys, paymentMirror } from "../src/subscriptions/team-attempt";
+import { checkoutSupportReference } from "../src/subscriptions/alerts";
+import {
+  INDIVIDUAL_RESERVATION_CLEARED,
+  INDIVIDUAL_RESERVATION_KEPT,
+  settleIndividualReservation,
+} from "../src/subscriptions/individual-settle";
 import {
   advancePaymentAttempt,
   personalOrgId,
@@ -73,7 +82,11 @@ import {
   releaseUnpinnedAttempt,
   reservePaymentAttempt,
 } from "../src/subscriptions/team-attempt-store";
-import { openTeamCheckout, TEAM_ATTEMPT_RELEASED } from "../src/subscriptions/team-checkout";
+import {
+  openTeamCheckout,
+  TEAM_ATTEMPT_KEPT,
+  TEAM_ATTEMPT_RELEASED,
+} from "../src/subscriptions/team-checkout";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
@@ -150,6 +163,51 @@ afterEach(() => {
 });
 
 type Order = ReturnType<typeof paidTeam>;
+type Individual = {
+  id: string;
+  token: string;
+  userId: string;
+  organizationId: string;
+  customerId: string;
+  status: "open" | "expired" | "complete";
+  plan?: string;
+  invoice?: string;
+  listed?: boolean;
+  listMore?: boolean;
+  listFails?: boolean;
+  payBeforeClose?: boolean;
+  onRead?: () => Promise<unknown>;
+  /** An individual create Stripe is still making: its reply waits for this. */
+  onCreate?: () => Promise<unknown>;
+  closes: number;
+};
+/** The session checkout.ts makes for a signed-in individual order, as Stripe returns it. */
+function oldSession(old: Individual, plan: { id: string } | null) {
+  return {
+    id: old.id,
+    object: "checkout.session",
+    livemode: true,
+    mode: "subscription",
+    status: old.status,
+    payment_status: old.status === "complete" ? "paid" : "unpaid",
+    payment_intent: null,
+    customer: old.customerId,
+    client_reference_id: old.userId,
+    subscription: plan ? plan.id : null,
+    url: old.status === "open" ? "https://checkout.stripe.com/c/pay/individual" : null,
+    metadata: {
+      site: "egghead.io",
+      egghead_owner: "cb",
+      egghead_checkout: "membership-v1",
+      egghead_checkout_id: old.token,
+      productId: PRO_PRODUCT,
+      priceId: PRO_PRODUCT + "-annual",
+      userId: old.userId,
+      organizationId: old.organizationId,
+      bulk: "false",
+    },
+  };
+}
 function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   const { session, customer, line, subscription, invoice } = order;
   const price = line.price;
@@ -161,6 +219,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   // What a tried card leaves behind: the session names its subscription.
   let tried: { subscription: string; invoices: string[] } | null = null;
   const elsewhere: Array<Record<string, unknown>> = [];
+  // An old individual checkout on the same customer, for the settle step.
+  let individual: Individual | null = null;
   // The customer as Stripe now holds it: a create stamps its own metadata.
   let made: Omit<typeof customer, "metadata"> & { metadata: Record<string, string> } = customer;
   const triedPlan = () => ({ ...subscription, status: tried?.subscription });
@@ -224,9 +284,78 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         return Response.json(made);
       }
       if (path === "/v1/customers/" + customer.id) return Response.json(made);
+      const old = individual;
+      if (old) {
+        const late = old.onCreate;
+        if (late && path === "/v1/checkout/sessions" && request.method === "POST") {
+          delete old.onCreate;
+          old.token = form.get("metadata[egghead_checkout_id]") ?? "";
+          old.status = "open";
+          await late();
+          return Response.json({
+            ...oldSession(old, null),
+            amount_total: proSeatCents("annual", 1),
+            currency: "usd",
+            expires_at: Math.floor(Date.now() / 1000) + 86_400,
+          });
+        }
+        const oldLookup = "/v1/checkout/sessions/" + old.id;
+        const oldPlan = old.plan
+          ? {
+              ...subscription,
+              id: old.id + "Plan",
+              status: old.plan,
+              latest_invoice: old.id + "Inv",
+            }
+          : null;
+        if (path === "/v1/checkout/sessions" && request.method === "GET") {
+          expect(url.searchParams.get("customer")).toBe(customer.id);
+          if (old.listFails)
+            return Response.json(
+              { error: { type: "invalid_request_error", message: "restricted" } },
+              { status: 403 },
+            );
+          return Response.json({
+            object: "list",
+            data: old.listed ? [oldSession(old, oldPlan)] : [],
+            has_more: Boolean(old.listMore),
+          });
+        }
+        if (path === oldLookup && request.method === "GET") {
+          // The builder's own read, just before it closes the session.
+          if (wantsExpand("line_items") && old.payBeforeClose) {
+            old.status = "complete";
+            old.plan = "active";
+          }
+          await old.onRead?.();
+          return Response.json({
+            ...oldSession(old, oldPlan),
+            ...(wantsExpand("line_items")
+              ? { line_items: { object: "list", has_more: false, data: [{ quantity: 1, price }] } }
+              : {}),
+          });
+        }
+        if (path === oldLookup + "/expire") {
+          expect(request.headers.get("idempotency-key")).toBe("egghead-expire-" + old.token);
+          // Stripe replays a repeated close under the same key.
+          if (old.status !== "expired") {
+            expect(old.status).toBe("open");
+            old.status = "expired";
+            old.closes += 1;
+          }
+          return Response.json(oldSession(old, oldPlan));
+        }
+        if (oldPlan && path === "/v1/subscriptions/" + oldPlan.id) return Response.json(oldPlan);
+        if (oldPlan && path === "/v1/invoices/" + old.id + "Inv")
+          return Response.json({ ...invoice, id: old.id + "Inv", status: old.invoice ?? "paid" });
+      }
       if (path === "/v1/subscriptions")
         return Response.json({
-          data: [...(tried ? [triedPlan()] : []), ...elsewhere],
+          data: [
+            ...(tried ? [triedPlan()] : []),
+            ...elsewhere,
+            ...(old?.plan ? [{ ...subscription, id: old.id + "Plan", status: old.plan }] : []),
+          ],
           has_more: false,
         });
       if (path === "/v1/subscriptions/" + subscription.id && tried)
@@ -310,6 +439,11 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     subscribeElsewhere: (state: string) => {
       elsewhere.push({ ...subscription, id: subscription.id + "Other", status: state });
     },
+    /** An old individual checkout, as the settle step will find it in Stripe. */
+    holdIndividual: (model: Individual) => {
+      individual = model;
+    },
+    individual: () => individual,
     /** Stripe expires that unfinished plan. A canceled plan still counts as other billing. */
     endElsewhere: () => {
       for (const plan of elsewhere) plan["status"] = "incomplete_expired";
@@ -394,8 +528,18 @@ async function start(
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
       ["mc-" + id, userId, customerId],
     );
-  const { stripe, calls, sessionExpands, pay, decline, lapse, subscribeElsewhere, endElsewhere } =
-    transport(order, paymentKeys(attempt));
+  const {
+    stripe,
+    calls,
+    sessionExpands,
+    pay,
+    decline,
+    lapse,
+    subscribeElsewhere,
+    endElsewhere,
+    holdIndividual,
+    individual,
+  } = transport(order, paymentKeys(attempt));
   const paymentsAdapter = new MembershipStripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: key,
@@ -603,6 +747,81 @@ async function start(
       [identityHmac],
     );
   }
+  /**
+   * An individual checkout this buyer started before, as checkout.ts leaves it:
+   * the reservation on the personal organization, and the session in Stripe.
+   * `recorded` has the session id saved, `lost` lost the create's reply, and
+   * `none` never reached Stripe. `age` is seconds since it was reserved.
+   */
+  async function leaveIndividual(
+    model: {
+      session?: "recorded" | "lost" | "none";
+      age?: number;
+      legacy?: boolean;
+    } & Partial<Omit<Individual, "id" | "token" | "userId" | "organizationId" | "customerId">> = {},
+  ) {
+    const { session = "recorded", age = 3600, legacy = false, ...stripeSide } = model;
+    const token = randomUUID();
+    const sessionId = "cs_live_indiv" + id;
+    const at = Math.floor(Date.now() / 1000) - age;
+    const reservation = {
+      country: "US",
+      pendingUntil: at + 120,
+      productId: PRO_PRODUCT,
+      priceId: PRO_PRODUCT + "-annual",
+      quantity: 1,
+      token,
+      ...(legacy ? {} : { version: 2 }),
+      ...(session === "recorded" ? { sessionId, sessionExpiresAt: at + 1800 } : {}),
+    };
+    await pool.query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.stripeSubscriptionCheckout', CAST(? AS JSON)) WHERE id = ?",
+      [JSON.stringify(reservation), personalOrgId(userId)],
+    );
+    holdIndividual({
+      id: sessionId,
+      token,
+      userId,
+      organizationId: personalOrgId(userId),
+      customerId: order.customer.id,
+      status: "expired",
+      listed: session !== "none",
+      closes: 0,
+      ...stripeSide,
+    });
+    return { token, sessionId, reservation };
+  }
+  /** The same signed-in buyer starts an individual checkout. */
+  async function buyIndividual() {
+    await pool.query(
+      "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
+      ["rails-" + id, userId],
+    );
+    return createMembershipCheckout({
+      user: { id: userId, email },
+      offer: "individual",
+      productId: PRO_PRODUCT,
+      priceId: PRO_PRODUCT + "-" + interval,
+      quantity: 1,
+      quotedCents: String(proSeatCents(interval, 1)),
+      requestOrigin: MEMBERSHIP_ORIGIN,
+      country: "US",
+    });
+  }
+  /** The next individual create is still in Stripe, unlisted, until `meanwhile` ends. */
+  function inFlightIndividual(meanwhile: () => Promise<unknown>) {
+    holdIndividual({
+      id: "cs_live_indiv" + id,
+      token: "",
+      userId,
+      organizationId: personalOrgId(userId),
+      customerId: order.customer.id,
+      status: "expired",
+      listed: false,
+      closes: 0,
+      onCreate: meanwhile,
+    });
+  }
   /** The buyer has no saved customer for this merchant account. */
   async function forgetCustomer() {
     await pool.query(
@@ -648,6 +867,11 @@ async function start(
   const closes = () => calls.filter((call) => call.endsWith("/expire")).length;
   return {
     click,
+    buyIndividual,
+    inFlightIndividual,
+    quoteFor,
+    leaveIndividual,
+    individual,
     signUp,
     reserve,
     breakBuilderCatalogue,
@@ -1169,14 +1393,14 @@ for (const [guest, customer] of [
       // The other tab pinned first: nothing is released.
       const { checkout, attempt } = await ready();
       expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toEqual(expect.any(Number));
-      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(false);
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe("pinned");
       expect((await checkout.intentRow())?.state).toBe("pay_opening");
       if (!guest) expect(await checkout.marker()).not.toBeNull();
     }
     {
       // The release came first: the other tab cannot pin, so it cannot reach Stripe.
       const { checkout, attempt } = await ready();
-      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe(true);
+      expect(await releaseUnpinnedAttempt(checkout.db, attempt)).toBe("released");
       expect(await pinTeamExpiry(checkout.db, attempt, undefined)).toBeNull();
       expect((await checkout.intentRow())?.state).toBe("pay_expired");
     }
@@ -1187,12 +1411,148 @@ for (const [guest, customer] of [
         releaseUnpinnedAttempt(checkout.db, attempt),
         pinTeamExpiry(checkout.db, attempt, undefined),
       ]);
-      expect(released).toBe(pinned === null);
-      expect((await checkout.intentRow())?.state).toBe(released ? "pay_expired" : "pay_opening");
-      if (!guest) expect((await checkout.marker()) === null).toBe(released);
+      expect(released).toBe(pinned === null ? "released" : "pinned");
+      const won = released === "released";
+      expect((await checkout.intentRow())?.state).toBe(won ? "pay_expired" : "pay_opening");
+      if (!guest) expect((await checkout.marker()) === null).toBe(won);
     }
   });
 }
+/** A gate one tab holds until another reaches a point. */
+function gate() {
+  const state: { resolve?: () => void } = {};
+  const passed = new Promise<void>((resolve) => {
+    state.resolve = resolve;
+  });
+  return { passed, open: () => state.resolve?.() };
+}
+it("a signed-in buyer's refused tab releases first, and the other tab on the same order makes no session", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const order = {
+    buyer: { user: { id: checkout.userId, email: checkout.email } },
+    quote: checkout.quoteFor(7),
+    requestOrigin: MEMBERSHIP_ORIGIN,
+  };
+  // Tab A creates the attempt and is refused, but only once tab B has reserved
+  // (recovering the same attempt). Tab B waits until tab A has released it.
+  const bReserved = gate();
+  const aReleased = gate();
+  let reads = 0;
+  fixture.route.mockImplementation(async () => {
+    reads += 1;
+    if (reads === 1) {
+      await bReserved.passed;
+      return { kind: "rails" };
+    }
+    bReserved.open();
+    await aReleased.passed;
+    return { kind: "existing_cb_account" };
+  });
+  const tabA = openTeamCheckout(order).finally(aReleased.open);
+  // Let tab A reserve before tab B arrives.
+  await vi.waitFor(() => expect(reads).toBe(1));
+  const tabB = openTeamCheckout(order);
+  expect(await tabA).toBe(support);
+  // Tab B got past every web check, then could not pin: the builder was never asked.
+  await expect(tabB).rejects.toThrow("Membership payments are unavailable");
+  expect(reads).toBe(2);
+  expect(checkout.creates()).toBe(1);
+  expect(await checkout.intentRow()).toMatchObject({
+    state: "pay_expired",
+    sessionId: null,
+    sessionExpiresAt: null,
+  });
+  expect(await checkout.marker()).toBeNull();
+});
+it("a refused signed-in buyer whose mirror changed keeps the attempt and says why", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const stranger = paymentMirror(randomUUID());
+  fixture.route.mockImplementation(async () => {
+    // After reserving, something else replaces this attempt's mirror.
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout', CAST(? AS JSON)) WHERE id = ?",
+      [JSON.stringify(stranger), personalOrgId(checkout.userId)],
+    );
+    return { kind: "rails" };
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(
+      await openTeamCheckout({
+        buyer: { user: { id: checkout.userId, email: checkout.email } },
+        quote: checkout.quoteFor(7),
+        requestOrigin: MEMBERSHIP_ORIGIN,
+      }),
+    ).toBe(support);
+    expect(warn).toHaveBeenCalledWith(TEAM_ATTEMPT_KEPT, {
+      reason: "identity",
+      kept: "mirror-mismatch",
+    });
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, expect.anything());
+    const logged = JSON.stringify(warn.mock.calls);
+    for (const secret of [checkout.email, checkout.userId, checkout.identityHmac])
+      expect(logged.includes(secret)).toBe(false);
+  } finally {
+    warn.mockRestore();
+  }
+  expect((await checkout.intentRow())?.state).toBe("pay_opening");
+  expect(await checkout.marker()).toEqual(stranger);
+});
+it("two refused tabs on one order release it once, and the second stays quiet", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const order = {
+    buyer: { user: { id: checkout.userId, email: checkout.email } },
+    quote: checkout.quoteFor(7),
+    requestOrigin: MEMBERSHIP_ORIGIN,
+  };
+  // Both tabs reserve the same attempt before either is refused.
+  const bothRead = gate();
+  let reads = 0;
+  fixture.route.mockImplementation(async () => {
+    reads += 1;
+    if (reads === 2) bothRead.open();
+    await bothRead.passed;
+    return { kind: "rails" };
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const tabA = openTeamCheckout(order);
+    await vi.waitFor(() => expect(reads).toBe(1));
+    const tabB = openTeamCheckout(order);
+    expect(await Promise.all([tabA, tabB])).toEqual([support, support]);
+    expect(warn.mock.calls.filter(([line]) => line === TEAM_ATTEMPT_RELEASED)).toHaveLength(1);
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_KEPT, expect.anything());
+  } finally {
+    warn.mockRestore();
+  }
+  expect(checkout.creates()).toBe(1);
+  expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  expect(await checkout.marker()).toBeNull();
+});
+it("a release after the pin stays quiet", async () => {
+  const checkout = await start("annual", 5, false, "saved");
+  expect(await checkout.click(6)).toBe(
+    teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+  );
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // Pinned, then the create fails: the release declines as `pinned`, silently.
+    await expect(checkout.click(6)).rejects.toThrow();
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_KEPT, expect.anything());
+    expect(warn).not.toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, expect.anything());
+  } finally {
+    warn.mockRestore();
+  }
+});
 it("a signed-in buyer whose click finds no saved customer gets one, then a checkout", async () => {
   const checkout = await start("annual", 5, false, "new");
   expect(await checkout.click(6)).toBe(
@@ -1228,6 +1588,266 @@ it("a customer saved under another merchant account is ignored, and the right on
     { merchantAccountId: "other-account", identifier: "cus_otherAccount", status: 1 },
   ]);
 });
+/** The team order got as far as Stripe. */
+const through = async (checkout: Checkout) => {
+  await expect(checkout.click(7)).rejects.toThrow();
+  expect(checkout.creates()).toBe(2);
+  expect(await checkout.marker()).toMatchObject({ paymentVersion: 1 });
+};
+// A signed-in buyer's old individual checkout is settled from Stripe before a
+// team purchase. Each case first closes the buyer's team order, so the next
+// click is a new team attempt meeting only the individual reservation.
+for (const customer of ["saved", "new"] as const) {
+  const buyer = customer === "new" ? "signed-in buyer with a new customer" : "signed-in buyer";
+  const ready = async () => {
+    const checkout = await start("annual", 5, false, customer);
+    expect(await checkout.click(6)).toBe(
+      teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
+    );
+    return checkout;
+  };
+  /** Support before anything was reserved, with the individual reservation kept. */
+  /** Kept, with support sent the reason and a reference that names no one. */
+  const kept = async (
+    checkout: Checkout,
+    token: string,
+    log?: { reason: string; sessionId?: string; error?: boolean },
+  ) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await checkout.click(7)).toBe(support);
+      if (log) {
+        const reference = log.sessionId
+          ? { reference: checkoutSupportReference(log.sessionId) }
+          : {
+              reservationFingerprint: createHash("sha256").update(token).digest("hex").slice(0, 12),
+            };
+        expect(warn).toHaveBeenCalledWith(INDIVIDUAL_RESERVATION_KEPT, {
+          reason: log.reason,
+          ...reference,
+          ...(log.error ? { error: expect.any(Object) } : {}),
+        });
+        const logged = JSON.stringify(warn.mock.calls);
+        for (const secret of [checkout.email, checkout.userId, token, log.sessionId ?? token])
+          expect(logged.includes(secret)).toBe(false);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.creates()).toBe(1);
+    expect(await checkout.marker()).toMatchObject({ token });
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  };
+
+  it(`a ${buyer} whose individual checkout expired unpaid gets the team`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({ status: "expired" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await through(checkout);
+      expect(warn).toHaveBeenCalledWith(INDIVIDUAL_RESERVATION_CLEARED, { outcome: "expired" });
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const secret of [checkout.email, checkout.userId, token, sessionId])
+        expect(logged.includes(secret)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.individual()?.closes).toBe(0);
+  });
+  it(`a ${buyer} whose individual checkout is still open has it closed, then gets the team`, async () => {
+    const checkout = await ready();
+    await checkout.leaveIndividual({ status: "open" });
+    await through(checkout);
+    expect(checkout.individual()).toMatchObject({ status: "expired", closes: 1 });
+  });
+  it(`a ${buyer} who paid for an individual plan that has ended is cleared, then stopped at other billing with nothing stuck`, async () => {
+    const checkout = await ready();
+    await checkout.leaveIndividual({ status: "complete", plan: "canceled", invoice: "paid" });
+    // A past member buying a team goes to support by design; Yolk sets them up.
+    expect(await checkout.click(7)).toBe(support);
+    expect(checkout.creates()).toBe(1);
+    expect(await checkout.marker()).toBeNull();
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose individual plan is still running keeps the reservation`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "complete",
+      plan: "active",
+    });
+    await kept(checkout, token, { reason: "plan-running", sessionId });
+  });
+  it(`a ${buyer} whose expired individual checkout can still be paid waits, then gets the team once Stripe voids it`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "expired",
+      plan: "incomplete",
+      invoice: "open",
+    });
+    await kept(checkout, token, { reason: "unpaid-invoice", sessionId });
+    const old = checkout.individual();
+    assert.ok(old);
+    old.plan = "incomplete_expired";
+    old.invoice = "void";
+    await through(checkout);
+  });
+  it(`a ${buyer} whose ended individual plan left an uncollectible invoice keeps the reservation`, async () => {
+    const checkout = await ready();
+    // Stripe can still collect an uncollectible invoice.
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "expired",
+      plan: "canceled",
+      invoice: "uncollectible",
+    });
+    await kept(checkout, token, { reason: "unpaid-invoice", sessionId });
+  });
+  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation`, async () => {
+    const checkout = await ready();
+    // A declined card leaves an incomplete subscription on the open session, and
+    // builder's individual close refuses any session with a subscription.
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "open",
+      plan: "incomplete",
+      invoice: "open",
+    });
+    await kept(checkout, token, { reason: "close-error", sessionId, error: true });
+    expect(checkout.individual()?.closes).toBe(0);
+  });
+  it(`a ${buyer} whose individual create returns after a team click cleared it gets no link`, async () => {
+    const checkout = await ready();
+    let teamClick: unknown;
+    checkout.inFlightIndividual(async () => {
+      // Stripe is still making the session past its two minutes and does not list
+      // it yet, so the team click finds no session and clears the reservation.
+      await getEggheadMysqlPool().query(
+        "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout.pendingUntil', ?) WHERE id = ?",
+        [Math.floor(Date.now() / 1000) - 1, personalOrgId(checkout.userId)],
+      );
+      teamClick = await checkout.click(7).catch((error: unknown) => error);
+    });
+    // The late reply cannot be stored, so the buyer never gets its link.
+    await expect(checkout.buyIndividual()).rejects.toThrow(
+      "Subscription checkout reservation changed before the session was stored.",
+    );
+    // The team click got past the settle step to its own create.
+    expect(teamClick).toBeInstanceOf(Error);
+    expect(await checkout.marker()).toMatchObject({ paymentVersion: 1 });
+  });
+  it(`a ${buyer} whose individual checkout is a moment old is asked to try again`, async () => {
+    const checkout = await ready();
+    const { token } = await checkout.leaveIndividual({ session: "none", age: 30 });
+    expect(await checkout.click(7)).toBe(
+      teamPricing({ interval: "annual", quantity: 7 }) + "&error=checkout-pending",
+    );
+    expect(await checkout.marker()).toMatchObject({ token });
+    expect(checkout.creates()).toBe(1);
+  });
+  it(`a ${buyer} whose individual checkout never reached Stripe gets the team`, async () => {
+    const checkout = await ready();
+    await checkout.leaveIndividual({ session: "none" });
+    await through(checkout);
+  });
+  it(`a ${buyer} whose individual checkout lost Stripe's reply is settled from the session Stripe made`, async () => {
+    const checkout = await ready();
+    await checkout.leaveIndividual({ session: "lost", status: "open" });
+    await through(checkout);
+    expect(checkout.individual()?.closes).toBe(1);
+  });
+  it(`a ${buyer} whose lost individual session was paid keeps the reservation`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({
+      session: "lost",
+      status: "complete",
+      plan: "active",
+    });
+    await kept(checkout, token, { reason: "plan-running", sessionId });
+  });
+  it.each([
+    ["more sessions than one page", { listMore: true }, "unreadable-history", false],
+    ["no permission to list sessions", { listFails: true }, "stripe-error", true],
+  ] as const)(
+    `a ${buyer} whose session list shows %s keeps the reservation`,
+    async (_, failure, reason, error) => {
+      const checkout = await ready();
+      const { token } = await checkout.leaveIndividual({ session: "lost", ...failure });
+      await kept(checkout, token, { reason, error });
+    },
+  );
+  it(`a ${buyer} whose saved-customer read fails is kept as a database error, not a Stripe one`, async () => {
+    const checkout = await ready();
+    const { token } = await checkout.leaveIndividual({ session: "lost", status: "expired" });
+    const services = fixture.services();
+    assert.ok(services);
+    fixture.services.mockReturnValue({
+      ...services,
+      adapter: {
+        ...services.adapter,
+        getMerchantProductForProductId: async () => {
+          throw new Error("connection lost");
+        },
+      },
+    });
+    await kept(checkout, token, { reason: "database-error", error: true });
+  });
+  it(`a ${buyer} whose individual checkout is paid just before the close keeps the reservation`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "open",
+      payBeforeClose: true,
+    });
+    await kept(checkout, token, { reason: "plan-running", sessionId });
+    expect(checkout.individual()?.closes).toBe(0);
+  });
+  it(`a ${buyer} whose individual reservation is replaced mid-way keeps the newer one`, async () => {
+    const checkout = await ready();
+    const newer = randomUUID();
+    await checkout.leaveIndividual({ status: "expired" });
+    const old = checkout.individual();
+    assert.ok(old);
+    old.onRead = () =>
+      getEggheadMysqlPool().query(
+        "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout.token', ?) WHERE id = ?",
+        [newer, personalOrgId(checkout.userId)],
+      );
+    await kept(checkout, newer);
+  });
+  it(`a ${buyer} whose individual session belongs to another reservation keeps it`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({ status: "expired" });
+    const old = checkout.individual();
+    assert.ok(old);
+    old.token = randomUUID();
+    await kept(checkout, token, { reason: "not-this-reservation", sessionId });
+  });
+  it(`a ${buyer} with an older or unrecognised reservation goes to support as before`, async () => {
+    const checkout = await ready();
+    const { token } = await checkout.leaveIndividual({ legacy: true });
+    await kept(checkout, token);
+    expect(checkout.calls.some((call) => call.includes("cs_live_indiv"))).toBe(false);
+    // Another attempt's team mirror is left alone too.
+    const mirror = paymentMirror(randomUUID());
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout', CAST(? AS JSON)) WHERE id = ?",
+      [JSON.stringify(mirror), personalOrgId(checkout.userId)],
+    );
+    expect(await checkout.click(7)).toBe(support);
+    expect(await checkout.marker()).toEqual(mirror);
+  });
+  it(`two requests from a ${buyer} settle the same individual checkout once`, async () => {
+    const checkout = await ready();
+    await checkout.leaveIndividual({ status: "open" });
+    const services = getMembershipServices();
+    assert.ok(services);
+    const owner = { userId: checkout.userId, organizationId: personalOrgId(checkout.userId) };
+    const results = await Promise.all([
+      settleIndividualReservation(services, owner),
+      settleIndividualReservation(services, owner),
+    ]);
+    expect(results).toEqual(["proceed", "proceed"]);
+    expect(await checkout.marker()).toBeNull();
+    expect(checkout.individual()).toMatchObject({ status: "expired", closes: 1 });
+  });
+}
 for (const state of ["unpaid", "parked", "failed"] as const) {
   it("sends no guest welcome for " + state + " checkout", async () => {
     await fulfill(await start("annual", 5, true), state);
