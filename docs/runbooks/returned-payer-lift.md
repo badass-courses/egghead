@@ -33,12 +33,16 @@ For each row, look up these Rails accounts:
 - the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
 - the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
 
+For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
+
 **It's a match if either account is deleted, or its deletion has ever started:**
 
 - Rails has replaced its address with `user_<its own id>_…`, or
 - there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
 
 One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
+
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
 
 Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another.
 
