@@ -105,13 +105,13 @@ The note is only read on the server. The profile page receives "connected", "not
 
 **Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
 
-1. Check that the request came from the member's egghead address.
+1. Write to the egghead address on file and wait for the member's reply from it. A sender's address can be forged, so the request alone is not enough.
 2. With an approved admin login, run `UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.githubDisconnectedAt') WHERE id = ?`, and check that one row changed. Remove the key: any value left there, even `null`, still counts as disconnected.
 3. Tell the member that their egghead address must be verified on GitHub. Disconnecting deleted their link and this mode never stores one, so the address is how GitHub finds them. A username in an email does not prove whose GitHub account it is, so it is not enough to restore a link.
 
-**Grants.** Beyond the email flow's grants, the auth writer needs `SELECT` and `DELETE` on `egghead_Account`, and `UPDATE` on `egghead_User.fields`. It already needs `DELETE` on `egghead_Session`. Apply and check these before deploying Disconnect, because members with a link see the button even while GitHub sign-in is off. Until then it fails and changes nothing.
+**What the auth login must be able to do.** Beyond the email flow: read and delete rows in `egghead_Account`, and update `egghead_User.fields`. It already deletes rows in `egghead_Session`. With a login that cannot do one of these, Disconnect fails, changes nothing and says so; the physical MySQL suite proves that for the link table.
 
-**Leaving this mode.** Only this mode reads the note. Before another mode offers GitHub sign-in to members, it must refuse a member with the note, by link and by address, and read the note again before it stores a session. Before rolling back to code without the note, switch GitHub sign-in off.
+**The rule for every sign-in mode.** Code that offers GitHub sign-in to members must refuse a member with the note, by link and by address, and read the note again before it stores a session. Check that before leaving this mode or going back to older code. If the code does not do it, GitHub sign-in must be off first.
 
 ## Local proof
 

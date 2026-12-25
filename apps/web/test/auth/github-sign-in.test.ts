@@ -1095,22 +1095,37 @@ describe("disconnecting GitHub", () => {
     expect([stored("member"), db.accounts.length]).toEqual([{}, 1]);
   });
   it.each([
-    ["https", "secure"],
-    ["http", "plain"],
-  ])("on %s it keeps the session Auth.js read, whatever else is sent", async (protocol, kept) => {
-    vi.stubEnv("AUTH_URL", BASE.replace("https", protocol));
-    for (const sessionToken of ["secure", "plain"])
-      db.sessions.set(sessionToken, {
-        sessionToken,
-        userId: "member",
-        expires: "2099-01-01 00:00:00.000",
-      });
+    ["AUTH_URL", "https"],
+    ["AUTH_URL", "http"],
+    ["x-forwarded-proto", "https"],
+    ["x-forwarded-proto", "http"],
+  ])("acts for the cookie Auth.js reads when %s says %s", async (source, protocol) => {
+    vi.stubEnv("AUTH_URL", source === "AUTH_URL" ? BASE.replace("https", protocol) : undefined);
+    // Opposite to AUTH_URL when both are there, because AUTH_URL decides.
+    const other = protocol === "https" ? "http" : "https";
+    headers.set("host", new URL(BASE).host);
+    headers.set("x-forwarded-proto", source === "AUTH_URL" ? other : protocol);
+    const [read, unread] = protocol === "https" ? ["secure", "plain"] : ["plain", "secure"];
+    const expires = "2099-01-01 00:00:00.000";
+    for (const [sessionToken, userId] of [
+      [read, "member"],
+      ["elsewhere", "member"],
+      [unread, "other"],
+    ])
+      db.sessions.set(String(sessionToken), { sessionToken, userId, expires });
     const sent: Jar = new Map([
       [SESSION, "secure"],
       ["authjs.session-token", "plain"],
     ]);
-    expect(await disconnect(sent)).toEqual({ status: "disconnected" });
-    expect([...db.sessions.keys()]).toEqual([kept]);
+    try {
+      expect(await disconnect(sent)).toEqual({ status: "disconnected" });
+    } finally {
+      headers.delete("host");
+      headers.delete("x-forwarded-proto");
+    }
+    expect([...db.sessions.keys()]).toEqual([read, unread]);
+    expect(stored("member")).toHaveProperty("githubDisconnectedAt");
+    expect(stored("other")).toEqual({});
   });
   it("needs a signed-in member, and never acts for another", async () => {
     seedLink("member");

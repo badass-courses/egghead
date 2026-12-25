@@ -65,8 +65,7 @@ function MemberGithubNote({
 
 const FAILED = "GitHub could not be disconnected. Try again.";
 const PROBLEMS: Partial<Record<GithubDisconnectActionResult["status"], string>> = {
-  "last-sign-in-method":
-    "GitHub is your only way to sign in right now, so you can’t disconnect it yet.",
+  "last-sign-in-method": "You can’t disconnect GitHub while email sign-in is unavailable.",
   unauthorized: "Your session expired. Sign in again before changing connected accounts.",
 };
 
