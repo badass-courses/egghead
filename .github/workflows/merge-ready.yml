@@ -43,6 +43,8 @@ jobs:
           # * stops at a slash and ** doesn't, as in GitHub's own path filters.
           GIT_GLOB_PATHSPECS: "1"
         run: |
+          # What was compared, for the log: main or the other base, and the pull request.
+          git rev-parse --verify HEAD^1
           git rev-parse --verify HEAD^2
           # A moved file counts at both its paths. If git fails, the tests run.
           changed() { git diff --quiet --no-renames HEAD^1 HEAD -- "$@" && echo false || echo true; }
@@ -124,7 +126,7 @@ jobs:
 
   # Without always() it would be skipped after a failure, and GitHub counts a
   # skipped check as passed.
-  merge-ready:
+  result:
     name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
     if: always()
     needs: [changes, db-tests, builder-schema, inngest-sync]
@@ -133,6 +135,7 @@ jobs:
     steps:
       - name: Every workflow this pull request needs has passed
         env:
+          BASE: ${{ github.base_ref }}
           CHANGES: ${{ needs.changes.result }}
           RESULTS: |
             db-tests ${{ needs.changes.outputs.db-tests }} ${{ needs.db-tests.result }}
@@ -154,4 +157,6 @@ jobs:
                 ;;
             esac
           done <<< "${RESULTS%$'\n'}"
+          # GitHub's == ignores case, so a branch called Main would get the name too.
+          if [ "${BASE,,}" = main ] && [ "$BASE" != main ]; then ready=false; fi
           "$ready"
