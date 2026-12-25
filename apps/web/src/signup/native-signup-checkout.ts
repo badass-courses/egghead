@@ -10,6 +10,7 @@ import type {
   SignupCheckoutOrder,
 } from "./native-signup-intent-store";
 import type { SignupRoute } from "./signup-route";
+import type { SignupQuote } from "./signup-discount";
 
 /** What the buyer picked on the click page. The quote is re-checked against
  * the live tiers before any Stripe write.
@@ -57,6 +58,18 @@ export type SignupCheckoutDeps = {
    * payment arrived (settleGuestTeamAttempt). */
   readonly settleTeam: (linkToken: unknown, now: Date) => Promise<"proceed" | "pending" | "paid">;
   readonly claim: (linkToken: unknown, now: Date) => Promise<ClaimedSignupCheckout | null>;
+  /** A discounted link issued while this guest's team attempt held the row, so
+   * its offer was never stored (quotedLinkLostOffer). Read only. */
+  readonly lostOffer: (linkToken: unknown, now: Date) => Promise<boolean>;
+  /** Spend that link once its team attempt is closed: the address for the new
+   * link, or null when another click took it (takeLinkForReissue). */
+  readonly takeForReissue: (linkToken: unknown, now: Date) => Promise<string | null>;
+  /** Issue and send the new link now, not deferred: `sent` only once it went. */
+  readonly reissue: (input: {
+    readonly emailNormalized: string;
+    readonly plan: ProInterval;
+    readonly quote: SignupQuote;
+  }) => Promise<"sent" | "refused">;
   /** Slice 1's route, read fresh at the click: an identity can change since start. */
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
   /** The neutral start again, deferred: the buyer gets the email for their route now. */
@@ -90,9 +103,17 @@ const NATIVE_ROUTES: ReadonlySet<SignupRoute["kind"]> = new Set(["cb_new", "cb_l
  * nothing new.
  */
 export async function continueSignupCheckout(
-  input: { readonly linkToken: unknown; readonly selection: SignupCheckoutSelection },
+  input: {
+    readonly linkToken: unknown;
+    readonly selection: SignupCheckoutSelection;
+    /** The posted offer checked again now (startSignupQuote): its quote,
+     * `changed`, or null with no discount posted. */
+    readonly offer?: SignupQuote | "changed" | null;
+  },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
+  // Read only: decides nothing until the offer is checked again below.
+  if (await deps.lostOffer(input.linkToken, deps.now())) return reissueLostOffer(input, deps);
   // A team checkout this buyer left open would refuse the link for good.
   const team = await deps.settleTeam(input.linkToken, deps.now());
   if (team === "pending") return { kind: "refused", reason: "checkout-pending" };
@@ -109,6 +130,41 @@ export async function continueSignupCheckout(
   const opened = await deps.open(claimed, input.selection);
   if (opened.kind === "refused") return opened;
   return { kind: "redirect", url: opened.session.url };
+}
+
+/**
+ * A discounted link sent while this guest's team checkout held the row: its
+ * offer was never stored, so its claim can never match. The page showed the
+ * current offer instead. In this order:
+ * 1. that offer must still hold exactly as shown (plan, amount, country,
+ *    coupon), or it is `offer-changed` and the team checkout is left alone;
+ * 2. the team attempt is settled as for any link: `pending` and `paid` as there;
+ * 3. one click spends the link (a second click at once gets `checkout-pending`);
+ * 4. the new link, with the offer stored, is sent now. `check_email` only once
+ *    it went; otherwise `checkout-retry`. The row is then an ordinary closed
+ *    team attempt, so a new start from pricing stores the offer and works.
+ */
+async function reissueLostOffer(
+  input: {
+    readonly linkToken: unknown;
+    readonly selection: SignupCheckoutSelection;
+    readonly offer?: SignupQuote | "changed" | null;
+  },
+  deps: SignupCheckoutDeps,
+): Promise<SignupCheckoutOutcome> {
+  const offer = input.offer;
+  const plan = input.selection.plan;
+  if (!offer || offer === "changed" || !plan || offer.interval !== plan)
+    return { kind: "refused", reason: "offer-changed" };
+  const team = await deps.settleTeam(input.linkToken, deps.now());
+  if (team === "pending") return { kind: "refused", reason: "checkout-pending" };
+  if (team === "paid") return { kind: "refused", reason: "already-paid" };
+  const emailNormalized = await deps.takeForReissue(input.linkToken, deps.now());
+  if (!emailNormalized) return { kind: "refused", reason: "checkout-pending" };
+  const sent = await deps
+    .reissue({ emailNormalized, plan, quote: offer })
+    .catch(() => "refused" as const);
+  return sent === "sent" ? { kind: "check_email" } : { kind: "refused", reason: "checkout-retry" };
 }
 
 /** One Stripe create per attempt: retries of an attempt reuse its keys. */

@@ -1,6 +1,7 @@
 // Pure tests for the native signup start (CB signup slice 2). No database,
 // network, Stripe or email provider: every dependency is a recorded fake.
 import assert from "node:assert/strict";
+import { sendSignupStartNow } from "../apps/web/src/signup/native-signup-defer";
 import { test, type TestContext } from "node:test";
 import {
   nativeSignupOffered,
@@ -547,9 +548,26 @@ function checkoutDeps(
     session: { id: "cs_test_1", url: "https://checkout.example/cs_test_1", expiresAt: new Date(0) },
   },
   team: "proceed" | "pending" | "paid" = "proceed",
+  lost: {
+    readonly taken?: string | null;
+    readonly sent?: "sent" | "refused" | "throws";
+  } | null = null,
 ) {
   const calls: string[] = [];
   const deps: SignupCheckoutDeps = {
+    lostOffer: async (token) => {
+      if (lost) calls.push(`lost:${token === LINK}`);
+      return lost !== null;
+    },
+    takeForReissue: async (token) => {
+      calls.push(`take:${token === LINK}`);
+      return lost?.taken === undefined ? EMAIL : lost.taken;
+    },
+    reissue: async (input) => {
+      calls.push(`reissue:${input.emailNormalized === EMAIL}:${input.plan}:${input.quote.key}`);
+      if (lost?.sent === "throws") throw new Error("Postmark is unavailable");
+      return lost?.sent ?? "sent";
+    },
     settleTeam: async (token) => {
       calls.push(`team:${token === LINK}`);
       return team;
@@ -581,6 +599,80 @@ void test("checkout click: a native route opens its one session and redirects to
     url: "https://checkout.example/cs_test_1",
   });
   assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+const QUOTE = { selection: "ppp", key: "a".repeat(64), interval: "monthly", total: 1375 } as const;
+const lostClick = (
+  offer: typeof QUOTE | "changed" | null = QUOTE,
+  interval: "monthly" | "annual" = "monthly",
+) => ({
+  linkToken: LINK,
+  selection: { ...SELECTION, plan: interval },
+  offer,
+});
+
+void test("checkout click: a link that lost its offer is sent a new one, checked and closed first", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {});
+  assert.deepEqual(await continueSignupCheckout(lostClick(), deps), { kind: "check_email" });
+  // Settled before the link is spent, and never claimed: its claim can't match.
+  assert.deepEqual(calls, [
+    "lost:true",
+    "team:true",
+    "take:true",
+    `reissue:true:monthly:${QUOTE.key}`,
+  ]);
+});
+
+void test("checkout click: a lost offer that no longer holds leaves the team checkout alone", async () => {
+  await mapInOrder(
+    [lostClick("changed"), lostClick(null), lostClick(QUOTE, "annual")],
+    async (click) => {
+      const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {});
+      assert.deepEqual(await continueSignupCheckout(click, deps), {
+        kind: "refused",
+        reason: "offer-changed",
+      });
+      assert.deepEqual(calls, ["lost:true"]);
+    },
+  );
+});
+
+void test("checkout click: a lost offer whose team checkout can't be settled, or was paid, sends nothing", async () => {
+  await mapInOrder(
+    [
+      ["pending", "checkout-pending"],
+      ["paid", "already-paid"],
+    ] as const,
+    async ([team, reason]) => {
+      const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, team, {});
+      assert.deepEqual(await continueSignupCheckout(lostClick(), deps), {
+        kind: "refused",
+        reason,
+      });
+      assert.deepEqual(calls, ["lost:true", "team:true"]);
+    },
+  );
+});
+
+void test("checkout click: when another click spent the lost-offer link first, this one sends nothing", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {
+    taken: null,
+  });
+  assert.deepEqual(await continueSignupCheckout(lostClick(), deps), {
+    kind: "refused",
+    reason: "checkout-pending",
+  });
+  assert.deepEqual(calls, ["lost:true", "team:true", "take:true"]);
+});
+
+void test("checkout click: a new link that wasn't sent never says check your email", async () => {
+  await mapInOrder(["refused", "throws"] as const, async (sent) => {
+    const { deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", { sent });
+    assert.deepEqual(await continueSignupCheckout(lostClick(), deps), {
+      kind: "refused",
+      reason: "checkout-retry",
+    });
+  });
 });
 
 void test("checkout click: an unusable link touches nothing else", async () => {
@@ -1942,4 +2034,68 @@ void test("M7: a start that finds its intent fulfilled since the route read mint
     moved.calls.some((call) => call.startsWith("signin")),
     false,
   );
+});
+
+const NOW_QUOTE = {
+  selection: "ppp",
+  key: "a".repeat(64),
+  interval: "annual",
+  total: 8250,
+} as const;
+const sendNow = (
+  route: SignupRoute,
+  status: string,
+  overrides: Partial<SignupStartPlanDeps> = {},
+) => {
+  const fake = fakeDeps(route, overrides);
+  const sent: string[] = [];
+  return sendSignupStartNow(
+    { emailNormalized: EMAIL, plan: "annual", quote: NOW_QUOTE, origin: ORIGIN },
+    fake.deps,
+    async (planned, to) => {
+      sent.push(`${planned.kind}:${to === EMAIL}`);
+      return { status };
+    },
+  ).then((result) => ({ result, sent, calls: fake.calls }));
+};
+
+void test("send now: a checkout link counts as sent only once delivery sent it", async () => {
+  const sent = await sendNow({ kind: "cb_new" }, "sent");
+  assert.equal(sent.result, "sent");
+  assert.deepEqual(sent.sent, ["continue_checkout:true"]);
+  // Where delivery is switched off it logs the mail instead: the same as sent.
+  assert.equal((await sendNow({ kind: "cb_new" }, "suppressed")).result, "sent");
+  // An erased address, or a read-only beta: nothing went.
+  assert.equal((await sendNow({ kind: "cb_new" }, "erased")).result, "refused");
+  assert.equal((await sendNow({ kind: "cb_new" }, "disabled")).result, "refused");
+});
+
+void test("send now: any other route sends nothing here, and the buyer starts again from pricing", async () => {
+  await mapInOrder(
+    [
+      { kind: "existing_cb_account" },
+      { kind: "rails", reason: "suppressed" },
+    ] satisfies SignupRoute[],
+    async (route) => {
+      const other = await sendNow(route, "sent");
+      assert.equal(other.result, "refused");
+      assert.deepEqual(other.sent, []);
+    },
+  );
+  // Paid meanwhile: the payment note isn't sent from a checkout click either.
+  const held = await sendNow({ kind: "cb_new" }, "sent", { hasHeldPayment: async () => true });
+  assert.equal(held.result, "refused");
+  assert.deepEqual(held.sent, []);
+});
+
+void test("send now: the new link stores the offer the click checked", async () => {
+  const quotes: unknown[] = [];
+  const stored = await sendNow({ kind: "cb_new" }, "sent", {
+    issueCheckoutLink: async (input) => {
+      quotes.push(input.quote);
+      return { kind: "issued", linkToken: LINK };
+    },
+  });
+  assert.equal(stored.result, "sent");
+  assert.deepEqual(quotes, [NOW_QUOTE]);
 });
