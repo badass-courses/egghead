@@ -120,8 +120,8 @@ export function CreatePostForm({
 							)}
 						/>
 					)}
+					{problem && <CreateFailed problem={problem} created={createdNote} />}
 				</div>
-				{problem && <CreateFailed problem={problem} created={createdNote} />}
 				<div className="mt-4 flex gap-2">
 					{onCancel && (
 						<Button type="button" variant="outline" onClick={onCancel}>
