@@ -32,6 +32,7 @@ import {
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
 	endEggheadLesson,
+	endEggheadPlaylist,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -490,6 +491,8 @@ export async function deletePostFromDatabase(id: string) {
 
 	if (post.fields.eggheadLessonId) {
 		await endEggheadLesson(post.fields.eggheadLessonId)
+	} else if (post.fields.eggheadPlaylistId) {
+		await endEggheadPlaylist(post.fields.eggheadPlaylistId)
 	}
 
 	// The versions stay: they are the only way back to a deleted post's text.

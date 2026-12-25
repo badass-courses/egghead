@@ -81,8 +81,31 @@ export async function createEggheadCourse(input: {
 }
 
 /**
+ * Ends a course whose post is being deleted: `retired` if it was published,
+ * `removed` if it wasn't, because anyone can open a `retired` course. A course
+ * that is already `removed` stays so, whatever its publish date. Either way it
+ * leaves the course lists. `updateEggheadPlaylist` has the same rule for an
+ * archive.
+ */
+export async function endEggheadPlaylist(eggheadPlaylistId: number) {
+	return eggheadPgQuery(
+		`UPDATE playlists SET
+			state = CASE
+				WHEN state = 'removed' THEN 'removed'
+				WHEN published_at IS NULL AND state IN ('new', 'approved') THEN 'removed'
+				ELSE 'retired'
+			END,
+			visibility_state = 'hidden',
+			updated_at = NOW()
+		WHERE id = $1`,
+		[eggheadPlaylistId],
+	)
+}
+
+/**
  * Updates an existing playlist in the Egghead API
- * @param input - The playlist update input
+ * @param input - The playlist update input. A `retired` state removes the
+ * course instead if it isn't published, by the rule in `endEggheadPlaylist`.
  */
 export async function updateEggheadPlaylist(input: {
 	eggheadPlaylistId: number
@@ -106,7 +129,12 @@ export async function updateEggheadPlaylist(input: {
 	} = input
 	await eggheadPgQuery(
 		`UPDATE playlists SET
-			state = $1,
+			state = CASE
+				WHEN $1 <> 'retired' THEN $1
+				WHEN state = 'removed' THEN 'removed'
+				WHEN published_at IS NULL AND state IN ('new', 'approved') THEN 'removed'
+				ELSE 'retired'
+			END,
 			updated_at = NOW(),
 			visibility_state = $2,
 			title = $3,
