@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { erasedSubject, onlyNewSignIn, rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { scalar, keyed, type Snapshot, type Match } from "./erasure-cb-model";
 import {
   queryRows,
@@ -39,16 +39,33 @@ export function writersFrom(pauseReference: string | undefined): Writers {
     refuse("GRANT_WRITER_PAUSE_REFERENCE_INVALID");
   return { state: "grant-writer-paused", reference: pauseReference };
 }
+/** A request that was under way at the delete has long ended by then. */
+export const LATER_SCAN_MS = 15 * 60000;
 /** A writer changed the rows while they were being read. Nothing was written. */
 export const isMovingRead = (error: unknown) =>
   ["TARGET_CLOSURE_DRIFT", "TARGET_REFERENCE_DRIFT"].includes(errorCode(error));
+const deletedPerson = z.object({
+  id: z.string(),
+  hmac: z.string(),
+  changes: z.array(change),
+  // The subject's index selectors, sealed with the plan; absent in pre-index plans.
+  legacyIndex: z
+    .object({
+      railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
+      emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
+    })
+    .optional(),
+});
 export const readbackSchema = z.object({
   kind: z.literal("readback-v3"),
+  /** When the apply was over. */
+  savedAt: z.iso.datetime(),
   writers: writersSchema,
   journal: z.array(
     z.object({
       event: z.string(),
       subject: z.string().optional(),
+      committedAt: z.string().nullable().optional(),
       approvedDeleteSubjects: z.array(z.string()).optional(),
     }),
   ),
@@ -63,24 +80,13 @@ export const readbackSchema = z.object({
     .optional(),
   sentinelGuardLive: z.string(),
   supportFaults: z.array(z.object({ prefix: z.string(), kind: z.string() })),
-  deleted: z.array(
-    z.object({
-      id: z.string(),
-      hmac: z.string(),
-      changes: z.array(change),
-      // The subject's index selectors, sealed with the plan; absent in pre-index plans.
-      legacyIndex: z
-        .object({
-          railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
-          emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
-        })
-        .optional(),
-    }),
-  ),
+  deleted: z.array(deletedPerson),
+  /** The one person whose COMMIT got no answer. They are under `held` as well. */
+  unanswered: deletedPerson.nullable(),
   held: z.array(
     z.object({ id: z.string(), hmac: z.string(), anchorOnly: z.boolean(), expected: snapshot }),
   ),
-  /** Every change sent in a transaction that was rolled back, or whose end is unknown. */
+  /** Every change sent in a transaction that was rolled back. */
   undone: z.array(change),
 });
 export type ReadbackPlan = z.infer<typeof readbackSchema>;
@@ -99,6 +105,7 @@ export async function finishReadback(input: {
   reconnect: () => Promise<void>;
   journal: (event: unknown) => Promise<void>;
   readBudget: number;
+  laterScanMs?: number;
   beforeRead?: (
     phase: "held-readback" | "deleted-readback" | "index-readback",
     id: string,
@@ -106,23 +113,25 @@ export async function finishReadback(input: {
   ) => Promise<void>;
   legacyIndex: LegacyIndexAccess;
 }) {
-  const { plan, key, journal } = input;
+  const { key, journal } = input;
+  let plan = input.plan;
   if (plan.source !== input.source || plan.schema !== input.schema)
     refuse("READBACK_SOURCE_OR_SCHEMA_CHANGED");
   const starts = plan.journal.filter((event) => event.event === "apply_started");
   const approvedSubjects = starts[0]?.approvedDeleteSubjects;
   if (starts.length !== 1 || !approvedSubjects) refuse("READBACK_JOURNAL_INCOMPLETE");
   const approved = new Set(approvedSubjects);
-  const committed = new Set(
-    plan.journal.filter((event) => event.event === "user_committed").map((event) => event.subject),
+  const committed = new Map(
+    plan.journal
+      .filter((event) => event.event === "user_committed")
+      .map((event) => [event.subject, event.committedAt ?? null]),
   );
   if (
-    [...committed].some((subject) => !subject || !approved.has(subject)) ||
+    [...committed.keys()].some((subject) => !subject || !approved.has(subject)) ||
     committed.size !== plan.deleted.length ||
     plan.deleted.some((candidate) => !committed.has(keyed(candidate.id, key).slice(0, 16)))
   )
     refuse("READBACK_JOURNAL_INCOMPLETE");
-  const remainingDeleteUsers = [...approved].filter((subject) => !committed.has(subject)).length;
   // Key rotation: the sealed HMACs and markers belong to the apply's key
   // generation. Under any other key they would prove nothing, so a continuation
   // refuses rather than reading a vacuous zero. A plan with sealed HMACs but no
@@ -139,6 +148,43 @@ export async function finishReadback(input: {
   // above already refuses. If it lands during this continuation, the index
   // readback below refuses (LEGACY_INDEX_APPEARED_DURING_APPLY).
   const columns = await inventory(input.getDb());
+  const subjectOf = (person: { id: string }) => keyed(person.id, key).slice(0, 16);
+  // One transaction, so one row settles it: nothing else deletes a user, and a
+  // new sign-in gets a new id.
+  const { unanswered } = plan;
+  if (unanswered) {
+    const deleted = !(
+      await queryRows(
+        input.getDb(),
+        "SELECT id FROM egghead_User WHERE id=?",
+        [unanswered.id],
+        5000,
+      )
+    ).length;
+    await journal({
+      event: "unanswered_commit",
+      prefix: unanswered.hmac.slice(0, 16),
+      subject: subjectOf(unanswered),
+      deleted,
+    });
+    if (deleted) {
+      // Their exact time isn't known, so nothing found for them can be shown to be newer.
+      committed.set(subjectOf(unanswered), null);
+      plan = {
+        ...plan,
+        deleted: [...plan.deleted, unanswered],
+        held: plan.held
+          .filter((held) => held.id !== unanswered.id)
+          .map((held) =>
+            Object.assign({}, held, {
+              expected: heldOwnSnapshot(held.expected, held.id, unanswered.changes),
+            }),
+          ),
+      };
+    } else plan = { ...plan, undone: [...plan.undone, ...unanswered.changes] };
+  }
+  const notDeleted = [...approved].filter((subject) => !committed.has(subject));
+  const remainingDeleteUsers = notDeleted.length;
   const pending = new Set<string>();
   await sequence(plan.deleted, async (candidate) => {
     const deadlineAt = performance.now() + input.readBudget;
@@ -214,12 +260,15 @@ export async function finishReadback(input: {
       await input.reconnect();
     }
   }
+  const scanStartedAt = Date.now();
   const remaining = await discover(input.getDb(), columns, key, {
     requiredHashes: plan.deleted.map((candidate) => candidate.hmac),
-    requiredSubjects: plan.deleted.map(({ id, hmac }) => ({ id, hmac })),
+    requiredSubjects: plan.deleted.map(erasedSubject),
   });
-  const erasedHashes = new Set(plan.deleted.map((candidate) => candidate.hmac));
-  const findings = rediscoveryFindings(remaining, erasedHashes);
+  const findings = rediscoveryFindings(
+    remaining,
+    new Map(plan.deleted.map((person) => [person.hmac, committed.get(subjectOf(person)) ?? null])),
+  );
   await journal({ event: "rediscovery", ...findings });
   const pendingCodes = new Map<string, string>();
   let heldDataChanged = 0;
@@ -291,6 +340,27 @@ export async function finishReadback(input: {
       cleanupAuthorized: false,
     }),
   );
+
+  // The answer for each person, so nobody has to put it together from the rest.
+  const tooSoon = scanStartedAt - Date.parse(plan.savedAt) < (input.laterScanMs ?? LATER_SCAN_MS);
+  const people = plan.deleted.map((person) => {
+    const prefix = person.hmac.slice(0, 16);
+    const why = [
+      ...(tooSoon ? ["too_soon"] : []),
+      ...(findings.scanBlockers ? ["scan_incomplete"] : []),
+      ...(pending.has(person.id) ? ["not_read"] : []),
+      ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
+    ];
+    return { prefix, subject: subjectOf(person), why };
+  });
+  await journal({
+    event: "people_done",
+    done: people.filter(({ why }) => !why.length).map(({ prefix }) => prefix),
+    notDone: [
+      ...people.filter(({ why }) => why.length),
+      ...notDeleted.map((subject) => ({ subject, why: ["not_deleted"] })),
+    ],
+  });
 
   // Only now: what the scan found is about erased people, and the held ones
   // had to be compared either way.

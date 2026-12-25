@@ -11,7 +11,8 @@
 //   - The row is in a change that was rolled back: if it now shows that change,
 //     the rollback can't be trusted. If it doesn't, someone else changed it.
 //
-// A transaction whose end is unknown never gets this far. It stops the run.
+// A transaction whose end is unknown never gets this far. It stops the run, and
+// the later scan finds out how it ended before it compares anyone.
 import { isDeepStrictEqual } from "node:util";
 import type { Change, Column, Row, Snapshot } from "./erasure-cb-model";
 import { rowDigest } from "./erasure-cb-reads";

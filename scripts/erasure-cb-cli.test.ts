@@ -4947,16 +4947,16 @@ void test("a COMMIT without an answer is never followed by a ROLLBACK, and the s
         f.env,
         { http: emptyHttp, emit },
       );
-      // Their rows are gone and the pass sent that change, so it is named as the
-      // cause. If it never landed, they are simply still to do.
-      if (landed) await assert.rejects(resume, { code: "HELD_DATA_READBACK_DRIFT" });
-      else {
-        assert.equal(await resume, 2);
-        const read = await readFile(resumed, "utf8");
-        assert.ok(read.includes('"event":"readback_incomplete"'));
-        assert.ok(read.includes('"remainingDeleteUsers":1'));
-        assert.ok(!read.includes("held_data_changed"));
-      }
+      // If it landed, every check a deleted person gets is made for them now.
+      // If it didn't, they are simply still to do.
+      assert.equal(await resume, landed ? 0 : 2);
+      const read = await readFile(resumed, "utf8");
+      assert.ok(read.includes(`"deleted":${landed}`));
+      assert.equal(read.includes('"event":"clean_readback"'), landed);
+      assert.equal(read.includes('"event":"readback_incomplete"'), !landed);
+      assert.ok(read.includes(`"remainingDeleteUsers":${landed ? 0 : 1}`));
+      assert.equal(read.includes("not_deleted"), !landed);
+      assert.ok(!read.includes("held_data_changed"));
       assert.equal(
         (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
         landed ? 0 : 1,
