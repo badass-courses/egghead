@@ -148,13 +148,12 @@ export function getLoginOnlyAuthStorage() {
     getUserByEmail: (email: string) => eligibleUser(email, requestReader),
     findGithubMember,
     // Auth.js reads the link itself, before and after its `signIn` callback.
-    // An owner who is erased, suppressed or has disconnected GitHub reads as no
-    // link, never as an exception.
+    // An erased or suppressed owner reads as no link, never as an exception.
     async getUserByAccount(account: { provider: string; providerAccountId: string }) {
       requireConstrainedAuth();
       if (account.provider !== "github") return null;
       const user = await linkedGithubUser(account.providerAccountId);
-      if (!user || isErasureSentinelUser(user) || hasDisconnectedGithub(user)) return null;
+      if (!user || isErasureSentinelUser(user)) return null;
       return (await isLoginOnlySuppressed(user.email)) ? null : user;
     },
     async createVerificationToken(

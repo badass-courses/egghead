@@ -32,7 +32,6 @@ export async function storeGithubSession(session: AdapterSession, callback: Abor
     );
     if (!member || hasDisconnectedGithub(member))
       throw new Error("GitHub sign-in reached a member it may not sign in");
-    callback.throwIfAborted();
     await connection.execute(AUTH_QUERY_FINGERPRINTS.createSession, [
       session.sessionToken,
       session.userId,
