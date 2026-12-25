@@ -50,6 +50,8 @@ These always need `read_by_person`. The held list shows the reason until someone
 
 The plan keeps that reason as `readFor`, next to the case reference. Apply refuses if the reason is a different one by then.
 
+**Someone who asked never to be contacted is always held,** as `asked_never_to_be_contacted`, before any other check and even when they are on the approved list. Their row's `source` is `support_do_not_contact`. An address that was already on the list keeps its old `source`, so check that the row says so.
+
 A person can't approve past anything else: a ban, a second live account, a second deleted account, `kept_re_erased`, `kept_not_active_since` or `open_deletion_request`. Page Piston about those.
 
 Two more hold either kind of lift, for that person only:
