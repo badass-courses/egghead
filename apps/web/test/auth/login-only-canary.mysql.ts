@@ -77,7 +77,7 @@ beforeAll(async () => {
   await admin.query("CREATE USER 'canary_auth'@'%' IDENTIFIED BY ''");
   await admin.query("GRANT SELECT ON login_canary_test.* TO 'canary_reader'@'%'");
   await admin.query(
-    "GRANT SELECT, UPDATE (id, emailVerified, fields) ON login_canary_test.egghead_User TO 'canary_auth'@'%'",
+    "GRANT SELECT, UPDATE (id, emailVerified, fields, name) ON login_canary_test.egghead_User TO 'canary_auth'@'%'",
   );
   await admin.query(
     "GRANT SELECT, INSERT, UPDATE, DELETE ON login_canary_test.egghead_Session TO 'canary_auth'@'%'",
@@ -818,6 +818,43 @@ it.each(["SELECT", "DELETE"])(
     expect([await count("Account"), await count("Session")]).toEqual([1, 2]);
   },
 );
+it("saves a display name on the auth login, or changes nothing", async () => {
+  await seedSecondMember("physical-second@example.test");
+  await admin.query("UPDATE egghead_User SET name='Before', fields='{\"kept\":[1]}'");
+  const { saveMemberName } = await import("../../src/server/login-only-profile");
+  const { updatePrivateProfileName } = await import("../../src/profile/data");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const owner = { actorUserId: "physical-member", profileUserId: "physical-member" };
+  const save = async (name: string) =>
+    withLoginOnlyRequestPhase(async () => saveMemberName({ ...owner, name }));
+  const refusal = { code: expect.stringMatching(/ACCESS_DENIED/) };
+  const names = async () => {
+    const [rows] = await admin.query<mysql.RowDataPacket[]>(
+      "SELECT name, fields FROM egghead_User ORDER BY id",
+    );
+    return rows.map(({ name, fields }): unknown => [name, fields]);
+  };
+  // The content login cannot do it.
+  await expect(updatePrivateProfileName({ ...owner, name: "After" })).rejects.toMatchObject(
+    refusal,
+  );
+  await save("Åsa 🥚");
+  // The same name again changes no row, and still counts as saved.
+  await save("Åsa 🥚");
+  const stored = [
+    ["Åsa 🥚", { kept: [1] }],
+    ["Before", { kept: [1] }],
+  ];
+  expect(await names()).toEqual(stored);
+  await admin.query("REVOKE UPDATE (name) ON egghead_User FROM 'canary_auth'@'%'");
+  try {
+    await expect(save("After")).rejects.toMatchObject(refusal);
+  } finally {
+    await admin.query("GRANT UPDATE (name) ON egghead_User TO 'canary_auth'@'%'");
+  }
+  expect(await names()).toEqual(stored);
+});
 it("the auth login still cannot write a link or another member column", async () => {
   const auth = await mysql.createConnection(process.env["AUTH_DATABASE_URL"] ?? "");
   try {
