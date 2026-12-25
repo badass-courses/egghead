@@ -37,19 +37,23 @@ export function priceFor(id: string, env: Environment) {
 	if (!price || !/^price_[a-zA-Z0-9]+$/.test(price)) refuse()
 	return { interval, price }
 }
-function sameOrder(tags: Record<string, string> | null, userId: string) {
-	return (
+/** A CourseBuilder membership order this user placed: individual, or (`team`)
+ * a native team order. */
+function sameOrder(tags: Record<string, string> | null, userId: string, team = false) {
+	return Boolean(
 		tags &&
-		tags['site'] === 'egghead.io' &&
-		tags['egghead_checkout'] === 'membership-v1' &&
-		tags['egghead_owner'] === 'cb' &&
-		!tags['client_id'] &&
-		tags['userId'] === userId &&
-		tags['organizationId'] &&
-		tags['bulk'] === 'false' &&
-		tags['productId'] === PRO_PRODUCT &&
-		tags['priceId'] &&
-		tags['egghead_checkout_id']
+			tags['site'] === 'egghead.io' &&
+			tags['egghead_checkout'] === 'membership-v1' &&
+			tags['egghead_owner'] === 'cb' &&
+			!tags['client_id'] &&
+			tags['userId'] === userId &&
+			tags['organizationId'] &&
+			tags['bulk'] === (team ? 'true' : 'false') &&
+			// Only a team order carries the team tag.
+			tags['egghead_team'] === (team ? 'team-volume-v1' : undefined) &&
+			tags['productId'] === PRO_PRODUCT &&
+			tags['priceId'] &&
+			tags['egghead_checkout_id']
 	)
 }
 /** The pinned profile for one flow; never Stripe's account default. */
@@ -206,18 +210,27 @@ export async function runPayment(
 	if (subscriptions.has_more) refuse()
 	const pinned = await profile(stripe, env, destination, input.action === 'portal' ? input.flow : undefined)
 	for (const row of subscriptions.data) {
-		if (
-			!row.livemode ||
-			row.customer !== input.customerId ||
-			!sameOrder(row.metadata, input.userId)
-		)
-			refuse()
-		if (input.action === 'portal' && row.id === input.subscriptionId) continue
+		if (!row.livemode || row.customer !== input.customerId) refuse()
+		if (input.action === 'portal' && row.id === input.subscriptionId) {
+			// The plan being managed: this user's own individual or native team
+			// order, checked before any skip, and never an attempt that expired.
+			if (
+				row.status === 'incomplete_expired' ||
+				(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+			)
+				refuse()
+			continue
+		}
+		// An expired incomplete attempt never became a plan, whatever order
+		// made it: a declined team card or signup leaves one on this customer.
+		if (row.status === 'incomplete_expired') continue
 		// A previous subscription is outside the new-buyer pilot, even if
-		// it has ended. An expired incomplete attempt never became a plan.
+		// it has ended. Only the portal tolerates this user's own ended plan,
+		// individual or native team.
 		if (
-			row.status !== 'incomplete_expired' &&
-			(input.action !== 'portal' || row.status !== 'canceled')
+			input.action !== 'portal' ||
+			row.status !== 'canceled' ||
+			(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
 		)
 			refuse()
 	}
