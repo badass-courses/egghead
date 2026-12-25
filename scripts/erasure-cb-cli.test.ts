@@ -19,6 +19,7 @@ import {
   canonicalNativeRequests,
   checkNativePreflight,
   nativeRequestSha,
+  parseNativeRequests,
 } from "./erasure-cb-native-request";
 import {
   inventory,
@@ -6860,7 +6861,11 @@ void test("CLI native preflight, production evidence: a native subject passes, t
     });
     // A second preflight refuses once the row exists.
     await f.db.beginTransaction();
-    await appendNativeSuppressions(f.db, [f.hmac]);
+    await appendNativeSuppressions(
+      f.db,
+      parseNativeRequests(await readFile(native.file, "utf8")).requests,
+      key,
+    );
     await f.db.commit();
     await assert.rejects(
       runCli([...f.args, "--native-preflight", "--out", path.join(f.dir, "again.json")], f.env, {
