@@ -2,6 +2,7 @@ import { inspect } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { paysOnOldSite } from "../../src/subscriptions/imported-billing";
 import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
 
@@ -45,6 +46,8 @@ type Plan = {
   status?: string;
   cancel_at_period_end?: boolean;
   quantity?: number;
+  /** How reading it fails. */
+  unread?: Error;
   /** What our own row says about a plan from here. */
   stored?: { status?: string; fields?: object };
 };
@@ -90,7 +93,11 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
     stripeWebhookSecret: "synthetic",
   });
   Object.assign(payments, {
-    getSubscription: async (id: string) => stripePlan(id, id === "sub_new" ? plans.new : old[id]),
+    getSubscription: async (id: string) => {
+      const plan = id === "sub_new" ? plans.new : old[id];
+      if (plan?.unread) throw plan.unread;
+      return stripePlan(id, plan);
+    },
   });
   Object.assign(payments.stripe.customers, { retrieve: customers });
   Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
@@ -161,6 +168,41 @@ describe("what the profile shows", () => {
     const ending = member({ old: { sub_old: { cancel_at_period_end: true } } });
     expect(await getMemberBilling("buyer")).toMatchObject({ cost: null, cancelAtPeriodEnd: true });
     expect(ending.upcoming).not.toHaveBeenCalled();
+  });
+
+  it("gives the date of an old team without a seat left", async () => {
+    const { upcoming } = member({ old: { sub_old: { quantity: 0 } } });
+    upcoming.mockResolvedValue({ amount_due: 0, total: 0, currency: "usd" });
+    expect(await getMemberBilling("buyer")).toMatchObject({
+      cost: "$0.00",
+      renewsAt: new Date(RENEWS * 1000),
+      running: true,
+      team: false,
+    });
+  });
+
+  it("takes a plan Stripe never had for no plan, and any other failure for a failure", async () => {
+    // The old site gave a gift an id of its own. Someone can pay as well.
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const missing = { type: "StripeInvalidRequestError", code: "resource_missing" };
+    const gift = Object.assign(new Error("No such subscription"), missing, { statusCode: 404 });
+    member({ old: { sub_gift_not_in_stripe_1: { unread: gift }, sub_old: {} } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", running: true });
+    expect(await getMembershipBillingPortalUrl("buyer")).not.toBeNull();
+    member({ old: { sub_gift_not_in_stripe_1: { unread: gift } } });
+    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(log).not.toHaveBeenCalled();
+    await mapInOrder(
+      [
+        Object.assign(new Error("Too many requests"), { code: "rate_limit", statusCode: 429 }),
+        Object.assign(new Error("No such route"), { statusCode: 404 }),
+        Object.assign(new Error("Odd"), missing, { statusCode: 400 }),
+      ],
+      async (unread) => {
+        member({ old: { sub_gift_not_in_stripe_1: { unread }, sub_old: {} } });
+        expect(await getMemberBilling("buyer")).toBe("unavailable");
+      },
+    );
   });
 
   it("puts a running new-site plan first, and says when the old site has one too", async () => {
@@ -434,6 +476,19 @@ describe("before checkout sells a plan", () => {
       return (await runningPlan("sub_old")) !== null;
     }) satisfies Pays);
     expect(await paysOnOldSite("buyer")).toBe(true);
+  });
+
+  it("sells to someone whose old gift has no Stripe plan behind it", async () => {
+    const unread = Object.assign(new Error("No such subscription"), {
+      code: "resource_missing",
+      statusCode: 404,
+    });
+    member({ old: { sub_gift_not_in_stripe_1: { unread } } });
+    api.pays.mockImplementation(
+      (async (_db, runningPlan) =>
+        (await runningPlan("sub_gift_not_in_stripe_1")) !== null) satisfies Pays,
+    );
+    expect(await paysOnOldSite("buyer")).toBe(false);
   });
 
   it("passes a failed read on, and asks nothing where nothing can be sold", async () => {

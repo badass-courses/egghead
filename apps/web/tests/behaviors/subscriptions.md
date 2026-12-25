@@ -65,6 +65,9 @@ changes ownership at checkout.
   for the team's plan. A plan of their own shows below the team, with its buttons.
 - A failed read, or a plan the lookup refuses, never shows as "no plan", and never opens the page
   of a plan that ended.
+- A gift from the old site, or a plan it invoiced by hand, has no Stripe plan behind it. It reads
+  as no plan, never as a failed read, so it can't hide a plan they do pay for.
+- An old team that gave up all its seats still renews, for nothing: the profile shows its date.
 - A running plan on each site: the new-site plan keeps its buttons, and the profile says they also
   pay for an older egghead plan, and to email Support about it. If that read failed, it says there
   may be one.

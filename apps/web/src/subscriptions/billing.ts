@@ -23,6 +23,7 @@ import { handoverState, isHandedBack, isTeamSubscription } from "./team-contract
 import { productionWriterRequested } from "./production";
 import { verifiedVolumePrice } from "./volume-price";
 import { proSeatCents } from "./public-offer";
+import { getGrantPeriodEnd } from "./grants/provider-period";
 import { getStripeSubscriptionCurrentPeriodEnd } from "./stripe";
 
 export type MembershipBillingSummary = {
@@ -304,7 +305,8 @@ async function importedBilling(
     };
   }
   const recurring = plan.items.data[0]?.price.recurring;
-  const periodEnd = getStripeSubscriptionCurrentPeriodEnd(plan);
+  // Some old teams gave up every seat and still renew, for nothing.
+  const periodEnd = getGrantPeriodEnd(plan);
   return {
     billingInterval: membershipIntervalLabel(
       recurring?.interval ?? null,
