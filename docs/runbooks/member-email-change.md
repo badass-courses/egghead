@@ -140,6 +140,40 @@ used, and that a live Stripe key only ever meets the production database.
 
 6. Keep the whole folder. `receipt.json` is the only way to undo.
 
+## When the new address came from a deleted spare
+
+A member sometimes has a second account, and Support deletes it so the member can use its
+address. **Deleting it blocks the address.** The member then can't sign in on the new site
+with it, or gets no access there, even though the account they pay with is fine.
+
+Changing the spare to another address blocks nothing. Do that instead of deleting it
+when you can.
+
+If the spare is already deleted, unblocking the address is part of the same job. Don't
+close the case before it's done:
+
+1. **Check the address.** Lockjaw puts its hash in a private file and runs this, which
+   only reads:
+
+   ```sh
+   pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
+   ```
+
+   - `present` is 0: it isn't blocked now. The next suppression load adds it, so check
+     again after that load.
+   - `present` is 1 and `activeLifts` is 0: it's blocked. Go on.
+   - `activeLifts` is 1: it's already lifted.
+
+2. **Lift it only if the member proved the address by opening a link sent to it.** If
+   Support or anyone else typed it in, get that proof first.
+3. Follow [the lift runbook](returned-payer-lift.md) for a kept account, with this case as
+   the reference.
+4. Check that the member can sign in with the address and has their access.
+
+**If this script refuses with `ADDRESS_SUPPRESSED`, stop and page Piston.** It refuses a
+suppressed address even after a lift, and the lift needs the account to have the address
+already. Don't edit the suppression table to get past it.
+
 ## What to keep, and when to delete it
 
 **Every file here is personal data, the plan file included.** `request.json` and

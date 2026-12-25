@@ -7,8 +7,15 @@ import { parseArgs, promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { z } from "zod";
 import { connectBridge } from "../apps/web/src/access/access-bridge-mysql";
-import { canonicalBridge, sequenceBridge } from "../apps/web/src/access/access-bridge-model";
 import {
+  canonicalBridge,
+  openSchema,
+  pendingSchema,
+  sequenceBridge,
+} from "../apps/web/src/access/access-bridge-model";
+import {
+  approvedSchema,
+  LiftInputError,
   parseReturnedProof,
   parseLiftPlan,
   planReturnedLifts,
@@ -41,6 +48,37 @@ async function custodyFile(path: string) {
     await file.close();
   }
 }
+async function custodyJson(path: string) {
+  return JSON.parse(await custodyFile(path)) as unknown;
+}
+const collectorRefusal =
+  /^RETURNED_PAYER_PROOF_REFUSED (step=[a-z_]{1,32} rows=\d{1,12} code=[a-z_]{1,40})$/m;
+/** Runs a custody-owned executable. It gets its own reader capability, never the
+ * target writer URL. */
+async function custodyReader(
+  source: "proof" | "pending",
+  path: string,
+  extra: Record<string, string> = {},
+) {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name !== "RETURNED_LIFT_DATABASE_URL"),
+  );
+  const captured = await exec(path, [], {
+    encoding: "utf8",
+    env: { ...env, NODE_ENV: process.env.NODE_ENV, ...extra },
+    timeout: 60_000,
+    maxBuffer: 32 * 1024 * 1024,
+  }).catch((error: unknown) => {
+    const stderr: unknown = error instanceof Error ? Reflect.get(error, "stderr") : null;
+    // Only a whole line in the collector's own shape: a step, a count and a code.
+    const refusal = typeof stderr === "string" ? collectorRefusal.exec(stderr)?.[1] : undefined;
+    if (refusal) throw new LiftInputError(`The Rails proof script stopped at ${refusal}.`);
+    throw new Error(`Returned ${source} reader unavailable`);
+  });
+  if (captured.stderr.trim())
+    throw new Error(`Returned ${source} reader emitted unexpected diagnostics`);
+  return captured.stdout;
+}
 export async function runReturnedPayerLift(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
@@ -54,6 +92,12 @@ export async function runReturnedPayerLift(argv: string[]) {
       hash: { type: "string" },
       receipt: { type: "string" },
       "proof-reader": { type: "string" },
+      "payers-only": { type: "boolean", default: false },
+      approved: { type: "string" },
+      approvals: { type: "string" },
+      pending: { type: "string" },
+      "pending-reader": { type: "string" },
+      open: { type: "string" },
       hashes: { type: "string" },
       authority: { type: "string" },
       "authority-hash": { type: "string" },
@@ -75,6 +119,10 @@ export async function runReturnedPayerLift(argv: string[]) {
     required(values.proof);
     required(values.plan);
     required(values.held);
+    if (Boolean(values.approved) !== Boolean(values.approvals))
+      throw new LiftInputError("--approved and --approvals go together: a list, and its outcome.");
+    if (Boolean(values.pending) !== Boolean(values.open))
+      throw new LiftInputError("--pending and --open go together. One alone misses requests.");
   }
   const plan =
     command === "apply"
@@ -178,6 +226,13 @@ export async function runReturnedPayerLift(argv: string[]) {
       if (!writing) return { command, dryRun: true, planned: plan.ops.length, lifted: 0 };
       const reader = required(values["proof-reader"]);
       if (!isAbsolute(reader)) throw new Error("Proof reader must have an absolute path");
+      if (
+        plan.deletionRequestsSha256 !== null &&
+        (!values["pending-reader"] || !values.open || !isAbsolute(values["pending-reader"]))
+      )
+        throw new LiftInputError(
+          "This plan checked for deletion requests, so apply needs --pending-reader (an absolute path) and --open.",
+        );
       const receiptFile = await open(
         await privateBridgePath(required(values.receipt)),
         constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
@@ -191,27 +246,16 @@ export async function runReturnedPayerLift(argv: string[]) {
           key,
           store: returnedLiftMysqlStore(db),
           now: Date.now,
-          loadProof: async (challenge) => {
-            // Source collector gets its own reader capability, never the target writer URL.
-            const env = Object.fromEntries(
-              Object.entries(process.env).filter(([name]) => name !== "RETURNED_LIFT_DATABASE_URL"),
-            );
-            const captured = await exec(reader, [], {
-              encoding: "utf8",
-              env: {
-                ...env,
-                NODE_ENV: process.env.NODE_ENV,
-                RETURNED_LIFT_PROOF_CHALLENGE: challenge,
-              },
-              timeout: 60_000,
-              maxBuffer: 32 * 1024 * 1024,
-            }).catch(() => {
-              throw new Error("Returned proof reader unavailable");
-            });
-            if (captured.stderr.trim())
-              throw new Error("Proof reader emitted unexpected diagnostics");
-            return parseReturnedProof(captured.stdout);
-          },
+          loadProof: async (challenge) =>
+            parseReturnedProof(
+              await custodyReader("proof", reader, { RETURNED_LIFT_PROOF_CHALLENGE: challenge }),
+            ),
+          loadDeletionRequests: async () => ({
+            pending: pendingSchema.parse(
+              JSON.parse(await custodyReader("pending", required(values["pending-reader"]))),
+            ),
+            open: openSchema.parse(await custodyJson(required(values.open))),
+          }),
         });
         const receipt = { command, dryRun: false, planHash: required(values.hash), ...result };
         await receiptFile.writeFile(`${canonicalBridge(receipt)}\n`);
@@ -246,9 +290,23 @@ export async function runReturnedPayerLift(argv: string[]) {
         key,
         now: Date.now(),
         maxAgeMs,
+        payersOnly: values["payers-only"],
+        ...(values.approved
+          ? { approved: approvedSchema.parse(await custodyJson(values.approved)) }
+          : {}),
+        ...(values.pending && values.open
+          ? {
+              deletionRequests: {
+                pending: pendingSchema.parse(await custodyJson(values.pending)),
+                open: openSchema.parse(await custodyJson(values.open)),
+              },
+            }
+          : {}),
       });
       await writeBridgePrivate(required(values.plan), draft.text);
       await writeBridgePrivate(required(values.held), `${canonicalBridge(draft.held)}\n`);
+      if (values.approvals)
+        await writeBridgePrivate(values.approvals, `${canonicalBridge(draft.approvalOutcomes)}\n`);
       await db.commit();
       return {
         command,
@@ -276,7 +334,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(JSON.stringify(result));
     if ("activeLifts" in result && result.command === "lift-check" && result.activeLifts > 0)
       process.exitCode = 2;
-  } catch {
+  } catch (error) {
+    if (error instanceof LiftInputError) console.error(`RETURNED_LIFT_REFUSED: ${error.message}`);
     console.error(
       "RETURNED_LIFT_FAILED: no private details logged. A commit may have succeeded before receipt creation failed; independently read back the approved plan before retrying.",
     );
