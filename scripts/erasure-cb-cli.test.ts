@@ -6312,9 +6312,16 @@ void test("CLI native request: an address a member has left stops the run by nam
     );
     await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
     await refuses({ userId: "other" }, "NATIVE_REQUEST_ACCOUNT_MISMATCH");
+    // Nor does naming the new owner turn that old request into theirs.
+    await refuses({ userId: "target" }, "NATIVE_REQUEST_FORMER_ADDRESS");
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
-    // Filed by account, it erases the member it names and leaves the other's record.
-    await file({ userId: "target" });
+    // The target's own request, first filed under the address they left. It is
+    // filed again under their address now, with their id. The other member left
+    // that address long before it was made, and their record stays.
+    await f.db.execute(
+      "UPDATE egghead_MemberEmailChange SET createdAt = '2022-01-01' WHERE userId = 'other'",
+    );
+    await file({ hmac: f.hmac, userId: "target" });
     await f.dry();
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
@@ -6323,6 +6330,77 @@ void test("CLI native request: an address a member has left stops the run by nam
       { userId: "other" },
     ]);
   }));
+
+for (const userId of [undefined, "target"])
+  void test(`CLI native request ${userId ? "filed by account" : "by address"}: stopped after the account is gone, a restart refuses and the readback finishes`, async () =>
+    fixture(async (f) => {
+      await applyMigration(f, "0004-member-email-change.sql");
+      const native = await nativeTarget(f);
+      // Another member's record of the same address outlives the erasure.
+      await f.db.execute(
+        "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'other',?,?,'done','2022-01-01')",
+        [randomUUID(), f.hmac, sha("elsewhere")],
+      );
+      const bytes = canonicalNativeRequests({
+        ...native.reviewed,
+        requests: [{ ...native.request, userId }],
+      });
+      await writeFile(native.file, bytes);
+      f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+      await f.dry();
+      const apply = await f.applyArgs();
+      let stopped = false;
+      const slow: CliDependencies = {
+        http: emptyHttp,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (stage, _id, db) => {
+          if (stopped || stage !== "deleted-readback") return;
+          stopped = true;
+          await db.query("SELECT SLEEP(1.05)");
+        },
+      };
+      assert.equal(await runCli(apply.argv, f.env, slow), 2);
+      assert.ok(stopped);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+
+      const again = [...apply.argv];
+      again[again.indexOf("--out") + 1] = path.join(f.dir, "again.jsonl");
+      await sequence(
+        [again, [...f.args, "--out", path.join(f.dir, "again.json")]],
+        async (argv) => {
+          await assert.rejects(runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), {
+            code: "RAILS_CANDIDATE_SET_MISMATCH",
+          });
+        },
+      );
+
+      const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const readback = path.join(f.dir, "readback.jsonl");
+      assert.equal(
+        await runCli(
+          [
+            "--readback-only",
+            pending,
+            "--readback-sha",
+            sha(await readFile(pending, "utf8")),
+            "--source-proof",
+            f.sourcePath,
+            "--source-sha",
+            sha(await readFile(f.sourcePath, "utf8")),
+            "--out",
+            readback,
+          ],
+          f.env,
+          { http: emptyHttp, emit: f.emit },
+        ),
+        0,
+      );
+      assert.ok((await readFile(readback, "utf8")).includes("clean_readback"));
+      assert.deepEqual(await queryRows(f.db, "SELECT userId FROM egghead_MemberEmailChange"), [
+        { userId: "other" },
+      ]);
+    }));
 
 void test("CLI native request: a changed, reformatted, unpinned or removed request file refuses apply", async () =>
   fixture(async (f) => {
