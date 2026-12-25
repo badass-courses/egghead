@@ -54,6 +54,10 @@ const button = (html: string, label: string) =>
 // Someone who pays is never told they have no plan.
 const NO_PLAN = /Subscribe|No active membership|Unlock the full library/;
 const UNAVAILABLE = "We couldn’t load your billing.";
+// For a payer whose own account has no library access.
+const PAYS_WITHOUT_ACCESS =
+  /You pay for this plan, but your own account doesn’t have library access\. If you need it, email <a[^>]*href="mailto:support@egghead\.io"/;
+const words = (html: string) => html.replaceAll(/\s+/g, " ");
 // The pricing link someone without a plan sees.
 const subscribe = (html: string) => />Subscribe</.test(html);
 const TEAM = "Canceling ends the team membership right away, for everyone on it.";
@@ -96,7 +100,7 @@ const ownedTeam: OwnedTeamSubscription = {
   usedSeats: 1,
 };
 
-async function render() {
+async function rendered() {
   const errors: unknown[] = [];
   const stream = await renderToReadableStream(ProfilePage({ searchParams: Promise.resolve({}) }), {
     onError: (error) => {
@@ -104,6 +108,10 @@ async function render() {
     },
   });
   const html = (await new Response(stream).text()).replaceAll("<!-- -->", "");
+  return { errors, html };
+}
+async function render() {
+  const { errors, html } = await rendered();
   // A render that fell back to the loading state proves nothing.
   expect(errors).toEqual([]);
   expect(html).toContain("Synthetic Owner");
@@ -169,7 +177,24 @@ it("someone who pays for a plan without library access can see and manage it", a
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(false);
   expect(html).toContain("Membership active");
+  expect(words(html)).toMatch(PAYS_WITHOUT_ACCESS);
   expect(html).not.toMatch(NO_PLAN);
+  // With access, or a payment problem, something else needs saying.
+  deps.billing.mockResolvedValue(billing(true));
+  expect(words(await render())).not.toMatch(PAYS_WITHOUT_ACCESS);
+  deps.profile.mockResolvedValue(profile(true));
+  deps.billing.mockResolvedValue({ ...billing(true), pastDue: false });
+  expect(words(await render())).not.toMatch(PAYS_WITHOUT_ACCESS);
+});
+
+it("says nothing about access when it couldn't read it", async () => {
+  deps.profile.mockRejectedValue(new Error("gone"));
+  deps.billing.mockResolvedValue({ ...billing(true), pastDue: false });
+  const { errors, html } = await rendered();
+  // The whole box fails, and with it every sentence about the plan.
+  expect(errors).toEqual([new Error("gone")]);
+  expect(html).not.toContain("Synthetic Owner");
+  expect(html).not.toContain("You pay for this plan");
 });
 
 it.each([true, false])("a failed read sends someone to Support (library: %s)", async (library) => {
@@ -177,6 +202,7 @@ it.each([true, false])("a failed read sends someone to Support (library: %s)", a
   deps.billing.mockResolvedValue("unavailable");
   const html = await render();
   expect(html).toContain(UNAVAILABLE);
+  expect(words(html)).not.toMatch(PAYS_WITHOUT_ACCESS);
   expect(html).toContain("mailto:support@egghead.io");
   expect(html).not.toMatch(NO_PLAN);
   expect(button(html, "Manage Membership")).toBe(false);
@@ -216,8 +242,8 @@ it("a past-due plan beside another leaves canceling to Support", async () => {
 });
 
 it.each([
-  ["running", "You also have a plan from the old site."],
-  ["unknown", "You may also have a plan from the old site."],
+  ["running", "You also pay for an older egghead plan."],
+  ["unknown", "You may also pay for an older egghead plan."],
 ] as const)(
   "beside a new-site plan, an old one that is %s goes to Support",
   async (oldPlan, text) => {

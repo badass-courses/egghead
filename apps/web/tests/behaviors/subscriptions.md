@@ -65,8 +65,11 @@ changes ownership at checkout.
   for the team's plan. A plan of their own shows below the team, with its buttons.
 - A failed read, or a plan the lookup refuses, never shows as "no plan", and never opens the page
   of a plan that ended.
-- A running plan on each site: the new-site plan keeps its buttons, and the profile says to email
-  Support about the other one. If that read failed, it says there may be one.
+- A running plan on each site: the new-site plan keeps its buttons, and the profile says they also
+  pay for an older egghead plan, and to email Support about it. If that read failed, it says there
+  may be one.
+- Someone who pays but has no library access, such as a team's owner without a seat, reads that
+  their own account doesn't have it, and whom to email if they need it.
 - A team handed back to Rails opens only through the import. Until the import names it, the
   profile and the button leave it to Support.
 - Both buttons repeat the lookup and read Stripe again. Cancel ends the one past-due plan. If the
