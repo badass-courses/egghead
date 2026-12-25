@@ -3672,9 +3672,11 @@ async function writerTables(
 }
 // --- Native signup (CB sign-up slice 2): the intent table and its sign-in tokens ---
 /** Applies the reviewed intent migration and re-pins the fixture's schema file to it. */
-async function addNativeSignup(f: Awaited<ReturnType<typeof setup>>) {
+const addNativeSignup = (f: Awaited<ReturnType<typeof setup>>) =>
+  applyMigration(f, "0002-native-signup-intent.sql");
+async function applyMigration(f: Awaited<ReturnType<typeof setup>>, name: string) {
   const sql = await readFile(
-    new URL("../apps/web/src/signup/migrations/0002-native-signup-intent.sql", import.meta.url),
+    new URL(`../apps/web/src/signup/migrations/${name}`, import.meta.url),
     "utf8",
   );
   await sequence(
@@ -6273,6 +6275,28 @@ void test("CLI native request: a CourseBuilder-native subject is planned, sealed
       ),
       [{ source: "cb_native_request", liftedAt: null }],
     );
+  }));
+
+void test("CLI native request: a former address stops the run by name and erases nothing", async () =>
+  fixture(async (f) => {
+    await applyMigration(f, "0004-member-email-change.sql");
+    const native = await nativeTarget(f);
+    const former = await suppressionHmac("former@example.invalid", key);
+    await f.db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'target',?,?,'done')",
+      [randomUUID(), former, f.hmac],
+    );
+    const bytes = canonicalNativeRequests({
+      ...native.reviewed,
+      requests: [{ ...native.request, hmac: former }],
+    });
+    await writeFile(native.file, bytes);
+    f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+    await assert.rejects(
+      runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      { code: "NATIVE_REQUEST_FORMER_ADDRESS" },
+    );
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
   }));
 
 void test("CLI native request: a changed, reformatted, unpinned or removed request file refuses apply", async () =>

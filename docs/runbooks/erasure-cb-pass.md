@@ -111,6 +111,21 @@ Each step waits on the one before:
 
 Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
 
+**A request naming a former address** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. An operator changed that member's email, and the pass only finds people by the address they have now. It doesn't follow the old address by itself, because addresses are reassigned and the request could be from its new owner. Confirm with Support that the request comes from the member, then file it again under the account's current hash:
+
+```sql
+SELECT later.newHmac
+FROM egghead_MemberEmailChange former
+JOIN egghead_MemberEmailChange later ON later.userId = former.userId
+WHERE former.oldHmac = '<suppression HMAC of the address in the request>'
+  AND former.state NOT IN ('undo_pending', 'undone')
+  AND later.state NOT IN ('undo_pending', 'undone')
+ORDER BY later.createdAt DESC
+LIMIT 1;
+```
+
+The pass deletes the member's `egghead_MemberEmailChange` rows with the rest of the account, by `userId`.
+
 **A qualifying request is the erasure time.** Its `requestedAt` becomes the subject's erasure boundary for Stripe evidence and activity checks, and its authority source is `cb-native-request`. The person's own life before the request is not treated as a return:
 
 - their sessions, tokens and native signup rows are deleted;

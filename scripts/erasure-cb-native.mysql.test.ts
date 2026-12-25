@@ -40,6 +40,7 @@ import {
   parseNativeRequests,
   railsNeverKnew,
   readNativeRequests,
+  refuseFormerAddresses,
   type NativeRequest,
 } from "./erasure-cb-native-request";
 import { sourceFingerprint } from "./erasure-cb-evidence";
@@ -324,6 +325,18 @@ async function seedNativeLife(id: string, hmac: string) {
   });
 }
 
+/** An operator-made email change for `userId`: hashes only. */
+async function plantEmailChange(userId: string, from: string, to: string, state: string) {
+  await insert("MemberEmailChange", {
+    id: randomUUID(),
+    userId,
+    oldHmac: await suppressionHmac(from, key),
+    newHmac: await suppressionHmac(to, key),
+    state,
+    createdAt: beforeRequest,
+  });
+}
+
 async function migration(name: string) {
   const sql = await readFile(
     new URL(`../apps/web/src/signup/migrations/${name}`, import.meta.url),
@@ -361,6 +374,7 @@ before(async () => {
       ...(await migration("0001-legacy-identity-index.sql")),
       ...(await migration("0002-native-signup-intent.sql")),
       ...(await migration("0003-payment-resolution.sql")),
+      ...(await migration("0004-member-email-change.sql")),
     ],
     async (sql) => {
       await db.query(sql);
@@ -384,6 +398,7 @@ before(async () => {
     reason: "payment_confirmed",
     resolvedAt: "2026-11-01 00:00:00.123",
   });
+  await plantEmailChange("solo", "solo-before@example.invalid", "solo@example.invalid", "done");
   await seedBuyer({ id: "team", subscriptionFields: fields("team", ["member"]) });
   await seedBuyer({
     id: "oddkey",
@@ -516,6 +531,7 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
     "egghead_Session",
     "egghead_NativeSignupIntent",
     "egghead_VerificationToken",
+    "egghead_MemberEmailChange",
     "egghead_Subscription",
     "egghead_MerchantCustomer",
     "egghead_MerchantCharge",
@@ -545,6 +561,7 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   const text = JSON.stringify(remaining);
   assert.equal(text.includes("stripeSubscriptionCheckout"), false);
   assert.equal(text.includes('"solo"'), false);
+  assert.equal(text.includes(await suppressionHmac("solo-before@example.invalid", key)), false);
   assert.equal(text.includes("solo@example.invalid"), false);
   assert.ok(remaining["egghead_ErasureSuppression"]?.some((row) => row["hmac"] === solo.hmac));
   const subscription = remaining["egghead_Subscription"]?.find(
@@ -573,6 +590,60 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
     (await capture()).candidates.some((entry) => entry.id === "solo"),
     false,
   );
+});
+
+void test("a request naming a former address stops for review; a current, undone or unknown one doesn't", async () => {
+  await plantEmailChange("norequest", "nr-1@example.invalid", "nr-2@example.invalid", "done");
+  await plantEmailChange("norequest", "nr-2@example.invalid", "nr-3@example.invalid", "undone");
+  const refuse = async (address: string) =>
+    refuseFormerAddresses(db, columns, [await suppressionHmac(address, key)]);
+  await assert.rejects(refuse("nr-1@example.invalid"), { code: "NATIVE_REQUEST_FORMER_ADDRESS" });
+  await refuse("nr-2@example.invalid");
+  await refuse("nr-3@example.invalid");
+  await refuse("stranger@example.invalid");
+  // Before the DDL is applied the table is absent, and nothing reads it.
+  await refuseFormerAddresses(
+    db,
+    columns.filter((column) => column.table !== "egghead_MemberEmailChange"),
+    [await suppressionHmac("nr-1@example.invalid", key)],
+  );
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'norequest'");
+});
+
+void test("the change table joins to users whatever the database's default collation", async () => {
+  const other = `${database}_unicode`;
+  await db.query(
+    `CREATE DATABASE ${identifier(other)} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+  );
+  try {
+    await db.query(`USE ${identifier(other)}`);
+    const ddl = await readFile(
+      new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
+      "utf8",
+    );
+    await sequence(
+      [
+        ...fixtureStatements(ddl).filter((sql) => sql.startsWith("CREATE TABLE `egghead_User` ")),
+        ...(await migration("0004-member-email-change.sql")),
+      ],
+      async (sql) => {
+        await db.query(sql);
+      },
+    );
+    // Plain queries: the driver's prepared statements stay on the first database.
+    await db.query("INSERT INTO egghead_User (id, email) VALUES ('joined', 'j@example.invalid')");
+    await db.query(
+      "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, 'joined', ?, ?, 'done')",
+      [randomUUID(), "a".repeat(64), "b".repeat(64)],
+    );
+    const [joined] = await db.query(
+      "SELECT u.id FROM egghead_MemberEmailChange c JOIN egghead_User u ON u.id = c.userId",
+    );
+    assert.deepEqual(joined, [{ id: "joined" }]);
+  } finally {
+    await db.query(`USE ${identifier(database)}`);
+    await db.query(`DROP DATABASE ${identifier(other)}`);
+  }
 });
 
 void test("a team owner holds rather than scrubbing a member's seat", async () => {

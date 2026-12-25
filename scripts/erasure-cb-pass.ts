@@ -31,6 +31,7 @@ import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
   readNativeRequests,
+  refuseFormerAddresses,
 } from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -781,6 +782,15 @@ export async function runCli(
     const fullHmacs = new Set([...discovery.matches.values()].map((match) => match.hmac));
     const fullCandidateBytes =
       JSON.stringify({ version: 2, hmacs: [...fullHmacs].toSorted() }) + "\n";
+    // A request naming an address its member has since changed has no candidate.
+    // Say so before the generic refusals below.
+    await refuseFormerAddresses(
+      db,
+      columns,
+      (nativeRequests?.file.requests ?? [])
+        .map((request) => request.hmac)
+        .filter((hmac) => !fullHmacs.has(hmac)),
+    );
     const matches = selectSubjects(discovery.matches, subjects);
     const candidateBytes =
       JSON.stringify({

@@ -31,7 +31,7 @@ import {
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
 import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
-import type { RailsFacts } from "./erasure-cb-model";
+import type { Column, RailsFacts } from "./erasure-cb-model";
 
 /** The suppression `source` a native request writes. Rails loads use `rails_mailkick`. */
 export const NATIVE_REQUEST_SOURCE = "cb_native_request";
@@ -290,6 +290,27 @@ export function applyNativeRequests(input: {
     });
   }
   return { rails, findings };
+}
+
+/**
+ * Refuses a request that names a member's former address
+ * (egghead_MemberEmailChange). The pass finds people by the address they have
+ * now. It must not follow the old one by itself: addresses are reassigned, so
+ * the request could be from someone else. The desk reviews it and files the
+ * request under the account's current hash (docs/runbooks/erasure-cb-pass.md).
+ */
+export async function refuseFormerAddresses(
+  db: Pick<Connection, "execute">,
+  columns: readonly Pick<Column, "table">[],
+  undiscovered: readonly string[],
+): Promise<void> {
+  const table = "egghead_MemberEmailChange";
+  if (!undiscovered.length || !columns.some((column) => column.table === table)) return;
+  const [rows] = await db.execute<RowDataPacket[]>(
+    `SELECT 1 AS present FROM ${table} WHERE oldHmac IN (${undiscovered.map(() => "?").join(", ")}) AND state NOT IN ('undo_pending', 'undone') LIMIT 1`,
+    [...undiscovered],
+  );
+  if (rows.length) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
 }
 
 const suppressionRows = z.array(
