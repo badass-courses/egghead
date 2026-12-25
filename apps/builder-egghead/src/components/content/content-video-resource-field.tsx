@@ -67,6 +67,13 @@ interface ContentVideoResourceFieldProps<T extends ContentResourceBase> {
 	videoResource?: VideoResource | null
 
 	/**
+	 * The last upload, until the page's own data has caught up with it. An older
+	 * refresh can arrive first, and must not bring the previous video back. The
+	 * caller keeps it somewhere a refresh doesn't reset.
+	 */
+	uploadedVideoId: React.RefObject<string | null>
+
+	/**
 	 * Label to display for the video field
 	 */
 	label?: string
@@ -110,6 +117,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	resource,
 	form,
 	videoResource: initialVideoResource,
+	uploadedVideoId,
 	label = 'Video',
 	thumbnailEnabled = false,
 	showTranscript = true,
@@ -119,19 +127,15 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 }: ContentVideoResourceFieldProps<T>) => {
 	const router = useRouter()
 	const [videoResourceId, setVideoResourceId] = React.useState(
-		initialVideoResource?.id,
+		() => uploadedVideoId.current ?? initialVideoResource?.id,
 	)
 
-	// The last upload, until the page's own data has caught up with it. An older
-	// refresh can arrive first, and must not bring the previous video back.
-	const uploadedId = React.useRef<string | null>(null)
-
 	React.useEffect(() => {
-		if (uploadedId.current && uploadedId.current !== initialVideoResource?.id)
-			return
-		uploadedId.current = null
+		const uploaded = uploadedVideoId.current
+		if (uploaded && uploaded !== initialVideoResource?.id) return
+		uploadedVideoId.current = null
 		setVideoResourceId(initialVideoResource?.id)
-	}, [initialVideoResource?.id])
+	}, [initialVideoResource?.id, uploadedVideoId])
 
 	const { videoResource, waitingFor, slow, failed, reprocess } =
 		useEditorVideo(videoResourceId)
@@ -156,7 +160,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	const handleUploaded = (videoResourceId: string) => {
 		setReplacingVideo(false)
 		setVideoUploadStatus('finalizing upload')
-		uploadedId.current = videoResourceId
+		uploadedVideoId.current = videoResourceId
 		setVideoResourceId(videoResourceId)
 		form.setValue('fields.videoResourceId', videoResourceId)
 	}
@@ -169,7 +173,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 					videoResourceId: videoResource.id,
 				})
 
-				uploadedId.current = null
+				uploadedVideoId.current = null
 				setVideoResourceId(undefined)
 				form.setValue('fields.videoResourceId', undefined)
 			} catch (error) {
