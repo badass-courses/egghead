@@ -30,8 +30,8 @@ import {
 } from '@coursebuilder/core/events/resource-chat'
 import { createInngestMiddleware } from '@coursebuilder/server/create-inngest-middleware'
 import DeepgramProvider from '@coursebuilder/core/providers/deepgram'
-import OpenAIProvider from '@coursebuilder/core/providers/openai'
-import PartykitProvider from '@coursebuilder/core/providers/partykit'
+import { MockOpenAIProvider } from '@coursebuilder/core/providers/openai'
+import { MockPartykitProvider } from '@coursebuilder/core/providers/partykit'
 
 import {
 	EGGHEAD_COURSE_CREATED_EVENT,
@@ -84,13 +84,13 @@ const middleware = createInngestMiddleware({
 	db: courseBuilderAdapter,
 	siteRootUrl: env.NEXT_PUBLIC_URL,
 	mediaUploadProvider: new UTApi(),
-	openaiProvider: OpenAIProvider({
-		apiKey: env.OPENAI_API_KEY,
-		partyUrlBase: env.NEXT_PUBLIC_PARTY_KIT_URL,
-	}),
-	partyProvider: PartykitProvider({
-		partyUrlBase: env.NEXT_PUBLIC_PARTY_KIT_URL,
-	}),
+	// Only the resource-chat job calls this. It streamed its answers over the
+	// live-update service, and no screen offers it any more.
+	openaiProvider: MockOpenAIProvider,
+	// The live-update service has shut down. CourseBuilder's jobs await each
+	// broadcast, and one that throws fails the job before it sends its next
+	// events, so they get core's provider that does nothing.
+	partyProvider: MockPartykitProvider,
 	transcriptProvider: DeepgramProvider({
 		apiKey: env.DEEPGRAM_API_KEY,
 		callbackUrl: `${callbackBase}/api/coursebuilder/webhook/deepgram`,

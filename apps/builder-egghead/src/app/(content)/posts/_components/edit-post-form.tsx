@@ -2,13 +2,11 @@
 
 import * as React from 'react'
 import { PostMetadataFormFields } from '@/app/(content)/posts/_components/edit-post-form-metadata'
-import { MobileEditPostForm } from '@/app/(content)/posts/_components/edit-post-form-mobile'
 import {
 	onPostPublish,
 	onPostSave,
 } from '@/app/(content)/posts/[slug]/edit/actions'
 import { ImageResourceUploader } from '@/components/image-uploader/image-resource-uploader'
-import { env } from '@/env.mjs'
 import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { Post, PostSchema } from '@/lib/posts'
 import { EditPostSchema } from '@/lib/posts/schemas'
@@ -104,7 +102,9 @@ export function EditPostForm({
 			form={form}
 			availableWorkflows={[]}
 			sendResourceChatMessage={sendResourceChatMessage}
-			hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+			// Required by the package, but only its AI assistant uses it, and that
+			// needs the live-update service, which has shut down.
+			hostUrl=""
 			user={session?.data?.user}
 			onSave={onPostSave}
 			onPublish={onPostPublish}
@@ -157,7 +157,6 @@ export function EditPostForm({
 					),
 					toolComponent: <PublishPostChecklist key={'post-checklist'} />,
 				},
-				{ id: 'assistant' },
 				...(isAdmin
 					? [
 							{
