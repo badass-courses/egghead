@@ -2,7 +2,7 @@
 
 import * as React from 'react'
 import { onPromptSave } from '@/app/(content)/prompts/[slug]/edit/actions'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
+import { noAssistant } from '@/components/resource-form/no-assistant'
 import { PromptSchema, type Prompt } from '@/lib/prompts'
 import { updatePrompt } from '@/lib/prompt-actions'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
@@ -50,17 +50,7 @@ export function EditPromptForm({ prompt }: EditPromptFormProps) {
 			resourceSchema={PromptSchema}
 			getResourcePath={(slug) => `/prompts/${slug}`}
 			updateResource={updatePrompt}
-			availableWorkflows={[
-				{
-					value: 'prompt-prompt-default-g8v77',
-					label: 'Prompt Chat',
-					default: true,
-				},
-			]}
-			sendResourceChatMessage={sendResourceChatMessage}
-			// Required by the package, but only its AI assistant uses it, and that
-			// needs the live-update service, which has shut down.
-			hostUrl=""
+			{...noAssistant}
 			user={session?.user}
 			onSave={onPromptSave}
 		>

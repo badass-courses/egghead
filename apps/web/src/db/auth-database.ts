@@ -98,7 +98,7 @@ type AuthPoolPurpose = "request" | "deferred-token";
 
 export type AuthSqlConnection = Pick<
   mysql.PoolConnection,
-  "query" | "execute" | "beginTransaction" | "commit" | "rollback" | "release"
+  "query" | "execute" | "beginTransaction" | "commit" | "rollback" | "release" | "destroy"
 >;
 export type AuthSqlPool = Pick<mysql.Pool, "query" | "execute" | "end"> & {
   getConnection: () => Promise<AuthSqlConnection>;
@@ -194,6 +194,13 @@ function guardAuthPool(raw: mysql.Pool, purpose: AuthPoolPurpose): AuthSqlPool {
           if (lease === "leased") {
             lease = "released";
             connection.release();
+          }
+        },
+        // Closes the connection for good. It counts as released.
+        destroy: () => {
+          if (lease === "leased") {
+            lease = "released";
+            connection.destroy();
           }
         },
       });

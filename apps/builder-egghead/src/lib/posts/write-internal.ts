@@ -2,7 +2,6 @@ import 'server-only'
 
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import {
 	contentResource,
 	contentResourceResource,
@@ -31,6 +30,8 @@ import {
 	determineEggheadAccess,
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
+	endEggheadLesson,
+	getEggheadUserProfile,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -207,10 +208,12 @@ export async function writePostUpdateToDatabase(input: {
 		await createNewPostVersion(updatedPost, updatedById)
 		if (local) updatedPost.currentVersionId = `version~${newContentHash}`
 		else if (updatedPost.fields.eggheadLessonId) {
-			await createEggheadLessonVersion(
-				updatedPost.fields.eggheadLessonId,
-				'Post metadata updated',
-			)
+			const { id: eggheadUserId } = await getEggheadUserProfile(updatedById)
+			await createEggheadLessonVersion({
+				eggheadLessonId: updatedPost.fields.eggheadLessonId,
+				eggheadUserId,
+				versionNote: 'Post metadata updated',
+			})
 		}
 	}
 
@@ -463,9 +466,7 @@ export async function deletePostFromDatabase(id: string) {
 	}
 
 	if (post.fields.eggheadLessonId) {
-		await eggheadPgQuery(`UPDATE lessons SET state = 'retired' WHERE id = $1`, [
-			post.fields.eggheadLessonId,
-		])
+		await endEggheadLesson(post.fields.eggheadLessonId)
 	}
 
 	await db

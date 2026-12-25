@@ -115,15 +115,21 @@ export function createAuthConfig({
 
         return linkedUser ? true : `/login?error=${GITHUB_EMAIL_UNVERIFIED_ERROR}`;
       },
-      session: ({ session, user }) => {
-        if (session.user && user.id) {
-          session.user.id = user.id;
-          session.user.role =
-            user.role === "admin" || user.role === "contributor" ? user.role : "user";
-        }
-
-        return session;
-      },
+      /**
+       * The browser and `auth()` both read this answer. Auth.js passes in whole
+       * stored rows, so name each value the site uses; the rest stays here.
+       * Always return `user`: without it, `auth()` falls back to the whole row.
+       */
+      session: ({ session, user }) => ({
+        user: {
+          id: user.id,
+          name: user.name ?? null,
+          email: user.email,
+          image: user.image ?? null,
+          role: user.role === "admin" || user.role === "contributor" ? user.role : "user",
+        },
+        expires: session.expires,
+      }),
     },
     pages: {
       error: "/login",

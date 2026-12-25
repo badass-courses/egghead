@@ -188,7 +188,9 @@ export function observedState(pin: PaymentPin, session: PaymentObservation) {
     session.currency !== order.currency
   )
     return null;
-  if (session.status === "complete") return "paid_pending";
+  // `complete` alone is not a payment.
+  if (session.status === "complete")
+    return session.paymentStatus === "paid" ? "paid_pending" : null;
   if (session.paymentStatus !== "unpaid") return null;
   if (session.status === "expired") return "pay_expired";
   return session.status === "open" ? "pay_open" : null;
