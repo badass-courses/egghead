@@ -16,6 +16,7 @@ import SignupCheckout from "../../src/app/signup/checkout/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import Thanks from "../../src/app/thanks/subscription/page";
 import GuestThanks from "../../src/app/signup/thanks/page";
+import CheckoutSupport from "../../src/app/checkout/support/page";
 
 const f = vi.hoisted(() => ({
   writes: vi.fn(),
@@ -416,6 +417,36 @@ it("resumes only the recorded session and waits for expiry before a replacement"
   );
   expect(f.open).toHaveBeenCalledOnce();
 });
+it.each(["guest", "signed-in"])(
+  "sends a %s buyer who has already paid to Support when the old checkout can't be closed",
+  async (buyer) => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const guest = buyer === "guest";
+    const old = { attempt: attempt(guest), sessionId: "cs_synthetic" };
+    f.retrieve.mockResolvedValue({ customer: "cus_synthetic", status: "complete" });
+    f.reserve.mockResolvedValue({ kind: "inspect", ...old });
+    f.expire.mockRejectedValue(new Error("No answer about owner@example.test"));
+    const fields = form();
+    if (guest) {
+      f.user.mockResolvedValue(null);
+      f.route.mockResolvedValue({ kind: "cb_new" });
+      f.inbox.mockResolvedValue(owner.email);
+      fields.set("t", "synthetic");
+    }
+    await expect(
+      (guest ? continueNativeSignupCheckout : startSubscriptionCheckout)(fields),
+    ).rejects.toThrow(new Error("redirect:/checkout/support"));
+    expect(f.expire.mock.calls[0]?.[0]).toMatchObject({
+      action: guest ? "expire-team-signup-checkout" : "expire-team-checkout",
+      sessionId: old.sessionId,
+    });
+    expect(f.open).not.toHaveBeenCalled();
+    // Nothing about the buyer or the cause.
+    expect(errors.mock.calls).toEqual([["Team checkout needs review"]]);
+    errors.mockRestore();
+    expect(await render(<CheckoutSupport />)).toContain('href="mailto:support@egghead.io"');
+  },
+);
 it("refuses a guest team checkout in a signed-in account before reading the guest inbox", async () => {
   const guest = form();
   guest.set("t", "synthetic");
