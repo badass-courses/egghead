@@ -6389,11 +6389,14 @@ for (const state of ["stripe_pending", "undo_pending"])
           "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'target',?,?,?,?)",
           [randomUUID(), from, to, recorded, `2022-01-0${day}`],
         );
-      if (state === "stripe_pending") await plant(staleHmac, f.hmac, state, 1);
+      if (state === "stripe_pending") await plant(staleHmac, f.hmac, state, 2);
       else {
-        await plant(f.hmac, staleHmac, state, 1);
-        await plant(staleHmac, f.hmac, "moved_back", 2);
+        await plant(f.hmac, staleHmac, state, 2);
+        await plant(staleHmac, f.hmac, "moved_back", 3);
       }
+      // An earlier change that finished. It leaves nothing behind in Stripe.
+      const start = state === "stripe_pending" ? staleHmac : f.hmac;
+      await plant(await suppressionHmac("first@example.invalid", key), start, "done", 1);
       await f.db.execute(
         "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
       );

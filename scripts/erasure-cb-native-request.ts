@@ -393,8 +393,9 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
  *
- * This doesn't replace Support's check. They also confirm, some other way, that
- * the account is the person's who asked.
+ * It knows only the changes operators recorded, so it doesn't replace Support's
+ * check. They also confirm, some other way, that the account is the person's who
+ * asked.
  *
  * `lock` reads the newest committed rows, and holds back new ones until the
  * caller's transaction ends.

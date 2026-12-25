@@ -142,16 +142,17 @@ used, and that a live Stripe key only ever meets the production database.
 
 ## What to keep, and when to delete it
 
-Every file here is personal data. `request.json` and `receipt.json` hold both
-addresses, and `plan.json` holds the account id and Stripe customer ids. Always
-delete the **whole folder**, never one file, and cross it off the list.
+**Every file here is personal data, the plan file included.** `request.json` and
+`receipt.json` hold both addresses. `plan.json` holds the account id, Stripe
+customer ids and hashes of the addresses and the request. Always delete the
+**whole folder**, never one file, and cross it off the list.
 
 - **A finished change or undo:** Lockjaw keeps its folder for 30 days after `done`
   or `undone`, then deletes it. Until an undo says `undone`, keep its folder and
   the original one.
 - **A refused attempt:** delete it once it's certain that nothing was recorded. A
-  dry run never records anything. For an apply, look for the `id` in its
-  `plan.json`:
+  dry run never records anything. For an apply, first make sure no run of it is
+  still going, on any machine. Then look for the `id` in its `plan.json`:
 
   ```sql
   SELECT id FROM egghead_User WHERE id = 'the account id';
@@ -173,7 +174,10 @@ delete the **whole folder**, never one file, and cross it off the list.
   [that step](erasure-cb-pass.md) first. Find the folders in the list by account
   id, because one member can have several cases. Look through it by case too: a
   request refused for a wrong account id has the member's addresses under another
-  id. Then run this. It must print nothing:
+  id. **Run this before you delete them, and again after.** Before, it must list
+  files in the folders you found. If it doesn't, `CUSTODY` or `USER_ID` is wrong. It
+  can't list a request for another account id, or an undo refused at its dry run, so
+  find those in the list. After, it must print nothing:
 
   ```sh
   USER_ID="the account id"
@@ -218,7 +222,15 @@ run the same command again.** That's `INPUT_INVALID`, `LINKED_ACCOUNTS_UNCONFIRM
 `APPROVAL_REQUIRED`, `WRONG_DATABASE` and `KEY_MISMATCH`. For `PLAN_MISMATCH`, check
 the files and `--expect-plan` against `dry-run.txt` first.
 
-For any other refusal from an apply:
+**For any other refusal from an undo's apply, the steps below don't fit.** Keep both
+folders, make sure no run of it is still going, and look at the original change's
+row, as in ["What to keep, and when to delete it"](#what-to-keep-and-when-to-delete-it):
+
+- `undo_pending`: run the undo's own apply again, with its own plan.
+- `done`: do a new undo dry run, in a new folder.
+- `undone`: it finished.
+
+For any other refusal from a change's apply:
 
 1. **Keep the old folder and its receipt.** If the change was recorded, that
    receipt is the only way to finish or undo it. Save these before you make a new
@@ -312,6 +324,14 @@ pnpm member:email-change --undo "$RECEIPT" \
   | tee "$PRIVATE/dry-run.txt"
 ```
 
+`refusals` must be empty.
+
+**Before you apply, open the receipt at `$RECEIPT` and the `request.json` beside
+it.** Compare the case, the account id and both addresses, character by character,
+with what Support asked you to undo. The output never shows an address, so nothing
+else catches the wrong receipt. Support must also confirm that the member still
+controls the address they're going back to. If anything doesn't match, stop.
+
 Then apply that plan, starting within 24 hours. Both values come from the undo's
 own dry run, not the original one:
 
@@ -387,7 +407,7 @@ stops partway" before you treat the change as not made.
 | `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                     |
 | `PLAN_MISMATCH`                                                                                            | The plan file or `--expect-plan` is wrong, or something changed since the dry run. Follow "If it stops partway".                                                                                                    |
 | `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run, or since it finished. Run the same command once more, and follow "If it stops partway". |
-| `CHANGE_PENDING`                                                                                           | It comes with another code. The account has already moved, and the change isn't finished. The other code says what to do.                                                                                           |
+| `CHANGE_PENDING`                                                                                           | It comes with another code. The account has already moved, and the change isn't finished. The other code says what to do. A refusal without it proves nothing: check the change's row.                              |
 | `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                        |
 
 ## Before the first real member

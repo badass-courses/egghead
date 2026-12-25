@@ -201,18 +201,19 @@ async function moveCustomers(
     async ({ id }) => {
       const judged = await judgeCustomer(stripe, db, move, { id, mapped: true, live });
       if (!judged || "refusal" in judged)
-        return refuseChange(judged?.refusal ?? "STRIPE_CUSTOMER_UNCLEAR");
+        return refuseChange(judged?.refusal ?? "STRIPE_CUSTOMER_UNCLEAR", "CHANGE_PENDING");
       // Deleted in Stripe since: there is no address left to change.
       if (judged.fact.at === "deleted") return false;
       if (judged.fact.action !== "change" || !(await isMembersCustomer(db, id, move)))
-        return refuseChange("STRIPE_CUSTOMER_UNCLEAR");
+        return refuseChange("STRIPE_CUSTOMER_UNCLEAR", "CHANGE_PENDING");
       if (judged.fact.at === "to") return false;
       if ((await readRecord(db, plan.id, move)) !== pending) return refuseChange("CHANGED_SINCE");
       if (await readSuppressed(db, move))
         return refuseChange("ADDRESS_SUPPRESSED", "CHANGE_PENDING");
       await stripe.customers.update(id, { email: move.to });
       const after = await stripe.customers.retrieve(id);
-      if (after.deleted || customerAt(after.email, move) !== "to") refuseChange("STRIPE_FAILED");
+      if (after.deleted || customerAt(after.email, move) !== "to")
+        refuseChange("STRIPE_FAILED", "CHANGE_PENDING");
       // Another run finished while this write was on its way. If that is all,
       // Stripe is right. If it was undone too, Stripe now has the wrong address.
       // Stop here, and running this again says which.
@@ -286,7 +287,7 @@ export async function applyChange(
   } catch (error) {
     if (error instanceof EmailChangeRefused) throw error;
     // The account has moved and the record says Stripe is pending.
-    return refuseChange("STRIPE_FAILED");
+    return refuseChange("STRIPE_FAILED", "CHANGE_PENDING");
   }
   // The last write can have crossed an erasure that began meanwhile.
   if (await readSuppressed(db, move)) refuseChange("ADDRESS_SUPPRESSED", "CHANGE_PENDING");

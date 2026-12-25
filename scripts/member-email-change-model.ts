@@ -48,7 +48,8 @@ export type RefusalCode =
   | "CHANGE_NOT_RECORDED"
   | "CHANGE_ALREADY_UNDONE"
   | "CHANGED_SINCE"
-  /** With another code: the account has moved, and the change isn't finished. */
+  /** With another code: the account has moved, and the change isn't finished.
+   * Its absence proves nothing: read the change's row. */
   | "CHANGE_PENDING"
   | "TRY_AGAIN";
 
