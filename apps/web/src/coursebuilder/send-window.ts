@@ -9,7 +9,8 @@ export const SEND_WINDOW_MS = 5 * 60 * 1000;
 const SEND_TOKEN = "sent";
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
-/** The marker couldn't be saved. Value-free: never carries the driver's cause. */
+/** The marker may not have been saved: a lost reply can hide one that was.
+ * Value-free: never carries the driver's cause. */
 export class SendWindowError extends Error {
   constructor() {
     super("Send window: store failed");
@@ -32,10 +33,10 @@ const markRows = z.array(
  * repeated request could otherwise mail one inbox without limit. A marker row
  * in the token table, under the address's suppression HMAC (no address or
  * reversible hash), holds the window. The erasure pass finds it by the same HMAC.
- * Returns false when a
- * live marker exists or a concurrent request took it first, and throws when the
- * marker can't be saved, because nothing was sent. Uses only the reviewed token
- * statements.
+ * Returns false when a live marker exists or a concurrent request took it first,
+ * and throws when the save fails, so nothing is sent. The marker may be there
+ * anyway, and the next request then waits out the window. Uses only the
+ * reviewed token statements.
  *
  * Renewal is atomic per address: an expired marker is removed only by a
  * delete conditioned on `expires <= now`, so a concurrent request can never
