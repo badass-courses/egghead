@@ -212,10 +212,11 @@ const caller = (who: Actor) => {
 };
 
 describe("reading reminder emails", () => {
-  const read = (session: Actor["session"] | null, ability: Actor["ability"]) => {
+  const reader = { ...owner.user, role: "user" as const, roles: [] };
+  const read = (user: Actor["user"] | typeof reader | null, ability: Actor["ability"]) => {
     const api = createCallerFactory(eventsRouter)({
       db: mockedDb,
-      session: session ?? { user: null, expires: "" },
+      session: { user, expires: "2099-01-01" },
       ability,
       headers: new Headers(),
     });
@@ -226,16 +227,15 @@ describe("reading reminder emails", () => {
     ];
   };
   it("needs an editor", async () => {
-    const reader = { ...owner.user, role: "user" as const, roles: [] };
     const signedOut = read(null, getAbility({}));
-    const noRole = read({ ...owner.session, user: reader }, getAbility({ user: reader }));
+    const noRole = read(reader, getAbility({ user: reader }));
     await Promise.all([
       ...signedOut.map((call) => expect(call).rejects.toMatchObject({ code: "UNAUTHORIZED" })),
       ...noRole.map((call) => expect(call).rejects.toMatchObject({ code: "FORBIDDEN" })),
     ]);
   });
   it("answers an editor", async () => {
-    const answers = await Promise.all(read(owner.session, owner.ability));
+    const answers = await Promise.all(read(owner.user, owner.ability));
     expect(answers).toEqual([null, [], { emails: [], refs: [] }]);
   });
 });

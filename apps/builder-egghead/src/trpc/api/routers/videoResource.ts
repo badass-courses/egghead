@@ -24,7 +24,7 @@ export const videoResourceRouter = createTRPCRouter({
 		.query(async ({ input }) => {
 			return courseBuilderAdapter.getVideoResource(input.videoResourceId)
 		}),
-	getPaginated: protectedProcedure
+	getPaginated: editorProcedure
 		.input(
 			z
 				.object({

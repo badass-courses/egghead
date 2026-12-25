@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ video: vi.fn(), images: vi.fn() }))
+const mocks = vi.hoisted(() => ({ video: vi.fn(), videos: vi.fn(), images: vi.fn() }))
 vi.mock('server-only', () => ({}))
 vi.mock('@/server/auth', () => ({ getServerAuthSession: vi.fn() }))
 vi.mock('@/lib/image-resource-query', () => ({ getAllImageResources: mocks.images }))
-vi.mock('@/lib/video-resource-query', () => ({}))
+vi.mock('@/lib/video-resource-query', () => ({ getPaginatedVideoResources: mocks.videos }))
 vi.mock('@/lib/video-resource-attachments', () => ({}))
 vi.mock('@/db', () => ({ db: {}, courseBuilderAdapter: { getVideoResource: mocks.video } }))
 
@@ -37,19 +37,22 @@ function calls(signedIn: typeof user | null) {
 		ability: getAbility(signedIn ? { user: signedIn } : {}),
 		headers: new Headers(),
 	}
+	const videos = videoResourceRouter.createCaller(context)
 	return [
-		videoResourceRouter.createCaller(context).get({ videoResourceId: 'video' }),
+		videos.get({ videoResourceId: 'video' }),
+		videos.getPaginated(),
 		imageResourceRouter.createCaller(context).getAll(),
 	]
 }
 
-describe('looking up a video or listing images', () => {
+describe('looking up a video, or listing videos or images', () => {
 	beforeEach(() => {
 		mocks.video.mockReset().mockResolvedValue({ id: 'video' })
+		mocks.videos.mockReset().mockResolvedValue({ data: [] })
 		mocks.images.mockReset().mockResolvedValue([])
 	})
 	it('answers an editor', async () => {
-		expect(await Promise.all(calls(user))).toEqual([{ id: 'video' }, []])
+		expect(await Promise.all(calls(user))).toEqual([{ id: 'video' }, { data: [] }, []])
 	})
 	it.each([
 		['signed out', null, 'UNAUTHORIZED'],
@@ -61,6 +64,7 @@ describe('looking up a video or listing images', () => {
 			),
 		)
 		expect(mocks.video).not.toHaveBeenCalled()
+		expect(mocks.videos).not.toHaveBeenCalled()
 		expect(mocks.images).not.toHaveBeenCalled()
 	})
 })
