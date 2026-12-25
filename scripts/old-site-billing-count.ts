@@ -208,19 +208,27 @@ async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R
 
 const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata);
 
+/** A bad row is one plan's answer. A failed read ends the count. */
+const isBadRow = (error: unknown) => error instanceof z.ZodError || error instanceof SyntaxError;
+
 const fieldRows = z.tuple([z.array(z.object({ fields: z.unknown() })), z.unknown()]);
 const json = (value: unknown): unknown => (typeof value === "string" ? JSON.parse(value) : value);
 
 /** Our own row says why the new site bills this plan: it moved over from the old
- * site, or it was bought here. The import's rows say neither.
+ * site, or it was bought here. The import's rows say neither, and an old row of an
+ * ended plan or another customer says nothing about this one.
  */
-async function isRecorded(db: RenewalSql, subscriptionId: string, imported: boolean) {
+async function isRecorded(db: RenewalSql, plan: RunningPlan, imported: boolean) {
   const stored = fieldRows.parse(
     await db.execute(
       `SELECT s.fields FROM egghead_MerchantSubscription ms
+       JOIN egghead_MerchantCustomer mc
+         ON ms.merchantCustomerId = mc.id COLLATE utf8mb4_unicode_ci
+         AND ms.merchantCustomerId = CAST(mc.id AS BINARY)
        JOIN egghead_Subscription s ON s.merchantSubscriptionId = ms.id
-       WHERE ms.identifier = ?`,
-      [subscriptionId],
+       WHERE ms.identifier = ? AND mc.identifier = ?
+         AND s.status IN (${CURRENT_SUBSCRIPTION_STATUSES.map(() => "?").join(", ")})`,
+      [plan.id, plan.customer.id, ...CURRENT_SUBSCRIPTION_STATUSES],
     ),
   )[0];
   return stored.some((row) => {
@@ -318,7 +326,7 @@ export async function countOldSiteBilling(input: {
   const moved = await inLanes(input.plans.filter(newSite), async (plan) => ({
     plan,
     imported: mapped.has(plan.id),
-    recorded: await isRecorded(db, plan.id, mapped.has(plan.id)),
+    recorded: await isRecorded(db, plan, mapped.has(plan.id)),
   }));
   const unrecorded = new Set(moved.filter((row) => !row.recorded).map((row) => row.plan.id));
   const oldSite = input.plans.filter((plan) => !newSite(plan) || unrecorded.has(plan.id));
@@ -333,6 +341,14 @@ export async function countOldSiteBilling(input: {
   const notOnStripe = map
     .filter((row) => live.has(row.sourceId) && !running.has(row.id))
     .map((row) => row.id);
+  const owners = new Map<string, ReturnType<typeof importedPlanOwner>>();
+  function ownerOf(plan: RunningPlan) {
+    const known = owners.get(plan.id);
+    if (known) return known;
+    const owner = importedPlanOwner(db, plan.id, plan.customer.id);
+    owners.set(plan.id, owner);
+    return owner;
+  }
   const portals = new Map<string, Promise<ImportedPortal>>();
   const members = new Map<string, { email: string; billingAddress: unknown }>();
   /** Plans on a customer that name no payer, with a map row or without.
@@ -376,7 +392,7 @@ export async function countOldSiteBilling(input: {
         userId: null,
         severalPlans: false,
       };
-    const owner = await importedPlanOwner(db, plan.id, plan.customer.id);
+    const owner = await ownerOf(plan);
     if ("refusal" in owner) return { outcome: owner.refusal, userId: null, severalPlans: false };
     const { userId } = owner;
     const portal = await portalFor(userId);
@@ -417,11 +433,27 @@ export async function countOldSiteBilling(input: {
     try {
       return { ...facts, ...(await outcomeFor(plan)) };
     } catch (error) {
-      // A bad row is one plan's answer. A failed read ends the count.
-      if (!(error instanceof z.ZodError || error instanceof SyntaxError)) throw error;
+      if (!isBadRow(error)) throw error;
       return { ...facts, outcome: "row_unreadable", userId: null, severalPlans: false };
     }
   });
+  // The lookup suggests these plans to them too, and then refuses. They read "We
+  // couldn't load your billing", though somebody else pays, or nobody we know.
+  const named = await planPayers(db, [...running.keys()]);
+  const ownersNotPaying = (
+    await inLanes(input.plans, async (plan) => {
+      const people = [...new Set(named.get(plan.id))];
+      if (people.length === 0) return [];
+      const owner = await ownerOf(plan).catch((error: unknown) => {
+        if (!isBadRow(error)) throw error;
+        return null;
+      });
+      const payer = owner && "userId" in owner ? owner.userId : null;
+      return people
+        .filter((userId) => userId !== payer)
+        .map((userId) => ({ subscriptionId: plan.id, userId }));
+    })
+  ).flat();
   const { blocked } = input;
   const listed = blocked
     ? await inLanes([...members.values()], ({ email }) => blocked(email))
@@ -450,6 +482,9 @@ export async function countOldSiteBilling(input: {
         /** The import still gives access for these, and Stripe doesn't have them
          * running. Many at once: the key is for another Stripe account. */
         importedButNotRunning: notOnStripe.length,
+        /** Members with the owner role on a team, or a grant, whose running plan
+         * somebody else pays for, or nobody we know. */
+        ownersNotPaying: new Set(ownersNotPaying.map((row) => row.userId)).size,
       },
       button: {
         plans: buttons.length,
@@ -490,6 +525,7 @@ export async function countOldSiteBilling(input: {
       plans: counted,
       unknownPlans,
       importedButNotRunning: notOnStripe,
+      ownersNotPaying,
       newSitePlans: moved.map(({ plan, imported, recorded }) => ({
         subscriptionId: plan.id,
         customerId: plan.customer.id,
