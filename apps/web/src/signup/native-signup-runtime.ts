@@ -107,6 +107,14 @@ export async function hasHeldPayment(
 /** A buyer is waiting on this read, and can try again. */
 const SESSION_READ = { timeout: 5000, maxNetworkRetries: 1 };
 const PAID = new Set(["paid", "no_payment_required"]);
+/** Whether a checkout session was paid, or null when Stripe's answer can't say. */
+export function sessionWasPaid(session: {
+  readonly status: string | null;
+  readonly payment_status: string;
+}): boolean | null {
+  if (session.status === "open" || session.status === "expired") return false;
+  return session.status === "complete" && PAID.has(session.payment_status) ? true : null;
+}
 
 /** Stripe's answer about one recorded checkout. An open or expired one is
  * unfinished, and a complete one counts only once it's paid. Anything else
@@ -139,8 +147,8 @@ async function membershipSessionPaid(sessionId: string): Promise<boolean> {
     reportSubscriptionAlert("earlier-payment-missing", { reference });
     throw checkFailed();
   }
-  if (session.status === "open" || session.status === "expired") return false;
-  if (session.status === "complete" && PAID.has(session.payment_status)) return true;
+  const paid = sessionWasPaid(session);
+  if (paid !== null) return paid;
   reportSubscriptionAlert("earlier-payment-unpaid", {
     reference,
     status: session.status,
