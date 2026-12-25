@@ -88,22 +88,22 @@ export async function createEggheadLesson(input: {
 }
 
 /**
- * The state a lesson ends in: `retired` if it was published, `cancelled` if it
- * wasn't. The list holds the states Rails can cancel from, and `cancelled`
- * itself, so a second write keeps it. Decided in the statement that writes it.
+ * Ends a lesson whose post is being deleted: `retired` if it was published,
+ * `cancelled` if it wasn't. The list holds the states Rails can cancel from,
+ * and `cancelled` itself, so a second write keeps it. `updateEggheadLesson`
+ * has the same rule for an archive.
  */
-const ENDED_LESSON_STATE = `CASE
-	WHEN published_at IS NULL AND state IN (
-		'proposed', 'accepted', 'claimed', 'submitted',
-		'updated', 'rejected', 'approved', 'cancelled'
-	) THEN 'cancelled'
-	ELSE 'retired'
-END`
-
-/** Ends a lesson whose post is being deleted. */
 export async function endEggheadLesson(eggheadLessonId: number) {
 	return eggheadPgQuery(
-		`UPDATE lessons SET state = ${ENDED_LESSON_STATE} WHERE id = $1`,
+		`UPDATE lessons SET
+			state = CASE
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved', 'cancelled'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END
+		WHERE id = $1`,
 		[eggheadLessonId],
 	)
 }
@@ -111,7 +111,7 @@ export async function endEggheadLesson(eggheadLessonId: number) {
 /**
  * Updates an existing lesson in the Egghead API
  * @param input - The lesson update input. A `retired` state cancels the lesson
- * instead if it has no publish date.
+ * instead if it isn't published, by the rule in `endEggheadLesson`.
  */
 export async function updateEggheadLesson(input: {
 	eggheadLessonId: number
@@ -141,7 +141,14 @@ export async function updateEggheadLesson(input: {
 	} = input
 	await eggheadPgQuery(
 		`UPDATE lessons SET
-			state = CASE WHEN $1 = 'retired' THEN ${ENDED_LESSON_STATE} ELSE $1 END,
+			state = CASE
+				WHEN $1 <> 'retired' THEN $1
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved', 'cancelled'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END,
 			duration = $2,
 			updated_at = NOW(),
 			visibility_state = $3,
