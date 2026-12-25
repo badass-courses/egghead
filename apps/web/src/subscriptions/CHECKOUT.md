@@ -1546,7 +1546,9 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   the first invoice so Stripe can collect the USD card payment.
 - `/pricing?checkout=individual&coupon=SAVE` selects `coupon:SAVE`.
   `&ppp=1` selects `ppp` at the CourseBuilder rate for the Vercel country.
-  Map each supported percentage to its own forever coupon. With neither
+  Map each supported percentage to its own forever coupon. The pricing page
+  offers that price in those countries, for one seat, when it is lower than the
+  price shown. It is never offered beside a coupon. With neither
   parameter, `sale` applies automatically when configured for the plan.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
