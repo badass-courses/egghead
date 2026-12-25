@@ -55,6 +55,9 @@ export function CreatePostForm({
 		},
 	})
 
+	// Read on every render, so the form tracks validity from the start. Read only
+	// once dirty, a title pasted in one go left the button off.
+	const { isDirty, isValid, isSubmitting } = form.formState
 	const [problem, setProblem] = React.useState<CreateProblem | null>(null)
 	const internalOnSubmit = async (values: {
 		fields: { title: string; postType: z.infer<typeof PostTypeSchema> }
@@ -128,14 +131,9 @@ export function CreatePostForm({
 					<Button
 						type="submit"
 						variant="default"
-						disabled={
-							(form.formState.isDirty && !form.formState.isValid) ||
-							form.formState.isSubmitting
-						}
+						disabled={(isDirty && !isValid) || isSubmitting}
 					>
-						{form.formState.isSubmitting
-							? 'Creating...'
-							: `Create Draft ${resourceType}`}
+						{isSubmitting ? 'Creating...' : `Create Draft ${resourceType}`}
 					</Button>
 				</div>
 			</form>
