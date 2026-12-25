@@ -8,7 +8,10 @@ import { getCourseBySlug } from "../content/course";
 import { getLessonById } from "../content/lesson";
 import { getCurrentUser } from "../coursebuilder/current-user";
 import { isReadOnlyBeta } from "../runtime";
-import { recordAnonymousLessonCompletion } from "./anonymous-lesson-progress";
+import {
+  claimAnonymousLessonCompletions,
+  recordAnonymousLessonCompletion,
+} from "./anonymous-lesson-progress";
 import { syncCourseProgressForUser } from "./course-progress";
 import { LESSON_PROGRESS_SOURCES } from "./lesson-progress-sources";
 import { completeResourceForUser, uncompleteResourceForUser } from "./resource-progress";
@@ -45,6 +48,25 @@ function result(status: Exclude<SetLessonCompletionResult["status"], "saved">) {
 // set a cookie, which Next already treats the same way.
 function evictProgressSnapshots(userId: string) {
   updateTag(`lesson-progress:${userId}`);
+}
+
+/**
+ * Saves what this browser watched signed out. Lesson and course pages call it
+ * once a member is signed in, so signing in never waits for it.
+ */
+export async function saveLessonsWatchedSignedOut(): Promise<void> {
+  if (isReadOnlyBeta()) return;
+  try {
+    const user = await getCurrentUser();
+    if (!user?.id) return;
+    const { claimedLessonIds } = await claimAnonymousLessonCompletions(user.id);
+    if (claimedLessonIds.length > 0) evictProgressSnapshots(user.id);
+  } catch (error) {
+    logger.error(
+      error instanceof Error ? error : new Error("Unknown anonymous lesson progress claim failure"),
+      { operation: "saveLessonsWatchedSignedOut" },
+    );
+  }
 }
 
 /**

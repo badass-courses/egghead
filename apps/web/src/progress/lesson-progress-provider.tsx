@@ -5,6 +5,7 @@ import {
   startTransition,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useOptimistic,
   useState,
@@ -12,7 +13,11 @@ import {
 } from "react";
 
 import { CourseCompletionReview } from "./course-completion-review";
-import { setLessonCompletion, type SetLessonCompletionResult } from "./lesson-progress-action";
+import {
+  saveLessonsWatchedSignedOut,
+  setLessonCompletion,
+  type SetLessonCompletionResult,
+} from "./lesson-progress-action";
 import type { LessonProgressSource } from "./lesson-progress-sources";
 
 export type LessonProgressFeedback =
@@ -111,13 +116,20 @@ export function LessonProgressProvider({
   initialCompletedLessonIds,
   isAuthenticated,
   freeMode = false,
+  hasLessonsToSave = false,
 }: {
   children: ReactNode;
   course?: LessonProgressCourse;
   initialCompletedLessonIds: string[];
   isAuthenticated: boolean;
   freeMode?: boolean;
+  hasLessonsToSave?: boolean;
 }) {
+  // One try for each page. The answer re-renders this page with the saved ticks.
+  useEffect(() => {
+    if (hasLessonsToSave) saveLessonsWatchedSignedOut().catch(() => undefined);
+  }, [hasLessonsToSave]);
+
   const serverCompletedLessonIds = useMemo<ReadonlySet<string>>(
     () => new Set(initialCompletedLessonIds),
     [initialCompletedLessonIds],

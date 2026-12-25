@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 
 import { getLessonById } from "../content/lesson";
-import { completeResourcesForUser } from "./resource-progress";
+import { completeNewResourcesForUser } from "./resource-progress";
 
 export const ANONYMOUS_LESSON_LIMIT = 3;
 
@@ -12,29 +12,62 @@ type AnonymousCompletionWriteResult = {
   status: "recorded" | "limit_reached";
 };
 
-function parseAnonymousLessonIds(value: string | undefined): string[] {
-  if (!value) return [];
+/** `member` is set once a save for that member failed: only they can have these. */
+type HeldLessons = { member: string | null; lessonIds: string[] };
+
+/** The cookie is a list of lesson ids, or that list with its member. */
+function parseHeldLessons(value: string | undefined): HeldLessons {
+  const none = { member: null, lessonIds: [] };
+  if (!value) return none;
 
   try {
     const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return [];
+    const owned = typeof parsed === "object" && parsed !== null && "member" in parsed;
+    const member = owned && typeof parsed.member === "string" ? parsed.member : null;
+    const list = owned && "lessonIds" in parsed ? parsed.lessonIds : parsed;
+    if (!Array.isArray(list) || (owned && !member)) return none;
 
-    return [
-      ...new Set(
-        parsed.filter(
-          (resourceId): resourceId is string =>
-            typeof resourceId === "string" && resourceId.length > 0,
-        ),
+    const lessonIds = new Set(
+      list.filter(
+        (resourceId): resourceId is string =>
+          typeof resourceId === "string" && resourceId.length > 0 && resourceId.length <= 255,
       ),
-    ].slice(0, ANONYMOUS_LESSON_LIMIT);
+    );
+    return { member, lessonIds: [...lessonIds].slice(0, ANONYMOUS_LESSON_LIMIT) };
   } catch {
-    return [];
+    return none;
   }
 }
 
-export async function readAnonymousCompletedLessonIds(): Promise<string[]> {
+async function heldLessons() {
   const cookieStore = await cookies();
-  return parseAnonymousLessonIds(cookieStore.get(ANONYMOUS_LESSON_COOKIE)?.value);
+  const held = parseHeldLessons(cookieStore.get(ANONYMOUS_LESSON_COOKIE)?.value);
+  return {
+    ...held,
+    hold: ({ member, lessonIds }: HeldLessons) =>
+      cookieStore.set(
+        ANONYMOUS_LESSON_COOKIE,
+        JSON.stringify(member ? { member, lessonIds } : lessonIds),
+        {
+          httpOnly: true,
+          maxAge: ANONYMOUS_LESSON_COOKIE_MAX_AGE,
+          path: "/",
+          sameSite: "lax",
+          secure: process.env.NODE_ENV === "production",
+        },
+      ),
+    forget: () => cookieStore.delete(ANONYMOUS_LESSON_COOKIE),
+  };
+}
+
+export async function readAnonymousCompletedLessonIds(): Promise<string[]> {
+  return (await heldLessons()).lessonIds;
+}
+
+/** Whether this browser holds lessons that can be saved to this member. */
+export async function hasLessonsToSaveFor(userId: string) {
+  const { member, lessonIds } = await heldLessons();
+  return lessonIds.length > 0 && (member === null || member === userId);
 }
 
 // Anonymous progress is best-effort: response cookie writes cannot be merged atomically across
@@ -42,27 +75,17 @@ export async function readAnonymousCompletedLessonIds(): Promise<string[]> {
 export async function recordAnonymousLessonCompletion(
   resourceId: string,
 ): Promise<AnonymousCompletionWriteResult> {
-  const cookieStore = await cookies();
-  const completedLessonIds = parseAnonymousLessonIds(
-    cookieStore.get(ANONYMOUS_LESSON_COOKIE)?.value,
-  );
+  const { member, lessonIds, hold } = await heldLessons();
 
-  if (completedLessonIds.includes(resourceId)) {
+  if (lessonIds.includes(resourceId)) {
     return { status: "recorded" };
   }
 
-  if (completedLessonIds.length >= ANONYMOUS_LESSON_LIMIT) {
+  if (lessonIds.length >= ANONYMOUS_LESSON_LIMIT) {
     return { status: "limit_reached" };
   }
 
-  const nextCompletedLessonIds = [...completedLessonIds, resourceId];
-  cookieStore.set(ANONYMOUS_LESSON_COOKIE, JSON.stringify(nextCompletedLessonIds), {
-    httpOnly: true,
-    maxAge: ANONYMOUS_LESSON_COOKIE_MAX_AGE,
-    path: "/",
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-  });
+  hold({ member, lessonIds: [...lessonIds, resourceId] });
 
   return { status: "recorded" };
 }
@@ -76,33 +99,33 @@ export async function anonymousLessonAccess(resourceId: string) {
   };
 }
 
+/** Save the lessons this browser watched signed out to the member, then forget
+ * them, so nobody else who signs in here gets them. The cookie is the visitor's
+ * own input: it gives at most `ANONYMOUS_LESSON_LIMIT` ids, and only the id of a
+ * real lesson is stored. If saving fails, the lessons stay for this member only.
+ */
 export async function claimAnonymousLessonCompletions(userId: string) {
-  const cookieStore = await cookies();
-  const completedLessonIds = parseAnonymousLessonIds(
-    cookieStore.get(ANONYMOUS_LESSON_COOKIE)?.value,
-  );
-
-  if (completedLessonIds.length === 0) {
+  const { member, lessonIds, hold, forget } = await heldLessons();
+  if (lessonIds.length === 0 || (member !== null && member !== userId)) {
     return { claimedLessonIds: [] };
   }
 
-  const lessons = await Promise.all(
-    completedLessonIds.map((resourceId) => getLessonById(resourceId)),
-  );
-  const validLessonIds = lessons.flatMap((lesson, index) => {
-    const resourceId = completedLessonIds[index];
-    return lesson && resourceId && lesson.id === resourceId ? [resourceId] : [];
-  });
-
-  if (validLessonIds.length > 0) {
-    await completeResourcesForUser({
-      userId,
-      resourceIds: validLessonIds,
-      source: "anonymous_cookie_claim",
-    });
+  try {
+    const lessons = await Promise.all(lessonIds.map((resourceId) => getLessonById(resourceId)));
+    const claimedLessonIds = lessonIds.filter(
+      (resourceId, index) => lessons[index]?.id === resourceId,
+    );
+    if (claimedLessonIds.length > 0) {
+      await completeNewResourcesForUser({
+        userId,
+        resourceIds: claimedLessonIds,
+        source: "anonymous_cookie_claim",
+      });
+    }
+    forget();
+    return { claimedLessonIds };
+  } catch (error) {
+    if (member === null) hold({ member: userId, lessonIds });
+    throw error;
   }
-
-  cookieStore.delete(ANONYMOUS_LESSON_COOKIE);
-
-  return { claimedLessonIds: validLessonIds };
 }

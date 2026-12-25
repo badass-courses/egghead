@@ -51,10 +51,17 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("the statements", () => {
-  it("are these five, on the progress table only", async () => {
+  it("are these six, on the progress table only", async () => {
     const { PROGRESS_READS, PROGRESS_WRITES } = await load();
     const all = { ...PROGRESS_READS, ...PROGRESS_WRITES };
-    expect(Object.keys(all)).toEqual(["row", "countCompleted", "complete", "uncomplete", "review"]);
+    expect(Object.keys(all)).toEqual([
+      "row",
+      "countCompleted",
+      "complete",
+      "completeIfNew",
+      "uncomplete",
+      "review",
+    ]);
     for (const sql of Object.values(all)) {
       expect(sql.match(/egghead_\w+/g)).toEqual(["egghead_ResourceProgress"]);
       expect(sql).not.toMatch(/\b(?:DELETE|DROP|ALTER|TRUNCATE|REPLACE|JOIN|UNION)\b|;/i);
@@ -62,7 +69,7 @@ describe("the statements", () => {
     // A changed statement needs a reviewer's eye, so it fails here first.
     const text = Object.values(all).map((sql) => sql.replaceAll(/\s+/g, " ").trim());
     expect(createHash("sha256").update(text.join("\n")).digest("hex")).toBe(
-      "30e53439012aa9f020db68f385ab80a7838b59edd479fdf5dd8693dc067b4c51",
+      "14d469f51961e6b593cd6c791dabba8fcd5399a67a54f9c121cd28535eb122d4",
     );
   });
 });
@@ -234,7 +241,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     await code.completeResourceForUser({ userId: "other", resourceId: "b", source });
     expect(await code.syncCourseProgressForUser(course)).toMatchObject({ completed: false });
 
-    await code.completeResourcesForUser({ userId: "me", resourceIds: ["a", "b"], source: "both" });
+    await code.completeResourceForUser({ userId: "me", resourceId: "b", source });
     const again = await code.completeResourceForUser({ userId: "me", resourceId: "a", source });
     expect(again.state.completedAt).toBe(first.state.completedAt);
 
@@ -261,7 +268,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       {
         resourceId: "b",
         completedAt: expect.any(Date),
-        fields: { source: "both", localOnly: true },
+        fields: { source, localOnly: true },
       },
       {
         resourceId: "course",
@@ -280,9 +287,40 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     const code = await load();
     const resourceIds = ["a", "x".repeat(192)];
     await expect(
-      code.completeResourcesForUser({ userId: "me", resourceIds, source: "both" }),
+      code.completeNewResourcesForUser({ userId: "me", resourceIds, source: "claim" }),
     ).rejects.toThrow("Data too long");
     expect(await stored()).toEqual([]);
+  });
+
+  it("adds lessons watched signed out, and leaves every row already there", async () => {
+    const code = await load();
+    const source = "lesson_progress_control" as const;
+    await code.completeResourceForUser({ userId: "me", resourceId: "watched", source });
+    await code.completeResourceForUser({ userId: "me", resourceId: "undone", source });
+    await code.uncompleteResourceForUser({ userId: "me", resourceId: "undone", source });
+    // Old enough that any change to these rows would show.
+    await admin.query(
+      `UPDATE egghead_ResourceProgress SET updatedAt = '2020-01-01',
+        completedAt = IF(completedAt IS NULL, NULL, '2020-01-01')`,
+    );
+    const everything = async () => {
+      const [rows] = await admin.query<RowDataPacket[]>(
+        "SELECT * FROM egghead_ResourceProgress ORDER BY resourceId",
+      );
+      return rows;
+    };
+    const before = await everything();
+
+    const claim = { userId: "me", resourceIds: ["watched", "undone", "z-new"], source: "claim" };
+    await code.completeNewResourcesForUser(claim);
+    const after = await everything();
+    expect(after.slice(0, 2)).toEqual(before);
+    expect(after.slice(2)).toMatchObject([
+      { resourceId: "z-new", completedAt: expect.any(Date), fields: { source: "claim" } },
+    ]);
+    // Again changes nothing at all.
+    await code.completeNewResourcesForUser(claim);
+    expect(await everything()).toEqual(after);
   });
 
   it("saves the moment, whatever this process's time zone", async () => {
