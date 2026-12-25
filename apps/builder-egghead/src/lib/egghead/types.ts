@@ -30,6 +30,14 @@ export interface EggheadResource {
 }
 
 /**
+ * What the builder reads back from a `lessons` or `playlists` row
+ */
+export const EggheadPublicationRow = z.object({
+	id: z.number(),
+	published_at: z.date().nullable(),
+})
+
+/**
  * Base URL for Egghead API v1
  */
 export const EGGHEAD_API_V1_BASE_URL = 'https://app.egghead.io/api/v1'

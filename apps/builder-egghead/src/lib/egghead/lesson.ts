@@ -12,6 +12,7 @@ import {
 	EGGHEAD_API_V1_BASE_URL,
 	EggheadLessonState,
 	EggheadLessonVisibilityState,
+	EggheadPublicationRow,
 } from './types'
 
 /**
@@ -87,8 +88,31 @@ export async function createEggheadLesson(input: {
 }
 
 /**
+ * Ends a lesson whose post is being deleted: `retired` if it was published,
+ * `cancelled` if it wasn't. The list holds the states Rails can cancel from.
+ * A lesson that is already `cancelled` stays so, whatever its publish date.
+ * `updateEggheadLesson` has the same rule for an archive.
+ */
+export async function endEggheadLesson(eggheadLessonId: number) {
+	return eggheadPgQuery(
+		`UPDATE lessons SET
+			state = CASE
+				WHEN state = 'cancelled' THEN 'cancelled'
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END
+		WHERE id = $1`,
+		[eggheadLessonId],
+	)
+}
+
+/**
  * Updates an existing lesson in the Egghead API
- * @param input - The lesson update input
+ * @param input - The lesson update input. A `retired` state cancels the lesson
+ * instead if it isn't published, by the rule in `endEggheadLesson`.
  */
 export async function updateEggheadLesson(input: {
 	eggheadLessonId: number
@@ -118,7 +142,15 @@ export async function updateEggheadLesson(input: {
 	} = input
 	await eggheadPgQuery(
 		`UPDATE lessons SET
-			state = $1,
+			state = CASE
+				WHEN $1 <> 'retired' THEN $1
+				WHEN state = 'cancelled' THEN 'cancelled'
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END,
 			duration = $2,
 			updated_at = NOW(),
 			visibility_state = $3,
@@ -238,22 +270,22 @@ export async function syncEggheadResourceInstructor(
 }
 
 /**
- * Gets a lesson from the Egghead API by its ID
+ * Reads a lesson's publication date from the database, whatever its state.
+ * The column holds UTC with no zone, which the driver would read as local time.
  * @param eggheadLessonId - The Egghead lesson ID
- * @returns The Egghead lesson data
  */
 export async function getEggheadLesson(eggheadLessonId: number) {
-	const response = await fetch(
-		`https://app.egghead.io/api/v1/lessons/${eggheadLessonId}`,
+	const { rows } = await eggheadPgQuery(
+		`SELECT id, published_at AT TIME ZONE 'UTC' AS published_at
+		FROM lessons WHERE id = $1`,
+		[eggheadLessonId],
 	)
 
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch lesson: ${response.status} ${response.statusText}`,
-		)
+	if (!rows[0]) {
+		throw new Error(`Lesson ${eggheadLessonId} not found`)
 	}
 
-	return response.json()
+	return EggheadPublicationRow.parse(rows[0])
 }
 
 /**

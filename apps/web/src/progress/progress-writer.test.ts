@@ -111,7 +111,11 @@ describe("the login", () => {
     ["the sign-in login", { PROGRESS_WRITER_DATABASE_URL: login("auth") }],
     ["the membership login", { SUBSCRIPTION_WRITER_DATABASE_URL: login("progress") }],
     ["the grant login", { GRANT_WRITER_DATABASE_URL: login("progress") }],
+    ["the grant map login", { GRANT_MAP_PROVISION_DATABASE_URL: login("progress") }],
+    ["the grant smoke login", { GRANT_PS_SMOKE_DATABASE_URL: login("progress") }],
     ["the renewal login", { RENEWAL_DATABASE_URL: login("progress") }],
+    ["the renewal reader", { RENEWAL_READER_DATABASE_URL: login("progress") }],
+    ["the Stripe shadow login", { STRIPE_SHADOW_DATABASE_URL: login("progress") }],
     ["a preview", { VERCEL_ENV: "preview" }],
     ["another project", { VERCEL_PROJECT_ID: "prj_other" }],
     ["read-only mode", { EGGHEAD_DB_READ_ONLY: "session" }],
@@ -132,33 +136,108 @@ describe("the login", () => {
   });
 });
 
+const deadlock = Object.assign(new Error("Deadlock found"), { errno: 1213 });
 describe("a failed save", () => {
+  const save = { userId: "u", resourceId: "lesson", source: "test" };
+  const lessons = { userId: "u", resourceIds: ["b", "a", "c"], source: "test" };
+
+  /** A pool whose steps answer as told, by step and by how often it was sent. */
+  function database(answer: (step: string, nth: number) => unknown) {
+    const calls: string[] = [];
+    const step = async (name: string) => {
+      calls.push(name);
+      return answer(name, calls.filter((call) => call === name).length);
+    };
+    driver.open = () => ({
+      pool: { on: () => {} },
+      getConnection: async () => ({
+        beginTransaction: () => step("begin"),
+        execute: (_sql: string, values: string[]) => step(`write ${values[1]}`),
+        commit: () => step("commit"),
+        rollback: () => step("rollback"),
+        destroy: () => calls.push("destroy"),
+        release: () => calls.push("release"),
+      }),
+    });
+    return calls;
+  }
+
   it.each([true, false])(
     "rolls back and keeps the first error (rollback works: %s)",
     async (ok) => {
-      const calls: string[] = [];
-      const step = (name: string) => async () => void calls.push(name);
-      driver.open = () => ({
-        pool: { on: () => {} },
-        getConnection: async () => ({
-          beginTransaction: step("begin"),
-          execute: async () => {
-            throw new Error("write failed");
-          },
-          commit: step("commit"),
-          rollback: async () => {
-            calls.push("rollback");
-            if (!ok) throw new Error("rollback failed");
-          },
-          destroy: () => calls.push("destroy"),
-          release: () => calls.push("release"),
-        }),
+      const calls = database((step) => {
+        if (step === "write lesson") throw new Error("write failed");
+        if (step === "rollback" && !ok) throw new Error("rollback failed");
       });
       const { completeResourceForUser } = await load();
-      await expect(
-        completeResourceForUser({ userId: "u", resourceId: "lesson", source: "test" }),
-      ).rejects.toThrow("write failed");
-      expect(calls).toEqual(["begin", "rollback", ...(ok ? [] : ["destroy"]), "release"]);
+      await expect(completeResourceForUser(save)).rejects.toThrow("write failed");
+      const end = ["rollback", ...(ok ? [] : ["destroy"]), "release"];
+      expect(calls).toEqual(["begin", "write lesson", ...end]);
+    },
+  );
+
+  it("sends nothing after the first lesson that fails", async () => {
+    const calls = database((step) => {
+      if (step === "write a") throw new Error("write failed");
+    });
+    const { completeNewResourcesForUser } = await load();
+    await expect(completeNewResourcesForUser(lessons)).rejects.toThrow("write failed");
+    expect(calls).toEqual(["begin", "write a", "rollback", "release"]);
+  });
+
+  it("never commits when the code misses a failure", async () => {
+    const calls = database((step) => {
+      if (step === "write a") throw new Error("write failed");
+    });
+    const { progressTransaction } = await load();
+    await expect(
+      progressTransaction(({ write }) => write("complete", ["u", "a", "{}"]).catch(() => 0)),
+    ).rejects.toThrow("write failed");
+    expect(calls).toEqual(["begin", "write a", "rollback", "release"]);
+  });
+
+  it.each([1, 2])("runs again once after a deadlock (deadlocks: %s)", async (deadlocks) => {
+    const calls = database((step, nth) => {
+      if (step === "write a" && nth <= deadlocks) throw deadlock;
+      return [{ affectedRows: 1 }];
+    });
+    const { completeNewResourcesForUser } = await load();
+    const saved = completeNewResourcesForUser(lessons);
+    const ended = ["begin", "write a", "rollback", "release"];
+    if (deadlocks === 1) {
+      await saved;
+      const all = ["begin", "write a", "write b", "write c", "commit", "release"];
+      expect(calls).toEqual([...ended, ...all]);
+    } else {
+      await expect(saved).rejects.toThrow("Deadlock found");
+      expect(calls).toEqual([...ended, ...ended]);
+    }
+  });
+
+  it.each(["begin", "write lesson", "commit", "rollback"])(
+    "drops the connection when the database never answers: %s",
+    async (stuck) => {
+      const calls = database((step) => {
+        if (step === stuck) return new Promise(() => {});
+        if (step === "write lesson" && stuck === "rollback") throw new Error("write failed");
+        return [[{ affectedRows: 1 }]];
+      });
+      const { completeResourceForUser } = await load();
+      vi.useFakeTimers();
+      try {
+        const saved = expect(completeResourceForUser(save)).rejects.toThrow(
+          stuck === "rollback" ? "write failed" : "The progress database took too long",
+        );
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(calls).not.toContain("destroy");
+        await vi.advanceTimersByTimeAsync(1);
+        await saved;
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(calls).toContain("destroy");
+      expect(calls.at(-1)).toBe("release");
     },
   );
 });
@@ -169,6 +248,8 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
   const DATABASE = "progress_writer_test";
   let admin: mysql.Connection;
   let limited: mysql.Pool;
+  /** The options the code asks for, but on this server and as the limited login. */
+  let here: (options?: PoolOptions) => mysql.Pool;
 
   beforeAll(async () => {
     const url = new URL(testDatabaseUrl ?? "");
@@ -195,12 +276,10 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       UPDATE (completedAt, fields, updatedAt)
       ON ${DATABASE}.egghead_ResourceProgress TO 'progress_writer'@'%'`);
     const real = await vi.importActual<typeof import("mysql2/promise")>("mysql2/promise");
-    limited = real.createPool({
-      ...server,
-      user: "progress_writer",
-      password: "synthetic",
-      database: DATABASE,
-    });
+    const local = { ...server, user: "progress_writer", password: "synthetic", database: DATABASE };
+    here = ({ ssl: _ssl, ...options } = {}) =>
+      real.createPool({ ...options, ...local, timezone: options.timezone ?? "local" });
+    limited = here({ timezone: "Z" });
   });
   beforeEach(async () => {
     driver.open = () => limited;
@@ -323,16 +402,112 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     expect(await everything()).toEqual(after);
   });
 
-  it("saves the moment, whatever this process's time zone", async () => {
-    const { completeResourceForUser } = await load();
-    const before = Date.now() - 1_000;
-    const { state } = await completeResourceForUser({
-      userId: "me",
-      resourceId: "a",
-      source: "test",
+  it("runs again when MySQL ends one of two saves that wait on each other", async () => {
+    const code = await load();
+    const other = await limited.getConnection();
+    try {
+      // MySQL ends the lighter transaction, so the other one has more rows.
+      await other.beginTransaction();
+      const insert = `INSERT INTO egghead_ResourceProgress (userId, resourceId) VALUES (?, ?)`;
+      const rows = Array.from({ length: 20 }, (_, index) => ["other", `row-${index}`]);
+      await Promise.all([...rows, ["me", "b"]].map((row) => other.execute(insert, row)));
+
+      const lessons = { userId: "me", resourceIds: ["a", "b", "c"], source: "both" };
+      const saved = code.completeNewResourcesForUser(lessons);
+      await vi.waitFor(async () => {
+        const [waits] = await admin.query<RowDataPacket[]>(
+          "SELECT 1 FROM performance_schema.data_lock_waits",
+        );
+        expect(waits).not.toEqual([]);
+      });
+      await other.execute(insert, ["me", "a"]);
+      await other.rollback();
+      await saved;
+    } finally {
+      other.destroy();
+    }
+    expect((await stored()).map((row) => row["resourceId"])).toEqual(["a", "b", "c"]);
+    const [ended] = await admin.query<RowDataPacket[]>(
+      "SELECT count FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'",
+    );
+    expect(Number(ended[0]?.["count"])).toBeGreaterThan(0);
+  });
+
+  it("gives up on a save that is stuck, keeps none of it and stays usable", async () => {
+    const code = await load();
+    const other = await limited.getConnection();
+    const lessons = { userId: "me", resourceIds: ["a", "b"], source: "both" };
+    try {
+      await other.beginTransaction();
+      await other.execute(
+        "INSERT INTO egghead_ResourceProgress (userId, resourceId) VALUES ('me', 'b')",
+      );
+      await expect(code.completeNewResourcesForUser(lessons)).rejects.toThrow("took too long");
+      await other.rollback();
+    } finally {
+      other.destroy();
+    }
+    // The server notices the dropped connection, and "a" goes with it. It
+    // refreshes this list only after 100 ms without a read.
+    const open = async () => {
+      const [rows] = await admin.query<RowDataPacket[]>(
+        "SELECT 1 FROM information_schema.INNODB_TRX",
+      );
+      expect(rows).toEqual([]);
+    };
+    await vi.waitFor(open, { interval: 250, timeout: 5_000 });
+    expect(await stored()).toEqual([]);
+    await code.completeNewResourcesForUser(lessons);
+    expect(await stored()).toHaveLength(2);
+  }, 20_000);
+
+  it("reports a failure when the answer to a commit is lost, and a second save is safe", async () => {
+    const code = await load();
+    let lose = true;
+    driver.open = () => ({
+      pool: { on: () => {} },
+      getConnection: async () => {
+        const connection = await limited.getConnection();
+        const commit = connection.commit.bind(connection);
+        connection.commit = async () => {
+          await commit();
+          if (!lose) return;
+          lose = false;
+          connection.destroy();
+          throw new Error("Connection lost");
+        };
+        return connection;
+      },
     });
-    const at = new Date(state.completedAt ?? 0).getTime();
-    expect(at).toBeGreaterThan(before);
-    expect(at).toBeLessThan(Date.now() + 1_000);
+    const save = { userId: "me", resourceId: "a", source: "test" };
+    await expect(code.completeResourceForUser(save)).rejects.toThrow("Connection lost");
+    const [first] = await stored();
+    expect(first?.["completedAt"]).toBeInstanceOf(Date);
+    await code.completeResourceForUser(save);
+    expect(await stored()).toEqual([first]);
+  });
+
+  it("saves the moment, in a process on Indian time", async () => {
+    vi.stubEnv("TZ", "Asia/Kolkata");
+    expect(new Date().getTimezoneOffset()).toBe(-330);
+    const { completeResourceForUser } = await load();
+    const pools: mysql.Pool[] = [];
+    driver.open = (options) => {
+      const pool = here(options);
+      pools.push(pool);
+      return pool;
+    };
+    try {
+      const before = Date.now() - 1_000;
+      const save = { userId: "me", resourceId: "a", source: "test" };
+      const { state } = await completeResourceForUser(save);
+      const at = new Date(state.completedAt ?? 0).getTime();
+      expect(at).toBeGreaterThan(before);
+      expect(at).toBeLessThan(Date.now() + 1_000);
+      const zone = await pools[0]?.query<RowDataPacket[]>("SELECT @@session.time_zone AS zone");
+      expect(zone?.[0]).toEqual([{ zone: "+00:00" }]);
+    } finally {
+      await Promise.all(pools.map((pool) => pool.end()));
+    }
   });
 });

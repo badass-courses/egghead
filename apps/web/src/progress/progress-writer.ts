@@ -71,7 +71,7 @@ export type ProgressTransaction = {
     statement: keyof typeof PROGRESS_READS,
     values: readonly [userId: string, ...resourceIds: string[]],
   ) => Promise<RowDataPacket[]>;
-  /** How many rows MySQL says it changed. */
+  /** MySQL's affectedRows: the rows an UPDATE matched, or 1 or 2 for an upsert. */
   write: (statement: keyof typeof PROGRESS_WRITES, values: readonly string[]) => Promise<number>;
 };
 
@@ -79,11 +79,18 @@ const OTHER_LOGINS = [
   "DATABASE_URL",
   "AUTH_DATABASE_URL",
   "GRANT_WRITER_DATABASE_URL",
+  "GRANT_MAP_PROVISION_DATABASE_URL",
+  "GRANT_PS_SMOKE_DATABASE_URL",
   "RENEWAL_DATABASE_URL",
+  "RENEWAL_READER_DATABASE_URL",
+  "STRIPE_SHADOW_DATABASE_URL",
   "SUBSCRIPTION_WRITER_DATABASE_URL",
 ];
 
-/** Production only, on the database the site reads, with a login nothing else uses. */
+/** Production only, with the host and database name the site reads, and a login
+ * of its own. It can only see the logins set in this deployment, and an address
+ * does not say which branch a login opens.
+ */
 function writerOptions(env: NodeJS.ProcessEnv = process.env): mysql.PoolOptions {
   try {
     const raw = env["PROGRESS_WRITER_DATABASE_URL"] ?? "";
@@ -135,34 +142,76 @@ function writerPool() {
   return pool;
 }
 
-/** Commit when `operation` returns and roll back when it throws. */
-export async function progressTransaction<T>(
-  operation: (transaction: ProgressTransaction) => Promise<T>,
-): Promise<T> {
-  const connection = await writerPool().getConnection();
+const STEP_LIMIT_MS = 5_000;
+
+/** Give up on a step the database never answers, and drop its connection, so
+ * stuck saves cannot hold every connection in the pool.
+ */
+async function withinLimit<T>(connection: mysql.PoolConnection, step: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      connection.destroy();
+      reject(new Error("The progress database took too long"));
+    }, STEP_LIMIT_MS);
+  });
   try {
-    await connection.beginTransaction();
+    return await Promise.race([step, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function attempt<T>(operation: (transaction: ProgressTransaction) => Promise<T>): Promise<T> {
+  const connection = await writerPool().getConnection();
+  // One step at a time, and none after a failure. A deadlock ends the whole
+  // transaction on the server, so anything sent after it would be kept.
+  let last: Promise<unknown> = Promise.resolve();
+  const next = <R>(step: () => Promise<R>): Promise<R> => {
+    const sent = last.then(() => withinLimit(connection, step()));
+    last = sent;
+    return sent;
+  };
+  try {
+    await next(() => connection.beginTransaction());
     const result = await operation({
       async read(statement, values) {
         const lessons = values.slice(1).map(() => "?");
         const sql = PROGRESS_READS[statement].replace("(?)", `(${lessons.join(", ")})`);
-        const [rows] = await connection.execute<RowDataPacket[]>(sql, [...values]);
+        const [rows] = await next(() => connection.execute<RowDataPacket[]>(sql, [...values]));
         return rows;
       },
       async write(statement, values) {
-        const [changed] = await connection.execute<ResultSetHeader>(PROGRESS_WRITES[statement], [
-          ...values,
-        ]);
+        const sql = PROGRESS_WRITES[statement];
+        const [changed] = await next(() => connection.execute<ResultSetHeader>(sql, [...values]));
         return changed.affectedRows;
       },
     });
-    await connection.commit();
+    await next(() => connection.commit());
     return result;
   } catch (error) {
     // A connection that cannot roll back never returns to the pool.
-    await connection.rollback().catch(() => connection.destroy());
+    await withinLimit(connection, connection.rollback()).catch(() => connection.destroy());
     throw error;
   } finally {
     connection.release();
+  }
+}
+
+/**
+ * Commit when `operation` returns and roll back when it throws. MySQL may end
+ * one of two saves that wait on each other, so that one runs again, once.
+ * `operation` must be safe to run twice. If the answer to the commit is lost,
+ * this throws although the save was kept, and saving again is safe.
+ */
+export async function progressTransaction<T>(
+  operation: (transaction: ProgressTransaction) => Promise<T>,
+): Promise<T> {
+  try {
+    return await attempt(operation);
+  } catch (error) {
+    const deadlock = error instanceof Error && "errno" in error && error.errno === 1213;
+    if (!deadlock) throw error;
+    return attempt(operation);
   }
 }
