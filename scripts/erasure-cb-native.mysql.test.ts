@@ -46,6 +46,7 @@ import {
 } from "./erasure-cb-native-request";
 import { sourceFingerprint } from "./erasure-cb-evidence";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
+import { readSuppressed } from "./member-email-change-read";
 import {
   identifier,
   inventory,
@@ -77,6 +78,18 @@ const stripe: StripeEvidence = new Map();
 const rails = new Map<string, RailsFacts>();
 const hmacs = new Map<string, string>();
 const requests: NativeRequest[] = [];
+
+const connect = () =>
+  mysql.createConnection({
+    ...(socketPath
+      ? { socketPath }
+      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
+    user: decodeURIComponent(fixtureUrl.username),
+    password: decodeURIComponent(fixtureUrl.password),
+    dateStrings: true,
+    jsonStrings: true,
+    timezone: "Z",
+  });
 
 /** Rails evidence for an address Rails never knew. */
 const unknownToRails = (): RailsFacts => ({
@@ -357,16 +370,7 @@ async function migration(name: string) {
 }
 
 before(async () => {
-  db = await mysql.createConnection({
-    ...(socketPath
-      ? { socketPath }
-      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
-    user: decodeURIComponent(fixtureUrl.username),
-    password: decodeURIComponent(fixtureUrl.password),
-    dateStrings: true,
-    jsonStrings: true,
-    timezone: "Z",
-  });
+  db = await connect();
   await db.query(
     `CREATE DATABASE ${identifier(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
   );
@@ -1185,6 +1189,7 @@ void test("a request for anyone Rails knew holds, and a native row without a req
 void test("the suppression writer adds only new rows and refuses any existing one, lifted or not", async () => {
   const fresh = await suppressionHmac("fresh-native@example.invalid", key);
   const lifted = await suppressionHmac("lifted@example.invalid", key);
+  const asked = (hmac: string) => [{ hmac, requestedAt }];
   await insert("ErasureSuppression", {
     hmac: lifted,
     source: "rails_mailkick",
@@ -1192,7 +1197,7 @@ void test("the suppression writer adds only new rows and refuses any existing on
   });
   await db.beginTransaction();
   try {
-    assert.deepEqual(await appendNativeSuppressions(db, [fresh]), { written: 1 });
+    assert.deepEqual(await appendNativeSuppressions(db, asked(fresh), key), { written: 1 });
     await db.commit();
   } catch (error) {
     await db.rollback();
@@ -1207,11 +1212,11 @@ void test("the suppression writer adds only new rows and refuses any existing on
   await db.beginTransaction();
   try {
     await assert.rejects(
-      appendNativeSuppressions(db, [lifted]),
+      appendNativeSuppressions(db, asked(lifted), key),
       /NATIVE_REQUEST_ALREADY_SUPPRESSED/,
     );
     await assert.rejects(
-      appendNativeSuppressions(db, [fresh]),
+      appendNativeSuppressions(db, asked(fresh), key),
       /NATIVE_REQUEST_ALREADY_SUPPRESSED/,
     );
   } finally {
@@ -1224,6 +1229,199 @@ void test("the suppression writer adds only new rows and refuses any existing on
   );
   assert.equal(still?.["source"], "rails_mailkick");
   assert.notEqual(still?.["liftedAt"], null);
+});
+
+/** Writes one request's row as the command does, on its own connection. */
+async function writeRow(
+  request: { address: string; at?: string; userId?: string; asked?: string },
+  writer: Db = db,
+) {
+  const hmac = await suppressionHmac(mail(request.address), key);
+  const askedHmac = request.asked ? await suppressionHmac(mail(request.asked), key) : undefined;
+  const row = { hmac, requestedAt: request.at ?? requestedAt, userId: request.userId, askedHmac };
+  await writer.beginTransaction();
+  try {
+    const result = await appendNativeSuppressions(writer, [row], key);
+    await writer.commit();
+    return result;
+  } catch (error) {
+    await writer.rollback();
+    throw error;
+  }
+}
+const suppressed = async (address: string) =>
+  (
+    await queryRows(db, "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ?", [
+      await suppressionHmac(mail(address), key),
+    ])
+  ).length > 0;
+const later = "2026-12-01 10:00:00.000";
+const move = (userId: string, from: string, to: string, state = "done", at = later) =>
+  plantEmailChange(userId, mail(from), mail(to), state, at);
+
+void test("a move recorded since the preflight stops the suppression rows, and leaves none behind", async () => {
+  // Off the address, onto it, and an undo with no move back on record.
+  await move("w-1", "w-left", "w-new");
+  await move("w-2", "w-old", "w-joined", "stripe_pending");
+  await move("w-3", "w-odd", "w-gone", "undone");
+  await sequence(["w-left", "w-joined", "w-odd"], async (address) => {
+    await assert.rejects(writeRow({ address }), FORMER, address);
+    assert.equal(await suppressed(address), false, address);
+  });
+  // One refusal stops the whole file.
+  const clean = await suppressionHmac(mail("w-clean"), key);
+  const left = await suppressionHmac(mail("w-left"), key);
+  await db.beginTransaction();
+  await assert.rejects(
+    appendNativeSuppressions(
+      db,
+      [clean, left].map((hmac) => ({ hmac, requestedAt })),
+      key,
+    ),
+    FORMER,
+  );
+  await db.rollback();
+  assert.equal(await suppressed("w-clean"), false);
+  // A move from before the request doesn't count: whoever has it now asked.
+  await move("w-4", "w-early", "w-elsewhere", "done", beforeRequest);
+  assert.deepEqual(await writeRow({ address: "w-early" }), { written: 1 });
+  assert.equal(await suppressed("w-early"), true);
+});
+
+void test("an account named on a request must still have the address when the rows are written", async () => {
+  const user = (id: string, address: string) =>
+    insert("User", { id, email: mail(address), role: "user" });
+  const at = "2026-12-01T09:00:00.000Z";
+  // Moved from w-a to w-b after asking about w-a. The request names w-b.
+  await user("w-named", "W-B");
+  await move("w-named", "w-a", "w-b");
+  const named = { address: "w-b", at, userId: "w-named", asked: "w-a" };
+  // Moved on again since the preflight: their first move still fits the request.
+  await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'w-named'", [mail("w-c")]);
+  await move("w-named", "w-b", "w-c", "done", "2026-12-01 11:00:00.000");
+  await assert.rejects(writeRow(named), MISMATCH);
+  // Gone altogether.
+  await assert.rejects(writeRow({ ...named, userId: "w-nobody" }), MISMATCH);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE oldHmac = ?", [
+    await suppressionHmac(mail("w-b"), key),
+  ]);
+  await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'w-named'", [mail("W-B")]);
+  // Someone else has had the address asked about since then.
+  await move("w-other", "w-x", "w-a", "done", "2026-12-01 12:00:00.000");
+  await assert.rejects(writeRow(named), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'w-other'");
+  assert.equal(await suppressed("w-b"), false);
+  assert.deepEqual(await writeRow(named), { written: 1 });
+  await db.execute("DELETE FROM egghead_User WHERE id = 'w-named'");
+});
+
+void test("before the email-change table exists, only a request that names no account is written", async () => {
+  await insert("User", { id: "w-early-named", email: mail("w-no-table"), role: "user" });
+  const named = { userId: "w-early-named", asked: "w-asked", at: "2026-12-01T09:00:00.000Z" };
+  await db.query("RENAME TABLE egghead_MemberEmailChange TO egghead_MemberEmailChange_away");
+  try {
+    // Nothing on record can prove which address the account had.
+    await assert.rejects(writeRow({ address: "w-no-table", ...named }), UNPROVEN);
+    assert.equal(await suppressed("w-no-table"), false);
+    assert.deepEqual(await writeRow({ address: "w-no-table" }), { written: 1 });
+  } finally {
+    await db.query("RENAME TABLE egghead_MemberEmailChange_away TO egghead_MemberEmailChange");
+    await db.execute("DELETE FROM egghead_User WHERE id = 'w-early-named'");
+  }
+});
+
+void test("an email change saved at the same moment is seen, or sees the rows", async () => {
+  const [writer, mover] = await Promise.all([connect(), connect()]);
+  try {
+    await sequence([writer, mover], async (connection) => {
+      await connection.query(`USE ${identifier(database)}`);
+      await connection.query("SET SESSION innodb_lock_wait_timeout = 10");
+    });
+    const waiting = async (id: number | null) => {
+      const [row] = await queryRows(
+        db,
+        "SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ? AND trx_state = 'LOCK WAIT'",
+        [id],
+      );
+      return Number(row?.["n"]) === 1;
+    };
+    const untilWaiting = async (id: number | null, left = 40): Promise<void> => {
+      if (await waiting(id)) return;
+      if (!left) assert.fail("never waited");
+      // InnoDB serves this table from a cache that only ages out after 100 ms.
+      await new Promise((done) => setTimeout(done, 150));
+      return untilWaiting(id, left - 1);
+    };
+    const changeOf = async (userId: string, from: string, to: string) => ({
+      userId,
+      from: mail(from),
+      to: mail(to),
+      fromHmac: await suppressionHmac(mail(from), key),
+      toHmac: await suppressionHmac(mail(to), key),
+      accountKey: "",
+      undo: false,
+    });
+    // The lookup is the email-change tool's own. This stands in for its save,
+    // which is moveAccount in member-email-change.ts: the lookup, the address
+    // and this row in one transaction. Keep the two alike.
+    const look = (change: Awaited<ReturnType<typeof changeOf>>) =>
+      readSuppressed(mover, change, " FOR SHARE");
+    const save = ({ userId, fromHmac, toHmac }: Awaited<ReturnType<typeof changeOf>>) =>
+      mover.execute(
+        "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'done', ?)",
+        [randomUUID(), userId, fromHmac, toHmac, later],
+      );
+    const refusedLater = (address: string) =>
+      writeRow({ address }, writer).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+    // A change off the address, then one onto it, whichever comes first.
+    await sequence(
+      [
+        ["w-off", "w-elsewhere-1"],
+        ["w-elsewhere-2", "w-on"],
+      ] as const,
+      async ([from, to]) => {
+        const address = from === "w-off" ? from : to;
+        // The change looks for an erasure, finds none, and saves. The rows wait for it.
+        const change = await changeOf(`w-${address}`, from, to);
+        await mover.beginTransaction();
+        assert.equal(await look(change), false);
+        const late = refusedLater(address);
+        await untilWaiting(writer.threadId);
+        await save(change);
+        await mover.commit();
+        assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code, address);
+        assert.equal(await suppressed(address), false, address);
+
+        // The rows are in first, and not saved yet. The change waits, then finds one.
+        const next = await changeOf("w-next", `${from}-next`, `${to}-next`);
+        const hmac = address === from ? next.fromHmac : next.toHmac;
+        await writer.beginTransaction();
+        await appendNativeSuppressions(writer, [{ hmac, requestedAt }], key);
+        await mover.beginTransaction();
+        const looked = look(next);
+        await untilWaiting(mover.threadId);
+        await writer.commit();
+        assert.equal(await looked, true, address);
+        await mover.rollback();
+      },
+    );
+
+    // A change already saving, that never looked: only the check's own lock waits for it.
+    await mover.beginTransaction();
+    await save(await changeOf("w-unlooked", "w-unsaved", "w-elsewhere-3"));
+    const late = refusedLater("w-unsaved");
+    await untilWaiting(writer.threadId);
+    await mover.commit();
+    assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code);
+    assert.equal(await suppressed("w-unsaved"), false);
+  } finally {
+    await Promise.all([writer.end(), mover.end()]);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId LIKE 'w-%'");
+  }
 });
 
 void test("the request pin covers raw bytes: a BOM or an invalid UTF-8 byte refuses even when pinned", async () => {

@@ -7,19 +7,13 @@ import {
 	merchantPrice,
 	merchantProduct,
 	prices,
-	products,
 } from '@/db/schema'
 import { NewProduct } from '@/lib/products'
 import { getServerAuthSession } from '@/server/auth'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { v4 } from 'uuid'
-import { z } from 'zod'
 
-import {
-	ContentResource,
-	Product,
-	productSchema,
-} from '@coursebuilder/core/schemas'
+import { ContentResource, Product } from '@coursebuilder/core/schemas'
 
 // Product writers are admin only (sec-20261214-010, course-builder #1350): a
 // product is price and access. Only `can('manage', 'all')` for admins grants
@@ -72,13 +66,6 @@ export async function archiveProduct(productId: string) {
 	return courseBuilderAdapter.archiveProduct(productId)
 }
 
-export async function getActiveSelfPacedProducts() {
-	return db.query.products.findMany({
-		where: (products, { eq, and }) =>
-			and(eq(products.status, 1), eq(products.type, 'self-paced')),
-	})
-}
-
 export async function updateProduct(input: Product) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
@@ -88,40 +75,6 @@ export async function updateProduct(input: Product) {
 	const updatedProduct = await courseBuilderAdapter.updateProduct(input)
 
 	return updatedProduct
-}
-
-export async function getProduct(productSlugOrId?: string) {
-	return courseBuilderAdapter.getProduct(productSlugOrId)
-}
-
-export async function getProducts() {
-	const productsData = await db.query.products.findMany({
-		where: eq(products.status, 1),
-		orderBy: desc(products.createdAt),
-		with: {
-			price: true,
-			resources: {
-				with: {
-					resource: {
-						with: {
-							resources: true,
-						},
-					},
-				},
-			},
-		},
-	})
-
-	const parsedProducts = z.array(productSchema).safeParse(productsData)
-	if (!parsedProducts.success) {
-		console.error(
-			'Error parsing products',
-			JSON.stringify(parsedProducts.error),
-			JSON.stringify(productsData),
-		)
-		return []
-	}
-	return parsedProducts.data
 }
 
 export async function createProduct(input: NewProduct) {

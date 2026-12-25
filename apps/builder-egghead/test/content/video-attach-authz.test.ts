@@ -59,8 +59,7 @@ vi.mock("@/lib/posts-new-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/lib/posts-new-query")>()),
   writeNewPostToDatabase: mocks.writeNewPost,
 }));
-vi.mock("@/lib/video-resource-query", () => ({
-  getAllVideoResources: vi.fn(),
+vi.mock("@/lib/video-resource-read", () => ({
   getPaginatedVideoResources: vi.fn(),
 }));
 vi.mock("@coursebuilder/core/providers/deepgram", () => ({

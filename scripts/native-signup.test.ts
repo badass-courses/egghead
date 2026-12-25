@@ -14,6 +14,7 @@ import {
   deferSignupStart,
 } from "../apps/web/src/signup/native-signup-defer";
 import { hasHeldPayment } from "../apps/web/src/signup/native-signup-runtime";
+import { checkoutSupportReference } from "../apps/web/src/subscriptions/alerts";
 import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
@@ -106,12 +107,19 @@ const REASONS: readonly RailsRouteReason[] = [
 void test("route table: exactly one email per route, and the email never names the reason", async () => {
   const fresh = await plan({ kind: "cb_new" });
   assert.equal(fresh.result?.kind, "continue_checkout");
-  assert.deepEqual(fresh.calls, ["route:true", "ready", "hmac", "checkout:true"]);
+  assert.deepEqual(fresh.calls, [
+    "route:true",
+    "ready",
+    "hmac",
+    "held:true",
+    "hmac",
+    "checkout:true",
+  ]);
   const linked = await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") });
   assert.equal(linked.result?.kind, "continue_checkout");
   const existing = await plan({ kind: "existing_cb_account" });
   assert.equal(existing.result?.kind, "sign_in");
-  assert.deepEqual(existing.calls, ["route:true", "user", "signin:user-1"]);
+  assert.deepEqual(existing.calls, ["route:true", "user", "hmac", "held:true", "signin:user-1"]);
   await mapInOrder(REASONS, async (reason) => {
     const rails = await plan({ kind: "rails", reason });
     assert.deepEqual(rails.result, { kind: "rails_checkout", url: classicPricing("annual") });
@@ -162,13 +170,124 @@ void test("a held paid order comes before every fallback, for individuals and te
   );
 });
 
-void test("the held-payment read: paid states only, and a failed read never says unpaid", async () => {
-  const over = (result: () => Promise<[unknown, unknown]>) =>
-    hasHeldPayment({ query: result }, HMAC);
-  const held = await mapInOrder(NATIVE_SIGNUP_INTENT_STATES, async (state) =>
-    (await over(async () => [[{ state }], []])) ? [state] : [],
+const linksMinted = (calls: readonly string[]) =>
+  calls.filter((call) => call.startsWith("signin:") || call.startsWith("checkout:"));
+
+void test("a buyer who has paid gets no sign-in or checkout link, and none is minted", async () => {
+  const routes: readonly (readonly [SignupRoute, Partial<SignupStartPlanDeps>])[] = [
+    [{ kind: "existing_cb_account" }, {}],
+    [{ kind: "cb_new" }, {}],
+    [{ kind: "cb_link", railsUserId: parseRailsUserId("42") }, {}],
+    // Fulfilled by another order's click, while this one is still unfinished.
+    [{ kind: "cb_new" }, { issueCheckoutLink: async () => ({ kind: "fulfilled" }) }],
+  ];
+  await mapInOrder(routes, async ([route, overrides]) => {
+    // The last route passes the first check, and is paid by the time of the second.
+    const late = "issueCheckoutLink" in overrides;
+    const start = (held: () => Promise<boolean>) => {
+      let reads = 0;
+      const fake = fakeDeps(route, {
+        ...overrides,
+        hasHeldPayment: async () => {
+          reads += 1;
+          return late && reads === 1 ? false : held();
+        },
+      });
+      const input = { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN } as const;
+      return { sent: planSignupStartEmail(input, fake.deps), calls: fake.calls };
+    };
+    const paid = start(async () => true);
+    assert.deepEqual(await paid.sent, { kind: "payment_received" }, route.kind);
+    assert.deepEqual(linksMinted(paid.calls), [], route.kind);
+    // Stripe or the database can't say: nothing is minted or sent.
+    const unknown = start(async () => {
+      throw new Error("read failed");
+    });
+    await assert.rejects(unknown.sent, /read failed/, route.kind);
+    assert.deepEqual(linksMinted(unknown.calls), [], route.kind);
+  });
+});
+
+/** What was logged since the last look. */
+function said({ mock }: { mock: { calls: { arguments: unknown[] }[]; resetCalls: () => void } }) {
+  const lines = mock.calls.map((call) => call.arguments);
+  mock.resetCalls();
+  return lines;
+}
+void test("the held-payment read: paid states, or an open order Stripe calls complete", async (context) => {
+  const over = (
+    result: () => Promise<[unknown, unknown]>,
+    complete: (sessionId: string) => Promise<boolean> = async () => assert.fail("asked Stripe"),
+  ) => hasHeldPayment({ query: result }, HMAC, complete);
+  const states = async (sessionId: string | null, complete?: (id: string) => Promise<boolean>) =>
+    (
+      await mapInOrder(NATIVE_SIGNUP_INTENT_STATES, async (state) =>
+        (await over(async () => [[{ state, sessionId }], []], complete)) ? [state] : [],
+      )
+    ).flat();
+  const held = ["parked", "paid_pending", "pay_parked"];
+  const failed = new Error("Native signup payment check failed");
+  const errors = context.mock.method(console, "error", () => {});
+  const warnings = context.mock.method(console, "warn", () => {});
+  // Without a session only the recorded states count, and an open order, which
+  // always has one, can't be told either way.
+  const open = new Set<string>(["session_open", "pay_open"]);
+  await mapInOrder(NATIVE_SIGNUP_INTENT_STATES, async (state) => {
+    const read = over(async () => [[{ state, sessionId: null }], []]);
+    if (!open.has(state)) return assert.equal(await read, held.includes(state), state);
+    await assert.rejects(read, failed);
+    return assert.deepEqual(said(errors), [
+      [`[egghead-subscriptions] alert=earlier-payment-no-session {"state":"${state}"}`],
+    ]);
+  });
+  // A row we don't recognise still says so, without what was in it.
+  await assert.rejects(
+    over(async () => [[{ state: null, sessionId: HMAC }], []]),
+    failed,
   );
-  assert.deepEqual(held.flat(), ["parked", "paid_pending", "pay_parked"]);
+  assert.deepEqual(said(warnings), [
+    [
+      '[egghead-subscriptions] warning=earlier-payment-unreadable {"source":"database","name":"ZodError","type":null,"code":null}',
+    ],
+  ]);
+  // Payments aren't set up here, so the real Stripe read can't start.
+  await assert.rejects(
+    hasHeldPayment({ query: async () => [[{ state: "pay_open", sessionId: "cs_x" }], []] }, HMAC),
+    failed,
+  );
+  assert.deepEqual(said(errors), [
+    [
+      `[egghead-subscriptions] alert=earlier-payment-unreadable ${JSON.stringify({
+        source: "stripe",
+        reference: checkoutSupportReference("cs_x"),
+        name: "NotConfigured",
+        type: "not-configured",
+        code: null,
+      })}`,
+    ],
+  ]);
+  assert.deepEqual(said(warnings), []);
+  const asked: string[] = [];
+  const answer = (complete: boolean) => async (sessionId: string) => {
+    asked.push(sessionId);
+    return complete;
+  };
+  assert.deepEqual(await states("cs_recorded", answer(false)), held);
+  assert.deepEqual(asked.splice(0), ["cs_recorded", "cs_recorded"]);
+  assert.deepEqual(
+    new Set(await states("cs_recorded", answer(true))),
+    new Set([...held, "session_open", "pay_open"]),
+  );
+  assert.equal(asked.length, 2);
+  await assert.rejects(
+    over(
+      async () => [[{ state: "pay_open", sessionId: "cs_recorded" }], []],
+      async () => {
+        throw new Error("no answer");
+      },
+    ),
+    /no answer/,
+  );
   assert.equal(await over(async () => [[], []]), false);
   await assert.rejects(
     over(async () => {

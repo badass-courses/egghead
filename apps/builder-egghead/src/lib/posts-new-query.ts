@@ -16,6 +16,7 @@ import {
 	type NewPost,
 	type Post,
 } from '@/lib/posts'
+import { EggheadApiError } from '@/errors/egghead-api-error'
 import { activeRoles } from '@/server/active-roles'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
@@ -39,9 +40,14 @@ export const usesCourseBuilderPosts = () =>
 	process.env.BUILDER_CB_POSTS === 'true'
 
 export class PostWriteRefusal extends Error {
+	/**
+	 * @param code - Tells an API client that a 401 is about the person's
+	 * egghead.io account, not the client's own token
+	 */
 	constructor(
 		message: string,
 		readonly status: 401 | 403 | 503,
+		readonly code?: 'egghead_sign_in_expired' | 'egghead_instructor_missing',
 	) {
 		super(message)
 	}
@@ -50,6 +56,34 @@ export class PostWriteRefusal extends Error {
 export function requirePostCreationOpen() {
 	if (process.env.BUILDER_POST_CREATION_PAUSED === 'true') {
 		throw new PostWriteRefusal('Post creation and reassignment paused', 503)
+	}
+}
+
+/**
+ * The old site's profile for whoever is saving. Call it before writing
+ * anything, so a sign-in that has run out stops the save instead of failing
+ * after it. The message is safe to show.
+ */
+export async function requireEggheadProfile(userId: string) {
+	try {
+		return await getEggheadUserProfile(userId)
+	} catch (error) {
+		console.error('egghead profile lookup failed, nothing saved', error)
+		const signedOut =
+			error instanceof EggheadApiError
+				? error.status === 401
+				: error instanceof Error &&
+					['no-account', 'no-token', 'token-expired'].includes(error.message)
+		throw signedOut
+			? new PostWriteRefusal(
+					'Your egghead sign-in has expired, so nothing was saved. Sign in again, then retry.',
+					401,
+					'egghead_sign_in_expired',
+				)
+			: new PostWriteRefusal(
+					'egghead.io did not answer, so nothing was saved. Try again in a minute.',
+					503,
+				)
 	}
 }
 
@@ -96,11 +130,12 @@ export async function writeNewPostToDatabase(
 	requirePostCreationOpen()
 	if (usesCourseBuilderPosts()) return createCourseBuilderDraft(input)
 
-	const profile = await getEggheadUserProfile(input.createdById)
+	const profile = await requireEggheadProfile(input.createdById)
 	if (!profile?.instructor?.id) {
 		throw new PostWriteRefusal(
 			'Unauthorized: egghead instructor profile not found',
 			401,
+			'egghead_instructor_missing',
 		)
 	}
 	return createLegacyPost({

@@ -5,6 +5,7 @@ import {
   startTransition,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useOptimistic,
   useState,
@@ -12,7 +13,11 @@ import {
 } from "react";
 
 import { CourseCompletionReview } from "./course-completion-review";
-import { setLessonCompletion, type SetLessonCompletionResult } from "./lesson-progress-action";
+import {
+  saveLessonsWatchedSignedOut,
+  setLessonCompletion,
+  type SetLessonCompletionResult,
+} from "./lesson-progress-action";
 import type { LessonProgressSource } from "./lesson-progress-sources";
 
 export type LessonProgressFeedback =
@@ -98,6 +103,11 @@ export function feedbackForResult(
   }
 }
 
+async function saveWatchedSignedOut() {
+  const { callAgain } = await saveLessonsWatchedSignedOut();
+  if (callAgain) await saveLessonsWatchedSignedOut();
+}
+
 const LessonProgressContext = createContext<LessonProgressContextValue | null>(null);
 
 /**
@@ -111,13 +121,21 @@ export function LessonProgressProvider({
   initialCompletedLessonIds,
   isAuthenticated,
   freeMode = false,
+  hasLessonsToSave,
 }: {
   children: ReactNode;
   course?: LessonProgressCourse;
   initialCompletedLessonIds: string[];
   isAuthenticated: boolean;
   freeMode?: boolean;
+  /** Required, so a page that leaves it out fails the type check. */
+  hasLessonsToSave: boolean;
 }) {
+  // One try for each page. The answer re-renders this page with the saved ticks.
+  useEffect(() => {
+    if (hasLessonsToSave) saveWatchedSignedOut().catch(() => undefined);
+  }, [hasLessonsToSave]);
+
   const serverCompletedLessonIds = useMemo<ReadonlySet<string>>(
     () => new Set(initialCompletedLessonIds),
     [initialCompletedLessonIds],

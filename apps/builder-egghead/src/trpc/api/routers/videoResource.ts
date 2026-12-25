@@ -3,10 +3,7 @@ import {
 	attachVideoResourceToPost,
 	detachVideoResourceFromPost,
 } from '@/lib/video-resource-attachments'
-import {
-	getAllVideoResources,
-	getPaginatedVideoResources,
-} from '@/lib/video-resource-query'
+import { getPaginatedVideoResources } from '@/lib/video-resource-read'
 import {
 	createTRPCRouter,
 	editorProcedure,

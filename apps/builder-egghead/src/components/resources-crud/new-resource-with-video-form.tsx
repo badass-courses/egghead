@@ -28,6 +28,8 @@ import {
 } from '@coursebuilder/ui'
 import { cn } from '@coursebuilder/ui/utils/cn'
 
+import { CreateFailed } from './create-failed'
+import { submitCreate, type CreateProblem } from './submit-create'
 import { VideoUploadFormItem } from './video-upload-form-item'
 
 const NewResourceWithVideoSchema = z.object({
@@ -103,30 +105,27 @@ export function NewResourceWithVideoForm({
 	}
 
 	const [isSubmitting, setIsSubmitting] = React.useState(false)
+	const [problem, setProblem] = React.useState<CreateProblem | null>(null)
 
 	const onSubmit = async (values: FormValues) => {
-		try {
-			setIsSubmitting(true)
-			if (values.videoResourceId) {
-				await pollVideoResource(values.videoResourceId).next()
-			}
-			const resource = await createResource(values as any)
-			if (!resource) {
-				// Handle edge case, e.g., toast an error message
-				console.log('no resource in onSubmit')
-				return
-			}
-
-			onResourceCreated(resource, form.watch('title'))
-		} catch (error) {
-			console.error('Error polling video resource:', error)
-			// handle error, e.g. toast an error message
-		} finally {
-			form.reset()
-			setVideoResourceId(videoResourceId)
+		setIsSubmitting(true)
+		setProblem(null)
+		const problem = await submitCreate({
+			form,
+			create: async () => {
+				if (values.videoResourceId) {
+					await pollVideoResource(values.videoResourceId).next()
+				}
+				return createResource(values as any)
+			},
+			handOver: (resource) => onResourceCreated(resource, values.title),
+		})
+		if (problem !== 'create') {
+			setVideoResourceId('')
 			form.setValue('videoResourceId', '')
-			setIsSubmitting(false)
 		}
+		setProblem(problem)
+		setIsSubmitting(false)
 	}
 
 	async function handleSetVideoResourceId(videoResourceId: string) {
@@ -166,7 +165,7 @@ export function NewResourceWithVideoForm({
 								about clearly.
 							</FormDescription>
 							<FormControl>
-								<Input {...field} />
+								<Input {...field} readOnly={isSubmitting} />
 							</FormControl>
 							<FormMessage />
 						</FormItem>
@@ -238,6 +237,7 @@ export function NewResourceWithVideoForm({
 						{children}
 					</VideoUploadFormItem>
 				)}
+				{problem && <CreateFailed problem={problem} />}
 				<Button
 					type="submit"
 					variant="default"

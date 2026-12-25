@@ -1472,6 +1472,8 @@ function racingStart(
   between: () => Promise<void>,
   readers: SignupRouteReaders = liveRouteDeps().routeReaders,
   team?: { interval: "annual"; quantity: number },
+  /** What Stripe says about an open order's session. */
+  sessionPaid: (sessionId: string) => Promise<boolean> = async () => false,
 ) {
   const minted: string[] = [];
   const plan = planSignupStartEmail(
@@ -1490,7 +1492,8 @@ function racingStart(
       },
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
-      hasHeldPayment: (identityHmac) => hasHeldPayment(getMembershipSqlClient(), identityHmac),
+      hasHeldPayment: (identityHmac) =>
+        hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionPaid),
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1609,9 +1612,20 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
   const railsUserId = parseRailsUserId(railsId());
   assert.ok(railsUserId);
   const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
-  const start = () =>
-    racingStart(buyer, async () => {}, live.routeReaders).plan.then((result) => result?.kind);
+  const start = (complete = false) =>
+    racingStart(
+      buyer,
+      async () => {},
+      live.routeReaders,
+      undefined,
+      async (sessionId) => {
+        assert.equal(sessionId, buyer.sessionId);
+        return complete;
+      },
+    ).plan.then((result) => result?.kind);
   assert.equal(await start(), "rails_checkout");
+  // Paid, and not delivered yet.
+  assert.equal(await start(true), "payment_received");
   await rejectsWith(fulfil(buyer, live), "signup-park-rails");
   assert.equal(await start(), "payment_received");
   // A parked team order is held too, though nothing in production parks one
@@ -1629,6 +1643,46 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
     ]);
     assert.equal(await start(), kind, held);
   });
+});
+
+void test("a parked order closed after its refund frees the address, and a late delivery gives no access", async () => {
+  const buyer = await guest("held-closed");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+  await rejectsWith(fulfil(buyer, live), "signup-park-rails");
+  assert.equal((await state(buyer))?.["state"], "parked");
+  const connection = await pool.getConnection();
+  try {
+    const { metadata, amount_total: amount } = expanded(buyer);
+    const closed = await closeAfterRefund(connection, signupIdentityHmac, {
+      email: buyer.email,
+      metadata,
+      amount,
+      sessionId: buyer.sessionId,
+    });
+    assert.equal(closed.alreadyClosed, false);
+  } finally {
+    connection.release();
+  }
+  assert.equal(await state(buyer), undefined);
+  // Even once nothing else would stop it, the old session finds no order.
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  assert.deepEqual(await usersFor(buyer.email), []);
+  assert.equal(await state(buyer), undefined);
+  const again = await store.issueSignupCheckoutLink(writer, {
+    identityHmac: buyer.identityHmac,
+    emailNormalized: buyer.email,
+    now: new Date(),
+  });
+  assert.equal(again.kind, "issued");
+  // Once they have started again, the old payment still can't lock the address.
+  const started = await state(buyer);
+  assert.ok(started);
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  await rejectsWith(fulfil(buyer, live), "checkout-buyer-unverified");
+  assert.deepEqual(await state(buyer), started);
+  assert.deepEqual(await usersFor(buyer.email), []);
 });
 
 void test("a held payment wins over a former address, for an individual and a team", async () => {
@@ -1672,6 +1726,7 @@ void test("legacy guest delivery cannot grant or park a versioned payment", asyn
 });
 
 const { paidTeam, testQuote } = await import("./team-checkout-fixture");
+const { closeAfterRefund } = await import("./refunded-order-fixture");
 const { fulfillTeamCheckout } = await import("../apps/web/src/subscriptions/team-checkout-store");
 const { teamCheckoutReady } = await import("../apps/web/src/subscriptions/team-checkout-readback");
 const { recordHeldTeamOrder } = await import("../apps/web/src/subscriptions/team-hold");
