@@ -117,6 +117,23 @@ ends every session again. It runs only while nothing else about the member
 changed: the same address, linked accounts and Stripe customers, and nobody else
 on the old address.
 
+## On import day
+
+The Rails access import never puts a recorded old address back. If the Rails
+export still has it, the import holds that member and **its gate fails for the
+whole run**, with `emailUpdateHeld` above zero in the receipt. The member keeps
+their access. That is intended, and a person has to look:
+
+- **They changed it back in Rails.** Ask Support which address they want. Undo
+  the change here, or change Rails to the new address.
+- **An undo is half done.** Rails has the first address again and the undo here
+  hasn't run. Run it.
+
+Then take a fresh export and run the import again. Don't edit or delete the
+`egghead_MemberEmailChange` row to get past it.
+
+`emailUpdateHeld` counts other held addresses too, so it isn't always this.
+
 ## Refusals
 
 | Code                                                                                                       | What to do                                                                                                                                          |
