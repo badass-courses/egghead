@@ -41,6 +41,13 @@ export const PROGRESS_WRITES = {
       fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
       updatedAt = CURRENT_TIMESTAMP(3)
   `,
+  // Leaves a row that is already there exactly as it is.
+  completeIfNew: `
+    INSERT INTO egghead_ResourceProgress
+      (userId, resourceId, completedAt, fields, createdAt, updatedAt)
+    VALUES (?, ?, CURRENT_TIMESTAMP(3), CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
+    ON DUPLICATE KEY UPDATE completedAt = completedAt
+  `,
   uncomplete: `
     UPDATE egghead_ResourceProgress
     SET completedAt = NULL,

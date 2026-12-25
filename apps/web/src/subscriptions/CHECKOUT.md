@@ -499,6 +499,12 @@ buyer again.** Once the desk approves, Lockjaw does this in order:
    invoices once more. If any has become `paid` since step 3, refund it the same
    way. Do this again once a `draft` one is settled. If there is one to keep, the
    buyer must still have access through it.
+5. **Close the order, if nothing is left to keep.** Our record still says they
+   paid, so the buyer can't start again until
+   [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md) reports
+   `closed`. The refund isn't finished before that. If they keep another
+   subscription, leave the record alone: it ages out, or tell Piston if it's a team
+   order.
 
 #### What a held signup raises
 
@@ -1001,9 +1007,10 @@ differences:
   wait until the subscription has ended too, about 23 hours after it was created.
   Don't free the attempt by hand.
 - **After a payment on an expired session is canceled and refunded, the buyer is
-  still locked out of team checkout.** There is no release for this yet, so tell
-  Piston, and don't send them the link to buy again. Also check whether they
-  already have a plan elsewhere.
+  still locked out of team checkout** until you
+  [close the order](../../../../docs/runbooks/close-refunded-order.md). Read its
+  `buyAgain` before you send them the link: an ended egghead plan still sends a team
+  buyer to Support. Also check whether they already have a plan elsewhere.
 
 `team-web-invoices-forbidden` is in web's logs, not builder's. Give web's Stripe key
 read access to Invoices. The line names no buyer. Until it is fixed, a buyer whose
@@ -1083,11 +1090,11 @@ First, whatever the reason, tell the buyer not to pay again. Then:
 Nothing reruns it for you: the run has ended as `skipped`, so a person has to
 rerun it or resend the event.
 
-After a refund, tell Piston before you tell the buyer they can buy again. A
-refund doesn't change the order, and nothing closes a refunded one yet. Its session
-also stays `complete` and `paid` in Stripe. So checkout keeps refusing the buyer
-until the order is released, whichever state it is in: `pay_open` and
-`session_open` as much as `paid_pending`.
+After a refund, [close the order](../../../../docs/runbooks/close-refunded-order.md)
+before you tell the buyer they can buy again. A refund doesn't change the order, and
+its session stays `complete` and `paid` in Stripe. So checkout keeps refusing the
+buyer until it's closed, whichever state it is in: `pay_open` and `session_open` as
+much as `paid_pending`.
 
 ### When we can't tell if a buyer has paid
 
@@ -1119,6 +1126,8 @@ the other alerts.
   - If the payment has failed for good, cancel the subscription, check that every
     invoice on it is `void`, then send Piston the `reference` to release the order.
     Don't tell the buyer they can buy again until Piston says it's released.
+    [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md)
+    refuses this one, because nothing was paid or refunded.
 
 ### Paid team delivery and production team writes
 
@@ -1200,9 +1209,10 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
     `egghead-web-stripe-subscription-checkout-session-completed` so
     `fulfillTeamCheckout()` delivers the seat; use `outcome: "no_session_created"`
     (only after 23 hours once Stripe confirms no session exists for that exact
-    checkout key) or `outcome: "refunded_and_cancelled"` (after verifying the
-    refund and cancellation in Stripe) to transition the attempt to
-    `pay_expired` and clear any signed-in organization reservation mirror.
+    checkout key) to transition the attempt to `pay_expired` and clear any
+    signed-in organization reservation mirror. For a refunded order, never write
+    `refunded_and_cancelled` yourself:
+    [the script](../../../../docs/runbooks/close-refunded-order.md) checks Stripe and does it.
 
 Run `pnpm subscription:team-proof:mysql-test` with `TZ=UTC` and
 `SUBSCRIPTION_MYSQL_URL` set to an empty loopback MySQL 8.0.37 database
@@ -1335,103 +1345,60 @@ Follow every page to the end. This is the walk `findSignupSession` does.
    cancel and refund it.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
    saying this. Follow the hold code above.
-3. **It was refunded, and they ask to buy again.** Free the address by hand, as
-   below. Left alone, it frees itself 37 days after the session expired.
+3. **It was refunded.** Free the address, as below. Left alone, an individual's
+   frees itself 37 days after the session expired, and a team's never does.
 
 ##### Free a refunded buyer's address
 
-Only for a refunded buyer who asks to buy again. If a payment stands, use step 1.
-One record at a time, never a batch or a script.
+Run [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md). It takes
+one order at a time, in any held state: `parked`, `opening`, `session_open`,
+`paid_pending`, `pay_parked` or a paid `pay_open`. If a payment stands, use step 1
+instead.
 
-**Read the intent, then Stripe, in that order.** Write down the intent's `state`,
-`attempt` and `sessionId` first, so an attempt that starts during the check is
-caught later.
+It reads our record, then Stripe, and closes the order only if all of this is true:
 
-**Every session of the intent**, found as above, must be either:
+- **Every session of the order** is `expired`, or `complete` and paid. A double
+  payment has two `complete` sessions, and both must pass.
+- **At least one of those sessions led to a payment,** by the invoice or subscription
+  id Stripe has on it. Another purchase's refund never counts. An `expired` session
+  can have one, because its invoice can be paid after it expires.
+- **Every subscription of every customer this buyer has** is
+  `incomplete_expired` or `canceled`. Sessions are not enough: one can be `expired`
+  while its invoice can still be paid, and a customer can have a subscription or
+  invoice that no session points to.
+- **Every invoice of those customers,** not only the latest, is `void` or `paid`.
+  `draft`, `open` and `uncollectible` all fail: Stripe still lets an uncollectible
+  invoice be paid.
+- **Every `paid` invoice from this order is refunded in full.** Its `succeeded`
+  refunds add up to the amount paid. `pending` and `requires_action` ones don't
+  count yet, because they can still fail. Every invoice paid since our record was made
+  counts as this order's, whatever checkout or older plan it is for. One paid before
+  that, for something else, doesn't need a refund, and the approver sees each of those.
+- **None of the buyer's sessions is still open,** for this order or any other.
+- **No other session of the buyer's shows a payment that we can't match to an
+  invoice,** unless it expired before our record was made. This relies on checkout
+  taking cards only, where the money is taken before the session expires. If we ever
+  add a payment method that settles later, look at this check again first.
+- **The time the session was due to expire is more than five minutes ago,** even for a
+  `complete` one, so no other can appear.
 
-- `expired`; or
-- `complete` and paid, with no `checkout.session.completed` delivery still
-  retrying in Stripe.
+It finds the buyer's customers by their address, by the address each session recorded,
+by this order's stamps and by the customers we saved, because an address can be changed
+in Stripe after a payment.
 
-A double payment has two `complete` sessions, and both must pass.
+You check that no `checkout.session.completed` delivery for any of its sessions is
+still retrying in Stripe. A second person, Piston or Yolk, approves the exact plan.
 
-**Then every subscription and invoice of every customer with the buyer's
-address**, the customers from step 1 of that search. Sessions are not enough: one
-can be `expired` while its invoice can still be paid, and a customer can have a
-subscription or invoice that no session points to. Read them fresh from Stripe,
-in every status, and follow every page to the end. Subscription lists leave out
-canceled ones unless you ask for `status=all`.
+This is safe because none of the order's sessions, and none of the buyer's
+subscriptions or invoices, can be paid any more, and a new session needs a new
+`attempt`. A delivery that arrives first changes `state`, so the close refuses. One
+that arrives after gives no access and doesn't lock the address again.
 
-- Every subscription must be `incomplete_expired` or `canceled`.
-- Every invoice, not only the latest, must be `void` or `paid`, so nothing is left
-  to pay.
-- Every `paid` invoice from this intent, meaning from its sessions or any of their
-  subscriptions, must also be refunded in full: its `succeeded` refunds add up to the
-  amount paid. `pending` and `requires_action` ones don't count yet, because they can
-  still fail. Ignore `failed` and `canceled` ones. If you can't tell whether an
-  invoice is from this intent, treat it as if it is.
+Never edit or delete the row by hand, and never set it back to `started`: the next
+lookup can find the old payment again.
 
-A past member's old paid invoice from something else doesn't need a refund.
-
-**Get approval.** Piston or Yolk approves this one record, with those values.
-Whoever did the Stripe check can't be the one who approves it.
-
-**Lockjaw deletes it in one transaction:**
-
-1. Lock the row by `intentId`.
-2. Compare it with the approved values:
-
-   | State          | Must still match                                                                        |
-   | -------------- | --------------------------------------------------------------------------------------- |
-   | `session_open` | `state`, `attempt` and `sessionId`, which must be one of the sessions checked in Stripe |
-   | `opening`      | `state` and `attempt`, and `sessionId` must still be `NULL`                             |
-
-   With a double payment the row names one session or none, and the same rule
-   applies. The other session is covered by the Stripe check.
-
-3. Check that `sessionExpiresAt` is set and more than five minutes ago.
-4. Delete the intent, and its token: `egghead_VerificationToken` with the
-   `identifier` `signup-checkout:` plus the row's `identityHmac`. There may be no
-   token.
-5. Commit only if exactly one intent was deleted. Otherwise roll back and start
-   again from the first check, with a new approval.
-
-This is safe because none of this intent's sessions, and none of the buyer's
-subscriptions or invoices, can be paid any more, and a new session needs a new `attempt`. A delivery that arrives
-first changes `state`. One that arrives after is held for buyer review and gives
-no access.
-
-**Not eligible.** Leave the row for retention if any of these is true:
-
-- `sessionExpiresAt` is `NULL` or not yet five minutes past. A session could still
-  appear.
-- A session is still `open`, or any of Stripe's lists is incomplete.
-- Any subscription of any of those customers is anything but `incomplete_expired`
-  or `canceled`. An `incomplete` one is not eligible yet: Stripe should end it
-  about 23 hours after it was created. Then start again from the first check.
-- Any invoice of any of those customers is anything but `void` or `paid`. `draft`,
-  `open` and `uncollectible` all fail: Stripe still lets an uncollectible invoice
-  be paid.
-- A `paid` invoice from this intent, or one you can't tie either way, is not
-  refunded in full, as defined above.
-- A `complete` session has `payment_status: unpaid`. Its payment can still go
-  through.
-- A `complete` session has no full refund to point to, for example because it was
-  disputed or paid from credit.
-- A `checkout.session.completed` delivery for any of its sessions is still
-  retrying in Stripe.
-- The row's `sessionId` is not among the sessions checked.
-- The state is anything but `opening` or `session_open`. A `parked` intent follows
-  its hold code.
-
-Never set the row back to `started` instead: the next lookup can find the old
-payment again.
-
-**Keep a receipt with no email address:** intent id, state, attempt, every session
-id, each refund id and status, the id and status of every subscription and invoice
-checked, who approved it and when.
-
-**Tell the buyer** once it is done, with the link to buy.
+**Tell the buyer** once it reports `closed`. Send the link to buy only if the
+`buyAgain` printed with that says they can, never from a dry run.
 
 ### Proof
 
@@ -1533,7 +1500,8 @@ case codes with the review evidence in `advancePaymentAttempt`.
   `no_session_created` after 23 hours, once Stripe confirms no session for
   this exact checkout key and no request is outstanding. Uncertainty keeps the lock.
 - For a parked session, use `resume_fulfillment` to retry the original paid
-  order under the same lock. Release for a new purchase only after verifying
-  the refund and cancellation with `refunded_and_cancelled`.
+  order under the same lock. After a refund, release it for a new purchase with
+  [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md), which
+  writes `refunded_and_cancelled`.
 
 The audit insert, state change and signed-in reservation update commit together.

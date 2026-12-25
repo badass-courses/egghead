@@ -80,6 +80,29 @@ export async function syncCourseProgressForUser(input: {
   });
 }
 
+/** Marks the course complete if every lesson in it is. Unlike the recount after
+ * a learner's own click, it never takes a completion away or touches a course
+ * that is already complete: this runs unasked.
+ */
+export async function completeCourseIfFinished(input: {
+  userId: string;
+  courseId: string;
+  lessonIds: readonly string[];
+}) {
+  const { userId, courseId } = input;
+  const lessonIds = [...new Set(input.lessonIds.filter(Boolean))];
+  if (lessonIds.length === 0) return;
+
+  await progressTransaction(async ({ read, write }) => {
+    const [row] = await read("row", [userId, courseId]);
+    if (row?.["completedAt"]) return;
+    const [count] = await read("countCompleted", [userId, ...lessonIds]);
+    if (Number(count?.["completedCount"] ?? 0) !== lessonIds.length) return;
+    const fields = JSON.stringify({ source: "all_lessons_completed", localOnly: true });
+    await write("complete", [userId, courseId, fields]);
+  });
+}
+
 export async function saveCourseReviewForUser(input: {
   userId: string;
   courseId: string;

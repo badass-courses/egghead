@@ -5,13 +5,13 @@ import { PostMetadataFormFields } from '@/app/(content)/posts/_components/edit-p
 import {
 	onPostPublish,
 	onPostSave,
+	savePost,
 } from '@/app/(content)/posts/[slug]/edit/actions'
 import { ImageResourceUploader } from '@/components/image-uploader/image-resource-uploader'
 import { noAssistant } from '@/components/resource-form/no-assistant'
 import { Post, PostSchema } from '@/lib/posts'
 import { postEditPath } from '@/lib/posts/edit-path'
 import { EditPostSchema } from '@/lib/posts/schemas'
-import { updatePost } from '@/lib/posts-query'
 import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
@@ -27,8 +27,10 @@ import { useForm, type UseFormReturn } from 'react-hook-form'
 import { z } from 'zod'
 
 import { VideoResource } from '@coursebuilder/core/schemas/video-resource'
+import { useToast } from '@coursebuilder/ui/primitives/use-toast'
 import { EditResourcesForm } from '@coursebuilder/ui/resources-crud/edit-resources-form'
 
+import { postSaver } from './post-saver'
 import PublishPostChecklist from './publish-post-checklist'
 import { ResourceResourcesList } from './resource-resources-list'
 
@@ -84,6 +86,9 @@ export function EditPostForm({
 		},
 	})
 
+	const { toast } = useToast()
+	const [save] = React.useState(() => postSaver({ form, toast, send: savePost }))
+
 	// Construct breadcrumb if courseContext is present
 	const breadcrumb = courseContext
 		? [
@@ -99,7 +104,7 @@ export function EditPostForm({
 			resource={post}
 			resourceSchema={PostSchema}
 			getResourcePath={(slug) => `/${slug}`}
-			updateResource={updatePost}
+			updateResource={save}
 			form={form}
 			{...noAssistant}
 			user={session?.data?.user}

@@ -1645,6 +1645,46 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
   });
 });
 
+void test("a parked order closed after its refund frees the address, and a late delivery gives no access", async () => {
+  const buyer = await guest("held-closed");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+  await rejectsWith(fulfil(buyer, live), "signup-park-rails");
+  assert.equal((await state(buyer))?.["state"], "parked");
+  const connection = await pool.getConnection();
+  try {
+    const { metadata, amount_total: amount } = expanded(buyer);
+    const closed = await closeAfterRefund(connection, signupIdentityHmac, {
+      email: buyer.email,
+      metadata,
+      amount,
+      sessionId: buyer.sessionId,
+    });
+    assert.equal(closed.alreadyClosed, false);
+  } finally {
+    connection.release();
+  }
+  assert.equal(await state(buyer), undefined);
+  // Even once nothing else would stop it, the old session finds no order.
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  assert.deepEqual(await usersFor(buyer.email), []);
+  assert.equal(await state(buyer), undefined);
+  const again = await store.issueSignupCheckoutLink(writer, {
+    identityHmac: buyer.identityHmac,
+    emailNormalized: buyer.email,
+    now: new Date(),
+  });
+  assert.equal(again.kind, "issued");
+  // Once they have started again, the old payment still can't lock the address.
+  const started = await state(buyer);
+  assert.ok(started);
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  await rejectsWith(fulfil(buyer, live), "checkout-buyer-unverified");
+  assert.deepEqual(await state(buyer), started);
+  assert.deepEqual(await usersFor(buyer.email), []);
+});
+
 void test("a held payment wins over a former address, for an individual and a team", async () => {
   const buyer = await guest("held-former");
   const team = { interval: "annual", quantity: 5 } as const;
@@ -1686,6 +1726,7 @@ void test("legacy guest delivery cannot grant or park a versioned payment", asyn
 });
 
 const { paidTeam, testQuote } = await import("./team-checkout-fixture");
+const { closeAfterRefund } = await import("./refunded-order-fixture");
 const { fulfillTeamCheckout } = await import("../apps/web/src/subscriptions/team-checkout-store");
 const { teamCheckoutReady } = await import("../apps/web/src/subscriptions/team-checkout-readback");
 const { recordHeldTeamOrder } = await import("../apps/web/src/subscriptions/team-hold");

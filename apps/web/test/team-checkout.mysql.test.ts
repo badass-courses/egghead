@@ -28,6 +28,7 @@ import { quoteTeam, type TeamQuoteV1 } from "@egghead/core/team-offer";
 import { handleMembershipRequest } from "../../builder-egghead/src/server/membership/requests";
 import { completedSubscriptionCheckout } from "../../../scripts/subscription-checkout-fixture";
 import { paidTeam } from "../../../scripts/team-checkout-fixture";
+import { closeAfterRefund } from "../../../scripts/refunded-order-fixture";
 import { proFixtureProduct, proFixturePrice } from "../../../scripts/subscription-pro-fixture";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
@@ -2617,6 +2618,46 @@ for (const guest of [true, false]) {
     if (!guest) expect(await checkout.marker()).toBeNull();
   });
 
+  it(`a ${buyer}'s held order is closed after its refund, and a late delivery gives no access`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { checkout } = await heldOrder();
+    const route = guest ? "cb_new" : "existing_cb_account";
+    expect(await startEmail(checkout, route)).toEqual({ kind: "payment_received" });
+    await closeOrder(checkout);
+    const ended = async () => {
+      expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
+      expect(await checkout.seatHolders()).toEqual([]);
+      if (!guest) expect(await checkout.marker()).toBeNull();
+    };
+    await ended();
+    const { result } = await runProduction(await redeliver(checkout));
+    expect(result).toMatchObject({ status: "skipped" });
+    await ended();
+    // Nor does fulfilment itself take it back.
+    const event = await redeliver(checkout);
+    const { run, owners } = worker(checkout, event);
+    await expect(run()).resolves.toMatchObject({ status: "skipped" });
+    expect(owners).toEqual([]);
+    await ended();
+    // The buyer can start over.
+    expect((await startEmail(checkout, route)).kind).toBe(guest ? "continue_checkout" : "sign_in");
+    const next = await checkout.reserve(3);
+    expect(next.pin.id).not.toBe(checkout.attempt.pin.id);
+    const started = await checkout.intentRow();
+    expect(started).toMatchObject({ state: "pay_opening" });
+    // The old payment gets an alert, and doesn't take the address back.
+    errors.mockClear();
+    const { result: late } = await runProduction(await redeliver(checkout));
+    expect(late).toMatchObject({ status: "skipped" });
+    const [line] = alertLines(errors, "team-hold-unrecorded");
+    expect(line).toContain(checkoutSupportReference(checkout.opened.id));
+    expect(line).toContain('"reason":"unmatched"');
+    expect(await checkout.intentRow()).toEqual(started);
+    expect(await checkout.seatHolders()).toEqual([]);
+    expect((await startEmail(checkout, route)).kind).not.toBe("payment_received");
+    errors.mockRestore();
+  });
+
   it(`two deliveries at once finish a ${buyer}'s held order with one seat and one announcement`, async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const { checkout } = await heldOrder();
@@ -2799,6 +2840,21 @@ const startEmail = (checkout: Checkout, kind: "cb_new" | "existing_cb_account") 
     { emailNormalized: checkout.email, plan: "annual", origin: MEMBERSHIP_ORIGIN },
     { ...runtimeSignupStartDeps(), route: async () => ({ kind }) },
   );
+/** Close a held order with the operator's own script, as after its refund. */
+async function closeOrder({ order, opened, email }: Checkout) {
+  const connection = await getEggheadMysqlPool().getConnection();
+  try {
+    const closed = await closeAfterRefund(connection, signupIdentityHmac, {
+      email,
+      metadata: order.session.metadata,
+      amount: order.session.amount_total,
+      sessionId: opened.id,
+    });
+    expect(closed).toMatchObject({ state: "closed", alreadyClosed: false });
+  } finally {
+    connection.release();
+  }
+}
 /** Every link this address or account could still use. */
 async function liveLinks(checkout: Checkout) {
   const [rows] = await getEggheadMysqlPool().query(
@@ -2876,11 +2932,8 @@ it("a refunded buyer can buy again once their open order is released, and not be
   checkout.pay();
   // A refund leaves the session complete and paid, and our record as it was.
   expect(await startEmail(checkout, "cb_new")).toEqual({ kind: "payment_received" });
-  // What the release leaves behind.
-  await getEggheadMysqlPool().query(
-    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ? AND state = 'pay_open'",
-    [checkout.identityHmac],
-  );
+  expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+  await closeOrder(checkout);
   expect((await startEmail(checkout, "cb_new")).kind).toBe("continue_checkout");
   const next = await checkout.reserve(6);
   expect(next.pin.id).not.toBe(checkout.attempt.pin.id);

@@ -14,7 +14,8 @@
 //    eligibility, Stripe and activity checks (Sol r1).
 // 4. `pnpm erasure:native-request --apply` checks that preflight receipt, then
 //    adds each request's suppression row (source `cb_native_request`). It
-//    writes nothing if any subject would hold, and names why. Sign-in, signup
+//    writes nothing if any subject would hold, and names why, or if a recorded
+//    email change since the preflight could mean someone else. Sign-in, signup
 //    starts and fulfilment refuse the address from then on.
 // 5. The CB pass runs as usual with `--native-requests` and the same pin.
 import { createHash } from "node:crypto";
@@ -22,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import type { RowDataPacket } from "mysql2";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
@@ -394,12 +396,16 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  * It knows only the changes operators recorded, so it doesn't replace Support's
  * check. They also confirm, some other way, that the account is the person's who
  * asked.
+ *
+ * `lock` reads the newest committed rows, and holds back new ones until the
+ * caller's transaction ends.
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,
   columns: readonly Pick<Column, "table">[],
   requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId" | "askedHmac">[],
   accounts: ReadonlyMap<string, { readonly hmac: string }>,
+  lock: "" | " FOR SHARE" = "",
 ): Promise<void> {
   const holders = (hmac: string) =>
     [...accounts].filter(([, account]) => account.hmac === hmac).map(([id]) => id);
@@ -421,7 +427,7 @@ export async function refuseWrongAccount(
   );
   // `newHmac` has no index. Only an operator adds rows, so a scan is cheap.
   const [raw] = await db.execute<RowDataPacket[]>(
-    `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks(hashes)}) OR newHmac IN (${marks(hashes)})${named.length ? ` OR userId IN (${marks(named)})` : ""}`,
+    `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks(hashes)}) OR newHmac IN (${marks(hashes)})${named.length ? ` OR userId IN (${marks(named)})` : ""}${lock}`,
     [...hashes, ...hashes, ...named],
   );
   const moves = recordedMoves.parse(raw);
@@ -472,7 +478,44 @@ const suppressionRows = z.array(
 );
 
 /**
+ * The accounts the preflight's answer still rests on. It found exactly one
+ * account at each request's address, within the hour. An account a request
+ * names is read again, because its own later move doesn't count against it in
+ * refuseWrongAccount. For the rest, a recorded move since then does. That it's
+ * the only one there is left to the preflight and the pass.
+ */
+async function accountsNow(
+  db: Pick<Connection, "execute">,
+  requests: readonly Pick<NativeRequest, "hmac" | "userId">[],
+  key: string,
+) {
+  const accounts = new Map(
+    requests.flatMap(({ hmac, userId }) =>
+      userId === undefined ? [[`preflight:${hmac}`, { hmac }] as const] : [],
+    ),
+  );
+  const named = requests.flatMap((request) => request.userId ?? []);
+  if (!named.length) return accounts;
+  const [raw] = await db.execute<RowDataPacket[]>(
+    `SELECT id, email FROM egghead_User WHERE id IN (${marks(named)}) FOR SHARE`,
+    named,
+  );
+  const users = z.array(z.object({ id: z.string(), email: z.string() })).parse(raw);
+  const hashed = await Promise.all(
+    users.map(async ({ id, email }) => [id, { hmac: await suppressionHmac(email, key) }] as const),
+  );
+  return new Map([...accounts, ...hashed]);
+}
+
+/**
  * Adds one suppression row per request, in the caller's transaction.
+ *
+ * Then it checks the recorded email changes again, because one can land after
+ * the preflight. Rows first: a change to or from an address suppressed here
+ * holds its hash until it commits, so the check sees it, and one that starts
+ * later sees the rows and refuses. `askedHmac` gets no row, so a change that
+ * touches only the address first asked about can still land just after this:
+ * the pass checks again. A refusal here must roll the rows back.
  *
  * Any existing row for a request's HMAC refuses the whole batch, lifted or
  * not: an existing row means Rails, or an earlier request, already owns the
@@ -481,8 +524,10 @@ const suppressionRows = z.array(
  */
 export async function appendNativeSuppressions(
   db: Pick<Connection, "execute">,
-  hmacs: readonly string[],
+  requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId" | "askedHmac">[],
+  key: string,
 ): Promise<{ written: number }> {
+  const hmacs = requests.map((request) => request.hmac);
   z.array(hmacSchema).min(1).max(100).parse(hmacs);
   if (new Set(hmacs).size !== hmacs.length) refuse("NATIVE_REQUEST_FILE_INVALID");
   const placeholders = hmacs.map(() => "?").join(", ");
@@ -494,6 +539,16 @@ export async function appendNativeSuppressions(
   await db.execute(
     `INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES ${hmacs.map(() => `(?, '${NATIVE_REQUEST_SOURCE}')`).join(", ")}`,
     [...hmacs],
+  );
+  const [columns] = await db.execute<RowDataPacket[]>(
+    "SELECT TABLE_NAME AS `table` FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'egghead_MemberEmailChange'",
+  );
+  await refuseWrongAccount(
+    db,
+    z.array(z.object({ table: z.string() })).parse(columns),
+    requests,
+    await accountsNow(db, requests, key),
+    " FOR SHARE",
   );
   const [raw] = await db.execute<RowDataPacket[]>(
     `SELECT hmac, source, liftedAt FROM egghead_ErasureSuppression WHERE hmac IN (${placeholders})`,
@@ -575,7 +630,7 @@ async function main() {
     const [identity] = await db.query<RowDataPacket[]>("SELECT DATABASE() AS databaseName");
     if (identity[0]?.["databaseName"] !== confirmDatabase) refuse("NATIVE_REQUEST_WRONG_DATABASE");
     await db.beginTransaction();
-    const result = await appendNativeSuppressions(db, hmacs);
+    const result = await appendNativeSuppressions(db, file.requests, key);
     await db.commit();
     console.info(JSON.stringify({ mode: "apply", ...result, sha256 }));
   } catch (error) {
