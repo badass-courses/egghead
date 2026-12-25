@@ -3,7 +3,6 @@ import { isMembershipProduct } from "../../../../subscriptions/catalog";
 import { handleSubscriptionDeletion } from "../../../../subscriptions/webhook";
 import { handlers } from "../../../../coursebuilder/config";
 import { NextRequest } from "next/server";
-import { isWorkshopProduct } from "../../../../workshops/catalog";
 import { getWorkshopPayments } from "../../../../workshops/payments";
 import { getEnv } from "../../../../env";
 import { isReadOnlyBeta } from "../../../../runtime";
@@ -16,26 +15,30 @@ function courseBuilderPath(request: Request) {
   return new URL(request.url).pathname.replace(/\/+$/, "");
 }
 
-/** The site uses one route for each method. The package's others are closed. */
+/**
+ * The site uses one route for each method, matched on the whole path. The
+ * package's other routes are closed, and so is any it adds later.
+ */
 const OPEN = {
   GET: "/api/coursebuilder/session",
   POST: "/api/coursebuilder/webhook/stripe",
 };
-const closed = () => new Response(null, { status: 404 });
+const isOpen = (request: Request, method: keyof typeof OPEN) =>
+  new URL(request.url).pathname === OPEN[method];
 
-async function dedicatedCheckoutResponse(request: NextRequest) {
-  if (courseBuilderPath(request).split("/")[3] !== "checkout") return null;
+/** Old membership checkout links start again on /pricing. */
+async function closedResponse(request: NextRequest) {
   const url = new URL(request.url);
-  const productIds = url.searchParams.getAll("productId");
-  const productId = productIds[0];
-  if (productIds.length !== 1 || !productId)
-    return Response.json({ error: "Choose one product to purchase" }, { status: 403 });
-  if (await isWorkshopProduct(productId))
-    return Response.json({ error: "Use the Workshop landing page to purchase" }, { status: 403 });
-  // The SDK creates a session before redirecting to its login page. Start
-  // memberships on /pricing so ownership and the existing seat are checked first.
-  if (await isMembershipProduct(productId)) return Response.redirect(new URL("/pricing", url), 303);
-  return null;
+  const [productId, ...others] = url.searchParams.getAll("productId");
+  const membershipLink =
+    courseBuilderPath(request).split("/")[3] === "checkout" &&
+    productId &&
+    others.length === 0 &&
+    !isReadOnlyBeta() &&
+    (await isMembershipProduct(productId));
+  return membershipLink
+    ? Response.redirect(new URL("/pricing", url), 303)
+    : new Response(null, { status: 404 });
 }
 function freeModeCommerceResponse(request: Request): Response | null {
   const action = courseBuilderPath(request).split("/")[3];
@@ -47,22 +50,13 @@ function freeModeCommerceResponse(request: Request): Response | null {
 export async function GET(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
-  const open = courseBuilderPath(request) === OPEN.GET;
-  if (isReadOnlyBeta() && !open) return closed();
-  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
-  if (dedicatedCheckout) return dedicatedCheckout;
-  return open ? handlers.GET(request) : closed();
+  return isOpen(request, "GET") ? handlers.GET(request) : closedResponse(request);
 }
 export async function POST(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
-  const open = courseBuilderPath(request) === OPEN.POST;
-  if (isReadOnlyBeta()) {
-    return open ? Response.json({ received: true, skipped: "writes-blocked" }) : closed();
-  }
-  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
-  if (dedicatedCheckout) return dedicatedCheckout;
-  if (!open) return closed();
+  if (!isOpen(request, "POST")) return closedResponse(request);
+  if (isReadOnlyBeta()) return Response.json({ received: true, skipped: "writes-blocked" });
   if (localWorkshopPurchasesEnabled()) {
     const services = getWorkshopPayments();
     const signature = request.headers.get("stripe-signature");
