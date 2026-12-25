@@ -26,7 +26,6 @@ next-env.d.ts
 *.pem
 /.idea/
 .sanity/
-.partykit/
 .turbo/
 dist/
 .react-email/

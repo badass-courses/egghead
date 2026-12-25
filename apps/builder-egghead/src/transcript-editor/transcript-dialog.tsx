@@ -1,7 +1,6 @@
 import * as React from 'react'
-import Link from 'next/link'
 import Spinner from '@/components/spinner'
-import { Edit, RefreshCcw } from 'lucide-react'
+import { RefreshCcw } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 
 import {
@@ -20,13 +19,11 @@ export function TranscriptDialog({
 	isProcessing,
 	slow,
 	onReprocess,
-	videoResourceId,
 }: {
 	transcript?: string | null
 	isProcessing: boolean
 	slow: boolean
 	onReprocess: () => Promise<void>
-	videoResourceId: string
 }) {
 	return (
 		<Dialog>
@@ -55,11 +52,6 @@ export function TranscriptDialog({
 					)}
 				</div>
 				<DialogFooter className="flex items-center">
-					<Button asChild variant="outline" className="gap-2">
-						<Link href={`/videos/${videoResourceId}`}>
-							<Edit className="w-3" /> Edit Transcript
-						</Link>
-					</Button>
 					<Button
 						variant="secondary"
 						type="button"
