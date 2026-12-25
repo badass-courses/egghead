@@ -183,6 +183,8 @@ type Individual = {
   listMore?: boolean;
   listFails?: boolean;
   payBeforeClose?: boolean;
+  /** Stripe closes the session but leaves its declined plan payable. */
+  staysPayable?: boolean;
   onRead?: () => Promise<unknown>;
   /** An individual create Stripe is still making: its reply waits for this. */
   onCreate?: () => Promise<unknown>;
@@ -349,12 +351,35 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
             expect(old.status).toBe("open");
             old.status = "expired";
             old.closes += 1;
+            // Stripe ends a declined plan and voids its invoice inside the close.
+            if (old.plan === "incomplete" && old.invoice === "open" && !old.staysPayable) {
+              old.plan = "incomplete_expired";
+              old.invoice = "void";
+            }
           }
           return Response.json(oldSession(old, oldPlan));
         }
         if (oldPlan && path === "/v1/subscriptions/" + oldPlan.id) return Response.json(oldPlan);
         if (oldPlan && path === "/v1/invoices/" + old.id + "Inv")
           return Response.json({ ...invoice, id: old.id + "Inv", status: old.invoice ?? "paid" });
+        // Builder's settle read: every invoice of the old plan.
+        if (
+          oldPlan &&
+          path === "/v1/invoices" &&
+          url.searchParams.get("subscription") === oldPlan.id
+        )
+          return Response.json({
+            object: "list",
+            data: [
+              {
+                ...invoice,
+                id: old.id + "Inv",
+                subscription: oldPlan.id,
+                status: old.invoice ?? "paid",
+              },
+            ],
+            has_more: false,
+          });
       }
       if (path === "/v1/subscriptions")
         return Response.json({
@@ -1730,17 +1755,50 @@ for (const customer of ["saved", "new"] as const) {
     });
     await kept(checkout, token, { reason: "unpaid-invoice", sessionId });
   });
-  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation`, async () => {
+  it(`a ${buyer} whose open individual checkout had a card declined has it closed, then gets the team`, async () => {
     const checkout = await ready();
-    // A declined card leaves an incomplete subscription on the open session, and
-    // builder's individual close refuses any session with a subscription.
+    // A declined card leaves an incomplete subscription on the open session.
+    // Builder closes it and answers expired only once Stripe has ended the plan
+    // and voided its invoice. Today's web needs no change for this.
     const { token, sessionId } = await checkout.leaveIndividual({
       status: "open",
       plan: "incomplete",
       invoice: "open",
     });
-    await kept(checkout, token, { reason: "close-error", sessionId, error: true });
-    expect(checkout.individual()?.closes).toBe(0);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await through(checkout);
+      expect(warn).toHaveBeenCalledWith(INDIVIDUAL_RESERVATION_CLEARED, { outcome: "closed" });
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const secret of [checkout.email, checkout.userId, token, sessionId])
+        expect(logged.includes(secret)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.individual()).toMatchObject({
+      status: "expired",
+      plan: "incomplete_expired",
+      invoice: "void",
+      closes: 1,
+    });
+  });
+  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation if Stripe leaves the plan payable after the close`, async () => {
+    const checkout = await ready();
+    // Stripe closes the session but never ends the plan or voids the invoice.
+    const { token, sessionId } = await checkout.leaveIndividual({
+      status: "open",
+      plan: "incomplete",
+      invoice: "open",
+      staysPayable: true,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await kept(checkout, token, { reason: "close-error", sessionId, error: true });
+      expect(error.mock.calls.flat().join(" ")).toContain("alert=individual-expired-still-payable");
+    } finally {
+      error.mockRestore();
+    }
+    expect(checkout.individual()?.closes).toBe(1);
   });
   it(`a ${buyer} whose individual create returns after a team click cleared it gets no link`, async () => {
     const checkout = await ready();
