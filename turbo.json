@@ -1,5 +1,6 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalPassThroughEnv": ["VITEST_*"],
   "tasks": {
     "check": {
       "dependsOn": ["^check"],
