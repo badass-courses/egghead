@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { checkInstalledPatches } from "./check-installed-patches";
 
 const HEAD = "diff --git a/dist/time.js b/dist/time.js\n--- a/dist/time.js\n+++ b/dist/time.js\n";
@@ -158,6 +159,20 @@ void test("the script's exit code stops a build", () => {
   const unlisted = run({ config: "packages: []\n" });
   assert.equal(unlisted.status, 1);
   assert.doesNotMatch(unlisted.stderr, /build cache/);
+});
+
+void test("both apps check their patches before they build", () => {
+  for (const app of ["web", "builder-egghead"]) {
+    const { scripts } = z
+      .object({ scripts: z.object({ build: z.string() }) })
+      .parse(
+        JSON.parse(readFileSync(new URL(`../apps/${app}/package.json`, import.meta.url), "utf8")),
+      );
+    assert.match(
+      scripts.build,
+      /^tsx \.\.\/\.\.\/scripts\/check-installed-patches\.ts && next build/,
+    );
+  }
 });
 
 void test("this repo's own install has every patch", () => {
