@@ -775,15 +775,20 @@ it("a GitHub sign-in waits for a Disconnect already under way, then is refused",
   expect(await count("Session")).toBe(0);
 });
 it("a Disconnect waits for a sign-in already under way, then ends its session", async () => {
-  // Hold the member's row and store a session, as an unfinished sign-in does.
+  const store = (token: string) =>
+    admin.execute(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES (?,'physical-member','2037-01-01')",
+      [token],
+    );
+  await store("here");
+  // As a sign-in does: lock the member's row, then store a session. The session
+  // comes after the Disconnect has started, so it must take that lock first too.
   await admin.beginTransaction();
   await admin.query("SELECT id FROM egghead_User WHERE id='physical-member' FOR UPDATE");
-  await admin.execute(
-    "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','physical-member','2037-01-01'),('late','physical-member','2037-01-01')",
-  );
   const answer = disconnectGithub("here");
   try {
     await oneLockWait();
+    await store("late");
   } finally {
     await admin.commit();
   }
