@@ -80,14 +80,6 @@ export function cancelable(plans: readonly Subscription[]) {
   return plans.filter((plan) => plan.status === "past_due" && !plan.cancel_at_period_end);
 }
 
-/** The plan Cancel would end at once. With more than one past due there is no
- * single plan to name, so Support cancels; Manage still changes the card.
- */
-function planToCancel(plans: readonly Subscription[]) {
-  const [plan, ...others] = cancelable(plans);
-  return plan && others.length === 0 ? plan : null;
-}
-
 /** The page for a lookup made at this click: what the profile showed is never
  * trusted. The payment may have gone through since Cancel was shown. Manage can then
  * cancel the plan, so the member goes there and no paid-up plan is ended at once.
@@ -98,8 +90,10 @@ export async function importedPortalUrl(
   flow?: PortalFlow,
 ) {
   const ending = flow === "cancel" && cancelable(membership.plans).length > 0;
-  const plan = ending ? planToCancel(membership.plans) : membership.plans[0];
-  if (!plan) return null;
+  const [plan, ...others] = membership.plans;
+  // Cancel ends one plan. Someone with another would think they had left, and the
+  // other would still charge them.
+  if (!plan || (ending && others.length > 0)) return null;
   return builderPortal({
     action: "rails-portal",
     userId,

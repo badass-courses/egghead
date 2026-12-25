@@ -162,6 +162,9 @@ export type CountReason =
   /** Stripe says the new site bills this imported plan, and we have no record that
    * it moved. */
   | "adoption_not_recorded"
+  /** Stripe says the new site bills it, but we never stored it. The import may have
+   * missed an old plan. */
+  | "new_site_not_recorded"
   /** Another plan of the same member is refused, and is named. This one may have
    * a problem of its own, which shows once the other is fixed. */
   | "other_plan_refused"
@@ -185,7 +188,8 @@ type Counted = {
   outcome: Outcome;
 };
 
-const mapRows = z.tuple([z.array(z.object({ id: z.string() })), z.unknown()]);
+const idRows = z.tuple([z.array(z.object({ id: z.string() })), z.unknown()]);
+const mapRows = z.tuple([z.array(z.object({ id: z.string(), sourceId: z.string() })), z.unknown()]);
 
 /** Keeps input order while a few reads run side by side. */
 async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R>): Promise<R[]> {
@@ -207,8 +211,10 @@ const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata
 const fieldRows = z.tuple([z.array(z.object({ fields: z.unknown() })), z.unknown()]);
 const json = (value: unknown): unknown => (typeof value === "string" ? JSON.parse(value) : value);
 
-/** Our own row says this plan moved over from the old site. */
-async function isAdopted(db: RenewalSql, subscriptionId: string) {
+/** Our own row says why the new site bills this plan: it moved over from the old
+ * site, or it was bought here. The import's rows say neither.
+ */
+async function isRecorded(db: RenewalSql, subscriptionId: string, imported: boolean) {
   const stored = fieldRows.parse(
     await db.execute(
       `SELECT s.fields FROM egghead_MerchantSubscription ms
@@ -217,7 +223,25 @@ async function isAdopted(db: RenewalSql, subscriptionId: string) {
       [subscriptionId],
     ),
   )[0];
-  return stored.some((row) => handoverState(json(row.fields)) === "adopted");
+  return stored.some((row) => {
+    const fields = json(row.fields);
+    return imported
+      ? handoverState(fields) === "adopted"
+      : z.object({ ownerId: z.string().min(1) }).safeParse(fields).success;
+  });
+}
+
+/** Rails accounts whose imported grant still gives someone access. */
+async function liveSources(db: RenewalSql, now: number) {
+  const [grants] = idRows.parse(
+    await db.execute(
+      `SELECT DISTINCT sourceId AS id FROM egghead_Entitlement
+       WHERE sourceType = ? AND entitlementType = ? AND deletedAt IS NULL
+         AND (expiresAt IS NULL OR expiresAt > TIMESTAMPADD(SECOND, ?, '1970-01-01'))`,
+      [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT, now],
+    ),
+  );
+  return new Set(grants.map((grant) => grant.id));
 }
 
 /** They also have a seat on somebody else's team here, as the profile reads it. */
@@ -261,7 +285,7 @@ const sameAddress = (a: string, b: unknown) =>
   typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
 
 async function hasOwnSeat(db: RenewalSql, userId: string, subscriptionId: string) {
-  const seats = mapRows.parse(
+  const seats = idRows.parse(
     await db.execute(
       `SELECT g.id FROM egghead_Entitlement g
        JOIN GrantSubscriptionMap map ON BINARY map.sourceId = BINARY g.sourceId
@@ -284,18 +308,17 @@ export async function countOldSiteBilling(input: {
   blocked: ((email: string) => Promise<boolean>) | null;
 }) {
   const { db, now } = input;
-  const mapped = new Set(
-    mapRows
-      .parse(await db.execute("SELECT stripeSubscriptionId AS id FROM GrantSubscriptionMap", []))[0]
-      .map((row) => row.id),
+  const [map] = mapRows.parse(
+    await db.execute("SELECT stripeSubscriptionId AS id, sourceId FROM GrantSubscriptionMap", []),
   );
+  const mapped = new Set(map.map((row) => row.id));
   const newSite = (plan: RunningPlan) =>
     customerOwner(plan.customer["metadata"], now) === "new_site_owner";
   // An imported plan stays in the map after it moves here.
   const moved = await inLanes(input.plans.filter(newSite), async (plan) => ({
     plan,
     imported: mapped.has(plan.id),
-    recorded: !mapped.has(plan.id) || (await isAdopted(db, plan.id)),
+    recorded: await isRecorded(db, plan.id, mapped.has(plan.id)),
   }));
   const unrecorded = new Set(moved.filter((row) => !row.recorded).map((row) => row.plan.id));
   const oldSite = input.plans.filter((plan) => !newSite(plan) || unrecorded.has(plan.id));
@@ -305,11 +328,16 @@ export async function countOldSiteBilling(input: {
       { id: plan.id, customerId: plan.customer.id, customer: plan.customer, plan },
     ]),
   );
+  // Unpaid, paused or ended on Stripe, or on another Stripe account than this key's.
+  const live = await liveSources(db, now);
+  const notOnStripe = map
+    .filter((row) => live.has(row.sourceId) && !running.has(row.id))
+    .map((row) => row.id);
   const portals = new Map<string, Promise<ImportedPortal>>();
   const members = new Map<string, { email: string; billingAddress: unknown }>();
-  /** Plans on a button's customer that name no payer, with a map row or without.
+  /** Plans on a customer that name no payer, with a map row or without.
    * Whose they were is not on record here, so somebody has to ask Rails. */
-  const unknownPlans: { customerId: string; subscriptionId: string }[] = [];
+  const nameless: { customerId: string; subscriptionId: string }[] = [];
   const stripe: ReadStripe = {
     runningPlan: async (id) => running.get(id) ?? null,
     customerPlans: async (customerId) => {
@@ -318,7 +346,7 @@ export async function countOldSiteBilling(input: {
         db,
         found.map((plan) => plan.id),
       );
-      unknownPlans.push(
+      nameless.push(
         ...found
           .filter((plan) => !payers.has(plan.id))
           .map((plan) => ({ customerId, subscriptionId: plan.id })),
@@ -337,7 +365,11 @@ export async function countOldSiteBilling(input: {
     plan: RunningPlan,
   ): Promise<Pick<Counted, "outcome" | "userId" | "severalPlans">> {
     if (unrecorded.has(plan.id))
-      return { outcome: "adoption_not_recorded", userId: null, severalPlans: false };
+      return {
+        outcome: mapped.has(plan.id) ? "adoption_not_recorded" : "new_site_not_recorded",
+        userId: null,
+        severalPlans: false,
+      };
     if (!egghead(plan))
       return {
         outcome: mapped.has(plan.id) ? "not_in_catalogue" : "plan_unknown",
@@ -401,15 +433,23 @@ export async function countOldSiteBilling(input: {
   }));
   const buttons = counted.filter((plan) => plan.outcome.startsWith("button_"));
   const refusals = counted.filter((plan) => !plan.outcome.startsWith("button_"));
+  // The lookup reads a customer before it decides, so some have no button.
+  const unknownPlans = nameless.filter((plan) =>
+    buttons.some((button) => button.customerId === plan.customerId),
+  );
   return {
     report: {
       countedAt: new Date(now * 1000).toISOString(),
+      note: "Some numbers overlap, so don't add them up: newSiteImported is part of newSite, and a plan can be past due, set to end and renewing soon. A team's plan with one seat counts as individual.",
       running: {
         onStripe: input.plans.length,
         newSite: moved.length - unrecorded.size,
         /** Of those: imported plans that moved here, by our own record too. */
         newSiteImported: moved.filter((row) => row.imported && row.recorded).length,
         oldSite: oldSite.length,
+        /** The import still gives access for these, and Stripe doesn't have them
+         * running. Many at once: the key is for another Stripe account. */
+        importedButNotRunning: notOnStripe.length,
       },
       button: {
         plans: buttons.length,
@@ -449,6 +489,7 @@ export async function countOldSiteBilling(input: {
     ids: {
       plans: counted,
       unknownPlans,
+      importedButNotRunning: notOnStripe,
       newSitePlans: moved.map(({ plan, imported, recorded }) => ({
         subscriptionId: plan.id,
         customerId: plan.customer.id,
@@ -493,6 +534,9 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
     throw new Error("ids_file_path_refused");
   });
   if (await lstat(file).catch(() => null)) throw new Error("ids_file_exists");
+  // A plan bought while the listing runs may be missing from it, so the count is for
+  // the moment before.
+  const now = Math.floor(Date.now() / 1000);
   const { plans, notRunning } = await readRunningPlans(key);
   const pool = mysql.createPool({ ...snapshotMysqlOptions(reader), connectionLimit: LANES });
   try {
@@ -502,7 +546,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
       db,
       plans,
       customerPlans: (customerId) => readCustomerPlans(key, customerId),
-      now: Math.floor(Date.now() / 1000),
+      now,
       blocked: blockKey
         ? createSuppressionCheck({
             purpose: "access",

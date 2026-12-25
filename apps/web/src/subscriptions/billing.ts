@@ -47,7 +47,8 @@ export type MemberBilling = Pick<
 > & {
   billingInterval: string | null;
   renewsAt: Date | null;
-  /** Several plans are past due, and one Cancel button can't name them. */
+  /** One of several plans is past due. Cancel would end only that one, and the
+   * member would still pay for the other. */
   supportCancels?: boolean;
   /** Beside a running plan from here: one the old site bills, or may bill. */
   oldPlan?: "running" | "unknown" | undefined;
@@ -287,16 +288,16 @@ async function importedBilling(
   const [plan, ...others] = membership.plans;
   if (!plan) return null;
   if (others.length > 0) {
-    const pastDue = cancelable(membership.plans);
+    const pastDue = cancelable(membership.plans).length > 0;
     return {
       billingInterval: null,
       cost: null,
       renewsAt: null,
       cancelAtPeriodEnd: false,
       running: true,
-      pastDue: pastDue.length > 0,
-      team: pastDue.some(hasSeveralSeats),
-      ...(pastDue.length > 1 ? { supportCancels: true } : {}),
+      pastDue,
+      team: membership.plans.some(hasSeveralSeats),
+      ...(pastDue ? { supportCancels: true } : {}),
     };
   }
   const recurring = plan.items.data[0]?.price.recurring;

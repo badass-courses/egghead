@@ -70,8 +70,9 @@ changes ownership at checkout.
 - A team handed back to Rails opens only through the import. Until the import names it, the
   profile and the button leave it to Support.
 - Both buttons repeat the lookup and read Stripe again. Cancel ends the one past-due plan. If the
-  payment went through since the page was shown, it opens Manage instead. With several past-due
-  plans there is no Cancel button, and the notice says to email Support to cancel.
+  payment went through since the page was shown, it opens Manage instead. When one of several
+  plans is past due there is no Cancel button, because the other plan would still charge. The
+  notice says there is more than one plan, and to email Support to cancel.
 - The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
   An old-site plan shows its next invoice's total, because many carry a lifelong discount. With
   no next invoice, or several plans, the price reads "Not available". The plan and its buttons

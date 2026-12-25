@@ -426,6 +426,17 @@ void test("the member's own ended plans keep the button, and an unknown one is l
     { customerId: running.customer.id, subscriptionId: "sub_before_the_import" },
     { customerId: running.customer.id, subscriptionId: nameless.plan },
   ]);
+  // Without a button, nobody can open that customer's page.
+  await storedPlan({
+    owner,
+    plan: `sub_beside_${owner.id}`,
+    customer: `cus_beside_${owner.id}`,
+    status: "active",
+  });
+  const refused = await count([running], null, others);
+  assert.equal(refused.outcomes[live.plan], "new_site_plan");
+  assert.equal(refused.report.button.customersWithUnknownPlans, 0);
+  assert.deepEqual(refused.ids.unknownPlans, []);
 });
 
 void test("a plan that names another member in Stripe takes the button away, mapped or not", async () => {
@@ -498,6 +509,21 @@ void test("the count says who else could be missed", async () => {
   // Somebody else's plan for one person is no team.
   await onTeam({ ownerId: boss.id });
   assert.deepEqual(await facts(), [3, 0, 2, 1]);
+});
+
+void test("an owner whose plan has only seat grants is told to ask, never that there is no plan", async () => {
+  const owner = await person();
+  const teammate = await person();
+  const { plan, organizationId } = await account([owner], { team: false });
+  const running = stripePlan(plan);
+  await member(organizationId, teammate, false);
+  const refused = { state: "refused", reason: "only_seat_grants", subscriptionId: plan };
+  assert.deepEqual(await button(owner.id, [running]), refused);
+  assert.equal((await button(teammate.id, [running])).state, "none");
+  // Nor is it hidden behind a plan of theirs that is in order.
+  const fine = stripePlan((await account([owner])).plan, { customer: running.customer.id });
+  assert.deepEqual(await button(owner.id, [running, fine]), refused);
+  assert.equal((await button(owner.id, [fine])).state, "open");
 });
 
 void test("a customer the new site has on record for someone else takes the button away", async () => {
@@ -602,7 +628,7 @@ void test("each Stripe problem has its own reason", async () => {
   );
 });
 
-void test("a plan the new site bills is counted by name, and only our own record clears an imported one", async () => {
+void test("a plan the new site bills is counted by name, and only our own record clears it", async () => {
   const owner = await person();
   const [moved, unrecorded] = [await account([owner], { closed: true }), await account([owner])];
   const customerFacts = flip(NOW - DAY);
@@ -610,6 +636,9 @@ void test("a plan the new site bills is counted by name, and only our own record
     stripePlan(moved.plan, { customerFacts }),
     stripePlan("sub_bought_here", { customerFacts }),
     stripePlan(unrecorded.plan, { customerFacts }),
+    // An old plan the import missed, on a customer that carries the marker.
+    stripePlan("sub_never_stored", { customerFacts }),
+    stripePlan("sub_import_row_only", { customerFacts }),
   ];
   await storedPlan({
     owner,
@@ -634,22 +663,60 @@ void test("a plan the new site bills is counted by name, and only our own record
     customer: plans[2]?.customer.id ?? "",
     status: "active",
   });
-  const counted = await count(plans);
-  assert.deepEqual(counted.outcomes, { [unrecorded.plan]: "adoption_not_recorded" });
-  assert.deepEqual(counted.report.running, {
-    onStripe: 3,
-    newSite: 2,
-    newSiteImported: 1,
-    oldSite: 1,
+  await storedPlan({
+    owner,
+    plan: "sub_bought_here",
+    customer: plans[1]?.customer.id ?? "",
+    status: "active",
   });
+  const importRow = await storedPlan({
+    owner,
+    plan: "sub_import_row_only",
+    customer: plans[4]?.customer.id ?? "",
+    status: "active",
+  });
+  await db.execute("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+    JSON.stringify({ source: SOURCE }),
+    importRow,
+  ]);
+  const counted = await count(plans);
+  assert.deepEqual(counted.outcomes, {
+    [unrecorded.plan]: "adoption_not_recorded",
+    sub_never_stored: "new_site_not_recorded",
+    sub_import_row_only: "new_site_not_recorded",
+  });
+  const { importedButNotRunning: _, ...running } = counted.report.running;
+  assert.deepEqual(running, { onStripe: 5, newSite: 2, newSiteImported: 1, oldSite: 3 });
   assert.deepEqual(
     counted.ids.newSitePlans.map((row) => [row.subscriptionId, row.imported, row.recorded]),
     [
       [moved.plan, true, true],
       ["sub_bought_here", false, true],
       [unrecorded.plan, true, false],
+      ["sub_never_stored", false, false],
+      ["sub_import_row_only", false, false],
     ],
   );
+});
+
+void test("an import that gives access for a plan Stripe doesn't have running is named", async () => {
+  const [running, gone, ended, closed] = [
+    await account([await person()]),
+    await account([await person()]),
+    await account([await person()], { expired: true }),
+    await account([await person()], { closed: true }),
+  ];
+  const unmapped = await account([await person()], { mapped: false });
+  const { report, ids } = await count([stripePlan(running.plan)]);
+  // Other cases left theirs behind, so only these five are looked at.
+  assert.deepEqual(
+    [running, gone, ended, closed, unmapped].filter(({ plan }) =>
+      ids.importedButNotRunning.includes(plan),
+    ),
+    [gone],
+  );
+  assert.equal(report.running.importedButNotRunning, ids.importedButNotRunning.length);
+  assert.equal(new Set(ids.importedButNotRunning).size, ids.importedButNotRunning.length);
 });
 
 void test("one refused plan takes the member's other plan with it, under its own name", async () => {

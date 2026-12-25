@@ -204,10 +204,12 @@ it("a plan that ended lends its dates to nobody's library access", async () => {
   expect(button(html, "Manage Membership")).toBe(true);
 });
 
-it("two past-due plans leave canceling to Support", async () => {
+it("a past-due plan beside another leaves canceling to Support", async () => {
   deps.billing.mockResolvedValue({ ...billing(false), supportCancels: true });
   const html = await render();
-  expect(html).toContain("more than one of your plans did not go through");
+  expect(html).toContain(
+    "You have more than one plan, and at least one payment did not go through.",
+  );
   expect(html).toContain("email support@egghead.io to cancel");
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(false);

@@ -75,6 +75,8 @@ function marks(values: readonly string[]) {
 }
 
 /** Stripe plans the import ties to this member as the payer, not as a teammate.
+ * For a team's owner any grant of the team counts, a seat's too. One plan with only
+ * seat grants names no payer, and has to be refused, not taken for no plan.
  * A closed grant still counts: its plan may be running, and leaving it out would
  * give this member a button that hides it.
  */
@@ -88,7 +90,6 @@ export async function importedPlanIds(db: RenewalSql, userId: string): Promise<s
      JOIN egghead_Entitlement g ON g.organizationId = m.organizationId
      WHERE m.userId = ? AND JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole') = TRUE
        AND g.sourceType = ? AND g.entitlementType = ?
-       AND g.organizationMembershipId IS NULL
      UNION
      SELECT g.sourceId
      FROM egghead_Entitlement g
