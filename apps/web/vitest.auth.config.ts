@@ -15,6 +15,7 @@ export default defineConfig({
       "test/auth/erasure-production-wiring.test.ts",
       "test/auth/login-only-canary.test.ts",
       "test/auth/login-only-email-context.test.ts",
+      "test/auth/github-callback.test.ts",
     ],
     server: { deps: { inline: ["next-auth", "@coursebuilder/commerce"] } },
   },
