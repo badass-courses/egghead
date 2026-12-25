@@ -5319,14 +5319,16 @@ void describe(
       const HOUR = 3_600_000;
       const at = (hours: number) => new Date(clock + hours * HOUR).toISOString();
       // One plan each: Rails is a renewal behind for the first two, Stripe still
-      // retries the third, gave up on the fourth, and the export lacks the fifth.
-      const [endsSoon, over, retrying, gaveUp, missing, added] = [
+      // retries the third, gave up on the fourth and the sixth, which has no map row,
+      // and the export lacks the fifth.
+      const [endsSoon, over, retrying, gaveUp, missing, unmapped, added] = [
         "471",
         "472",
         "473",
         "474",
         "475",
         "476",
+        "477",
       ] as const;
       const line = (person: string, status: string, ends: string, more: readonly string[] = []) =>
         JSON.stringify(
@@ -5345,7 +5347,7 @@ void describe(
         const file = path.join(dir, name);
         const lines = [
           ...shiftFixtureDates(novemberData(), clock),
-          ...[endsSoon, over, retrying, gaveUp, missing, added].map((id) =>
+          ...[endsSoon, over, retrying, gaveUp, missing, unmapped, added].map((id) =>
             JSON.stringify(railsUser(id)),
           ),
           ...plans,
@@ -5388,7 +5390,7 @@ void describe(
         const nobody = await listOf("nobody.json", 1, []);
         const first = await exportOf(
           "first.jsonl",
-          [endsSoon, over, retrying, gaveUp, missing].map((person) =>
+          [endsSoon, over, retrying, gaveUp, missing, unmapped].map((person) =>
             line(person, "active", at(600)),
           ),
         );
@@ -5400,19 +5402,22 @@ void describe(
           [retrying, 48],
           [gaveUp, -1],
           [missing, 4800],
+          [unmapped, -1],
         ];
-        await Promise.all(
-          written.flatMap(([person, hours]) => [
+        await Promise.all([
+          ...written.map(([person, hours]) =>
             query(
               "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
               [new Date(at(hours)), writerPlanOf(person)],
             ),
+          ),
+          ...[endsSoon, over, retrying, gaveUp, missing].map((person) =>
             query(
               "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
               [`sub_fixture${writerPlanOf(person)}`, writerPlanOf(person)],
             ),
-          ]),
-        );
+          ),
+        ]);
         const asWritten = await images();
 
         const behind = await exportOf("behind.jsonl", [
@@ -5420,13 +5425,15 @@ void describe(
           line(over, "active", at(-1)),
           line(retrying, "past_due", at(700)),
           line(gaveUp, "past_due", at(700)),
+          line(unmapped, "past_due", at(700)),
         ]);
-        const list = await listOf("exhausted.json", 5, [writerPlanOf(gaveUp)]);
+        const givenUp = [writerPlanOf(gaveUp), writerPlanOf(unmapped)];
+        const list = await listOf("exhausted.json", 5, givenUp);
 
         const without = await runCli(behind, path.join(dir, "without"), []);
         assert.equal(without.code, 64);
         assert.match(without.stderr, /a full import needs --exhausted/);
-        const old = await listOf("old.json", 121, [writerPlanOf(gaveUp)]);
+        const old = await listOf("old.json", 121, givenUp);
         const stale = await runCli(behind, path.join(dir, "stale"), ["--exhausted", old]);
         assert.equal(stale.code, 1);
         assert.match(stale.stderr, /stale or future bridge evidence/);
@@ -5452,13 +5459,14 @@ void describe(
         const stderr = await load("behind", behind, ["--exhausted", list]);
         assert.match(
           stderr,
-          /renewal_exhausted 2 grants on 1 plans Stripe gave up on \(1 on the list\)/,
+          /renewal_exhausted 4 grants on 2 plans Stripe gave up on \(2 on the list\)/,
         );
-        assert.match(stderr, /writer_wins 11 grants on 5 plans/);
+        assert.match(stderr, /writer_wins 13 grants on 6 plans/);
         assert.deepEqual(await endsFor(endsSoon), [8760, 8760, 8760], "and the new member's");
         assert.deepEqual(await endsFor(over), [8760, 8760]);
         assert.deepEqual(await endsFor(retrying), [48, 48]);
         assert.deepEqual(await endsFor(gaveUp), [-1, -1]);
+        assert.deepEqual(await endsFor(unmapped), [-1, -1]);
         assert.deepEqual(await endsFor(missing), [4800, 4800]);
         assert.equal(await hasPro(endsSoon, 8000), true);
         assert.equal(await hasPro(added, 8000), true);
@@ -5466,6 +5474,7 @@ void describe(
         assert.equal(await hasPro(retrying, 47), true);
         assert.equal(await hasPro(retrying, 49), false);
         assert.equal(await hasPro(gaveUp, 0), false);
+        assert.equal(await hasPro(unmapped, 0), false);
         assert.equal(await hasPro(missing, 4000), true);
         const settled = await images();
         await load("again", behind, ["--exhausted", list]);
