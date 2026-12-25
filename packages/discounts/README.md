@@ -14,6 +14,22 @@ customer credits. Repeating discounts apply to renewals strictly before the
 discount ends, so four months covers the next quarterly payment and expires
 before the next annual payment.
 
+## Real Stripe checkout on your machine
+
+Needs the local MySQL container on port 3307, the Stripe CLI, and a current
+Stripe **test** key as `STRIPE_SECRET_TOKEN` in `apps/web/.env`.
+
+```sh
+pnpm discounts:dev                  # web :3018, Inngest :8298 and Stripe webhooks
+pnpm discounts:dev --buyer SAVE20   # in another terminal: sign-in link for a new buyer
+```
+
+The first command creates the test product, prices and coupons in that Stripe
+account and its own `egghead_discounts_test` database, then prints a pricing link
+for each offer. Pay with `4242 4242 4242 4242`. Use `--country IN` to change the
+PPP country and `--sale` to apply an automatic 30% sale. This covers signed-in
+buyers. Guest signup and Builder's payment route only run in production.
+
 ## Comparing test catalogs
 
 Provide JSON on stdin with separate `web` and `builder` objects. For each use

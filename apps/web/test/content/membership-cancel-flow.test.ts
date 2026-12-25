@@ -209,3 +209,41 @@ it.each([
   });
   expect(await getMembershipBillingSummary("buyer")).toMatchObject({ pastDue });
 });
+
+describe("renewal cost", () => {
+  const renewsAt = 1_800_000_000;
+  const coupon = { duration: "forever", percent_off: 45, amount_off: null };
+  it.each([
+    ["no discount", null, 1, "$25.00"],
+    ["a forever discount", { end: null, coupon }, 1, "$13.75"],
+    [
+      "a fixed discount across every seat",
+      { end: null, coupon: { ...coupon, percent_off: null, amount_off: 999 } },
+      2,
+      "$40.01",
+    ],
+    ["a discount that outlasts the period", { end: renewsAt + 1, coupon }, 1, "$13.75"],
+    ["a discount that ends at renewal", { end: renewsAt, coupon }, 1, "$25.00"],
+    [
+      "a first-payment discount",
+      { end: null, coupon: { ...coupon, duration: "once" } },
+      1,
+      "$25.00",
+    ],
+  ])("shows the next charge with %s", async (_, discount, quantity, cost) => {
+    member({
+      status: "active",
+      current_period_end: renewsAt,
+      discount,
+      items: {
+        data: [
+          {
+            quantity,
+            price: { unit_amount: 2500, currency: "usd", recurring: { interval: "month" } },
+          },
+        ],
+      },
+    });
+    expect(await getMembershipBillingSummary("buyer")).toMatchObject({ cost });
+  });
+});

@@ -16,4 +16,6 @@ pre-push:
   parallel: false
   jobs:
     - name: full-check
-      run: pnpm check
+      # Git points hooks at this repository. Tests that build scratch repositories
+      # would otherwise rewrite its shared config when pushing from a worktree.
+      run: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX pnpm check
