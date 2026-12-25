@@ -1,5 +1,6 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
+import { readSessionBilling } from "@egghead/core/session-billing";
 import { z } from "zod";
 import { signupIdentityHmac } from "../signup/native-signup-runtime";
 import { safeErrorSummary } from "./alerts";
@@ -8,14 +9,13 @@ import { findMembershipCustomer } from "./checkout";
 import { getMembershipDatabase } from "./database";
 import { withReservation } from "./individual-settle";
 import { readPaymentPin, type PaymentAttempt } from "./team-attempt";
-import { awaitSubscriptionEnd } from "./subscription-end";
 import { lockIdentity, personalOrgId, releaseUnpinnedAttempt } from "./team-attempt-store";
 import { closeTeamAttempt } from "./team-checkout";
 
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 
 export const TEAM_ATTEMPT_SETTLED = "[individual] Cleared an abandoned team checkout";
-const TEAM_ATTEMPT_LEFT = "[individual] Kept a team checkout attempt";
+export const TEAM_ATTEMPT_LEFT = "[individual] Kept a team checkout attempt";
 
 // A team attempt's mirror on the personal organization. It never expires on its own.
 const mirror = z.object({ paymentVersion: z.literal(1), token: z.uuid() });
@@ -31,9 +31,13 @@ const mirror = z.object({ paymentVersion: z.literal(1), token: z.uuid() });
  *   unreadable pin or Stripe error): leave it. The individual flow then says
  *   another checkout is pending, or the billing check refuses, as before.
  * Runs before the billing check: a card declined on the team session leaves an
- * incomplete plan on the buyer's own customer, which that check refuses. After
- * the close Stripe ends that plan a moment later, so wait for it, briefly;
- * `pending` if it has not ended yet, so a retry gets through.
+ * incomplete plan on the buyer's own customer, which that check refuses. Builder
+ * answers a close only once that plan has ended and its invoice is void, and web
+ * reads it back again. A close builder refuses, for a plan still ending or any
+ * other reason, is `pending`: the attempt stays open, so a retry settles it, and
+ * the billing check never calls a half-ended team plan other billing. Only a
+ * refused close whose session shows a paid invoice goes on to that check, which
+ * then refuses a second payment.
  * Reads the personal organization by id and never creates it.
  */
 export async function settleTeamMirror(
@@ -74,20 +78,30 @@ export async function settleTeamMirror(
       row.sessionId,
       { userId: user.id, organizationId, customerId: saved.identifier },
       requestOrigin,
-    );
+    ).catch((error: unknown) => {
+      console.warn(TEAM_ATTEMPT_LEFT, { reason: "close-refused", error: safeErrorSummary(error) });
+      return "refused" as const;
+    });
+    if (state === "refused") return afterRefusedClose(services, row.sessionId);
+    // Paid, or still open: the billing check below stops a second payment.
     if (state !== "pay_expired") return left("still-open-or-payable");
-    const closed = await services.payments.stripe.checkout.sessions.retrieve(row.sessionId);
-    const plan =
-      typeof closed.subscription === "string" ? closed.subscription : closed.subscription?.id;
-    if (plan && !(await awaitSubscriptionEnd(services.payments.stripe, plan))) {
-      console.warn(TEAM_ATTEMPT_SETTLED, { outcome: "closed", plan: "not-ended-yet" });
-      return "pending";
-    }
     return settled("closed");
   } catch (error) {
     console.warn(TEAM_ATTEMPT_LEFT, { reason: "error", error: safeErrorSummary(error) });
     return "proceed";
   }
+}
+
+/** A paid team order is the billing check's to refuse (`billing-elsewhere`).
+ * Anything else, a plan still ending or a session that can't be read, waits. */
+async function afterRefusedClose(services: Services, sessionId: string) {
+  const { stripe } = services.payments;
+  const paid = await stripe.checkout.sessions
+    .retrieve(sessionId)
+    .then((session) => readSessionBilling(stripe, session))
+    .then((billing) => billing?.invoices.includes("paid") === true)
+    .catch(() => false);
+  return paid ? ("proceed" as const) : ("pending" as const);
 }
 
 function settled(outcome: string) {

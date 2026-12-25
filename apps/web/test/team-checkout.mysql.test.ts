@@ -70,7 +70,7 @@ import { normalizeStripeBillingSnapshot } from "../src/subscriptions/stripe-bill
 import { getOwnedTeamSubscription } from "../src/subscriptions/team";
 import { paymentKeys, paymentMirror } from "../src/subscriptions/team-attempt";
 import { checkoutSupportReference } from "../src/subscriptions/alerts";
-import { TEAM_ATTEMPT_SETTLED } from "../src/subscriptions/team-mirror-settle";
+import { TEAM_ATTEMPT_LEFT, TEAM_ATTEMPT_SETTLED } from "../src/subscriptions/team-mirror-settle";
 import {
   INDIVIDUAL_RESERVATION_CLEARED,
   INDIVIDUAL_RESERVATION_KEPT,
@@ -1941,12 +1941,26 @@ for (const customer of ["saved", "new"] as const) {
     const checkout = await start("annual", 5, false, customer);
     checkout.decline();
     checkout.endLater(99);
-    // Not billing-elsewhere: a retry works once Stripe ends the plan.
-    expect(await checkout.buyIndividual()).toEqual(pending);
+    // Builder refuses the close while the plan is still ending. Not
+    // billing-elsewhere: the attempt stays open, and a retry works once Stripe
+    // ends the plan.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await checkout.buyIndividual()).toEqual(pending);
+      expect(warn).toHaveBeenCalledWith(
+        TEAM_ATTEMPT_LEFT,
+        expect.objectContaining({ reason: "close-refused" }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
     expect(checkout.closes()).toBe(1);
-    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
     checkout.endLater(0);
     await individualThrough(checkout);
+    // The retry reads the closed session once; it never closes it again.
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
   });
   it(`a ${buyer} whose team session was paid during the close is refused individually`, async () => {
     const checkout = await start("annual", 5, false, customer);

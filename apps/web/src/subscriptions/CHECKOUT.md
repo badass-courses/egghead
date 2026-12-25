@@ -845,16 +845,18 @@ because a card declined on the team session leaves an `incomplete` plan on the
 buyer's own customer, which that check refuses. The billing check still runs
 afterwards, so a team session paid during the close stops the purchase:
 
-| Team attempt                                                       | Result                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pay_opening`, no session and no pinned expiry                     | Released (`releaseUnpinnedAttempt`), individual checkout continues                                                                                                                                                                                  |
-| `pay_open` with a session, and the buyer has a saved customer      | Closed through builder as a seat change would, then `pay_expired`. A declined plan on that session is read back until Stripe ends it (`awaitSubscriptionEnd`, about two seconds at most); if it has not ended, `checkout-pending`, so a retry works |
-| Pinned with no session, paid, parked, another buyer's or attempt's | Left alone: individual checkout answers `checkout-pending` as before                                                                                                                                                                                |
-| A close that reads back paid or open, or any error                 | Left alone, as above                                                                                                                                                                                                                                |
+| Team attempt                                                                                     | Result                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_opening`, no session and no pinned expiry                                                   | Released (`releaseUnpinnedAttempt`), individual checkout continues                                                                                                                                                         |
+| `pay_open` with a session, and the buyer has a saved customer                                    | Closed through builder as a seat change would, then `pay_expired`. Builder answers only once a declined plan on that session has ended and its invoice is void (it reads again for up to 2 s), and web reads it back again |
+| That close refused, and the session shows a paid invoice (paid during the close)                 | Left alone. The billing check then refuses a second payment (`billing-elsewhere`)                                                                                                                                          |
+| That close refused for any other reason: a plan still ending, or a session web cannot read       | `checkout-pending`. The attempt stays `pay_open`, so a retry reads the closed session once and settles it then. Not `billing-elsewhere`: the half-ended plan is this team order's own                                      |
+| A close builder answers `complete`                                                               | Left alone, as a paid session above                                                                                                                                                                                        |
+| Pinned with no session, paid, parked, another buyer's or attempt's, or an error before the close | Left alone: individual checkout answers `checkout-pending` as before                                                                                                                                                       |
 
-Web logs `[individual] Cleared an abandoned team checkout` with `outcome` (and
-`plan: "not-ended-yet"` when it answered `checkout-pending`), or `[individual]
-Kept a team checkout attempt` with `reason`, and nothing else.
+Web logs `[individual] Cleared an abandoned team checkout` with `outcome`, or
+`[individual] Kept a team checkout attempt` with `reason` (`close-refused` for a
+refused close, with only the error's fixed fields), and nothing else.
 
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
