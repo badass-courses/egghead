@@ -12,6 +12,7 @@ import {
   type RailsUser,
   type ExpectedEntitlement,
 } from "./rails-access-delta";
+import { liftedForAccount } from "./account-lift";
 import {
   assertBridgeFresh,
   bridgeHash,
@@ -138,17 +139,7 @@ export async function bridgeExclusion(
     const lifted =
       railsUserId &&
       snapshot.accountLifts?.some(
-        (row) =>
-          row.hmac === hmac &&
-          row.railsReturnedUserId === railsUserId &&
-          Number.isFinite(Date.parse(row.liftedAt)) &&
-          Date.parse(row.liftedAt) <= inputs.now &&
-          Number.isFinite(Date.parse(row.railsReturnedAt)) &&
-          Date.parse(row.railsReturnedAt) <= inputs.now &&
-          (row.reErasedAt === null ||
-            (Number.isFinite(Date.parse(row.reErasedAt)) &&
-              Date.parse(row.reErasedAt) < Date.parse(row.liftedAt) &&
-              Date.parse(row.reErasedAt) < Date.parse(row.railsReturnedAt))),
+        (row) => row.hmac === hmac && liftedForAccount(row, railsUserId, inputs.now),
       );
     if (!lifted) return "excluded-suppressed";
   }

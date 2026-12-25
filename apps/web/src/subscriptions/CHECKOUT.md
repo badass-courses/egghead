@@ -759,7 +759,9 @@ same name.
   just closed by another click. Either way the read failed or took more than
   3 s, so nothing says whether money can still come in. The line carries only
   `reference`, the session's support reference (the first 12 characters of the
-  SHA-256 of its id), and never the buyer. Web logs only the failed request, never the session:
+  SHA-256 of its id), and never the buyer. When the close itself failed, it also
+  carries Stripe's `closeType` and `closeCode` for that failure (`none` when
+  Stripe gave none). Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
   - a signed-in individual checkout logs its kept-reservation line with
@@ -767,8 +769,10 @@ same name.
 
   Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
   their organization's checkout reservation, or as the newest Checkout Session on
-  their Stripe customer, and check that its reference matches. Then read its
-  subscription and invoices fresh, and follow the `still-payable` steps above.
+  their Stripe customer, and check that its reference matches. Look the session
+  up first. If it is still `open`, the close did not land, and the buyer's next
+  click will try again. Otherwise read its subscription and invoices fresh, and
+  follow the `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and

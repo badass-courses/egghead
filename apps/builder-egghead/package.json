@@ -6,7 +6,7 @@
 	"scripts": {
 		"dev": "next dev --turbo",
 		"dev:inngest": "pnpx inngest-cli@latest dev --no-discovery -u http://localhost:3000/api/inngest",
-		"build": "next build",
+		"build": "tsx ../../scripts/check-installed-patches.ts && next build",
 		"db:push": "dotenv drizzle-kit push",
 		"db:generate": "dotenv drizzle-kit generate",
 		"db:seed": "dotenv tsx ./src/db/seed.ts",
