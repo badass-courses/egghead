@@ -1685,6 +1685,12 @@ void test("a held payment wins over a former address, for an individual and a te
   await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
   assert.equal((await state(buyer))?.["state"], "parked");
   assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+  // A parked team order wins too.
+  await pool.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_parked' WHERE identityHmac = ?",
+    [buyer.identityHmac],
+  );
+  assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
 });
 
 void test("legacy guest delivery cannot grant or park a versioned payment", async () => {
@@ -2167,7 +2173,7 @@ for (const signedIn of [true, false])
             }),
           recordTeamHold: (sessionId) =>
             recordHeldTeamOrder(sessionId, {
-              db: writer,
+              db: () => writer,
               readSession: async () => order.expanded,
               now: () => new Date(),
             }),

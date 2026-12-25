@@ -2017,7 +2017,8 @@ for (const guest of [true, false]) {
     errors.mockRestore();
     const event = await redeliver(checkout);
     const { run, owners } = worker(checkout, event);
-    await Promise.allSettled([run(), run()]);
+    const results = await Promise.allSettled([run(), run()]);
+    expect(results.map(({ status }) => status)).toContain("fulfilled");
     // Inngest retries whichever lost the announcement claim.
     await run();
     expect(owners).toHaveLength(1);
@@ -2032,7 +2033,7 @@ for (const guest of [true, false]) {
     const { run, owners } = worker(checkout, event);
     const record = () =>
       recordHeldTeamOrder(checkout.opened.id, {
-        db: checkout.db,
+        db: () => checkout.db,
         readSession: (id) => checkout.paymentsAdapter.getTeamCheckoutSession(id),
         now: () => new Date(),
       });
@@ -2110,6 +2111,48 @@ for (const guest of [true, false]) {
     errors.mockRestore();
   });
 
+  it.each(["Stripe", "the database"])(
+    `a ${buyer}'s order stays open, with one alert, when %s can't be reached`,
+    async (down) => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const checkout = await start("annual", 5, guest);
+      checkout.pay();
+      const read = await checkout.paymentsAdapter.getTeamCheckoutSession(checkout.opened.id);
+      const fail = () => {
+        throw new Error(`No answer about ${checkout.email} (${checkout.userId})`);
+      };
+      const outcome = await recordHeldTeamOrder(checkout.opened.id, {
+        db: down === "Stripe" ? () => checkout.db : fail,
+        readSession: async () => (down === "Stripe" ? fail() : read),
+        now: () => new Date(),
+      });
+      expect(outcome).toBe("failed");
+      const [line, extra] = alertLines(errors, "team-hold-unrecorded");
+      expect(extra).toBeUndefined();
+      expect(line).toContain('"reason":"failed"');
+      expect(line).not.toContain(checkout.email);
+      expect(line).not.toContain(checkout.userId);
+      expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+      errors.mockRestore();
+    },
+  );
+
+  it(`a ${buyer}'s order held twice stays held, with no seat and no failed-record alert`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { checkout } = await heldOrder();
+    if (!guest) await verifyEmail(checkout.userId, false);
+    const { result, names } = await runProduction(await redeliver(checkout));
+    expect(result).toMatchObject({ status: "skipped" });
+    expect(names).toContain("record held team order");
+    expect(await checkout.intentRow()).toMatchObject({
+      state: "paid_pending",
+      sessionId: checkout.opened.id,
+    });
+    expect(await checkout.seatHolders()).toEqual([]);
+    expect(alertLines(errors, "team-hold-unrecorded")).toEqual([]);
+    errors.mockRestore();
+  });
+
   it(`only a paid session on the ${buyer}'s own record counts as held`, async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     // Last, because each start sets a new identity key.
@@ -2119,7 +2162,7 @@ for (const guest of [true, false]) {
     const read = await checkout.paymentsAdapter.getTeamCheckoutSession(checkout.opened.id);
     const record = (session: unknown, id = checkout.opened.id) =>
       recordHeldTeamOrder(id, {
-        db: checkout.db,
+        db: () => checkout.db,
         readSession: async () => session,
         now: () => new Date(),
       });
@@ -2130,7 +2173,10 @@ for (const guest of [true, false]) {
     // Another session that names this buyer is not the one on their record.
     const stray = checkout.opened.id + "x";
     expect(await record({ ...read, id: stray }, stray)).toBe("unmatched");
-    expect(alertLines(errors, "team-hold-unrecorded")).toHaveLength(5);
+    // Paid, but it names no buyer.
+    expect(await record({ ...read, metadata: {} })).toBe("unmatched");
+    expect(await record({ ...read, metadata: null })).toBe("unmatched");
+    expect(alertLines(errors, "team-hold-unrecorded")).toHaveLength(7);
     expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
     expect(await record(read)).toBe("held");
     expect(await record(read)).toBe("held");

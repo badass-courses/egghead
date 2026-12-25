@@ -450,7 +450,7 @@ export async function runCheckoutCreation(
     routeEvent: (input) => decideEventOwnership(input),
     recordTeamHold: (sessionId) =>
       recordHeldTeamOrder(sessionId, {
-        db: getMembershipDatabase(),
+        db: getMembershipDatabase,
         readSession: (id) => retrieveTeamCheckoutSession(requireProvider(), id),
         now: () => new Date(),
       }),
