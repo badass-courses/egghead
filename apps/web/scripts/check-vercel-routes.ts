@@ -4,14 +4,15 @@
 // only when it deploys: `next build` and a local `vercel build` both pass over
 // them.
 //
-// Next writes the config while it builds for Vercel, so this sees the real
-// content's routes. Any other build has no such file and nothing to check.
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+// Vercel's Next adapter writes the config during the build, so this sees the
+// real content's routes. A build without the adapter has no such file.
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 // Vercel accepts a value or a count at `max` and refuses anything over it.
+// Length: the route schema in Vercel's published `@vercel/routing-utils`.
+// Count: "Routes created per Deployment" at https://vercel.com/docs/limits.
 export const ROUTE_VALUE_LENGTH = { max: 4_096, warn: 3_500 };
 export const ROUTE_COUNT = { max: 2_048, warn: 1_900 };
 
@@ -21,6 +22,8 @@ const routeConfig = z.object({
 
 type RouteValue = { path: string; value: string };
 
+/** Every string in a route, on purpose: Vercel's schema puts the same limit on
+ * headers, `has` values and transforms as on `src` and `dest`. */
 function routeValues(value: unknown, path = ""): RouteValue[] {
   if (typeof value === "string") return [{ path, value }];
   if (typeof value !== "object" || value === null) return [];
@@ -54,7 +57,11 @@ export function checkVercelRoutes(input: unknown) {
   return { errors, longest, routes: routes.length, warnings };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths on both sides, so a symlinked checkout still runs the check.
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   const file = process.argv[2] ?? ".next/output/config.json";
   if (existsSync(file)) {
     const { errors, longest, routes, warnings } = checkVercelRoutes(
@@ -75,6 +82,19 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (errors.length + warnings.length > 0) {
       console.error("See experimental.collapseAdapterRoutes in apps/web/next.config.ts.");
     }
+  } else if (process.env["NEXT_ADAPTER_PATH"]) {
+    // Vercel sets this when it builds with the adapter, which always writes the
+    // file. VERCEL alone is not enough: Vercel can turn the adapter off, and
+    // that build is good but writes no file.
+    console.error(
+      `Vercel route check failed: Next built through an adapter but wrote no ${file}. ` +
+        "If the output moved, update apps/web/scripts/check-vercel-routes.ts.",
+    );
+    process.exitCode = 1;
+  } else if (process.env["VERCEL"]) {
+    console.warn(
+      `WARNING: Vercel route check did not run: Vercel built without the Next adapter, so there is no ${file}`,
+    );
   } else {
     console.log(`Vercel route check skipped: this build wrote no ${file}`);
   }

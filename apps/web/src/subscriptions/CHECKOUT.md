@@ -770,6 +770,43 @@ readers and retention first, reconcile old individual reservations and switch
 all entry points together. The individual checkout paths still use their existing
 writers. A missing or unrecognised binding requires review.
 
+An individual checkout leaves its reservation on the personal organization after
+expiry and after payment. Before reserving a signed-in team purchase,
+`settleIndividualReservation` settles a v2 individual reservation from Stripe,
+never from its age alone. Stripe is read outside any transaction. The reservation
+is cleared under the organization lock, and only if it still holds the same
+token and session.
+
+| Reservation                                                                                                            | Result                                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session `expired`, no subscription, or one `canceled` or `incomplete_expired` whose latest invoice is `paid` or `void` | Cleared, team checkout continues                                                                                                                                                                   |
+| Session `open`                                                                                                         | Closed through builder (`closeIndividualCheckout`, the individual flow's own close and checks), then cleared once it reads back `expired`                                                          |
+| Session `complete`, subscription ended as above                                                                        | Cleared. The buyer then meets the other-billing check, which still counts an ended plan, so a past member goes to support with nothing stuck                                                       |
+| Session `complete` and still running, or anything still payable                                                        | Kept, support                                                                                                                                                                                      |
+| No session, inside its two minutes                                                                                     | Kept, the team pricing page with `error=checkout-pending`                                                                                                                                          |
+| No session, past its two minutes                                                                                       | The saved customer's sessions are listed for this token, in case the create's reply was lost. A match is settled as above. With no match, or no saved customer (a create needs one), it is cleared |
+| A list with more pages, a list or read that fails, a session for another reservation, a token that changed meanwhile   | Kept, support                                                                                                                                                                                      |
+| A team mirror, an older reservation shape, anything unrecognised                                                       | Left alone; team checkout decides as before                                                                                                                                                        |
+
+The settle step runs before the team refusals are checked. So a buyer whose
+open individual session was just closed can still be refused, for example at
+other billing, and has lost that session. They start the individual checkout
+again if they want it.
+
+Web logs `[team] Cleared an old individual checkout reservation` with the
+outcome. `[team] Kept an old individual checkout reservation` carries `reason`
+and a reference that names no one: `reference` (the session's support
+reference, as on `checkout-opened`) when there is a session, otherwise
+`reservationFingerprint` (as individual checkout's own failure log). The reason
+says who acts:
+
+- `plan-running`: a running or just-paid plan. Normal; the buyer is a member.
+- `unpaid-invoice`: Stripe can still take a payment. Support chases it.
+- `not-this-reservation` or `unknown-state`: a bug. Tell the engineers.
+- `unreadable-history` (more than one page of sessions, or two for one token),
+  `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
+  `database-error` for whichever step failed. A retry may settle it.
+
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.
@@ -785,7 +822,12 @@ moves exactly that attempt to `pay_expired` under the identity lock and clears
 the organization's pending reservation. The buyer can then start again with
 any seats, at any time; a guest needs a new link. Web logs `[team] Released a
 checkout attempt that never reached Stripe` with only the refusal reason. A
-pinned attempt is never released: its create may have reached Stripe.
+pinned attempt is never released: its create may have reached Stripe. That
+decline is silent, as is `already-released` (another tab on the same order
+released it first). Any other decline logs `[team] Kept a refused checkout
+attempt` with the refusal reason and `kept`: `not-current` (the row is now
+another attempt) or `mirror-mismatch` (the organization no longer holds this
+attempt's mirror). Look at that buyer: they may still be blocked.
 Read an open session back before resuming. A new order needs confirmed
 unpaid expiry of the previous session. A completion freezes starts until
 fulfillment or review. The organization holds only a pending reservation
