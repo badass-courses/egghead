@@ -144,7 +144,7 @@ export const eventsRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			return await detachReminderEmailFromEvent(input.eventId, input.emailId)
 		}),
-	getEventReminderEmail: protectedProcedure
+	getEventReminderEmail: editorProcedure
 		.input(
 			z.object({
 				eventId: z.string(),
