@@ -9,6 +9,7 @@ import {
 import { ImageResourceUploader } from '@/components/image-uploader/image-resource-uploader'
 import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { Post, PostSchema } from '@/lib/posts'
+import { postEditPath } from '@/lib/posts/edit-path'
 import { EditPostSchema } from '@/lib/posts/schemas'
 import { updatePost } from '@/lib/posts-query'
 import { type EditorTag } from '@/lib/tags'
@@ -88,7 +89,7 @@ export function EditPostForm({
 		? [
 				{
 					title: courseContext.fields?.title || '',
-					href: `/posts/${courseContext.fields?.slug}/edit`,
+					href: postEditPath(courseContext.id),
 				},
 			]
 		: []
