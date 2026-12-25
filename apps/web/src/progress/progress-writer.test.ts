@@ -406,21 +406,27 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       await Promise.all([...rows, ["me", "b"]].map((row) => other.execute(insert, row)));
 
       const lessons = { userId: "me", resourceIds: ["a", "b", "c"], source: "both" };
+      const tries = vi.spyOn(limited, "getConnection");
       const saved = code.completeResourcesForUser(lessons);
       await vi.waitFor(async () => {
         const [waits] = await admin.query<RowDataPacket[]>(
-          "SELECT 1 FROM performance_schema.data_lock_waits",
+          `SELECT 1 FROM performance_schema.data_lock_waits
+            JOIN performance_schema.data_locks ON ENGINE_LOCK_ID = REQUESTING_ENGINE_LOCK_ID
+            WHERE OBJECT_SCHEMA = '${DATABASE}'`,
         );
         expect(waits).not.toEqual([]);
       });
       await other.execute(insert, ["me", "a"]);
       await other.rollback();
       await saved;
+      expect(tries).toHaveBeenCalledTimes(2);
+      tries.mockRestore();
     } finally {
       other.destroy();
     }
     expect((await stored()).map((row) => row["resourceId"])).toEqual(["a", "b", "c"]);
-    expect(await deadlocks()).toBe(before + 1);
+    // Another suite on this server could add one of its own.
+    expect(await deadlocks()).toBeGreaterThan(before);
   });
 
   it("gives up on a save that is stuck, keeps none of it and stays usable", async () => {
@@ -437,16 +443,12 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     } finally {
       other.destroy();
     }
-    // The server notices the dropped connection, and "a" goes with it. It
-    // refreshes this list only after 100 ms without a read.
-    const open = async () => {
-      const [rows] = await admin.query<RowDataPacket[]>(
-        "SELECT 1 FROM information_schema.INNODB_TRX",
-      );
-      expect(rows).toEqual([]);
-    };
-    await vi.waitFor(open, { interval: 250, timeout: 5_000 });
-    expect(await stored()).toEqual([]);
+    // The server notices the dropped connection, and "a" goes with it. This
+    // read waits until nobody holds a lock on this member's rows.
+    const [kept] = await admin.query<RowDataPacket[]>(
+      "SELECT resourceId FROM egghead_ResourceProgress WHERE userId = 'me' FOR UPDATE",
+    );
+    expect(kept).toEqual([]);
     await code.completeResourcesForUser(lessons);
     expect(await stored()).toHaveLength(2);
   }, 20_000);
