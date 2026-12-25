@@ -406,7 +406,9 @@ describe('Builder profiles', () => {
 			bio: 'Edited',
 		})
 		const admin = await caller('admin', 'admin')
-		await admin.updateProfile({ ...profile, name: 'Admin Edit' })
+		// The answer repeats the edit and nothing else from the stored row.
+		const { userId: _, ...edited } = { ...profile, name: 'Admin Edit' }
+		expect(await admin.updateProfile({ ...profile, name: 'Admin Edit' })).toEqual(edited)
 		await admin.updateInstructorAccount(slack)
 		expect(await getInstructorByline('author')).toBe('Admin Edit')
 		expect(stored.fields).toEqual({

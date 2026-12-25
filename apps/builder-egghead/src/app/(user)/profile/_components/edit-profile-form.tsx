@@ -21,6 +21,8 @@ import {
 	useToast,
 } from '@coursebuilder/ui'
 
+import type { ProfileFormUser } from './form-user'
+
 const formSchema = z.object({
 	name: z.string(),
 	blueSky: z.string(),
@@ -30,33 +32,23 @@ const formSchema = z.object({
 })
 
 const EditProfileForm: React.FC<{
-	user: any
+	user: ProfileFormUser
 }> = ({ user }) => {
 	const { data: abilityRules } = api.ability.getCurrentAbilityRules.useQuery()
 	const ability = createAppAbility(abilityRules)
 	const isContributor = ability.can('create', 'Content')
-
-	const instructorProfile = user?.profiles.find(
-		(p: { type: string }) => p.type === 'instructor',
-	)
 
 	const { mutateAsync: updateProfile } = api.users.updateProfile.useMutation()
 	const { toast } = useToast()
 	const form = useForm<z.infer<typeof formSchema>>({
 		resolver: zodResolver(formSchema),
 		defaultValues: {
-			name: user?.name || '',
-			blueSky: instructorProfile?.fields?.blueSky || '',
-			twitter: instructorProfile?.fields?.twitter || '',
-			website: instructorProfile?.fields?.website || '',
-			bio: instructorProfile?.fields?.bio || '',
+			name: user.name,
+			...user.instructor,
 		},
 		values: {
-			name: user?.name || '',
-			blueSky: instructorProfile?.fields?.blueSky || '',
-			twitter: instructorProfile?.fields?.twitter || '',
-			website: instructorProfile?.fields?.website || '',
-			bio: instructorProfile?.fields?.bio || '',
+			name: user.name,
+			...user.instructor,
 		},
 		reValidateMode: 'onBlur',
 	})

@@ -54,6 +54,23 @@ beforeEach(() => {
   mocks.findUser.mockResolvedValue({ id: "u1", role: null });
 });
 
+it("the session answer holds only what the pages use", async () => {
+  const live = role("contributor");
+  mocks.findRoles.mockResolvedValue([assignment(live)]);
+  mocks.findUser.mockResolvedValue({ id: "u1", role: "contributor", fields: { stored: "private" } });
+  const shown = { id: "u1", email: "editor@example.test", name: "Editor", image: null };
+  const user = { ...shown, role: "contributor", emailVerified: null, fields: { stored: "private" } };
+  const callback = authOptions.callbacks?.session;
+  if (!callback) throw new Error("session callback missing");
+  const answer: unknown = await Reflect.apply(callback, undefined, [
+    { session: { sessionToken: "stored-token", userId: "u1", expires: "2099-01-01", user }, user },
+  ]);
+  expect(answer).toEqual({
+    expires: "2099-01-01",
+    user: { ...shown, role: "contributor", roles: [live] },
+  });
+});
+
 describe("browser sessions only carry active roles (sec-044)", () => {
   it("drops a deleted assignment, so a removed contributor is sent to log in", async () => {
     mocks.findRoles.mockResolvedValue([assignment(role("contributor"), { deletedAt: removed })]);
