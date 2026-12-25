@@ -353,7 +353,11 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                       {runningBilling?.costIsNextInvoice ? "Next invoice" : "Cost"}
                     </dt>
                     <dd className="mt-1 font-extrabold">
-                      {runningBilling?.cost ?? "Not available"}
+                      {runningBilling?.cost ??
+                        // Set to end: nothing more will be charged.
+                        (runningBilling?.costIsNextInvoice && runningBilling.cancelAtPeriodEnd
+                          ? "None"
+                          : "Not available")}
                     </dd>
                   </div>
                   <div>
