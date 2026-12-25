@@ -109,7 +109,7 @@ Rails can note one more sign-in from the browser someone deleted their account i
 
 A later sign-in is a return. So is anything else dated after the erasure, such as a session, progress, a purchase or a subscription. A custody receipt has no logged completion, so there every later sign-in is a return.
 
-Rails lesson views aren't read. Whoever reviews the dry run has to count them in Rails for each person with a sign-in after the deletion.
+The pass doesn't read Rails lesson views or access tokens. Whoever reviews the dry run has to count both in Rails for each person with a sign-in after the deletion. A lesson view after the deletion is a return. A token made in the same 24 hours belongs to the sign-in; a later one is a return.
 
 ### A newer Rails account with the same address
 
