@@ -9,6 +9,7 @@ import {
   bridgeMismatch,
   bridgeBinding,
 } from "../apps/web/src/access/access-bridge-plan";
+import { liftedForAccount } from "../apps/web/src/access/account-lift";
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
 import {
   freezeBridgePlan,
@@ -289,6 +290,54 @@ await test("bridge locking apply rechecks a re-armed lift and will not borrow an
     (await buildBridgePlan(f)).ops.some((op) => op.subject.railsUserId === "101"),
     false,
   );
+});
+
+await test("a lift opens its own address only, never the account's other blocked one", async () => {
+  const f = await bridgeFixture();
+  const hash = await suppressionHmac("u101@example.test", BRIDGE_KEY);
+  f.snapshot.suppressionHmacs.push(hash);
+  const lift = {
+    liftedAt: NOW_ISO,
+    railsReturnedAt: NOW_ISO,
+    railsReturnedUserId: "101",
+    reErasedAt: null,
+  };
+  const opens = async (hmac: string) => {
+    Object.assign(f.snapshot, { accountLifts: [{ ...lift, hmac }] });
+    const plan = await buildBridgePlan(f);
+    return plan.ops.some((op) => op.subject.railsUserId === "101");
+  };
+  assert.equal(await opens(await suppressionHmac("u101-old@example.test", BRIDGE_KEY)), false);
+  assert.equal(await opens(hash), true);
+});
+const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+await test("a lift needs readable past times and no erasure since", () => {
+  const lift = {
+    liftedAt: at(300),
+    railsReturnedAt: at(100),
+    railsReturnedUserId: "20",
+    reErasedAt: null,
+  };
+  const open = (change: Partial<Parameters<typeof liftedForAccount>[0]>, now = 500) =>
+    liftedForAccount({ ...lift, ...change }, "20", now * 1000);
+  assert.equal(open({}), true);
+  assert.equal(open({ reErasedAt: at(50) }), true);
+  assert.equal(open({}, 300), true);
+  assert.equal(open({ railsReturnedAt: at(500) }), true);
+  const refused: Parameters<typeof open>[0][] = [
+    { railsReturnedUserId: "21" },
+    { liftedAt: "unreadable" },
+    { liftedAt: at(501) },
+    { railsReturnedAt: "unreadable" },
+    { railsReturnedAt: at(501) },
+    { reErasedAt: "unreadable" },
+    // Erased after the return, then after the lift. Equal times refuse too.
+    { reErasedAt: at(200) },
+    { reErasedAt: at(100) },
+    { liftedAt: at(100), railsReturnedAt: at(300), reErasedAt: at(200) },
+    { liftedAt: at(100), railsReturnedAt: at(300), reErasedAt: at(100) },
+  ];
+  for (const change of refused) assert.equal(open(change), false, JSON.stringify(change));
 });
 
 await test("scrubbed Rails row cannot regrant the original CB address through the Rails id", async () => {

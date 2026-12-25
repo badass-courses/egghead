@@ -31,7 +31,8 @@ Missing source rows, empty/scrubbed addresses, mismatched addresses, reserved
 erasure identities, banned sources and duplicate bindings are held. Rails'
 `user_<id>_<8 hex>@example.com` scrub shape is rejected even if CB copied it.
 
-Every HMAC in `egghead_ErasureSuppression` excludes, **including lifted rows**.
+Every HMAC in `egghead_ErasureSuppression` excludes, **including lifted rows**, unless
+the lift names this Rails account and the address hasn't been erased again since.
 Pending deletions and open Support/desk erasure asks are additional exclusions.
 Known-suppressed canaries must pass both the shared `suppressionHmac` calculation
 and table membership. A wrong key, missing canary, absent table, failed query or

@@ -759,7 +759,11 @@ same name.
   just closed by another click. Either way the read failed or took more than
   3 s, so nothing says whether money can still come in. The line carries only
   `reference`, the session's support reference (the first 12 characters of the
-  SHA-256 of its id), and never the buyer. Web logs only the failed request, never the session:
+  SHA-256 of its id), and never the buyer. Only when the close failed and the
+  read after it failed too does it also carry Stripe's `closeType` and
+  `closeCode` for the close (`none` when Stripe gave none). A later billing read
+  that fails leaves them out, so their absence doesn't mean the close worked.
+  Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
   - a signed-in individual checkout logs its kept-reservation line with
@@ -767,8 +771,11 @@ same name.
 
   Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
   their organization's checkout reservation, or as the newest Checkout Session on
-  their Stripe customer, and check that its reference matches. Then read its
-  subscription and invoices fresh, and follow the `still-payable` steps above.
+  their Stripe customer, and check that its reference matches. Look the session
+  up first. If it is still `open`, the close did not land, and the buyer's next
+  click will try again. If it is `complete`, the buyer paid: cancel and void
+  nothing. Otherwise read its subscription and invoices fresh, and follow the
+  `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -857,9 +864,21 @@ says who acts:
 - `plan-running`: a running or just-paid plan. Normal; the buyer is a member.
 - `unpaid-invoice`: Stripe can still take a payment. Support chases it.
 - `not-this-reservation` or `unknown-state`: a bug. Tell the engineers.
+- `declined-open`: a card was tried on the open session and the close failed,
+  so its plan may still take money. Builder may have refused it: look for
+  `individual-expired-still-payable` or `individual-closed-unchecked` at the
+  same time and follow it. That line may be missing, because a network failure
+  gets this label too. Then read the session in Stripe. A retry settles it only
+  once Stripe has ended the plan and voided its invoice. If the close did land,
+  the retry finds the session `expired` and logs `unpaid-invoice` while the
+  plan is still `incomplete`.
+- `no-merchant-account`: the Pro product has no merchant account, so a lost
+  session can't be looked up. A configuration fault: tell the engineers.
 - `unreadable-history` (more than one page of sessions, or two for one token),
-  `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
-  `database-error` for whichever step failed. A retry may settle it.
+  `changed` (a newer reservation arrived), and `stripe-error` or `close-error`
+  for whichever step failed. A retry may settle it.
+- `unexpected-error`: anything else, a database read or write or a bug. A retry
+  may settle a passing database fault; if it repeats, tell the engineers.
 
 The other way round, a team attempt mirrors itself onto the personal
 organization, and that mirror never expires on its own. In a signed-in
@@ -952,6 +971,28 @@ because the close already proved every payment was returned. An audit row for
 any other attempt doesn't count. So a `plan-ending` answer on a recorded close
 should end by itself within a day. If it doesn't, that's a bug: Support passes
 the account and the time of the team attempt to the engineers.
+
+**Engineers: a `pay_expired` row found paid with no audit row.** The click
+answers `already-paid` and alerts `guest-team-expired-paid`, every time, so the
+buyer can't buy again. Repair it by hand only once all of this is true:
+
+1. In Stripe, every payment on the team session's subscription was refunded in
+   full, and each refund shows `succeeded`, not `pending`. The subscription has
+   ended (`canceled` or `incomplete_expired`). No invoice on it is `draft`,
+   `open` or `uncollectible`, because a canceled subscription can keep an open
+   invoice that someone can still pay. Void an `open` or `uncollectible` one.
+   Stripe can't void a draft, and can't delete one that belongs to a
+   subscription: finalize it with `auto_advance` off, so Stripe doesn't try to
+   collect it, then void it.
+2. In one transaction, lock the buyer's `egghead_NativeSignupIntent` row
+   (`SELECT ... FOR UPDATE`). Check it is still `pay_expired`, with the same
+   identity, attempt and `sessionId` as the session you checked. If anything
+   differs, stop: another click or tool moved it.
+3. Still in that transaction, clear `sessionId` and `sessionExpiresAt`, and
+   commit. The row is now a released attempt, so the next link starts a fresh
+   individual attempt.
+4. Issue a new link: the buyer confirms their email again on the pricing page.
+   Yolk tells them, with the refund already on its way.
 
 Web logs `[signup] Cleared an abandoned team checkout` with `outcome` and
 `reopened`, or `[signup] Kept a team checkout attempt` with `reason` and, for a
@@ -1054,6 +1095,20 @@ apps refuse one longer than 35 minutes plus 15 seconds.
   That doesn't help buyers who already have an unpaid attempt, so also list every
   attempt still `pay_opening` or `pay_open` before rolling back. Piston uses the
   list to get those buyers unstuck afterwards.
+
+A signed-in individual session closes 35 minutes after its reservation, too. Web
+pins the time when it reserves the attempt (`checkoutExpiresAt`) and sends that
+same value on every create of the attempt, because Stripe's create key depends
+only on the attempt. A reservation made before this has no pin and never gets
+one: its create replays exactly as it was first sent, and that session lasts 24
+hours. Builder refuses a session that would close at any other time.
+
+- **Builder had to be live first.** It parses requests strictly, and one from
+  before the pin refuses the field, so every signed-in individual checkout fails.
+- **To roll back, roll web back first,** then builder if needed. An older web
+  replays an attempt still inside its two pending minutes without the pin, under
+  the same key, and Stripe refuses the changed request: that buyer sees a
+  checkout error until the two minutes pass. Nobody is charged twice.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.

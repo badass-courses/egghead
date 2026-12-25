@@ -174,8 +174,7 @@ pro_holders AS (
 ),
 -- Live legacy backing. Gifts: Gift.active (claimed_at within COALESCE(duration_months, 12)
 -- months; NULL claimed_at never matches, 0 months is already over). Managed: is_active
--- plus an uncancelled subscriptions row paid through current_date (a Rails date). The
--- import itself gives a late team a grace period (MANAGED_GRACE_DAYS).
+-- plus an uncancelled subscriptions row paid through current_date (a Rails date).
 -- Invalid managed backing stays in the export as a reasoned hold, never a grant.
 -- Legacy subscriptions: Subscription.active (cancelled_on IS NULL and
 -- willCancelAfterPeriod = FALSE; NULL is not false, as in Rails' where(... false)).

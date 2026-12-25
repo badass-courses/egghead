@@ -187,7 +187,9 @@ export type Addition = z.infer<typeof addition>;
 const personReason = z.enum([
   /** The row stores a token, so the import didn't write it. */
   "hasToken",
-  /** Linked to nobody, or to an erased, suppressed or new-site-only member. */
+  /** Linked to a member whose address was erased once. They may have come back. */
+  "suppressed",
+  /** Linked to nobody, or to an erased or new-site-only member. */
   "unexplained",
   /** Their address isn't the same on both sites. */
   "emailDiffers",
@@ -329,13 +331,17 @@ export function planLinks(facts: Facts) {
     if (to?.userId === link.userId) return { kind: "keep", as: "decided" };
     // Nothing moves or removes a row the import didn't write.
     if (link.token) return { kind: "person", why: "hasToken" };
-    const holder = onRails(memberById.get(link.userId));
+    const member = memberById.get(link.userId);
+    const holder = onRails(member);
     // A person's answer doesn't come before a member's own Disconnect.
     if (holder?.disconnected) return { kind: "remove", why: "disconnected", from: holder };
     if (decision && !to) return { kind: "person", why: "decisionRefused" };
     const alone: Judged = holder
       ? judgeAgainstRails(link, holder)
-      : { kind: "person", why: "unexplained" };
+      : {
+          kind: "person",
+          why: member?.suppressed && !member.erased ? "suppressed" : "unexplained",
+        };
     // What has to go anyway goes, whether or not the other member can have it.
     return decision && to && alone.kind !== "remove" ? { kind: "move", to, decision } : alone;
   }
