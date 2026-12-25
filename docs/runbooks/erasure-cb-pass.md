@@ -56,7 +56,7 @@ Before any erasure, run the read-only `pnpm erasure:lift-check --hashes <private
 
 This event clock ends account access; it does **not** replace this pass's canonical-start erasure-time authority for classification. Re-arm clears lift/self-sign-in metadata and retains audit atomically. Bootstrap/top-up remains missing-only and never clears a lift; its receipt counts lifted HMACs seen in a replay. Re-erasure yields the same HMAC, so ledger capture time cannot reveal a new request. There is no runtime open-ask feed. Unconfirmed asks and a missed explicit re-arm remain operational residuals.
 
-Yolk/Lockjaw own the external desk erase wrapper. They must call this repo's lift-check command and the required explicit re-arm step; do not edit an installed copy or assume this packet installs the external guard. Future CB-native erasure must use the shared re-arm operation, not an unchanged-HMAC upsert.
+The pass doesn't run the check or the re-arm for you. The rules for every deletion once a lift is active, by hand or by the person themselves, are in [the lift runbook](./returned-payer-lift.md#once-a-lift-is-active-every-later-deletion). Future CB-native erasure must use the shared re-arm operation, not an unchanged-HMAC upsert.
 
 ## Groups and evidence
 
