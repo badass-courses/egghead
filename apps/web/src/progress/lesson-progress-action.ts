@@ -52,20 +52,23 @@ function evictProgressSnapshots(userId: string) {
 
 /**
  * Saves what this browser watched signed out. Lesson and course pages call it
- * once a member is signed in, so signing in never waits for it.
+ * once a member is signed in, so signing in never waits for it. The first call
+ * only ties the lessons to the member, and asks to be called again.
  */
-export async function saveLessonsWatchedSignedOut(): Promise<void> {
-  if (isReadOnlyBeta()) return;
+export async function saveLessonsWatchedSignedOut(): Promise<{ callAgain: boolean }> {
+  if (isReadOnlyBeta()) return { callAgain: false };
   try {
     const user = await getCurrentUser();
-    if (!user?.id) return;
-    const { claimedLessonIds } = await claimAnonymousLessonCompletions(user.id);
+    if (!user?.id) return { callAgain: false };
+    const { claimedLessonIds, callAgain } = await claimAnonymousLessonCompletions(user.id);
     if (claimedLessonIds.length > 0) evictProgressSnapshots(user.id);
+    return { callAgain };
   } catch (error) {
     logger.error(
       error instanceof Error ? error : new Error("Unknown anonymous lesson progress claim failure"),
       { operation: "saveLessonsWatchedSignedOut" },
     );
+    return { callAgain: false };
   }
 }
 

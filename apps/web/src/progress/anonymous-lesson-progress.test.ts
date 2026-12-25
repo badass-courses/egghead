@@ -1,14 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const COOKIE = "egghead-anonymous-completions-v1";
 const state = vi.hoisted(() => ({
   cookie: undefined as string | undefined,
   user: undefined as { id: string } | undefined,
-  beta: false,
-  lessons: new Set<string>(),
+  /** The browser never gets the answer, so its cookie stays as it was. */
+  answerLost: false,
+  lessons: new Map<string, string | null>(),
+  lessonLookup: async () => {},
   lookups: new Array<string>(),
   saved: new Array<{ userId: string; resourceIds: readonly string[]; source: string }>(),
   save: async () => {},
+  courses: new Array<object>(),
   evicted: new Array<string>(),
   logs: new Array<unknown>(),
 }));
@@ -16,10 +19,10 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (name === COOKIE ? { value: state.cookie } : undefined),
     set: (name: string, value: string) => {
-      if (name === COOKIE) state.cookie = value;
+      if (name === COOKIE && !state.answerLost) state.cookie = value;
     },
     delete: (name: string) => {
-      if (name === COOKIE) state.cookie = undefined;
+      if (name === COOKIE && !state.answerLost) state.cookie = undefined;
     },
   }),
 }));
@@ -27,15 +30,22 @@ vi.mock("next/cache", () => ({ updateTag: (tag: string) => state.evicted.push(ta
 vi.mock("@coursebuilder/utils/logger", () => ({
   logger: { error: (_error: unknown, context: unknown) => state.logs.push(context) },
 }));
-vi.mock("../runtime", () => ({ isReadOnlyBeta: () => state.beta }));
 vi.mock("../free-mode", () => ({ isEggheadFreeMode: () => false }));
 vi.mock("../coursebuilder/current-user", () => ({ getCurrentUser: async () => state.user }));
-vi.mock("../content/course", () => ({ getCourseBySlug: vi.fn() }));
-vi.mock("./course-progress", () => ({ syncCourseProgressForUser: vi.fn() }));
+vi.mock("../content/course", () => ({
+  getCourseBySlug: async (slug: string) =>
+    slug === "gone" ? null : { id: `id-of-${slug}`, lessons: [{ id: "one" }, { id: "three" }] },
+}));
+vi.mock("./course-progress", () => ({
+  syncCourseProgressForUser: vi.fn(),
+  completeCourseIfFinished: async (input: object) => void state.courses.push(input),
+}));
 vi.mock("../content/lesson", () => ({
   getLessonById: async (id: string) => {
     state.lookups.push(id);
-    return state.lessons.has(id) ? { id } : null;
+    await state.lessonLookup();
+    const parentCourseSlug = state.lessons.get(id);
+    return parentCourseSlug === undefined ? null : { id, parentCourseSlug };
   },
 }));
 vi.mock("./resource-progress", () => ({
@@ -48,6 +58,7 @@ vi.mock("./resource-progress", () => ({
   },
 }));
 
+import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
 import { getLessonProgressSnapshot } from "../content/lesson-progress-read";
 import {
   readAnonymousCompletedLessonIds,
@@ -58,45 +69,120 @@ import { saveLessonsWatchedSignedOut } from "./lesson-progress-action";
 beforeEach(() => {
   state.cookie = JSON.stringify(["one", "two"]);
   state.user = { id: "member" };
-  state.beta = false;
-  state.lessons = new Set(["one", "two", "three", "four"]);
-  for (const list of [state.lookups, state.saved, state.evicted, state.logs]) list.length = 0;
+  state.answerLost = false;
+  state.lessons = new Map(["one", "two", "three", "four"].map((id) => [id, null]));
+  for (const list of [state.lookups, state.saved, state.evicted, state.logs, state.courses])
+    list.length = 0;
   state.save = async () => {};
+  state.lessonLookup = async () => {};
+  live();
 });
+afterEach(() => vi.unstubAllEnvs());
+/** How the live site runs: production, with sign-in for existing members only. */
+const live = () => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", "1");
+  vi.stubEnv("VERCEL", "1");
+};
+/** What a page does: call, and call again if asked to. */
+const openLesson = async () => {
+  const { callAgain } = await saveLessonsWatchedSignedOut();
+  if (callAgain) await saveLessonsWatchedSignedOut();
+};
+const savedTo = () => state.saved.map(({ userId }) => userId);
+const lost = async (act: () => Promise<unknown>) => {
+  state.answerLost = true;
+  await act();
+  state.answerLost = false;
+};
 const pending = async () => (await getLessonProgressSnapshot(["one"])).hasLessonsToSave;
 
 describe("lessons watched signed out", () => {
   it("are saved to the signed-in member once, and then forgotten", async () => {
+    expect(isLoginOnlyCanary()).toBe(true);
     expect(await pending()).toBe(true);
-    await saveLessonsWatchedSignedOut();
+    expect(await saveLessonsWatchedSignedOut()).toEqual({ callAgain: true });
+    expect([state.saved, state.lookups, state.evicted]).toEqual([[], [], []]);
+    expect(await pending()).toBe(true);
+    expect(await saveLessonsWatchedSignedOut()).toEqual({ callAgain: false });
     const claim = { userId: "member", source: "anonymous_cookie_claim" };
     expect(state.saved).toEqual([{ ...claim, resourceIds: ["one", "two"] }]);
     expect(state.evicted).toEqual(["lesson-progress:member"]);
     expect(state.cookie).toBeUndefined();
     expect(await pending()).toBe(false);
-    await saveLessonsWatchedSignedOut();
+    expect(await saveLessonsWatchedSignedOut()).toEqual({ callAgain: false });
     expect(state.saved).toHaveLength(1);
   });
 
   it("never go to a second member once the first has them", async () => {
-    await saveLessonsWatchedSignedOut();
+    await openLesson();
     state.user = { id: "second" };
     expect(await pending()).toBe(false);
+    await openLesson();
+    expect(savedTo()).toEqual(["member"]);
+  });
+
+  it("never go to a second member when the answer to the save is lost", async () => {
     await saveLessonsWatchedSignedOut();
-    expect(state.saved.map(({ userId }) => userId)).toEqual(["member"]);
+    await lost(saveLessonsWatchedSignedOut);
+    expect(savedTo()).toEqual(["member"]);
+
+    state.user = { id: "second" };
+    expect(await pending()).toBe(false);
+    await openLesson();
+    expect(savedTo()).toEqual(["member"]);
+
+    // The member's next page saves the same lessons again, which adds nothing.
+    state.user = { id: "member" };
+    await openLesson();
+    expect(savedTo()).toEqual(["member", "member"]);
+    expect(state.cookie).toBeUndefined();
+  });
+
+  it("are not saved to anyone when the first answer is lost", async () => {
+    await lost(saveLessonsWatchedSignedOut);
+    expect(state.saved).toEqual([]);
+    // Nobody has them yet, so whoever opens a lesson next does.
+    state.user = { id: "second" };
+    await openLesson();
+    expect(savedTo()).toEqual(["second"]);
+  });
+
+  it("are kept when the database can't say whether a lesson is real", async () => {
+    state.lessonLookup = async () => {
+      throw new Error("no connection");
+    };
+    await openLesson();
+    expect([state.saved, state.logs.length]).toEqual([[], 1]);
+    state.lessonLookup = async () => {};
+    await openLesson();
+    expect(state.saved).toMatchObject([{ userId: "member", resourceIds: ["one", "two"] }]);
+  });
+
+  it("finish the courses they belong to, each once", async () => {
+    state.lessons = new Map([
+      ["one", "react"],
+      ["two", "gone"],
+      ["three", "react"],
+    ]);
+    state.cookie = JSON.stringify(["one", "two", "three", "junk"]);
+    await openLesson();
+    expect(state.courses).toEqual([
+      { userId: "member", courseId: "id-of-react", lessonIds: ["one", "three"] },
+    ]);
   });
 
   it("wait for the same member when saving fails, and never go to a second", async () => {
     state.save = async () => {
       throw new Error("write failed");
     };
-    await expect(saveLessonsWatchedSignedOut()).resolves.toBeUndefined();
+    await openLesson();
     expect(state.logs).toEqual([{ operation: "saveLessonsWatchedSignedOut" }]);
     expect(state.evicted).toEqual([]);
     state.save = async () => {};
     state.user = { id: "second" };
     expect(await pending()).toBe(false);
-    await saveLessonsWatchedSignedOut();
+    await openLesson();
     expect(state.saved).toEqual([]);
 
     // Signed out, the browser still knows them, and adds to them.
@@ -107,18 +193,18 @@ describe("lessons watched signed out", () => {
 
     state.user = { id: "member" };
     expect(await pending()).toBe(true);
-    await saveLessonsWatchedSignedOut();
+    await openLesson();
     expect(state.saved).toMatchObject([{ userId: "member", resourceIds: ["one", "two", "three"] }]);
     expect(state.cookie).toBeUndefined();
   });
 
   it.each([
     ["signed out", () => (state.user = undefined)],
-    ["on beta", () => (state.beta = true)],
+    ["on beta", () => vi.stubEnv("EGGHEAD_RUNTIME", "beta")],
   ])("are left alone %s", async (_when, arrange) => {
     arrange();
     expect(await pending()).toBe(false);
-    await saveLessonsWatchedSignedOut();
+    await openLesson();
     expect([state.lookups, state.saved]).toEqual([[], []]);
     expect(state.cookie).toBeDefined();
   });
@@ -141,7 +227,7 @@ describe("lessons watched signed out", () => {
     ["broken JSON", '["one"', [], []],
   ])("ignore a cookie holding %s", async (_what, cookie, lookups, saved) => {
     state.cookie = cookie;
-    await saveLessonsWatchedSignedOut();
+    await openLesson();
     expect(state.lookups).toEqual(lookups);
     expect(state.saved.flatMap(({ resourceIds }) => resourceIds)).toEqual(saved);
     expect(state.logs).toEqual([]);

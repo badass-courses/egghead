@@ -1,6 +1,8 @@
 import { cookies } from "next/headers";
 
+import { getCourseBySlug } from "../content/course";
 import { getLessonById } from "../content/lesson";
+import { completeCourseIfFinished } from "./course-progress";
 import { completeNewResourcesForUser } from "./resource-progress";
 
 export const ANONYMOUS_LESSON_LIMIT = 3;
@@ -12,7 +14,7 @@ type AnonymousCompletionWriteResult = {
   status: "recorded" | "limit_reached";
 };
 
-/** `member` is set once a save for that member failed: only they can have these. */
+/** `member` is set before anything is saved: only they can have these. */
 type HeldLessons = { member: string | null; lessonIds: string[] };
 
 /** The cookie is a list of lesson ids, or that list with its member. */
@@ -99,33 +101,45 @@ export async function anonymousLessonAccess(resourceId: string) {
   };
 }
 
-/** Save the lessons this browser watched signed out to the member, then forget
- * them, so nobody else who signs in here gets them. The cookie is the visitor's
- * own input: it gives at most `ANONYMOUS_LESSON_LIMIT` ids, and only the id of a
- * real lesson is stored. If saving fails, the lessons stay for this member only.
+/** Save the lessons this browser watched signed out to the member, in two calls.
+ * The first only writes the member into the cookie. The second saves, and runs
+ * only once the browser has sent that cookie back. So if any answer is lost,
+ * either nothing was saved yet, or nobody else can get these lessons.
+ *
+ * The cookie is the visitor's own input: it gives at most
+ * `ANONYMOUS_LESSON_LIMIT` ids, and only the id of a real lesson is stored.
+ * Saving twice changes nothing, and a failure leaves them for this member.
  */
 export async function claimAnonymousLessonCompletions(userId: string) {
-  const { member, lessonIds, hold, forget } = await heldLessons();
-  if (lessonIds.length === 0 || (member !== null && member !== userId)) {
-    return { claimedLessonIds: [] };
+  const { member, lessonIds: heldIds, hold, forget } = await heldLessons();
+  if (heldIds.length === 0 || (member !== null && member !== userId)) {
+    return { claimedLessonIds: [], callAgain: false };
+  }
+  if (member === null) {
+    hold({ member: userId, lessonIds: heldIds });
+    return { claimedLessonIds: [], callAgain: true };
   }
 
-  try {
-    const lessons = await Promise.all(lessonIds.map((resourceId) => getLessonById(resourceId)));
-    const claimedLessonIds = lessonIds.filter(
-      (resourceId, index) => lessons[index]?.id === resourceId,
+  // Null only when there is no such lesson. A database that can't answer throws.
+  const found = await Promise.all(heldIds.map((resourceId) => getLessonById(resourceId)));
+  const lessons = found.filter((lesson, index) => lesson?.id === heldIds[index]);
+  const claimedLessonIds = lessons.flatMap((lesson) => lesson?.id ?? []);
+  if (claimedLessonIds.length > 0) {
+    await completeNewResourcesForUser({
+      userId,
+      resourceIds: claimedLessonIds,
+      source: "anonymous_cookie_claim",
+    });
+    const slugs = new Set(lessons.flatMap((lesson) => lesson?.parentCourseSlug ?? []));
+    await Promise.all(
+      [...slugs].map(async (slug) => {
+        const course = await getCourseBySlug(slug);
+        if (!course) return;
+        const lessonIds = course.lessons.map((lesson) => lesson.id);
+        await completeCourseIfFinished({ userId, courseId: course.id, lessonIds });
+      }),
     );
-    if (claimedLessonIds.length > 0) {
-      await completeNewResourcesForUser({
-        userId,
-        resourceIds: claimedLessonIds,
-        source: "anonymous_cookie_claim",
-      });
-    }
-    forget();
-    return { claimedLessonIds };
-  } catch (error) {
-    if (member === null) hold({ member: userId, lessonIds });
-    throw error;
   }
+  forget();
+  return { claimedLessonIds, callAgain: false };
 }

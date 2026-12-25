@@ -356,6 +356,13 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       reviewSubmitted: true,
     });
 
+    // Lessons saved unasked finish a course the same way, and keep its review.
+    await code.completeCourseIfFinished(course);
+    expect(await code.syncCourseProgressForUser(course)).toEqual({
+      ...finished,
+      reviewSubmitted: true,
+    });
+
     const undone = await code.uncompleteResourceForUser({ userId: "me", resourceId: "a", source });
     expect(undone.state).toMatchObject({ exists: true, completed: false });
     expect(await code.syncCourseProgressForUser(course)).toEqual({
@@ -393,6 +400,30 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       code.completeNewResourcesForUser({ userId: "me", resourceIds, source: "claim" }),
     ).rejects.toThrow("Data too long");
     expect(await stored()).toEqual([]);
+  });
+
+  it("finishes a course once every lesson is watched, and never takes that away", async () => {
+    const code = await load();
+    const course = { userId: "me", courseId: "course", lessonIds: ["a", "b"] };
+    const watch = (resourceId: string) =>
+      code.completeNewResourcesForUser({
+        userId: "me",
+        resourceIds: [resourceId],
+        source: "claim",
+      });
+    await watch("a");
+    await code.completeCourseIfFinished(course);
+    await code.completeCourseIfFinished({ ...course, lessonIds: [] });
+    expect((await stored()).map((row) => row["resourceId"])).toEqual(["a"]);
+
+    await watch("b");
+    await code.completeCourseIfFinished(course);
+    const finished = await stored();
+    expect(finished[2]).toMatchObject({ resourceId: "course", completedAt: expect.any(Date) });
+
+    // The course has gained a lesson they haven't watched.
+    await code.completeCourseIfFinished({ ...course, lessonIds: ["a", "b", "new"] });
+    expect(await stored()).toEqual(finished);
   });
 
   it("adds lessons watched signed out, and leaves every row already there", async () => {
