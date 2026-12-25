@@ -976,6 +976,39 @@ await mapInOrder(
     }),
 );
 
+await test("a held team order whose record step runs out of retries still ends held, with one more alert", async () => {
+  const fixture = checkoutHarness({});
+  fixture.deps.recordTeamHold = async () => {
+    const message = "No answer about buyer@example.invalid";
+    throw Object.assign(new Error(message), { name: "StepError", code: "ECONNRESET" });
+  };
+  fixture.deps.createRows = async () => {
+    throw new SubscriptionDataError("checkout-buyer-unverified", "hold fixture");
+  };
+  const { object } = completedCheckout.data;
+  const metadata = { ...object.metadata, egghead_team_evidence: "invalid" };
+  const event = { ...completedCheckout, data: { object: { ...object, metadata } } };
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    assert.deepEqual(await handleCheckoutSessionCompleted(event, fixture.run, fixture.deps), {
+      status: "skipped",
+      reason: "checkout-buyer-unverified",
+    });
+    const lines = alerts.mock.calls
+      .map((call) => String(call.arguments[0]))
+      .filter((line) => line.includes("alert=team-hold-unrecorded "));
+    assert.equal(lines.length, 1);
+    assert.match(
+      lines[0] ?? "",
+      /"reason":"failed","name":"StepError","type":null,"code":"ECONNRESET"/,
+    );
+    assert.doesNotMatch(lines[0] ?? "", /buyer@/);
+  } finally {
+    alerts.mock.restore();
+  }
+  assert.ok(fixture.steps.includes("record checkout access hold"));
+});
+
 await test("a checkout failure with rows, or with no subscription, writes no held receipt", async () => {
   const fixture = checkoutHarness({});
   const claimed: unknown[] = [];

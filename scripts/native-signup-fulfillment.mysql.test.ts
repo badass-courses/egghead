@@ -1472,6 +1472,8 @@ function racingStart(
   between: () => Promise<void>,
   readers: SignupRouteReaders = liveRouteDeps().routeReaders,
   team?: { interval: "annual"; quantity: number },
+  /** What Stripe says about an open order's session. */
+  sessionPaid: (sessionId: string) => Promise<boolean> = async () => false,
 ) {
   const minted: string[] = [];
   const plan = planSignupStartEmail(
@@ -1490,7 +1492,8 @@ function racingStart(
       },
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
-      hasHeldPayment: (identityHmac) => hasHeldPayment(getMembershipSqlClient(), identityHmac),
+      hasHeldPayment: (identityHmac) =>
+        hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionPaid),
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1609,9 +1612,20 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
   const railsUserId = parseRailsUserId(railsId());
   assert.ok(railsUserId);
   const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
-  const start = () =>
-    racingStart(buyer, async () => {}, live.routeReaders).plan.then((result) => result?.kind);
+  const start = (complete = false) =>
+    racingStart(
+      buyer,
+      async () => {},
+      live.routeReaders,
+      undefined,
+      async (sessionId) => {
+        assert.equal(sessionId, buyer.sessionId);
+        return complete;
+      },
+    ).plan.then((result) => result?.kind);
   assert.equal(await start(), "rails_checkout");
+  // Paid, and not delivered yet.
+  assert.equal(await start(true), "payment_received");
   await rejectsWith(fulfil(buyer, live), "signup-park-rails");
   assert.equal(await start(), "payment_received");
   // A parked team order is held too, though nothing in production parks one

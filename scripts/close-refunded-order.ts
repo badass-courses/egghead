@@ -201,7 +201,7 @@ export async function applyClose(
       ...result,
       alreadyClosed: true,
       ...earlier,
-      buyAgain: await readBuyAgain(deps.stripe, db, email),
+      buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
     };
   if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseClose("PLAN_EXPIRED");
   const current = await readOrder(deps, request, plan.createdAt);
@@ -214,7 +214,7 @@ export async function applyClose(
     alreadyClosed: false,
     stripeReadAt: current.readAt.toISOString(),
     closedAt: at.toISOString(),
-    buyAgain: await readBuyAgain(deps.stripe, db, email),
+    buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
   };
 }
 

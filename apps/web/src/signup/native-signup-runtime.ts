@@ -1,9 +1,16 @@
-import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { isMissingTableError } from "../db/missing-table";
-import { isHeldPayment } from "../db/native-signup-intents";
+import { isHeldPayment, isOpenPayment } from "../db/native-signup-intents";
+import { getMembershipServices } from "../subscriptions/catalog";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
+import {
+  checkoutSupportReference,
+  reportSubscriptionAlert,
+  reportSubscriptionWarning,
+  safeErrorSummary,
+} from "../subscriptions/alerts";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
@@ -36,28 +43,126 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
   throw new Error("Native signup readiness check failed");
 }
 
-const intentStates = z.array(z.object({ state: z.string() }));
+/** While this is thrown, nobody is sold to or told anything. Value-free: a
+ * driver or Stripe error can carry the identity or the session, so only its
+ * name, type and code are logged. */
+const checkFailed = () => new Error("Native signup payment check failed");
+const NOT_CONFIGURED = { name: "NotConfigured", type: "not-configured" };
+/** Trying again can't get past these until a person fixes our setup. */
+const SETUP_FAULTS = new Set<string | null>([
+  "StripeAuthenticationError",
+  "StripePermissionError",
+  NOT_CONFIGURED.type,
+]);
+function reportUnreadable(source: "database" | "stripe", error: unknown, reference?: string) {
+  const { name, type, code } = safeErrorSummary(error);
+  const report = SETUP_FAULTS.has(type) ? reportSubscriptionAlert : reportSubscriptionWarning;
+  report("earlier-payment-unreadable", { source, reference, name, type, code });
+}
 
-/** This identity has paid, and Support or a retry still has to finish it.
- * A failed read throws: never read as "hasn't paid".
+const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string().nullable() }));
+
+/** This identity has paid, and access, Support or a retry still has to finish
+ * it. An order whose checkout was opened may have been paid since, so Stripe is
+ * asked about that one. A failed read throws: never read as "hasn't paid".
  */
 export async function hasHeldPayment(
   client: SqlQueryClient,
   identityHmac: string,
+  sessionPaid: (sessionId: string) => Promise<boolean> = membershipSessionPaid,
 ): Promise<boolean> {
   const read = await client
-    .query("SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1", [
-      identityHmac,
-    ])
+    .query(
+      "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+      [identityHmac],
+    )
     .then(
       ([rows]) => ({ rows }),
       (error: unknown) => ({ error }),
     );
-  if ("rows" in read) return intentStates.parse(read.rows).some((row) => isHeldPayment(row.state));
+  if ("rows" in read) {
+    const rows = intentPayments.safeParse(read.rows);
+    if (!rows.success) {
+      reportUnreadable("database", rows.error);
+      throw checkFailed();
+    }
+    const [row] = rows.data;
+    if (!row) return false;
+    if (isHeldPayment(row.state)) return true;
+    // Nobody is sent to pay until their session is on record, so an order still
+    // being opened hasn't been paid.
+    if (!isOpenPayment(row.state)) return false;
+    if (row.sessionId !== null) return sessionPaid(row.sessionId);
+    // An order opens in the same write that records its session, so this can't
+    // happen, and nobody can say whether it was paid.
+    reportSubscriptionAlert("earlier-payment-no-session", { state: row.state });
+    throw checkFailed();
+  }
   // No table yet, so nobody has paid here.
   if (isMissingTableError(read.error)) return false;
-  // Value-free: a driver error can carry the identity.
-  throw new Error("Native signup payment check failed");
+  reportUnreadable("database", read.error);
+  throw checkFailed();
+}
+
+/** A buyer is waiting on this read, and can try again. */
+const SESSION_READ = { timeout: 5000, maxNetworkRetries: 1 };
+const PAID = new Set(["paid", "no_payment_required"]);
+/** Whether a checkout session was paid, or null when Stripe's answer can't say. */
+export function sessionWasPaid(session: {
+  readonly status: string | null;
+  readonly payment_status: string;
+}): boolean | null {
+  if (session.status === "open" || session.status === "expired") return false;
+  return session.status === "complete" && PAID.has(session.payment_status) ? true : null;
+}
+
+/** Stripe's answer about one recorded checkout. An open or expired one is
+ * unfinished, and a complete one counts only once it's paid. Anything else
+ * throws: a completed checkout with no payment may still be charged, and one we
+ * can't read may have been. The buyer stays blocked by a session that is
+ * complete and unpaid, or that Stripe doesn't have, so those raise an alert.
+ */
+async function membershipSessionPaid(sessionId: string): Promise<boolean> {
+  const reference = checkoutSupportReference(sessionId);
+  const read = await (async () => {
+    const services = getMembershipServices();
+    if (!services) return { error: NOT_CONFIGURED };
+    return {
+      live: services.configuration.live,
+      session: await services.payments.stripe.checkout.sessions.retrieve(
+        sessionId,
+        {},
+        SESSION_READ,
+      ),
+    };
+  })().catch((error: unknown) => ({ error }));
+  if ("error" in read) {
+    if (safeErrorSummary(read.error).code === "resource_missing")
+      reportSubscriptionAlert("earlier-payment-missing", { reference });
+    else reportUnreadable("stripe", read.error, reference);
+    throw checkFailed();
+  }
+  const { session, live } = read;
+  if (session.id !== sessionId || session.livemode !== live) {
+    reportSubscriptionAlert("earlier-payment-missing", { reference });
+    throw checkFailed();
+  }
+  const paid = sessionWasPaid(session);
+  if (paid !== null) return paid;
+  reportSubscriptionAlert("earlier-payment-unpaid", {
+    reference,
+    status: session.status,
+    payment: session.payment_status,
+  });
+  throw checkFailed();
+}
+
+/** hasHeldPayment for the address a signed-in buyer is checking out with. */
+export async function buyerHasHeldPayment(email: string): Promise<boolean> {
+  return hasHeldPayment(
+    getMembershipSqlClient(),
+    await signupIdentityHmac(normalizeSuppressionEmail(email)),
+  );
 }
 
 /** The erasure suppression HMAC: the intent's identity and lock key. */

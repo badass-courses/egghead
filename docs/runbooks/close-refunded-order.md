@@ -101,7 +101,8 @@ order or says `"alreadyClosed":true`.
 ## Can they buy again?
 
 **A closed order doesn't always mean yes.** `buyAgain` runs the same checks
-checkout does:
+checkout does. The dry run leaves out one, whether they have paid for an order,
+because this one is still held:
 
 - **`individual` and `team`** say which kind they can buy. Send them the link to
   buy only for a kind that says `true`.
@@ -113,6 +114,7 @@ checkout does:
 | `address`                                            | What it means                                                                       |
 | ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first   |
+| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy |
 | `former_address`                                     | A member was moved off this address. They need to use another one                   |
 | `suppressed`                                         | An erasure applies. Stop                                                            |
 | `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                        |
@@ -132,7 +134,7 @@ The order stays held after every one of these.
 | `REFUND_PENDING`                                                       | A refund hasn't arrived yet and can still fail. Try again later                                                                                                                                                |
 | `NOTHING_REFUNDED`                                                     | It found no payment for this order. Check the address, and look for the payment under another customer                                                                                                         |
 | `PAYMENT_DISPUTED`                                                     | The buyer's bank is involved. Page Yolk                                                                                                                                                                        |
-| `PAYMENT_UNCLEAR`, `SESSION_UNCLEAR`                                   | A payment wasn't one card charge, or a session isn't clearly paid. A person has to look                                                                                                                        |
+| `PAYMENT_UNCLEAR`, `SESSION_UNCLEAR`                                   | A payment wasn't one card charge, or a session isn't clearly paid. A person has to look. If nobody ever paid, there's no refund to close on: tell Piston                                                       |
 | `SESSION_OPEN`, `SESSION_TOO_RECENT`                                   | A session can still be paid, or could still appear. Wait until five minutes after it expires. If our record has no expiry, a person has to look                                                                |
 | `SESSION_NOT_THIS_ORDERS`                                              | Our record names a session that isn't stamped for this order. A person has to look                                                                                                                             |
 | `STRIPE_READ_INCOMPLETE`                                               | One of Stripe's lists didn't finish. Try again. If it repeats, tell Piston                                                                                                                                     |

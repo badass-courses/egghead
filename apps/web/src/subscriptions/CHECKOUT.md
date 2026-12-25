@@ -72,6 +72,14 @@ intent id stamped on the plan; builder proves the customer and every plan carry
 that one intent. Web never reads the signup intent row: retention deletes
 fulfilled rows a week after they expire. It never writes Stripe metadata.
 
+If a team's owner is ever changed by hand, change both the subscription row and
+the customer row. If only one changes, the guest owner's portal refuses both
+the old and the new owner.
+
+The guest owner's and adopted team owner's portals accept only an `active`,
+`past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
+being set to cancel a plan after its last failed retry, never to mark it unpaid.
+
 A guest buyer whose plan has fully ended can't buy again yet, like any past
 member: signed out they are sent to sign in, and signed in the checkout refuses
 the ended plan. Send them to support until the PR that lets past members buy
@@ -376,12 +384,10 @@ checks for a payment already made before it opens another.
 
 A sign-in link belongs to the CourseBuilder user it was minted for, not the
 mailbox it went to. It works once within 24 hours, and the click re-reads
-that user, so an erased or suppressed user is refused. If Support changes a
-user's address while a link is outstanding, the link still signs that same
-user in, under the new address. When the change is because the old mailbox
-is not the user's, first have an engineer delete that user's outstanding
-links (`egghead_VerificationToken` rows whose identifier starts with
-`signup-link:` and whose token is the user id), then change the address.
+that user, so an erased or suppressed user is refused. An outstanding link
+therefore survives a bare change of the user's address. Change an address only
+with `pnpm member:email-change` (`docs/runbooks/member-email-change.md`),
+which also ends every session and unused link.
 
 ### Before turning it on
 
@@ -455,8 +461,9 @@ hold codes are:
   found inside the fulfilment transaction also parks here (reason
   `suppressed`). Reason `former_address` means an operator moved a member off
   this address (`egghead_MemberEmailChange`), so ask which account they meant
-  to pay for. Cancel the new subscription and refund it, or move the buyer by
-  hand with approval.
+  to pay for. If the same change stops the Rails access import, follow "On
+  import day" in `docs/runbooks/member-email-change.md`. Cancel the new
+  subscription and refund it, or move the buyer by hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Cancel the new
   subscription and refund it.
@@ -709,9 +716,27 @@ Two of those refusals alert, in the builder project's logs:
   for a plan or price change.
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
-  able to pay it. The next click opens a new checkout without this check, so they
-  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and read
-  that subscription's invoices fresh. The buyer's other invoices are not part of
+  able to pay it. Stripe normally ends the plan and voids the invoice inside the
+  close. When builder has just closed the session, or another click closed it
+  between builder's reads, and the plan is `incomplete` or ended with every
+  invoice `open` or `void`, builder reads again up to three more times, 500 ms
+  apart. It starts no new read after 2 s, and gives each re-read 3 s. Only then
+  does it alert, so a short delay at Stripe doesn't. Anything else alerts at
+  once. If one of those re-reads fails or takes too long, it alerts with what
+  the read before it saw. A session found already expired is read once.
+  Overlapping clicks can log the same subscription more than once.
+
+  If the very first read after a close fails, there is no `payable` line: the
+  close is refused, with the `invoices-forbidden` line or none. Web logs only
+  `Membership payment request unavailable` with the action and a request id
+  (and, for a team, `[team] Kept a refused checkout attempt`), never the
+  session. Find the session on the buyer's `NativeSignupIntent` row (its
+  `sessionId`), or as the newest Checkout Session on their Stripe customer, and
+  check its subscription by hand as below.
+
+  The next click opens a new checkout without this check, so the buyer could pay
+  twice. Look up the line's `stripeSubscriptionId` in Stripe and read that
+  subscription's invoices fresh. The buyer's other invoices are not part of
   this. If some are open and some paid, do both steps:
   - **`open` or `uncollectible`:** ask Lockjaw to void it. If the void fails
     because it is now `paid`, do the next step.
@@ -917,28 +942,78 @@ the same alert and receipts as any other hold. Then a last step marks the order
 - **The buyer's record must name that session.** Only an order still in `pay_open`
   changes. One that a delivery has already finished stays finished.
 - **From then on the buyer can't pay again.** A sign-up tells them their payment
-  arrived, with no link, and a signed-in buyer's organization keeps its
-  reservation.
+  arrived, with no link. Signed in, both the individual and the team checkout send
+  them to Support, and their organization keeps its reservation.
+- **The same is true before the hold is recorded.** While an order's checkout is
+  open, a sign-up, a sign-in link and a signed-in checkout each ask Stripe about
+  that session first. If it's complete and paid, or complete with nothing to pay,
+  the buyer has paid. If it's open or expired, they haven't. For anything else,
+  nothing is sent or sold. See
+  ["When we can't tell if a buyer has paid"](#when-we-cant-tell-if-a-buyer-has-paid).
 - **A later delivery still finishes it.** Fix the cause, then rerun the run, or
   resend `checkout.session.completed` more than 24 hours after its first delivery.
   Inngest ignores an earlier resend. Nothing needs changing by hand.
 
 `alert=team-hold-unrecorded` means that last step didn't happen, and the order
 still says `pay_open`. The hold and its own alert stand. `reference` matches the
-one on the `paid-checkout-without-access` line:
+one on the `paid-checkout-without-access` line.
 
-| `reason`    | What it means                                                                                                                          | What to do                                                                                                            |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `failed`    | Stripe or the database didn't answer, or team writes are closed                                                                        | Reopen team writes if they're closed. Then rerun or resend, as above: the next hold records it, or the order finishes |
-| `unpaid`    | Stripe no longer shows the session as complete and paid                                                                                | Read the session in Stripe before anything else                                                                       |
-| `unmatched` | The buyer's record names another session, or we found no record: the session names no buyer, or their email has changed since checkout | Find which session was paid, and tell Piston                                                                          |
+First, whatever the reason, tell the buyer not to pay again. Then:
+
+- **`failed`**: Stripe or the database didn't answer, team writes are closed, or
+  the step ran out of retries. Reopen team writes if they're closed. Then rerun or
+  resend, as above: the next hold records it, or the order finishes.
+- **`unpaid`**: Stripe no longer showed the session as complete and paid. Read the
+  session in Stripe. If it's paid by now, rerun or resend. If it isn't, there is
+  nothing to refund and no access to give, but **the buyer can't buy again while
+  the order says `pay_open`**. Follow `earlier-payment-unpaid` below.
+- **`unmatched`**: the paid session isn't the one on the buyer's record, or we
+  found no record. For example, the session names no buyer, or their email has
+  changed since checkout. Take the subscription from the
+  `paid-checkout-without-access` line with the same `reference`, and find its
+  payment in Stripe. Send Piston the session and the account it belongs to.
 
 Nothing reruns it for you: the run has ended as `skipped`, so a person has to
 rerun it or resend the event.
 
-After a refund, the order stays `paid_pending` until you
-[close it](../../../../docs/runbooks/close-refunded-order.md). Do that before you tell
-the buyer they can buy again.
+After a refund, [close the order](../../../../docs/runbooks/close-refunded-order.md)
+before you tell the buyer they can buy again. A refund doesn't change the order, and
+its session stays `complete` and `paid` in Stripe. So checkout keeps refusing the
+buyer until it's closed, whichever state it is in: `pay_open` and `session_open` as
+much as `paid_pending`.
+
+### When we can't tell if a buyer has paid
+
+A sign-up, a sign-in link and a signed-in checkout stop if an earlier order's
+payment can't be read. The buyer sees the usual error, or gets no email, and we
+never say that we have their payment. `reference` is the order's session, as on
+the other alerts.
+
+- **`warning=earlier-payment-unreadable`**: Stripe or the database didn't answer.
+  `source` says which one, with the error's name, type and code. Nothing to do for
+  one line: the buyer can try again. If they keep coming, fix the cause.
+- **`alert=earlier-payment-unreadable`**: our own Stripe setup is wrong, so every
+  buyer with an open order is refused until it's fixed. `type` says why: the key
+  is bad (`StripeAuthenticationError`), it lacks a permission
+  (`StripePermissionError`), or payments aren't set up (`not-configured`).
+- **`alert=earlier-payment-no-session`**: an order is open with no session on
+  record, which shouldn't happen. That buyer is stuck too. Send Piston the time
+  and the `state`: the order is the one in that state with no session.
+- **`alert=earlier-payment-missing`**: Stripe has no such session, or it's in the
+  other mode. Trying again never helps, so **this buyer is stuck until a person
+  acts**. Check that the Stripe key is for the right account and mode. If it is,
+  send Piston the `reference`.
+- **`alert=earlier-payment-unpaid`**: the checkout is complete and Stripe doesn't
+  show a payment. Membership checkouts only take cards, so this shouldn't happen.
+  Read the session in Stripe and wait for its payment to settle. If the line says
+  `"status":null`, Stripe gave no status, so go by what the session says there,
+  whatever `payment` is.
+  - If it's paid by now, the delivery finishes the order as usual.
+  - If the payment has failed for good, cancel the subscription, check that every
+    invoice on it is `void`, then send Piston the `reference` to release the order.
+    Don't tell the buyer they can buy again until Piston says it's released.
+    [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md)
+    refuses this one, because nothing was paid or refunded.
 
 ### Paid team delivery and production team writes
 

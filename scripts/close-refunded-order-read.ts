@@ -2,6 +2,7 @@
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import type { Connection } from "mysql2/promise";
 import { z } from "zod";
+import { hasHeldPayment, sessionWasPaid } from "../apps/web/src/signup/native-signup-runtime";
 import { storedEmailIs } from "../apps/web/src/signup/stored-email";
 import {
   mysqlSignupRouteReaders,
@@ -183,17 +184,28 @@ export type BuyAgain =
  * Whether checkout would take this buyer now, from the checks checkout itself
  * runs. Closing the record is only one of them: the old site can still own the
  * address, and team checkout refuses anyone with an ended egghead plan.
+ *
+ * `closed` is the identity whose order this has closed. They can have paid for
+ * another since. A dry run leaves it out, because the order is still held.
  */
 export async function readBuyAgain(
   stripe: StripeClient,
   db: Connection,
   emailNormalized: string,
+  closed?: string,
 ): Promise<BuyAgain> {
   try {
     const now = Date.now();
     const readers = mysqlSignupRouteReaders(db);
     const route = await resolvePaidSignupRoute({ emailNormalized, now }, readers);
     if (route.kind === "rails") return { address: route.reason, individual: false, team: false };
+    const paidAgain = async (sessionId: string) => {
+      const paid = sessionWasPaid(await stripe.checkout.sessions.retrieve(sessionId));
+      if (paid === null) throw new Error("Can't tell if the next order was paid");
+      return paid;
+    };
+    if (closed && (await hasHeldPayment(db, closed, paidAgain)))
+      return { address: "payment_held", individual: false, team: false };
     const [found] = await db.query("SELECT id, email FROM egghead_User WHERE email = ? LIMIT 5", [
       emailNormalized,
     ]);

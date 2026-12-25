@@ -157,6 +157,12 @@ jobs:
         env:
           SIGNUP_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/
         run: pnpm signup:mysql-test
+      - name: Operator email changes (native MySQL)
+        env:
+          MEMBER_EMAIL_CHANGE_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm member:email-change:mysql-test
       - name: Rails lockfile Ruby runtime
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
         with:

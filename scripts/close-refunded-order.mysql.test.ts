@@ -393,15 +393,24 @@ for (const state of ["parked", "paid_pending"])
     );
     // The buyer starts another order, a day goes by, and someone runs it again.
     const next = randomUUID();
+    const session = { ...held.session, id: `cs_${held.n}_next`, status: "open", metadata: {} };
+    held.state.sessions.push(session);
     await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
       held.identityHmac,
     ]);
     await db.query(
-      "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, email, state, attempt, expiresAt) VALUES (?, ?, ?, 'session_open', 3, UTC_TIMESTAMP(3))",
-      [held.identityHmac, next, held.email],
+      "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, email, state, attempt, sessionId, expiresAt) VALUES (?, ?, ?, 'session_open', 3, ?, UTC_TIMESTAMP(3))",
+      [held.identityHmac, next, held.email, session.id],
     );
     const late = await run(argv);
     assert.equal(late.alreadyClosed, true);
+    assert.deepEqual(late.buyAgain, { address: "ours", individual: true, team: false });
+    // Once they've paid for it, they must not be sent to pay again.
+    session.status = "complete";
+    const paid = { address: "payment_held", individual: false, team: false };
+    assert.deepEqual((await run(argv)).buyAgain, paid);
+    session.payment_status = "unpaid";
+    assert.deepEqual((await run(argv)).buyAgain, { address: "unread" });
     if (state === "paid_pending")
       assert.ok(Math.abs(Date.parse(late.closedAt ?? "") - Date.now()) < 60_000);
     assert.equal((await intentOf(held))?.["state"], "session_open");
