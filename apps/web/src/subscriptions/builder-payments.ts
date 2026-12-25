@@ -38,6 +38,7 @@ const OPENS_STRIPE_PAGE: Record<MembershipRequest["action"], boolean> = {
   expire: false,
   portal: true,
   "adopted-portal": true,
+  "rails-portal": true,
   "guest-portal": true,
   "signup-checkout": true,
   "signup-expire": false,
