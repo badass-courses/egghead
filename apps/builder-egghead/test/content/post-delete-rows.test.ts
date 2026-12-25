@@ -1,8 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
 /**
- * Deleting a post takes its outline, credits and versions with it, or takes
- * nothing. Drizzle writes the SQL and SQLite runs it, transaction included.
+ * Deleting a post takes its outline and credits with it, or takes nothing. Its
+ * versions always stay, so its text can be recovered. Drizzle writes the SQL and SQLite runs it, transaction included.
  */
 const sqlite = process.getBuiltinModule("node:sqlite");
 let store = new sqlite.DatabaseSync(":memory:");
@@ -86,9 +86,9 @@ beforeEach(() => {
       INSERT INTO "${table}" VALUES ('post_gone'), ('post_kept')`);
 });
 
-it("deletes the post's own rows and nobody else's", async () => {
+it("deletes the post's own rows and nobody else's, and keeps its versions", async () => {
   await deletePostFromDatabase("post_gone");
-  expect(left()).toEqual(all(["post_kept"]));
+  expect(left()).toEqual({ ...all(["post_kept"]), versions: ["post_gone", "post_kept"] });
 });
 
 it("keeps every row if one of the deletes fails", async () => {
