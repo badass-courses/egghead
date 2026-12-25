@@ -72,6 +72,7 @@ vi.mock("@/lib/egghead", () => ({
   getEggheadResource: mocks.blocked,
   getEggheadUserProfile: mocks.blocked,
   updateEggheadPlaylist: mocks.blocked,
+  endEggheadLesson: mocks.blocked,
   setLessonPublishedAt: mocks.blocked,
   setPlaylistPublishedAt: mocks.blocked,
   clearLessonPublishedAt: mocks.blocked,
