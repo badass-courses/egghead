@@ -211,6 +211,31 @@ const caller = (who: Actor) => {
   });
 };
 
+describe("reading reminder emails", () => {
+  const read = (session: Actor["session"] | null, ability: Actor["ability"]) => {
+    const api = createCallerFactory(eventsRouter)({
+      db: mockedDb,
+      session: session ?? { user: null, expires: "" },
+      ability,
+      headers: new Headers(),
+    });
+    return [api.getEventReminderEmails({ eventId: "event_1" }), api.getAllReminderEmails()];
+  };
+  it("needs an editor", async () => {
+    const reader = { ...owner.user, role: "user" as const, roles: [] };
+    const refused = [
+      ...read(null, getAbility({})),
+      ...read({ ...owner.session, user: reader }, getAbility({ user: reader })),
+    ].map((call) => expect(call).rejects.toMatchObject({ code: "UNAUTHORIZED" }));
+    expect(refused).toHaveLength(4);
+    await Promise.all(refused);
+  });
+  it("answers an editor", async () => {
+    const [ofEvent, all] = await Promise.all(read(owner.session, owner.ability));
+    expect([ofEvent, all]).toEqual([[], { emails: [], refs: [] }]);
+  });
+});
+
 const newReminder = { fields: { title: "Phish", subject: "Click here", body: "x" } };
 const rewriteFields = { title: "Starts tomorrow", subject: "New link", body: "Use this link instead" };
 

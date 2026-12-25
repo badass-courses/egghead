@@ -106,3 +106,11 @@ export const protectedProcedure = t.procedure.use(({ ctx, next }) => {
 		},
 	})
 })
+
+/** Signed in, and an active contributor or admin. The proxy asks the same first. */
+export const editorProcedure = protectedProcedure.use(({ ctx, next }) => {
+	if (ctx.ability.cannot('create', 'Content')) {
+		throw new TRPCError({ code: 'UNAUTHORIZED' })
+	}
+	return next()
+})

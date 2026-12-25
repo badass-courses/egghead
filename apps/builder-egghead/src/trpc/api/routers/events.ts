@@ -21,6 +21,7 @@ import {
 } from '@/server/require-content-update'
 import {
 	createTRPCRouter,
+	editorProcedure,
 	protectedProcedure,
 	publicProcedure,
 } from '@/trpc/api/trpc'
@@ -152,7 +153,7 @@ export const eventsRouter = createTRPCRouter({
 		.query(async ({ ctx, input }) => {
 			return await getEventReminderEmail(input.eventId)
 		}),
-	getEventReminderEmails: publicProcedure
+	getEventReminderEmails: editorProcedure
 		.input(
 			z.object({
 				eventId: z.string(),
@@ -161,7 +162,7 @@ export const eventsRouter = createTRPCRouter({
 		.query(async ({ ctx, input }) => {
 			return await getEventReminderEmails(input.eventId)
 		}),
-	getAllReminderEmails: publicProcedure.query(async () => {
+	getAllReminderEmails: editorProcedure.query(async () => {
 		return await getAllReminderEmails()
 	}),
 	createAndAttachReminderEmailToEvent: protectedProcedure
