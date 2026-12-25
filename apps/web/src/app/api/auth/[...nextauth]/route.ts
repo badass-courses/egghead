@@ -7,6 +7,7 @@ import {
   isGithubCallback,
   withGithubCallbackDeadline,
   withoutCurrentSession,
+  withReplacedSession,
 } from "../../../../coursebuilder/github-callback";
 import {
   admitGithubCallback,
@@ -80,10 +81,12 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
         if (!canary || !finish) return await handler(request);
         if (github)
           return await withGithubCallbackDeadline(async () => {
-            const callback = withoutCurrentSession(await readLoginOnlyRequest(request));
+            reason = "request-body";
+            const buffered = await readLoginOnlyRequest(request);
             reason = "auth-handler";
-            return untilLoginOnlyAbort(handler(callback), request.signal);
-          });
+            const answer = handler(withoutCurrentSession(buffered));
+            return withReplacedSession(buffered, await untilLoginOnlyAbort(answer, request.signal));
+          }, request.signal);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";

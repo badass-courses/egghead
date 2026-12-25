@@ -5,7 +5,7 @@ import type { NextAuthConfig } from "next-auth";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { GET } from "../../src/app/api/auth/[...nextauth]/route";
+import { GET, POST } from "../../src/app/api/auth/[...nextauth]/route";
 import { createAuthConfig } from "../../src/coursebuilder/auth-config-factory";
 import { withValueFreeAuthLogger } from "../../src/coursebuilder/auth-logger";
 import {
@@ -13,6 +13,8 @@ import {
   GITHUB_CALLBACK_TIMEOUT_MS,
   GITHUB_SIGN_IN_TIMED_OUT,
   githubFetch,
+  isGithubCallback,
+  withGithubCallbackDeadline,
 } from "../../src/coursebuilder/github-callback";
 import { createGithubProvider } from "../../src/coursebuilder/github-provider";
 import {
@@ -65,6 +67,10 @@ const logs: unknown[][] = [];
 const github = {
   delayMs: 0,
   hang: undefined as GithubCall | undefined,
+  /** Called once the hanging request is in flight. */
+  onHang: () => {},
+  /** The endpoint that redirects to another site, which answers like GitHub. */
+  redirects: undefined as GithubCall | undefined,
   emailsStatus: 200,
   calls: new Array<GithubCall>(),
   aborted: 0,
@@ -106,6 +112,7 @@ beforeEach(async () => {
   logs.length = 0;
   platform.afterTasks.length = 0;
   Object.assign(github, { delayMs: 0, hang: undefined, emailsStatus: 200, aborted: 0 });
+  Object.assign(github, { onHang: () => {}, redirects: undefined });
   github.calls.length = 0;
   platform.handler = (request) => Auth(request, config);
   for (const [name, value] of Object.entries({
@@ -119,15 +126,25 @@ beforeEach(async () => {
     const call = githubCall(input instanceof Request ? input.url : String(input));
     github.calls.push(call);
     const signal = init?.signal;
+    signal?.throwIfAborted();
+    let answered = false;
     await new Promise<void>((resolve, reject) => {
       signal?.addEventListener("abort", () => {
-        github.aborted += 1;
+        if (!answered) github.aborted += 1;
         reject(signal.reason);
       });
-      if (github.hang === call) return;
+      if (github.hang === call) {
+        github.onHang();
+        return;
+      }
       if (github.delayMs) setTimeout(resolve, github.delayMs);
       else resolve();
     });
+    answered = true;
+    if (github.redirects === call) {
+      if (init?.redirect === "error") throw new TypeError("fetch failed");
+      if (init?.redirect === "manual") return new Response(null, { status: 302 });
+    }
     return githubResponse(call);
   });
   for (const method of ["error", "warn", "info", "log", "debug"] as const)
@@ -215,9 +232,14 @@ async function timed(send: () => Promise<Response>) {
   return settled;
 }
 
+/** The next request's session, from every cookie the browser now holds. */
 async function signedInAs(jar: Jar) {
-  const token = jar.get(SESSION);
-  return token ? ((await store.adapter.getSessionAndUser?.(token))?.user.id ?? null) : null;
+  const request = new Request(`${BASE}/api/auth/session`, {
+    headers: { cookie: cookieHeader(jar) },
+  });
+  const session: unknown = await (await Auth(request, config)).json();
+  const user = session && typeof session === "object" ? Reflect.get(session, "user") : null;
+  return user ? Reflect.get(user, "id") : null;
 }
 
 function assertPrivateLogs() {
@@ -290,14 +312,104 @@ it.each([
     const size = Math.ceil(token.length / names.length);
     for (const [index, name] of names.entries())
       jar.set(name, token.slice(index * size, (index + 1) * size));
-    const response = await send();
-    for (const name of names) jar.delete(name);
-    absorb(jar, response);
-    expect(response.headers.get("location")).toBe(`${BASE}/profile`);
+    // The whole token, as the browser holds it before the callback.
+    expect(await signedInAs(jar)).toBe(other);
+    absorb(jar, await send());
+    expect([...jar.keys()].filter((name) => name.includes("session-token"))).toEqual([SESSION]);
     expect(await signedInAs(jar)).toBe(member);
     expect(await store.accountOwner("github", String(GITHUB_ID))).toBe(member);
   },
 );
+
+it("a sign-in that fails leaves the current session alone", async () => {
+  const other = await store.seedUser("someone-else@example.test");
+  const jar: Jar = new Map();
+  const send = await callback(jar);
+  await store.adapter.createSession?.({
+    sessionToken: "other-session-token",
+    userId: other,
+    expires: new Date(Date.now() + 86_400_000),
+  });
+  jar.set(`${SESSION}.0`, "other-session");
+  jar.set(`${SESSION}.1`, "-token");
+  github.emailsStatus = 503;
+  absorb(jar, await send());
+  expect(await signedInAs(jar)).toBe(other);
+});
+
+// Auth.js answers these with an error page, so they are no GitHub callback.
+it.each([
+  "/api//auth/callback/github",
+  "//api/auth/callback/github",
+  "/api/auth/callback/github/x",
+])("%s keeps the email sign-in's path", async (path) => {
+  expect(isGithubCallback(path)).toBe(false);
+  const response = await route(new Map(), `${path}?code=${CODE}`);
+  expect(response.headers.get("location") ?? "").not.toContain("/profile");
+  expect(github.calls).toEqual([]);
+});
+
+it.each(CALLS)(
+  "someone leaving during the %s request stops it and every later one",
+  async (call) => {
+    await store.seedUser(EMAIL);
+    const jar: Jar = new Map();
+    const state = (await authorize(jar)).searchParams.get("state") ?? "";
+    const leave = new AbortController();
+    github.hang = call;
+    github.onHang = () => leave.abort();
+    const response = await GET(
+      new NextRequest(
+        `${BASE}/api/auth/callback/github?${new URLSearchParams({ code: CODE, state })}`,
+        { headers: { cookie: cookieHeader(jar) }, signal: leave.signal },
+      ),
+    );
+    expect(response.status).toBe(499);
+    expect(github.aborted).toBe(1);
+    // Were the abandoned handler still working, this would let it go on.
+    github.hang = undefined;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(github.calls).toEqual(CALLS.slice(0, CALLS.indexOf(call) + 1));
+    expect(github.aborted).toBe(1);
+    expect(await store.accountCount()).toBe(0);
+    assertPrivateLogs();
+  },
+);
+
+it("a GitHub request made after the callback has ended is never sent", async () => {
+  const late = new Array<() => Promise<Response>>();
+  const answer = await withGithubCallbackDeadline(async () => {
+    late.push(AsyncLocalStorage.bind(() => githubFetch("https://api.github.com/user")));
+    return "done";
+  }, new AbortController().signal);
+  expect(answer).toBe("done");
+  await expect(late[0]?.()).rejects.toThrow("sign-in has ended");
+  expect(github.calls).toEqual([]);
+});
+
+it.each(CALLS)("does not follow a redirect from the %s endpoint", async (call) => {
+  await store.seedUser(EMAIL);
+  const jar: Jar = new Map();
+  const send = await callback(jar);
+  github.redirects = call;
+  const response = await send();
+  absorb(jar, response);
+  expect(response.headers.get("location")).toContain(`${BASE}/login?error=`);
+  expect(github.calls.at(-1)).toBe(call);
+  expect(await signedInAs(jar)).toBeNull();
+});
+
+it("logs a failed body read as one", async () => {
+  const body = new ReadableStream({ start: (controller) => controller.error(new Error(EMAIL)) });
+  const response = await POST(
+    new NextRequest(`${BASE}/api/auth/callback/github`, { method: "POST", body, duplex: "half" }),
+  );
+  expect(response.status).toBe(400);
+  expect(logs).toEqual([
+    ["[auth] Login-only request refused", expect.objectContaining({ reason: "request-body" })],
+  ]);
+  assertPrivateLogs();
+});
 
 it("leaves every other cookie and request alone", async () => {
   const seen: Array<string | null> = [];
