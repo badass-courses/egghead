@@ -8,7 +8,11 @@ import { getServerAuthSession } from '@/server/auth'
 import slugify from '@sindresorhus/slugify'
 
 import { getEggheadToken, getEggheadUserProfile } from './auth'
-import { EGGHEAD_API_V1_BASE_URL, EggheadDbCourseSchema } from './types'
+import {
+	EGGHEAD_API_V1_BASE_URL,
+	EggheadDbCourseSchema,
+	EggheadPublicationRow,
+} from './types'
 
 /**
  * Type constants for Egghead courses
@@ -211,20 +215,20 @@ export async function syncEggheadCourseInstructor(
 }
 
 /**
- * Gets a playlist from the Egghead API by its ID
+ * Reads a playlist's publication date from the database, whatever its state.
+ * The column holds UTC with no zone, which the driver would read as local time.
  * @param eggheadPlaylistId - The Egghead playlist ID
- * @returns The Egghead playlist data
  */
 export async function getEggheadPlaylist(eggheadPlaylistId: number) {
-	const response = await fetch(
-		`https://app.egghead.io/api/v1/playlists/${eggheadPlaylistId}`,
+	const { rows } = await eggheadPgQuery(
+		`SELECT id, published_at AT TIME ZONE 'UTC' AS published_at
+		FROM playlists WHERE id = $1`,
+		[eggheadPlaylistId],
 	)
 
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch playlist: ${response.status} ${response.statusText}`,
-		)
+	if (!rows[0]) {
+		throw new Error(`Playlist ${eggheadPlaylistId} not found`)
 	}
 
-	return response.json()
+	return EggheadPublicationRow.parse(rows[0])
 }
