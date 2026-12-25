@@ -308,7 +308,9 @@ export function applyNativeRequests(input: {
  * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
  * and be the only one with the address. Naming it answers for its own changes
  * only: another member leaving the address after the request still refuses, so
- * naming the new owner on an old request can't erase them.
+ * naming the new owner on an old request can't erase them. Without an id, two
+ * accounts on one address are never erased together: resolveHolds holds both
+ * (SHARED_TOMBSTONE_HMAC).
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,

@@ -141,6 +141,13 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 **Never add the new owner's `userId` to someone else's request.** A `userId` answers only for that account's own changes, so the run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
+**A refiled request can refuse again.** If another member left the asking member's _new_ address after the original `requestedAt`, the run refuses for good, however often it is filed. Don't run the query again on the new address. Go back to Support for a fresh request from the member, and file that with its own date.
+
+**What the check can't see:**
+
+- `egghead_MemberEmailChange` holds only changes made with the operator script. Earlier changes, and any made by a member, a provider or the Rails import, aren't in it. No refusal isn't proof that an address never moved, so Support still checks who is asking.
+- A change recorded at exactly `requestedAt` counts as before the request, so the request is read as the new owner's.
+
 **What an erasure leaves of a former address:**
 
 - The pass deletes the member's own `egghead_MemberEmailChange` rows with the rest of the account, by `userId`.
