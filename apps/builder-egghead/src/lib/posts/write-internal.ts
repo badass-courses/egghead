@@ -2,7 +2,6 @@ import 'server-only'
 
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import {
 	contentResource,
 	contentResourceResource,
@@ -31,6 +30,7 @@ import {
 	determineEggheadAccess,
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
+	endEggheadLesson,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -463,9 +463,7 @@ export async function deletePostFromDatabase(id: string) {
 	}
 
 	if (post.fields.eggheadLessonId) {
-		await eggheadPgQuery(`UPDATE lessons SET state = 'retired' WHERE id = $1`, [
-			post.fields.eggheadLessonId,
-		])
+		await endEggheadLesson(post.fields.eggheadLessonId)
 	}
 
 	await db
