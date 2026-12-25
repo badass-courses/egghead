@@ -22,6 +22,9 @@ export type RefusalCode =
   | "WRONG_DATABASE"
   | "KEY_MISMATCH"
   | "APPROVAL_REQUIRED"
+  /** The new site offers GitHub sign-in, so Rails no longer decides. */
+  | "GITHUB_SIGN_IN_ON"
+  | "SITE_UNREADABLE"
   /** Clearing one member's note. */
   | "ACCOUNT_NOT_FOUND"
   | "ACCOUNT_ERASED"
@@ -55,6 +58,14 @@ const id = z.string().min(1).max(255);
 /** The desk's case reference; never an address, name or provider id. */
 const reference = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const personSchema = z.string().trim().min(1).max(120);
+/** The id of the message in which the second person posted the plan's hash. */
+export const messageSchema = z.string().regex(/^[A-Za-z0-9._:/#-]{6,200}$/);
+/** The new site's own address: an origin and nothing more. */
+export const siteSchema = z.string().refine((value) => {
+  const url = URL.parse(value);
+  const local = url?.protocol === "http:" && url.hostname === "127.0.0.1";
+  return url?.origin === value && (url.protocol === "https:" || local);
+});
 const samePerson = (name: string) => name.trim().replaceAll(/\s+/g, " ").toLowerCase();
 export const isSecondPerson = (maker: string, approver: string) =>
   samePerson(maker) !== samePerson(approver);
@@ -67,7 +78,8 @@ export const emailSha256 = (email: string) =>
 const railsRowSchema = z.strictObject({
   id,
   github: id,
-  emailSha256: hmacSchema,
+  /** Null when Rails has no address, which then matches nobody's. */
+  emailSha256: hmacSchema.nullable(),
   pro: z.boolean(),
   recent: z.boolean(),
   banned: z.boolean(),
@@ -104,9 +116,10 @@ export type Member = {
   readonly banned: boolean;
   /** They turned GitHub off here. That beats whatever Rails says. */
   readonly disconnected: boolean;
-  /** Read only for a GitHub account that several Rails accounts have. */
-  readonly signedIn: boolean;
-  readonly pro: boolean;
+  /** Null when not read: only a GitHub account that several Rails accounts have
+   * needs these two. */
+  readonly signedIn: boolean | null;
+  readonly pro: boolean | null;
 };
 export type Link = {
   readonly github: string;
@@ -132,9 +145,15 @@ export const clearRequestSchema = z.strictObject({
 
 // --- The plans --------------------------------------------------------------
 
+/** A member as they were when this was planned. If either changed, it stops. */
+const asPlanned = {
+  userId: id,
+  railsId: id,
+  emailSha256: hmacSchema,
+};
 const removal = z.strictObject({
   github: id,
-  userId: id,
+  ...asPlanned,
   why: z.enum([
     /** The member turned GitHub off here. */
     "disconnected",
@@ -142,21 +161,24 @@ const removal = z.strictObject({
     "goneFromRails",
     /** Their Rails account has a different GitHub. */
     "changedOnRails",
-    /** A person gave this GitHub account to another member. */
-    "decided",
   ]),
-  supportReference: reference.nullable(),
+});
+/** A person gave a GitHub account to someone else than the member who has it.
+ * Either it moves, or it stays: `from` never loses it for nothing. */
+const move = z.strictObject({
+  github: id,
+  from: id,
+  ...asPlanned,
+  supportReference: reference,
 });
 const addition = z.strictObject({
   github: id,
-  userId: id,
-  railsId: id,
-  /** Their address here when this was planned; a later change stops the copy. */
-  emailSha256: hmacSchema,
+  ...asPlanned,
   why: z.enum(["missing", "decided"]),
   supportReference: reference.nullable(),
 });
 export type Removal = z.infer<typeof removal>;
+export type Move = z.infer<typeof move>;
 export type Addition = z.infer<typeof addition>;
 
 const personReason = z.enum([
@@ -186,9 +208,10 @@ const personCase = z.strictObject({
       railsId: id.nullable(),
       userId: id.nullable(),
       linked: z.boolean(),
-      pro: z.boolean(),
-      recentOnRails: z.boolean(),
-      signedInHere: z.boolean(),
+      /** Null where it wasn't read. A person decides from these. */
+      pro: z.boolean().nullable(),
+      recentOnRails: z.boolean().nullable(),
+      signedInHere: z.boolean().nullable(),
     }),
   ),
 });
@@ -203,9 +226,13 @@ const linksPlanSchema = z.strictObject({
   ...header,
   railsTakenAt: z.iso.datetime(),
   railsSha256: hmacSchema,
+  /** Where the apply checks once more that GitHub sign-in is still off. */
+  site: siteSchema,
   removals: z.array(removal),
+  moves: z.array(move),
   additions: z.array(addition),
-  /** Nothing here is changed. Each waits for a line in the decisions file. */
+  /** Nobody gets these until a line in the decisions file says who. A link among
+   * them stays too, unless its member turned GitHub off or Rails changed it. */
   people: z.array(personCase),
   counts: z.record(z.string(), z.number().int()),
 });
@@ -243,10 +270,30 @@ type Facts = {
   readonly links: readonly Link[];
   readonly decisions: readonly Decision[];
 };
+type Receiver = Member & { readonly railsId: string };
 type Judged =
   | { readonly kind: "keep"; readonly as: string }
-  | { readonly kind: "remove"; readonly why: Removal["why"]; readonly decision?: Decision }
+  | { readonly kind: "remove"; readonly why: Removal["why"]; readonly from: Receiver }
+  | { readonly kind: "move"; readonly to: Receiver; readonly decision: Decision }
   | { readonly kind: "person"; readonly why: PersonReason };
+
+/** The member, if they are still here and came from Rails. */
+function onRails(member: Member | undefined): Receiver | undefined {
+  if (!member || member.erased || member.suppressed || member.railsId === null) return undefined;
+  return { ...member, railsId: member.railsId };
+}
+
+/** On either site, or null if one of the two wasn't read. */
+const knownPro = (row: RailsRow | null, member: Member | undefined) => {
+  if (row?.pro || member?.pro) return true;
+  return row && member?.pro !== null ? false : null;
+};
+
+const planned = ({ userId, railsId, emailSha256: address }: Receiver) => ({
+  userId,
+  railsId,
+  emailSha256: address,
+});
 
 /**
  * Members are matched only by their Rails account number, never by address.
@@ -265,58 +312,65 @@ export function planLinks(facts: Facts) {
   const decisionOf = new Map(facts.decisions.map((decision) => [decision.github, decision]));
 
   const hasPro = (row: RailsRow) => row.pro || memberByRails.get(row.id)?.pro === true;
+  /** On either site. */
+  const isUsed = (row: RailsRow) => row.recent || memberByRails.get(row.id)?.signedIn === true;
 
   function judgeLink(link: Link): Judged {
-    const holder = memberById.get(link.userId);
     const decision = decisionOf.get(link.github);
-    const allowed = decision !== undefined && isAllowed(decision);
-    if (allowed && decision.userId === link.userId) return { kind: "keep", as: "decided" };
+    const to = receiver(decision);
+    if (to?.userId === link.userId) return { kind: "keep", as: "decided" };
     // Nothing moves or removes a row the import didn't write.
     if (link.token) return { kind: "person", why: "hasToken" };
-    if (decision)
-      return allowed
-        ? { kind: "remove", why: "decided", decision }
-        : { kind: "person", why: "decisionRefused" };
-    if (!holder || holder.erased || holder.suppressed || holder.railsId === null)
-      return { kind: "person", why: "unexplained" };
-    if (holder.disconnected) return { kind: "remove", why: "disconnected" };
+    const holder = onRails(memberById.get(link.userId));
+    // A person's answer doesn't come before a member's own Disconnect.
+    if (holder?.disconnected) return { kind: "remove", why: "disconnected", from: holder };
+    if (decision && !to) return { kind: "person", why: "decisionRefused" };
+    const alone: Judged = holder
+      ? judgeAgainstRails(link, holder)
+      : { kind: "person", why: "unexplained" };
+    // What has to go anyway goes, whether or not the other member can have it.
+    return decision && to && alone.kind !== "remove" ? { kind: "move", to, decision } : alone;
+  }
+
+  function judgeAgainstRails(link: Link, holder: Receiver): Judged {
     const has = railsById.get(holder.railsId);
-    if (!has) return { kind: "remove", why: "goneFromRails" };
+    if (!has) return { kind: "remove", why: "goneFromRails", from: holder };
     if (has.github !== link.github) {
-      const answer = decisionOf.get(has.github);
-      const confirmed = answer?.userId === holder.userId && isAllowed(answer);
+      const confirmed = receiver(decisionOf.get(has.github))?.userId === holder.userId;
       return confirmed || has.emailSha256 === holder.emailSha256
-        ? { kind: "remove", why: "changedOnRails" }
+        ? { kind: "remove", why: "changedOnRails", from: holder }
         : { kind: "person", why: "emailDiffers" };
     }
     const others = (owners.get(link.github) ?? []).filter((row) => row.id !== has.id);
     if (others.length === 0) return { kind: "keep", as: "matches" };
+    // With Pro it stays, used or not.
     if (!hasPro(has)) {
       if (others.some(hasPro)) return { kind: "person", why: "sharedProElsewhere" };
-      if (!holder.signedIn && !has.recent && others.some((row) => row.recent))
-        return { kind: "person", why: "sharedLinkedUnused" };
+      if (!isUsed(has) && others.some(isUsed)) return { kind: "person", why: "sharedLinkedUnused" };
     }
     return { kind: "keep", as: "matchesShared" };
   }
 
-  /** A person's answer never overrules a Disconnect or an erasure, never gives
-   * a member a GitHub account that isn't on their own Rails account, and never
-   * gives them a second one beside a row nothing here may remove. */
-  function isAllowed(decision: Decision) {
-    const member = memberById.get(decision.userId);
-    if (!member || member.railsId === null || blockedFrom(member) !== null) return false;
+  /** Who a person's answer gives a GitHub account to, if it is allowed. It never
+   * overrules a Disconnect or an erasure, never gives a member a GitHub account
+   * that isn't on their own Rails account, and never gives them a second one
+   * beside a row nothing here may remove. */
+  function receiver(decision: Decision | undefined): Receiver | undefined {
+    const member = onRails(decision && memberById.get(decision.userId));
+    if (!decision || !member || blockedFrom(member) !== null) return undefined;
     const row = railsById.get(member.railsId);
-    return (
+    const allowed =
       row?.github === decision.github &&
       !row.banned &&
       !(linksOfMember.get(member.userId) ?? []).some(
         (link) => link.token && link.github !== decision.github,
-      )
-    );
+      );
+    return allowed ? member : undefined;
   }
 
   const judged = new Map(facts.links.map((link) => [link.github, judgeLink(link)]));
   const removals: Removal[] = [];
+  const moves: Move[] = [];
   const additions: Addition[] = [];
   const people: z.infer<typeof personCase>[] = [];
   const counts: Record<string, number> = {};
@@ -331,9 +385,9 @@ export function planLinks(facts: Facts) {
       railsId: row?.id ?? member?.railsId ?? null,
       userId: member?.userId ?? userId ?? null,
       linked: link !== undefined && (member?.userId ?? userId) === link.userId,
-      pro: row ? hasPro(row) : member?.pro === true,
-      recentOnRails: row?.recent === true,
-      signedInHere: member?.signedIn === true,
+      pro: knownPro(row, member),
+      recentOnRails: row?.recent ?? null,
+      signedInHere: member?.signedIn ?? null,
     });
     const accounts = rows.map((row) => describe(row, memberByRails.get(row.id)));
     if (link && !accounts.some((account) => account.linked))
@@ -341,18 +395,17 @@ export function planLinks(facts: Facts) {
     people.push({ github, why, accounts });
     count(`person.${why}`);
   };
-  const add = (github: string, member: Member, railsId: string, decision?: Decision) => {
-    // Any link they keep under another GitHub account would make two.
-    const keepsAnother = (linksOfMember.get(member.userId) ?? []).some(
+  /** Any link they keep under another GitHub account would make two. */
+  const keepsAnother = (github: string, member: Member) =>
+    (linksOfMember.get(member.userId) ?? []).some(
       (link) => link.github !== github && judged.get(link.github)?.kind !== "remove",
     );
-    if (keepsAnother) return askPerson(github, "anotherGithub");
+  const add = (github: string, member: Receiver, decision?: Decision) => {
+    if (keepsAnother(github, member)) return askPerson(github, "anotherGithub");
     const why = decision ? "decided" : "missing";
     additions.push({
       github,
-      userId: member.userId,
-      railsId,
-      emailSha256: member.emailSha256,
+      ...planned(member),
       why,
       supportReference: decision?.supportReference ?? null,
     });
@@ -375,19 +428,25 @@ export function planLinks(facts: Facts) {
           count("skip.linkedToAnother");
       continue;
     }
-    if (link && verdict) {
-      removals.push({
-        github,
-        userId: link.userId,
-        why: verdict.why,
-        supportReference: verdict.decision?.supportReference ?? null,
-      });
+    if (link && verdict?.kind === "move") {
+      const { to, decision } = verdict;
+      if (keepsAnother(github, to)) {
+        askPerson(github, "anotherGithub");
+        continue;
+      }
+      const { supportReference } = decision;
+      moves.push({ github, from: link.userId, ...planned(to), supportReference });
+      count("move.decided");
+      continue;
+    }
+    if (verdict?.kind === "remove") {
+      removals.push({ github, ...planned(verdict.from), why: verdict.why });
       count(`remove.${verdict.why}`);
     }
     const decision = decisionOf.get(github);
     if (decision) {
-      const member = memberById.get(decision.userId);
-      if (member?.railsId && isAllowed(decision)) add(github, member, member.railsId, decision);
+      const to = receiver(decision);
+      if (to) add(github, to, decision);
       else askPerson(github, "decisionRefused");
       continue;
     }
@@ -401,9 +460,10 @@ export function planLinks(facts: Facts) {
     }
     const member = memberByRails.get(row.id);
     const blocked = blockedFrom(member) ?? (row.banned ? "banned" : null);
-    if (blocked !== null || !member) count(`skip.${blocked ?? "notHere"}`);
-    else if (member.emailSha256 !== row.emailSha256) askPerson(github, "emailDiffers");
-    else add(github, member, row.id);
+    const to = onRails(member);
+    if (blocked !== null || !to) count(`skip.${blocked ?? "notHere"}`);
+    else if (to.emailSha256 !== row.emailSha256) askPerson(github, "emailDiffers");
+    else add(github, to);
   }
-  return { removals, additions, people, counts };
+  return { removals, moves, additions, people, counts };
 }

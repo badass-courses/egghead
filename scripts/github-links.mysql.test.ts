@@ -3,9 +3,10 @@
 // GITHUB_LINKS_MYSQL_URL=mysql://root@127.0.0.1:3306/ pnpm github:links:mysql-test
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
-import { after, before as beforeAll, beforeEach, test } from "node:test";
+import { after, afterEach, before as beforeAll, beforeEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql, { type Connection } from "mysql2/promise";
@@ -17,6 +18,7 @@ import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import {
   connectFromEnvironment,
   printGithubLinks,
+  readGithubIsOn,
   runGithubLinks,
   type Connect,
 } from "./github-links";
@@ -56,14 +58,16 @@ after(async () => {
   await rm(root, { recursive: true });
 });
 
-/** Everything the script prints, and every refusal it throws, is checked. */
-const PERSONAL = /@|Synthetic|member-|case-|Maker|Approver/;
+/** Everything the script prints, and every refusal it throws, is checked. The
+ * ids are words, so that one in the output can't pass for a count. */
+const PERSONAL = /@|Synthetic|member-|github-\d|rails-\d|case-|message-|Maker|Approver/;
 const printed: string[] = [];
 for (const method of ["log", "info", "warn", "error", "debug"] as const)
   console[method] = (...values: unknown[]) => {
     printed.push(values.map(String).join(" "));
   };
 const namesNobody = (text: string) => assert.doesNotMatch(text, PERSONAL);
+afterEach(() => printed.forEach(namesNobody));
 
 const file = (path: string) => readFile(new URL(path, import.meta.url), "utf8");
 beforeAll(async () => {
@@ -81,12 +85,17 @@ beforeAll(async () => {
   );
 });
 
+const must = <T>(value: T | undefined): T => {
+  assert.ok(value !== undefined);
+  return value;
+};
+
 // --- Two sites --------------------------------------------------------------
 
 type RailsAccount = {
   id: string;
   github: string;
-  email: string;
+  email: string | null;
   pro?: boolean;
   recent?: boolean;
   banned?: boolean;
@@ -94,7 +103,9 @@ type RailsAccount = {
 let rails: RailsAccount[] = [];
 beforeEach(async () => {
   rails = [];
+  githubOn = false;
   printed.length = 0;
+  asked.length = 0;
   await mapInOrder(["Account", "User", "Session", "ErasureSuppression", "Entitlement"], (table) =>
     db.query(`DELETE FROM egghead_${table}`),
   );
@@ -116,7 +127,7 @@ async function member(
       options.role ?? "user",
       JSON.stringify({
         kept: "yes",
-        ...(options.rails === null ? {} : { legacyRailsUserId: String(n) }),
+        ...(options.rails === null ? {} : { legacyRailsUserId: `rails-${n}` }),
         ...options.fields,
       }),
     ],
@@ -125,11 +136,11 @@ async function member(
 }
 /** Rails account n, with a GitHub account. */
 const onRails = (n: number, github: number, options: Partial<RailsAccount> = {}) =>
-  void rails.push({ id: String(n), github: String(github), email: mail(n), ...options });
+  void rails.push({ id: `rails-${n}`, github: `github-${github}`, email: mail(n), ...options });
 const link = (github: number, userId: string, token: string | null = null) =>
   db.query(
     "INSERT INTO egghead_Account (userId, type, provider, providerAccountId, access_token) VALUES (?, 'oauth', 'github', ?, ?)",
-    [userId, String(github), token],
+    [userId, `github-${github}`, token],
   );
 const signIn = (userId: string) =>
   db.query(
@@ -147,25 +158,41 @@ const entitle = (userId: string, type = "egghead_all_access_subscription", delet
   );
 const readRows = async (sql: string, values: unknown[] = []) =>
   z.array(z.record(z.string(), z.unknown())).parse((await db.query(sql, values))[0]);
-/** Every GitHub link here, as github → member number or id. */
+/** Every GitHub link here, as GitHub number → member number or id. */
 async function links() {
   const rows = await readRows(
-    "SELECT providerAccountId, userId FROM egghead_Account WHERE provider = 'github' ORDER BY CAST(providerAccountId AS UNSIGNED)",
+    "SELECT providerAccountId, userId FROM egghead_Account WHERE provider = 'github'",
   );
   return Object.fromEntries(
-    rows.map((row) => [row["providerAccountId"], String(row["userId"]).replace("member-", "")]),
+    rows.map((row) => [
+      String(row["providerAccountId"]).replace("github-", ""),
+      String(row["userId"]).replace("member-", ""),
+    ]),
   );
 }
 
 // --- Running the script ----------------------------------------------------
 
-type Hook = (connection: Connection) => void;
+type Hook = (connection: Connection) => void | Promise<void>;
+/** What the script asked for each time it connected. */
+const asked: Parameters<Connect>[0][] = [];
+const SITE = "https://web.example.invalid";
+let githubOn = false;
 const connected =
-  (hook: Hook = () => undefined, target = "f".repeat(64)): Connect =>
-  async () => {
-    const connection = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
-    hook(connection);
-    return { db: connection, target, hash: (email) => suppressionHmac(email, KEY) };
+  (hook: Hook = () => undefined, target = "f".repeat(64), url = schemaUrl): Connect =>
+  async (options) => {
+    asked.push(options);
+    const connection = await mysql.createConnection({ uri: url.href, timezone: "Z" });
+    await hook(connection);
+    return {
+      db: connection,
+      target,
+      hash: (email) => suppressionHmac(email, KEY),
+      githubIsOn: async (site) => {
+        assert.equal(site, SITE);
+        return githubOn;
+      },
+    };
   };
 const dir = () => mkdtemp(join(root, "run-"));
 async function privateFile(name: string, text: string) {
@@ -178,7 +205,7 @@ const exported = (takenAt = new Date().toISOString()) =>
     ...rails.map(({ id, github, email, pro = false, recent = false, banned = false }) => ({
       id,
       github,
-      emailSha256: emailSha256(email),
+      emailSha256: email === null ? null : emailSha256(email),
       pro,
       recent,
       banned,
@@ -195,15 +222,24 @@ async function run(argv: string[], connect = connected()) {
   namesNobody(JSON.stringify(result));
   return result;
 }
+const readReceipt = async (path: string) =>
+  (await readFile(path, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)));
+/** What it says was done, after its first line. */
+const what = (lines: Record<string, unknown>[]) =>
+  lines.slice(1).map((line) => [line["action"], line["outcome"]]);
 type Drafted = { path: string; sha: string };
 const applyArgs = async ({ path, sha }: Drafted, approver = "An Approver") => {
   const receipt = join(await dir(), "receipt.jsonl");
   const argv = ["--apply", "--plan", path, "--expect-plan", sha, "--approved-by", approver];
-  return { argv: [...argv, "--receipt", receipt], receipt };
+  argv.push("--approval-message", "message-1", "--receipt", receipt);
+  return { argv, receipt };
 };
-async function draft(source: string[]) {
+async function draft(source: string[], reading = connected()) {
   const path = join(await dir(), "plan.json");
-  const dry = await run([...source, "--made-by", "The Maker", "--plan", path]);
+  const dry = await run([...source, "--made-by", "The Maker", "--plan", path], reading);
   assert.equal(dry.mode, "dry-run");
   const drafted = { path, sha: dry.planSha256 ?? "" };
   return {
@@ -213,25 +249,26 @@ async function draft(source: string[]) {
     apply: async (connect = connected()) => {
       const { argv, receipt } = await applyArgs(drafted);
       const result = await run(argv, connect);
-      const lines = (await readFile(receipt, "utf8")).trim().split("\n");
-      return {
-        result,
-        receipt: lines.map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line))),
-      };
+      return { result, receipt: await readReceipt(receipt) };
     },
   };
 }
 type Answer = { github: number; to: string };
+const railsFile = async (text = exported()) => [
+  "--rails",
+  await privateFile("rails.jsonl", text),
+  "--site",
+  SITE,
+];
 /** A dry run over both sites as they are now. */
 async function plan(...answers: Answer[]) {
   const decisions = answers.map(({ github, to }) => ({
-    github: String(github),
+    github: `github-${github}`,
     userId: to,
     supportReference: "case-7",
   }));
   const drafted = await draft([
-    "--rails",
-    await privateFile("rails.jsonl", exported()),
+    ...(await railsFile()),
     ...(answers.length
       ? ["--decisions", await privateFile("d.json", JSON.stringify({ version: 1, decisions }))]
       : []),
@@ -241,13 +278,14 @@ async function plan(...answers: Answer[]) {
   return {
     ...drafted,
     counts,
-    people: people.map((entry) => `${entry.github} ${entry.why}`),
+    people: people.map((entry) => `${entry.github.replace("github-", "")} ${entry.why}`),
     cases: people,
   };
 }
-const tally = (removed: number, added: number, already = 0, skipped = 0) => ({
+const tally = (removed: number, added: number, already = 0, skipped = 0, moved = 0) => ({
   mode: "apply",
   removed,
+  moved,
   added,
   already,
   skipped,
@@ -274,7 +312,7 @@ void test("links end up the way Rails has them, and a second run finds nothing t
   onRails(4, 140);
   onRails(5, 105); // Nobody here.
   await db.query(
-    "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES ('member-2', 'oauth', 'egghead', '102')",
+    "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES ('member-2', 'oauth', 'egghead', 'github-102')",
   );
 
   const first = await plan();
@@ -291,13 +329,18 @@ void test("links end up the way Rails has them, and a second run finds nothing t
   assert.deepEqual((await first.apply()).result, tally(2, 2));
   assert.deepEqual(await links(), { 101: "1", 103: "3", 140: "4" });
   // A copied link is the row the import writes: no token, no scope, no expiry.
-  const [copied] = await readRows("SELECT * FROM egghead_Account WHERE providerAccountId = '103'");
+  const [copied] = await readRows(
+    "SELECT * FROM egghead_Account WHERE providerAccountId = 'github-103'",
+  );
   const { userId, type, provider, providerAccountId, ...rest } = copied ?? {};
   assert.deepEqual(
     [userId, type, provider, providerAccountId],
-    ["member-3", "oauth", "github", "103"],
+    ["member-3", "oauth", "github", "github-103"],
   );
   assert.deepEqual(new Set(Object.values(rest)), new Set([null]));
+  // A removal leaves no note that they turned GitHub off.
+  assert.deepEqual(await fields("member-2"), { kept: "yes", legacyRailsUserId: "rails-2" });
+  assert.deepEqual(await fields("member-4"), { kept: "yes", legacyRailsUserId: "rails-4" });
   // Another provider's link with the same number is left alone.
   assert.equal(
     (await readRows("SELECT 1 FROM egghead_Account WHERE provider = 'egghead'")).length,
@@ -309,6 +352,77 @@ void test("links end up the way Rails has them, and a second run finds nothing t
   assert.deepEqual([second.dry["remove"], second.dry["add"]], [0, 0]);
 });
 
+void test("a member is found by their Rails account number, never by an address", async () => {
+  // Rails accounts 1 and 2 have the addresses of members who aren't theirs.
+  await member(1, { rails: null });
+  onRails(1, 101);
+  await member(2, { fields: { legacyRailsUserId: "rails-9" } });
+  onRails(2, 102);
+  const planned = await plan();
+  assert.deepEqual(planned.counts, { "skip.notHere": 2 });
+  assert.deepEqual((await planned.apply()).result, tally(0, 0));
+  assert.deepEqual(await links(), {});
+});
+
+void test("a GitHub account that Rails moved to another account goes with it", async () => {
+  await link(100, await member(1));
+  await member(2);
+  onRails(2, 100);
+  const planned = await plan();
+  assert.deepEqual(planned.counts, { "remove.goneFromRails": 1, "add.missing": 1 });
+  assert.deepEqual((await planned.apply()).result, tally(1, 1));
+  assert.deepEqual(await links(), { 100: "2" });
+});
+
+void test("it is taken from the old member even if the new one turned GitHub off", async () => {
+  await link(100, await member(1));
+  await member(2, { fields: NOTED });
+  onRails(1, 110);
+  onRails(2, 100);
+  const planned = await plan();
+  assert.deepEqual(planned.counts, {
+    "remove.changedOnRails": 1,
+    "add.missing": 1,
+    "skip.disconnected": 1,
+  });
+  assert.deepEqual((await planned.apply()).result, tally(1, 1));
+  assert.deepEqual(await links(), { 110: "1" });
+});
+
+void test("a shared GitHub account isn't kept by a member whose Rails account lacks it", async () => {
+  await link(100, await member(3));
+  await member(1);
+  await member(2);
+  onRails(1, 100);
+  onRails(2, 100);
+  const planned = await plan();
+  assert.deepEqual(planned.counts, { "remove.goneFromRails": 1, "person.sharedUnlinked": 1 });
+  assert.deepEqual((await planned.apply()).result, tally(1, 0));
+  assert.deepEqual(await links(), {});
+});
+
+void test("the same link on both sites stays, even with a different address or none", async () => {
+  await link(101, await member(1));
+  onRails(1, 101, { email: "moved@example.invalid" });
+  await link(102, await member(2));
+  onRails(2, 102, { email: null });
+  const planned = await plan();
+  assert.deepEqual(planned.counts, { "keep.matches": 2 });
+  assert.deepEqual((await planned.apply()).result, tally(0, 0));
+  assert.deepEqual(await links(), { 101: "1", 102: "2" });
+});
+
+void test("a Rails account with no address goes to a person, and the rest go on", async () => {
+  await member(1);
+  onRails(1, 101, { email: null });
+  await member(2);
+  onRails(2, 102);
+  const planned = await plan();
+  assert.deepEqual(planned.people, ["101 emailDiffers"]);
+  assert.deepEqual((await planned.apply()).result, tally(0, 1));
+  assert.deepEqual(await links(), { 102: "2" });
+});
+
 void test("the receipt says who made and approved it, and what happened to each member", async () => {
   await link(102, await member(2));
   await member(3);
@@ -317,8 +431,8 @@ void test("the receipt says who made and approved it, and what happened to each 
   const { receipt } = await planned.apply();
   const [head, ...lines] = receipt;
   assert.deepEqual(
-    [head?.["madeBy"], head?.["approvedBy"], head?.["planSha256"]],
-    ["The Maker", "An Approver", planned.sha],
+    [head?.["madeBy"], head?.["approvedBy"], head?.["approvalMessage"], head?.["planSha256"]],
+    ["The Maker", "An Approver", "message-1", planned.sha],
   );
   const { at, ...removed } = lines[0] ?? {};
   assert.ok(z.iso.datetime().safeParse(at).success);
@@ -326,7 +440,7 @@ void test("the receipt says who made and approved it, and what happened to each 
     action: "remove",
     outcome: "done",
     userId: "member-2",
-    github: "102",
+    github: "github-102",
     why: "goneFromRails",
     supportReference: null,
   });
@@ -415,9 +529,20 @@ void test("a link nobody can explain, or with a token, is listed and never touch
       railsId: null,
       userId: "member-gone",
       linked: true,
-      pro: false,
+      pro: null,
+      recentOnRails: null,
+      signedInHere: null,
+    },
+  ]);
+  // Rails was read for this one. Use of the new site wasn't.
+  assert.deepEqual(planned.cases[4]?.accounts, [
+    {
+      railsId: "rails-5",
+      userId: "member-5",
+      linked: true,
+      pro: null,
       recentOnRails: false,
-      signedInHere: false,
+      signedInHere: null,
     },
   ]);
   assert.deepEqual((await planned.apply()).result, tally(0, 0));
@@ -477,10 +602,10 @@ void test("Pro on another account goes to a person, unless the linked one has it
   const planned = await plan();
   assert.deepEqual(planned.people, ["100 sharedProElsewhere"]);
   assert.deepEqual(
-    planned.cases[0]?.accounts.map((account) => [account.userId, account.linked, account.pro]),
+    planned.cases[0]?.accounts.map(({ railsId: _, ...account }) => account),
     [
-      ["member-1", true, false],
-      ["member-2", false, true],
+      { userId: "member-1", linked: true, pro: false, recentOnRails: true, signedInHere: true },
+      { userId: "member-2", linked: false, pro: true, recentOnRails: false, signedInHere: false },
     ],
   );
   await entitle("member-1");
@@ -519,6 +644,23 @@ void test("a linked account used lately on the old site stays, though it never s
   assert.deepEqual(planned.counts, { "keep.matchesShared": 1, "skip.linkedToAnother": 1 });
 });
 
+void test("another account counts as used if it was only used here", async () => {
+  await shared({}, {});
+  await signIn("member-2");
+  assert.deepEqual((await plan()).people, ["100 sharedLinkedUnused"]);
+  await signIn("member-1");
+  assert.deepEqual((await plan()).people, []);
+});
+
+void test("a third account that has Pro is enough to ask a person", async () => {
+  await shared({ recent: true }, { recent: true });
+  await member(3);
+  onRails(3, 100, { pro: true });
+  const planned = await plan();
+  assert.deepEqual(planned.people, ["100 sharedProElsewhere"]);
+  assert.equal(planned.cases[0]?.accounts.length, 3);
+});
+
 void test("a shared GitHub account linked to nobody goes to a person, if anyone could have it", async () => {
   await member(1);
   onRails(1, 100);
@@ -539,25 +681,74 @@ void test("a person's answer moves the link, keeps it, and settles the question"
 
   const moved = await plan({ github: 100, to: "member-2" });
   assert.deepEqual(moved.people, []);
-  assert.deepEqual(moved.counts, { "remove.decided": 1, "add.decided": 1 });
+  assert.deepEqual(moved.counts, { "move.decided": 1 });
+  assert.deepEqual([moved.dry["remove"], moved.dry["move"], moved.dry["add"]], [0, 1, 0]);
   const { result, receipt } = await moved.apply();
-  assert.deepEqual(result, tally(1, 1));
+  assert.deepEqual(result, tally(0, 0, 0, 0, 1));
   assert.deepEqual(await links(), { 100: "2" });
-  assert.deepEqual(
-    receipt.slice(1).map((line) => line["supportReference"]),
-    ["case-7", "case-7"],
-  );
+  const { at, ...line } = receipt[1] ?? {};
+  assert.ok(at);
+  assert.deepEqual(line, {
+    action: "move",
+    outcome: "done",
+    from: "member-1",
+    userId: "member-2",
+    github: "github-100",
+    why: "decided",
+    supportReference: "case-7",
+  });
+  assert.equal(receipt.length, 2);
+  assert.deepEqual((await moved.apply()).result, tally(0, 0, 1), "the same plan again is safe");
   assert.deepEqual((await plan({ github: 100, to: "member-2" })).counts, {
     "keep.decided": 1,
     "skip.linkedToAnother": 1,
   });
 });
 
+void test("a move that can't be finished isn't begun: the other member would keep two", async () => {
+  await shared({}, { pro: true });
+  await link(200, "member-2");
+  await member(3);
+  // The second answer is refused, so member 2 keeps GitHub 200.
+  const planned = await plan({ github: 100, to: "member-2" }, { github: 200, to: "member-3" });
+  assert.deepEqual(planned.people, ["100 anotherGithub", "200 decisionRefused"]);
+  assert.deepEqual([planned.dry["remove"], planned.dry["move"], planned.dry["add"]], [0, 0, 0]);
+  await planned.apply();
+  assert.deepEqual(await links(), { 100: "1", 200: "2" });
+});
+
+void test("a move goes through once the other member's old link is out of the way", async () => {
+  await shared({}, { pro: true });
+  await link(200, "member-2");
+  const planned = await plan({ github: 100, to: "member-2" });
+  assert.deepEqual(planned.counts, { "remove.changedOnRails": 1, "move.decided": 1 });
+  assert.deepEqual((await planned.apply()).result, tally(1, 0, 0, 0, 1));
+  assert.deepEqual(await links(), { 100: "2" });
+});
+
+void test("a Disconnect wins over an answer, even one that is refused", async () => {
+  await link(100, await member(1, { fields: NOTED }));
+  await member(2);
+  onRails(1, 100);
+  onRails(2, 100, { banned: true });
+  const refused = await plan({ github: 100, to: "member-2" });
+  assert.deepEqual(refused.counts, { "remove.disconnected": 1, "person.decisionRefused": 1 });
+  assert.deepEqual((await refused.apply()).result, tally(1, 0));
+  assert.deepEqual(await links(), {});
+
+  await link(100, "member-1");
+  rails = [{ ...must(rails[1]), banned: false }];
+  const allowed = await plan({ github: 100, to: "member-2" });
+  assert.deepEqual(allowed.counts, { "remove.disconnected": 1, "add.decided": 1 });
+  assert.deepEqual((await allowed.apply()).result, tally(1, 1));
+  assert.deepEqual(await links(), { 100: "2" });
+});
+
 void test("a person's answer is refused for a member who can't have it, and nothing moves", async () => {
   const cases: [string, () => Promise<unknown>, number?][] = [
     [
       "not on their Rails account",
-      async () => void (rails[1] = { ...must(rails[1]), github: "9" }),
+      async () => void (rails[1] = { ...must(rails[1]), github: "github-9" }),
     ],
     [
       "disconnected",
@@ -593,11 +784,6 @@ void test("a person's answer is refused for a member who can't have it, and noth
     assert.equal((await links())["100"], "1", name);
   });
 });
-const must = <T>(value: T | undefined): T => {
-  assert.ok(value !== undefined);
-  return value;
-};
-
 void test("an answer about a link with a token keeps it, but never moves it", async () => {
   await link(100, await member(1), "synthetic-token");
   await member(2);
@@ -616,7 +802,8 @@ void test("an answer about a GitHub account neither site has is reported, not dr
 // --- Between the dry run and the apply --------------------------------------
 
 void test("a copy is checked again: whatever changed since the dry run stops it", async () => {
-  const set = (sql: string) => () => db.query(`UPDATE egghead_User SET ${sql}`);
+  const set = (sql: string) => () =>
+    db.query(`UPDATE egghead_User SET ${sql} WHERE id = 'member-1'`);
   const changes: [string, () => Promise<unknown>][] = [
     ["disconnected", set("fields = JSON_SET(fields, '$.githubDisconnectedAt', 'now')")],
     ["suppressed", () => suppress(mail(1))],
@@ -624,28 +811,65 @@ void test("a copy is checked again: whatever changed since the dry run stops it"
     ["another address", set("email = 'new@example.invalid'")],
     ["banned", set("role = 'banned'")],
     ["banned by field", set("fields = JSON_SET(fields, '$.isBanned', true)")],
-    ["another Rails account", set("fields = JSON_SET(fields, '$.legacyRailsUserId', '9')")],
-    ["gone", () => db.query("DELETE FROM egghead_User")],
+    ["another Rails account", set("fields = JSON_SET(fields, '$.legacyRailsUserId', 'rails-9')")],
+    ["gone", () => db.query("DELETE FROM egghead_User WHERE id = 'member-1'")],
     ["linked to another GitHub", () => link(109, "member-1")],
     ["the GitHub is taken", () => link(101, "member-other")],
   ];
-  await mapInOrder(changes, async ([name, change]) => {
+  const again = async () => {
     rails = [];
     await mapInOrder(["Account", "User", "ErasureSuppression"], (table) =>
       db.query(`DELETE FROM egghead_${table}`),
     );
     await member(1);
     onRails(1, 101);
+  };
+  await mapInOrder(changes, async ([name, change]) => {
+    await again();
     const planned = await plan();
     await change();
     const before = await links();
     assert.deepEqual((await planned.apply()).result, tally(0, 0, 0, 1), name);
     assert.deepEqual(await links(), before, name);
+
+    // The same for a move: member 7 keeps the link that member 1 can't have now.
+    if (name === "the GitHub is taken") return;
+    await again();
+    await link(101, await member(7));
+    onRails(7, 101);
+    const moving = await plan({ github: 101, to: "member-1" });
+    assert.equal(moving.dry["move"], 1, name);
+    await change();
+    const held = await links();
+    assert.equal(held["101"], "7");
+    assert.deepEqual((await moving.apply()).result, tally(0, 0, 0, 1), `move: ${name}`);
+    assert.deepEqual(await links(), held, `move: ${name}`);
   });
 });
 
+void test("a move is off if its link got a token, or its old member lost it", async () => {
+  await shared({}, { pro: true });
+  const planned = await plan({ github: 100, to: "member-2" });
+  await db.query("UPDATE egghead_Account SET id_token = 'x'");
+  assert.deepEqual((await planned.apply()).result, tally(0, 0, 0, 1));
+  assert.deepEqual(await links(), { 100: "1" });
+  await db.query("DELETE FROM egghead_Account");
+  assert.deepEqual((await planned.apply()).result, tally(0, 0, 0, 1));
+  assert.deepEqual(await links(), {});
+});
+
+void test("a move that fails halfway leaves the link where it was", async () => {
+  await shared({}, { pro: true });
+  const planned = await plan({ github: 100, to: "member-2" });
+  const lost = new Error("synthetic outage");
+  await assert.rejects(planned.apply(connected(failsOn(INSERT, 1, lost))));
+  assert.deepEqual(await links(), { 100: "1" });
+  assert.deepEqual((await planned.apply()).result, tally(0, 0, 0, 0, 1));
+  assert.deepEqual(await links(), { 100: "2" });
+});
+
 void test("a removal is checked again too", async () => {
-  const cases: [string, boolean, () => Promise<unknown>, object][] = [
+  const cases: [string, boolean, () => Promise<unknown>, ReturnType<typeof tally>][] = [
     [
       "has a token now",
       false,
@@ -666,6 +890,27 @@ void test("a removal is checked again too", async () => {
       tally(0, 0, 0, 1),
     ],
     ["member gone", false, () => db.query("DELETE FROM egghead_User"), tally(0, 0, 0, 1)],
+    [
+      "another Rails account",
+      false,
+      () =>
+        db.query(
+          "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', 'rails-9')",
+        ),
+      tally(0, 0, 0, 1),
+    ],
+    [
+      "another address",
+      false,
+      () => db.query("UPDATE egghead_User SET email = 'new@example.invalid'"),
+      tally(0, 0, 0, 1),
+    ],
+    [
+      "another address, but still disconnected",
+      true,
+      () => db.query("UPDATE egghead_User SET email = 'new@example.invalid'"),
+      tally(1, 0),
+    ],
   ];
   await mapInOrder(cases, async ([name, noted, change, expected]) => {
     rails = [];
@@ -675,7 +920,7 @@ void test("a removal is checked again too", async () => {
     const planned = await plan();
     assert.equal(planned.dry["remove"], 1, name);
     await change();
-    const before = await links();
+    const before = expected.removed ? {} : await links();
     assert.deepEqual((await planned.apply()).result, expected, name);
     assert.deepEqual(await links(), before, name);
   });
@@ -694,29 +939,84 @@ async function untilBlocked(id: number, deadline = Date.now() + 10_000): Promise
   return untilBlocked(id, deadline);
 }
 
+/** Applies while this member's own Disconnect is open, then lets it finish. */
+async function duringDisconnect<T>(userId: string, apply: (connect: Connect) => Promise<T>) {
+  const browser = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+  try {
+    await browser.beginTransaction();
+    await browser.execute(AUTH_QUERY_FINGERPRINTS.noteGithubDisconnected, ["later", userId]);
+    const started = new EventEmitter();
+    const thread = once(started, "thread");
+    const applying = Promise.allSettled([
+      apply(
+        connected((connection) => {
+          started.emit("thread", connection.threadId);
+        }),
+      ),
+    ]);
+    const [id] = z.tuple([z.number()]).parse(await thread);
+    await untilBlocked(id);
+    await browser.commit();
+    const [settled] = await applying;
+    if (settled.status === "rejected") throw settled.reason;
+    return settled.value;
+  } finally {
+    await browser.end();
+  }
+}
+
 void test("a Disconnect under way is waited for, and it wins", async () => {
   await member(1);
   onRails(1, 101);
+  const copy = await plan();
+  const { result } = await duringDisconnect("member-1", copy.apply);
+  assert.deepEqual(result, tally(0, 0, 0, 1));
+  assert.deepEqual(await links(), {});
+});
+
+void test("so is one by the member a link would move to, and the other keeps it", async () => {
+  await shared({}, { pro: true });
+  const moving = await plan({ github: 100, to: "member-2" });
+  const { result } = await duringDisconnect("member-2", moving.apply);
+  assert.deepEqual(result, tally(0, 0, 0, 1));
+  assert.deepEqual(await links(), { 100: "1" });
+});
+
+void test("a newer Disconnect under way isn't cleared by an older request", async () => {
+  await member(1, { fields: NOTED });
+  const cleared = await clear();
+  await refuses(duringDisconnect("member-1", cleared.apply), "CHANGED_SINCE");
+  assert.match(JSON.stringify(await fields()), /later/);
+});
+
+void test("an erasure that begins during a copy waits for it, whatever the server's default", async () => {
+  await member(1);
+  onRails(1, 101);
   const planned = await plan();
-  const member1 = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+  const erasure = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+  await erasure.query("SET SESSION innodb_lock_wait_timeout = 1");
+  let blocked: unknown;
   try {
-    await member1.beginTransaction();
-    await member1.execute(AUTH_QUERY_FINGERPRINTS.noteGithubDisconnected, ["now", "member-1"]);
-    const started = new EventEmitter();
-    const thread = once(started, "thread");
-    const applying = planned.apply(
-      connected((connection) => {
-        started.emit("thread", connection.threadId);
-      }),
-    );
-    const [id] = z.tuple([z.number()]).parse(await thread);
-    await untilBlocked(id);
-    await member1.commit();
-    assert.deepEqual((await applying).result, tally(0, 0, 0, 1));
-    assert.deepEqual(await links(), {});
+    const hook: Hook = async (connection) => {
+      await connection.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      const query = connection.query.bind(connection);
+      Object.assign(connection, {
+        query: async (sql: string, values?: unknown[]) => {
+          if (sql.startsWith(INSERT))
+            blocked = await erasure
+              .query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'x')", [
+                await suppressionHmac(mail(1), KEY),
+              ])
+              .catch((error: unknown) => z.object({ errno: z.number() }).parse(error).errno);
+          return query(sql, values);
+        },
+      });
+    };
+    assert.deepEqual((await planned.apply(connected(hook))).result, tally(0, 1));
   } finally {
-    await member1.end();
+    await erasure.end();
   }
+  assert.equal(blocked, 1205, "the erasure had to wait");
 });
 
 /** Fails the nth statement that starts this way, before MySQL sees it. */
@@ -745,14 +1045,41 @@ void test("a run that stops partway is finished by running it again", async () =
   assert.deepEqual(await links(), { 101: "1", 102: "2", 103: "3" });
 });
 
+void test("a run can stop between a removal and its copy, and the receipt says how far it got", async () => {
+  await link(101, await member(1));
+  onRails(1, 110);
+  const planned = await plan();
+  const { argv, receipt } = await applyArgs(planned);
+  const lost = new Error("synthetic outage quoting member-1@example.invalid");
+  assert.equal(await printGithubLinks([...argv, ...where], connected(failsOn(INSERT, 1, lost))), 1);
+  assert.ok(printed.some((line) => line.includes("UNEXPECTED_FAILURE")));
+  assert.deepEqual(await links(), {});
+  assert.deepEqual(what(await readReceipt(receipt)), [["remove", "done"]]);
+  const again = await planned.apply();
+  assert.deepEqual(again.result, tally(0, 1, 1));
+  assert.deepEqual(what(again.receipt), [
+    ["remove", "already"],
+    ["add", "done"],
+  ]);
+  assert.deepEqual(await links(), { 110: "1" });
+});
+
 void test("a deadlock skips that member, says so, and the next run does it", async () => {
   await mapInOrder([1, 2], (n) => member(n));
   for (const n of [1, 2]) onRails(n, 100 + n);
   const planned = await plan();
   const deadlock = Object.assign(new Error("Deadlock found"), { errno: 1213 });
-  const { argv } = await applyArgs(planned);
+  const { argv, receipt } = await applyArgs(planned);
   const code = await printGithubLinks([...argv, ...where], connected(failsOn(INSERT, 1, deadlock)));
+  assert.deepEqual(
+    (await readReceipt(receipt)).slice(1).map((line) => [line["userId"], line["outcome"]]),
+    [
+      ["member-1", "skipped"],
+      ["member-2", "done"],
+    ],
+  );
   assert.equal(code, 1, "something is still undone");
+  assert.match(printed.join(), /"skipped":1/);
   assert.deepEqual(await links(), { 102: "2" });
   assert.deepEqual((await planned.apply()).result, tally(0, 1, 1));
 });
@@ -760,11 +1087,11 @@ void test("a deadlock skips that member, says so, and the next run does it", asy
 void test("every link and every member is read, past one page and one chunk", async () => {
   const many = Array.from({ length: 1201 }, (_, n) => n + 1);
   await db.query("INSERT INTO egghead_User (id, email, fields) VALUES ?", [
-    many.map((n) => [`member-${n}`, mail(n), JSON.stringify({ legacyRailsUserId: String(n) })]),
+    many.map((n) => [`member-${n}`, mail(n), JSON.stringify({ legacyRailsUserId: `rails-${n}` })]),
   ]);
   await db.query(
     "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES ?",
-    [many.slice(1).map((n) => [`member-${n}`, "oauth", "github", String(9000 + n)])],
+    [many.slice(1).map((n) => [`member-${n}`, "oauth", "github", `github-${9000 + n}`])],
   );
   for (const n of many) onRails(n, 9000 + n);
   assert.deepEqual((await plan()).counts, { "keep.matches": 1200, "add.missing": 1 });
@@ -776,13 +1103,15 @@ void test("an export that was cut short, is old, or says nothing changes nothing
   await link(101, await member(1));
   onRails(1, 101);
   onRails(2, 102);
-  const attempt = async (text: string) =>
-    draft(["--rails", await privateFile("rails.jsonl", text)]);
+  const attempt = async (text: string) => draft(await railsFile(text));
   const whole = exported();
   const [first, second, end] = whole.trim().split("\n");
   await refuses(attempt(`${first}\n${second}\n`), "RAILS_EXPORT_INCOMPLETE");
   await refuses(attempt(`${first}\n${end}\n`), "RAILS_EXPORT_INCOMPLETE");
   await refuses(attempt(`${first}\n${first}\n${end}\n`), "RAILS_EXPORT_INCOMPLETE");
+  // One account with two GitHub accounts.
+  const other = must(first).replace("github-101", "github-109");
+  await refuses(attempt(`${first}\n${other}\n${end}\n`), "RAILS_EXPORT_INCOMPLETE");
   await refuses(attempt(""), "RAILS_EXPORT_INCOMPLETE");
   await refuses(attempt(whole.replace('"rows"', '"lines"')), "RAILS_EXPORT_INCOMPLETE");
   await refuses(attempt("not json\n"), "INPUT_INVALID");
@@ -816,6 +1145,10 @@ void test("an apply needs the plan that was read, a second person and a new rece
   await nothing((await applyArgs(planned, "the  MAKER ")).argv, "SECOND_PERSON_REQUIRED");
   await nothing((await applyArgs(planned, " ")).argv, "INPUT_INVALID");
   await nothing(argv.slice(0, -2), "INPUT_INVALID");
+  const without = argv.filter((value) => !["--approval-message", "message-1"].includes(value));
+  await nothing(without, "INPUT_INVALID");
+  await nothing([...without, "--approval-message", "said yes"], "INPUT_INVALID");
+  await nothing([...argv, "--site", SITE], "INPUT_INVALID");
   await nothing([...argv, "--made-by", "Someone"], "INPUT_INVALID");
   await nothing(argv, "WRONG_DATABASE", connected(undefined, "e".repeat(64)));
   await writeFile(receipt, "an earlier run\n", { mode: 0o600 });
@@ -830,26 +1163,120 @@ void test("an apply needs the plan that was read, a second person and a new rece
   await nothing((await applyArgs(planned)).argv, "INPUT_INVALID");
 });
 
-void test("a plan is as old as the Rails export it came from", async () => {
+void test("a plan is as old as what it was made from", async (t) => {
   await member(1);
   onRails(1, 101);
-  const takenAt = new Date(Date.now() - MAX_AGE_MS + 1500).toISOString();
-  const planned = await draft(["--rails", await privateFile("rails.jsonl", exported(takenAt))]);
-  await delay(1600);
+  await member(2, { fields: NOTED });
+  const now = Date.now();
+  const minute = 60_000;
+  const planned = await draft(
+    await railsFile(exported(new Date(now - MAX_AGE_MS + 10 * minute).toISOString())),
+  );
+  const cleared = await clear("member-2");
+  t.mock.timers.enable({ apis: ["Date"], now: now + 11 * minute });
   await refuses(planned.apply(), "PLAN_EXPIRED");
+  t.mock.timers.setTime(now + 9 * minute);
+  assert.deepEqual((await planned.apply()).result, tally(0, 1));
+  t.mock.timers.setTime(now + MAX_AGE_MS + 10 * minute);
+  await refuses(cleared.apply(), "PLAN_EXPIRED");
+  assert.match(JSON.stringify(await fields("member-2")), /githubDisconnectedAt/);
+});
+
+void test("once GitHub sign-in is on, links can't be planned or changed, but a note can be cleared", async () => {
+  await member(1, { fields: NOTED });
+  await member(2);
+  onRails(2, 102);
+  const planned = await plan();
+  githubOn = true;
+  await refuses(plan(), "GITHUB_SIGN_IN_ON");
+  await refuses(planned.apply(), "GITHUB_SIGN_IN_ON");
   assert.deepEqual(await links(), {});
+  assert.deepEqual((await (await clear()).apply()).result, { mode: "apply", clearNote: "done" });
+});
+
+void test("whether GitHub sign-in is on comes from the site, and no clear answer stops the run", async () => {
+  let answer: [status: number, body: string] = [200, ""];
+  const site = createServer((request, response) => {
+    const known = request.url === "/api/auth/providers";
+    response.writeHead(known ? answer[0] : 404, { location: "/elsewhere" }).end(answer[1]);
+  }).listen(0, "127.0.0.1");
+  await once(site, "listening");
+  const { port } = z.object({ port: z.number() }).parse(site.address());
+  const origin = `http://127.0.0.1:${port}`;
+  const email = { postmark: { id: "postmark" } };
+  try {
+    answer = [200, JSON.stringify(email)];
+    assert.equal(await readGithubIsOn(origin), false);
+    answer = [200, JSON.stringify({ ...email, github: { id: "github" } })];
+    assert.equal(await readGithubIsOn(origin), true);
+    await mapInOrder(
+      [
+        [404, JSON.stringify(email)],
+        [302, ""],
+        [200, "<html>"],
+        [200, "{}"],
+        [200, "null"],
+        [200, '{"message":"no"}'],
+      ] satisfies [number, string][],
+      async (unclear) => {
+        answer = unclear;
+        await refuses(readGithubIsOn(origin), "SITE_UNREADABLE");
+      },
+    );
+  } finally {
+    site.close();
+  }
+  await refuses(readGithubIsOn(origin), "SITE_UNREADABLE");
+});
+
+void test("a dry run needs only a login that can read, and says which it is", async () => {
+  await member(1);
+  onRails(1, 101);
+  await member(2, { fields: NOTED });
+  const reader = `reader_${process.pid}`;
+  await admin.query(`CREATE USER '${reader}'@'%' IDENTIFIED BY 'synthetic'`);
+  try {
+    await admin.query(`GRANT SELECT ON \`${schema}\`.* TO '${reader}'@'%'`);
+    const url = new URL(schemaUrl.href);
+    url.username = reader;
+    url.password = "synthetic";
+    const readOnly = connected(undefined, undefined, url);
+    const planned = await draft(await railsFile(), readOnly);
+    assert.equal(planned.dry["add"], 1);
+    await clear("member-2", readOnly);
+    const options = { database: schema, branch: "local" };
+    assert.deepEqual(asked, [
+      { ...options, apply: false },
+      { ...options, apply: false },
+    ]);
+    await assert.rejects(planned.apply(readOnly), /denied/);
+    assert.deepEqual(asked[2], { ...options, apply: true });
+    assert.deepEqual(await links(), {});
+  } finally {
+    await admin.query(`DROP USER '${reader}'@'%'`);
+  }
 });
 
 const never: Connect = async () => assert.fail("It connected");
 void test("the wrong files or flags are refused before anything is read", async () => {
   onRails(1, 101);
   const file1 = await privateFile("rails.jsonl", exported());
-  const tail = ["--made-by", "The Maker", "--plan", join(await dir(), "plan.json")];
+  const request = await privateFile(
+    "r.json",
+    JSON.stringify({ version: 1, userId: "member-1", supportReference: "case-9" }),
+  );
+  const people = ["--made-by", "The Maker", "--plan", join(await dir(), "plan.json")];
+  const tail = [...people, "--site", SITE];
   const attempts = [
     ["--rails", file1, ...tail.slice(2)],
+    ["--rails", file1, ...people],
+    ["--rails", file1, ...people, "--site", `${SITE}/login`],
+    ["--rails", file1, ...people, "--site", "http://web.example.invalid"],
+    ["--rails", file1, ...people, "--site", "web.example.invalid"],
     ["--rails", file1, "--clear-note", file1, ...tail],
     [...tail],
-    ["--decisions", file1, "--clear-note", file1, ...tail],
+    ["--decisions", file1, "--clear-note", file1, ...people],
+    ["--clear-note", request, ...tail],
     ["--rails", file1, "--decisions", file1, ...tail],
     ["--rails", join(root, "missing.jsonl"), ...tail],
     ["--rails", file1, "--approved-by", "An Approver", ...tail],
@@ -868,14 +1295,17 @@ void test("what it prints is counts and codes, for a refusal and a crash too", a
   await member(1);
   onRails(1, 101);
   const file1 = await privateFile("rails.jsonl", exported());
-  const argv = ["--rails", file1, "--made-by", "The Maker", ...where, "--plan"];
+  const argv = ["--rails", file1, "--site", SITE, "--made-by", "The Maker", ...where, "--plan"];
   const crash = new Error("synthetic outage quoting member-1@example.invalid");
   assert.equal(await printGithubLinks([...argv, join(await dir(), "p")], connected()), 0);
   assert.equal(await printGithubLinks([...argv, "relative"], connected()), 1);
   const broken = connected(failsOn("SELECT", 1, crash));
   assert.equal(await printGithubLinks([...argv, join(await dir(), "p")], broken), 1);
   assert.ok(printed.some((line) => line.includes("UNEXPECTED_FAILURE")));
-  printed.forEach(namesNobody);
+  const { argv: applying, receipt } = await applyArgs(await plan());
+  assert.equal(await printGithubLinks([...applying, ...where], connected()), 0);
+  assert.match(printed.at(-1) ?? "", /"added":1/);
+  assert.equal((await stat(receipt)).mode & 0o777, 0o600, "the receipt is private");
 });
 
 void test("the operator's login: right database, right key, and a second yes to write", async () => {
@@ -911,11 +1341,17 @@ void test("the operator's login: right database, right key, and a second yes to 
 
 // --- Clearing one member's note ----------------------------------------------
 
-const clear = async (userId = "member-1") =>
-  draft([
-    "--clear-note",
-    await privateFile("r.json", JSON.stringify({ version: 1, userId, supportReference: "case-9" })),
-  ]);
+const clear = async (userId = "member-1", connect = connected()) =>
+  draft(
+    [
+      "--clear-note",
+      await privateFile(
+        "r.json",
+        JSON.stringify({ version: 1, userId, supportReference: "case-9" }),
+      ),
+    ],
+    connect,
+  );
 const fields = async (userId = "member-1") =>
   (await readRows("SELECT fields FROM egghead_User WHERE id = ?", [userId]))[0]?.["fields"];
 
@@ -925,11 +1361,15 @@ void test("clearing a note takes out that one key, for that one member", async (
   await signIn("member-1");
   const cleared = await clear();
   assert.deepEqual(cleared.dry, { mode: "dry-run", planSha256: cleared.sha, clearNote: 1 });
-  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "1", ...NOTED });
+  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "rails-1", ...NOTED });
   const { result, receipt } = await cleared.apply();
   assert.deepEqual(result, { mode: "apply", clearNote: "done" });
-  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "1" });
-  assert.deepEqual(await fields("member-2"), { kept: "yes", legacyRailsUserId: "2", ...NOTED });
+  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "rails-1" });
+  assert.deepEqual(await fields("member-2"), {
+    kept: "yes",
+    legacyRailsUserId: "rails-2",
+    ...NOTED,
+  });
   assert.equal((await readRows("SELECT 1 FROM egghead_Session")).length, 1);
   assert.deepEqual(await links(), {}, "it gives back no link");
   const { at, ...line } = receipt[1] ?? {};
@@ -951,7 +1391,7 @@ void test("clearing a note takes out that one key, for that one member", async (
 void test("any value counts as a note, even null", async () => {
   await member(1, { fields: { githubDisconnectedAt: null } });
   assert.deepEqual((await (await clear()).apply()).result, { mode: "apply", clearNote: "done" });
-  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "1" });
+  assert.deepEqual(await fields(), { kept: "yes", legacyRailsUserId: "rails-1" });
 });
 
 void test("a note can't be cleared by its maker, after a newer Disconnect, or for the erased", async () => {
@@ -966,6 +1406,17 @@ void test("a note can't be cleared by its maker, after a newer Disconnect, or fo
   await suppress(mail(1));
   await refuses(again.apply(), "ADDRESS_SUPPRESSED");
   await refuses(clear(), "ADDRESS_SUPPRESSED");
+  await db.query("DELETE FROM egghead_ErasureSuppression");
+  const set = (sql: string) => db.query(`UPDATE egghead_User SET ${sql} WHERE id = 'member-1'`);
+  await set("fields = JSON_SET(fields, '$.isBanned', true)");
+  await refuses(again.apply(), "ACCOUNT_BANNED");
+  await refuses(clear(), "ACCOUNT_BANNED");
+  await set("email = 'erased@users.invalid'");
+  await refuses(again.apply(), "ACCOUNT_ERASED");
+  await db.query("DELETE FROM egghead_User");
+  await refuses(again.apply(), "ACCOUNT_NOT_FOUND");
+  await writeFile(again.path, (await readFile(again.path, "utf8")).replace("member-1", "member-2"));
+  await refuses(again.apply(), "PLAN_MISMATCH");
   await refuses(clear("member-9"), "ACCOUNT_NOT_FOUND");
   await member(2);
   await refuses(clear("member-2"), "NO_NOTE");

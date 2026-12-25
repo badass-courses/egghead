@@ -40,7 +40,7 @@ const SETUP = `
 DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE;
 CREATE SCHEMA ${SCHEMA};
 CREATE TABLE users (
-  id serial PRIMARY KEY, provider text, uid text, email text NOT NULL,
+  id serial PRIMARY KEY, provider text, uid text, email text,
   current_sign_in_at timestamp, last_sign_in_at timestamp, is_banned boolean
 );
 CREATE TABLE roles (id serial PRIMARY KEY, name text);
@@ -54,14 +54,22 @@ INSERT INTO users VALUES
   (5, NULL, NULL, 'member-5@example.invalid', now(), now(), false),
   (6, 'github', NULL, 'member-6@example.invalid', now(), now(), false),
   (7, 'github', '', 'member-7@example.invalid', now(), now(), false),
-  (8, 'other', '108', 'member-8@example.invalid', now(), now(), false);
+  (8, 'other', '108', 'member-8@example.invalid', now(), now(), false),
+  -- Every space Ruby strips, around an address that begins and ends with a v.
+  (11, 'github', '111', E' \\t\\n\\x0B\\f\\rvera@example.dev \\t\\n\\x0B\\f\\r', NULL, NULL, false),
+  (12, 'github', '112', NULL, NULL, NULL, false);
 INSERT INTO users_roles VALUES (10, 1), (10, 3), (10, 2), (2, 2), (5, 1);
 `;
 
-const row = (id: string, github: string, facts: [boolean, boolean, boolean]) => ({
+const row = (
+  id: string,
+  github: string,
+  facts: [boolean, boolean, boolean],
+  email: string | null = `member-${id}@example.invalid`,
+) => ({
   id,
   github,
-  emailSha256: emailSha256(`member-${id}@example.invalid`),
+  emailSha256: email === null ? null : emailSha256(email),
   pro: facts[0],
   recent: facts[1],
   banned: facts[2],
@@ -84,6 +92,8 @@ await test(
       row("3", "103", [false, true, true]),
       row("4", "104", [false, false, false]),
       row("10", "100", [true, true, false]),
+      row("11", "111", [false, false, false], "vera@example.dev"),
+      row("12", "112", [false, false, false], null),
     ]);
   },
 );

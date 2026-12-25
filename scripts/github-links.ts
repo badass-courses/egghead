@@ -31,30 +31,35 @@ import {
   GithubLinksRefused,
   isFresh,
   isSecondPerson,
+  messageSchema,
   parsePlanText,
   parseRailsExport,
   personSchema,
   planLinks,
   planText,
   refuseLinks,
+  siteSchema,
   type Addition,
   type ClearPlan,
   type Link,
   type LinksPlan,
   type Member,
+  type Move,
   type RailsRow,
   type Removal,
 } from "./github-links-model";
 
 const HELP =
-  "usage: github:links (--rails <file> [--decisions <file>] | --clear-note <file>) --made-by <name> --plan <file> --database <name> --branch <name>\n" +
-  "       github:links --apply --plan <file> --expect-plan <sha256> --approved-by <name> --receipt <file> --database <name> --branch <name>";
+  "usage: github:links (--rails <file> --site <origin> [--decisions <file>] | --clear-note <file>) --made-by <name> --plan <file> --database <name> --branch <name>\n" +
+  "       github:links --apply --plan <file> --expect-plan <sha256> --approved-by <name> --approval-message <id> --receipt <file> --database <name> --branch <name>";
 
 export type LinksDeps = {
   readonly db: Connection;
   /** The database this run is connected to, keyed; never its credentials. */
   readonly target: string;
   readonly hash: (email: string) => Promise<string>;
+  /** Whether the new site offers GitHub sign-in now. */
+  readonly githubIsOn: (site: string) => Promise<boolean>;
 };
 
 // --- Reading ----------------------------------------------------------------
@@ -164,6 +169,7 @@ async function readUse(db: Connection, rails: readonly RailsRow[], rows: readonl
     " AND deletedAt IS NULL AND (expiresAt IS NULL OR expiresAt > CURRENT_TIMESTAMP(3)) AND entitlementType IN ('egghead_all_access_subscription', 'egghead_lifetime_access', 'egghead_staff_special_access', 'egghead_membership_access')",
   );
   return {
+    read: new Set(userIds),
     signedIn: new Set(sessions.map((row) => row.userId)),
     pro: new Set(pro.map((row) => row.userId)),
   };
@@ -172,7 +178,7 @@ async function readUse(db: Connection, rails: readonly RailsRow[], rows: readonl
 async function describeMembers(
   deps: LinksDeps,
   rows: readonly MemberRow[],
-  use: { signedIn: ReadonlySet<string>; pro: ReadonlySet<string> },
+  use: Awaited<ReturnType<typeof readUse>>,
 ): Promise<Member[]> {
   const hashes = new Map(
     await mapInOrder(rows, async (row) => [row.id, await deps.hash(row.email)] as const),
@@ -195,8 +201,8 @@ async function describeMembers(
     suppressed: suppressed.has(hashes.get(row.id) ?? ""),
     banned: row.banned,
     disconnected: row.note !== null,
-    signedIn: use.signedIn.has(row.id),
-    pro: use.pro.has(row.id),
+    signedIn: use.read.has(row.id) ? use.signedIn.has(row.id) : null,
+    pro: use.read.has(row.id) ? use.pro.has(row.id) : null,
   }));
 }
 
@@ -205,7 +211,11 @@ type Draft = { readonly madeBy: string; readonly now: number };
 /** Read both sides and work out the changes. Writes nothing. */
 export async function planGithubLinks(
   deps: LinksDeps,
-  input: Draft & { readonly railsText: string; readonly decisions: unknown },
+  input: Draft & {
+    readonly railsText: string;
+    readonly decisions: unknown;
+    readonly site: string;
+  },
 ): Promise<LinksPlan> {
   const rails = parseRailsExport(input.railsText);
   if (!isFresh(rails.takenAt, input.now)) return refuseLinks("RAILS_EXPORT_EXPIRED");
@@ -220,6 +230,7 @@ export async function planGithubLinks(
     madeBy: input.madeBy,
     railsTakenAt: rails.takenAt,
     railsSha256: bridgeHash(input.railsText),
+    site: input.site,
     ...planLinks({ rails: rails.rows, members, links, decisions }),
   };
 }
@@ -258,7 +269,8 @@ const lockLinks = (db: Connection, column: "providerAccountId" | "userId", value
     `SELECT providerAccountId AS github, userId, ${TOKEN} AS token FROM egghead_Account WHERE provider = 'github' AND ${column} = ? FOR UPDATE`,
     [value],
   );
-/** Locked, an erasure that begins now waits until this is finished. */
+/** Locked, an erasure that begins now waits until this is finished. With no row
+ * to lock yet, that takes REPEATABLE READ, which every apply sets. */
 async function isSuppressed(deps: LinksDeps, email: string, lock: "" | " FOR SHARE") {
   const rows = await select(
     deps.db,
@@ -271,6 +283,40 @@ async function isSuppressed(deps: LinksDeps, email: string, lock: "" | " FOR SHA
 
 type Outcome = "done" | "already" | "skipped";
 
+async function deleteLink(db: Connection, github: string, userId: string) {
+  const [result] = await db.query(
+    "DELETE FROM egghead_Account WHERE provider = 'github' AND providerAccountId = ? AND userId = ?",
+    [github, userId],
+  );
+  if (written.parse(result).affectedRows !== 1) throw new Error("GitHub link not removed");
+}
+/** The same row the import writes. */
+async function insertLink(db: Connection, github: string, userId: string) {
+  const [result] = await db.query(
+    "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES (?, 'oauth', 'github', ?)",
+    [userId, github],
+  );
+  if (written.parse(result).affectedRows !== 1) throw new Error("GitHub link not added");
+}
+const isAsPlanned = (row: MemberRow, change: Removal | Move | Addition) =>
+  row.railsId === change.railsId && emailSha256(row.email) === change.emailSha256;
+/** Whether the member can still have this link. Their row must be locked. */
+async function canStillHave(
+  deps: LinksDeps,
+  row: MemberRow | undefined,
+  change: Move | Addition,
+): Promise<boolean> {
+  return (
+    row !== undefined &&
+    isAsPlanned(row, change) &&
+    row.note === null &&
+    !row.banned &&
+    !isErasureSentinelUser(row) &&
+    (await lockLinks(deps.db, "userId", row.id)).length === 0 &&
+    !(await isSuppressed(deps, row.email, " FOR SHARE"))
+  );
+}
+
 /** Only the row that was planned: this GitHub account, on this member, with no
  * token. A member who isn't as they were keeps what they have. */
 async function removeLink({ db }: LinksDeps, change: Removal): Promise<Outcome> {
@@ -279,41 +325,41 @@ async function removeLink({ db }: LinksDeps, change: Removal): Promise<Outcome> 
     const [link] = await lockLinks(db, "providerAccountId", change.github);
     if (link?.userId !== change.userId) return "already";
     if (!member || link.token) return "skipped";
-    // Support cleared the note since, so the link may be right again.
-    if (change.why === "disconnected" && member.note === null) return "skipped";
-    const [result] = await db.query(
-      "DELETE FROM egghead_Account WHERE provider = 'github' AND providerAccountId = ? AND userId = ?",
-      [change.github, change.userId],
-    );
-    if (written.parse(result).affectedRows !== 1) throw new Error("GitHub link not removed");
+    // A Disconnect is only about their note. Support may have cleared it since.
+    const stands =
+      change.why === "disconnected" ? member.note !== null : isAsPlanned(member, change);
+    if (!stands) return "skipped";
+    await deleteLink(db, change.github, change.userId);
     return "done";
   });
 }
 
-/** The same row the import writes. */
+/** From one member to the other, or not at all. */
+async function moveLink(deps: LinksDeps, change: Move): Promise<Outcome> {
+  const { db } = deps;
+  return inTransaction(db, async () => {
+    const members = await mapInOrder([change.from, change.userId].toSorted(), (userId) =>
+      readMember(db, userId, " FOR UPDATE"),
+    );
+    const [link] = await lockLinks(db, "providerAccountId", change.github);
+    if (link?.userId === change.userId) return "already";
+    if (link?.userId !== change.from || link.token) return "skipped";
+    const to = members.find((row) => row?.id === change.userId);
+    if (!(await canStillHave(deps, to, change))) return "skipped";
+    await deleteLink(db, change.github, change.from);
+    await insertLink(db, change.github, change.userId);
+    return "done";
+  });
+}
+
 async function addLink(deps: LinksDeps, change: Addition): Promise<Outcome> {
   const { db } = deps;
   return inTransaction(db, async () => {
     const row = await readMember(db, change.userId, " FOR UPDATE");
     const held = await lockLinks(db, "providerAccountId", change.github);
     if (held.length > 0) return held[0]?.userId === change.userId ? "already" : "skipped";
-    const own = await lockLinks(db, "userId", change.userId);
-    if (
-      !row ||
-      row.railsId !== change.railsId ||
-      row.note !== null ||
-      row.banned ||
-      isErasureSentinelUser(row) ||
-      emailSha256(row.email) !== change.emailSha256 ||
-      own.length > 0 ||
-      (await isSuppressed(deps, row.email, " FOR SHARE"))
-    )
-      return "skipped";
-    const [result] = await db.query(
-      "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES (?, 'oauth', 'github', ?)",
-      [change.userId, change.github],
-    );
-    if (written.parse(result).affectedRows !== 1) throw new Error("GitHub link not added");
+    if (!(await canStillHave(deps, row, change))) return "skipped";
+    await insertLink(db, change.github, change.userId);
     return "done";
   });
 }
@@ -324,31 +370,32 @@ type Journal = Awaited<ReturnType<typeof openPaidJournal>>;
 const isBusy = (error: unknown) => [1062, 1205, 1213].includes(errno(error) ?? 0);
 
 async function applyLinks(deps: LinksDeps, plan: LinksPlan, journal: Journal) {
-  const tally = { removed: 0, added: 0, already: 0, skipped: 0 };
+  const tally = { removed: 0, moved: 0, added: 0, already: 0, skipped: 0 };
   const one = async (
-    action: "remove" | "add",
-    change: Removal | Addition,
+    done: "removed" | "moved" | "added",
+    change: Removal | Move | Addition,
     work: Promise<Outcome>,
   ) => {
     const outcome = await work.catch((error: unknown) => {
       if (isBusy(error)) return "skipped" as const;
       throw error;
     });
-    if (outcome === "done") tally[action === "remove" ? "removed" : "added"] += 1;
-    else tally[outcome] += 1;
+    tally[outcome === "done" ? done : outcome] += 1;
     await journal.append({
       at: new Date(Date.now()).toISOString(),
-      action,
+      action: { removed: "remove", moved: "move", added: "add" }[done],
       outcome,
       userId: change.userId,
       github: change.github,
-      why: change.why,
-      supportReference: change.supportReference,
+      why: "why" in change ? change.why : "decided",
+      supportReference: "supportReference" in change ? change.supportReference : null,
+      ...("from" in change ? { from: change.from } : {}),
     });
   };
   // First, so a GitHub account that moves is free, and nobody has two.
-  await mapInOrder(plan.removals, (change) => one("remove", change, removeLink(deps, change)));
-  await mapInOrder(plan.additions, (change) => one("add", change, addLink(deps, change)));
+  await mapInOrder(plan.removals, (change) => one("removed", change, removeLink(deps, change)));
+  await mapInOrder(plan.moves, (change) => one("moved", change, moveLink(deps, change)));
+  await mapInOrder(plan.additions, (change) => one("added", change, addLink(deps, change)));
   return tally;
 }
 
@@ -414,6 +461,10 @@ const usable = async <T>(work: () => Promise<T>) => {
     return refuseLinks("INPUT_INVALID");
   }
 };
+/** Once members sign in with GitHub here, Rails is no longer right about links. */
+async function requireGithubOff(deps: LinksDeps, site: string) {
+  if (await deps.githubIsOn(site)) refuseLinks("GITHUB_SIGN_IN_ON");
+}
 const loadJson = async (path: string): Promise<unknown> => JSON.parse(await readPaidPrivate(path));
 
 export type Connect = (options: {
@@ -435,6 +486,8 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
       apply: { type: "boolean", default: false },
       "expect-plan": { type: "string" },
       "approved-by": { type: "string" },
+      "approval-message": { type: "string" },
+      site: { type: "string" },
       receipt: { type: "string" },
       database: { type: "string" },
       branch: { type: "string" },
@@ -442,14 +495,27 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
   });
   const planPath = required(values.plan);
   const where = { database: required(values.database), branch: required(values.branch) };
-  const drafting = [values.rails, values["clear-note"], values["made-by"], values.decisions];
-  const applying = [values["expect-plan"], values["approved-by"], values.receipt];
+  const drafting = [
+    values.rails,
+    values["clear-note"],
+    values["made-by"],
+    values.decisions,
+    values.site,
+  ];
+  const applying = [
+    values["expect-plan"],
+    values["approved-by"],
+    values["approval-message"],
+    values.receipt,
+  ];
   if ((values.apply ? drafting : applying).some((value) => value !== undefined))
     refuseLinks("INPUT_INVALID");
 
   if (!values.apply) {
     if (Boolean(values.rails) === Boolean(values["clear-note"])) refuseLinks("INPUT_INVALID");
-    if (values.decisions && !values.rails) refuseLinks("INPUT_INVALID");
+    if ((values.decisions || values.site) && !values.rails) refuseLinks("INPUT_INVALID");
+    const site = values.rails ? siteSchema.safeParse(values.site).data : "";
+    if (site === undefined) return refuseLinks("INPUT_INVALID");
     const madeBy = personSchema.safeParse(values["made-by"]).data ?? refuseLinks("INPUT_INVALID");
     const draft = { madeBy, now: Date.now() };
     const request = values["clear-note"];
@@ -463,9 +529,10 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
     if (values.rails) await usable(async () => parseRailsExport(files.railsText));
     const deps = await connect({ ...where, apply: false });
     try {
+      if (!files.request) await requireGithubOff(deps, site);
       const plan = files.request
         ? await planClearNote(deps, { ...draft, request: files.request })
-        : await planGithubLinks(deps, { ...draft, ...files });
+        : await planGithubLinks(deps, { ...draft, ...files, site });
       await usable(() => writeBridgePrivate(planPath, planText(plan)));
       const planSha256 = bridgeHash(planText(plan));
       return plan.format === "egghead-github-links/v1"
@@ -473,6 +540,7 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
             mode: "dry-run",
             planSha256,
             remove: plan.removals.length,
+            move: plan.moves.length,
             add: plan.additions.length,
             forAPerson: plan.people.length,
             counts: plan.counts,
@@ -488,6 +556,8 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
   );
   const approvedBy =
     personSchema.safeParse(values["approved-by"]).data ?? refuseLinks("INPUT_INVALID");
+  const approvalMessage =
+    messageSchema.safeParse(values["approval-message"]).data ?? refuseLinks("INPUT_INVALID");
   if (!isSecondPerson(plan.madeBy, approvedBy)) refuseLinks("SECOND_PERSON_REQUIRED");
   // A links plan is only as fresh as the Rails export it was made from.
   const readAt = plan.format === "egghead-github-links/v1" ? plan.railsTakenAt : plan.createdAt;
@@ -496,6 +566,8 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
   const deps = await connect({ ...where, apply: true });
   try {
     if (plan.target !== deps.target) refuseLinks("WRONG_DATABASE");
+    if (plan.format === "egghead-github-links/v1") await requireGithubOff(deps, plan.site);
+    await deps.db.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     const journal = await usable(() => openPaidJournal(receiptPath));
     try {
       // On disk before anything changes: whose plan this is, and who agreed.
@@ -506,6 +578,7 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
         planFormat: plan.format,
         madeBy: plan.madeBy,
         approvedBy,
+        approvalMessage,
       });
       if (plan.format === "egghead-github-links/v1")
         return { mode: "apply", ...(await applyLinks(deps, plan, journal)) };
@@ -526,6 +599,23 @@ export async function runGithubLinks(argv: string[], connect: Connect) {
     }
   } finally {
     await deps.db.end();
+  }
+}
+
+/** The site's public list of ways to sign in. An answer that isn't that list
+ * proves nothing, so it stops the run. */
+export async function readGithubIsOn(site: string) {
+  try {
+    const response = await fetch(`${site}/api/auth/providers`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    const listed = z.record(z.string(), z.looseObject({ id: z.string() }));
+    const ways = Object.keys(listed.parse(response.ok ? await response.json() : null));
+    if (ways.length === 0) throw new Error("No way to sign in");
+    return ways.includes("github");
+  } catch {
+    return refuseLinks("SITE_UNREADABLE");
   }
 }
 
@@ -562,6 +652,7 @@ export const connectFromEnvironment: Connect = async (options) => {
     db,
     target: sourceFingerprint(url, key, options.branch),
     hash: (email) => suppressionHmac(email, key),
+    githubIsOn: readGithubIsOn,
   };
 };
 

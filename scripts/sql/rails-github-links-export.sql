@@ -12,7 +12,9 @@
 --   {"id":"1","github":"100","emailSha256":"…","pro":true,"recent":false,"banned":false}
 --   {"rows":1,"takenAt":"…Z"}
 --
---   emailSha256  the stored address, lower case, so the file holds no address
+--   emailSha256  the stored address, lower case, so the file holds no address;
+--                null if Rails has none. Postgres has no \v escape: it reads
+--                E'\v' as the letter v, so the vertical tab is \x0B.
 --   recent       signed in to the existing site within the last year
 
 \set QUIET on
@@ -26,7 +28,7 @@ BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT json_build_object(
   'id', u.id::text,
   'github', u.uid,
-  'emailSha256', encode(sha256(convert_to(lower(btrim(u.email, E' \t\n\v\f\r')), 'UTF8')), 'hex'),
+  'emailSha256', encode(sha256(convert_to(lower(btrim(u.email, E' \t\n\x0B\f\r')), 'UTF8')), 'hex'),
   'pro', EXISTS (
     SELECT 1
     FROM users_roles ur
