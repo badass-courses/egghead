@@ -12,6 +12,7 @@ import {
 	EGGHEAD_API_V1_BASE_URL,
 	EggheadLessonState,
 	EggheadLessonVisibilityState,
+	EggheadPublicationRow,
 } from './types'
 
 /**
@@ -260,22 +261,22 @@ export async function syncEggheadResourceInstructor(
 }
 
 /**
- * Gets a lesson from the Egghead API by its ID
+ * Reads a lesson's publication date from the database, whatever its state.
+ * The column holds UTC with no zone, which the driver would read as local time.
  * @param eggheadLessonId - The Egghead lesson ID
- * @returns The Egghead lesson data
  */
 export async function getEggheadLesson(eggheadLessonId: number) {
-	const response = await fetch(
-		`https://app.egghead.io/api/v1/lessons/${eggheadLessonId}`,
+	const { rows } = await eggheadPgQuery(
+		`SELECT id, published_at AT TIME ZONE 'UTC' AS published_at
+		FROM lessons WHERE id = $1`,
+		[eggheadLessonId],
 	)
 
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch lesson: ${response.status} ${response.statusText}`,
-		)
+	if (!rows[0]) {
+		throw new Error(`Lesson ${eggheadLessonId} not found`)
 	}
 
-	return response.json()
+	return EggheadPublicationRow.parse(rows[0])
 }
 
 /**
