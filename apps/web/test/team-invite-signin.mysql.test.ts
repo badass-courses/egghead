@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
+import { reserveSend } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
@@ -440,10 +441,15 @@ describe("invitee send window", () => {
     expect(await reserveTeamInviteSend(auth(), `other-${email}`, now)).toBe(true);
     const later = new Date(now.getTime() + 5 * 60 * 1000 + 1000);
     expect(await reserveTeamInviteSend(auth(), email, later)).toBe(true);
+    // A held sign-up has a window of its own, so neither mail blocks the other.
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(true);
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(false);
+    expect(await reserveSend(auth(), "signup-held-send", email, later)).toBe(true);
     // The marker names no address.
     const marks = await rows(
-      "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%'",
+      "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%' OR identifier LIKE 'signup-held-send:%'",
     );
+    expect(marks.length).toBeGreaterThanOrEqual(3);
     expect(JSON.stringify(marks)).not.toContain(email);
   });
 

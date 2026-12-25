@@ -118,13 +118,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   if (!membershipWritesAllowed() || (individual && !checkoutAvailable))
     return <ClosedMembershipPricing returnTo={returnTo} paused={apex} team={team} />;
   if (team && !teamsOpen) return <ClosedMembershipPricing team />;
-  // Classic links on the apex must not restart a failed guest signup.
-  const classic = apex && selector === "classic";
-  if (
-    teamsOpen &&
-    (selector === undefined || (selector === "classic" && !apex)) &&
-    !query["session_id"]
-  ) {
+  // An old classic link means plain pricing. It can't loop: on the apex, no
+  // signup email points here (native-signup-start.ts).
+  const plain = selector === undefined || selector === "classic";
+  if (teamsOpen && plain && !query["session_id"]) {
     return (
       <section className={subscriptionPanelClassName}>
         <h1 className="text-center text-3xl font-black">Choose your membership</h1>
@@ -140,13 +137,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       </section>
     );
   }
-  if (
-    !team &&
-    individual &&
-    selector !== "individual" &&
-    !(apex && selector === undefined) &&
-    !classic
-  )
+  if (!team && individual && selector !== "individual" && !(apex && plain))
     return <ClosedMembershipPricing />;
   if (typeof query["session_id"] === "string")
     redirect(checkoutConfirmation(query["session_id"], returnTo));
@@ -161,7 +152,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const nativeSignup = nativeSignupOffered({
     individual: individual || team,
     signedIn: Boolean(user),
-    enabled: !classic && nativeSignupStartAvailable(process.env),
+    enabled: nativeSignupStartAvailable(process.env),
   });
   const discountsAvailable =
     checkoutAvailable && process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1";

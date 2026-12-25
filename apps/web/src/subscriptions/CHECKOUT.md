@@ -343,6 +343,21 @@ the address:
 - a link to the existing site for anyone Rails still owns, including live
   Rails subscribers.
 
+**An address a member was moved off is never sent to the existing site**, because
+their membership is here. It gets a short email that says we couldn't open
+checkout and gives Support's address. A team start still gets the Support link.
+
+**Once this site is egghead.io, nobody is sent to the existing site.** A held
+address gets a sign-in link if it has an account here. Otherwise it gets that
+same email. If the cause is ours (a stale index, the flag off), the email says to
+try again later. An erased address gets nothing.
+
+Each address gets at most one of these emails every 5 minutes. The log line is
+`warning=signup-held` with the reason, never an address.
+
+On either site, someone with a held paid order gets the payment-received note
+below, never a link to pay again.
+
 Neither link carries the address, and the existing-site link is the public
 pricing page with only the plan. Opening a link shows one button; only the
 button press uses the link. The Stripe return page (`/signup/thanks`) never

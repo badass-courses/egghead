@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
-import type { SignupRoute } from "../../src/signup/signup-route";
+import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const EMAIL = "buyer-wired@example.invalid";
@@ -15,7 +15,9 @@ const fixture = vi.hoisted(() => ({
   sent: [] as { to: string; subject: string; text: string }[],
   route: { kind: "cb_new" } as SignupRoute,
   ready: true,
-  held: false,
+  held: false as boolean | "unreadable",
+  classicSells: true,
+  account: true,
   issue: vi.fn(),
 }));
 
@@ -68,7 +70,12 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("hmac");
       return "a".repeat(64);
     },
-    hasHeldPayment: async () => fixture.held,
+    hasHeldPayment: async () => {
+      if (fixture.held === "unreadable") throw new Error("read failed " + EMAIL);
+      return fixture.held;
+    },
+    classicSells: () => fixture.classicSells,
+    reserveSend: async () => true,
     issueCheckoutLink: async (input) => {
       fixture.issue(input);
       fixture.events.push("issue");
@@ -79,7 +86,7 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
     },
     existingUserId: async () => {
       fixture.events.push("user");
-      return "user-1";
+      return fixture.account ? "user-1" : null;
     },
     issueSignInLink: async () => {
       fixture.events.push("signin");
@@ -139,6 +146,8 @@ beforeEach(() => {
   fixture.sent.length = 0;
   fixture.ready = true;
   fixture.held = false;
+  fixture.classicSells = true;
+  fixture.account = true;
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -180,6 +189,59 @@ it("a held paid buyer gets the same response, and the payment-received note inst
   await drainAfter();
   expect(fixture.sent.map((email) => email.subject)).toEqual(["We received your egghead payment"]);
   for (const email of fixture.sent) expect(email.text).not.toMatch(/https?:/);
+});
+
+it("a held-payment read that fails sends nothing, and logs a line that names nobody", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  fixture.held = "unreadable";
+  await mapInOrder([true, false], async (classicSells) => {
+    fixture.classicSells = classicSells;
+    fixture.route = { kind: "rails", reason: "live_rails_subscription" };
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    await drainAfter();
+  });
+  expect(fixture.sent).toEqual([]);
+  const line = "[signup] Native signup start failed alert=signup-start-failed";
+  expect(logged.mock.calls).toEqual([[line], [line]]);
+  logged.mockRestore();
+});
+
+const held = (reason: RailsRouteReason): SignupRoute => ({ kind: "rails", reason });
+
+it("before the switch, an address a member was moved off gets the short note, not a link to buy", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  fixture.route = held("former_address");
+  fixture.account = false;
+  expect(await submit()).toBe("redirect:/pricing/check-email");
+  await drainAfter();
+  expect(fixture.sent.map((email) => email.subject)).toEqual([
+    "We couldn't open your egghead checkout",
+  ]);
+  expect(fixture.sent[0]?.text).not.toContain("checkout=classic");
+});
+
+it("once this site is egghead.io, a held address still gets the same response, and never a classic link", async () => {
+  fixture.classicSells = false;
+  const cases: readonly [SignupRoute, boolean, string | null][] = [
+    [held("live_rails_subscription"), true, "Sign in to egghead"],
+    [held("live_rails_subscription"), false, "We couldn't open your egghead checkout"],
+    [held("index_unavailable"), false, "egghead checkout isn't available right now"],
+    [held("suppressed"), true, null],
+    [{ kind: "cb_new" }, false, "Continue to your egghead membership"],
+  ];
+  const responses = await mapInOrder(cases, async ([route, account, subject]) => {
+    fixture.route = route;
+    fixture.account = account;
+    fixture.events.length = 0;
+    fixture.sent.length = 0;
+    const response = await submit();
+    expect(fixture.events).toEqual(["after-scheduled", "response"]);
+    await drainAfter();
+    expect(fixture.sent.map((email) => email.subject)).toEqual(subject ? [subject] : []);
+    for (const email of fixture.sent) expect(email.text).not.toContain("checkout=classic");
+    return response;
+  });
+  expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
 });
 
 it("the sales switch and the flag stop a start before any identity work", async () => {

@@ -362,14 +362,12 @@ it("opens bare apex pricing, preserving the plan and eligibility through sign-in
   expect(await page({})).not.toContain('name="priceId"');
 });
 
-it("keeps classic fallback links out of the native signup loop on the apex", async () => {
+it("lets a new buyer sign up from an old classic link on the apex", async () => {
   apex();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   expect(await page({})).toContain('id="native-signup-email"');
   const html = await page({ checkout: "classic", plan: "monthly" });
-  expect(html).toContain(individualSignIn("monthly"));
-  expect(html).toContain('href="/checkout/support"');
-  expect(html).not.toContain('id="native-signup-email"');
+  expect(html).toContain('id="native-signup-email"');
   expect(html).not.toContain("checkout=classic");
   mocks.user.mockResolvedValue({ id: "buyer" });
   expect(await page({ checkout: "classic", plan: "monthly" })).toContain(

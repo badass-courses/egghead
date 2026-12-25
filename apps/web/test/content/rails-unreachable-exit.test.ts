@@ -9,6 +9,7 @@ import { verifyDiscount } from "@egghead/discounts/catalog";
 import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
 import * as tables from "../../src/db/schema";
 import { nativeSignupIntents } from "../../src/db/native-signup-intents";
+import { isMembershipApex } from "../../src/membership-host";
 import * as policy from "../../src/subscriptions/write-policy";
 import {
   teamCheckoutRequest,
@@ -566,6 +567,8 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       intentStoreReady: async () => true,
       identityHmac: async () => "fixture",
       hasHeldPayment: async () => false,
+      classicSells: () => !isMembershipApex(),
+      reserveSend: async () => true,
       issueCheckoutLink,
       existingUserId: async () => null,
       issueSignInLink: vi.fn(),
@@ -597,11 +600,17 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       expect(await resolve(input, readers(cutoff))).toEqual({ kind: "cb_new" });
     }),
   );
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
   const recovery = await deliveredLink(stale);
-  expect(recovery.href).toBe(apex + "/pricing?checkout=classic&plan=annual");
-  const recoveryPage = await pricing(Object.fromEntries(recovery.searchParams));
-  expect(recoveryPage).toContain("/login");
-  expect(recoveryPage).not.toContain('id="native-signup-email"');
+  expect(warned.mock.calls).toEqual([
+    ['[egghead-subscriptions] warning=signup-held {"reason":"index_unavailable","team":"no"}'],
+  ]);
+  warned.mockRestore();
+  // Rails can't sell any more, so the mail says to try again, and the page it
+  // opens lets them.
+  expect(recovery.href).toBe(apex + "/pricing");
+  expect(ports.mail.mock.calls[0]?.[0]?.subject).toBe("egghead checkout isn't available right now");
+  expect(await pricing()).toContain('id="native-signup-email"');
   expect(stale.legacyIndex.lookup).not.toHaveBeenCalled();
   expect(issueCheckoutLink).not.toHaveBeenCalled();
   const fresh = await deliveredLink(readers(cutoff));

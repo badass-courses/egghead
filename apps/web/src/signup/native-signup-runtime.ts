@@ -1,8 +1,10 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { reserveSend } from "../coursebuilder/send-window";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { isMissingTableError } from "../db/missing-table";
 import { isHeldPayment } from "../db/native-signup-intents";
+import { isMembershipApex } from "../membership-host";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
@@ -82,6 +84,9 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
     intentStoreReady: () => intentStoreReady(sql),
     identityHmac: signupIdentityHmac,
     hasHeldPayment: (identityHmac) => hasHeldPayment(sql, identityHmac),
+    classicSells: () => !isMembershipApex(),
+    reserveSend: (emailNormalized, now) =>
+      reserveSend(auth(), "signup-held-send", emailNormalized, now),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),

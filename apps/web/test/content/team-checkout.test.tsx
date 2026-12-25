@@ -329,15 +329,16 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
 });
-it("keeps the apex classic fallback out of signup when both plans are available", async () => {
+it("shows both plans for an old classic link on the apex, like plain pricing", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
   f.user.mockResolvedValue(null);
   const plans = await render(<Pricing searchParams={Promise.resolve({})} />);
   expect(plans).toContain("Individual Pro");
   expect(plans).toContain(TEAM_PRICING);
   const classic = await page({ checkout: "classic", plan: "monthly" });
-  expect(classic).toContain('href="/checkout/support"');
-  expect(classic).not.toContain('id="native-signup-email"');
+  expect(classic).toContain("Individual Pro");
+  expect(classic).toContain("plan=monthly");
+  expect(classic).toContain(TEAM_PRICING);
 });
 it("rejects a team form posted to a different host even with the configured origin", async () => {
   f.headers.mockResolvedValue(new Headers({ origin, host: "egghead.io" }));
@@ -449,6 +450,8 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     intentStoreReady: async () => true,
     identityHmac: async () => "synthetic",
     hasHeldPayment: async () => false,
+    classicSells: () => true,
+    reserveSend: async () => true,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",
@@ -456,11 +459,11 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     now: () => new Date(),
   };
   const returning = await planSignupStartEmail(input, deps);
-  if (returning.kind !== "sign_in") throw new Error("Missing login");
+  if (returning?.kind !== "sign_in") throw new Error("Missing login");
   expect(new URL(returning.url).searchParams.get("next")).toBe(teamPricing(choice) + "&resume=1");
   f.route.mockResolvedValue({ kind: "cb_new" });
   const mail = await planSignupStartEmail(input, deps);
-  if (mail.kind !== "continue_checkout") throw new Error("Missing checkout link");
+  if (mail?.kind !== "continue_checkout") throw new Error("Missing checkout link");
   const query = Object.fromEntries(new URL(mail.url).searchParams);
   expect(query).toEqual({ t: "synthetic", checkout: "team", quantity: "5", plan: "annual" });
   expect(await render(<SignupCheckout searchParams={Promise.resolve(query)} />)).toContain(

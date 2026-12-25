@@ -1491,6 +1491,8 @@ function racingStart(
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
       hasHeldPayment: (identityHmac) => hasHeldPayment(getMembershipSqlClient(), identityHmac),
+      classicSells: () => true,
+      reserveSend: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1590,7 +1592,7 @@ async function untilIdentityLockWait(
   return untilIdentityLockWait(identityHmac, deadline);
 }
 
-void test("M7: a fulfilled intent whose account moved to another address is kept too; the start goes to Rails", async () => {
+void test("M7: a fulfilled intent whose account moved to another address is kept too; the start gets no link to buy", async () => {
   const buyer = await guest("m7-moved");
   const fulfilled = await fulfil(buyer, liveRouteDeps());
   await pool.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
@@ -1598,7 +1600,7 @@ void test("M7: a fulfilled intent whose account moved to another address is kept
     fulfilled.userId,
   ]);
   const start = racingStart(buyer, async () => {});
-  assert.equal((await start.plan)?.kind, "rails_checkout");
+  assert.equal((await start.plan)?.kind, "checkout_help");
   assert.deepEqual(start.minted, []);
   assert.equal((await intentRow(buyer))?.["intentId"], buyer.intentId);
   assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
@@ -1635,8 +1637,8 @@ void test("a held payment wins over a former address, for an individual and a te
   const buyer = await guest("held-former");
   const team = { interval: "annual", quantity: 5 } as const;
   const starts = async () => [
-    (await racingStart(buyer, async () => {}).plan).kind,
-    (await racingStart(buyer, async () => {}, undefined, team).plan).kind,
+    (await racingStart(buyer, async () => {}).plan)?.kind,
+    (await racingStart(buyer, async () => {}, undefined, team).plan)?.kind,
   ];
   // The member is moved off this address while its checkout is open.
   await pool.query(
@@ -1647,7 +1649,8 @@ void test("a held payment wins over a former address, for an individual and a te
     kind: "rails",
     reason: "former_address",
   });
-  assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+  // Their membership is here, so they aren't sent to buy on the existing site.
+  assert.deepEqual(await starts(), ["checkout_help", "team_support"]);
   // The payment lands, and is parked because of the move.
   await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
   assert.equal((await state(buyer))?.["state"], "parked");
