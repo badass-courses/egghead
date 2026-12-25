@@ -7,12 +7,14 @@ import {
 	apexProfile,
 	cancelProfile,
 	fixture,
+	guestEmail,
 	guest,
 	id,
 	intentId,
 	live,
 	profile,
 	signupFixture,
+	signupLive,
 	teamFixture,
 	userId,
 } from './membership-fixtures'
@@ -170,4 +172,50 @@ it('needs the apex flag exactly when the destination is the apex', async () => {
 	expect(f.openPortal).not.toHaveBeenCalled()
 	expect((await f.send({ ...request, apex: true }, apexLive)).status).toBe(200)
 	expect(f.openPortal.mock.calls[0]?.[0]).toMatchObject({ return_url: apex + '/profile' })
+})
+
+it('the customer the team signup checkout creates is the guest portal customer', async () => {
+	const checkout = teamFixture(false)
+	expect((await checkout.send(checkout.input, { ...signupLive, EGGHEAD_TEAM_CHECKOUT_ENABLED: '1' })).status).toBe(200)
+	// The one create call a team signup makes: the same guest shape as an individual signup.
+	expect(checkout.createCustomer).toHaveBeenCalledOnce()
+	expect(checkout.createCustomer.mock.calls[0]?.[0]).toEqual({
+		email: guestEmail,
+		metadata: signupGuestCustomerMetadata(intentId),
+	})
+	const f = guestFixture(teamFixture(false).params.subscription_data.metadata)
+	f.readCustomer.mockResolvedValue({ ...guest, email: guestEmail, metadata: signupGuestCustomerMetadata(intentId) })
+	expect((await f.send(request)).status).toBe(200)
+})
+
+const [, individualStamp] = stamps[0]
+const [, teamStamp] = stamps[1]
+const { egghead_team: _team, ...teamWithoutTag } = teamStamp
+const { priceId: _price, ...individualWithoutPrice } = individualStamp
+const badStamps = [
+	['a client_id', { ...individualStamp, client_id: 'egghead-rails' }],
+	['another site', { ...individualStamp, site: 'beta.egghead.io' }],
+	['another checkout', { ...individualStamp, egghead_checkout: 'membership-v0' }],
+	['another owner', { ...individualStamp, egghead_owner: 'rails' }],
+	['another product', { ...individualStamp, productId: 'other-product' }],
+	['no price', individualWithoutPrice],
+	['an individual stamp with the team tag', { ...individualStamp, egghead_team: 'team-volume-v1' }],
+	['a team stamp without the team tag', teamWithoutTag],
+	['a team stamp with a wrong team tag', { ...teamStamp, egghead_team: 'team-volume-v0' }],
+	['no bulk flag', { ...individualStamp, bulk: '' }],
+	['the team tag with no bulk flag', { ...teamStamp, bulk: '' }],
+] as const
+
+it.each(badStamps)('refuses a managed plan stamped with %s', async (_, metadata) => {
+	const f = guestFixture(metadata)
+	expect((await f.send(request)).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+it.each(stamps)('refuses %s whose managed plan is unpaid or paused', async (_, stamp) => {
+	for (const status of ['unpaid', 'paused']) {
+		const f = guestFixture(stamp, status)
+		expect((await f.send(request)).status).toBe(503)
+		expect(f.openPortal).not.toHaveBeenCalled()
+	}
 })

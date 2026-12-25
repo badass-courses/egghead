@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
   portal: vi.fn(),
   direct: vi.fn(),
   adopted: vi.fn(),
+  guest: vi.fn(),
   row: vi.fn(),
   pool: { execute: vi.fn() },
 }));
@@ -39,6 +40,12 @@ vi.mock("../../src/subscriptions/pilot", () => ({
   openPortalSession: api.direct,
 }));
 vi.mock("../../src/subscriptions/adopted-portal", () => ({ adoptedOwnerPortal: api.adopted }));
+// The real routing rule, with the guest portal itself stubbed.
+vi.mock("../../src/subscriptions/guest-portal", async (actual) => ({
+  ...(await actual<typeof import("../../src/subscriptions/guest-portal")>()),
+  guestOwnerPortal: api.guest,
+}));
+const guestStamp = { signup: "native", signup_intent_id: "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" };
 
 const adoptedFields = {
   ownerId: "buyer",
@@ -124,6 +131,47 @@ describe("membership cancel flow", () => {
       expect(api.portal).not.toHaveBeenCalled();
     },
   );
+
+  it.each([undefined, "cancel" as const])(
+    "sends a guest buyer's plan to the guest portal (flow %s)",
+    async (flow) => {
+      production();
+      member({ metadata: guestStamp });
+      api.guest.mockResolvedValue("https://billing.stripe.com/p/session/guest");
+      await expect(getMembershipBillingPortalUrl("buyer", flow)).resolves.toBe(
+        "https://billing.stripe.com/p/session/guest",
+      );
+      expect(api.guest).toHaveBeenCalledWith(
+        {
+          userId: "buyer",
+          customerId: "cus_fixture",
+          subscriptionId: "sub_fixture",
+          planMetadata: guestStamp,
+          ...(flow ? { flow } : {}),
+        },
+        api.pool,
+      );
+      expect(api.adopted).not.toHaveBeenCalled();
+      expect(api.portal).not.toHaveBeenCalled();
+    },
+  );
+
+  it("checks an adoption first, then a guest stamp, then the regular portal", async () => {
+    production();
+    api.adopted.mockResolvedValue("https://billing.stripe.com/p/session/adopted");
+    member({ metadata: guestStamp }, adoptedFields);
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/adopted",
+    );
+    expect(api.guest).not.toHaveBeenCalled();
+    api.portal.mockResolvedValue("https://billing.stripe.com/p/session/plain");
+    member({ metadata: { ...guestStamp, userId: "buyer" } });
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/plain",
+    );
+    expect(api.guest).not.toHaveBeenCalled();
+    expect(api.portal).toHaveBeenCalledOnce();
+  });
 
   it("keeps a released team on the regular path, which refuses an untagged customer", async () => {
     production();
