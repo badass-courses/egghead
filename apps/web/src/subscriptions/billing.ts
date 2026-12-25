@@ -47,6 +47,9 @@ export type MemberBilling = Pick<
 > & {
   billingInterval: string | null;
   renewsAt: Date | null;
+  /** `cost` is the next invoice's total, which can have tax or a one-time item in
+   * it. It isn't the plan's price. */
+  costIsNextInvoice?: boolean;
   /** One of several plans is past due. Cancel would end only that one, and the
    * member would still pay for the other. */
   supportCancels?: boolean;
@@ -309,6 +312,7 @@ async function importedBilling(
     ),
     // A plan set to end has no next invoice.
     cost: plan.cancel_at_period_end ? null : await nextInvoiceCost(membership, plan.id),
+    costIsNextInvoice: true,
     renewsAt: periodEnd === null ? null : new Date(periodEnd * 1000),
     cancelAtPeriodEnd: plan.cancel_at_period_end,
     running: true,

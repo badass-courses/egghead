@@ -228,6 +228,16 @@ it.each([
   },
 );
 
+it("says when the amount is the next invoice's, not the plan's price", async () => {
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false });
+  const plan = await render();
+  expect(plan).toContain("Cost</dt>");
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false, costIsNextInvoice: true });
+  const old = await render();
+  expect(old).toContain("Next invoice</dt>");
+  expect(old).not.toContain("Cost</dt>");
+});
+
 it("several plans on one customer show the buttons without a single price or date", async () => {
   deps.billing.mockResolvedValue({
     ...billing(false),

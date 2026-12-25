@@ -134,6 +134,7 @@ describe("what the profile shows", () => {
     expect(await getMemberBilling("buyer")).toEqual({
       billingInterval: "Yearly",
       cost: "$150.00",
+      costIsNextInvoice: true,
       renewsAt: new Date(RENEWS * 1000),
       cancelAtPeriodEnd: false,
       running: true,
@@ -159,7 +160,9 @@ describe("what the profile shows", () => {
 
   it("puts a running new-site plan first, and says when the old site has one too", async () => {
     member({ new: {} });
-    expect(await getMemberBilling("buyer")).not.toHaveProperty("oldPlan");
+    const alone = await getMemberBilling("buyer");
+    expect(alone).not.toHaveProperty("oldPlan");
+    expect(alone).not.toHaveProperty("costIsNextInvoice");
     member({ new: {}, old: { sub_old: {} } });
     expect(await getMemberBilling("buyer")).toMatchObject({
       cost: "$250.00",

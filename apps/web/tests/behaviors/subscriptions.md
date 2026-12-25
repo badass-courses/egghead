@@ -74,7 +74,8 @@ changes ownership at checkout.
   plans is past due there is no Cancel button, because the other plan would still charge. The
   notice says there is more than one plan, and to email Support to cancel.
 - The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
-  An old-site plan shows its next invoice's total, because many carry a lifelong discount. With
+  An old-site plan shows its next invoice's total, labeled "Next invoice", because many carry a
+  lifelong discount. With
   no next invoice, or several plans, the price reads "Not available". The plan and its buttons
   show for anyone who pays for a running plan, with or without library access.
 - The Manage page shows past invoices at `https://egghead.io` and not at the pilot address. Web
