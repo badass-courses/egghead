@@ -41,6 +41,8 @@ type Plan = {
   status?: string;
   cancel_at_period_end?: boolean;
   quantity?: number;
+  /** Stripe gives no date. */
+  undated?: boolean;
   /** How reading it fails. */
   unread?: Error;
   /** What our own row says about a plan from here. */
@@ -52,7 +54,7 @@ function stripePlan(id: string, change: Plan = {}) {
     customer: id === "sub_new" ? "cus_new" : "cus_old",
     status: change.status ?? "active",
     cancel_at_period_end: change.cancel_at_period_end ?? false,
-    current_period_end: RENEWS,
+    current_period_end: change.undated ? null : RENEWS,
     latest_invoice: null,
     metadata: {},
     items: {
@@ -174,6 +176,9 @@ describe("what the profile shows", () => {
       running: true,
       team: false,
     });
+    // Without a date from Stripe there is none to show, and the rest stays.
+    member({ old: { sub_old: { quantity: 0, undated: true } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", renewsAt: null });
   });
 
   it("takes a plan Stripe never had for no plan, and any other failure for a failure", async () => {
