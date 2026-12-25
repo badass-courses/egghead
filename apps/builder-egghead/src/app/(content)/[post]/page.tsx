@@ -9,6 +9,7 @@ import { TranscriptContainer } from '@/app/(content)/[post]/transcript'
 import { PostPlayer } from '@/app/(content)/posts/_components/post-player'
 import { courseBuilderAdapter } from '@/db'
 import { Post } from '@/lib/posts'
+import { postEditPath } from '@/lib/posts/edit-path'
 import { getCachedPost, getPost } from '@/lib/posts/read'
 import { getTranscript } from '@/lib/transcript-query'
 import { getServerAuthSession } from '@/server/auth'
@@ -97,9 +98,7 @@ async function PostActionBar({
 			{post && ability.can('update', subject('Content', post)) ? (
 				<div className="bg-muted flex h-9 w-full items-center justify-between px-1">
 					<Button size="sm" asChild>
-						<Link href={`/posts/${post.fields.slug || post.id}/edit`}>
-							Edit
-						</Link>
+						<Link href={postEditPath(post.id)}>Edit</Link>
 					</Button>
 					<CopyEggheadLinkButton slug={post.fields.slug} />
 				</div>
