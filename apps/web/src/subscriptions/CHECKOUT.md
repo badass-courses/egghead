@@ -769,9 +769,9 @@ same name.
   have: its close failed and so did the read after it. Or it found the session
   just closed by another click. Either way the read failed or took more than
   3 s, so nothing says whether money can still come in. It also alerts when the
-  close lost its connection or took more than 5 s (builder then gives up on
-  it), and the read after it still found the session `open`: Stripe may finish
-  that close later. The line carries only `reference`, the session's support
+  close lost its connection, got a 500 from Stripe, or took more than 5 s
+  (builder then gives up on it), and the read after it still found the session
+  `open`: Stripe may finish that close later. The line carries only `reference`, the session's support
   reference (the first 12 characters of the SHA-256 of its id), and never the
   buyer. When the close failed and the read after it failed or found it
   `open`, the line also carries `closeType` and `closeCode` for the close:
@@ -787,9 +787,10 @@ same name.
   Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
   their organization's checkout reservation, or as the newest Checkout Session on
   their Stripe customer, and check that its reference matches. Look the session
-  up first. If it is still `open`, the close did not land, and the buyer's next
-  click will try again. If it is `complete`, the buyer paid: cancel and void
-  nothing. Otherwise read its subscription and invoices fresh, and follow the
+  up first. If it is still `open`, the close did not land: there is nothing to
+  repair, and the buyer's next click will try again. While Stripe is failing,
+  each click can raise this line again: repeats with the same `reference` are
+  one case. If it is `complete`, the buyer paid: cancel and void nothing. Otherwise read its subscription and invoices fresh, and follow the
   `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset

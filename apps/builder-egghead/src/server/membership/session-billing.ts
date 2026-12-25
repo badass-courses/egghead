@@ -8,8 +8,9 @@ import type { Client } from './requests'
  * Invoices, so no session with a tried card can be closed. `unchecked`: this
  * request closed a session, or may have (its close failed and so did the read
  * after), or found it just closed, and that read failed, so nothing says
- * whether money can still come in. It carries only the session's support
- * reference.
+ * whether money can still come in. Or its close may still land (Stripe's
+ * answer was lost, a 500, or took more than 5 s) while the read after it found
+ * the session `open`. It carries only the session's support reference.
  */
 export const BILLING_ALERTS = {
 	signup: {
@@ -85,9 +86,13 @@ export const readAfterFailedClose = <T extends { readonly status: string | null 
 		}
 	)
 
+/** Stripe's answer was lost, or was a 500, which Stripe says doesn't tell
+ * whether the request took effect, or we gave up on it. */
 const mayStillLand = (error: unknown) =>
 	error instanceof CloseLimitError ||
-	(error instanceof Error && 'type' in error && error.type === 'StripeConnectionError')
+	(error instanceof Error &&
+		'type' in error &&
+		(error.type === 'StripeConnectionError' || error.type === 'StripeAPIError'))
 
 /** An `expired` session counts only once nothing of it can be paid: its
  * subscription has ended and every invoice is void. Anything else is refused,
@@ -188,16 +193,19 @@ export const SETTLE_READ_TIMEOUT_MS = 3000
  * - `closeWithinLimit` gives up on the close after 5 s whatever the client does.
  *   Stripe may still finish it, so it is read again like any failed close, and
  *   `unchecked` is raised if it still reads `open` (readAfterFailedClose).
- * - `assertTimeToClose`: no close starts more than 6 s after the reads before
+ * - `assertTimeToClose`: no close starts more than 9 s after the reads before
  *   it began, however slow they were. After it starts: 5 s for the close, 3 s
  *   for the read after a failed one, then the settle reads (3 s, then up to
- *   5.5 s more). So a close is always checked, or alerted, inside the route.
+ *   5.5 s more). That is at most about 25.5 s, so a close is always checked, or
+ *   alerted, inside the 30 s route. Nothing before these reads waits for
+ *   Stripe. A tighter limit would refuse every click for as long as Stripe's
+ *   reads stay slow, where a close that starts lets a later click move on.
  *
  * No idempotency key: see the callers.
  */
 export const CLOSE_TIMEOUT_MS = 5000
 export const CLOSE_REQUEST = { timeout: CLOSE_TIMEOUT_MS, maxNetworkRetries: 0 }
-export const CLOSE_START_LIMIT_MS = 6000
+export const CLOSE_START_LIMIT_MS = 9000
 
 /** Our own limit on a close, kept apart from Stripe's errors. Its `type` is
  * what the unchecked alert's `closeType` shows. */
