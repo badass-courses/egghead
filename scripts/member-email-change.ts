@@ -139,7 +139,7 @@ async function moveAccount(
       ]);
     else
       await db.query(
-        "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, ?, ?, ?, 'stripe_pending')",
+        "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'stripe_pending', UTC_TIMESTAMP(3))",
         [plan.id, move.userId, move.fromHmac, move.toHmac],
       );
     await db.commit();

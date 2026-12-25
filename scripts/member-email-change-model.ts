@@ -99,7 +99,7 @@ export function requestedAddresses(request: ChangeRequest) {
 
 const linkedAccount = z.strictObject({
   provider: z.string(),
-  /** A hash of the provider's account id, so the operator can tell two apart. */
+  /** A keyed hash of the provider's account id, so the operator can tell two apart. */
   ref: hmac,
 });
 const customer = z.strictObject({

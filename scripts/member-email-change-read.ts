@@ -1,6 +1,6 @@
 // The facts an email change is judged on: the database, the Rails identity
 // index and Stripe. Reads only, except endOldAccess.
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
@@ -266,7 +266,10 @@ export async function readDatabase(
     rails: await railsPlace(db, move, user?.legacyRailsUserId ?? null),
     accounts: accounts.map((account) => ({
       provider: account.provider,
-      ref: createHash("sha256").update(account.providerAccountId).digest("hex"),
+      // Keyed: provider ids are short numbers, so a plain hash could be reversed.
+      ref: createHmac("sha256", move.undo ? move.toHmac : move.fromHmac)
+        .update(account.providerAccountId)
+        .digest("hex"),
     })),
     mappedCustomers: customers.map((row) => row.identifier),
     counts: {
