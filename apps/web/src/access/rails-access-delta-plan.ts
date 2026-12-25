@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
-import type { DeltaOp } from "./rails-access-delta";
+import { COVERED_BY_ACCOUNT_GRANT, type DeltaOp } from "./rails-access-delta";
 import { undoRowSchema, type UndoRow } from "./rails-access-delta-rollback";
 
 export const PLAN_FORMAT = "egghead-access-delta-plan/v7";
@@ -91,7 +91,12 @@ const deltaOp = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("entitlement_grant"), key: z.string(), entitlement, reasons }),
   z.object({ kind: z.literal("entitlement_extend"), key: z.string(), entitlement, reasons }),
   z.object({ kind: z.literal("entitlement_update"), key: z.string(), entitlement, reasons }),
-  z.object({ kind: z.literal("entitlement_revoke"), key: z.string(), entitlementId: z.string() }),
+  z.object({
+    kind: z.literal("entitlement_revoke"),
+    key: z.string(),
+    entitlementId: z.string(),
+    reason: z.literal(COVERED_BY_ACCOUNT_GRANT).optional(),
+  }),
   z.object({ kind: z.literal("entitlement_expire"), key: z.string(), entitlementId: z.string() }),
 ]);
 
@@ -110,6 +115,15 @@ const gateInputsSchema = z.object({
   acceptOrphanGrants: z.string().nullable(),
   /** sha256 of the accepted held-organization reach list. */
   acceptHeldOrgReach: z.string().nullable(),
+  /**
+   * sha256 of the accepted list of legacy rows an account grant covers. Plans
+   * from before it existed read as null, so their rollback still works.
+   */
+  acceptCoveredByAccountGrant: z.string().nullable().default(null),
+  /** sha256 of the checked list of legacy grants the import does not give. Older plans: null. */
+  acceptLegacyNotGiven: z.string().nullable().default(null),
+  /** `--give-legacy-grant` names, sorted. Older plans: none. */
+  giveLegacyGrants: z.array(z.string()).default([]),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */

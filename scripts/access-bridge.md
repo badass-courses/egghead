@@ -72,6 +72,26 @@ due within seven days while the writer is off. This deliberately includes
 already-lapsed rows, not just future expiries. It is a cutover warning, not
 permission for this CLI to take ownership back.
 
+The import closes a legacy subscription's open-ended grant when an account
+grant pays for the same plan ("One grant per plan" in `scripts/access-delta.md`).
+The bridge uses the same rule, with the same teams CourseBuilder owns. One that
+is still live is left for the import. It never gives back a grant that was closed
+as covered, or gives one whose account plan ended or isn't paid; only the import
+can, with a name somebody checked in Stripe.
+
+A covered grant without a live row is left out if the account grant is live or in
+the same plan. Otherwise there are two cases:
+
+- `account_grant_missing`: the account grant can't be made yet, because the person
+  has no team membership in CourseBuilder. The bridge writes the old grant, and the
+  next import closes it. If it can't write that either, the entry says `not_given`.
+- `account_grant_held`: the account grant is held on purpose, so the old one isn't
+  written in its place. The grant writer or the exhausted list decides on that plan,
+  or a row or membership doesn't match and somebody has to look (`ambiguous`).
+
+`legacyReview` in the output counts these people by reason. The receipt has the
+list, as `legacySubscriptions`. It holds member ids, so keep it private.
+
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
 invoice is open with no next payment attempt. It supplies verified Rails/Stripe
@@ -93,7 +113,7 @@ would-shorten and receipt filenames for each command, including a retry.
 
 Required inputs:
 
-- A complete v3 JSONL export from `scripts/sql/rails-access-export.sql`, with its
+- A complete v4 JSONL export from `scripts/sql/rails-access-export.sql`, with its
   final manifest and matching row counts. Embedded `exportedAt` must be no more
   than `--max-age-seconds` old, default 7200. Future or invalid clocks refuse.
 - A pending-deletion JSON envelope:
@@ -157,7 +177,8 @@ setup. Remote connections require verified TLS hostname identity. Loopback
 connections are accepted only for disposable `_test`/`_local` schemas.
 
 Required CB SELECT surfaces: User, Entitlement, OrganizationMembership,
-Organization, ErasureSuppression and GrantSubscriptionMap. Apply additionally
+Organization, Subscription (its handover markers), ErasureSuppression and
+GrantSubscriptionMap. Apply additionally
 needs Entitlement INSERT/UPDATE. Its code changes no other table; updates set
 only `expiresAt`/`updatedAt`. PlanetScale credentials may not enforce that narrow
 column scope, so custody approval and this code boundary both matter.
@@ -239,7 +260,8 @@ transaction. Unexplained under-grants, any live granting row on a suppressed
 person, and unsafe shared/stale reach send **counts only** to
 `egghead/rails-off-boss`. Exclusion and delegated-writer buckets explain
 intentional under-grants. A failed alarm transport is a failed run, not green.
-The private receipt adds only exhausted Stripe **last-six suffixes**; the private
+The private receipt adds only exhausted Stripe **last-six suffixes** and the
+`legacySubscriptions` list; the private
 held file contains the Support handoff. `unmatchedPaid` counts distinct unmatched
 Rails paid-through seat holders, excluding exhausted sources. Held records mark
 these subjects with `paidSubscription: true` so Support can prioritize them.
