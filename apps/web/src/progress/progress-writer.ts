@@ -145,7 +145,8 @@ function writerPool() {
 const STEP_LIMIT_MS = 5_000;
 
 /** Give up on a step the database never answers, and drop its connection, so
- * stuck saves cannot hold every connection in the pool.
+ * stuck saves cannot hold up everyone else's for long. MySQL may keep the
+ * dropped connection's locks until the step it was waiting on ends.
  */
 async function withinLimit<T>(connection: mysql.PoolConnection, step: Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -165,10 +166,15 @@ async function withinLimit<T>(connection: mysql.PoolConnection, step: Promise<T>
 async function attempt<T>(operation: (transaction: ProgressTransaction) => Promise<T>): Promise<T> {
   const connection = await writerPool().getConnection();
   // One step at a time, and none after a failure. A deadlock ends the whole
-  // transaction on the server, so anything sent after it would be kept.
+  // transaction on the server, so anything sent after it would be kept. After
+  // the commit or rollback it could land in the next save on this connection.
   let last: Promise<unknown> = Promise.resolve();
+  let closed = false;
   const next = <R>(step: () => Promise<R>): Promise<R> => {
-    const sent = last.then(() => withinLimit(connection, step()));
+    const sent = last.then(() => {
+      if (closed) throw new Error("The progress transaction has ended");
+      return withinLimit(connection, step());
+    });
     last = sent;
     return sent;
   };
@@ -187,9 +193,13 @@ async function attempt<T>(operation: (transaction: ProgressTransaction) => Promi
         return changed.affectedRows;
       },
     });
-    await next(() => connection.commit());
+    await next(() => {
+      closed = true;
+      return connection.commit();
+    });
     return result;
   } catch (error) {
+    closed = true;
     // A connection that cannot roll back never returns to the pool.
     await withinLimit(connection, connection.rollback()).catch(() => connection.destroy());
     throw error;
