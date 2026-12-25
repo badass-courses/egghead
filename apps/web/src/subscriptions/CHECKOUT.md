@@ -76,6 +76,10 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
+The guest owner's and adopted team owner's portals accept only an `active`,
+`past_due` or `trialing` plan, not `unpaid`. They rely on Stripe being set to cancel a plan after its
+last failed retry, never to mark it unpaid.
+
 A guest buyer whose plan has fully ended can't buy again yet, like any past
 member: signed out they are sent to sign in, and signed in the checkout refuses
 the ended plan. Send them to support until the PR that lets past members buy
