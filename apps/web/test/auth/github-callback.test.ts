@@ -111,6 +111,7 @@ beforeEach(async () => {
   await store.reset();
   logs.length = 0;
   platform.afterTasks.length = 0;
+  waiting = 0;
   Object.assign(github, { delayMs: 0, hang: undefined, emailsStatus: 200, aborted: 0 });
   Object.assign(github, { onHang: () => {}, redirects: undefined });
   github.calls.length = 0;
@@ -128,7 +129,7 @@ beforeEach(async () => {
     const signal = init?.signal;
     signal?.throwIfAborted();
     let answered = false;
-    await new Promise<void>((resolve, reject) => {
+    const answer = new Promise<void>((resolve, reject) => {
       signal?.addEventListener("abort", () => {
         if (!answered) github.aborted += 1;
         reject(signal.reason);
@@ -140,6 +141,7 @@ beforeEach(async () => {
       if (github.delayMs) setTimeout(resolve, github.delayMs);
       else resolve();
     });
+    await onClock(answer);
     answered = true;
     if (github.redirects === call) {
       if (init?.redirect === "error") throw new TypeError("fetch failed");
@@ -208,12 +210,34 @@ async function callback(jar: Jar, path = "/api/auth/callback/github") {
   return () => route(jar, `${path}?${new URLSearchParams({ code: CODE, state })}`);
 }
 
+/** Work that waits on the clock, so `timed` may move it. */
+let waiting = 0;
+async function onClock<T>(work: Promise<T>) {
+  waiting += 1;
+  try {
+    return await work;
+  } finally {
+    waiting -= 1;
+  }
+}
+
+const realSetTimeout = globalThis.setTimeout;
 /**
- * Drive a request on a fake clock and report when it answered. Real crypto runs
- * between the steps, so only lower bounds and the overall deadline are exact.
+ * Drive a request on a fake clock and report when it answered. Auth.js encrypts
+ * for real in between, however long that takes on a busy machine, so the clock
+ * moves only while GitHub is being waited for or the handler is done.
  */
 async function timed(send: () => Promise<Response>) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  let handled = false;
+  const handler = platform.handler;
+  platform.handler = async (request) => {
+    try {
+      return await handler(request);
+    } finally {
+      handled = true;
+    }
+  };
   const startedAt = performance.now();
   let settled: { response: Response; elapsed: number } | undefined;
   const pending = send().then((response) => {
@@ -222,7 +246,8 @@ async function timed(send: () => Promise<Response>) {
   });
   async function step(remaining: number): Promise<void> {
     if (settled || remaining <= 0) return;
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => realSetTimeout(resolve, 1));
+    if (!handled && waiting === 0) return step(remaining);
     await vi.advanceTimersByTimeAsync(50);
     return step(remaining - 50);
   }
@@ -531,7 +556,7 @@ it("keeps the floor for a slow callback without raising the floor alarm", async 
   expect(logs).toEqual([]);
   // The same delay on an email sign-in still alarms.
   platform.handler = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await onClock(new Promise((resolve) => setTimeout(resolve, 1200)));
     return new Response(null);
   };
   const email = await timed(() => route(new Map(), "/api/auth/session"));
