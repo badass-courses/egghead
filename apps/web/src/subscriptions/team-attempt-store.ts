@@ -279,6 +279,23 @@ export async function pinTeamExpiry(
 }
 
 /**
+ * Why a release did or did not happen:
+ * - `released`: done;
+ * - `pinned`: the attempt reached the pin, or a session, so it may have reached
+ *   Stripe. The normal answer after a late refusal or on the resume path;
+ * - `already-released`: another request on the same order released it first;
+ * - `not-current`: the row is now another attempt, or no longer opening;
+ * - `mirror-mismatch`: the personal organization no longer holds this
+ *   attempt's mirror, so the buyer may stay blocked and needs a look.
+ */
+export type ReleaseResult =
+  | "released"
+  | "pinned"
+  | "already-released"
+  | "not-current"
+  | "mirror-mismatch";
+
+/**
  * Give back an attempt that a refusal stopped before it could reach Stripe.
  * `builderTeamCheckout` pins the session expiry before its only create, and the
  * builder accepts no team create without that expiry. So a `pay_opening` row
@@ -291,7 +308,7 @@ export async function releaseUnpinnedAttempt(
   db: Database,
   attempt: PaymentAttempt,
   now: () => Date = () => new Date(),
-) {
+): Promise<ReleaseResult> {
   assertTeamWritesAllowed();
   const { identityHmac, userId } = attempt;
   return retryIdentityWrite(() =>
@@ -302,15 +319,21 @@ export async function releaseUnpinnedAttempt(
         row.intentId !== attempt.intentId ||
         row.attempt !== attempt.attempt ||
         row.userId !== userId ||
-        row.attemptOrder !== attempt.pin.raw ||
-        row.state !== "pay_opening" ||
-        row.sessionId !== null ||
-        row.sessionExpiresAt !== null
+        row.attemptOrder !== attempt.pin.raw
       )
-        return false;
+        return "not-current";
+      if (
+        row.state === "pay_open" ||
+        (row.state === "pay_opening" && (row.sessionId !== null || row.sessionExpiresAt !== null))
+      )
+        return "pinned";
+      // A release leaves no session and no pinned expiry; a recorded expiry keeps its session.
+      if (row.state === "pay_expired" && row.sessionId === null && row.sessionExpiresAt === null)
+        return "already-released";
+      if (row.state !== "pay_opening") return "not-current";
       const writeMirror =
         userId === null ? null : await lockOrganization(tx, userId, attempt.pin.id);
-      if (userId !== null && !writeMirror) return false;
+      if (userId !== null && !writeMirror) return "mirror-mismatch";
       const current = now();
       await tx
         .update(intents)
@@ -323,7 +346,7 @@ export async function releaseUnpinnedAttempt(
         })
         .where(eq(intents.identityHmac, identityHmac));
       await writeMirror?.(null);
-      return true;
+      return "released";
     }),
   );
 }
