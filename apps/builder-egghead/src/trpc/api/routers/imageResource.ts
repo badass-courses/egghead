@@ -1,4 +1,4 @@
-import { getAllImageResources } from '@/lib/image-resource-query'
+import { getAllImageResources } from '@/lib/image-resource-read'
 import { createTRPCRouter, editorProcedure } from '@/trpc/api/trpc'
 
 export const imageResourceRouter = createTRPCRouter({
