@@ -3863,11 +3863,13 @@ void describe(
     });
     void test("verified self sign-in lifts access while preserving the audit row and send/import suppression", async () => {
       const f = await selfServiceFixture();
-      const { mysqlSuppressionCheck, runtimeSuppressionCheck } =
+      const { mysqlSuppressionLookup, runtimeSuppressionCheck } =
         await import("../apps/web/src/access/erasure-suppression");
+      const heldByImports = () =>
+        mysqlSuppressionLookup(docker.getEggheadMysqlPool()).check(f.email);
       const { createErasureSelfService } =
         await import("../apps/web/src/coursebuilder/erasure-self-service");
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       const logs: object[] = [];
       const service = createErasureSelfService({
         store: f.repository,
@@ -3888,7 +3890,7 @@ void describe(
       assert.ok(rows[0]?.["liftedAt"]);
       assert.equal(logs.length, 1);
       assert.ok(!JSON.stringify(logs).includes(f.email) && !JSON.stringify(logs).includes(f.hmac));
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       assert.equal(await runtimeSuppressionCheck("access")(f.email), false);
       assert.equal(await runtimeSuppressionCheck("send")(f.email), true);
       assert.equal(await runtimeSuppressionCheck("import")(f.email), true);

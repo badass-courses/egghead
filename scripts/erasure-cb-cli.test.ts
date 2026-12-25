@@ -2463,8 +2463,8 @@ void test("partial commit refuses old receipt and recovers only the remainder un
     const apply = await f.applyArgs();
     let attempts = 0;
     let failedId = "";
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (candidate, db) => {
@@ -2475,7 +2475,7 @@ void test("partial commit refuses old receipt and recovers only the remainder un
           }
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = z
       .array(
@@ -2797,21 +2797,23 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
       1,
     );
   }));
-void test("native CLI detects locked per-user drift and journals cause before rollback", async () =>
+void test("native CLI holds a person whose rows drifted and journals cause before rollback", async () =>
   fixture(async (f) => {
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: f.http,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
           await db.execute("UPDATE egghead_User SET name='changed' WHERE id='target'");
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.equal(journal.includes("clean_readback"), false);
+    assert.ok(journal.includes('"event":"held_data_changed"'));
     assert.ok(journal.includes('"code":"PER_USER_DELETE_DRIFT"'));
     assert.ok(journal.includes('"rollbackRequested":true'));
     assert.equal(
@@ -4529,8 +4531,8 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
     f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
@@ -4539,7 +4541,7 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
           );
         },
       }),
-      { code: "PER_USER_DELETE_DRIFT" },
+      2,
     );
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
     assert.equal(
@@ -4902,40 +4904,62 @@ void test("apply projection refuses before any write when remaining custody vali
       1,
     );
   }));
-void test("commit-requested response loss and rollback_failed require recount, never replay or clean_readback", async () => {
-  await sequence([false, true], async (rollbackFails) =>
+void test("a COMMIT without an answer is never followed by a ROLLBACK, and the saved readback says how it ended", async () => {
+  await sequence([true, false], async (landed) =>
     fixture(async (f) => {
       await f.dry();
-      const apply = await f.applyArgs(),
-        events: unknown[] = [];
+      const apply = await f.applyArgs();
+      let rollbacks = 0;
       await assert.rejects(
         runCli(apply.argv, f.env, {
           http: emptyHttp,
-          emit: (event) => events.push(event),
+          emit,
           commit: async (db) => {
-            await db.query("COMMIT");
+            if (landed) await db.query("COMMIT");
             throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
           },
-          rollback: async (db) => {
-            const stopped = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-            assert.ok(stopped.includes("commit-requested"));
-            if (rollbackFails) throw new ErasureError("ROLLBACK_TRANSPORT_FAILED");
-            await db.rollback();
+          rollback: () => {
+            rollbacks++;
+            return Promise.resolve();
           },
         }),
         /COMMIT_TRANSPORT_TIMEOUT/,
       );
+      assert.equal(rollbacks, 0);
       const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-      assert.ok(journal.includes("commit-requested"));
+      assert.ok(
+        journal.includes('"transactionState":"commit-requested","rollbackRequested":false'),
+      );
       assert.equal(journal.includes("clean_readback"), false);
       assert.equal(journal.includes("user_committed"), false);
-      assert.equal(
-        events.some((event) => JSON.stringify(event).includes("rollback_failed")),
-        rollbackFails,
+      const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const resumed = path.join(f.dir, "resume.jsonl");
+      const resume = runCli(
+        [
+          ...f.args.slice(0, 6),
+          "--readback-only",
+          sealed,
+          "--readback-sha",
+          sha(await readFile(sealed, "utf8")),
+          "--out",
+          resumed,
+        ],
+        f.env,
+        { http: emptyHttp, emit },
       );
+      // If it landed, every check a deleted person gets is made for them now.
+      // If it didn't, they are simply still to do.
+      assert.equal(await resume, landed ? 0 : 2);
+      const read = await readFile(resumed, "utf8");
+      assert.ok(read.includes(`"deleted":${landed}`));
+      assert.equal(read.includes('"event":"clean_readback"'), landed);
+      assert.equal(read.includes('"event":"readback_incomplete"'), !landed);
+      assert.ok(read.includes(`"remainingDeleteUsers":${landed ? 0 : 1}`));
+      assert.equal(read.includes("not_deleted"), !landed);
+      assert.ok(!read.includes("held_data_changed"));
       assert.equal(
         (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
-        0,
+        landed ? 0 : 1,
       );
     }),
   );
@@ -5496,9 +5520,12 @@ void test("apply repeats email Search and durably records a newly found post-era
         });
       return Response.json({ data: [], has_more: false });
     };
-    await assert.rejects(
-      runCli(apply.argv, f.env, { http: fresh, emit: f.emit }),
-      /PER_USER_DELETE_DRIFT/,
+    // Held, and the support fault for the charge gives the exit code.
+    assert.equal(await runCli(apply.argv, f.env, { http: fresh, emit: f.emit }), 4);
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes(
+        '"event":"user_held","classification":"retry","code":"PER_USER_DELETE_DRIFT"',
+      ),
     );
     assert.ok(searches >= 2);
     assert.ok(
@@ -5514,22 +5541,18 @@ void test("apply repeats email Search and durably records a newly found post-era
       1,
     );
   }));
-void test("writer-pause attestation is mandatory and a native deadlock error rolls back one user as retry", async () =>
+void test("a malformed writer-pause reference refuses and a native deadlock error rolls back one user as retry", async () =>
   fixture(async (f) => {
     await addCleanSubject(f);
     await refreshEvidence(f);
     await f.dry();
     const apply = await f.applyArgs();
     await assert.rejects(
-      runCli(
-        apply.argv.filter(
-          (arg) =>
-            !["--grant-writer-paused", "lockjaw-env-readback:synthetic-writer-off"].includes(arg),
-        ),
-        f.env,
-        { http: f.http, emit: f.emit },
-      ),
-      /GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED/,
+      runCli([...apply.argv, "--grant-writer-paused", "off"], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      /GRANT_WRITER_PAUSE_REFERENCE_INVALID/,
     );
     assert.equal(
       await runCli(apply.argv, f.env, {

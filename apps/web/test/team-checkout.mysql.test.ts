@@ -72,6 +72,7 @@ import {
   membershipCheckoutCustomer,
 } from "../src/subscriptions/checkout";
 import { getMembershipDatabase } from "../src/subscriptions/database";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { handleMembershipWebhook } from "../src/subscriptions/membership-webhook";
 import { ensurePersonalOrganization } from "../src/subscriptions/personal-organization";
 import { createSubscriptionStore } from "../src/subscriptions/store";
@@ -201,6 +202,8 @@ type Individual = {
   onRead?: () => Promise<unknown>;
   /** An individual create Stripe is still making: its reply waits for this. */
   onCreate?: () => Promise<unknown>;
+  /** The `expires_at` each individual create sent, in order. */
+  expiries?: number[];
   closes: number;
 };
 /** The session checkout.ts makes for a signed-in individual order, as Stripe returns it. */
@@ -237,6 +240,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   const calls: string[] = [];
   // Every session create's idempotency key, in order.
   const createKeys: string[] = [];
+  // Every individual session create: its attempt and the expiry it asked for (0: none).
+  const individualCreates: Array<{ attempt: string; expiresAt: number }> = [];
   const sessionExpands: Array<{ method: string; path: string; expands: string[] }> = [];
   let status: "open" | "expired" | "complete" = "open";
   let expires = 0;
@@ -267,6 +272,20 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       calls.push(request.method + " " + path);
       if (request.method === "POST" && path === "/v1/checkout/sessions")
         createKeys.push(request.headers.get("idempotency-key") ?? "");
+      const individualAttempt = form.get("metadata[egghead_checkout_id]");
+      // A signed-in individual order: one seat, on an organization (a team is bulk,
+      // a guest signup has no organization).
+      if (
+        request.method === "POST" &&
+        path === "/v1/checkout/sessions" &&
+        individualAttempt &&
+        form.get("metadata[bulk]") === "false" &&
+        form.has("metadata[organizationId]")
+      )
+        individualCreates.push({
+          attempt: individualAttempt,
+          expiresAt: Number(form.get("expires_at") ?? 0),
+        });
       if (path.startsWith("/v1/checkout/sessions")) {
         sessionExpands.push({ method: request.method, path, expands });
       }
@@ -322,12 +341,15 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
           delete old.onCreate;
           old.token = form.get("metadata[egghead_checkout_id]") ?? "";
           old.status = "open";
+          // Stripe closes the session when the create asked; 24 hours if it didn't.
+          const asked = Number(form.get("expires_at") ?? 0);
+          old.expiries = [...(old.expiries ?? []), asked];
           await late();
           return Response.json({
             ...oldSession(old, null),
             amount_total: proSeatCents("annual", 1),
             currency: "usd",
-            expires_at: Math.floor(Date.now() / 1000) + 86_400,
+            expires_at: asked || Math.floor(Date.now() / 1000) + 86_400,
           });
         }
         const oldLookup = "/v1/checkout/sessions/" + old.id;
@@ -463,7 +485,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         }
         expires = Number(form.get("expires_at"));
       } else if (path === lookup + "/expire") {
-        expect(request.headers.get("idempotency-key")).toBe("egghead-team-expire:" + session.id);
+        // Builder sends no key of its own: Stripe would replay a stored failure.
+        expect(request.headers.get("idempotency-key") ?? "").not.toMatch(/^egghead-/);
         status = "expired";
         if (tried && endLag > 0) endPending = true;
         else if (tried) tried = { subscription: "incomplete_expired", invoices: ["void"] };
@@ -495,6 +518,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     stripe,
     calls,
     createKeys,
+    individualCreates,
     sessionExpands,
     pay: () => {
       status = "complete";
@@ -611,6 +635,7 @@ async function start(
     stripe,
     calls,
     createKeys,
+    individualCreates,
     sessionExpands,
     pay,
     decline,
@@ -945,6 +970,20 @@ async function start(
       )
       .parse(rows)[0];
   }
+  /** Moves the reservation's pinned expiry by `seconds`, as if pinned earlier. */
+  async function shiftExpiry(seconds: number) {
+    await pool.query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt', JSON_EXTRACT(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt') + ?) WHERE id = ?",
+      [seconds, personalOrgId(userId)],
+    );
+  }
+  /** The reservation as one made before web pinned an expiry. */
+  async function unpinExpiry() {
+    await pool.query(
+      "UPDATE egghead_Organization SET fields = JSON_REMOVE(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt') WHERE id = ?",
+      [personalOrgId(userId)],
+    );
+  }
   async function marker() {
     const [rows] = await pool.query(
       "SELECT JSON_EXTRACT(fields, '$.stripeSubscriptionCheckout') AS marker FROM egghead_Organization WHERE id = ?",
@@ -998,6 +1037,9 @@ async function start(
     userId,
     creates,
     createAttempts,
+    individualCreates,
+    unpinExpiry,
+    shiftExpiry,
     closes,
     decline,
     breakSessionReads,
@@ -1847,7 +1889,7 @@ for (const customer of ["saved", "new"] as const) {
       closes: 1,
     });
   });
-  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation if Stripe leaves the plan payable after the close`, async () => {
+  it(`a ${buyer} whose open individual checkout had a card declined keeps the reservation as declined-open if Stripe leaves the plan payable after the close`, async () => {
     const checkout = await ready();
     // Stripe closes the session but never ends the plan or voids the invoice.
     const { token, sessionId } = await checkout.leaveIndividual({
@@ -1858,7 +1900,7 @@ for (const customer of ["saved", "new"] as const) {
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await kept(checkout, token, { reason: "close-error", sessionId, error: true });
+      await kept(checkout, token, { reason: "declined-open", sessionId, error: true });
       expect(error.mock.calls.flat().join(" ")).toContain("alert=individual-expired-still-payable");
     } finally {
       error.mockRestore();
@@ -1877,12 +1919,20 @@ for (const customer of ["saved", "new"] as const) {
       );
       teamClick = await checkout.click(7).catch((error: unknown) => error);
     });
-    // The late reply cannot be stored, so the buyer never gets its link.
-    await expect(checkout.buyIndividual()).rejects.toThrow(
-      "Subscription checkout reservation changed before the session was stored.",
-    );
-    // The team click got past the settle step to its own create.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // The late reply cannot be stored, so the buyer never gets its link.
+      await expect(checkout.buyIndividual()).rejects.toThrow(
+        "Subscription checkout reservation changed before the session was stored.",
+      );
+      // The team click cleared the reservation, then got past the settle step to
+      // its own create, which this fixture stops.
+      expect(warn).toHaveBeenCalledWith(INDIVIDUAL_RESERVATION_CLEARED, { outcome: "no-session" });
+    } finally {
+      warn.mockRestore();
+    }
     expect(teamClick).toBeInstanceOf(Error);
+    expect(String(teamClick)).toContain("Membership payments are unavailable");
     expect(await checkout.marker()).toMatchObject({ paymentVersion: 1 });
   });
   it(`a ${buyer} whose individual checkout is a moment old is asked to try again`, async () => {
@@ -1925,7 +1975,7 @@ for (const customer of ["saved", "new"] as const) {
       await kept(checkout, token, { reason, error });
     },
   );
-  it(`a ${buyer} whose saved-customer read fails is kept as a database error, not a Stripe one`, async () => {
+  it(`a ${buyer} whose saved-customer read fails is kept as unexpected, not a Stripe error`, async () => {
     const checkout = await ready();
     const { token } = await checkout.leaveIndividual({ session: "lost", status: "expired" });
     const services = fixture.services();
@@ -1939,7 +1989,46 @@ for (const customer of ["saved", "new"] as const) {
         },
       },
     });
-    await kept(checkout, token, { reason: "database-error", error: true });
+    await kept(checkout, token, { reason: "unexpected-error", error: true });
+  });
+  it(`a ${buyer} whose Pro product has no merchant account keeps the reservation, with its own reason`, async () => {
+    const checkout = await ready();
+    const { token } = await checkout.leaveIndividual({ session: "lost", status: "expired" });
+    const services = fixture.services();
+    assert.ok(services);
+    fixture.services.mockReturnValue({
+      ...services,
+      adapter: { ...services.adapter, getMerchantProductForProductId: async () => null },
+    });
+    await kept(checkout, token, { reason: "no-merchant-account" });
+  });
+  it(`a ${buyer} whose reservation can't be read is kept, logged as unexpected and naming nothing`, async () => {
+    const checkout = await ready();
+    const { token, sessionId } = await checkout.leaveIndividual({ status: "expired" });
+    const services = fixture.services();
+    assert.ok(services);
+    const read = vi
+      .spyOn(getMembershipDatabase(), "transaction")
+      .mockRejectedValueOnce(new Error("connection lost"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        await settleIndividualReservation(services, {
+          userId: checkout.userId,
+          organizationId: personalOrgId(checkout.userId),
+        }),
+      ).toBe("support");
+      expect(warn.mock.calls).toEqual([
+        [INDIVIDUAL_RESERVATION_KEPT, { reason: "unexpected-error", error: expect.any(Object) }],
+      ]);
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const secret of [checkout.email, checkout.userId, token, sessionId])
+        expect(logged.includes(secret)).toBe(false);
+    } finally {
+      warn.mockRestore();
+      read.mockRestore();
+    }
+    expect(await checkout.marker()).toMatchObject({ token });
   });
   it(`a ${buyer} whose individual checkout is paid just before the close keeps the reservation`, async () => {
     const checkout = await ready();
@@ -2155,13 +2244,75 @@ for (const customer of ["saved", "new"] as const) {
     checkout.inFlightIndividual(async () => {
       second = await checkout.buyIndividual().catch((error: unknown) => error);
     });
+    const reservedAt = Math.floor(Date.now() / 1000);
     expect(await checkout.buyIndividual()).toMatchObject({ status: "ready" });
     // The second click waits, or replays the same attempt's create under its
     // own idempotency key, which Stripe answers with the session it made.
     // Never a second individual attempt.
     expect(second).not.toBeNull();
     expect(checkout.createAttempts()).toBe(2);
+    // The attempt pinned its expiry when it was reserved: 35 minutes.
+    const [asked] = checkout.individual()?.expiries ?? [];
+    assert.ok(asked);
+    expect(Math.abs(asked - (reservedAt + CHECKOUT_SESSION_SECONDS))).toBeLessThanOrEqual(5);
+    expect(await checkout.marker()).toMatchObject({ checkoutExpiresAt: asked });
+    // Every create of this one attempt, a replay included, asked for that value.
+    const sent = checkout.individualCreates;
+    expect(sent.length).toBeGreaterThan(0);
+    expect(new Set(sent.map((create) => create.attempt)).size).toBe(1);
+    expect(sent.map((create) => create.expiresAt)).toEqual(sent.map(() => asked));
   });
+  it(`a ${buyer}'s create that failed is replayed with the same expiry`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.inFlightIndividual(async () => {
+      throw new Error("Stripe is unavailable");
+    });
+    await checkout.buyIndividual().catch(() => null);
+    // Pinned a minute earlier: the replay must send the stored value, not a new one.
+    await checkout.shiftExpiry(-60);
+    checkout.inFlightIndividual(async () => {});
+    expect(await checkout.buyIndividual()).toMatchObject({ status: "ready" });
+    const sent = checkout.individualCreates;
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    assert.ok(first && second && first.expiresAt);
+    expect(second).toEqual({ attempt: first.attempt, expiresAt: first.expiresAt - 60 });
+    expect(await checkout.marker()).toMatchObject({ checkoutExpiresAt: first.expiresAt - 60 });
+  });
+  it(`a ${buyer}'s reservation from before the pin replays its create without an expiry`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.inFlightIndividual(async () => {
+      throw new Error("Stripe is unavailable");
+    });
+    await checkout.buyIndividual().catch(() => null);
+    await checkout.unpinExpiry();
+    checkout.inFlightIndividual(async () => {});
+    expect(await checkout.buyIndividual()).toMatchObject({ status: "ready" });
+    const sent = checkout.individualCreates;
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    assert.ok(first && second && first.expiresAt);
+    // The retry is built from the reservation alone, which now holds no
+    // expiry, as one made before web pinned it: it asks for none.
+    expect(second).toEqual({ attempt: first.attempt, expiresAt: 0 });
+    expect(await checkout.marker()).not.toHaveProperty("checkoutExpiresAt");
+  });
+  // A reservation now lapses with its 35-minute session, not after 24 hours.
+  // The billing check before every reservation still stops a second payment.
+  for (const [what, left] of [
+    ["was paid", { status: "complete", plan: "active", invoice: "paid" }],
+    ["had a card declined", { status: "expired", plan: "incomplete", invoice: "open" }],
+  ] as const)
+    it(`a ${buyer} whose individual session ran out and ${what}, before any webhook, can't start a second checkout`, async () => {
+      const checkout = await start("annual", 5, false, customer);
+      checkout.lapse();
+      await checkout.leaveIndividual({ ...left, age: CHECKOUT_SESSION_SECONDS + 600 });
+      expect(await checkout.buyIndividual()).toEqual({
+        status: "refused",
+        reason: "billing-elsewhere",
+      });
+      expect(checkout.individualCreates).toEqual([]);
+    });
   it(`a team click from a ${buyer} while the individual create is in flight opens no team session`, async () => {
     const checkout = await start("annual", 5, false, customer);
     let teamClick: unknown = null;
@@ -2793,6 +2944,33 @@ for (const guest of [true, false]) {
         await buysAgain(checkout, before);
       });
     }
+  if (guest)
+    it("a guest's older link settled twice after a refund close, before its claim, goes through both times", async () => {
+      const checkout = await start("annual", 5, true);
+      checkout.decline({ subscription: "canceled", invoices: ["paid"] });
+      checkout.lapse({ subscription: "canceled", invoices: ["paid"] });
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const before = await checkout.individualLink();
+        expect(await settleGuest(before)).toBe("paid");
+        await closeOrder(checkout);
+        errors.mockClear();
+        warn.mockClear();
+        // A second click, or a retry, before the first one claims the link.
+        expect(await settleGuest(before)).toBe("proceed");
+        expect(await settleGuest(before)).toBe("proceed");
+        expect(alertLines(errors, GUEST_TEAM_EXPIRED_PAID)).toEqual([]);
+        expectNoSecrets(warn, checkout, linkSecrets(before));
+        expect(await claimLink(checkout, before)).toMatchObject({
+          attempt: 2,
+          step: { kind: "open" },
+        });
+      } finally {
+        warn.mockRestore();
+        errors.mockRestore();
+      }
+    });
 
   it(`two deliveries at once finish a ${buyer}'s held order with one seat and one announcement`, async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});

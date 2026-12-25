@@ -70,6 +70,11 @@ export function deadlineTimeout(deadlineAt: number | undefined, code: string): n
   if (remaining <= 0) refuse(code);
   return Math.max(1, Math.min(5000, Math.floor(remaining)));
 }
+/** The time on the database's clock, the one that dates its rows. */
+export async function databaseTime(db: Db): Promise<string> {
+  const [row] = await queryRows(db, "SELECT UTC_TIMESTAMP(3) AS now", [], 5000);
+  return typeof row?.["now"] === "string" ? row["now"] : refuse("DATABASE_TIME_UNREADABLE");
+}
 export async function queryRows(
   db: Db,
   sql: string,
@@ -252,7 +257,7 @@ export async function inventory(db: Db): Promise<Column[]> {
       primary: r.primary === 1,
     }));
 }
-function sameWrittenValue(
+export function sameWrittenValue(
   column: string,
   actual: CellValues[number] | undefined,
   expected: CellValues[number],

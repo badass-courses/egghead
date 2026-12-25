@@ -160,8 +160,9 @@ export async function dispatchGrantEvent(
       if (!first) throw new Error("Grant preflight missing");
       assertBinding(first);
       // Lock financial identity before grant rows, including the no-grant case.
-      // Erasure has no shared global order: apply requires the grant writer
-      // paused, attested by the operator. A parked receipt never updates access.
+      // The erasure pass locks in another order, so the two can deadlock. Either
+      // side is safe to stop: this one answers 503 and Stripe delivers it again.
+      // A parked receipt never updates access.
       const customers = first.customerIds();
       const park = async (
         customerId: string | null,
