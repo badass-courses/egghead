@@ -43,6 +43,16 @@ const tombstones = z.tuple([
   z.unknown(),
 ]);
 
+/** Throws when the query fails, or when a row isn't what the schema says. */
+async function suppressionRows(db: RenewalSql, hmac: string) {
+  return tombstones.parse(
+    await db.execute(
+      "SELECT liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
+      [hmac],
+    ),
+  )[0];
+}
+
 /** Mail about someone's own plan: its renewal notice and its receipts. A lifted address
  * gets it in two cases only. Either the plan started after the lift, or the lift names
  * the Rails account that owns the plan. The address is the owner's address today. */
@@ -53,6 +63,8 @@ export function renewalSuppression(input: {
   ownerRailsUserId: string | null;
   subscriptionCreated: number;
   now: () => number;
+  /** Told when the address's row couldn't be read. The answer is still "suppressed". */
+  onUnreadable?: () => void;
 }) {
   return async (email: string): Promise<boolean> => {
     try {
@@ -66,12 +78,11 @@ export function renewalSuppression(input: {
       )
         return true;
       const hmac = await suppressionHmac(email, input.key);
-      const rows = tombstones.parse(
-        await input.db.execute(
-          "SELECT liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
-          [hmac],
-        ),
-      )[0];
+      const rows = await suppressionRows(input.db, hmac).catch(() => null);
+      if (rows === null) {
+        input.onUnreadable?.();
+        return true;
+      }
       if (rows.length === 0) return false;
       return rows.some((row) => {
         if (

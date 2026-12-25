@@ -154,9 +154,9 @@ these must hold too:
   access bridge's rule (`access/account-lift.ts`). It covers a member who already had the
   plan when their address was lifted.
 
-A lift for another account opens nothing, so a plan the erased account owned stays
-suppressed. So does an older plan whose owner has no known Rails id, or one lifted by a
-sign-in, which names no account.
+A lift for another account opens no older plan, so one the erased account owned stays
+suppressed. So does an older plan whose owner has no known Rails id, or whose address was
+lifted by a sign-in, which names no account.
 Missing key/identity/clock, malformed timestamps, and lookup failure all suppress.
 No tombstone mutation or consent inference.
 

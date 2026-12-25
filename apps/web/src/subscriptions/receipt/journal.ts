@@ -21,7 +21,7 @@ const duplicate = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
 /** Durable state machine, one row per Stripe invoice (no leases, TTL or delete):
  * absent or released -- claim --> claimed -- one mail attempt --> terminal.
- * claimed -- nothing left: refused (401, 403, 429) or suppression unread --> released.
+ * claimed -- the provider definitely refused the request (401, 403, 429) --> released.
  * A crash or an unproved response after the claim leaves claimed or ambiguous: never
  * mailed again. Per-invoice concurrency 1 keeps a released row to one taker.
  */
@@ -52,7 +52,7 @@ export function createReceiptJournal(db: RenewalSql): ReceiptJournal {
         if (!duplicate.safeParse(error).success)
           throw new FixedMessageError("Receipt journal claim unavailable");
       }
-      // Only a released row (nothing left) is taken back.
+      // Only a released row (the provider refused, nothing was accepted) is taken back.
       return update(
         "UPDATE SubscriptionReceiptClaim SET state = 'claimed', updatedAt = UTC_TIMESTAMP(3) WHERE invoiceId = ? AND state = 'released'",
         [invoiceId],

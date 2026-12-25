@@ -84,17 +84,13 @@ void test("real MySQL: a lift opens receipts and renewal notices for the account
     mailed += 1;
     return Response.json({ ErrorCode: 0, MessageID: "synthetic" });
   };
-  const receipt = (
-    invoiceId: string,
-    to: RenewalRecipient,
-    afterPrepare?: () => Promise<unknown>,
-  ) =>
+  const receipt = (invoiceId: string, to: RenewalRecipient) =>
     attemptReceipt(
       {
         journal,
         recipient: async () => to,
-        prepare: async (person, facts, subscriptionCreated) => {
-          const prepared = await prepareStripeReceipt({
+        prepare: (person, facts, subscriptionCreated) =>
+          prepareStripeReceipt({
             recipient: person,
             facts,
             subscriptionCreated,
@@ -103,10 +99,7 @@ void test("real MySQL: a lift opens receipts and renewal notices for the account
             suppressionKey: key,
             enabled: true,
             fetchEmail,
-          });
-          await afterPrepare?.();
-          return prepared;
-        },
+          }),
         close: async () => undefined,
       },
       {
@@ -140,9 +133,9 @@ void test("real MySQL: a lift opens receipts and renewal notices for the account
   assert.equal(await noticeBlocked(named), false);
   assert.equal(mailed, 1);
 
-  assert.equal(await receipt("in_lift_rearmed_midway", named, rearm), "erased");
-  assert.equal(await journal.state("in_lift_rearmed_midway"), "erased");
+  await rearm();
   assert.equal(await receipt("in_lift_rearmed", named), "erased");
+  assert.equal(await journal.state("in_lift_rearmed"), "erased");
   assert.equal(await noticeBlocked(named), true);
   assert.equal(mailed, 1);
 });

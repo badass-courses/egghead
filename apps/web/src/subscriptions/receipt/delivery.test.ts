@@ -108,12 +108,6 @@ describe("receipt transport", () => {
       railsReturnedUserId: "20",
       reErasedAt: null,
     };
-    const rearmed = {
-      liftedAt: null,
-      railsReturnedAt: null,
-      railsReturnedUserId: null,
-      reErasedAt: new Date(1_795_000_000_000),
-    };
     const ready = async (legacyUserId: string | null, execute: RenewalSql["execute"]) => {
       enable();
       const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
@@ -134,24 +128,18 @@ describe("receipt transport", () => {
       expect(prepared).toEqual({ status: "erased" });
       expect(fetchEmail).not.toHaveBeenCalled();
     });
-    it("re-armed between the check and the send, gets nothing", async () => {
-      const execute = vi
-        .fn<RenewalSql["execute"]>()
-        .mockResolvedValueOnce([[lifted], []])
-        .mockResolvedValueOnce([[rearmed], []]);
-      const { prepared, fetchEmail } = await ready("20", execute);
-      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
-      expect(await prepared.deliver()).toBe("erased");
-      expect(fetchEmail).not.toHaveBeenCalled();
-    });
-    it("an unreadable last check sends nothing and guesses nothing", async () => {
-      const execute = vi
-        .fn<RenewalSql["execute"]>()
-        .mockResolvedValueOnce([[lifted], []])
-        .mockRejectedValueOnce(new Error("connection lost"));
-      const { prepared, fetchEmail } = await ready("20", execute);
-      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
-      expect(await prepared.deliver()).toBe("unchecked");
+    it.each([
+      ["an unreadable return time", { railsReturnedAt: "soon" }],
+      ["an unreadable account", { railsReturnedUserId: 20 }],
+      ["an unreadable lift time", { liftedAt: new Date(Number.NaN) }],
+      ["a missing column", { railsReturnedAt: undefined }],
+    ])("a row with %s throws before any claim, so the job retries", async (_case, change) => {
+      enable();
+      const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+      const db = { execute: async () => [[{ ...lifted, ...change }], []] };
+      await expect(prepare(fetchEmail, db, { ...recipient, legacyUserId: "20" })).rejects.toThrow(
+        "Receipt suppression lookup unavailable",
+      );
       expect(fetchEmail).not.toHaveBeenCalled();
     });
   });

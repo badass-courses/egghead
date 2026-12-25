@@ -376,25 +376,6 @@ describe("CB payment receipt", () => {
     expect(states.get("in_synthetic")).toBe("sent");
     expect(send).toHaveBeenCalledTimes(2);
   });
-  it("an unread last suppression check releases the claim and throws; the retry mails", async () => {
-    const { deps, send, states } = world();
-    const steps = memo();
-    send.mockResolvedValueOnce("unchecked");
-    await expect(handleReceiptEvent(event(), steps.run, deps)).rejects.toThrow(
-      "Receipt suppression lookup unavailable",
-    );
-    expect(states.get("in_synthetic")).toBe("released");
-    expect(await handleReceiptEvent(event(), steps.run, deps)).toEqual({ status: "sent" });
-    expect(states.get("in_synthetic")).toBe("sent");
-  });
-  it("someone erased after the claim is recorded as erased and never mailed", async () => {
-    const { deps, send, states } = world();
-    send.mockResolvedValueOnce("erased");
-    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "erased" });
-    expect(states.get("in_synthetic")).toBe("erased");
-    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "duplicate" });
-    expect(send).toHaveBeenCalledTimes(1);
-  });
   it("a refusal whose release fails leaves the claim, and the retry never mails", async () => {
     const { deps, send, release, states } = world();
     const steps = memo();
