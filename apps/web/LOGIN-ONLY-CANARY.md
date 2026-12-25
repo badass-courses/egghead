@@ -63,17 +63,17 @@ Include the deployed email-action `Next-Action` identifier on any alternate path
 For existing members only. GitHub's answer goes to one lookup, `findGithubMember`, which returns one member's own stored address or nothing:
 
 1. **The linked GitHub id comes first and decides.** If its member is refused, the addresses are never tried.
-2. **Without a link, every address GitHub has verified counts**, not only the primary one, and exactly one member must hold them. Unverified and look-alike addresses never match.
+2. **Without a link, every address GitHub has verified counts**, not only the primary one, and exactly one member must hold them. Unverified and look-alike addresses never match. GitHub is asked for one page of 100 addresses. If the page is full or GitHub names a next one, the sign-in fails instead of deciding on part of the list.
 3. **Suppression refuses either way.** Every verified GitHub address and the member's own address are checked, linked or not. The erasure sentinel is refused by id and by address. Session reads keep checking the member's own address.
-4. **Only sessions are written.** The new one is stored, then the one it replaces in that browser is ended, whoever it belonged to. No user is created and no link row is stored: `linkAccount` does nothing, and the next sign-in matches the same verified address again. The auth writer needs `SELECT` on `egghead_Account` and no other new grant.
+4. **Only sessions are written, and only for the member chosen.** Auth.js looks the member up again after the lookup. If a link or address changed in between and it finds someone else, no session is stored. Otherwise the new one is stored, then the one it replaces in that browser is ended, whoever it belonged to. No user is created and no link row is stored: `linkAccount` does nothing, and the next sign-in matches the same verified address again. The auth writer needs `SELECT` on `egghead_Account` and no other new grant.
 
 The person has already proved the GitHub account is theirs, so an answer only tells them about their own addresses. Even so, unknown, erased, suppressed and ambiguous people get one identical response:
 
-| `/login?error=`         | When                                                                                                               |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `GithubNoMember`        | No single member may sign in.                                                                                      |
-| `GithubEmailUnverified` | No link, and GitHub has verified no address. A refused linked member with no verified address also gets this one.  |
-| `OAuthCallbackError`    | Cancelled at GitHub, GitHub down or too slow, a wrong `state`, a failed database read or incomplete configuration. |
+| `/login?error=`         | When                                                                                                                                                                    |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GithubNoMember`        | No single member may sign in.                                                                                                                                           |
+| `GithubEmailUnverified` | No link, and GitHub has verified no address. A refused linked member with no verified address also gets this one.                                                       |
+| `OAuthCallbackError`    | Cancelled at GitHub, GitHub down or too slow, 100 or more addresses, a wrong `state`, a failed database read, a member that changed midway or incomplete configuration. |
 
 Auth.js answers most failures with `Configuration`, which email links share, so the route renames it on GitHub callbacks only. "Connect GitHub" on the profile page stays off in this mode through its own check, `isGithubConnectAvailable`, because connecting would write a link.
 

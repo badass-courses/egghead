@@ -22,6 +22,8 @@ type RunningCallback = {
   signal: AbortSignal;
   /** The browser's session before it, which Auth.js never sees. */
   replacedSession: string | null;
+  /** The one member it may sign in, once `findGithubMember` has chosen. */
+  memberId: string | null;
 };
 const callbacks = new AsyncLocalStorage<RunningCallback>();
 
@@ -54,9 +56,9 @@ function sessionToken(request: Request) {
   );
 }
 
-/** The session a GitHub callback is about to replace, or null outside one. */
-export function replacedGithubSession() {
-  return callbacks.getStore()?.replacedSession ?? null;
+/** The GitHub callback this code runs in, or undefined for any other request. */
+export function runningGithubCallback() {
+  return callbacks.getStore();
 }
 
 /**
@@ -125,7 +127,7 @@ export async function withGithubCallbackDeadline<T>(operation: () => Promise<T>,
   });
   try {
     const signal = AbortSignal.any([ended.signal, request.signal]);
-    const callback = { signal, replacedSession: sessionToken(request) };
+    const callback = { signal, replacedSession: sessionToken(request), memberId: null };
     return await Promise.race([callbacks.run(callback, operation), expired]);
   } finally {
     clearTimeout(timer);

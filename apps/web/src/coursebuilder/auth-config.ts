@@ -104,6 +104,7 @@ const resolvedAuthConfig = createAuthConfig({
   ...(loginOnlyStorage
     ? {
         allowNewUsers: false,
+        githubMembersOnly: true,
         authorizeSignIn: async (email: string | null | undefined, phase) => {
           requireConstrainedAuth();
           // Initial requests acknowledge every identity identically. Storage

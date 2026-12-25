@@ -137,14 +137,23 @@ async function fetchGithubEmails(accessToken: string | undefined): Promise<GitHu
   }
 }
 
-/** As above, but GitHub being down is an error, never "no verified email". */
+/** GitHub's largest page. Its default holds only 30. */
+const GITHUB_EMAIL_PAGE = 100;
+
+/**
+ * As above, but GitHub being down is an error, never "no verified email", and
+ * so is a list that may go on: an address left unread could be a second
+ * member's or a suppressed one.
+ */
 async function requireGithubEmails(accessToken: string | undefined): Promise<GitHubEmail[]> {
-  // Every address matters here, and GitHub's default page holds only 30.
-  const url = `${GITHUB_API_BASE_URL}/user/emails?per_page=100`;
+  const url = `${GITHUB_API_BASE_URL}/user/emails?per_page=${GITHUB_EMAIL_PAGE}`;
   const response = await githubRequest(url, accessToken, true);
   if (!response.ok) throw new Error("GitHub email request failed");
   const emails: unknown = await response.json();
   if (!Array.isArray(emails)) throw new Error("GitHub returned an invalid email list");
+  const more = /;\s*rel="?next\b/i.test(response.headers.get("link") ?? "");
+  if (more || emails.length >= GITHUB_EMAIL_PAGE)
+    throw new Error("GitHub has more email addresses than one page");
   return emails.filter(isGithubEmail);
 }
 

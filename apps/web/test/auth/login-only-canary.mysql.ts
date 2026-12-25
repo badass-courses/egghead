@@ -666,9 +666,12 @@ it("a GitHub link decides when the verified address belongs to another member", 
   });
   expect(await count("Account")).toBe(1);
 });
-it.each(["unknown", "look-alike", "two members", "suppressed", "linked and suppressed"])(
+const REFUSED = ["unknown", "look-alike", "two members", "suppressed", "linked and suppressed"];
+it.each([...REFUSED, "erased, link left behind"])(
   "GitHub refuses with one answer and writes nothing: %s",
   async (kind) => {
+    if (kind.startsWith("erased")) await seedGithubLink("physical-erased");
+    if (kind.startsWith("erased")) githubEmails = ["physical-erased@example.test"];
     if (kind === "unknown") githubEmails = ["physical-unknown@example.test"];
     // The database's own comparison matches this one to the member.
     if (kind === "look-alike") githubEmails = ["physical-mémber@example.test"];

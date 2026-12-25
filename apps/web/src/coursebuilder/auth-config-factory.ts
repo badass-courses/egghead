@@ -20,6 +20,8 @@ type CreateAuthConfigOptions = {
     phase: "request" | "callback",
   ) => Promise<boolean>;
   allowNewUsers?: boolean;
+  /** Refuse a GitHub sign-in that `findMember` did not decide. */
+  githubMembersOnly?: boolean;
   secret?: string | undefined;
 };
 
@@ -36,6 +38,7 @@ export function createAuthConfig({
   onVerifiedEmailSignIn,
   authorizeSignIn,
   allowNewUsers,
+  githubMembersOnly,
   secret,
 }: CreateAuthConfigOptions) {
   return {
@@ -70,10 +73,12 @@ export function createAuthConfig({
         }
         // Existing-member mode already decided who this GitHub account is.
         // `user` is a separate read of the link, so it must be that member too.
+        // With no decision on the profile, that mode refuses as well.
         const memberError = account?.provider === "github" ? githubMemberError(profile) : undefined;
-        if (memberError !== undefined) {
+        if (memberError !== undefined || (githubMembersOnly && account?.provider === "github")) {
           if (memberError) return `/login?error=${memberError}`;
           const same =
+            memberError === null &&
             user.email &&
             profile?.email &&
             normalizeSuppressionEmail(user.email) === normalizeSuppressionEmail(profile.email);

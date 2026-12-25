@@ -6,7 +6,7 @@ import { isLoginOnlySuppressed, createLoginOnlySuppressionCheck } from "./login-
 import { getAuthMysqlPool } from "../db/auth-database";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
-import { replacedGithubSession } from "../coursebuilder/github-callback";
+import { runningGithubCallback } from "../coursebuilder/github-callback";
 import { requireConstrainedAuth } from "../coursebuilder/login-only-canary";
 import {
   getAuthCourseBuilderAdapter,
@@ -96,7 +96,11 @@ async function findGithubMember(github: { id: string; emails: readonly string[] 
   if (!member || candidates.length > 1) return null;
   const [id, email] = member;
   const refused = await isLoginOnlySuppressed(email);
-  return found.suppressed || refused || isErasureSentinelUser({ id, email }) ? null : email;
+  if (found.suppressed || refused || isErasureSentinelUser({ id, email })) return null;
+  // Auth.js gets only the address, so the session is held to this id as well.
+  const callback = runningGithubCallback();
+  if (callback) callback.memberId = id;
+  return email;
 }
 
 /** Built inside the deferred task, never selected through a context cache.
@@ -165,13 +169,19 @@ export function getLoginOnlyAuthStorage() {
     async createUser() {
       throw new Error("Login-only registration is closed");
     },
+    // Auth.js looks a GitHub member up again after `findGithubMember` chose one.
+    // If a link or address changed in between, no session is stored.
+    //
     // Auth.js never sees the session a GitHub callback replaces, so it is ended
     // here: that browser can no longer use it. The new one is stored first, and
     // stands even if the old row then stays until it expires.
     async createSession(session: Parameters<NonNullable<typeof adapter.createSession>>[0]) {
       if (!adapter.createSession) throw new Error("Auth session storage is unavailable");
+      const github = runningGithubCallback();
+      if (github && github.memberId !== session.userId)
+        throw new Error("GitHub sign-in reached a member it did not choose");
       const created = await adapter.createSession(session);
-      const replaced = replacedGithubSession();
+      const replaced = github?.replacedSession;
       try {
         if (replaced) await adapter.deleteSession?.(replaced);
       } catch {
