@@ -65,9 +65,10 @@ For existing members only. GitHub's answer goes to one lookup, `findGithubMember
 1. **The linked GitHub id comes first and decides.** If its member is refused, the addresses are never tried.
 2. **Without a link, every address GitHub has verified counts**, not only the primary one, and exactly one member must hold them. Unverified and look-alike addresses never match. GitHub is asked for one page of 100 addresses. If the page is full or GitHub names a next one, the sign-in fails instead of deciding on part of the list.
 3. **Suppression refuses either way.** Every verified GitHub address and the member's own address are checked, linked or not. The erasure sentinel is refused by id and by address. Session reads keep checking the member's own address.
-4. **Only sessions are written, and only for the member chosen.** Auth.js looks the member up again after the lookup. If a link or address changed in between and it finds someone else, no session is stored. Otherwise the new one is stored, then the one it replaces in that browser is ended, whoever it belonged to. No user is created and no link row is stored: `linkAccount` does nothing, and the next sign-in matches the same verified address again. The auth writer needs `SELECT` on `egghead_Account` and no other new grant.
+4. **A member who disconnected GitHub is refused**, by link and by address, until the note on them is removed. See [Disconnecting GitHub](#disconnecting-github).
+5. **Only sessions are written, and only for the member chosen.** Auth.js looks the member up again after the lookup. If a link or address changed in between and it finds someone else, no session is stored. The new session goes in one transaction that locks the member's row and reads the note again first. Then the session it replaces in that browser is ended, whoever it belonged to. No user is created and no link row is stored: `linkAccount` does nothing, and the next sign-in matches the same verified address again.
 
-The person has already proved the GitHub account is theirs, so an answer only tells them about their own addresses. Even so, unknown, erased, suppressed and ambiguous people get one identical response:
+The person has already proved the GitHub account is theirs, so an answer only tells them about their own addresses. Even so, unknown, erased, suppressed, disconnected and ambiguous people get one identical response:
 
 | `/login?error=`         | When                                                                                                                                                                    |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -81,12 +82,28 @@ The callback also runs on its own terms, so GitHub cannot affect email sign-in:
 
 - **Separate slots.** Each instance holds at most 20 GitHub callbacks, counted apart from the 50 email slots. A slow GitHub cannot refuse an email sign-in. A callback beyond the limit goes to `/login?error=OAuthCallbackError` with no Auth.js work.
 - **Time limits.** One GitHub request may take 5 seconds, body included, and the whole callback 10 seconds. The overall limit redirects to the same `/login` error. Either limit logs exactly `[auth] GitHub sign-in timed out`.
-- **Nothing outlives the callback.** However it ends (answered, timed out, failed, or the browser left), the GitHub request in flight is aborted, no later one is sent, and the request's database authority is withdrawn. A statement the database has already received can still finish. At worst that leaves a session row nobody holds a cookie for, until it expires.
+- **Nothing outlives the callback.** However it ends (answered, timed out, failed, or the browser left), the GitHub request in flight is aborted, no later one is sent, and the request's database authority is withdrawn. A statement the database has already received can still finish. A session being stored is rolled back, unless its commit was already sent. At worst that leaves a session row nobody holds a cookie for, until it expires.
 - **GitHub only.** Requests go to `github.com` and `api.github.com`, and redirects are refused.
 - **Response floor.** The 700 ms bucket still applies. Three GitHub requests often outlast one bucket, so a callback never logs the floor alarm.
-- **No current session.** The callback never sees the browser's session cookie. Otherwise Auth.js would attach the GitHub account to whoever is signed in. The path is matched the way Auth.js matches it, including doubled slashes after `/api/auth`. A new session replaces the old cookie and expires any split `.0`, `.1` parts of it, and the old row is deleted. If that delete fails the sign-in still stands, the row stays until it expires, and the log says exactly `[auth] GitHub sign-in could not end the replaced session`. A sign-in that fails leaves the current session alone.
+- **No current session.** The callback never sees the browser's session cookie. Otherwise Auth.js would attach the GitHub account to whoever is signed in. The path is matched the way Auth.js matches it, including doubled slashes after `/api/auth`. A new session replaces the old cookie and expires any split `.0`, `.1` parts of it, and the old row is deleted. If the callback ends during that delete, the browser can end up signed out, and signing in again fixes it. If the delete fails the sign-in still stands, the row stays until it expires, and the log says exactly `[auth] GitHub sign-in could not end the replaced session`. A sign-in that fails leaves the current session alone.
 
-In this mode the GitHub provider (`createGithubProvider({ findMember })`) checks `state` as well as PKCE, and treats a failed email request as a failed sign-in, not as "no verified email". Beta and standard sign-in keep their own checks, requests, links and slots. `test/auth/github-callback.test.ts` proves the limits, and `test/auth/github-sign-in.test.ts` proves the member rules and beta's unchanged behaviour through the assembled app, both against a fake GitHub. The physical MySQL suite repeats the main cases with read-only access to the link table.
+In this mode the GitHub provider (`createGithubProvider({ findMember })`) checks `state` as well as PKCE, and treats a failed email request as a failed sign-in, not as "no verified email". Beta and standard sign-in keep their own checks, requests, links and slots. `test/auth/github-callback.test.ts` proves the limits, and `test/auth/github-sign-in.test.ts` proves the member rules and beta's unchanged behaviour through the assembled app, both against a fake GitHub. The physical MySQL suite repeats the main cases.
+
+### Disconnecting GitHub
+
+The profile page's GitHub box has its own version in this mode (`MemberGithubControl`), because there is nothing to connect. A member can turn GitHub off whether they have a stored link or only match by address. `disconnectMemberGithub` does it in one transaction on the auth login:
+
+1. Set `githubDisconnectedAt` in the member's own `egghead_User.fields`, and keep every other key. This locks their row, so a GitHub sign-in under way either sees the note and stores nothing, or stored its session first and loses it in step 3.
+2. Delete each of their stored GitHub links.
+3. End every session of theirs except this browser's. A session does not record how it began, so this is the only way to be sure none came from GitHub. The builder uses the same table, so an instructor is signed out there too.
+
+If any step fails, nothing changes and the page says so. Email links are not affected by the note. It is refused when email sign-in is not configured, because nothing would be left.
+
+The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected". Nothing in this mode removes the note: support does.
+
+Every writer of `egghead_User.fields` must keep keys it does not know. Set one key with `JSON_SET` or merge, never replace the column.
+
+The auth writer needs, beyond the email flow's grants: `SELECT` and `DELETE` on `egghead_Account`, and `UPDATE` on `egghead_User.fields`. It already needs `DELETE` on `egghead_Session`.
 
 ## Local proof
 
