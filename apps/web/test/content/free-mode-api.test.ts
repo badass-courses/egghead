@@ -82,16 +82,53 @@ for (const handler of [GET, POST]) {
     expect(deps.get).not.toHaveBeenCalled();
     expect(deps.post).not.toHaveBeenCalled();
   });
-  it(`${handler.name} preserves SDK checkout delegation with flag off`, async () => {
-    const response = await handler(
-      new NextRequest("https://egghead.io/api/coursebuilder/checkout/stripe?productId=synthetic"),
-    );
-    expect(response.status).toBe(200);
-    expect(handler === GET ? deps.get : deps.post).toHaveBeenCalledOnce();
-  });
-  it(`${handler.name} does not block the session endpoint in free mode`, async () => {
-    vi.stubEnv("EGGHEAD_FREE_MODE", "1");
-    const response = await handler(new NextRequest("https://egghead.io/api/coursebuilder/session"));
-    expect(response.status).toBe(200);
+  // Every route the published package has, and spellings of the open ones.
+  it.each([
+    "checkout/stripe?productId=synthetic",
+    "prices-formatted",
+    "redeem",
+    "claimed",
+    "claimed/stripe",
+    "transfer",
+    "refund",
+    "refund/stripe",
+    "lookup",
+    "create-magic-link",
+    "subscribe-to-list",
+    "subscriber",
+    "purchases?userId=synthetic",
+    "srt?videoResourceId=synthetic",
+    "nameUpdate",
+    "webhook",
+    "webhook/deepgram",
+    "webhook/stripe/claimed",
+    "session/claimed",
+    "%63laimed",
+    "x/../claimed",
+    "/claimed",
+    "",
+    ...(handler === GET ? ["webhook/stripe"] : ["session"]),
+  ])(`${handler.name} closes %s`, async (path) => {
+    const url = `https://egghead.io/api/coursebuilder/${path}`;
+    const response = await handler(new NextRequest(url, { method: handler.name }));
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("");
+    for (const reached of [deps.get, deps.post, deps.webhook])
+      expect(reached).not.toHaveBeenCalled();
   });
 }
+it.each([
+  ["session", "0"],
+  ["session/", "0"],
+  ["session", "1"],
+])("keeps %s open with free mode %s", async (path, freeMode) => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", freeMode);
+  const response = await GET(new NextRequest(`https://egghead.io/api/coursebuilder/${path}`));
+  expect(await response.text()).toBe("get");
+});
+it("keeps the Stripe webhook open", async () => {
+  const url = "https://egghead.io/api/coursebuilder/webhook/stripe";
+  const response = await POST(new NextRequest(url, { method: "POST" }));
+  expect(await response.text()).toBe("post");
+  expect(deps.webhook).toHaveBeenCalledOnce();
+});

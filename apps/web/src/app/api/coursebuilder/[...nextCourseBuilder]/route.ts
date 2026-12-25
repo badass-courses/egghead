@@ -16,6 +16,13 @@ function courseBuilderPath(request: Request) {
   return new URL(request.url).pathname.replace(/\/+$/, "");
 }
 
+/** The site uses one route for each method. The package's others are closed. */
+const OPEN = {
+  GET: "/api/coursebuilder/session",
+  POST: "/api/coursebuilder/webhook/stripe",
+};
+const closed = () => new Response(null, { status: 404 });
+
 async function dedicatedCheckoutResponse(request: NextRequest) {
   if (courseBuilderPath(request).split("/")[3] !== "checkout") return null;
   const url = new URL(request.url);
@@ -40,27 +47,23 @@ function freeModeCommerceResponse(request: Request): Response | null {
 export async function GET(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
-  if (isReadOnlyBeta() && courseBuilderPath(request) !== "/api/coursebuilder/session") {
-    return new Response(null, { status: 404 });
-  }
+  const open = courseBuilderPath(request) === OPEN.GET;
+  if (isReadOnlyBeta() && !open) return closed();
   const dedicatedCheckout = await dedicatedCheckoutResponse(request);
   if (dedicatedCheckout) return dedicatedCheckout;
-  return handlers.GET(request);
+  return open ? handlers.GET(request) : closed();
 }
 export async function POST(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
+  const open = courseBuilderPath(request) === OPEN.POST;
   if (isReadOnlyBeta()) {
-    return courseBuilderPath(request) === "/api/coursebuilder/webhook/stripe"
-      ? Response.json({ received: true, skipped: "writes-blocked" })
-      : new Response(null, { status: 404 });
+    return open ? Response.json({ received: true, skipped: "writes-blocked" }) : closed();
   }
   const dedicatedCheckout = await dedicatedCheckoutResponse(request);
   if (dedicatedCheckout) return dedicatedCheckout;
-  if (
-    localWorkshopPurchasesEnabled() &&
-    new URL(request.url).pathname.endsWith("/webhook/stripe")
-  ) {
+  if (!open) return closed();
+  if (localWorkshopPurchasesEnabled()) {
     const services = getWorkshopPayments();
     const signature = request.headers.get("stripe-signature");
     const secret = getEnv("STRIPE_WEBHOOK_SECRET");
