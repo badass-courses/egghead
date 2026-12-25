@@ -1,15 +1,21 @@
 "use server";
 
+import { createActionURL } from "@auth/core";
 import { revalidatePath } from "next/cache";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { isEmailAuthConfigured, isGithubConnectAvailable } from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { sessionToken } from "../../coursebuilder/github-callback";
+import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
+import { withLoginOnlyRequestPhase } from "../../coursebuilder/login-only-deferred-work";
 import { profileNameSchema } from "../../profile/contracts";
 import { updatePrivateProfileName } from "../../profile/data";
 import { disconnectPrivateGithubAccount } from "../../profile/github-disconnect";
 import { isReadOnlyBeta } from "../../runtime";
 import { signIn, signOut } from "../../server/auth";
+import { disconnectMemberGithub } from "../../server/login-only-github";
 import { getMembershipBillingPortalUrl } from "../../subscriptions/billing";
 
 export type GithubDisconnectActionResult =
@@ -73,17 +79,37 @@ export async function updateProfileName(formData: FormData) {
   redirect("/profile?updated=name");
 }
 
+/** The session token `auth()` read for this request: Auth.js picks the cookie by
+ * the site's protocol.
+ */
+async function currentSessionToken() {
+  const sent = new Headers(await headers());
+  const protocol = sent.get("x-forwarded-proto") ?? "https";
+  const site = createActionURL("session", protocol, sent, process.env, {});
+  return sessionToken(sent, site.protocol === "https:");
+}
+
 export async function disconnectGithubAccount(): Promise<GithubDisconnectActionResult> {
   if (isReadOnlyBeta()) return { status: "unauthorized" };
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) return { status: "unauthorized" };
 
   try {
-    const result = await disconnectPrivateGithubAccount({
+    const owner = {
       actorUserId: currentUser.id,
       profileUserId: currentUser.id,
       emailSignInAvailable: isEmailAuthConfigured() && Boolean(currentUser.email?.trim()),
-    });
+    };
+    if (isLoginOnlyCanary()) {
+      const token = await currentSessionToken();
+      if (!token) return { status: "unauthorized" };
+      const result = await withLoginOnlyRequestPhase(async () =>
+        disconnectMemberGithub({ ...owner, sessionToken: token }),
+      );
+      if (result.status === "disconnected") revalidatePath("/profile");
+      return result;
+    }
+    const result = await disconnectPrivateGithubAccount(owner);
 
     if (result.status === "disconnected") {
       revalidatePath("/profile");
