@@ -1442,10 +1442,19 @@ it('the billing alert codes do not change', () => {
 		signup: {
 			payable: '[signup] Expired signup checkout may still be payable alert=signup-expired-still-payable',
 			forbidden: '[signup] Stripe key cannot read invoices alert=signup-invoices-forbidden',
+			unchecked: '[signup] Closed a signup checkout, but could not check it alert=signup-closed-unchecked',
 		},
 		team: {
 			payable: '[team] Expired team checkout may still be payable alert=team-expired-still-payable',
 			forbidden: '[team] Stripe key cannot read invoices alert=team-invoices-forbidden',
+			unchecked: '[team] Closed a team checkout, but could not check it alert=team-closed-unchecked',
+		},
+		individual: {
+			payable:
+				'[checkout] Expired individual checkout may still be payable alert=individual-expired-still-payable',
+			forbidden: '[checkout] Stripe key cannot read invoices alert=individual-invoices-forbidden',
+			unchecked:
+				'[checkout] Closed an individual checkout, but could not check it alert=individual-closed-unchecked',
 		},
 	})
 })
