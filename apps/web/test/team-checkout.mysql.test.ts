@@ -485,7 +485,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         }
         expires = Number(form.get("expires_at"));
       } else if (path === lookup + "/expire") {
-        expect(request.headers.get("idempotency-key")).toBe("egghead-team-expire:" + session.id);
+        // Builder sends no key of its own: Stripe would replay a stored failure.
+        expect(request.headers.get("idempotency-key") ?? "").not.toMatch(/^egghead-/);
         status = "expired";
         if (tried && endLag > 0) endPending = true;
         else if (tried) tried = { subscription: "incomplete_expired", invoices: ["void"] };

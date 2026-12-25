@@ -30,8 +30,8 @@ GitHub account. Those are in the private files.
 - **GitHub sign-in must still be off, for the first job.** The dry run and the apply
   both ask the new site and stop if it is on. Rails is no longer right about links
   after that. Clearing a note works either way. **Don't turn it on during an apply.**
-- A database login: read-only for a dry run, one that can write for an apply, and
-  never the app's own.
+- A database login that isn't the app's own. For a dry run it only reads. For an
+  apply, **make one that can write for that run alone, and delete it straight after.**
 - A read-only login for Rails, for the first job.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL` and
@@ -54,7 +54,13 @@ GitHub account. Those are in the private files.
 
 ## Match the links to Rails
 
-Run it close to the switch. Everything has to happen within 24 hours of step 1.
+**Run it again right before GitHub sign-in goes on, even if it has run before.** Until
+then, members keep linking and unlinking GitHub on the existing site. Each run needs
+its own export, plan and approval, all within 24 hours of step 1.
+
+The first real run was on December 25, 2026. It did exactly what its plan said and
+skipped nobody. A new export and dry run then found nothing left to do, and three
+links picked at random matched Rails. The counts are in its private folder.
 
 1. Read Rails. The file holds account numbers, GitHub ids and hashes of addresses.
 
@@ -78,29 +84,30 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
 3. Read the counts. `remove`, `move` and `add` are what an apply would do.
    `forAPerson` is what waits for an answer.
 
-   | Count                         | What it means                                                                                                   |
-   | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
-   | `keep.matches`                | The same on both sites.                                                                                         |
-   | `keep.matchesShared`          | Several Rails accounts have this GitHub account. The link stays where it is.                                    |
-   | `keep.decided`                | A person said it stays.                                                                                         |
-   | `add.missing`                 | Rails has the link and the new site doesn't.                                                                    |
-   | `add.decided`                 | A person said who gets it, and nobody has it.                                                                   |
-   | `move.decided`                | A person gave it to another member. It moves, or it stays where it is.                                          |
-   | `remove.goneFromRails`        | Their Rails account has no GitHub any more.                                                                     |
-   | `remove.changedOnRails`       | Their Rails account has a different GitHub. That one is added.                                                  |
-   | `remove.disconnected`         | They turned GitHub off here.                                                                                    |
-   | `skip.linkedToAnother`        | A member can't have it, because it stays linked to someone else.                                                |
-   | `skip.disconnected`           | Rails has a link, but they turned GitHub off here.                                                              |
-   | `skip.erased`, `skip.banned`  | An erased, suppressed or banned member gets none.                                                               |
-   | `skip.notHere`, `skip.shared` | Nobody on the new site could have it.                                                                           |
-   | `person.sharedProElsewhere`   | Shared. The linked account has no Pro, and another one does.                                                    |
-   | `person.sharedLinkedUnused`   | Shared. The linked account has no Pro and looks unused on both sites, and another has been used on one of them. |
-   | `person.sharedUnlinked`       | Shared, and linked to nobody here.                                                                              |
-   | `person.emailDiffers`         | The address isn't the same on both sites, or Rails has none.                                                    |
-   | `person.hasToken`             | The link has a token.                                                                                           |
-   | `person.unexplained`          | It is linked to nobody, or to an erased, suppressed or new-site-only member.                                    |
-   | `person.anotherGithub`        | They would end up with two GitHub accounts.                                                                     |
-   | `person.decisionRefused`      | The decisions file asks for something that isn't allowed.                                                       |
+   | Count                         | What it means                                                                                                                             |
+   | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+   | `keep.matches`                | The same on both sites.                                                                                                                   |
+   | `keep.matchesShared`          | Several Rails accounts have this GitHub account. The link stays where it is.                                                              |
+   | `keep.decided`                | A person said it stays.                                                                                                                   |
+   | `add.missing`                 | Rails has the link and the new site doesn't.                                                                                              |
+   | `add.decided`                 | A person said who gets it, and nobody has it.                                                                                             |
+   | `move.decided`                | A person gave it to another member. It moves, or it stays where it is.                                                                    |
+   | `remove.goneFromRails`        | Their Rails account has no GitHub any more.                                                                                               |
+   | `remove.changedOnRails`       | Their Rails account has a different GitHub. That one is added.                                                                            |
+   | `remove.disconnected`         | They turned GitHub off here.                                                                                                              |
+   | `skip.linkedToAnother`        | A member can't have it, because it stays linked to someone else.                                                                          |
+   | `skip.disconnected`           | Rails has a link, but they turned GitHub off here.                                                                                        |
+   | `skip.erased`, `skip.banned`  | An erased, suppressed or banned member gets none.                                                                                         |
+   | `skip.notHere`, `skip.shared` | Nobody on the new site could have it.                                                                                                     |
+   | `person.sharedProElsewhere`   | Shared. The linked account has no Pro, and another one does.                                                                              |
+   | `person.sharedLinkedUnused`   | Shared. The linked account has no Pro and looks unused on both sites, and another has been used on one of them.                           |
+   | `person.sharedUnlinked`       | Shared, and linked to nobody here.                                                                                                        |
+   | `person.emailDiffers`         | The address isn't the same on both sites, or Rails has none.                                                                              |
+   | `person.hasToken`             | The link has a token.                                                                                                                     |
+   | `person.suppressed`           | It is linked to a member whose address was erased once, and who may have come back. It stays, unless a decision gives it to someone else. |
+   | `person.unexplained`          | It is linked to nobody, or to an erased or new-site-only member.                                                                          |
+   | `person.anotherGithub`        | They would end up with two GitHub accounts.                                                                                               |
+   | `person.decisionRefused`      | The decisions file asks for something that isn't allowed.                                                                                 |
 
    **Stop if `remove` is more than a handful.** It should only be members who
    changed something on the existing site lately. A large number means the export or
@@ -168,6 +175,137 @@ change is recorded just after it is made. The next run records that one as `alre
 **Don't run this job once Rails is no longer where members change their GitHub
 link.** It would put old links back.
 
+## Undo one change
+
+`plan.json` and the receipts hold what you need. The receipt has `userId` and
+`github`, and the plan also has `railsId` and `emailSha256`. Undo only a change whose
+line says `done`. After a crash, one of ours can be missing from its receipt and say
+`already` in the next one. If it does, stop and ask Piston and Lockjaw.
+
+**A wrong move is only half covered.** Its entry has the values of the member who got
+the link, not of the one who had it. While GitHub sign-in is off, stop and ask Piston
+and Lockjaw. Once it is on,
+[take the link out](#take-out-a-link-that-shouldnt-have-been-added) for the member who
+got it, then ask about the one who had it.
+
+### While GitHub sign-in is off
+
+**Put Rails right, then do steps 1 to 5 again.** Don't change the link by hand: the
+next run copies Rails and would change it back.
+
+- **A wrong link was added.** Remove GitHub from that Rails account. The member can,
+  in their settings there, or an admin can. **If a line in the decisions file gave them
+  this link, take that line out too.** With it, the link stays and is listed as
+  `person.decisionRefused`. Before the apply, check that `plan.json` has the link under
+  `removals`.
+- **A link was wrongly removed.** If Rails doesn't have it, the member connects GitHub
+  again on the existing site. If its `why` in the plan is `disconnected`, they turned
+  GitHub off here, so first
+  [let them use it again](#let-one-member-use-github-again). If several Rails accounts
+  have this GitHub account, it may need a line in the decisions file. Before the apply,
+  check that `plan.json` has the link under `additions`.
+
+### Once GitHub sign-in is on
+
+The tool can't match links any more, so this is SQL. **It is tested on MySQL 8, and
+not yet on PlanetScale.** Try it on a PlanetScale branch before it is needed.
+
+1. Put the real values in place of the words in capitals, in every statement. **Do this
+   before you start: PlanetScale ends a transaction after 20 seconds.**
+2. **A second person checks them.** They must all come from one entry in `plan.json`,
+   under `additions` or `moves` to take a link out, or `removals` to put one back. That
+   link's line in the receipt must say `done`.
+3. Connect to the primary with `mysql --skip-reconnect` and a login that can write.
+   Without that flag, the client connects again by itself and carries on as if nothing
+   happened.
+4. Run one statement at a time. Where it says `must change 1 row` and it doesn't, run
+   `ROLLBACK` instead of the rest.
+5. **After any error, stop, open a new session and run the check first.** If it doesn't
+   show the change, start again from the first statement, except after a duplicate key
+   error. For a put-back, do its step 1 again before that. After an error, `COMMIT` can
+   say OK and change nothing.
+6. After `COMMIT`, run the check under it. **Only the check shows that it worked.**
+
+#### Take out a link that shouldn't have been added
+
+This also signs the member out everywhere, because deleting a link ends no session.
+
+```sql
+START TRANSACTION;
+SELECT id FROM egghead_User WHERE id = 'USER_ID' FOR UPDATE;
+-- must change 1 row
+DELETE FROM egghead_Account
+WHERE provider = 'github' AND providerAccountId = 'GITHUB_ID' AND userId = 'USER_ID'
+  AND refresh_token IS NULL AND access_token IS NULL AND oauth_token IS NULL
+  AND oauth_token_secret IS NULL AND id_token IS NULL;
+DELETE FROM egghead_Session WHERE userId = 'USER_ID';
+COMMIT;
+```
+
+The check must return no rows. Then **wait 30 seconds and end their sessions once
+more.** A GitHub sign-in that had already begun can still finish after the `COMMIT`,
+within 10 seconds.
+
+```sql
+SELECT userId FROM egghead_Account
+WHERE provider = 'github' AND providerAccountId = 'GITHUB_ID';
+-- 30 seconds later, if that returned no rows
+DELETE FROM egghead_Session WHERE userId = 'USER_ID';
+```
+
+**If the first `DELETE` changed 0 rows, run `ROLLBACK`, then only the `SELECT` of the
+check, and tell Piston and Lockjaw.** The member's sessions are still live. If the
+check returns a row, so is the link, and we don't know what changed it: signing in
+never writes a link or a token.
+
+#### Put back a link that shouldn't have been removed
+
+1. **Check that the member can have it.** Write `request.json` for them and do the dry
+   run, as in steps 1 and 2 of
+   [Let one member use GitHub again](#let-one-member-use-github-again). It only reads.
+   **`NO_NOTE` is the answer that means go ahead,** though it is printed as a refusal.
+
+   | Answer                                 | What to do                                                                                       |
+   | -------------------------------------- | ------------------------------------------------------------------------------------------------ |
+   | `NO_NOTE`                              | **Go ahead with step 2.** They aren't erased, suppressed or banned, and GitHub isn't turned off. |
+   | `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED` | An erasure applies. Stop.                                                                        |
+   | `ACCOUNT_BANNED`                       | Stop.                                                                                            |
+   | It writes a plan                       | They turned GitHub off. Stop, and don't apply it.                                                |
+   | Anything else                          | It proves nothing. Stop.                                                                         |
+
+   **Do this again right before step 2, for the same `USER_ID`.** The SQL doesn't check
+   for a ban or an erased address. Neither step reads bans on the existing site, so look
+   there too.
+
+2. **Put it back.** This adds nothing if their address or Rails account has changed,
+   they turned GitHub off, or they have another GitHub account. A duplicate key error
+   means someone else has this GitHub account: `ROLLBACK`, and don't try again.
+
+   ```sql
+   START TRANSACTION;
+   SELECT id FROM egghead_User WHERE id = 'USER_ID' FOR UPDATE;
+   -- must change 1 row
+   INSERT INTO egghead_Account (userId, type, provider, providerAccountId)
+   SELECT u.id, 'oauth', 'github', 'GITHUB_ID' FROM egghead_User u
+   WHERE u.id = 'USER_ID' AND u.legacyRailsUserId = 'RAILS_ID'
+     AND SHA2(LOWER(TRIM(u.email)), 256) = 'EMAIL_SHA256'
+     AND NOT JSON_CONTAINS_PATH(COALESCE(u.fields, JSON_OBJECT()), 'one', '$.githubDisconnectedAt')
+     AND NOT EXISTS (
+       SELECT 1 FROM egghead_Account a WHERE a.userId = u.id AND a.provider = 'github'
+     );
+   COMMIT;
+   ```
+
+   This must return one row, with `USER_ID`:
+
+   ```sql
+   SELECT userId FROM egghead_Account
+   WHERE provider = 'github' AND providerAccountId = 'GITHUB_ID';
+   ```
+
+Either way, add a line to the private folder: what was undone, why, who checked it and
+when.
+
 ## Let one member use GitHub again
 
 First do [step 1 of the sign-in runbook](../../apps/web/LOGIN-ONLY-CANARY.md): write
@@ -183,13 +321,16 @@ to the address on file and wait for the member's reply from it.
 
    ```sh
    pnpm github:links --clear-note "$PRIVATE/request.json" --made-by "Your name" \
-     --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH" \
-     | tee "$PRIVATE/dry-run.txt"
+     --plan "$PRIVATE/clear-note-plan.json" --database "$DATABASE" --branch "$BRANCH" \
+     | tee "$PRIVATE/clear-note-dry-run.txt"
    ```
 
-3. **A second person** compares `userId` in `plan.json` with what Support asked for,
-   and approves it. Apply it with the command in step 5 above, using this plan. It
-   says `"clearNote":"done"`.
+   The tool never writes over a plan or a receipt. It refuses with `INPUT_INVALID`.
+
+3. **A second person** compares `userId` in `clear-note-plan.json` with what Support
+   asked for, and approves it. Apply it with the command in step 5 above, using this
+   plan and `--receipt "$PRIVATE/clear-note-receipt.jsonl"`. It says
+   `"clearNote":"done"`.
 
 4. Tell the member that their egghead address must be verified on GitHub. This gives
    back no link, so the address is how GitHub finds them.
@@ -198,9 +339,10 @@ to the address on file and wait for the member's reply from it.
 
 Every file here is private. The receipt says who made and approved the plan, the id
 of the approval message, and for each member what changed, when, and Support's case.
-Delete `rails.jsonl` as soon as
-step 6 is done. Lockjaw keeps the rest of the folder for 30 days after the switch, or
-after the note was cleared, then deletes the whole folder and crosses it off the list.
+Delete every `rails.jsonl` as soon as step 6 is done, including the one step 6 made.
+Lockjaw keeps the rest, with `plan.json` and every receipt, for 30 days after the
+switch, or after the note was cleared. Then Lockjaw deletes the whole folder and
+crosses it off the list. Undoing a change needs both files.
 
 ## Refusals
 

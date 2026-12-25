@@ -523,7 +523,7 @@ void test("a link nobody can explain, or with a token, is listed and never touch
   assert.deepEqual(planned.people, [
     "101 unexplained",
     "102 unexplained",
-    "103 unexplained",
+    "103 suppressed",
     "104 unexplained",
     "105 hasToken",
     "106 hasToken",
@@ -555,6 +555,32 @@ void test("a link nobody can explain, or with a token, is listed and never touch
   ]);
   assert.deepEqual((await planned.apply()).result, tally(0, 0));
   assert.deepEqual(await links(), before);
+});
+
+void test("a suppressed member's link has its own count, and stays as it is", async () => {
+  await link(101, await member(1)); // The same on Rails.
+  onRails(1, 101);
+  await link(102, await member(2)); // Rails has none.
+  await link(103, await member(3)); // Rails has another.
+  onRails(3, 130);
+  await link(104, await member(4, { fields: NOTED })); // They turned GitHub off too.
+  await mapInOrder([1, 2, 3, 4], (n) => suppress(mail(n)));
+  const before = await storedLinks();
+  const planned = await plan();
+  assert.deepEqual(planned.counts, { "person.suppressed": 4, "skip.erased": 1 });
+  assert.deepEqual((await planned.apply()).result, tally(0, 0));
+  assert.deepEqual(await storedLinks(), before);
+  // Unless a person gives it to someone who has it on Rails.
+  onRails(5, 102);
+  const given = await plan({ github: 102, to: await member(5) });
+  assert.equal(given.counts["move.decided"], 1);
+});
+
+void test("an erased member's leftover link isn't counted as a suppressed one", async () => {
+  await link(101, await member(1, { email: "erased@users.invalid" }));
+  await suppress("erased@users.invalid");
+  onRails(9, 109);
+  assert.deepEqual((await plan()).people, ["101 unexplained"]);
 });
 
 void test("a link with any stored token counts as one the import didn't write", async () => {
@@ -1537,4 +1563,275 @@ void test("a cleared note lets the next links run copy the link again", async ()
   assert.equal((await plan()).dry["add"], 0);
   await (await clear()).apply();
   assert.deepEqual((await (await plan()).apply()).result, tally(0, 1));
+});
+
+// --- Undoing one change ------------------------------------------------------
+
+/** The runbook's own SQL, so its steps and these tests can't drift apart: the
+ * statements that make the change, the check that comes after them, and what
+ * to do once that returns no rows. */
+async function runbookSql(heading: string, values: Record<string, string>) {
+  const runbook = await file("../docs/runbooks/github-links.md");
+  const section = must(must(runbook.split(`#### ${heading}\n`)[1]).split(/^#{2,4} /m)[0]);
+  const blocks = section
+    .split("```sql")
+    .slice(1)
+    .map((block) => {
+      const sql = Object.entries(values).reduce(
+        (text, [word, value]) => text.replaceAll(`'${word}'`, () => db.escape(value)),
+        must(block.split("```")[0]),
+      );
+      assert.doesNotMatch(sql, /'[A-Z]+_[A-Z0-9]+'/, "a value was left out");
+      return sql
+        .split(";")
+        .map((text) => ({
+          sql: text.replaceAll(/--.*$/gm, "").trim(),
+          changesOne: text.includes("-- must change 1 row"),
+        }))
+        .filter((statement) => statement.sql);
+    });
+  assert.equal(blocks.length, 2);
+  const [check, ...finish] = must(blocks[1]);
+  return { change: must(blocks[0]), check: must(check).sql, finish };
+}
+/** Does what the runbook says, `ROLLBACK` included. Returns who has the link after it. */
+async function followRunbook(heading: string, values: Record<string, string>) {
+  const { change, check, finish } = await runbookSql(heading, values);
+  try {
+    await mapInOrder(change, async ({ sql, changesOne }) => {
+      const [result] = await db.query(sql);
+      if (changesOne) assert.equal(written.parse(result).affectedRows, 1, "must change 1 row");
+    });
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  }
+  const holders = (await readRows(check)).map((row) => row["userId"]);
+  if (holders.length === 0) await mapInOrder(finish, ({ sql }) => db.query(sql));
+  return holders;
+}
+const written = z.object({ affectedRows: z.number() });
+const signedIn = async () =>
+  (await readRows("SELECT userId FROM egghead_Session ORDER BY userId")).map(
+    (row) => row["userId"],
+  );
+const storedLinks = () => readRows("SELECT * FROM egghead_Account ORDER BY providerAccountId");
+const noteRequest = async (userId: string) => [
+  "--clear-note",
+  await privateFile(
+    "request.json",
+    JSON.stringify({ version: 1, userId, supportReference: "case-7" }),
+  ),
+];
+const TAKE_OUT = "Take out a link that shouldn't have been added";
+const PUT_BACK = "Put back a link that shouldn't have been removed";
+/** Whatever a client compares text with, the runbook has to work. */
+const COLLATIONS = ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci"];
+const withEachCollation = async (work: () => Promise<void>) => {
+  await mapInOrder(COLLATIONS, async (collation) => {
+    await db.query(`SET NAMES utf8mb4 COLLATE ${collation}`);
+    await work();
+  });
+};
+
+void test("before the switch, a wrong link is undone on Rails and stays undone", async () => {
+  await member(1);
+  onRails(1, 101);
+  await link(109, await member(9));
+  onRails(9, 109);
+  await (await plan()).apply();
+  assert.deepEqual(await links(), { 101: "1", 109: "9" });
+  rails = rails.filter((row) => row.id !== "rails-1");
+  assert.deepEqual((await (await plan()).apply()).result, tally(1, 0));
+  assert.deepEqual(await links(), { 109: "9" });
+  assert.deepEqual((await plan()).counts, { "keep.matches": 1 });
+});
+
+void test("before the switch, a link that a decision gave needs that line taken out", async () => {
+  await member(1);
+  await member(2);
+  onRails(1, 101);
+  onRails(2, 101);
+  const decided = { github: 101, to: "member-1" };
+  assert.deepEqual((await (await plan(decided)).apply()).result, tally(0, 1));
+  rails = rails.filter((row) => row.id !== "rails-1");
+  const withLine = await plan(decided);
+  assert.deepEqual(withLine.people, ["101 decisionRefused"]);
+  assert.deepEqual((await withLine.apply()).result, tally(0, 0));
+  assert.deepEqual(await links(), { 101: "1" });
+  const without = await plan();
+  assert.deepEqual(without.counts, { "remove.goneFromRails": 1, "add.missing": 1 });
+  assert.deepEqual((await without.apply()).result, tally(1, 1));
+  assert.deepEqual(await links(), { 101: "2" });
+});
+
+void test("before the switch, a link that was wrongly removed comes back from Rails", async () => {
+  await link(101, await member(1));
+  onRails(9, 109);
+  // This one turned GitHub off here, and Rails still has it.
+  await link(102, await member(2, { fields: NOTED }));
+  onRails(2, 102);
+  assert.deepEqual((await (await plan()).apply()).result, tally(2, 0));
+  onRails(1, 101);
+  const again = await plan();
+  assert.deepEqual(again.counts, { "add.missing": 1, "skip.disconnected": 1, "skip.notHere": 1 });
+  assert.deepEqual((await again.apply()).result, tally(0, 1));
+  await (await draft(await noteRequest("member-2"))).apply();
+  assert.deepEqual((await (await plan()).apply()).result, tally(0, 1));
+  assert.deepEqual(await links(), { 101: "1", 102: "2" });
+});
+
+void test("the runbook takes out one added link and signs that member out", async () => {
+  await member(1);
+  onRails(1, 101);
+  await link(109, await member(9));
+  onRails(9, 109);
+  await signIn("member-9");
+  await withEachCollation(async () => {
+    const { receipt } = await (await plan()).apply();
+    await signIn("member-1");
+    const { userId, github } = must(receipt[1]);
+    const values = { USER_ID: String(userId), GITHUB_ID: String(github) };
+    assert.deepEqual(await followRunbook(TAKE_OUT, values), []);
+    assert.deepEqual(await links(), { 109: "9" });
+    assert.deepEqual(await signedIn(), ["member-9"]);
+  });
+  // With a token, it isn't one that this tool added.
+  await link(101, "member-1", "synthetic-token");
+  await signIn("member-1");
+  const values = { USER_ID: "member-1", GITHUB_ID: "github-101" };
+  await assert.rejects(followRunbook(TAKE_OUT, values), /must change 1 row/);
+  // Someone else's GitHub account, so this member keeps their own.
+  const mixedUp = { ...values, USER_ID: "member-9" };
+  await assert.rejects(followRunbook(TAKE_OUT, mixedUp), /must change 1 row/);
+  assert.deepEqual(await links(), { 101: "1", 109: "9" });
+  assert.deepEqual(await signedIn(), ["member-1", "member-9"]);
+});
+
+void test("the check after a take-out shows a link that a lost connection left behind", async () => {
+  await link(101, await member(1));
+  await signIn("member-1");
+  const values = { USER_ID: "member-1", GITHUB_ID: "github-101" };
+  const { change, check } = await runbookSql(TAKE_OUT, values);
+  const taken = change.findIndex(({ changesOne }) => changesOne) + 1;
+  const lost = await mysql.createConnection({ uri: schemaUrl.href });
+  await mapInOrder(change.slice(0, taken), ({ sql }) => lost.query(sql));
+  lost.destroy();
+  // A client that connects again by itself carries on with the rest, and it all succeeds.
+  await mapInOrder(change.slice(taken), ({ sql }) => db.query(sql));
+  assert.deepEqual(await signedIn(), []);
+  assert.deepEqual(await readRows(check), [{ userId: "member-1" }]);
+});
+
+void test("a sign-in that had already begun doesn't outlast the take-out", async () => {
+  await link(101, await member(1));
+  await signIn("member-1");
+  const values = { USER_ID: "member-1", GITHUB_ID: "github-101" };
+  const { change, check, finish } = await runbookSql(TAKE_OUT, values);
+  assert.equal(must(change.at(-1)).sql, "COMMIT");
+  const signingIn = await mysql.createConnection({ uri: schemaUrl.href });
+  try {
+    await mapInOrder(change.slice(0, -1), ({ sql }) => db.query(sql));
+    // It found the link before, and stores its session under the same lock.
+    await signingIn.query("START TRANSACTION");
+    const waiting = signingIn.query("SELECT id FROM egghead_User WHERE id = 'member-1' FOR UPDATE");
+    await db.query("COMMIT");
+    await waiting;
+    await signingIn.query(
+      "INSERT INTO egghead_Session (sessionToken, userId, expires) VALUES ('session-member-1', 'member-1', UTC_TIMESTAMP())",
+    );
+    await signingIn.query("COMMIT");
+  } finally {
+    await signingIn.end();
+  }
+  assert.deepEqual(await readRows(check), []);
+  assert.deepEqual(await signedIn(), ["member-1"]);
+  await mapInOrder(finish, ({ sql }) => db.query(sql));
+  assert.deepEqual(await signedIn(), []);
+});
+
+void test("the runbook takes a wrongly moved link from the member who got it", async () => {
+  await link(100, await member(1));
+  onRails(1, 100);
+  onRails(2, 100);
+  const moved = await plan({ github: 100, to: await member(2) });
+  const { receipt } = await moved.apply();
+  const { action, outcome: result, userId, github } = must(receipt[1]);
+  assert.deepEqual([action, result, userId], ["move", "done", "member-2"]);
+  await signIn("member-1");
+  await signIn("member-2");
+  const values = { USER_ID: String(userId), GITHUB_ID: String(github) };
+  assert.deepEqual(await followRunbook(TAKE_OUT, values), []);
+  assert.deepEqual(await links(), {});
+  assert.deepEqual(await signedIn(), ["member-1"]);
+});
+
+void test("a plan or a receipt that is already there is never written over", async () => {
+  await member(1, { fields: NOTED });
+  const stored = await fields("member-1");
+  const request = await noteRequest("member-1");
+  const drafted = await draft(request);
+  const plannedText = await readFile(drafted.path, "utf8");
+  await refuses(
+    run([...request, "--made-by", "The Maker", "--plan", drafted.path]),
+    "INPUT_INVALID",
+  );
+  assert.equal(await readFile(drafted.path, "utf8"), plannedText);
+  const { argv, receipt } = await applyArgs(drafted);
+  await writeFile(receipt, "an earlier receipt", { mode: 0o600 });
+  await refuses(run(argv), "INPUT_INVALID");
+  assert.equal(await readFile(receipt, "utf8"), "an earlier receipt");
+  assert.deepEqual(await fields("member-1"), stored, "and nothing changes");
+});
+
+void test("the runbook puts back the same link, unless the member has changed", async () => {
+  await link(101, await member(1));
+  await link(109, await member(9));
+  onRails(9, 109);
+  const before = await storedLinks();
+  const planned = await plan();
+  await planned.apply();
+  assert.ok(planned.file.format === "egghead-github-links/v1");
+  const gone = must(planned.file.removals[0]);
+  const putBack = () =>
+    followRunbook(PUT_BACK, {
+      USER_ID: gone.userId,
+      GITHUB_ID: gone.github,
+      RAILS_ID: gone.railsId,
+      EMAIL_SHA256: gone.emailSha256,
+    });
+  const change = (set: string, ...values: string[]) =>
+    db.query(`UPDATE egghead_User SET ${set} WHERE id = 'member-1'`, values);
+
+  await change("fields = JSON_SET(fields, '$.githubDisconnectedAt', 'x')");
+  await assert.rejects(putBack(), /must change 1 row/, "they turned GitHub off");
+  await change("fields = JSON_REMOVE(fields, '$.githubDisconnectedAt'), email = ?", mail(7));
+  await assert.rejects(putBack(), /must change 1 row/, "their address changed");
+  await change("email = ?, fields = JSON_SET(fields, '$.legacyRailsUserId', 'rails-8')", mail(1));
+  await assert.rejects(putBack(), /must change 1 row/, "another Rails account");
+  await change("fields = JSON_SET(fields, '$.legacyRailsUserId', 'rails-1')");
+  await link(150, "member-1");
+  await assert.rejects(putBack(), /must change 1 row/, "they have another GitHub account");
+  await db.query("DELETE FROM egghead_Account WHERE providerAccountId = 'github-150'");
+  await link(101, await member(2));
+  await assert.rejects(putBack(), { errno: 1062 }, "someone else has it");
+
+  await withEachCollation(async () => {
+    await db.query("DELETE FROM egghead_Account WHERE providerAccountId = 'github-101'");
+    assert.deepEqual(await putBack(), ["member-1"]);
+    assert.deepEqual(await storedLinks(), before);
+  });
+});
+
+void test("the check before putting a link back tells who can't have it", async () => {
+  const check = async (userId: string) => draft(await noteRequest(userId));
+  await refuses(check(await member(1)), "NO_NOTE");
+  await member(2);
+  await suppress(mail(2));
+  await refuses(check("member-2"), "ADDRESS_SUPPRESSED");
+  await refuses(check(await member(3, { role: "banned" })), "ACCOUNT_BANNED");
+  await refuses(check(await member(4, { fields: { isBanned: true } })), "ACCOUNT_BANNED");
+  await refuses(check(await member(5, { email: "erased@users.invalid" })), "ACCOUNT_ERASED");
+  // It writes a plan: they turned GitHub off.
+  assert.equal((await check(await member(6, { fields: NOTED }))).dry.mode, "dry-run");
 });
