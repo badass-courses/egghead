@@ -21,7 +21,7 @@ const activePro = (person = PERSON): Line => ({
   lastSignInOn: at(-1).slice(0, 10),
 });
 
-function railsExport(
+export function railsExport(
   lines: readonly Line[],
   atMs = NOW,
   people: readonly string[] = [PERSON],
@@ -106,12 +106,17 @@ export function hasPro(snapshot: CbSnapshot, atMs: number, person = PERSON) {
       (row.expiresAt === null || Date.parse(row.expiresAt) > atMs),
   );
 }
-export function receipt(result: { source: Run["source"]; analysis: DeltaAnalysis }, inputs = {}) {
+export function receipt(
+  result: { source: Run["source"]; analysis: DeltaAnalysis },
+  inputs = {},
+  appliedOps: Run["plan"]["ops"] = [],
+) {
   return buildReceipt(result.source, result.analysis, {
     mode: "dry-run",
     generatedAt: new Date(NOW).toISOString(),
     target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "fixture_test" },
     gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
     previousBackingCounts: {},
+    appliedOps,
   });
 }

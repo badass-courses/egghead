@@ -245,13 +245,24 @@ These people don't get a new bare `pro` grant either. A bare `pro` grant they al
 
 They are on one list, `backingGrants.legacyNotGiven`, and the plan doesn't apply until somebody has checked each one in Stripe:
 
-1. Look up the member in Stripe. Do they still pay for the old plan?
+1. Look up the member in Stripe. Do they still pay for the old plan? The reason is only about the account plan, so look at `alsoCheck` too:
+   - `names_another_subscription`: the old record names a Stripe subscription that is none of the customer's account plans. **Look that one up as well.** They may still pay for it.
+   - `coursebuilder_team`: CourseBuilder owns that account's team, so what Rails says about its plan can be old. Check the plan in CourseBuilder and Stripe.
 2. If they do, add `--give-legacy-grant <legacySubscriptionId>:<railsUserId>`, once per person. A named grant is given even past `--legacy-stale-days`. A name that isn't on the list fails the gate.
-3. Dry-run again, then pass `--accept-legacy-not-given` with `backingGrants.legacyNotGiven.sha256` for the people who are left.
+3. Dry-run again, then pass `--accept-legacy-not-given` with `backingGrants.legacyNotGiven.sha256` for the people who are left. The hash covers each person's reason, account subscriptions and `alsoCheck`, so if one of those changes, somebody has to look again.
 
 A named grant is an ordinary live row afterwards, so later imports keep it without the name.
 
-After an apply, the receipt checks the rows it closed again on what the database holds: `apply.verify.coveredClosed` counts them, and `apply.verify.coveredWithoutAccountGrant` must be empty. If it isn't, the command exits 2.
+#### Checking that nobody is left with neither grant
+
+Everyone covered who has a CourseBuilder user must have a live account grant, also the people whose old grant was closed before or never made. `backingGrants.coveredByAccountGrant.noLiveGrant` counts and lists those. There is nothing to approve for them, because nothing of theirs closes. Somebody whose old row still gives them access passes too: the plan holds it.
+
+Somebody covered without a CourseBuilder user gets no grant at all, because the plan can't match or make one for them. `coveredByAccountGrant.withoutUser` lists them, and they don't fail the gate. Give them a usable email in Rails, then export again.
+
+- **Dry run:** `coveredByAccountGrant.withoutAccountGrant` must be empty, or the gate fails. The known cause is a person who is linked in CourseBuilder but has no email in Rails, so the plan can't write to them. Give them their email in Rails and export again. If that isn't possible, end their old subscription in Rails, so the rule no longer applies to them, and give them access by hand. With `--only-users`, only the chosen people count.
+- **After an apply:** the same check runs on what the database holds. `apply.verify.coveredClosed` counts the rows this plan closed, `coveredChecked` everyone it looked at, and `coveredWithoutAccountGrant` must be empty. If it isn't, the command exits 2.
+
+A run that stops early checks only the rows it closed so far. The resume checks everyone. Its receipt shows the whole approved list again, so the same approval still fits. The same goes for the managed grants that end.
 
 ### Managed teams end after the paid-to day
 

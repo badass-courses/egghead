@@ -249,6 +249,8 @@ export function directGrant(
     deletedAt: null,
   };
 }
+/** The team of a seat's grant. A new one keeps it in its metadata (`directGrant`). */
+const teamOf = (row: BridgeGrant) => row.organizationId ?? row.metadata["bridgeOrganizationId"];
 export function exactMembership(
   row: BridgeGrant,
   index: {
@@ -258,7 +260,7 @@ export function exactMembership(
   },
 ) {
   if (row.organizationMembershipId === null) return row.organizationId === null;
-  const organizationId = row.organizationId ?? row.metadata["bridgeOrganizationId"];
+  const organizationId = teamOf(row);
   if (typeof organizationId !== "string" || !index.organizationIds.has(organizationId))
     return false;
   const members = index.memberships.get(row.organizationMembershipId) ?? [];
@@ -595,22 +597,46 @@ export async function buildBridgePlan(input: {
       .map(accountGrantKey),
     ...ops.filter((op) => isAccountGrant(op.after)).map((op) => accountGrantKey(op.after)),
   ]);
+  const datedGrants = indexBridgeRows(desired.filter(isAccountGrant), accountGrantKey);
+  const teamMembers = new Set(
+    snapshot.memberships.map((row) => JSON.stringify([row.userId, row.organizationId])),
+  );
   const legacyReview = [...analysis.legacyReview];
   for (const { grant, entry } of analysis.coveredLegacy) {
-    const accountGrant = { ...grant, sourceId: entry.railsAccountSubscriptionId };
-    if (accountGrants.has(accountGrantKey(accountGrant))) continue;
-    // The grant writer or the exhausted list decides on that plan, not the bridge.
-    const decidedElsewhere =
-      snapshot.mappedSourceIds.includes(entry.railsAccountSubscriptionId) ||
-      analysis.exhaustedSources.has(entry.railsAccountSubscriptionId);
+    const key = accountGrantKey({ ...grant, sourceId: entry.railsAccountSubscriptionId });
+    if (accountGrants.has(key)) continue;
+    // The person's dated grants, as this plan looked at them above. There is always
+    // one: a covered plan is paid and has their seat, so the projection dates it.
+    const dated = datedGrants.get(key) ?? [];
+    // Only a grant that can't be made yet is replaced by the old one: the person
+    // has no membership of that team in CourseBuilder, under any id. Any other
+    // dated grant was held on purpose, by the grant writer, the exhausted list,
+    // or a row or membership that doesn't match.
+    const plan = {
+      sourceType: "rails_account_subscription",
+      sourceId: entry.railsAccountSubscriptionId,
+    };
+    const missing =
+      !bridgeWriterOwned(plan, snapshot) &&
+      !analysis.exhaustedSources.has(plan.sourceId) &&
+      dated.every(
+        (row) =>
+          !membershipIndex.memberships.has(row.organizationMembershipId ?? "") &&
+          !teamMembers.has(JSON.stringify([row.userId, teamOf(row)])) &&
+          (grantsById.get(row.id) ?? []).every(
+            (current) => current.deletedAt === null && sameIdentity(row, current),
+          ),
+      );
+    if (missing) consider(grant);
     legacyReview.push({
       railsSourceId: entry.railsSourceId,
       railsUserId: entry.railsUserId,
       userId: grant.userId ?? "",
-      reason: decidedElsewhere ? "account_grant_held" : "account_grant_missing",
-      row: decidedElsewhere ? "not_given" : "granted",
+      reason: missing ? "account_grant_missing" : "account_grant_held",
+      row: ops.some((op) => op.after.id === grant.id) ? "granted" : "not_given",
+      railsAccountSubscriptionIds: [entry.railsAccountSubscriptionId],
+      alsoCheck: [],
     });
-    if (!decidedElsewhere) consider(grant);
   }
   for (const current of snapshot.entitlements) {
     if (

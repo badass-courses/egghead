@@ -978,7 +978,19 @@ export interface LegacyAccountReview {
    * `given_by_name`: checked, and named with `--give-legacy-grant`.
    */
   readonly row: "kept" | "granted" | "not_given" | "given_by_name";
+  /** The account subscription the record names, or else every running one of that customer. */
+  readonly railsAccountSubscriptionIds: readonly string[];
+  /** What the checker has to look at besides the account plan the reason is about. */
+  readonly alsoCheck: readonly LegacyAlsoCheck[];
 }
+
+/**
+ * `names_another_subscription`: the record names a Stripe subscription that is
+ * none of the customer's account plans, so they may pay for that one.
+ * `coursebuilder_team`: CourseBuilder owns the account's team, so what Rails
+ * says about its plan can be old.
+ */
+export type LegacyAlsoCheck = "names_another_subscription" | "coursebuilder_team";
 
 /** A legacy subscription whose plan the person's account grant already pays for. */
 export interface CoveredLegacyGrant {
@@ -1139,6 +1151,16 @@ export function splitLegacyByAccountGrant(
       });
       continue;
     }
+    const ownSubscription =
+      match.stripeSubscriptionIdPresent && match.railsAccountSubscriptionId === null;
+    const accountSubscriptionIds =
+      match.railsAccountSubscriptionId === null
+        ? plans.map((sub) => sub.railsAccountSubscriptionId).toSorted()
+        : [match.railsAccountSubscriptionId];
+    const ownedTeam =
+      match.railsAccountIds.some((id) =>
+        adoptedOrganizations.has(projectionIds.organization(id)),
+      ) || accountSubscriptionIds.some((id) => adoptedSources.has(id));
     const list = (outcome: LegacyAccountReview["row"]) => {
       if (reason === null) return;
       review.push({
@@ -1146,6 +1168,11 @@ export function splitLegacyByAccountGrant(
         railsUserId: grant.railsUserId,
         reason,
         row: outcome,
+        railsAccountSubscriptionIds: accountSubscriptionIds,
+        alsoCheck: [
+          ...(ownSubscription ? (["names_another_subscription"] as const) : []),
+          ...(ownedTeam ? (["coursebuilder_team"] as const) : []),
+        ],
       });
     };
     const withheld =
@@ -1862,6 +1889,8 @@ export interface DeltaPlan {
   readonly heldManagedSubscriptions: readonly HeldLegacySubscription[];
   /** Managed rows this plan dates because Rails no longer shows their team as paid. */
   readonly endedManagedGrants: readonly EndedManagedGrant[];
+  /** Every live one, with rows that have their end already. */
+  readonly endedManaged: readonly EndedManagedGrant[];
   /** Everyone with a live managed row on such a team, whether or not this plan changes it. */
   readonly endedManagedUserIds: ReadonlySet<string>;
   /** Legacy rows this plan closes because an account grant pays for the same plan. */
@@ -2552,6 +2581,7 @@ export function computeDeltaPlan(
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,
     endedManagedGrants,
+    endedManaged: scope.endedManaged,
     endedManagedUserIds: new Set(scope.endedManaged.map((ended) => ended.railsUserId)),
     coveredByAccountGrant,
     coveredLegacy: scope.covered.map(({ entry }) => entry),

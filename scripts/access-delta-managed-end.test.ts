@@ -8,6 +8,7 @@ import {
   MANAGED_GRACE_DAYS,
   managedAccessEnd,
   MANAGED_TEAM_NOT_PAID,
+  simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
 import {
@@ -340,6 +341,29 @@ void describe("managed team grants end after the paid-to day", () => {
     const older = text.replace('"acceptEndedManaged":"a",', "");
     assert.notEqual(older, text);
     assert.equal(parsePlan(older).gateInputs.acceptEndedManaged, null);
+  });
+
+  void test("a resume keeps the approval: the rows that got their end before the stop are on the list", () => {
+    const people = [PERSON, "302"];
+    const lines = [team(day(-10), "cancelled"), team(day(-10), "cancelled", "302")];
+    const open = run([team(day(20)), team(day(20), null, "302")], EMPTY, { people }).after;
+    const before: CbSnapshot = {
+      ...open,
+      entitlements: open.entitlements.map((row) => Object.assign({}, row, { expiresAt: null })),
+    };
+    const whole = run(lines, before, { people });
+    const approved = receipt(whole).backingGrants.endedManagedGrants;
+    assert.equal(approved.count, 2);
+    const appliedOps = whole.plan.ops.slice(0, 1);
+    const rest = run(lines, simulateApply(before, appliedOps, at(0)), { people });
+    assert.equal(rest.plan.ops.length, 1);
+    const resumed = receipt(rest, {}, appliedOps).backingGrants.endedManagedGrants;
+    assert.deepEqual([resumed.count, resumed.sha256], [2, approved.sha256]);
+    assert.equal(resumed.grants.length, 2);
+    // A new run has only the other one to approve.
+    const anew = receipt(rest).backingGrants.endedManagedGrants;
+    assert.equal(anew.count, 1);
+    assert.notEqual(anew.sha256, approved.sha256);
   });
 
   void test("a bare-pro row from an earlier run is left alone", () => {

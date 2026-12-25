@@ -212,16 +212,14 @@ const planSchema = z.strictObject({
 export type BridgePlan = z.infer<typeof planSchema>;
 /**
  * An old subscription's grant beside an account plan, for a person to look at.
- * `account_grant_missing`: covered, but the dated grant is neither live nor in
- * this plan, so the old one is given after all. `account_grant_held`: the same,
- * but the grant writer or the exhausted list owns that plan, so it is not.
+ * `account_grant_missing`: covered, but the dated grant can't be made yet, so
+ * the old one is given if it can be. `account_grant_held`: the dated one is held
+ * on purpose (the grant writer, the exhausted list, or a row or membership that
+ * doesn't match), so the old one isn't given either.
  */
-export type BridgeLegacyReview = {
-  railsSourceId: string;
-  railsUserId: string;
+export type BridgeLegacyReview = Omit<LegacyAccountReview, "reason"> & {
   userId: string;
   reason: LegacyAccountReview["reason"] | "account_grant_missing" | "account_grant_held";
-  row: LegacyAccountReview["row"];
 };
 export type BridgeDraft = BridgePlan & {
   held: BridgeHeld[];
