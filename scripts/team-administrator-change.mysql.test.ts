@@ -1481,7 +1481,8 @@ void test("a commit nobody confirmed is named, and the same command finds out", 
             deps.db.destroy();
             throw outage();
           },
-          end: async () => undefined,
+          // Also when it stops before the commit: an open connection never lets the suite end.
+          end: async () => deps.db.destroy(),
         });
         return deps;
       }),
