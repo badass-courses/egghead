@@ -203,6 +203,7 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
 type Fake = {
   suppressed?: boolean;
   existing?: boolean;
+  former?: boolean;
   linkedElsewhere?: boolean;
   hits?: readonly LegacyIdentityHit[];
   run?: CompletedRun | null;
@@ -217,6 +218,7 @@ function fakeReaders(fake: Fake) {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => (calls.push("suppression"), fake.suppressed ?? false),
     cbUserExists: async () => (calls.push("cb-user"), fake.existing ?? false),
+    isFormerAddress: async () => (calls.push("former"), fake.former ?? false),
     railsIdHeldByOtherCbUser: async () => (calls.push("cb-link"), fake.linkedElsewhere ?? false),
     legacyIndex: {
       lookup: async (_email, eligibleFrom) => {
@@ -327,6 +329,17 @@ void test("routing table: every route and reason, index before the CB account", 
       { hits: [hit(1)], linkedElsewhere: true },
       { kind: "rails", reason: "rails_id_already_linked" },
     ],
+    // An address a recorded change moved a member off starts no account and no
+    // link, whatever the index says. Whoever holds it now is still a member.
+    [
+      { former: true, hits: [] },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [
+      { former: true, hits: [hit(RAILS_IDS.linkable)] },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [{ former: true, existing: true, hits: [] }, { kind: "existing_cb_account" }],
     [{ indexError: true }, { kind: "rails", reason: "index_unavailable" }],
     [{ run: null }, { kind: "rails", reason: "index_unavailable" }],
     [
@@ -379,6 +392,8 @@ void test("read order and eligibility floor: the index lookup is bounded by the 
     "cb-user",
   ]);
   assert.deepEqual(floors, [RUN.seq]);
+  // Former addresses are read last, once no account holds the address.
+  assert.deepEqual((await route({ hits: [] })).calls.slice(-2), ["cb-user", "former"]);
   // A key mismatch stops before the lookup: no digest under the wrong key is read.
   const mismatch = await route({ keyFingerprint: "0".repeat(64), hits: [hit(1)] });
   assert.deepEqual(mismatch.calls, ["suppression", "freshness", "fingerprint"]);
@@ -648,6 +663,7 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
     const cases: readonly [Promise<unknown>, string][] = [
       [readers.isSuppressed(LEAK), "suppression_read_failed"],
       [readers.cbUserExists(LEAK), "cb_user_read_failed"],
+      [readers.isFormerAddress(LEAK), "former_address_read_failed"],
       [readers.railsIdHeldByOtherCbUser(parseRailsUserId(1), LEAK), "cb_user_read_failed"],
       [readers.legacyIndex.lookup(LEAK, 1), "index_read_failed"],
       [readers.legacyIndex.newestCompletedRun(), "index_read_failed"],
@@ -682,6 +698,9 @@ void test("through the router, driver errors never surface; index failures route
   );
   await assert.rejects(run(/legacyRailsUserId = \?/), (error) =>
     assertValueFree(error, SignupRouteReadFailed, "cb_user_read_failed"),
+  );
+  await assert.rejects(run(/MemberEmailChange/), (error) =>
+    assertValueFree(error, SignupRouteReadFailed, "former_address_read_failed"),
   );
   // Ordered: process.env is shared, so cases must not overlap.
   assert.deepEqual(

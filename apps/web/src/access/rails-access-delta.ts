@@ -493,6 +493,11 @@ export interface CbSnapshot {
    * import withholds every op in their organizations and their sources.
    */
   readonly handedOver: readonly HandedOverTeam[];
+  /**
+   * Users whose Rails email in this export is an address an operator moved them
+   * off (`db/member-email-changes.ts`). The import never puts it back.
+   */
+  readonly movedOffExportEmail: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -692,8 +697,9 @@ export function emailKeyFor(snapshot: Pick<CbSnapshot, "exportEmailKeys">) {
  */
 export function resolveIdentities(
   railsExport: Pick<RailsAccessExport, "users">,
-  snapshot: Pick<CbSnapshot, "users" | "exportEmailKeys">,
+  snapshot: Pick<CbSnapshot, "users" | "exportEmailKeys" | "movedOffExportEmail">,
 ): Map<string, IdentityOutcome> {
+  const movedOff = new Set(snapshot.movedOffExportEmail);
   const keyFor = emailKeyFor(snapshot);
   const byRailsId = new Map<string, CbUser>();
   const byEmail = new Map<string, CbUser>();
@@ -736,12 +742,16 @@ export function resolveIdentities(
   }
 
   // Pass 1b: a matched user whose Rails email changed takes the Rails email,
-  // unless another user (CourseBuilder or Rails) already holds it.
+  // unless another user (CourseBuilder or Rails) already holds it, or a recorded
+  // email change moved the user off it.
   for (const { user, matched } of drifted) {
     const railsEmail = normalizeEmail(user.email);
     const key = keyFor(railsEmail);
     const holder = byEmail.get(key);
-    const held = claimedEmail.has(key) || (holder !== undefined && holder.id !== matched.id);
+    const held =
+      claimedEmail.has(key) ||
+      (holder !== undefined && holder.id !== matched.id) ||
+      movedOff.has(matched.id);
     if (!held) claimedEmail.add(key);
     outcomes.set(user.railsUserId, {
       kind: "matched",
@@ -2243,5 +2253,6 @@ export function simulateApply(
     memberships: [...memberships.values()],
     entitlements: [...entitlements.values()],
     handedOver: snapshot.handedOver,
+    movedOffExportEmail: snapshot.movedOffExportEmail,
   };
 }

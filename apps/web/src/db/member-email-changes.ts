@@ -13,6 +13,16 @@ export const MEMBER_EMAIL_CHANGE_STATES = [
 ] as const;
 
 /**
+ * While a change is in one of these states, its `oldHmac` is a former address:
+ * nobody can sign up with it, and the Rails sync can't put it back. An undone
+ * change leaves no former address behind.
+ */
+export const FORMER_ADDRESS_STATES = [
+  "stripe_pending",
+  "done",
+] as const satisfies readonly (typeof MEMBER_EMAIL_CHANGE_STATES)[number][];
+
+/**
  * One row per operator-made change of a member's email: hashes only, never an
  * address. The reviewed DDL is apps/web/src/signup/migrations/
  * 0004-member-email-change.sql; this definition mirrors it. Until that DDL is

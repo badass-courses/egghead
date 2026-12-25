@@ -8,9 +8,12 @@ import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzl
 import {
   createSuppressionCheck,
   isImportIdentitySuppressed,
+  suppressionHmac,
 } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
+import { FORMER_ADDRESS_STATES, memberEmailChanges } from "../db/member-email-changes";
+import { isMissingTableError } from "../db/missing-table";
 import {
   entitlements,
   merchantSubscription,
@@ -241,6 +244,41 @@ async function emailWeights(
   });
 }
 
+/**
+ * Users whose Rails email in this export is an address a recorded change moved
+ * them off. Until the table's reviewed DDL is applied there are none.
+ */
+async function readMovedOffExportEmail(
+  reader: Reader,
+  railsExport: RailsAccessExport,
+  matched: readonly { id: string; legacyRailsUserId: string | null }[],
+) {
+  const changes = await reader
+    .select({ userId: memberEmailChanges.userId, oldHmac: memberEmailChanges.oldHmac })
+    .from(memberEmailChanges)
+    .where(inArray(memberEmailChanges.state, [...FORMER_ADDRESS_STATES]))
+    .catch((error: unknown) => {
+      if (isMissingTableError(error)) return [];
+      throw error;
+    });
+  if (changes.length === 0) return [];
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) throw new Error("Erasure suppression key missing; recorded email changes unreadable");
+  const moved = new Set(changes.map((change) => `${change.userId} ${change.oldHmac}`));
+  const changedUsers = new Set(changes.map((change) => change.userId));
+  const railsEmail = new Map(railsExport.users.map((user) => [user.railsUserId, user.email]));
+  const checked = await Promise.all(
+    matched
+      .filter((user) => changedUsers.has(user.id))
+      .map(async (user) => {
+        const email = normalizeEmail(railsEmail.get(user.legacyRailsUserId ?? "") ?? "");
+        if (!email) return [];
+        return moved.has(`${user.id} ${await suppressionHmac(email, key)}`) ? [user.id] : [];
+      }),
+  );
+  return checked.flat().toSorted();
+}
+
 async function readAll(
   reader: Reader,
   railsExport: RailsAccessExport,
@@ -271,6 +309,7 @@ async function readAll(
     railsExport.users.map((user) => user.railsUserId),
     (ids) => reader.select(userColumns).from(users).where(inArray(users.legacyRailsUserId, ids)),
   );
+  const movedOffExportEmail = await readMovedOffExportEmail(reader, railsExport, byRailsId);
   const byEmail = await lookup(emails, (batch) => usersByEmail(reader, batch));
   const column = await emailColumnCollation(reader);
   const weights = await lookup(emails, (batch) => emailWeights(reader, batch, column));
@@ -408,6 +447,7 @@ async function readAll(
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
     handedOver,
+    movedOffExportEmail,
   };
 }
 
