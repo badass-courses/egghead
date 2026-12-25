@@ -759,9 +759,11 @@ same name.
   just closed by another click. Either way the read failed or took more than
   3 s, so nothing says whether money can still come in. The line carries only
   `reference`, the session's support reference (the first 12 characters of the
-  SHA-256 of its id), and never the buyer. When the close itself failed, it also
-  carries Stripe's `closeType` and `closeCode` for that failure (`none` when
-  Stripe gave none). Web logs only the failed request, never the session:
+  SHA-256 of its id), and never the buyer. Only when the close failed and the
+  read after it failed too does it also carry Stripe's `closeType` and
+  `closeCode` for the close (`none` when Stripe gave none). A later billing read
+  that fails leaves them out, so their absence doesn't mean the close worked.
+  Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
   - a signed-in individual checkout logs its kept-reservation line with
@@ -771,8 +773,9 @@ same name.
   their organization's checkout reservation, or as the newest Checkout Session on
   their Stripe customer, and check that its reference matches. Look the session
   up first. If it is still `open`, the close did not land, and the buyer's next
-  click will try again. Otherwise read its subscription and invoices fresh, and
-  follow the `still-payable` steps above.
+  click will try again. If it is `complete`, the buyer paid: cancel and void
+  nothing. Otherwise read its subscription and invoices fresh, and follow the
+  `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -976,8 +979,11 @@ buyer can't buy again. Repair it by hand only once all of this is true:
 1. In Stripe, every payment on the team session's subscription was refunded in
    full, and each refund shows `succeeded`, not `pending`. The subscription has
    ended (`canceled` or `incomplete_expired`). No invoice on it is `draft`,
-   `open` or `uncollectible`: void any that is, because a canceled
-   subscription can keep an open invoice that someone can still pay.
+   `open` or `uncollectible`, because a canceled subscription can keep an open
+   invoice that someone can still pay. Void an `open` or `uncollectible` one.
+   Stripe can't void a draft, and can't delete one that belongs to a
+   subscription: finalize it with `auto_advance` off, so Stripe doesn't try to
+   collect it, then void it.
 2. In one transaction, lock the buyer's `egghead_NativeSignupIntent` row
    (`SELECT ... FOR UPDATE`). Check it is still `pay_expired`, with the same
    identity, attempt and `sessionId` as the session you checked. If anything
