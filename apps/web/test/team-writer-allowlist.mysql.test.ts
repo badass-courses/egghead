@@ -35,6 +35,7 @@ import {
 } from "../src/subscriptions/team-attempt-store";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamEvidence } from "../src/subscriptions/team-fulfillment";
+import { recordHeldTeamOrder } from "../src/subscriptions/team-hold";
 import { teamEntryReady } from "../src/subscriptions/team-review";
 import { assertTeamWritesAllowed, teamWritesAllowed } from "../src/subscriptions/write-policy";
 
@@ -213,7 +214,7 @@ describe("Constrained membership writer allowlist proof for production team writ
       currency: quote.currency,
     };
 
-    // 2. Advance: pay_open -> paid_pending -> pay_parked -> manual review resume_fulfillment
+    // 2. Advance: pay_open -> held (paid_pending) -> pay_parked -> manual review resume_fulfillment
     expect(
       await advancePaymentAttempt(
         db,
@@ -225,17 +226,14 @@ describe("Constrained membership writer allowlist proof for production team writ
         now,
       ),
     ).toBe("pay_open");
-    expect(
-      await advancePaymentAttempt(
-        db,
-        attempt,
-        {
-          kind: "readback",
-          session: { ...baseObservation, status: "complete", paymentStatus: "paid" },
-        },
-        now,
-      ),
-    ).toBe("paid_pending");
+    // As the checkout function runs it, buyer lookup included.
+    const record = () =>
+      recordHeldTeamOrder(order.session.id, {
+        db: getMembershipDatabase,
+        readSession: async () => order.expanded,
+        now: () => now,
+      });
+    expect(await record()).toBe("held");
     expect(
       await advancePaymentAttempt(
         db,
@@ -417,6 +415,14 @@ describe("Constrained membership writer allowlist proof for production team writ
         later,
       ),
     ).toBe("pay_open");
+    // Held, then finished below: the lookup by account runs through the writer too.
+    expect(
+      await recordHeldTeamOrder(order.session.id, {
+        db: getMembershipDatabase,
+        readSession: async () => order.expanded,
+        now: () => later,
+      }),
+    ).toBe("held");
 
     // 3. Pause team sales while keeping EGGHEAD_TEAM_WRITES_ENABLED=1:
     //    fulfill, reconcile, and run EVERY team roster mutation under the real allowlist.
@@ -879,24 +885,13 @@ describe("Constrained membership writer allowlist proof for production team writ
         now,
       ),
     ).toBe("pay_open");
-    expect(
-      await advancePaymentAttempt(
-        db,
-        attempt,
-        {
-          kind: "readback",
-          session: { ...observation, status: "complete", paymentStatus: "paid" },
-        },
-        now,
-      ),
-    ).toBe("paid_pending");
 
     const [beforeIncident] = await queryRows(
       "SELECT state, sessionId, attempt, attemptOrder FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
       [identityHmac],
     );
     expect(beforeIncident).toEqual({
-      state: "paid_pending",
+      state: "pay_open",
       sessionId: order.session.id,
       attempt: attempt.attempt,
       attemptOrder: attempt.pin.raw,
