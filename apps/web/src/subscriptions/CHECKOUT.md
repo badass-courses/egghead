@@ -57,8 +57,9 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
-The portal cancel flow, the adopted team owner's portal and the guest owner's
-portal add request fields (`flow`, `adopted-portal`, `guest-portal`). Deploy
+The portal cancel flow, the adopted team owner's portal, the guest owner's
+portal and the portal for plans bought on the old site add request fields
+(`flow`, `adopted-portal`, `guest-portal`, `rails-portal`). Deploy
 builder before web: builder's strict request schema answers an unknown field
 with 400, which web shows as the billing unavailable notice. Pausing sales never
 closes a portal.
@@ -76,7 +77,17 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
-The guest owner's and adopted team owner's portals accept only an `active`,
+A plan bought on the old site stays with Rails. Web proves the imported owner
+and sends `rails-portal`. Builder opens the same pages only while Rails owns the
+Stripe customer and no handover is scheduled, and writes nothing to Stripe. Each
+event still goes to whoever owned the customer when it happened.
+
+The Manage page for `https://egghead.io` must show past invoices, and the one
+for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
+apex Manage profile before the domain moves.** Until it reads back on, builder
+opens no Manage page there. The cancel-only profile keeps it off at both.
+
+The guest owner's, adopted team owner's and old-site portals accept only an `active`,
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
 being set to cancel a plan after its last failed retry, never to mark it unpaid.
 
@@ -241,8 +252,8 @@ a second payment route. Keep server headers and replies out of logs.
    The create-only operation requires an existing live default, reuses the
    tagged profile on retry and refuses duplicates. Verify the default stayed
    unchanged. The individual profile allows payment-method changes and
-   cancellation at period end without proration. It disables plan switching,
-   buyer changes and invoice history. The member's latest invoice is on
+   cancellation at period end without proration. It disables plan switching
+   and buyer changes, and shows past invoices only at the apex. The member's latest invoice is on
    `/profile`. The separate cancel-only profile is created by the billing
    operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
@@ -1000,15 +1011,17 @@ refused or failed close, only the error's fixed fields.
 
 For Support:
 
-- **A discounted link sent while a guest's team checkout is still open** never
-  reaches the click: the team attempt holds the row, so the discount isn't
-  stored with the link, and the page sends the buyer to pricing with
-  `error=offer-changed`. Every new discounted link does the same while that team
-  checkout stays open (this predates the settle). A full-price link works: its
-  click closes the team checkout, but at full price. Until that is fixed,
-  Support passes it to the engineers, who close the team attempt by hand. The
-  buyer's next discounted link then works, since issue stores the discount on
-  a closed team attempt.
+- **A discounted link sent while a guest's team checkout is still open** can't
+  store its discount: the team attempt holds the row. Its page shows the
+  current offer for the link's discount instead. The click checks that offer
+  again first: if it changed (a coupon withdrawn or expired, another country, a
+  new amount), the buyer goes to pricing with `error=offer-changed` and the team
+  checkout is left alone. Otherwise the click closes the team checkout, as any
+  link's click does, and emails a new link with the discount stored, sent during
+  the click. The buyer sees the check-email page only once that email went. If
+  it couldn't be sent, they see `error=checkout-retry`; the team checkout is
+  closed by then, so a new start from pricing stores the discount and works.
+  Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
   `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
   Lockjaw resolves it as above.

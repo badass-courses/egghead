@@ -156,6 +156,13 @@ module ErasureCbSupport
     canonical_authority_value(value) + "\n"
   end
 
+  AUTHORITY_ROW_LIMIT = 50_000
+
+  # Same keyed name as Node's railsAccountHmac. The authority file has no Rails ids.
+  def self.rails_account_hmac(id, key)
+    OpenSSL::HMAC.hexdigest('SHA256', key, "rails-user:#{id}")
+  end
+
   # Unlike Time.iso8601, full DateTime parsing does not consult Time.now for a default zone year.
   def self.authority_time(value)
     DateTime.iso8601(value).to_time.utc
@@ -167,18 +174,18 @@ module ErasureCbSupport
     authority = JSON.parse(authority_bytes)
     return custody_authority(authority_bytes, authority, candidate_bytes, validation_now: validation_now) if authority['version'] == 3
     raise 'AUTHORITY_V1_START_ONLY_REFUSED' if authority.fetch('version') == 1
-    exact_keys(authority, %w[version approval receipt records], 'date_authority_keys')
+    exact_keys(authority, %w[version approval receipt records withoutAddress heldByAddress], 'date_authority_keys')
     raise 'date_authority_version' unless authority.fetch('version').is_a?(Integer) && authority.fetch('version') == 2
     receipt = authority.fetch('receipt')
-    exact_keys(receipt, %w[version policy dataset apiHost apl countApl startTime endTime querySha256 candidateSha256 rowCount no_email matchedEvents authorityRecords held], 'date_authority_receipt_keys')
-    raise 'date_authority_policy' unless receipt.fetch('version').is_a?(Integer) && receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v2'
+    exact_keys(receipt, %w[version policy dataset apiHost apl countApl startTime endTime querySha256 candidateSha256 rowCount no_email matchedEvents authorityRecords withoutAddress held], 'date_authority_receipt_keys')
+    raise 'date_authority_policy' unless receipt.fetch('version').is_a?(Integer) && receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v4'
     start_time = '2026-02-04T00:00:00.000Z'
     end_time = receipt.fetch('endTime')
     raise 'date_authority_range' unless receipt.fetch('startTime') == start_time && authority_time(end_time).utc.iso8601(3) == end_time && end_time > start_time && authority_time(end_time) <= validation_now
     filter = "['egghead-rails']\n| where _time >= datetime(#{start_time}) and _time < datetime(#{end_time})\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")"
-    apl = "#{filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc"
+    apl = "#{filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc\n| limit #{AUTHORITY_ROW_LIMIT}"
     count_apl = "#{filter}\n| summarize row_count = count()"
-    descriptor = { dataset: 'egghead-rails', apiHost: 'api.axiom.co', apl: apl, countApl: count_apl, startTime: start_time, endTime: end_time }
+    descriptor = { dataset: 'egghead-rails', apiHost: 'us-east-1.aws.edge.axiom.co', apl: apl, countApl: count_apl, startTime: start_time, endTime: end_time }
     raise 'date_authority_query' unless descriptor.all? { |name, value| receipt.fetch(name.to_s) == value }
     query_sha = Digest::SHA256.hexdigest(JSON.generate(descriptor))
     raise 'date_authority_query_sha' unless receipt.fetch('querySha256') == query_sha && authority.fetch('approval') == "axiom-query:#{query_sha}"
@@ -188,18 +195,30 @@ module ErasureCbSupport
     targets = candidates.fetch('hmacs')
     raise 'candidate_hash' unless targets.uniq == targets && targets.all? { |h| h.match?(/\A[a-f0-9]{64}\z/) }
     events = authority.fetch('records')
-    counters = %w[rowCount no_email matchedEvents authorityRecords].map { |name| receipt.fetch(name) }
+    counters = %w[rowCount no_email matchedEvents authorityRecords withoutAddress].map { |name| receipt.fetch(name) }
     held = receipt.fetch('held')
     reasons = %w[noCompletedDeletion uncompletedLatestStart conflictingUserIds ambiguousStarts missingUserId]
     raise 'date_authority_counts' unless held.keys.sort == reasons.sort && (counters + held.values).all? { |value| value.is_a?(Integer) && value >= 0 && value <= 9007199254740991 }
     raise 'date_authority_coverage' unless receipt.fetch('authorityRecords') == events.length && receipt.fetch('matchedEvents') <= receipt.fetch('rowCount') && events.length <= receipt.fetch('matchedEvents') && held.values.sum + events.length == targets.length
+    raise 'date_authority_row_limit' unless receipt.fetch('rowCount') < AUTHORITY_ROW_LIMIT
     raise 'date_authority_duplicates' unless events.map { |row| row.fetch('hmac') }.uniq.length == events.length
+    held_by_address = authority.fetch('heldByAddress')
+    raise 'date_authority_held_by_address' unless held_by_address.is_a?(Array) && held_by_address == held_by_address.uniq.sort && (held_by_address - targets).empty? && (held_by_address & events.map { |row| row.fetch('hmac') }).empty?
+    without_address = authority.fetch('withoutAddress')
+    accounts = without_address.map do |row|
+      exact_keys(row, %w[account firstStartedAt firstCompletedAt lastCompletedAt], 'date_authority_account_keys')
+      first, completed, last = row.fetch('firstStartedAt'), row.fetch('firstCompletedAt'), row.fetch('lastCompletedAt')
+      raise 'date_authority_account_time' unless [first, completed, last].all? { |value| authority_time(value).utc.iso8601(3) == value } && first >= start_time && completed > first && last >= completed && last < end_time
+      row.fetch('account')
+    end
+    raise 'date_authority_accounts' unless accounts.length == receipt.fetch('withoutAddress') && accounts == accounts.uniq.sort && accounts.all? { |value| value.match?(/\A[a-f0-9]{64}\z/) }
     events.each do |row|
-      exact_keys(row, %w[hmac erasedAt completedAt source], 'date_authority_record_keys')
+      exact_keys(row, %w[hmac erasedAt completedAt firstStartedAt lastCompletedAt source], 'date_authority_record_keys')
       raise 'date_authority_source' unless row.fetch('source') == 'axiom-completed-deletion-start' && targets.include?(row.fetch('hmac'))
       erased = row.fetch('erasedAt')
       completed = row.fetch('completedAt')
-      raise 'date_authority_time' unless [erased, completed].all? { |value| authority_time(value).utc.iso8601(3) == value } && erased >= start_time && completed > erased && completed < end_time
+      first, last = row.fetch('firstStartedAt'), row.fetch('lastCompletedAt')
+      raise 'date_authority_time' unless [erased, completed, first, last].all? { |value| authority_time(value).utc.iso8601(3) == value } && first >= start_time && erased >= first && completed > erased && last >= completed && last < end_time
     end
     raise 'AUTHORITY_NONCANONICAL' unless authority_bytes.b == canonical_authority_bytes(authority).b
     events
@@ -279,7 +298,7 @@ module ErasureCbSupport
     raise 'custody_coverage' unless held.values.all? { |value| value >= 0 }
     source_counts = { 'axiomCompletedDeletionStart' => records.count { |row| row.fetch('source') == 'axiom-completed-deletion-start' }, 'custodyEraseReceipt' => records.count { |row| row.fetch('source') == 'custody-erase-receipt' } }
     basis_counts = { 'emittedCompletion' => records.count { |row| row['completionBasis'] == 'emitted-completion' }, 'runStartLowerBound' => records.count { |row| row['completionBasis'] == 'run-start-lower-bound' } }
-    expected = axiom.fetch('receipt').merge('version' => 3, 'policy' => 'completed-deletion-or-custody-v3', 'custodySha256' => Digest::SHA256.hexdigest(canonical_authority_bytes(custody)), 'authorityRecords' => records.length, 'authoritySources' => source_counts, 'custodyTimeBases' => basis_counts, 'held' => held)
+    expected = axiom.fetch('receipt').merge('version' => 3, 'policy' => 'completed-deletion-or-custody-v5', 'custodySha256' => Digest::SHA256.hexdigest(canonical_authority_bytes(custody)), 'authorityRecords' => records.length, 'authoritySources' => source_counts, 'custodyTimeBases' => basis_counts, 'held' => held)
     raise 'custody_resolution' unless canonical_authority_bytes(authority.fetch('receipt')) == canonical_authority_bytes(expected) && authority.fetch('approval') == axiom.fetch('approval') && authority.fetch('records') == records
     raise 'AUTHORITY_NONCANONICAL' unless bytes.b == canonical_authority_bytes(authority).b
     records

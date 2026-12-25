@@ -44,7 +44,8 @@ export class PinnedProfile {
 
 /** Manage: card updates, cancel at period end. Cancel (past_due only): cancel
  * immediately, which turns off collection of the failed renewal (Stripe,
- * subscription statuses: canceled), and nothing else. Plan and quantity
+ * subscription statuses: canceled), and nothing else. Manage also shows past
+ * invoices where the destination says so, and only there. Plan and quantity
  * changes, and every other feature, must be off on both.
  */
 export function checkProfile(
@@ -70,7 +71,7 @@ export function checkProfile(
 		// Stripe needs reason options on every profile; the cancel one must not ask.
 		(cancel && f.subscription_cancel.cancellation_reason.enabled) ||
 		f.customer_update.enabled ||
-		f.invoice_history.enabled ||
+		f.invoice_history.enabled !== (destination.portalInvoices && !cancel) ||
 		f.subscription_update.enabled ||
 		unknownFeatureOn(f)
 	)
@@ -97,7 +98,7 @@ export async function setupPortal(stripe: Client, destination: MembershipDestina
 				metadata: { egghead_portal: destination.portalLabel },
 				features: {
 					customer_update: { enabled: false },
-					invoice_history: { enabled: false },
+					invoice_history: { enabled: destination.portalInvoices },
 					// Stripe omits plan switching by default. Require it disabled on readback.
 					payment_method_update: { enabled: true },
 					subscription_cancel: { enabled: true, mode: 'at_period_end', proration_behavior: 'none' },
