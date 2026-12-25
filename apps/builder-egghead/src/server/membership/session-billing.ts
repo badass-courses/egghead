@@ -47,6 +47,30 @@ export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
 			console.error(BILLING_ALERTS[flow].forbidden)
 	})
 
+export function logUnchecked(flow: Flow, sessionId: string, closeError?: unknown) {
+	const close = closeError === undefined ? '' : ' ' + closeFields(closeError)
+	console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(sessionId)}${close}`)
+}
+
+/** Stripe's fixed `type` and `code` of a failed close, and nothing about the
+ * buyer: never its message, which can quote request values. */
+function closeFields(error: unknown) {
+	const field = (name: 'type' | 'code') =>
+		typeof error === 'object' && error !== null && name in error && typeof Reflect.get(error, name) === 'string'
+			? String(Reflect.get(error, name))
+			: 'none'
+	return `closeType=${field('type')} closeCode=${field('code')}`
+}
+
+/** After a close that threw, the session may have closed anyway: a read of it
+ * that fails, or takes more than 3 s, raises `unchecked` with the close's error.
+ */
+export const readAfterFailedClose = <T>(read: Promise<T>, flow: Flow, sessionId: string, closeError: unknown) =>
+	withinReadLimit(read).catch((error: unknown) => {
+		logUnchecked(flow, sessionId, closeError)
+		throw error
+	})
+
 /** An `expired` session counts only once nothing of it can be paid: its
  * subscription has ended and every invoice is void. Anything else is refused,
  * so this click opens no second checkout. That includes a session Stripe expired
@@ -57,19 +81,6 @@ export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
  * a session part way to settled read again (`SETTLE_READS`). One found already
  * expired is checked once.
  */
-export function logUnchecked(flow: Flow, sessionId: string) {
-	console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(sessionId)}`)
-}
-
-/** After a close that threw, the session may have closed anyway: a failed read
- * of it then raises `unchecked`.
- */
-export const readAfterFailedClose = <T>(read: Promise<T>, flow: Flow, sessionId: string) =>
-	read.catch((error: unknown) => {
-		logUnchecked(flow, sessionId)
-		throw error
-	})
-
 export async function assertSettled(stripe: Client, session: Session, flow: Flow, justClosed: boolean) {
 	// The first read has the same 3 s as each re-read. After a close, a failure
 	// here is the one sign left that the session may still take money.
