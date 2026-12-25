@@ -417,8 +417,8 @@ void describe("CLI fixture clock", () => {
     }
   });
 
-  void test("unshifted December 2 data holds managed backing 7702 for user 121", () => {
-    const exportedAt = "2026-12-02T00:00:00.000Z";
+  void test("unshifted January 1 data holds managed backing 7702 for user 121", () => {
+    const exportedAt = "2027-01-01T00:00:00.000Z";
     const unshifted = parseRailsAccessExport(exportText(novemberData(), exportedAt));
     const analysis = analyze(unshifted, julySnapshot(), Date.parse(exportedAt));
     assert.deepEqual(
@@ -1169,10 +1169,10 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     assert.ok(managed && managed.kind === "entitlement_grant");
     assert.equal(
       managed.entitlement.expiresAt,
-      "2026-12-02T00:00:00.000Z",
-      "paid to December 1: that whole day counts, in UTC",
+      "2027-01-01T00:00:00.000Z",
+      "paid to December 1, plus 30 days",
     );
-    assert.equal(managed.entitlement.metadata["accessLaw"], "managed_paid_through_day_v1");
+    assert.equal(managed.entitlement.metadata["currentPeriodEnd"], "2026-12-01T00:00:00.000Z");
     const legacy = opFor(
       ops,
       "entitlement_grant",
@@ -5144,7 +5144,7 @@ void describe(
       try {
         const paid = await exportTeam("paid.jsonl", day(20), null);
         await load("first", paid, FIXTURE_ACCEPT_ARGS);
-        assert.equal(await endOf(), midnight(21));
+        assert.equal(await endOf(), midnight(51), "30 days after the paid-to day");
         // As it is in CourseBuilder today: no end date.
         await query("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE id = ?", [id]);
         assert.equal((await runtimeAccess(user, 555, midnight(400))).granted, true);
@@ -5156,7 +5156,7 @@ void describe(
         assert.match(reviewed.stderr, /gate FAIL/);
         assert.match(
           reviewed.stderr,
-          /managed_team_not_paid 1 .*; 0 more on unpaid teams are held/,
+          /managed_team_not_paid 1 .*; 0 other removals for those people; 0 more on such teams are held/,
         );
         assert.deepEqual(await images(), open, "a dry run writes nothing");
         const unapproved = await apply(stopped, out, ["--expect-plan", await planShaIn(out)]);
@@ -5164,7 +5164,14 @@ void describe(
         assert.match(unapproved.stderr, /--accept-ended-managed/);
         const sha = /managed_team_not_paid 1 .*sha256 ([0-9a-f]{64})/.exec(reviewed.stderr)?.[1];
         assert.ok(sha);
-        const accept = [...FIXTURE_ACCEPT_ARGS, "--accept-ended-managed", sha];
+        // No managed grant is given any more, so the first-run count is 0.
+        const accept = [
+          ...FIXTURE_ACCEPT_ARGS.map((arg) =>
+            arg === "rails_managed_subscription=1" ? "rails_managed_subscription=0" : arg,
+          ),
+          "--accept-ended-managed",
+          sha,
+        ];
         const ended = await load("ended", stopped, accept);
         assert.equal(await endOf(), midnight(-9));
         assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
@@ -5188,10 +5195,10 @@ void describe(
         await load("again", stopped, accept);
         assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
         await load("back", await exportTeam("back.jsonl", day(25), null), FIXTURE_ACCEPT_ARGS);
-        assert.equal(await endOf(), midnight(26));
+        assert.equal(await endOf(), midnight(56));
         assert.equal((await runtimeAccess(user, 555, clock)).granted, true);
-        assert.equal((await runtimeAccess(user, 555, midnight(26) - 1000)).granted, true);
-        assert.equal((await runtimeAccess(user, 555, midnight(26))).granted, false);
+        assert.equal((await runtimeAccess(user, 555, midnight(56) - 1000)).granted, true);
+        assert.equal((await runtimeAccess(user, 555, midnight(56))).granted, false);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

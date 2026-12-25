@@ -448,38 +448,18 @@ export function staleLegacyReconciliation(
 }
 
 /**
- * Join every op that takes access away to the Rails ids it reaches:
- * revokes and expiries of a row (its `railsUserId`, its user's link, or, for
- * an organization row, every member whose seat flag grants), an
- * `entitlement_update` that moves a row to another user or organization or
- * brings its expiry forward, membership revokes, seat-flag clears, and a
- * `membership_update` that moves a seat. Counted against held users (held
- * bare `pro` and held stale-only holders). One change is not counted: a
- * managed row taking exactly the end date the plan lists for it, which has its
- * own approval (`endedManagedGrants`). An op whose row is not in the
- * snapshot counts as `missingTargets`: it reaches someone we cannot name.
- * The gate fails unless `ops` and `missingTargets` are 0. Written apart from
- * the plan's own hold so a regression there shows here.
+ * For each op, the Rails ids it takes access from: revokes and expiries of a
+ * row (its `railsUserId`, its user's link, or, for an organization row, every
+ * member whose seat flag grants), an `entitlement_update` that moves a row to
+ * another user or organization or brings its expiry forward, membership
+ * revokes, seat-flag clears, and a `membership_update` that moves a seat. A
+ * managed row taking exactly the end date the plan lists for it reaches nobody:
+ * it has its own approval (`endedManagedGrants`).
  */
-export function revokesOnHeldUsers(
-  plan: Pick<
-    DeltaPlan,
-    | "ops"
-    | "barePro"
-    | "heldLegacySubscriptions"
-    | "heldManagedSubscriptions"
-    | "endedManagedGrants"
-  >,
-  snapshot: CbSnapshot,
-) {
+function removalReach(plan: Pick<DeltaPlan, "endedManagedGrants">, snapshot: CbSnapshot) {
   const managedEnds = new Map(
     plan.endedManagedGrants.map((ended) => [ended.entitlementId, ended.expiresAt]),
   );
-  const held = new Set([
-    ...plan.barePro.held.map((holder) => holder.railsUserId),
-    ...plan.heldLegacySubscriptions.map((entry) => entry.railsUserId),
-    ...plan.heldManagedSubscriptions.map((entry) => entry.railsUserId),
-  ]);
   const railsIdByUser = new Map(
     snapshot.users.flatMap((user): [string, string][] =>
       user.legacyRailsUserId === null ? [] : [[user.id, user.legacyRailsUserId]],
@@ -501,7 +481,7 @@ export function revokesOnHeldUsers(
     ...(row.organizationId === null ? [] : seatHolders(row.organizationId)),
   ];
   /** Rails ids the op takes from, or null when its row is not in the snapshot. */
-  const reached = (op: DeltaOp): string[] | null => {
+  return (op: DeltaOp): string[] | null => {
     switch (op.kind) {
       case "entitlement_revoke":
       case "entitlement_expire": {
@@ -537,6 +517,32 @@ export function revokesOnHeldUsers(
         return [];
     }
   };
+}
+
+/**
+ * Join every op that takes access away (`removalReach`) to held users (held
+ * bare `pro` and held stale-only holders). An op whose row is not in the
+ * snapshot counts as `missingTargets`: it reaches someone we cannot name.
+ * The gate fails unless `ops` and `missingTargets` are 0. Written apart from
+ * the plan's own hold so a regression there shows here.
+ */
+export function revokesOnHeldUsers(
+  plan: Pick<
+    DeltaPlan,
+    | "ops"
+    | "barePro"
+    | "heldLegacySubscriptions"
+    | "heldManagedSubscriptions"
+    | "endedManagedGrants"
+  >,
+  snapshot: CbSnapshot,
+) {
+  const held = new Set([
+    ...plan.barePro.held.map((holder) => holder.railsUserId),
+    ...plan.heldLegacySubscriptions.map((entry) => entry.railsUserId),
+    ...plan.heldManagedSubscriptions.map((entry) => entry.railsUserId),
+  ]);
+  const reached = removalReach(plan, snapshot);
   const users = new Set<string>();
   const byKind: Record<string, number> = {};
   let ops = 0;
@@ -554,6 +560,26 @@ export function revokesOnHeldUsers(
     for (const id of hits) users.add(id);
   }
   return { heldUsers: held.size, ops, users: users.size, byKind, missingTargets };
+}
+
+/**
+ * What else this plan takes from people on an ended managed team, apart from
+ * the managed row itself. They aren't held, so the normal rules apply to their
+ * other rows; this keeps those removals from passing unseen. A covered legacy
+ * grant isn't one: that person keeps the account grant.
+ */
+export function managedOtherRemovals(
+  plan: Pick<DeltaPlan, "ops" | "endedManagedGrants" | "endedManagedUserIds">,
+  snapshot: CbSnapshot,
+) {
+  const reached = removalReach(plan, snapshot);
+  return plan.ops.flatMap((op) => {
+    if (op.kind === "entitlement_revoke" && op.reason) return [];
+    const railsUserIds = [...new Set(reached(op))]
+      .filter((id) => plan.endedManagedUserIds.has(id))
+      .toSorted(byRailsId);
+    return railsUserIds.length === 0 ? [] : [{ key: op.key, kind: op.kind, railsUserIds }];
+  });
 }
 
 /**
@@ -665,6 +691,9 @@ export function coveredWithoutAccountGrant(
     return userId === null || !paid.has(userId);
   });
 }
+
+/** The receipt's line for other removals from people on an ended managed team. */
+export const MANAGED_TEAM_OTHER_REMOVAL = "managed_team_other_removal";
 
 function hasReason(op: DeltaOp, reasons: readonly string[]) {
   return "reasons" in op && op.reasons.some((reason) => reasons.includes(reason));
@@ -1169,6 +1198,10 @@ export function buildReceipt(
   byClass[COVERED_BY_ACCOUNT_GRANT] = 0;
   // Managed rows dated because their team stopped paying: those people can lose Pro.
   byClass[MANAGED_TEAM_NOT_PAID] = 0;
+  // Anything else the plan takes from the same people.
+  byClass[MANAGED_TEAM_OTHER_REMOVAL] = 0;
+  const otherRemovals = managedOtherRemovals(plan, analysis.snapshot);
+  const otherRemovalKeys = new Set(otherRemovals.map((removal) => removal.key));
   const removed = new Set<string>();
   const dated = new Set<string>();
   for (const op of plan.ops) {
@@ -1177,7 +1210,9 @@ export function buildReceipt(
       ? MANAGED_TEAM_NOT_PAID
       : op.kind === "entitlement_revoke" && op.reason
         ? op.reason
-        : op.kind;
+        : otherRemovalKeys.has(op.key)
+          ? MANAGED_TEAM_OTHER_REMOVAL
+          : op.kind;
     byClass[name] = (byClass[name] ?? 0) + 1;
     if (unpaid && "entitlement" in op) dated.add(op.entitlement.id);
     if (name === COVERED_BY_ACCOUNT_GRANT && op.kind === "entitlement_revoke") {
@@ -1204,6 +1239,7 @@ export function buildReceipt(
       endedGrants.map((ended) => `${ended.railsSourceId}:${ended.railsUserId}:${ended.expiresAt}`),
     ),
     grants: endedGrants,
+    otherRemovals: { count: otherRemovals.length, ops: otherRemovals },
     acceptedSha256: context.gateInputs.acceptEndedManaged,
   };
   const accountReview = {
@@ -1368,8 +1404,8 @@ export function buildReceipt(
     }
     if (endedManaged.count > 0 && endedManaged.sha256 !== endedManaged.acceptedSha256) {
       failures.push(
-        `${endedManaged.count} managed grants would end with their team's last paid-to date (backingGrants.endedManagedGrants); ` +
-          "check that those teams really stopped paying, then pass --accept-ended-managed with its sha256",
+        `${endedManaged.count} managed grants would end because their team cancelled or stopped paying (backingGrants.endedManagedGrants); ` +
+          "check those teams, then pass --accept-ended-managed with its sha256",
       );
     }
     if (heldLegacy.count > 0 && heldLegacy.sha256 !== gate.acceptStaleLegacy) {

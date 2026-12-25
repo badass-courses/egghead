@@ -1,14 +1,20 @@
-// Managed team grants end with the last day the team paid for, in UTC. Rails can
-// leave a team switched on after it stops paying, so an existing row takes that
-// date too. Pure tests; the MySQL suite in access-delta.test.ts applies and rolls back.
+// Managed team grants end 30 days after the last day the team paid for, in UTC,
+// or with that day when the team cancelled. Rails can leave such a team switched
+// on, so an existing row takes that end too. Pure tests; the MySQL suite in
+// access-delta.test.ts applies and rolls back.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  MANAGED_GRACE_DAYS,
   managedAccessEnd,
   MANAGED_TEAM_NOT_PAID,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
-import { revokesOnHeldUsers } from "./access-delta-run";
+import {
+  managedOtherRemovals,
+  MANAGED_TEAM_OTHER_REMOVAL,
+  revokesOnHeldUsers,
+} from "./access-delta-run";
 import {
   at,
   DAY,
@@ -29,6 +35,8 @@ const managedRow = (team = TEAM, person = PERSON) =>
   ids.backingEntitlement("rails_managed_subscription", team, person);
 const day = (days: number) => at(days).slice(0, 10);
 const midnight = (days: number) => `${day(days)}T00:00:00.000Z`;
+/** The end of a grant whose team paid to that day: the day itself, then 30 more. */
+const graceEnd = (paidTo: number) => midnight(paidTo + 31);
 
 type Held = "cancelled" | "period_end_stale" | "no_period_end" | "no_subscription" | null;
 const team = (paidTo: string | null, heldReason: Held = null, person = PERSON): Line => ({
@@ -88,46 +96,81 @@ const kinds = (result: Run) => result.plan.ops.map((op) => op.kind);
 const ended = (result: Run) =>
   result.plan.endedManagedGrants.map((entry) => [entry.railsSourceId, entry.expiresAt]);
 
-void describe("managed team grants end with the paid-to day", () => {
-  void test("the whole paid-to day counts, in UTC, and no date gives no end", () => {
-    assert.equal(managedAccessEnd("2026-12-01"), "2026-12-02T00:00:00.000Z");
-    assert.equal(managedAccessEnd("2026-12-31"), "2027-01-01T00:00:00.000Z");
-    assert.equal(managedAccessEnd("2028-02-28 23:30:00"), "2028-02-29T00:00:00.000Z");
-    assert.equal(managedAccessEnd(null), null);
-    assert.equal(managedAccessEnd("not a date"), null);
+const end = (currentPeriodEnd: string | null, heldReason: Held = null) =>
+  managedAccessEnd({ currentPeriodEnd, heldReason });
+
+void describe("managed team grants end after the paid-to day", () => {
+  void test("paid-to day plus 30 days for a team that hasn't cancelled, and no grace for one that has", () => {
+    assert.equal(MANAGED_GRACE_DAYS, 30);
+    assert.equal(end("2026-12-01"), "2027-01-01T00:00:00.000Z", "through December 31");
+    assert.equal(end("2026-12-01", "period_end_stale"), "2027-01-01T00:00:00.000Z");
+    assert.equal(end("2026-12-01", "cancelled"), "2026-12-02T00:00:00.000Z");
+    assert.equal(end("2028-01-30 23:30:00"), "2028-03-01T00:00:00.000Z", "over a leap day");
+    assert.equal(end(null), null);
+    assert.equal(end(null, "cancelled"), null);
+    assert.equal(end("not a date"), null);
   });
 
-  void test("a paid team's row gets its end date, and nobody loses access that day", () => {
+  void test("a paid team's row gets its end, the paid-to day stays in the metadata, and nobody loses access", () => {
     const before = openRow();
     assert.equal(hasPro(before, NOW + 400 * DAY), true, "the open row never ends");
     const result = run([team(day(20))], before);
     assert.deepEqual(kinds(result), ["entitlement_update"]);
-    assert.equal(endOf(result.after), midnight(21));
+    const row = result.after.entitlements.find((entry) => entry.id === managedRow());
+    assert.equal(row?.expiresAt, graceEnd(20));
+    assert.equal(row.metadata["currentPeriodEnd"], midnight(20), "what they paid to");
+    assert.equal(row.metadata["accessLaw"], "managed_paid_through_grace_v1");
     assert.deepEqual(ended(result), [], "a paid team is not on the list");
-    assert.equal(hasPro(result.after, Date.parse(midnight(21)) - 1), true);
-    assert.equal(hasPro(result.after, Date.parse(midnight(21))), false);
+    assert.equal(hasPro(result.after, Date.parse(graceEnd(20)) - 1), true);
+    assert.equal(hasPro(result.after, Date.parse(graceEnd(20))), false);
     const built = receipt(result);
     assert.equal(built.changes.byClass[MANAGED_TEAM_NOT_PAID], 0);
     assert.equal(built.changes.byClass["entitlement_update"], 1);
     assert.doesNotMatch(built.gate.failures.join(), /accept-ended-managed/);
   });
 
-  void test("the import on the paid-to day itself changes nothing, and a payment moves the end forward", () => {
+  void test("a renewal we haven't imported yet costs nobody anything, and the next import moves the end", () => {
     const dated = run([team(day(20))], openRow()).after;
-    const lastDay = run([team(day(20))], dated, { atMs: NOW + 20 * DAY });
-    assert.deepEqual(lastDay.plan.ops, []);
-    assert.equal(hasPro(lastDay.after, NOW + 20 * DAY), true);
-    const paid = run([team(day(50))], dated, { atMs: NOW + 20 * DAY });
+    // Late in Rails for 25 days: still in, nothing to change and nothing to approve.
+    for (const reason of [null, "period_end_stale"] as const) {
+      const late = run([team(day(20), reason)], dated, { atMs: NOW + 45 * DAY });
+      assert.deepEqual(late.plan.ops, []);
+      assert.deepEqual(late.plan.heldManagedSubscriptions, []);
+      assert.equal(hasPro(late.after, NOW + 45 * DAY), true);
+      assert.doesNotMatch(receipt(late).gate.failures.join(), /managed/);
+    }
+    const paid = run([team(day(50))], dated, { atMs: NOW + 45 * DAY });
     assert.deepEqual(kinds(paid), ["entitlement_extend"]);
-    assert.equal(endOf(paid.after), midnight(51));
+    assert.equal(endOf(paid.after), graceEnd(50));
   });
 
-  void test("a team that stopped paying ends with its last paid-to day", () => {
-    for (const reason of ["cancelled", "period_end_stale", null] as const) {
-      const result = run([team(day(-10), reason)], openRow());
+  void test("the grace ends exactly after its last day, with or without Rails' own reason", () => {
+    const last = Date.parse(graceEnd(0));
+    const { heldReason: _absent, ...older } = team(day(0));
+    for (const line of [team(day(0)), team(day(0), "period_end_stale"), older]) {
+      const inside = run([line], EMPTY, { atMs: last - 1 });
+      assert.equal(endOf(inside.after), graceEnd(0));
+      assert.equal(hasPro(inside.after, last - 1), true);
+      const past = run([line], EMPTY, { atMs: last });
+      assert.deepEqual(past.plan.ops, []);
+      assert.deepEqual(
+        past.plan.heldManagedSubscriptions.map((held) => held.reason),
+        ["period_end_stale"],
+      );
+    }
+  });
+
+  void test("a team that stopped paying ends: past the grace, or with its last paid day if it cancelled", () => {
+    for (const [paidTo, reason, ends] of [
+      [-10, "cancelled", midnight(-9)],
+      [-40, "period_end_stale", graceEnd(-40)],
+      [-40, null, graceEnd(-40)],
+    ] as const) {
+      const lines = [team(day(paidTo), reason)];
+      const result = run(lines, openRow());
       assert.deepEqual(kinds(result), ["entitlement_update"]);
-      assert.deepEqual(ended(result), [[TEAM, midnight(-9)]]);
-      assert.equal(endOf(result.after), midnight(-9));
+      assert.deepEqual(ended(result), [[TEAM, ends]]);
+      assert.equal(endOf(result.after), ends);
       assert.equal(hasPro(result.after, NOW), false);
       assert.ok(isLive(result.after, managedRow()), "dated, not closed");
       // Rails still says pro and they signed in yesterday: no open bare-pro grant instead.
@@ -136,22 +179,25 @@ void describe("managed team grants end with the paid-to day", () => {
       assert.deepEqual(result.plan.heldManagedSubscriptions, []);
       assert.equal(result.analysis.after.summary.overGrantUsers, 0);
       // The next day's run has nothing to do and nothing to approve.
-      const next = run([team(day(-10), reason)], result.after, { atMs: NOW + DAY });
+      const next = run(lines, result.after, { atMs: NOW + DAY });
       assert.deepEqual(next.plan.ops, []);
       assert.deepEqual(ended(next), []);
     }
   });
 
-  void test("a cancelled team keeps the days it paid for", () => {
-    const result = run([team(day(12), "cancelled")], openRow());
-    assert.deepEqual(ended(result), [[TEAM, midnight(13)]]);
-    assert.equal(hasPro(result.after, NOW), true);
-    assert.equal(hasPro(result.after, Date.parse(midnight(13)) - 1), true);
-    assert.equal(hasPro(result.after, Date.parse(midnight(13))), false);
-    const built = receipt(result, {
-      acceptEndedManaged: receipt(result).backingGrants.endedManagedGrants.sha256,
-    });
-    assert.doesNotMatch(built.gate.failures.join(), /over-granted|ended/);
+  void test("a team that cancels loses the grace, but keeps the days it paid for", () => {
+    for (const before of [openRow(), run([team(day(12))], openRow()).after]) {
+      const result = run([team(day(12), "cancelled")], before);
+      assert.deepEqual(kinds(result), ["entitlement_update"]);
+      assert.deepEqual(ended(result), [[TEAM, midnight(13)]]);
+      assert.equal(hasPro(result.after, NOW), true);
+      assert.equal(hasPro(result.after, Date.parse(midnight(13)) - 1), true);
+      assert.equal(hasPro(result.after, Date.parse(midnight(13))), false);
+      const built = receipt(result, {
+        acceptEndedManaged: receipt(result).backingGrants.endedManagedGrants.sha256,
+      });
+      assert.doesNotMatch(built.gate.failures.join(), /over-granted|--accept-ended/);
+    }
   });
 
   void test("a held team that pays again: the member is back in, and the past date doesn't stick", () => {
@@ -160,9 +206,9 @@ void describe("managed team grants end with the paid-to day", () => {
     const back = run([team(day(25))], out, { atMs: NOW + 2 * DAY });
     assert.deepEqual(kinds(back), ["entitlement_extend"]);
     assert.deepEqual(ended(back), []);
-    assert.equal(endOf(back.after), midnight(26));
+    assert.equal(endOf(back.after), graceEnd(25));
     assert.equal(hasPro(back.after, NOW + 2 * DAY), true);
-    assert.equal(hasPro(back.after, Date.parse(midnight(26))), false);
+    assert.equal(hasPro(back.after, Date.parse(graceEnd(25))), false);
   });
 
   void test("someone with a plan of their own keeps it: only the managed row ends", () => {
@@ -173,6 +219,44 @@ void describe("managed team grants end with the paid-to day", () => {
     assert.equal(hasPro(result.after, NOW), true);
     assert.equal(hasPro(result.after, NOW + 60 * DAY), false, "then their own plan's end counts");
     assert.deepEqual(result.plan.heldManagedSubscriptions, []);
+    assert.equal(receipt(result).changes.byClass[MANAGED_TEAM_OTHER_REMOVAL], 0);
+  });
+
+  void test("anything else that goes for the same person has its own line", () => {
+    const before = openRow([team(day(20)), ownPlan()]);
+    // Their own plan ended in Rails too. The same day, somebody else's plan ended.
+    const other = subscription("9502", "7502", "active", 1, at(60), [
+      member("8502", "302", { member: true, owner: true }),
+    ]);
+    const people = [PERSON, "302"];
+    const both = openRow([team(day(20)), ownPlan(), other], people);
+    const result = run([team(day(-10), "cancelled")], both, { people, pro: [PERSON] });
+    const built = receipt(result);
+    const others = built.backingGrants.endedManagedGrants.otherRemovals;
+    assert.ok(others.count > 0);
+    assert.equal(built.changes.byClass[MANAGED_TEAM_OTHER_REMOVAL], others.count);
+    assert.ok(others.ops.every((op) => op.railsUserIds.join() === PERSON));
+    assert.equal(
+      built.changes.byClass["entitlement_revoke"],
+      others.ops.filter((op) => op.kind === "entitlement_revoke").length,
+      "the other person's rows stay on the ordinary line",
+    );
+    assert.equal(
+      Object.values(built.changes.byClass).reduce((sum, count) => sum + count, 0),
+      built.changes.total,
+    );
+    // The approval covers the managed rows; the rest still counts toward the alarm.
+    assert.equal(built.backingGrants.endedManagedGrants.count, 1);
+    assert.equal(
+      result.analysis.largeRevoke.revokes,
+      result.plan.ops.filter((op) => op.kind !== "entitlement_update").length,
+    );
+    // A later run: the managed row has its end already, and a removal still shows.
+    const first = run([team(day(-10), "cancelled"), ownPlan()], before).after;
+    const later = run([team(day(-10), "cancelled")], first, { atMs: NOW + DAY });
+    assert.deepEqual(ended(later), []);
+    assert.equal(managedOtherRemovals(later.plan, first).length, later.plan.ops.length);
+    assert.ok(later.plan.ops.length > 0);
   });
 
   void test("someone who bought a course keeps it, and a course bought later still arrives", () => {
@@ -274,7 +358,7 @@ void describe("managed team grants end with the paid-to day", () => {
     const result = run(
       [
         team(day(-10), "cancelled"),
-        team(day(-3), "period_end_stale", "302"),
+        team(day(-40), "period_end_stale", "302"),
         team(day(20), null, "303"),
       ],
       before,
@@ -304,7 +388,7 @@ void describe("managed team grants end with the paid-to day", () => {
     const moved = run(
       [
         team(day(-10), "cancelled"),
-        team(day(-2), "period_end_stale", "302"),
+        team(day(-41), "period_end_stale", "302"),
         team(day(20), null, "303"),
       ],
       before,

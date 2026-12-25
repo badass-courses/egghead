@@ -967,9 +967,9 @@ const managedOps = (plan: Awaited<ReturnType<typeof buildBridgePlan>>) =>
     .filter((op) => op.after.sourceType === "rails_managed_subscription")
     .map((op) => [op.kind, op.after.expiresAt]);
 
-await test("the bridge ends a managed grant with the team's paid-to day, and never opens one", async () => {
+await test("the bridge ends a managed grant 30 days after the team's paid-to day, and never opens one", async () => {
   const added = await buildBridgePlan(withManagedTeam(await bridgeFixture(), "2026-12-10"));
-  assert.deepEqual(managedOps(added), [["add", "2026-12-11T00:00:00.000Z"]]);
+  assert.deepEqual(managedOps(added), [["add", "2027-01-10T00:00:00.000Z"]]);
 
   // An open row from before this rule is the import's to date. No alarm meanwhile.
   const open = withManagedTeam(await bridgeFixture(), "2026-12-10");
@@ -986,7 +986,7 @@ await test("the bridge ends a managed grant with the team's paid-to day, and nev
     paid.snapshot.entitlements.push(managedGrant(from));
     return managedOps(await buildBridgePlan(paid));
   };
-  const later = [["extend", "2026-12-11T00:00:00.000Z"]];
+  const later = [["extend", "2027-01-10T00:00:00.000Z"]];
   assert.deepEqual(await extended("2026-11-01T00:00:00.000Z"), later);
   assert.deepEqual(await extended("2026-12-01T00:00:00.000Z"), later);
 });

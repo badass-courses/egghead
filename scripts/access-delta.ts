@@ -620,8 +620,8 @@ async function main() {
         `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at`,
     );
     console.error(
-      `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ended.count} (grants that end with the team's paid-to date; sha256 ${ended.sha256}); ` +
-        `${built.heldManagedSubscriptions.count} more on unpaid teams are held`,
+      `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ended.count} (grants that end because the team cancelled or stopped paying; sha256 ${ended.sha256}); ` +
+        `${ended.otherRemovals.count} other removals for those people; ${built.heldManagedSubscriptions.count} more on such teams are held`,
     );
     process.exitCode = exitCode;
   } finally {

@@ -22,7 +22,7 @@ export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
 export const SUBSCRIPTION_SOURCE_TYPE = "rails_account_subscription";
 const SUBSCRIPTION_ACCESS_LAW = strictPaidThroughRule.name;
 const GIFT_ACCESS_LAW = "gift_expires_at_v1";
-const MANAGED_ACCESS_LAW = "managed_paid_through_day_v1";
+const MANAGED_ACCESS_LAW = "managed_paid_through_grace_v1";
 const ROLE_SOURCE_TYPE = "rails_user_role";
 const PURCHASE_SOURCE_TYPE = "rails_sellable_purchase";
 const BASIC_SOURCE_TYPE = "rails_legacy_basic_role";
@@ -1117,14 +1117,26 @@ export interface EndedManagedGrant extends HeldLegacySubscription {
 }
 
 /**
- * Rails stores a managed team's paid-to date without a time, and that whole
- * day counts as paid, in UTC. Null when there is no usable date.
+ * Days a managed team that hasn't cancelled keeps access after its paid-to day.
+ * Only an import moves the end forward when the team pays, and imports are run
+ * by hand. Rails doesn't cut a late team off either, so a renewal we haven't
+ * imported yet must not cost paying members their access.
  */
-export function managedAccessEnd(currentPeriodEnd: string | null): string | null {
-  const iso = railsTimestampToIso(currentPeriodEnd);
+export const MANAGED_GRACE_DAYS = 30;
+
+/**
+ * When a managed team's grants end: after its paid-to day, plus the grace
+ * unless the team cancelled. Rails stores that date without a time, and the
+ * whole day counts, in UTC. Null when there is no usable date.
+ */
+export function managedAccessEnd(
+  grant: Pick<RailsBackingGrant, "currentPeriodEnd" | "heldReason">,
+): string | null {
+  const iso = railsTimestampToIso(grant.currentPeriodEnd);
   if (iso === null) return null;
+  const days = 1 + (grant.heldReason === "cancelled" ? 0 : MANAGED_GRACE_DAYS);
   const startOfDay = Date.parse(`${iso.slice(0, 10)}T00:00:00.000Z`);
-  return mysqlExpiryOrNull(new Date(startOfDay + 86_400_000).toISOString());
+  return mysqlExpiryOrNull(new Date(startOfDay + days * 86_400_000).toISOString());
 }
 
 /**
@@ -1170,11 +1182,17 @@ export function partitionBackingGrants(
     }
     if (grant.source === "managed_subscription") {
       const end = railsTimestampToIso(grant.currentPeriodEnd);
-      // Rails stores a date: the entire export date is paid-through, in UTC.
-      const day = new Date(nowMs).toISOString().slice(0, 10);
+      const accessEnd = managedAccessEnd(grant);
+      const heldReason = grant.heldReason ?? null;
+      // Rails calls a team stale the day after its date; here the grace decides.
+      const onlyLate = heldReason === null || heldReason === "period_end_stale";
+      const inTime = onlyLate && (accessEnd === null || Date.parse(accessEnd) > nowMs);
       const reason =
-        grant.heldReason ??
-        (end === null ? "no_period_end" : end.slice(0, 10) < day ? "period_end_stale" : null);
+        end === null
+          ? (heldReason ?? "no_period_end")
+          : inTime
+            ? null
+            : (heldReason ?? "period_end_stale");
       if (reason)
         heldManaged.push({
           railsSourceId: grant.railsSourceId,
@@ -1276,19 +1294,18 @@ const BACKING_ACCESS_LAW = {
   legacy_subscription: "lenient_status_v1",
 } as const;
 
+type BackingFacts = Pick<
+  RailsBackingGrant,
+  "source" | "railsSourceId" | "railsUserId" | "expiresAt" | "currentPeriodEnd" | "heldReason"
+>;
+
 /** Gifts end on their own clock, managed teams after their paid-to day, legacy subscriptions never. */
-function backingEnd(grant: Pick<RailsBackingGrant, "source" | "expiresAt" | "currentPeriodEnd">) {
+function backingEnd(grant: BackingFacts) {
   if (grant.source === "gift") return mysqlExpiryOrNull(railsTimestampToIso(grant.expiresAt));
-  return grant.source === "managed_subscription" ? managedAccessEnd(grant.currentPeriodEnd) : null;
+  return grant.source === "managed_subscription" ? managedAccessEnd(grant) : null;
 }
 
-function backingEntitlement(
-  grant: Pick<
-    RailsBackingGrant,
-    "source" | "railsSourceId" | "railsUserId" | "expiresAt" | "currentPeriodEnd"
-  >,
-  userId: string,
-): ExpectedEntitlement {
+function backingEntitlement(grant: BackingFacts, userId: string): ExpectedEntitlement {
   const sourceType = BACKING_SOURCE_TYPES[grant.source];
   const key = backingKey(grant);
   return {
@@ -1306,7 +1323,7 @@ function backingEntitlement(
       railsUserId: grant.railsUserId,
       accessReason: "backed_legacy_pro",
       accessLaw: BACKING_ACCESS_LAW[grant.source],
-      // Legacy subscriptions: the period end is metadata.
+      // Rails' own date. A managed grant's `expiresAt` can be later: that is grace, not a payment.
       currentPeriodEnd: railsTimestampToIso(grant.currentPeriodEnd) ?? undefined,
     }),
     expiresAt: backingEnd(grant),
@@ -1775,6 +1792,8 @@ export interface DeltaPlan {
   readonly heldManagedSubscriptions: readonly HeldLegacySubscription[];
   /** Managed rows this plan dates because Rails no longer shows their team as paid. */
   readonly endedManagedGrants: readonly EndedManagedGrant[];
+  /** Everyone with a live managed row on such a team, whether or not this plan changes it. */
+  readonly endedManagedUserIds: ReadonlySet<string>;
   /** Legacy rows this plan closes because an account grant pays for the same plan. */
   readonly coveredByAccountGrant: readonly CoveredLegacyGrant[];
   /** Legacy subscriptions beside an account plan that stay, or are not given back. */
@@ -1845,11 +1864,10 @@ export function deltaScope(
   );
   const grantedAnotherWay = exportProEquivalent(railsExport, backing.live);
   const orphanIds = new Set(railsExport.orphanRailsUserIds);
-  // Rails can leave a team switched on after it stops paying. A member's live
-  // row then ends with the last day the team paid for, and nothing about that
-  // person is held.
+  // Rails can leave a team switched on after it cancels or stops paying. A
+  // member's live row then gets its end, and nothing about that person is held.
   const endedManaged = backing.heldManaged.flatMap((held): EndedManagedGrant[] => {
-    const expiresAt = managedAccessEnd(held.currentPeriodEnd);
+    const expiresAt = managedAccessEnd({ ...held, heldReason: held.reason });
     const entitlementId = projectionIds.entitlement(
       backingKey({ source: "managed_subscription", ...held }),
     );
@@ -2288,7 +2306,7 @@ export function computeDeltaPlan(
     const ended = endedManagedById.get(row.id);
     if (ended !== undefined && row.userId !== null) {
       const entitlement = backingEntitlement(
-        { ...ended, source: "managed_subscription", expiresAt: null },
+        { ...ended, source: "managed_subscription", heldReason: ended.reason },
         row.userId,
       );
       const change = classifyEntitlement(entitlement, row);
@@ -2445,6 +2463,7 @@ export function computeDeltaPlan(
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,
     endedManagedGrants,
+    endedManagedUserIds: new Set(scope.endedManaged.map((ended) => ended.railsUserId)),
     coveredByAccountGrant,
     legacyAccountReview: scope.legacyAccountReview,
     staleLegacyAll: backing.held,
