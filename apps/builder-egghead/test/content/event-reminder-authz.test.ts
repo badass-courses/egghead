@@ -219,20 +219,24 @@ describe("reading reminder emails", () => {
       ability,
       headers: new Headers(),
     });
-    return [api.getEventReminderEmails({ eventId: "event_1" }), api.getAllReminderEmails()];
+    return [
+      api.getEventReminderEmail({ eventId: "event_1" }),
+      api.getEventReminderEmails({ eventId: "event_1" }),
+      api.getAllReminderEmails(),
+    ];
   };
   it("needs an editor", async () => {
     const reader = { ...owner.user, role: "user" as const, roles: [] };
-    const refused = [
-      ...read(null, getAbility({})),
-      ...read({ ...owner.session, user: reader }, getAbility({ user: reader })),
-    ].map((call) => expect(call).rejects.toMatchObject({ code: "UNAUTHORIZED" }));
-    expect(refused).toHaveLength(4);
-    await Promise.all(refused);
+    const signedOut = read(null, getAbility({}));
+    const noRole = read({ ...owner.session, user: reader }, getAbility({ user: reader }));
+    await Promise.all([
+      ...signedOut.map((call) => expect(call).rejects.toMatchObject({ code: "UNAUTHORIZED" })),
+      ...noRole.map((call) => expect(call).rejects.toMatchObject({ code: "FORBIDDEN" })),
+    ]);
   });
   it("answers an editor", async () => {
-    const [ofEvent, all] = await Promise.all(read(owner.session, owner.ability));
-    expect([ofEvent, all]).toEqual([[], { emails: [], refs: [] }]);
+    const answers = await Promise.all(read(owner.session, owner.ability));
+    expect(answers).toEqual([null, [], { emails: [], refs: [] }]);
   });
 });
 

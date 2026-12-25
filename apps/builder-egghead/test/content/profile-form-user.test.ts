@@ -30,6 +30,21 @@ describe('the profile pages send their forms only what they show', () => {
 			instructor: { blueSky: '', twitter: '', website: '', bio: 'Hello' },
 		})
 	})
+	it('keeps a stored number as text, so Save cannot blank it', () => {
+		const fields = { affiliateCode: 0, slackChannelId: 42, slackId: 7 }
+		expect(accountFormUser({ ...row, fields }).fields).toEqual({
+			affiliateCode: '0',
+			slackChannelId: '42',
+			slackId: '7',
+		})
+		const profiles = [{ type: 'instructor', fields: { blueSky: 1, twitter: 2, website: 3, bio: 4 } }]
+		expect(profileFormUser({ ...row, profiles }).instructor).toEqual({
+			blueSky: '1',
+			twitter: '2',
+			website: '3',
+			bio: '4',
+		})
+	})
 	it.each([null, undefined, {}])('with nothing stored: %s', (fields) => {
 		expect(accountFormUser({ ...row, name: null, fields })).toMatchObject({
 			name: '',

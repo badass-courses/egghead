@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
-const text = z.string().catch('')
+// A stored number becomes its text. As a blank, Save would write over it.
+const text = z.union([z.string(), z.number().transform(String)]).catch('')
 
 /** What the account form shows. Its page passes this, never the stored row. */
 const AccountFormUser = z.object({

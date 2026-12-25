@@ -12,6 +12,7 @@ vi.mock("@/db", () => ({
   db: { query: { users: { findFirst: mocks.findUser }, userRoles: { findMany: mocks.findRoles } } },
   courseBuilderAdapter: {},
 }));
+import { userSchema } from "@coursebuilder/core/schemas";
 import { decideAccess } from "../../src/server/access-policy";
 import { authOptions } from "../../src/server/auth";
 
@@ -59,16 +60,19 @@ it("the session answer holds only what the pages use", async () => {
   mocks.findRoles.mockResolvedValue([assignment(live)]);
   mocks.findUser.mockResolvedValue({ id: "u1", role: "contributor", fields: { stored: "private" } });
   const shown = { id: "u1", email: "editor@example.test", name: "Editor", image: null };
-  const user = { ...shown, role: "contributor", emailVerified: null, fields: { stored: "private" } };
+  const stored = { emailVerified: null, createdAt: removed, fields: { stored: "private" } };
+  const user = { ...shown, role: "contributor", ...stored };
   const callback = authOptions.callbacks?.session;
   if (!callback) throw new Error("session callback missing");
-  const answer: unknown = await Reflect.apply(callback, undefined, [
+  const answer = await Reflect.apply(callback, undefined, [
     { session: { sessionToken: "stored-token", userId: "u1", expires: "2099-01-01", user }, user },
   ]);
   expect(answer).toEqual({
     expires: "2099-01-01",
     user: { ...shown, role: "contributor", roles: [live] },
   });
+  // Every signed-in request parses this answer.
+  expect(userSchema.parse(answer.user)).toMatchObject({ id: "u1", email: shown.email });
 });
 
 describe("browser sessions only carry active roles (sec-044)", () => {
