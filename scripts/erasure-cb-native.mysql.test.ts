@@ -46,6 +46,7 @@ import {
 } from "./erasure-cb-native-request";
 import { sourceFingerprint } from "./erasure-cb-evidence";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
+import { readSuppressed } from "./member-email-change-read";
 import {
   identifier,
   inventory,
@@ -1314,9 +1315,23 @@ void test("an account named on a request must still have the address when the ro
   await db.execute("DELETE FROM egghead_User WHERE id = 'w-named'");
 });
 
+void test("before the email-change table exists, only a request that names no account is written", async () => {
+  await insert("User", { id: "w-early-named", email: mail("w-no-table"), role: "user" });
+  const named = { userId: "w-early-named", asked: "w-asked", at: "2026-12-01T09:00:00.000Z" };
+  await db.query("RENAME TABLE egghead_MemberEmailChange TO egghead_MemberEmailChange_away");
+  try {
+    // Nothing on record can prove which address the account had.
+    await assert.rejects(writeRow({ address: "w-no-table", ...named }), UNPROVEN);
+    assert.equal(await suppressed("w-no-table"), false);
+    assert.deepEqual(await writeRow({ address: "w-no-table" }), { written: 1 });
+  } finally {
+    await db.query("RENAME TABLE egghead_MemberEmailChange_away TO egghead_MemberEmailChange");
+    await db.execute("DELETE FROM egghead_User WHERE id = 'w-early-named'");
+  }
+});
+
 void test("an email change saved at the same moment is seen, or sees the rows", async () => {
   const [writer, mover] = await Promise.all([connect(), connect()]);
-  const present = "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? FOR SHARE";
   try {
     await sequence([writer, mover], async (connection) => {
       await connection.query(`USE ${identifier(database)}`);
@@ -1337,43 +1352,72 @@ void test("an email change saved at the same moment is seen, or sees the rows", 
       await new Promise((done) => setTimeout(done, 150));
       return untilWaiting(id, left - 1);
     };
-    const save = async (userId: string, from: string, to: string) =>
+    const changeOf = async (userId: string, from: string, to: string) => ({
+      userId,
+      from: mail(from),
+      to: mail(to),
+      fromHmac: await suppressionHmac(mail(from), key),
+      toHmac: await suppressionHmac(mail(to), key),
+      accountKey: "",
+      undo: false,
+    });
+    // The lookup is the email-change tool's own. This stands in for its save,
+    // which is moveAccount in member-email-change.ts: the lookup, the address
+    // and this row in one transaction. Keep the two alike.
+    const look = (change: Awaited<ReturnType<typeof changeOf>>) =>
+      readSuppressed(mover, change, " FOR SHARE");
+    const save = ({ userId, fromHmac, toHmac }: Awaited<ReturnType<typeof changeOf>>) =>
       mover.execute(
         "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'done', ?)",
-        [
-          randomUUID(),
-          userId,
-          await suppressionHmac(mail(from), key),
-          await suppressionHmac(mail(to), key),
-          later,
-        ],
+        [randomUUID(), userId, fromHmac, toHmac, later],
+      );
+    const refusedLater = (address: string) =>
+      writeRow({ address }, writer).then(
+        () => null,
+        (error: unknown) => error,
       );
 
-    // The change looks for an erasure, finds none, and saves. The rows wait for it.
-    const first = await suppressionHmac(mail("w-race"), key);
-    await mover.beginTransaction();
-    assert.deepEqual((await mover.execute(present, [first]))[0], []);
-    const late = writeRow({ address: "w-race" }, writer).then(
-      () => null,
-      (error: unknown) => error,
-    );
-    await untilWaiting(writer.threadId);
-    await save("w-5", "w-race", "w-raced");
-    await mover.commit();
-    const refused = z.object({ code: z.string() }).parse(await late);
-    assert.equal(refused.code, FORMER.code);
-    assert.equal(await suppressed("w-race"), false);
+    // A change off the address, then one onto it, whichever comes first.
+    await sequence(
+      [
+        ["w-off", "w-elsewhere-1"],
+        ["w-elsewhere-2", "w-on"],
+      ] as const,
+      async ([from, to]) => {
+        const address = from === "w-off" ? from : to;
+        // The change looks for an erasure, finds none, and saves. The rows wait for it.
+        const change = await changeOf(`w-${address}`, from, to);
+        await mover.beginTransaction();
+        assert.equal(await look(change), false);
+        const late = refusedLater(address);
+        await untilWaiting(writer.threadId);
+        await save(change);
+        await mover.commit();
+        assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code, address);
+        assert.equal(await suppressed(address), false, address);
 
-    // The rows are in first, and not saved yet. The change waits, then finds one.
-    const second = await suppressionHmac(mail("w-after"), key);
-    await writer.beginTransaction();
-    await appendNativeSuppressions(writer, [{ hmac: second, requestedAt }], key);
+        // The rows are in first, and not saved yet. The change waits, then finds one.
+        const next = await changeOf("w-next", `${from}-next`, `${to}-next`);
+        const hmac = address === from ? next.fromHmac : next.toHmac;
+        await writer.beginTransaction();
+        await appendNativeSuppressions(writer, [{ hmac, requestedAt }], key);
+        await mover.beginTransaction();
+        const looked = look(next);
+        await untilWaiting(mover.threadId);
+        await writer.commit();
+        assert.equal(await looked, true, address);
+        await mover.rollback();
+      },
+    );
+
+    // A change already saving, that never looked: only the check's own lock waits for it.
     await mover.beginTransaction();
-    const looked = mover.execute<mysql.RowDataPacket[]>(present, [second]);
-    await untilWaiting(mover.threadId);
-    await writer.commit();
-    assert.equal((await looked)[0].length, 1);
-    await mover.rollback();
+    await save(await changeOf("w-unlooked", "w-unsaved", "w-elsewhere-3"));
+    const late = refusedLater("w-unsaved");
+    await untilWaiting(writer.threadId);
+    await mover.commit();
+    assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code);
+    assert.equal(await suppressed("w-unsaved"), false);
   } finally {
     await Promise.all([writer.end(), mover.end()]);
     await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId LIKE 'w-%'");

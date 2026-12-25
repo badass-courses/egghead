@@ -481,7 +481,8 @@ const suppressionRows = z.array(
  * The accounts the preflight's answer still rests on. It found exactly one
  * account at each request's address, within the hour. An account a request
  * names is read again, because its own later move doesn't count against it in
- * refuseWrongAccount. For the rest, a recorded move since then does.
+ * refuseWrongAccount. For the rest, a recorded move since then does. That it's
+ * the only one there is left to the preflight and the pass.
  */
 async function accountsNow(
   db: Pick<Connection, "execute">,
@@ -510,9 +511,11 @@ async function accountsNow(
  * Adds one suppression row per request, in the caller's transaction.
  *
  * Then it checks the recorded email changes again, because one can land after
- * the preflight. Rows first: an email change in progress holds these hashes
- * until it commits, so the check sees it, and one that starts later sees the
- * rows and refuses. A refusal here must roll the rows back.
+ * the preflight. Rows first: a change to or from an address suppressed here
+ * holds its hash until it commits, so the check sees it, and one that starts
+ * later sees the rows and refuses. `askedHmac` gets no row, so a change that
+ * touches only the address first asked about can still land just after this:
+ * the pass checks again. A refusal here must roll the rows back.
  *
  * Any existing row for a request's HMAC refuses the whole batch, lifted or
  * not: an existing row means Rails, or an earlier request, already owns the
