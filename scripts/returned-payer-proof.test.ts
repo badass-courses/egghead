@@ -219,6 +219,9 @@ void test("the collector reads opt-outs from before and after Rails replaced the
     assert.ok(subject);
     return classifyReturnedSubject(subject).kind;
   };
+  const replacement = async () =>
+    parseReturnedProof((await capture(f.rows, f.hash)).stdout).subjects[0]?.bindings[0]
+      ?.replacement;
   // A contact beyond the first gets its own address on the same reserved domain.
   Object.assign(binding, {
     user_type: "Contact",
@@ -226,8 +229,14 @@ void test("the collector reads opt-outs from before and after Rails replaced the
     email: "user_10_aabb0011_contact_99@example.com",
   });
   assert.equal(await kind(), "proven_return");
+  assert.equal(await replacement(), "own");
+  // Its first contact shares the account's.
+  Object.assign(binding, { email: "user_10_aabb0011@example.com" });
+  assert.equal(await kind(), "proven_return");
+  assert.equal(await replacement(), "own");
   Object.assign(binding, { user_type: "User", user_id: 10, email: "payer@example.invalid" });
   assert.equal(await kind(), "proven_return");
+  assert.equal(await replacement(), "none");
   Object.assign(binding, { email_hmac: null });
   assert.equal(await kind(), "proven_return");
 });

@@ -104,6 +104,8 @@ const planSchema = z.strictObject({
    * files again, with newer pending evidence. */
   deletionRequestsSha256: hmacSchema.nullable(),
   proofCapturedAt: proofTime,
+  /** What the person approving the plan saw. Apply refuses if it has grown. */
+  optOutsWithoutHash: z.number().int().nonnegative(),
   maxAgeMs: z.number().int().positive().max(7_200_000),
   ops: z.array(opSchema),
 });
@@ -430,6 +432,7 @@ export async function planReturnedLifts(input: {
       ? bridgeHash(canonicalBridge(input.deletionRequests))
       : null,
     proofCapturedAt: input.proof.capturedAt,
+    optOutsWithoutHash: counts.optOutsWithoutHash,
     maxAgeMs,
     ops,
   });
@@ -483,6 +486,11 @@ export async function applyReturnedLifts(input: {
     proof.capturedAt <= input.plan.proofCapturedAt
   )
     throw new Error("apply needs freshly challenged source proof");
+  // A new one could hide a second deleted account for an address in the plan.
+  if (proof.optOutsWithoutHash > input.plan.optOutsWithoutHash)
+    throw new LiftInputError(
+      "There are more opt-outs with a replaced address and no hash than when the plan was made. Find out why, then make a new plan.",
+    );
   if (new Set(proof.subjects.map((s) => s.hmac)).size !== proof.subjects.length)
     throw new Error("duplicate fresh proof identity");
   // Read last, and like the source proof before any lock is taken. A request made

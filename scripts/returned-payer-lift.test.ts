@@ -933,6 +933,31 @@ void test("apply reads the deletion requests again and refuses when they changed
   assert.deepEqual(f.snapshot.rows, before);
   assert.equal((await applyKept(f, planned)).liftedKept, 1);
 });
+void test("apply refuses when more opt-outs have lost their address and hash than the plan reported", async () => {
+  const f = await keptLiftFixture();
+  f.proof.optOutsWithoutHash = 2;
+  const planned = await planReturnedLifts(f);
+  assert.equal(planned.plan.optOutsWithoutHash, 2);
+  assert.equal(planned.counts.optOutsWithoutHash, 2);
+  const before = structuredClone(f.snapshot.rows);
+  const applyWith = (optOutsWithoutHash: number) =>
+    applyKept(f, planned, {
+      loadProof: async (challenge) => ({
+        ...f.proof,
+        optOutsWithoutHash,
+        challenge,
+        capturedAt: new Date(APPLY_TIME).toISOString(),
+      }),
+    });
+  await assert.rejects(applyWith(3), /more opt-outs with a replaced address and no hash/);
+  assert.deepEqual(f.snapshot.rows, before);
+  // The number is part of what was approved.
+  await assert.rejects(
+    applyKept(f, { ...planned, plan: { ...planned.plan, optOutsWithoutHash: 3 } }),
+    /approval mismatch/,
+  );
+  assert.equal((await applyWith(1)).liftedKept, 1);
+});
 void test("apply refuses a kept account whose proof changed since it was read", async () => {
   const changes: ((live: LiveUser, binding: Binding) => void)[] = [
     (_live, binding) => {

@@ -39,9 +39,10 @@ export const returnedSubjectSchema = z.strictObject({
       ownerUserId: railsProofId.nullable(),
       owner: ownerSchema.nullable(),
       createdAt: proofTime.nullable(),
-      /** Whether the opt-out still has the address someone unsubscribed (`none`),
-       * the one Rails puts there when it deletes this owner (`own`), or one it
-       * writes for somebody else (`other`). */
+      /** Whose replacement address the opt-out has: the one Rails writes when it
+       * deletes this owner (`own`), or one it writes for somebody else (`other`).
+       * `none` means it has no replacement address: it still has the address
+       * someone unsubscribed, or it has a hash and no address at all. */
       replacement: z.enum(["none", "own", "other"]),
     }),
   ),

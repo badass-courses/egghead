@@ -154,7 +154,8 @@ Piston.**
 
 - **The member has opened a link sent to the spare's address.** Their word isn't enough. The
   spare could be someone else's account, and parking it would lock that person out.
-- **The spare has nothing of its own:** no plan, no purchase and no team seat.
+- **The spare has nothing of its own:** no plan, no purchase and no team seat. Look in all
+  three places: its account in Rails, its customer in Stripe, and its account on the new site.
 
 Then:
 

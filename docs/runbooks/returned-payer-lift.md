@@ -28,8 +28,8 @@ A kept account needs all of these:
 3. The address moved to it after the deletion.
 4. It has been used since the deletion.
 5. Nobody has asked for that account or address to be deleted.
-6. The address hasn't been erased again since the first deletion. If it has, the account is held as `kept_re_erased`, whatever the times say.
-7. A person has read the case and approved it.
+6. No second erasure of the address is recorded. If one is, the account is held as `kept_re_erased`, whatever the times say.
+7. A person has read the case and approved it. They also check for a second erasure that isn't recorded, because the plan can't see one.
 
 Rails doesn't record when an address moves. A finished change request is deleted, and `users.email` being unique shows only that the deleted account let go of the address at some point, perhaps long before. So the plan names what dates the move, as `moveProof`:
 
@@ -83,7 +83,7 @@ The operator configures separate reader/writer username pins and an approved `RE
 
    If the reader itself takes over 60 seconds, the command says `The proof reader ran for 60 seconds and was stopped`. That is a slow read, not a refusal.
 
-   **`optOutsWithoutHash`** in the plan's report counts opt-outs whose address was replaced and that have no hash. Nobody can say whose address those were. One could hide a second deleted account for an address in the plan, so tell Piston if it isn't 0.
+   **`optOutsWithoutHash`** in the plan's report counts opt-outs whose address was replaced and that have no hash. Nobody can say whose address those were. One could hide a second deleted account for an address in the plan, so compare the number with the one in the last run's report. Tell Piston if it has grown. The number is part of the plan, and apply refuses if the fresh proof has a higher one.
 
    Proof files from before account activity was read (`v1`) are refused. Collect a new one.
 
