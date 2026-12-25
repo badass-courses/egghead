@@ -6,6 +6,8 @@ import { createHmac } from "node:crypto";
 
 /** Two workers can start the same deletion. Real ones are never this close. */
 export const SAME_DELETION_MS = 1000;
+/** Nobody comes back and is deleted again this soon. It could be a slow second worker. */
+const RETURN_MS = 60_000;
 /** The start names the account's own scrambled address: it was already erased. */
 const SCRAMBLED = "scrambled";
 /** The start names no address at all. */
@@ -15,7 +17,13 @@ const NO_ADDRESS = "none";
 export type StartAddress = { hmac: string } | typeof SCRAMBLED | typeof NO_ADDRESS;
 export type DeletionStart = { time: string; address: StartAddress };
 export type HeldReason = "ambiguousStarts" | "noCompletedDeletion" | "uncompletedLatestStart";
-type Episode = { startedAt: string; completedAt: string; address: string };
+type Episode = {
+  startedAt: string;
+  completedAt: string;
+  address: string;
+  /** The last completion before this one started. */
+  previousCompletion: string | null;
+};
 export type DeletionHistory =
   | { held: HeldReason }
   | { held: null; episodes: Episode[]; firstStartedAt: string; lastCompletedAt: string };
@@ -46,14 +54,15 @@ export function deletionHistory(
       (a, b) =>
         a.time.localeCompare(b.time) || order(a) - order(b) || a.address.localeCompare(b.address),
     );
-  const deletions: { time: string; address: string }[] = [];
+  const deletions: { time: string; address: string; workers: number }[] = [];
   for (const start of sorted) {
     const last = deletions.at(-1);
     const again =
       last !== undefined &&
       Date.parse(start.time) - Date.parse(last.time) < SAME_DELETION_MS &&
       (start.address === last.address || start.address === SCRAMBLED);
-    if (!again) deletions.push(start);
+    if (again) last.workers++;
+    else deletions.push({ ...start, workers: 1 });
   }
   const finished = [...new Set(completions)].toSorted();
   const episodes: Episode[] = [];
@@ -65,7 +74,13 @@ export function deletionHistory(
     // Which of two different starts it ended can't be told, so neither has a date.
     if (open.length > 1) return { held: "ambiguousStarts" };
     const [start] = open;
-    if (start) episodes.push({ startedAt: start.time, completedAt, address: start.address });
+    if (start)
+      episodes.push({
+        startedAt: start.time,
+        completedAt,
+        address: start.address,
+        previousCompletion: finished.findLast((time) => time <= start.time) ?? null,
+      });
   }
   const [first] = deletions;
   const lastCompletedAt = finished.at(-1);
@@ -73,6 +88,19 @@ export function deletionHistory(
     return { held: "noCompletedDeletion" };
   // A later try that never finished could follow a return. It holds.
   if (cursor < deletions.length) return { held: "uncompletedLatestStart" };
+  // Two workers complete twice. If one is still at it when the next deletion starts,
+  // its completion could pass for the next one's. Under the scrambled address the
+  // next one never gives the date, so there it doesn't matter.
+  const overlaps = deletions.some(({ time, workers }, index) => {
+    const next = deletions[index + 1];
+    return (
+      next !== undefined &&
+      next.address !== SCRAMBLED &&
+      workers > 1 &&
+      finished.filter((at) => at > time && at <= next.time).length < workers
+    );
+  });
+  if (overlaps) return { held: "ambiguousStarts" };
   return { held: null, episodes, firstStartedAt: first.time, lastCompletedAt };
 }
 
@@ -85,7 +113,14 @@ export function episodeForAddress(episodes: readonly Episode[], hmac: string): E
   const last = episodes.findLastIndex((episode) => episode.address === hmac);
   if (last === -1 || episodes.slice(last + 1).some((later) => later.address !== SCRAMBLED))
     return null;
-  return episodes[last] ?? null;
+  const erased = episodes[last];
+  if (!erased) return null;
+  const { previousCompletion, startedAt } = erased;
+  const tooSoon =
+    previousCompletion !== null &&
+    episodes.slice(0, last).some((earlier) => earlier.address === hmac) &&
+    Date.parse(startedAt) - Date.parse(previousCompletion) < RETURN_MS;
+  return tooSoon ? null : erased;
 }
 /** Only these can be found by Rails id. One start with any address rules it out. */
 export const namesNoAddress = (starts: readonly DeletionStart[]) =>

@@ -282,6 +282,45 @@ void test("an unfinished later deletion holds, even under the scrambled address"
   assert.equal(record, undefined);
   assert.equal(held.uncompletedLatestStart, 1);
 });
+void test("a new deletion that starts before both workers of the last one are done holds", async () => {
+  const first = [
+    started(day("10:00:00.000"), own),
+    started(day("10:00:00.005"), own),
+    completed(day("10:00:02.000")),
+  ];
+  // The second worker's completion looks like the end of the new deletion.
+  const { record, held } = await dated([
+    ...first,
+    started(day("10:05:00.000"), own),
+    completed(day("10:05:01.000")),
+  ]);
+  assert.equal(record, undefined);
+  assert.equal(held.ambiguousStarts, 1);
+  // With both of them done, the new one is a deletion of its own.
+  const after = await dated([
+    ...first,
+    completed(day("10:00:02.010")),
+    started(day("10:05:00.000"), own),
+    completed(day("10:05:01.000")),
+  ]);
+  assert.equal(after.record?.erasedAt, day("10:05:00.000"));
+});
+void test("the same address again within a minute of the last completion holds", async () => {
+  // It could be the second worker, slow to start, or somebody who came back.
+  const again = (start: string, end: string) =>
+    dated([
+      started(day("10:00:00.000"), own),
+      completed(day("10:00:01.200")),
+      started(day(start), own),
+      completed(day(end)),
+    ]);
+  const slow = await again("10:00:01.300", "10:00:02.000");
+  assert.equal(slow.record, undefined);
+  assert.equal(slow.held.ambiguousStarts, 1);
+  assert.equal((await again("10:01:01.199", "10:01:02.000")).record, undefined);
+  const later = await again("10:01:01.200", "10:01:02.000");
+  assert.equal(later.record?.erasedAt, day("10:01:01.200"));
+});
 void test("a real return and second deletion keeps the later date, and says when the first began", async () => {
   const { record } = await dated([
     started(day("10:00:00"), own),

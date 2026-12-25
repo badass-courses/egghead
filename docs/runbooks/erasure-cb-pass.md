@@ -326,13 +326,16 @@ The chosen date is the **start** of the last completed deletion that names the a
 
 - the log never names the candidate's address (it isn't in `heldByAddress`), and no custody receipt speaks for it;
 - its opt-outs in Rails all name one existing account;
-- that account is scrambled under its own id.
+- that account is scrambled under its own id;
+- one of those opt-outs was made by this deletion: it has a stored `email_hmac`, and its `created_at` is between the account's first logged start and last completion. Rails opts the account out during the deletion, before it replaces the address.
 
-The date is then the account's **first** start, so nothing that happened between two deletions is hidden. Anything else stays without a date. These people still count under `held.noCompletedDeletion` in the collector's receipt, because the collector can't know.
+The date is then the account's **first** start, so nothing that happened between two deletions is hidden. Anything else stays without a date. That includes someone who had already opted out before they deleted their account: Rails makes no new opt-out then, and an old one could belong to an earlier deletion or an earlier address. For them, a custody receipt can give the date, after somebody has read the case. These people still count under `held.noCompletedDeletion` in the collector's receipt, because the collector can't know.
 
 Completion duplicates deduplicate by user ID and time; an extra completion before a later start cannot complete that start. Omit the subject's authority record and increment its aggregate `held` reason when:
 
 - Different starts, a second or more apart, precede one completion.
+- A new deletion starts before every worker of the one before it has completed. The late completion could pass for the new one's. A new start under the scrambled address doesn't count here: it never gives the date.
+- The same address is deleted again within a minute of the last completion. That could be a slow second worker instead of a return.
 - One HMAC maps to different Rails user IDs, or a start has no valid user ID.
 - No completed deletion can be matched.
 - The latest start has no completion. The collector has no CB activity input, so a possible return must hold.
