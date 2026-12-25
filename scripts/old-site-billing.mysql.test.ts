@@ -495,6 +495,9 @@ void test("the count says who else could be missed", async () => {
   assert.deepEqual(await facts(), [3, 1, 2, 1]);
   await onTeam({ ...team, ownerId: teammate.id });
   assert.deepEqual(await facts(), [3, 0, 2, 1]);
+  // Somebody else's plan for one person is no team.
+  await onTeam({ ownerId: boss.id });
+  assert.deepEqual(await facts(), [3, 0, 2, 1]);
 });
 
 void test("a customer the new site has on record for someone else takes the button away", async () => {
@@ -623,6 +626,13 @@ void test("a plan the new site bills is counted by name, and only our own record
       closedGrants: [{ id: "grant_team", userId: null }],
       clearedMemberships: [],
     },
+  });
+  // A row for it that doesn't say it moved is no record either.
+  await storedPlan({
+    owner,
+    plan: unrecorded.plan,
+    customer: plans[2]?.customer.id ?? "",
+    status: "active",
   });
   const counted = await count(plans);
   assert.deepEqual(counted.outcomes, { [unrecorded.plan]: "adoption_not_recorded" });
