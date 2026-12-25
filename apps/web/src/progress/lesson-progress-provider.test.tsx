@@ -33,10 +33,11 @@ const page = (hasLessonsToSave: boolean) =>
     </LessonProgressProvider>,
   );
 
-it("asks to save lessons watched signed out only when this browser holds some", () => {
+it("asks to save lessons watched signed out only when this browser holds some", async () => {
   expect(page(false)).toBe("Lesson");
   expect(save).not.toHaveBeenCalled();
   expect(page(true)).toBe("Lesson");
+  await new Promise((resolve) => setTimeout(resolve, 5));
   expect(save).toHaveBeenCalledOnce();
 });
 

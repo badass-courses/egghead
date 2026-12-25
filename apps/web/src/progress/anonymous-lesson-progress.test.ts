@@ -170,6 +170,8 @@ describe("lessons watched signed out", () => {
     expect(state.courses).toEqual([
       { userId: "member", courseId: "id-of-react", lessonIds: ["one", "three"] },
     ]);
+    // A course that is gone is no reason to keep trying.
+    expect([state.logs, state.cookie]).toEqual([[], undefined]);
   });
 
   it("wait for the same member when saving fails, and never go to a second", async () => {

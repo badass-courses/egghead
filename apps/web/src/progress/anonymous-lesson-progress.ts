@@ -122,15 +122,15 @@ export async function claimAnonymousLessonCompletions(userId: string) {
 
   // Null only when there is no such lesson. A database that can't answer throws.
   const found = await Promise.all(heldIds.map((resourceId) => getLessonById(resourceId)));
-  const lessons = found.filter((lesson, index) => lesson?.id === heldIds[index]);
-  const claimedLessonIds = lessons.flatMap((lesson) => lesson?.id ?? []);
+  const lessons = found.filter((lesson) => lesson !== null);
+  const claimedLessonIds = lessons.map((lesson) => lesson.id);
   if (claimedLessonIds.length > 0) {
     await completeNewResourcesForUser({
       userId,
       resourceIds: claimedLessonIds,
       source: "anonymous_cookie_claim",
     });
-    const slugs = new Set(lessons.flatMap((lesson) => lesson?.parentCourseSlug ?? []));
+    const slugs = new Set(lessons.flatMap((lesson) => lesson.parentCourseSlug ?? []));
     await Promise.all(
       [...slugs].map(async (slug) => {
         const course = await getCourseBySlug(slug);
