@@ -1238,13 +1238,17 @@ Follow every page to the end. This is the walk `findSignupSession` does.
 
 Run [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md). It takes
 one order at a time, in any held state: `parked`, `opening`, `session_open`,
-`paid_pending` or a paid `pay_open`. If a payment stands, use step 1 instead.
+`paid_pending`, `pay_parked` or a paid `pay_open`. If a payment stands, use step 1
+instead.
 
 It reads our record, then Stripe, and closes the order only if all of this is true:
 
 - **Every session of the order** is `expired`, or `complete` and paid. A double
   payment has two `complete` sessions, and both must pass.
-- **Every subscription of every customer with the buyer's address** is
+- **At least one of those sessions led to a payment,** by the invoice or subscription
+  id Stripe has on it. Another purchase's refund never counts. An `expired` session
+  can have one, because its invoice can be paid after it expires.
+- **Every subscription of every customer this buyer has** is
   `incomplete_expired` or `canceled`. Sessions are not enough: one can be `expired`
   while its invoice can still be paid, and a customer can have a subscription or
   invoice that no session points to.
@@ -1253,10 +1257,15 @@ It reads our record, then Stripe, and closes the order only if all of this is tr
   invoice be paid.
 - **Every `paid` invoice from this order is refunded in full.** Its `succeeded`
   refunds add up to the amount paid. `pending` and `requires_action` ones don't
-  count yet, because they can still fail. An invoice it can't tie either way counts
-  as this order's. A past member's old paid invoice from something else doesn't need
-  a refund.
-- **The session expired more than five minutes ago,** so no other can appear.
+  count yet, because they can still fail. Every paid invoice that isn't older than
+  our record counts as this order's, whatever it is stamped for. An older one from
+  something else doesn't need a refund, and the approver sees each of those.
+- **The time the session was due to expire is more than five minutes ago,** even for a
+  `complete` one, so no other can appear.
+
+It finds the buyer's customers by their address, by the address each session recorded,
+by this order's stamps and by the customers we saved, because an address can be changed
+in Stripe after a payment.
 
 You check that no `checkout.session.completed` delivery for any of its sessions is
 still retrying in Stripe. A second person, Piston or Yolk, approves the exact plan.
@@ -1264,13 +1273,13 @@ still retrying in Stripe. A second person, Piston or Yolk, approves the exact pl
 This is safe because none of the order's sessions, and none of the buyer's
 subscriptions or invoices, can be paid any more, and a new session needs a new
 `attempt`. A delivery that arrives first changes `state`, so the close refuses. One
-that arrives after is held for buyer review and gives no access.
+that arrives after gives no access and doesn't lock the address again.
 
 Never edit or delete the row by hand, and never set it back to `started`: the next
 lookup can find the old payment again.
 
-**Tell the buyer** once it reports `closed`. Send the link to buy only if its
-`buyAgain` says they can.
+**Tell the buyer** once it reports `closed`. Send the link to buy only if the
+`buyAgain` printed with that says they can, never from a dry run.
 
 ### Proof
 

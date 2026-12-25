@@ -2001,7 +2001,18 @@ for (const guest of [true, false]) {
     expect((await startEmail(checkout, route)).kind).toBe(guest ? "continue_checkout" : "sign_in");
     const next = await checkout.reserve(3);
     expect(next.pin.id).not.toBe(checkout.attempt.pin.id);
-    expect(await checkout.intentRow()).toMatchObject({ state: "pay_opening" });
+    const started = await checkout.intentRow();
+    expect(started).toMatchObject({ state: "pay_opening" });
+    // The old payment gets an alert, and doesn't take the address back.
+    errors.mockClear();
+    const { result: late } = await runProduction(await redeliver(checkout));
+    expect(late).toMatchObject({ status: "skipped" });
+    const [line] = alertLines(errors, "team-hold-unrecorded");
+    expect(line).toContain(checkoutSupportReference(checkout.opened.id));
+    expect(line).toContain('"reason":"unmatched"');
+    expect(await checkout.intentRow()).toEqual(started);
+    expect(await checkout.seatHolders()).toEqual([]);
+    expect((await startEmail(checkout, route)).kind).not.toBe("payment_received");
     errors.mockRestore();
   });
 

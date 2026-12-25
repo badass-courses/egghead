@@ -13,8 +13,9 @@ import { customersReached, hasOverlappingBilling } from "../apps/web/src/subscri
 import { readPaymentPin } from "../apps/web/src/subscriptions/team-attempt";
 import { isPaymentState } from "../apps/web/src/db/native-signup-intents";
 import {
-  owedInvoices,
   refuseClose,
+  sortPayments,
+  stampsOf,
   type BillingFacts,
   type HeldRecord,
   type InvoiceFact,
@@ -90,8 +91,49 @@ const sessionFact = (session: Session): SessionFact => ({
 });
 
 const mapped = z.array(z.object({ identifier: z.string() }));
+const accounts = z.array(z.object({ id: z.string(), email: z.string() }));
+async function accountsAt(db: Connection, emailNormalized: string) {
+  const [rows] = await db.query("SELECT id, email FROM egghead_User WHERE email = ?", [
+    emailNormalized,
+  ]);
+  return accounts
+    .parse(rows)
+    .filter((row) => storedEmailIs(row.email, emailNormalized))
+    .map((row) => row.id);
+}
+async function savedCustomers(db: Connection, userIds: readonly string[]) {
+  if (userIds.length === 0) return [];
+  const [rows] = await db.query(
+    "SELECT identifier FROM egghead_MerchantCustomer WHERE userId IN (?)",
+    [userIds],
+  );
+  return mapped.parse(rows).map((row) => row.identifier);
+}
 
-/** Every session, plan and invoice of every customer this buyer has. */
+/** Customers with a plan stamped for this order or its buyer. Stripe's search
+ * can lag, so this only ever adds to what the lists found. */
+async function customersStamped(stripe: StripeClient, record: HeldRecord) {
+  const stamps = [
+    ...stampsOf(record),
+    ...(record.userId === null ? [] : [["userId", record.userId] as const]),
+  ];
+  const found = await Promise.all(
+    stamps.map(([name, value]) =>
+      stripe.subscriptions.search({
+        query: `metadata["${name}"]:${JSON.stringify(value)}`,
+        limit: 100,
+      }),
+    ),
+  );
+  if (found.some((page) => page.has_more)) return refuseClose("STRIPE_READ_INCOMPLETE");
+  return found.flatMap((page) => page.data).map((plan) => idOf(plan.customer));
+}
+
+/**
+ * Every session, plan and invoice of every customer this buyer has. An address
+ * can be changed on a customer after it paid, so they are also found by the
+ * address each session recorded, by this order's stamps, and by our own records.
+ */
 export async function readBilling(
   stripe: StripeClient,
   db: Connection,
@@ -103,19 +145,24 @@ export async function readBilling(
   const recorded = record.sessionId
     ? await stripe.checkout.sessions.retrieve(record.sessionId)
     : null;
-  const [saved] = record.userId
-    ? await db.query("SELECT identifier FROM egghead_MerchantCustomer WHERE userId = ?", [
-        record.userId,
-      ])
-    : [[]];
-  const recordedCustomer = idOf(recorded?.customer);
+  const [paidFrom, stamped, atAddress] = await Promise.all([
+    every((page) => stripe.checkout.sessions.list({ customer_details: { email }, ...page })),
+    customersStamped(stripe, record),
+    accountsAt(db, email),
+  ]);
+  const saved = await savedCustomers(db, [
+    ...atAddress,
+    ...(record.userId === null ? [] : [record.userId]),
+  ]);
   const customers = [
     ...new Set([
       ...reached,
-      ...mapped.parse(saved).map((row) => row.identifier),
-      ...(recordedCustomer ? [recordedCustomer] : []),
+      ...saved,
+      ...stamped,
+      ...paidFrom.map((session) => idOf(session.customer)),
+      idOf(recorded?.customer),
     ]),
-  ];
+  ].filter((id) => id !== null);
   const billing = await Promise.all(
     customers.map(async (customer) => ({
       sessions: await every((page) => stripe.checkout.sessions.list({ customer, ...page })),
@@ -126,7 +173,11 @@ export async function readBilling(
     })),
   );
   const sessions = new Map<string, SessionFact>();
-  for (const session of [...(recorded ? [recorded] : []), ...billing.flatMap((b) => b.sessions)])
+  for (const session of [
+    ...(recorded ? [recorded] : []),
+    ...paidFrom,
+    ...billing.flatMap((b) => b.sessions),
+  ])
     if (!sessions.has(session.id)) sessions.set(session.id, sessionFact(session));
   return {
     sessions: [...sessions.values()],
@@ -141,6 +192,7 @@ export async function readBilling(
         created: invoice.created,
         subscription: idOf(invoice.subscription),
         amountPaid: invoice.amount_paid,
+        currency: invoice.currency,
         charge: idOf(invoice.charge),
       })),
   };
@@ -172,9 +224,7 @@ async function readPayment(
 
 /** The money behind every paid invoice that has to be refunded. */
 export const readPayments = (stripe: StripeClient, record: HeldRecord, facts: BillingFacts) =>
-  Promise.all(owedInvoices(record, facts).owed.map((invoice) => readPayment(stripe, invoice)));
-
-const accounts = z.array(z.object({ id: z.string(), email: z.string() }));
+  Promise.all(sortPayments(record, facts).owed.map((invoice) => readPayment(stripe, invoice)));
 
 export type BuyAgain =
   | { readonly address: string; readonly individual: boolean; readonly team: boolean }
@@ -206,15 +256,8 @@ export async function readBuyAgain(
     };
     if (closed && (await hasHeldPayment(db, closed, paidAgain)))
       return { address: "payment_held", individual: false, team: false };
-    const [found] = await db.query("SELECT id, email FROM egghead_User WHERE email = ? LIMIT 5", [
-      emailNormalized,
-    ]);
-    const userId =
-      accounts.parse(found).find((row) => storedEmailIs(row.email, emailNormalized))?.id ?? null;
-    const [saved] = userId
-      ? await db.query("SELECT identifier FROM egghead_MerchantCustomer WHERE userId = ?", [userId])
-      : [[]];
-    const customerId = mapped.parse(saved)[0]?.identifier;
+    const userId = (await accountsAt(db, emailNormalized))[0] ?? null;
+    const [customerId] = await savedCustomers(db, userId === null ? [] : [userId]);
     const [billing, otherBilling] = await Promise.all([
       checkoutBilling(
         stripe,

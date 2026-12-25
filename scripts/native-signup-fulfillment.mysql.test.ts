@@ -1676,6 +1676,13 @@ void test("a parked order closed after its refund frees the address, and a late 
     now: new Date(),
   });
   assert.equal(again.kind, "issued");
+  // Once they have started again, the old payment still can't lock the address.
+  const started = await state(buyer);
+  assert.ok(started);
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  await rejectsWith(fulfil(buyer, live), "checkout-buyer-unverified");
+  assert.deepEqual(await state(buyer), started);
+  assert.deepEqual(await usersFor(buyer.email), []);
 });
 
 void test("a held payment wins over a former address, for an individual and a team", async () => {

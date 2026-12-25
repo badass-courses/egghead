@@ -13,12 +13,15 @@ order at a time.
 
 | Our record                               | What closing does                                                                                     |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `parked`, `opening`, `session_open`      | Deletes the record and its unused link                                                                |
+| `parked`, `opening`, `session_open`      | Deletes the record and its unused link, and adds an audit row, all or nothing                         |
 | `paid_pending`, `pay_parked`, `pay_open` | Marks it `pay_expired`, adds an audit row, and clears a signed-in buyer's reservation, all or nothing |
 
-A delivery that arrives afterwards gives no access. It is held again and raises
-`paid-checkout-without-access`. Check that the line names this order's session,
-then ignore it.
+**A delivery that arrives afterwards** gives no access, and doesn't lock the address
+again, even if the buyer has started a new order. It can raise
+`paid-checkout-without-access`, and for a team also `team-hold-unrecorded` with
+`"reason":"unmatched"`. The `reference` or `sessionSuffix` on the line is the first
+12 characters of the SHA-256 of the session id. If it matches one of this order's
+sessions, ignore the line. If it doesn't, it is about another payment: follow it up.
 
 ## Before you start
 
@@ -27,7 +30,7 @@ then ignore it.
 - No delivery of `checkout.session.completed` for any of the order's sessions is
   still retrying in Stripe. The script can't see this, so you have to look.
 - **Two people.** One prepares it and does the refund. Someone else, Piston or
-  Yolk, approves the exact plan.
+  Yolk, approves the exact plan, in writing, in the support case.
 - A short-lived database login that can read and write, never the app's own.
 - A Stripe key for the same mode as the database. It only needs to read:
   customers, Checkout Sessions, subscriptions, invoices, charges, refunds and
@@ -68,13 +71,20 @@ then ignore it.
 3. Read the result.
    - `refusals` must be empty. If it isn't, there is no plan, and the order stays
      held. See the table below.
+   - `owed` lists every payment that has to be refunded: `amount` is what was paid,
+     and `returned` is what has gone back. It holds every paid invoice that isn't
+     older than our record, whatever it was for.
    - `refunds` lists each refund's id and amount. They must be the ones you made.
-   - `paidInvoicesElsewhere` counts paid invoices it took to be for something
-     else, such as an older membership. If it isn't zero, look at each one in
-     `plan.json` under `elsewhere`. **If one was for this order, stop.**
+   - `setAside` lists the paid invoices that are older than our record, with their
+     amount, date and reason. It takes these to be something else, such as a past
+     membership, and **doesn't check whether they were refunded or disputed.** Look
+     at each one in Stripe. If one was for this order or an earlier attempt at it,
+     or you can't tell, stop and tell Piston.
 
-4. **The second person approves** the `planSha256`, with the refunds in front of
-   them. They must not be the person in `preparedBy`.
+4. **The second person approves.** They read `refunds` and `setAside` too, not only
+   the hash. Then they post the `planSha256` and their own staff code in the support
+   case themselves. They must not be the person in `preparedBy`. Don't apply before
+   that post is there: the command can't tell who typed `--approved-by`.
 
 5. Apply that exact plan within 24 hours:
 
@@ -86,26 +96,38 @@ then ignore it.
    ```
 
    It reads our record and all of Stripe again first, and refuses if anything is
-   different from the approved plan. `--deliveries-settled` says you checked the
-   deliveries yourself.
+   different from the approved plan, or if those reads are over a minute old when it
+   saves. `--deliveries-settled` says you checked the deliveries yourself.
 
-6. **Copy the output into the support case.** `"state":"closed"` with the refund
-   ids, `stripeReadAt` and `closedAt` is the proof. It names nobody.
+6. **Copy the dry run's output and the apply's output into the support case.**
+   `"state":"closed"` with the refund ids, `stripeReadAt` and `closedAt` is the
+   proof. Neither names the buyer. The audit row also keeps the approver, the case
+   and the time.
 
-7. Read `buyAgain` before you write to the buyer, as below. Then delete the
-   private folder: it holds their address.
+7. Read this output's `buyAgain` before you write to the buyer, as below. Then
+   delete the private folder: it holds their address.
 
-If it stops without an answer, run the same command again. It either closes the
-order or says `"alreadyClosed":true`.
+8. **Yolk reads the printed refund ids again after 10 days.** A refund that Stripe
+   calls `succeeded` can still fail later, and the buyer can still dispute the
+   payment. Nothing here watches for either. If a refund failed, the buyer is still
+   owed that money: tell Piston.
+
+If it stops without an answer, or with `UNEXPECTED_FAILURE`, run the same command
+again. It either closes the order or says `"alreadyClosed":true`. That second answer
+lists the refunds as `refundsAsApproved`: they are the ones in the approved plan, and
+it didn't ask Stripe about them again.
 
 ## Can they buy again?
 
-**A closed order doesn't always mean yes.** `buyAgain` runs the same checks
-checkout does. The dry run leaves out one, whether they have paid for an order,
-because this one is still held:
+**Never send a link from a dry run.** The order is still held then, so its `buyAgain`
+leaves out one check: whether they have already paid. Use only the `buyAgain` printed
+with `"state":"closed"`.
 
-- **`individual` and `team`** say which kind they can buy. Send them the link to
-  buy only for a kind that says `true`.
+**A closed order doesn't always mean yes either.** `buyAgain` runs the same checks
+checkout does:
+
+- **`individual` and `team`** say which kind they can buy. Once it's closed, send them
+  the link to buy only for a kind that says `true`.
 - **`team` is `false` for anyone with an ended egghead plan,** and this order's own
   canceled plan counts. They need Support to set up a team.
 - **`address` is `ours`** when this site can sign them up. Anything else means it
@@ -124,29 +146,29 @@ Don't tell the buyer that an address belongs, or belonged, to anyone.
 
 ## Refusals
 
-The order stays held after every one of these.
+A refusal closes nothing. After `UNEXPECTED_FAILURE`, the outcome is unknown.
 
-| Code                                                                   | What to do                                                                                                                                                                                                     |
-| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SUBSCRIPTION_NOT_ENDED`                                               | A subscription of this buyer isn't canceled. If it's one they keep, don't close this: tell Piston. An `incomplete` one ends by itself about 23 hours after it was created                                      |
-| `INVOICE_NOT_SETTLED`                                                  | An invoice is `open`, `draft` or `uncollectible`, so it could still be paid. Void it. For a `draft` one, page Piston and Yolk                                                                                  |
-| `REFUND_INCOMPLETE`                                                    | A payment isn't fully refunded. Refund what is missing                                                                                                                                                         |
-| `REFUND_PENDING`                                                       | A refund hasn't arrived yet and can still fail. Try again later                                                                                                                                                |
-| `NOTHING_REFUNDED`                                                     | It found no payment for this order. Check the address, and look for the payment under another customer                                                                                                         |
-| `PAYMENT_DISPUTED`                                                     | The buyer's bank is involved. Page Yolk                                                                                                                                                                        |
-| `PAYMENT_UNCLEAR`, `SESSION_UNCLEAR`                                   | A payment wasn't one card charge, or a session isn't clearly paid. A person has to look. If nobody ever paid, there's no refund to close on: tell Piston                                                       |
-| `SESSION_OPEN`, `SESSION_TOO_RECENT`                                   | A session can still be paid, or could still appear. Wait until five minutes after it expires. If our record has no expiry, a person has to look                                                                |
-| `SESSION_NOT_THIS_ORDERS`                                              | Our record names a session that isn't stamped for this order. A person has to look                                                                                                                             |
-| `STRIPE_READ_INCOMPLETE`                                               | One of Stripe's lists didn't finish. Try again. If it repeats, tell Piston                                                                                                                                     |
-| `RECORD_NOT_FOUND`                                                     | There's no order for this address. Check the address. If it's right, the order was closed already or retention removed it, and nothing is locked                                                               |
-| `NOT_A_HELD_ORDER`                                                     | `state` says why. `started` or `pay_expired`: nothing is locked, so there is nothing to close. `fulfilled` or `pay_fulfilled`: the order gave access, and this isn't the way to end it. Any other: tell Piston |
-| `RESERVATION_CHANGED`                                                  | The buyer's organization holds a different checkout. A person has to look                                                                                                                                      |
-| `PLAN_MISMATCH`, `PLAN_EXPIRED`                                        | Something changed, or the dry run is over 24 hours old. Do a new dry run in a new folder, with a new approval                                                                                                  |
-| `SECOND_PERSON_REQUIRED`                                               | The same person prepared and approved it                                                                                                                                                                       |
-| `DELIVERIES_UNCONFIRMED`                                               | Check the deliveries in Stripe, then add `--deliveries-settled`                                                                                                                                                |
-| `TRY_AGAIN`                                                            | Another run or a checkout had the same rows. Run the same command again                                                                                                                                        |
-| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong                                                                                                                                                            |
-| `UNEXPECTED_FAILURE`                                                   | The outcome is unknown. Run the same command again. If it repeats, a person has to look                                                                                                                        |
+| Code                                                                   | What to do                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SUBSCRIPTION_NOT_ENDED`                                               | A subscription of this buyer isn't canceled. If it's one they keep, don't close this: tell Piston. An `incomplete` one ends by itself about 23 hours after it was created                                                                            |
+| `INVOICE_NOT_SETTLED`                                                  | An invoice is `open`, `draft` or `uncollectible`, so it could still be paid. Void it. For a `draft` one, page Piston and Yolk                                                                                                                        |
+| `REFUND_INCOMPLETE`                                                    | A payment under `owed` isn't fully refunded. Find that invoice in Stripe, and check that it's this order's before you refund what is missing. If it isn't, or you can't tell, tell Piston and refund nothing                                         |
+| `REFUND_PENDING`                                                       | A refund hasn't arrived yet and can still fail. Try again later                                                                                                                                                                                      |
+| `NOTHING_REFUNDED`                                                     | None of this order's sessions leads to a payment, so there's no refund to close on. Another purchase's refund doesn't count. Check the address, and look for the payment under another customer. If you find it there, or can't find it, tell Piston |
+| `PAYMENT_DISPUTED`                                                     | The buyer's bank is involved in a payment under `owed`. Page Yolk                                                                                                                                                                                    |
+| `PAYMENT_UNCLEAR`, `SESSION_UNCLEAR`                                   | A payment wasn't one card charge, or a session isn't clearly paid. Tell Piston. If nobody ever paid, or the order was free, this can't close it                                                                                                      |
+| `SESSION_OPEN`, `SESSION_TOO_RECENT`                                   | A session can still be paid, or could still appear. Wait until five minutes after the time it was due to expire (`expires_at` in Stripe), even if it's `complete`. It won't change to `expired`. If our record has no such time, tell Piston         |
+| `SESSION_NOT_THIS_ORDERS`                                              | Our record names a session that isn't stamped for this order. Tell Piston                                                                                                                                                                            |
+| `STRIPE_READ_INCOMPLETE`                                               | One of Stripe's lists didn't finish. Try again. If it repeats, tell Piston                                                                                                                                                                           |
+| `RECORD_NOT_FOUND`                                                     | There's no order for this address, so nothing is locked. Check the address. If it's right, the daily job, an erasure or someone else removed it, and nothing shows that this closed it. If you were applying a plan, tell Piston                     |
+| `NOT_A_HELD_ORDER`                                                     | `state` says why. `started` or `pay_expired`: nothing is locked, so there is nothing to close. `fulfilled` or `pay_fulfilled`: the order gave access, and this isn't the way to end it. Any other: tell Piston                                       |
+| `RESERVATION_CHANGED`                                                  | The buyer's organization holds a different checkout. Tell Piston                                                                                                                                                                                     |
+| `PLAN_MISMATCH`, `PLAN_EXPIRED`                                        | Something changed, or the dry run is over 24 hours old. Do a new dry run in a new folder, with a new approval                                                                                                                                        |
+| `SECOND_PERSON_REQUIRED`                                               | The same person prepared and approved it. Get approval from someone else                                                                                                                                                                             |
+| `DELIVERIES_UNCONFIRMED`                                               | Check the deliveries in Stripe, then add `--deliveries-settled`                                                                                                                                                                                      |
+| `TRY_AGAIN`                                                            | Another run or a checkout had the same rows, or Stripe's answers were over a minute old. Run the same command again                                                                                                                                  |
+| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong                                                                                                                                                                                                  |
+| `UNEXPECTED_FAILURE`                                                   | The outcome is unknown. Run the same command again. If it repeats, tell Piston                                                                                                                                                                       |
 
 Never edit or delete a record by hand to get past one of these, and never set it
 back to `started`: the next click can find the old payment again.

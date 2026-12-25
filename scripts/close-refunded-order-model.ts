@@ -106,6 +106,7 @@ export type InvoiceFact = {
   readonly created: number;
   readonly subscription: string | null;
   readonly amountPaid: number;
+  readonly currency: string;
   /** Null when it was paid some other way than by one card charge. */
   readonly charge: string | null;
 };
@@ -127,38 +128,61 @@ export type BillingFacts = {
   readonly invoices: readonly InvoiceFact[];
 };
 
-/** The stamp every session and plan of this order carries. */
-export function isThisOrders(
-  record: Pick<HeldRecord, "intentId" | "attemptId" | "userId">,
-  metadata: Readonly<Record<string, string>>,
-) {
-  return record.userId === null
-    ? metadata["signup_intent_id"] === record.intentId
-    : record.attemptId !== null && metadata["egghead_checkout_id"] === record.attemptId;
+type OrderIds = Pick<HeldRecord, "intentId" | "attemptId" | "userId">;
+/** The stamps this order's sessions and plans carry. Any one of them is enough. */
+export function stampsOf({ intentId, attemptId, userId }: OrderIds) {
+  const attempt = attemptId === null ? [] : [["egghead_checkout_id", attemptId] as const];
+  return userId === null ? [["signup_intent_id", intentId] as const, ...attempt] : attempt;
+}
+export const isThisOrders = (record: OrderIds, metadata: Readonly<Record<string, string>>) =>
+  stampsOf(record).some(([name, value]) => metadata[name] === value);
+
+/** Stripe itself says this session led to this payment. */
+const tookPayment = (session: SessionFact, invoice: InvoiceFact) =>
+  session.invoice === invoice.id ||
+  (session.subscription !== null && session.subscription === invoice.subscription);
+
+const asideReason = z.enum(["older_plan", "older_invoice"]);
+/**
+ * Every paid invoice of this buyer, in two lists. `owed` must be refunded: this
+ * order's, and every one that isn't older than our record, whatever checkout it
+ * is stamped for. Only an older one is set aside, for the approver to look at.
+ */
+export function sortPayments(record: HeldRecord, facts: BillingFacts) {
+  const sessions = facts.sessions.filter((session) => isThisOrders(record, session.metadata));
+  const plans = new Map(facts.subscriptions.map((plan) => [plan.id, plan]));
+  const older = (invoice: InvoiceFact): z.infer<typeof asideReason> | null => {
+    if (sessions.some((session) => tookPayment(session, invoice))) return null;
+    if (invoice.subscription === null)
+      return invoice.created < record.createdAt ? "older_invoice" : null;
+    const plan = plans.get(invoice.subscription);
+    if (!plan || isThisOrders(record, plan.metadata)) return null;
+    return plan.created < record.createdAt ? "older_plan" : null;
+  };
+  const owed: InvoiceFact[] = [];
+  const setAside: ClosePlan["setAside"] = [];
+  for (const invoice of facts.invoices) {
+    if (invoice.status !== "paid" || invoice.amountPaid <= 0) continue;
+    const reason = older(invoice);
+    const { id, amountPaid: amount, currency, created } = invoice;
+    if (reason === null) owed.push(invoice);
+    else
+      setAside.push({
+        id,
+        amount,
+        currency,
+        created: new Date(created * 1000).toISOString(),
+        reason,
+      });
+  }
+  return { owed, setAside: setAside.toSorted(byId) };
 }
 
-/**
- * The paid invoices that must be refunded: this order's, and every one that
- * can't be shown to be something else. Something else is a plan stamped for
- * another checkout, or a plan or one-off invoice older than this record.
- */
-export function owedInvoices(record: HeldRecord, facts: BillingFacts) {
-  const sessions = facts.sessions.filter((session) => isThisOrders(record, session.metadata));
-  const ours = new Set(sessions.flatMap(({ subscription, invoice }) => [subscription, invoice]));
-  const plans = new Map(facts.subscriptions.map((plan) => [plan.id, plan]));
-  const isElsewhere = (invoice: InvoiceFact) => {
-    if (ours.has(invoice.id) || ours.has(invoice.subscription)) return false;
-    if (invoice.subscription === null) return invoice.created < record.createdAt;
-    const plan = plans.get(invoice.subscription);
-    if (!plan || isThisOrders(record, plan.metadata)) return false;
-    return plan.created < record.createdAt || Boolean(plan.metadata["egghead_checkout_id"]);
-  };
-  const paid = facts.invoices.filter((row) => row.status === "paid" && row.amountPaid > 0);
-  return {
-    owed: paid.filter((invoice) => !isElsewhere(invoice)),
-    elsewhere: paid.filter(isElsewhere),
-  };
-}
+/** What has really gone back: a refund that can still fail isn't money returned. */
+export const returnedOf = (payment: PaymentFact | undefined) =>
+  (payment?.refunds ?? [])
+    .filter((refund) => refund.status === "succeeded")
+    .reduce((total, refund) => total + refund.amount, 0);
 
 /** The clock margin the daily session release also uses. */
 const SESSION_MARGIN_SECONDS = 5 * 60;
@@ -197,14 +221,11 @@ export function judgeClose(
   if (facts.invoices.some((invoice) => !SETTLED.has(invoice.status ?? "")))
     refusals.add("INVOICE_NOT_SETTLED");
 
-  const { owed } = owedInvoices(record, facts);
+  const { owed } = sortPayments(record, facts);
+  const paid = sessions.filter((session) => owed.some((row) => tookPayment(session, row)));
   // A finished session has a payment. Not seeing it means a list missed one.
-  for (const { status, invoice, subscription } of sessions)
-    if (
-      status === "complete" &&
-      !owed.some((row) => row.id === invoice || (subscription && row.subscription === subscription))
-    )
-      refusals.add("PAYMENT_UNCLEAR");
+  if (sessions.some((session) => session.status === "complete" && !paid.includes(session)))
+    refusals.add("PAYMENT_UNCLEAR");
   for (const invoice of owed) {
     const payment = payments.find((row) => row.invoice === invoice.id);
     if (!payment || payment.charged !== invoice.amountPaid) {
@@ -212,18 +233,17 @@ export function judgeClose(
       continue;
     }
     if (payment.disputed) refusals.add("PAYMENT_DISPUTED");
-    const returned = payment.refunds
-      .filter((refund) => refund.status === "succeeded")
-      .reduce((total, refund) => total + refund.amount, 0);
-    if (returned === invoice.amountPaid) continue;
+    if (returnedOf(payment) === invoice.amountPaid) continue;
     refusals.add(
       payment.refunds.some((refund) => REFUND_UNDER_WAY.has(refund.status ?? ""))
         ? "REFUND_PENDING"
         : "REFUND_INCOMPLETE",
     );
   }
-  // A held order was paid. With no payment to refund, this found the wrong one.
-  if (owed.length === 0) refusals.add("NOTHING_REFUNDED");
+  // A held order was paid, by one of its own sessions. Another purchase's refund
+  // never stands in for that, so the two are only ever tied by Stripe's ids. An
+  // expired session counts: its invoice can still be paid afterwards.
+  if (paid.length === 0) refusals.add("NOTHING_REFUNDED");
   return [...refusals];
 }
 
@@ -244,8 +264,16 @@ export const planSchema = z.strictObject({
   record: recordSchema,
   sessions: z.array(status),
   subscriptions: z.array(status),
-  /** Paid invoices that belong to something else, for the approver to see. */
-  elsewhere: z.array(z.string()),
+  /** Paid invoices older than this order, for the approver to look at. */
+  setAside: z.array(
+    z.strictObject({
+      id: z.string(),
+      amount: z.number(),
+      currency: z.string(),
+      created: z.string(),
+      reason: asideReason,
+    }),
+  ),
   refunds: z.array(
     z.strictObject({
       id: z.string(),
@@ -281,9 +309,7 @@ export function draftClose(
     subscriptions: facts.subscriptions
       .map((row) => ({ id: row.id, status: row.status }))
       .toSorted(byId),
-    elsewhere: owedInvoices(record, facts)
-      .elsewhere.map((invoice) => invoice.id)
-      .toSorted(),
+    setAside: sortPayments(record, facts).setAside,
     refunds: payments
       .flatMap((payment) =>
         payment.refunds

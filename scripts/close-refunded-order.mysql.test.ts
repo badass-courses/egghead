@@ -251,7 +251,29 @@ const outcome = z.looseObject({
   refunds: z
     .array(z.object({ id: z.string(), amount: z.number(), currency: z.string() }))
     .optional(),
-  paidInvoicesElsewhere: z.number().optional(),
+  refundsAsApproved: z.array(z.object({ id: z.string() })).optional(),
+  owed: z
+    .array(
+      z.strictObject({
+        id: z.string(),
+        amount: z.number(),
+        currency: z.string(),
+        created: z.string(),
+        returned: z.number(),
+      }),
+    )
+    .optional(),
+  setAside: z
+    .array(
+      z.strictObject({
+        id: z.string(),
+        amount: z.number(),
+        currency: z.string(),
+        created: z.string(),
+        reason: z.string(),
+      }),
+    )
+    .optional(),
   alreadyClosed: z.boolean().optional(),
   stripeReadAt: z.string().optional(),
   closedAt: z.string().nullish(),
@@ -347,6 +369,10 @@ for (const state of ["parked", "session_open", "opening"])
     assert.deepEqual(done.buyAgain, { address: "ours", individual: true, team: false });
     assert.equal(await intentOf(held), undefined);
     assert.equal(await tokensOf(held), 0);
+    // The record is gone, so this is what shows who approved it.
+    assert.deepEqual(await auditOf(held), [
+      { outcome: "refunded_and_cancelled", reviewer: "second-person", reason: "case-1" },
+    ]);
   });
 
 for (const state of ["paid_pending", "pay_parked", "pay_open"])
@@ -387,8 +413,10 @@ for (const state of ["parked", "paid_pending"])
     await apply();
     const again = await apply();
     assert.equal(again.alreadyClosed, true);
+    // Stripe isn't asked about them again, so it doesn't say they still stand.
+    assert.equal(again.refunds, undefined);
     assert.deepEqual(
-      again.refunds?.map((row) => row.id),
+      again.refundsAsApproved?.map((row) => row.id),
       [held.refund.id],
     );
     // The buyer starts another order, a day goes by, and someone runs it again.
@@ -411,8 +439,7 @@ for (const state of ["parked", "paid_pending"])
     assert.deepEqual((await run(argv)).buyAgain, paid);
     session.payment_status = "unpaid";
     assert.deepEqual((await run(argv)).buyAgain, { address: "unread" });
-    if (state === "paid_pending")
-      assert.ok(Math.abs(Date.parse(late.closedAt ?? "") - Date.now()) < 60_000);
+    assert.ok(Math.abs(Date.parse(late.closedAt ?? "") - Date.now()) < 60_000);
     assert.equal((await intentOf(held))?.["state"], "session_open");
   });
 
@@ -450,6 +477,16 @@ void test("a refund paid back in parts closes once the parts add up", async () =
 
 // --- What keeps it held ----------------------------------------------------
 
+/** Another paid session of this order, with nothing refunded. */
+function secondPayment(held: Held, customer: string, paidFrom: string) {
+  const at = secondsAgo(3 * 3600);
+  const { email, metadata } = held;
+  const second = held.refunded(`${held.n}b`, { email, metadata, amount: 25_000, at });
+  held.state.customers.pop();
+  second.session.customer = second.plan.customer = second.invoice.customer = `cus_${customer}`;
+  second.session.customer_details.email = paidFrom;
+  second.refund.status = "failed";
+}
 const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
   ["no refund", (held) => void held.state.refunds.pop(), "REFUND_INCOMPLETE"],
   ["a partial refund", (held) => void (held.refund.amount -= 1), "REFUND_INCOMPLETE"],
@@ -521,6 +558,36 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
         egghead_checkout_id: randomUUID(),
       }),
     "SESSION_NOT_THIS_ORDERS",
+    "NOTHING_REFUNDED",
+  ],
+  [
+    "a newer payment stamped for another checkout",
+    (held) => {
+      held.state.plans.push({
+        ...held.plan,
+        id: "sub_other",
+        metadata: { userId: "someone", egghead_checkout_id: randomUUID() },
+      });
+      held.state.invoices.push({
+        ...held.invoice,
+        id: "in_other",
+        subscription: "sub_other",
+        charge: "ch_other",
+      });
+      held.state.charges.push({ ...held.charge, id: "ch_other" });
+    },
+    "REFUND_INCOMPLETE",
+  ],
+  [
+    // The address was changed on this customer after it paid.
+    "a second payment under a customer with another address",
+    (held) => secondPayment(held, "elsewhere", held.email),
+    "REFUND_INCOMPLETE",
+  ],
+  [
+    "a second payment only this order's stamp finds",
+    (held) => secondPayment(held, "elsewhere", "elsewhere@example.invalid"),
+    "REFUND_INCOMPLETE",
   ],
   [
     "a paid renewal that wasn't refunded",
@@ -590,6 +657,16 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
     (held) => void (held.state.pageSize = 0),
     "STRIPE_READ_INCOMPLETE",
   ],
+  [
+    "a list of the address's sessions that never ends",
+    (held) => void held.state.unfinished.add("sessions.list by address"),
+    "STRIPE_READ_INCOMPLETE",
+  ],
+  [
+    "a search by stamp that isn't complete",
+    (held) => void held.state.unfinished.add("subscriptions.search"),
+    "STRIPE_READ_INCOMPLETE",
+  ],
 ];
 for (const [name, change, ...codes] of KEEPS)
   for (const state of ["parked", "paid_pending"])
@@ -616,10 +693,104 @@ void test("an order with nothing refunded is never closed, however quiet Stripe 
   assert.deepEqual((await close(held)).dry.refusals, ["NOTHING_REFUNDED"]);
 });
 
-void test("a payment taken after its session expired closes once refunded", async () => {
-  const held = await heldOrder({ state: "session_open" });
-  Object.assign(held.session, { status: "expired", payment_status: "unpaid" });
-  assert.equal((await (await close(held)).apply()).state, "closed");
+for (const state of ["session_open", "pay_open"]) {
+  const expired = async () => {
+    const held = await heldOrder({ state });
+    Object.assign(held.session, { status: "expired", payment_status: "unpaid" });
+    return held;
+  };
+  void test(`an expired session's own payment closes once it is refunded in full (${state})`, async () => {
+    const held = await expired();
+    held.refund.amount -= 1;
+    assert.deepEqual((await close(held)).dry.refusals, ["REFUND_INCOMPLETE"]);
+    held.refund.amount += 1;
+    // Either of Stripe's two links is enough. It never needs both.
+    held.session.invoice = null;
+    assert.deepEqual((await close(held)).dry.refusals, []);
+    Object.assign(held.session, { invoice: held.invoice.id, subscription: null });
+    assert.equal((await (await close(held)).apply()).state, "closed");
+  });
+
+  void test(`an expired session keeps its order held while its plan runs, refunded or not (${state})`, async () => {
+    const held = await expired();
+    held.plan.status = "active";
+    assert.deepEqual((await close(held)).dry.refusals, ["SUBSCRIPTION_NOT_ENDED"]);
+    await stillHeld(held, state);
+  });
+
+  void test(`another purchase's refund never closes an order nobody was seen to pay for (${state})`, async () => {
+    const held = await expired();
+    const { session, plan, invoice, refund } = held;
+    Object.assign(session, { subscription: null, invoice: null });
+    // Same buyer, amount and day, refunded in full, and not this order's.
+    plan.metadata = {};
+    const { dry } = await close(held);
+    assert.deepEqual(dry.refusals, ["NOTHING_REFUNDED"]);
+    assert.deepEqual(
+      dry.owed?.map(({ id, returned }) => ({ id, returned })),
+      [{ id: invoice.id, returned: refund.amount }],
+    );
+    // Nor does an old one-off purchase, which has no plan either.
+    Object.assign(invoice, { subscription: null, created: secondsAgo(400 * 86_400) });
+    const older = await close(held);
+    assert.deepEqual(older.dry.refusals, ["NOTHING_REFUNDED"]);
+    assert.deepEqual(older.dry.owed, []);
+    assert.equal(older.dry.setAside?.[0]?.reason, "older_invoice");
+    // Nor when we never learned which session it was, and Stripe shows none.
+    await db.query(
+      "UPDATE egghead_NativeSignupIntent SET sessionId = NULL WHERE identityHmac = ?",
+      [held.identityHmac],
+    );
+    Object.assign(invoice, { created: secondsAgo(3600) });
+    held.state.sessions.length = 0;
+    assert.deepEqual((await close(held)).dry.refusals, ["NOTHING_REFUNDED"]);
+    await db.query("UPDATE egghead_NativeSignupIntent SET sessionId = ? WHERE identityHmac = ?", [
+      session.id,
+      held.identityHmac,
+    ]);
+    await stillHeld(held, state);
+  });
+}
+
+void test("a guest team session stamped only with its attempt is this order's", async () => {
+  const held = await heldOrder({ state: "paid_pending" });
+  held.state.sessions.push({
+    ...held.session,
+    id: "cs_attempt",
+    status: "open",
+    metadata: { egghead_checkout_id: held.pin.id },
+  });
+  assert.deepEqual((await close(held)).dry.refusals, ["SESSION_OPEN"]);
+});
+
+void test("a guest's own account counts, whatever address Stripe has on its customer", async () => {
+  const held = await heldOrder({ state: "parked" });
+  await db.query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, JSON_OBJECT())", [
+    `account-${held.n}`,
+    held.email,
+  ]);
+  await db.query(
+    "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'account', 'cus_account', 1)",
+    [`account-${held.n}`, `account-${held.n}`],
+  );
+  held.state.plans.push({
+    ...held.plan,
+    id: "sub_account",
+    customer: "cus_account",
+    status: "active",
+    metadata: {},
+  });
+  assert.deepEqual((await close(held)).dry.refusals, ["SUBSCRIPTION_NOT_ENDED"]);
+});
+
+void test("a signed-in buyer's earlier attempt counts, whatever address Stripe has on it", async () => {
+  const held = await heldOrder({ state: "paid_pending", signedIn: true });
+  secondPayment(held, "earlier", "elsewhere@example.invalid");
+  const earlier = held.state.plans.at(-1);
+  assert.ok(earlier && held.userId);
+  earlier.metadata = { userId: held.userId, egghead_checkout_id: randomUUID() };
+  held.state.sessions.pop();
+  assert.deepEqual((await close(held)).dry.refusals, ["REFUND_INCOMPLETE"]);
 });
 
 void test("an order whose session could still be opening waits", async () => {
@@ -636,23 +807,49 @@ void test("an order whose session could still be opening waits", async () => {
   assert.deepEqual((await close(unknown)).dry.refusals, ["SESSION_TOO_RECENT"]);
 });
 
-void test("older purchases and other checkouts don't need a refund, and are counted", async () => {
+const when = (seconds: number) => new Date(seconds * 1000).toISOString();
+void test("older purchases don't need a refund, and the approver sees each one", async () => {
   const held = await heldOrder({ state: "parked" });
   const { state, plan, invoice } = held;
   const old = secondsAgo(400 * 86_400);
-  state.plans.push(
-    { ...plan, id: "sub_old", created: old, metadata: {} },
-    { ...plan, id: "sub_other", metadata: { egghead_checkout_id: randomUUID() } },
-  );
+  state.plans.push({
+    ...plan,
+    id: "sub_old",
+    created: old,
+    metadata: { egghead_checkout_id: randomUUID() },
+  });
   state.invoices.push(
     { ...invoice, id: "in_old", subscription: "sub_old", created: old, charge: null },
     { ...invoice, id: "in_oldRenewal", subscription: "sub_old", charge: null },
     { ...invoice, id: "in_oldLoose", subscription: null, created: old, charge: null },
-    { ...invoice, id: "in_other", subscription: "sub_other", charge: null },
   );
-  const { dry, apply } = await close(held);
+  // An expired session links to nothing. That mustn't tie it to every one-off.
+  state.sessions.push({
+    ...held.session,
+    id: "cs_unused",
+    status: "expired",
+    subscription: null,
+    invoice: null,
+  });
+  const { dry, plan: path, apply } = await close(held);
   assert.deepEqual(dry.refusals, []);
-  assert.equal(dry.paidInvoicesElsewhere, 4);
+  const { amount_paid: amount, currency } = invoice;
+  const setAside = [
+    { id: "in_old", amount, currency, created: when(old), reason: "older_plan" },
+    { id: "in_oldLoose", amount, currency, created: when(old), reason: "older_invoice" },
+    {
+      id: "in_oldRenewal",
+      amount,
+      currency,
+      created: when(invoice.created),
+      reason: "older_plan",
+    },
+  ];
+  assert.deepEqual(dry.setAside, setAside);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")).setAside, setAside);
+  assert.deepEqual(dry.owed, [
+    { id: invoice.id, amount, currency, created: when(invoice.created), returned: amount },
+  ]);
   assert.equal((await apply()).state, "closed");
 });
 
@@ -755,6 +952,8 @@ void test("an apply reads Stripe again, after our record", async () => {
     "sessions.list",
     "subscriptions.list",
     "invoices.list",
+    "sessions.list by address",
+    "subscriptions.search",
     "charges.retrieve",
     "disputes.list",
     "refunds.list",
@@ -794,6 +993,7 @@ for (const [name, value] of [
 const outage = (more: object = {}) =>
   Object.assign(new Error("synthetic outage quoting buyer-1@example.invalid"), more);
 for (const [state, start] of [
+  ["parked", "INSERT INTO egghead_PaymentResolution"],
   ["parked", "DELETE FROM egghead_VerificationToken"],
   ["paid_pending", "INSERT INTO egghead_PaymentResolution"],
   ["paid_pending", "UPDATE egghead_NativeSignupIntent"],
@@ -835,7 +1035,73 @@ for (const state of ["parked", "paid_pending"])
     const again = await apply();
     assert.equal(again.alreadyClosed, true);
     assert.equal(again.state, "closed");
-    if (state === "paid_pending") assert.equal((await auditOf(held)).length, 1);
+    assert.equal((await auditOf(held)).length, 1);
+  });
+
+for (const state of ["parked", "paid_pending"])
+  void test(`a record something else removed is never reported as closed (${state})`, async () => {
+    const held = await heldOrder({ state });
+    const { apply } = await close(held);
+    // The daily job, or an erasure.
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+      held.identityHmac,
+    ]);
+    await refuses(apply(), "RECORD_NOT_FOUND");
+    assert.deepEqual(await auditOf(held), []);
+  });
+
+void test("a connection that fails afterwards doesn't change the answer", async () => {
+  const held = await heldOrder({ state: "parked" });
+  const { apply } = await close(held);
+  const ends: Hook = (connection) => {
+    const end = connection.end.bind(connection);
+    Object.assign(connection, { end: () => end().then(() => Promise.reject(outage())) });
+  };
+  // The deadlock is what matters, not that undoing it failed too.
+  const deadlocked: Hook = (connection) => {
+    around("DELETE FROM egghead_NativeSignupIntent", () => Promise.reject(outage({ errno: 1213 })))(
+      connection,
+    );
+    const rollback = connection.rollback.bind(connection);
+    Object.assign(connection, {
+      rollback: () => rollback().then(() => Promise.reject(outage())),
+    });
+    ends(connection);
+  };
+  await refuses(apply(script(held, deadlocked)), "TRY_AGAIN");
+  await stillHeld(held, "parked");
+  assert.equal((await apply(script(held, ends))).state, "closed");
+});
+
+for (const state of ["parked", "paid_pending"])
+  void test(`a close that takes over a minute starts again (${state})`, async (t) => {
+    const held = await heldOrder({ state, signedIn: state === "paid_pending" });
+    const { apply } = await close(held);
+    const waits =
+      (seconds: number): Hook =>
+      (connection) => {
+        const query = connection.query.bind(connection);
+        Object.assign(connection, {
+          query: (sql: string, values?: unknown[]) => {
+            if (/^\s*SELECT intentId[\s\S]*FOR UPDATE$/.test(sql))
+              t.mock.timers.enable({ apis: ["Date"], now: Date.now() + seconds * 1000 });
+            return query(sql, values);
+          },
+        });
+      };
+    await refuses(apply(script(held, waits(61))), "TRY_AGAIN");
+    t.mock.timers.reset();
+    // The minute starts at the first read, so a slow Stripe counts too.
+    held.state.before = async (read) => {
+      if (read !== "refunds.list") return;
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+    };
+    await refuses(apply(), "TRY_AGAIN");
+    t.mock.timers.reset();
+    held.state.before = async () => {};
+    await stillHeld(held, state);
+    assert.equal((await apply(script(held, waits(45)))).state, "closed");
+    t.mock.timers.reset();
   });
 
 void test("two applies at once close it once", async () => {

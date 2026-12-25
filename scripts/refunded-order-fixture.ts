@@ -10,6 +10,7 @@ type Metadata = Record<string, string>;
 export type FakeSession = {
   id: string;
   customer: string;
+  customer_details: { email: string };
   status: string;
   payment_status: string;
   expires_at: number;
@@ -32,6 +33,7 @@ type FakeInvoice = {
   created: number;
   subscription: string | null;
   amount_paid: number;
+  currency: string;
   charge: string | null;
 };
 type FakeCharge = { id: string; amount_captured: number; disputed: boolean };
@@ -49,6 +51,8 @@ export function refundedStripe() {
     disputes: [] as { id: string; charge: string }[],
     refunds: [] as FakeRefund[],
     pageSize: 100,
+    /** Reads, by Stripe's name for them, that say there is more. */
+    unfinished: new Set<string>(),
     /** Runs before each read, by Stripe's own name for it. */
     before: async (_read: string): Promise<void> => {},
     reads: [] as string[],
@@ -97,15 +101,35 @@ export function refundedStripe() {
         assert.ok(found, "no such session");
         return found;
       }),
-    list: ({ customer, ...input }: Page & { customer: string }) =>
-      read("sessions.list", () =>
-        page(
-          state.sessions.filter((row) => row.customer === customer),
+    list: ({
+      customer,
+      customer_details: details,
+      ...input
+    }: Page & { customer?: string; customer_details?: { email: string } }) => {
+      assert.ok(customer || details?.email, "never every session there is");
+      const name = customer ? "sessions.list" : "sessions.list by address";
+      return read(name, () => ({
+        ...page(
+          state.sessions.filter((row) =>
+            customer ? row.customer === customer : row.customer_details.email === details?.email,
+          ),
           input,
         ),
-      ),
+        ...(state.unfinished.has(name) ? { data: [], has_more: true } : {}),
+      }));
+    },
   });
   Object.assign(stripe.subscriptions, {
+    search: ({ query, limit }: { query: string; limit: number }) =>
+      read("subscriptions.search", () => {
+        const [, name = "", value] = /^metadata\["(\w+)"\]:"([\w-]+)"$/.exec(query) ?? [];
+        assert.ok(value, "not a search Stripe takes");
+        const found = state.plans.filter((row) => row.metadata[name] === value);
+        return {
+          data: found.slice(0, limit),
+          has_more: found.length > limit || state.unfinished.has("subscriptions.search"),
+        };
+      }),
     list: ({ customer, status, ...input }: Page & { customer: string; status: string }) =>
       read("subscriptions.list", () => {
         // Stripe leaves canceled plans out of anything narrower.
@@ -176,6 +200,7 @@ export function refundedStripe() {
     const session: FakeSession = {
       id: order.sessionId ?? `cs_${n}`,
       customer,
+      customer_details: { email },
       status: "complete",
       payment_status: "paid",
       expires_at: at + 35 * 60,
@@ -198,6 +223,7 @@ export function refundedStripe() {
       created: at + 60,
       subscription: plan.id,
       amount_paid: amount,
+      currency: "usd",
       charge: `ch_${n}`,
     };
     const charge: FakeCharge = { id: `ch_${n}`, amount_captured: amount, disputed: false };

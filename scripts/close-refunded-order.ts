@@ -35,6 +35,8 @@ import {
   planText,
   refuseClose,
   requestSchema,
+  returnedOf,
+  sortPayments,
   staffCode,
   type ClosePlan,
   type CloseRequest,
@@ -75,11 +77,21 @@ async function readOrder(deps: CloseDeps, request: CloseRequest, createdAt: stri
   const identityHmac = await deps.hash(email);
   const record = await readRecord(deps.db, identityHmac);
   if (!record) return refuseClose("RECORD_NOT_FOUND");
+  // Before the first read, so the oldest fact is never older than this says.
+  const readAt = new Date(Date.now());
   const facts = await readBilling(deps.stripe, deps.db, email, record);
   const payments = await readPayments(deps.stripe, record, facts);
-  const readAt = new Date(Date.now());
   const refusals = judgeClose(record, facts, payments, Math.floor(readAt.getTime() / 1000));
-  if (refusals.length) return { refusals, record, plan: null, readAt, email };
+  const sorted = sortPayments(record, facts);
+  const owed = sorted.owed.map(({ id, amountPaid: amount, currency, created }) => ({
+    id,
+    amount,
+    currency,
+    created: new Date(created * 1000).toISOString(),
+    returned: returnedOf(payments.find((payment) => payment.invoice === id)),
+  }));
+  const read = { refusals, record, readAt, email, owed, setAside: sorted.setAside };
+  if (refusals.length) return { ...read, plan: null };
   const { target, live } = deps;
   const { supportReference, preparedBy } = request;
   const plan = draftClose(
@@ -88,7 +100,7 @@ async function readOrder(deps: CloseDeps, request: CloseRequest, createdAt: stri
     facts,
     payments,
   );
-  return { refusals, record, plan, readAt, email };
+  return { ...read, plan };
 }
 
 const proof = (plan: ClosePlan) =>
@@ -101,14 +113,15 @@ export async function planClose(deps: CloseDeps, request: CloseRequest) {
 }
 
 const auditRows = z.array(z.object({ resolvedAt: z.string() }));
-/** When this exact plan was already applied, or null. A run can stop after the
- * commit and before it prints. */
-async function alreadyClosed(db: Connection, plan: ClosePlan, record: HeldRecord | null) {
-  if (plan.action === "delete")
-    return record?.intentId === plan.record.intentId ? null : { closedAt: null };
+/** What the audit row names: a team order's own attempt, or an individual's order. */
+const auditId = ({ record }: ClosePlan) => record.attemptId ?? record.intentId;
+/** When this order was already closed, or null. A run can stop after the commit
+ * and before it prints. Only the audit row proves it: a record can also be gone
+ * because the daily job or an erasure removed it. */
+async function alreadyClosed(db: Connection, plan: ClosePlan) {
   const [rows] = await db.query(
     "SELECT DATE_FORMAT(resolvedAt, '%Y-%m-%dT%H:%i:%s.%fZ') AS resolvedAt FROM egghead_PaymentResolution WHERE attemptId = ? AND outcome = 'refunded_and_cancelled' LIMIT 1",
-    [plan.record.attemptId],
+    [auditId(plan)],
   );
   const [row] = auditRows.parse(rows);
   return row ? { closedAt: new Date(row.resolvedAt).toISOString() } : null;
@@ -133,13 +146,17 @@ async function clearReservation(db: Connection, record: HeldRecord, userId: stri
   ]);
 }
 
+/** How old Stripe's answers can be when the close is saved. */
+const READ_MAX_AGE_MS = 60 * 1000;
+/** A connection that won't close tidily never changes what the run reports. */
+const quietly = (work: Promise<unknown>) => work.catch(() => {});
 const errno = (error: unknown) => z.object({ errno: z.number() }).safeParse(error).data?.errno;
 
 /** Everything, or none of it. */
 async function closeRecord(
   db: Connection,
   plan: ClosePlan,
-  approval: { readonly approvedBy: string; readonly at: Date },
+  approval: { readonly approvedBy: string; readonly at: Date; readonly readAt: Date },
 ) {
   const { identityHmac, record } = plan;
   const at = approval.at.toISOString().replace("T", " ").replace("Z", "");
@@ -148,6 +165,10 @@ async function closeRecord(
     // A click, a delivery or the daily job can have moved it since the read.
     const now = await readRecord(db, identityHmac, true);
     if (JSON.stringify(now) !== JSON.stringify({ ...now, ...record })) refuseClose("PLAN_MISMATCH");
+    await db.query(
+      "INSERT INTO egghead_PaymentResolution (id, attemptId, outcome, reviewer, reason, resolvedAt) VALUES (?, ?, 'refunded_and_cancelled', ?, ?, ?)",
+      [randomUUID(), auditId(plan), approval.approvedBy, plan.supportReference, at],
+    );
     let changed: ResultSetHeader;
     if (plan.action === "delete") {
       [changed] = await db.query<ResultSetHeader>(
@@ -159,19 +180,17 @@ async function closeRecord(
       ]);
     } else {
       if (record.userId !== null) await clearReservation(db, record, record.userId);
-      await db.query(
-        "INSERT INTO egghead_PaymentResolution (id, attemptId, outcome, reviewer, reason, resolvedAt) VALUES (?, ?, 'refunded_and_cancelled', ?, ?, ?)",
-        [randomUUID(), record.attemptId, approval.approvedBy, plan.supportReference, at],
-      );
       [changed] = await db.query<ResultSetHeader>(
         "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired', email = NULL, expiresAt = ?, updatedAt = ? WHERE identityHmac = ? AND intentId = ?",
         [at, at, identityHmac, record.intentId],
       );
     }
     if (changed.affectedRows !== 1) refuseClose("PLAN_MISMATCH");
+    // Any wait for a lock is over by now. A dispute could have arrived meanwhile.
+    if (Date.now() - approval.readAt.getTime() > READ_MAX_AGE_MS) refuseClose("TRY_AGAIN");
     await db.commit();
   } catch (error) {
-    await db.rollback();
+    await quietly(db.rollback());
     // A deadlock or a lock wait.
     if (errno(error) === 1213 || errno(error) === 1205) refuseClose("TRY_AGAIN");
     throw error;
@@ -194,13 +213,14 @@ export async function applyClose(
     plan.preparedBy !== request.preparedBy
   )
     refuseClose("PLAN_MISMATCH");
-  const result = { state: "closed", refunds: proof(plan) };
-  const earlier = await alreadyClosed(db, plan, await readRecord(db, plan.identityHmac));
+  const earlier = await alreadyClosed(db, plan);
   if (earlier)
     return {
-      ...result,
+      state: "closed",
       alreadyClosed: true,
       ...earlier,
+      // From the approved plan. Stripe isn't asked again, and one can fail later.
+      refundsAsApproved: proof(plan),
       buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
     };
   if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseClose("PLAN_EXPIRED");
@@ -208,22 +228,25 @@ export async function applyClose(
   if (!current.plan) return refuseClose(...current.refusals);
   if (planText(current.plan) !== planText(plan)) refuseClose("PLAN_MISMATCH");
   const at = new Date(Date.now());
-  await closeRecord(db, plan, { approvedBy, at });
+  await closeRecord(db, plan, { approvedBy, at, readAt: current.readAt });
   return {
-    ...result,
+    state: "closed",
     alreadyClosed: false,
+    refunds: proof(plan),
     stripeReadAt: current.readAt.toISOString(),
     closedAt: at.toISOString(),
     buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
   };
 }
 
-/** Codes, counts and refund ids: no address, name, customer or token. */
+/** Codes, counts, amounts, and invoice and refund ids: no address, name, customer or token. */
 function report({
   refusals,
   record,
   plan,
   readAt,
+  owed,
+  setAside,
   buyAgain,
 }: Awaited<ReturnType<typeof planClose>>) {
   return {
@@ -232,12 +255,13 @@ function report({
     planSha256: plan ? bridgeHash(planText(plan)) : null,
     state: record.state,
     stripeReadAt: readAt.toISOString(),
+    owed,
+    setAside,
     ...(plan
       ? {
           action: plan.action,
           sessions: plan.sessions.length,
           subscriptionsEnded: plan.subscriptions.length,
-          paidInvoicesElsewhere: plan.elsewhere.length,
           refunds: proof(plan),
         }
       : {}),
@@ -294,7 +318,7 @@ export async function runCloseRefundedOrder(
     if (drafted.plan) await usable(writeBridgePrivate(planPath, planText(drafted.plan)));
     return report(drafted);
   } finally {
-    await deps.db.end();
+    await quietly(deps.db.end());
   }
 }
 
@@ -339,7 +363,7 @@ export async function connectFromEnvironment(options: {
   try {
     await assertSuppressionKey(db, key);
   } catch (error) {
-    await db.end();
+    await quietly(db.end());
     throw error;
   }
   return {
