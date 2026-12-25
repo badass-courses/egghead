@@ -638,14 +638,18 @@ void test("a request naming an address a member has left stops for review, whate
   await plantEmailChange("moved", "b@example.invalid", "c@example.invalid", "done");
   await plantEmailChange("half", "d@example.invalid", "e@example.invalid", "stripe_pending");
   await plantEmailChange("undoing", "f@example.invalid", "g@example.invalid", "undo_pending");
+  await plantEmailChange("undoing", "g@example.invalid", "f@example.invalid", "moved_back");
   await plantEmailChange("back", "h@example.invalid", "i@example.invalid", "undone");
+  await plantEmailChange("back", "i@example.invalid", "h@example.invalid", "moved_back");
   await sequence(["a", "b", "d"], async (name) => {
     await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
   });
+  // The address each undo gave up has no holder, so it may be the member asking.
+  await sequence(["g", "i"], async (name) => {
+    await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
+  });
   // Current, going back, already back, and never seen.
-  await sequence(["c", "e", "f", "g", "h", "i", "stranger"], (name) =>
-    checkOwner(`${name}@example.invalid`),
-  );
+  await sequence(["c", "e", "f", "h", "stranger"], (name) => checkOwner(`${name}@example.invalid`));
   // Before the DDL is applied the table is absent, and nothing reads it. An
   // account can't be named then: nothing could prove it.
   const tables = columns.filter((column) => column.table !== "egghead_MemberEmailChange");
@@ -667,7 +671,9 @@ void test("a request made before its address changed hands never erases the new 
   // The first owner's requests, then the new owner's.
   await assert.rejects(check("2026-11-01"), FORMER);
   await assert.rejects(check("2026-11-10T12:00:00.499Z"), FORMER);
-  await check("2026-11-10T12:00:00.500Z");
+  // At the same moment, nothing says which came first.
+  await assert.rejects(check("2026-11-10T12:00:00.500Z"), FORMER);
+  await check("2026-11-10T12:00:00.501Z");
   await check("2026-11-20");
   // Naming the new owner on the first owner's request doesn't make it theirs.
   const named = { owner: "second", userId: "second" };
@@ -694,7 +700,8 @@ void test("a request made before someone was moved onto its address never erases
   // Nobody ever left x. `late` was moved onto it on the 5th.
   await plantEmailChange("late", "l@example.invalid", x, "stripe_pending", october(5));
   await assert.rejects(found("2026-10-03"), FORMER);
-  await found("2026-10-05T00:00:00.000Z");
+  await assert.rejects(found("2026-10-05T00:00:00.000Z"), FORMER);
+  await found("2026-10-05T00:00:00.001Z");
   await found("2026-10-07");
   // The same when an earlier member had left it before the request.
   await plantEmailChange("early", x, "e@example.invalid", "done", october(1));
@@ -707,10 +714,12 @@ void test("a request made before someone was moved onto its address never erases
   await assert.rejects(found("2026-10-03", "e@example.invalid"), UNPROVEN);
   // Asked about l once `late` had left it: not provably theirs either.
   await assert.rejects(found("2026-10-07", "l@example.invalid"), UNPROVEN);
-  // Someone else's move onto x, before `late` had it, isn't about `late`.
+  // `early` was moved onto x on the 4th and left it some way nobody recorded.
+  // `late` has it now, so they got it after that, and after the request.
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'late'");
   await plantEmailChange("early", "e-0@example.invalid", x, "done", october(4));
-  await found("2026-10-03");
+  await assert.rejects(found("2026-10-03"), FORMER);
+  await found("2026-10-05");
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'early'");
 });
 
@@ -726,16 +735,71 @@ void test("an account named on a request had the address asked about when it was
   await assert.rejects(asked("m"), UNPROVEN);
   await assert.rejects(asked("l", "2026-10-05"), UNPROVEN);
   await assert.rejects(asked("n"), UNPROVEN);
-  // Another member's move off the address asked about proves nothing.
-  await plantEmailChange("another", mail("p"), mail("n"), "undone", october(3));
-  await assert.rejects(asked("p", "2026-10-02"), UNPROVEN);
-  await asked("l", "2026-10-02");
-  // Moved exactly when they asked reads as before it.
+  // Another member's move off the address asked about proves nothing, even
+  // when a request in the same file names them too.
+  await plantEmailChange("another", mail("p"), mail("q"), "done", october(3));
+  const hash = (name: string) => suppressionHmac(mail(name), key);
+  const [n, p, q, l] = [await hash("n"), await hash("p"), await hash("q"), await hash("l")];
+  const file = (askedHmac: string) =>
+    refuseWrongAccount(
+      db,
+      columns,
+      [
+        { hmac: n, requestedAt: "2026-10-02", userId: "named", askedHmac },
+        { hmac: q, requestedAt: "2026-10-02", userId: "another", askedHmac: p },
+      ],
+      new Map([
+        ["named", { hmac: n }],
+        ["another", { hmac: q }],
+      ]),
+    );
+  await assert.rejects(file(p), UNPROVEN);
+  await file(l);
+  // Moved exactly when they asked: nothing says which came first.
   await assert.rejects(asked("l", "2026-10-04T00:00:00.000Z"), UNPROVEN);
   // Two first moves at one moment: a person has to work out which it was.
   await plantEmailChange("named", mail("l"), mail("z"), "done", october(4));
   await assert.rejects(asked("l"), UNPROVEN);
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('named', 'another')");
+});
+
+void test("two members who swapped addresses are never taken for each other", async () => {
+  const [a, b, spare] = ["a@example.invalid", "b@example.invalid", "spare@example.invalid"];
+  await plantEmailChange("ann", a, spare, "done", october(2));
+  await plantEmailChange("bob", b, a, "done", october(3));
+  await plantEmailChange("ann", spare, b, "done", october(4));
+  // Before, and between the moves, each address could mean the other member.
+  await sequence(["2026-10-01", "2026-10-02T12:00:00Z"], async (at) => {
+    await assert.rejects(checkOwner(a, { at, owner: "bob" }), FORMER);
+    await assert.rejects(checkOwner(b, { at, owner: "ann" }), FORMER);
+  });
+  await assert.rejects(checkOwner(b, { at: "2026-10-03T12:00:00Z", owner: "ann" }), FORMER);
+  await checkOwner(a, { at: "2026-10-05", owner: "bob" });
+  await checkOwner(b, { at: "2026-10-05", owner: "ann" });
+  // Nobody has the spare address, so it may still be Ann asking.
+  await assert.rejects(checkOwner(spare, { at: "2026-10-05" }), FORMER);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('ann', 'bob')");
+});
+
+void test("an undone change without its move back stops every request for either address", async () => {
+  const [home, typo] = ["home@example.invalid", "typo@example.invalid"];
+  const both = async (refused: boolean) =>
+    sequence([home, typo], async (address) => {
+      const check = checkOwner(address, { at: "2026-10-09", owner: "holder" });
+      await (refused ? assert.rejects(check, FORMER) : check);
+    });
+  await sequence(["undo_pending", "undone"], async (state) => {
+    await plantEmailChange("back", home, typo, state, october(5));
+    await both(true);
+    // None of these is this undo: another member's, the same way, or earlier.
+    await plantEmailChange("someone", typo, home, "moved_back", october(6));
+    await plantEmailChange("back", home, typo, "moved_back", october(6));
+    await plantEmailChange("back", typo, home, "moved_back", october(4));
+    await both(true);
+    await plantEmailChange("back", typo, home, "moved_back", october(6));
+    await both(false);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('back', 'someone')");
+  });
 });
 
 void test("an undo counts from when it happened, for both addresses", async () => {
@@ -753,6 +817,8 @@ void test("an undo counts from when it happened, for both addresses", async () =
   await checkOwner(home, { ...own, at: "2026-10-01", asked: home });
   await assert.rejects(checkOwner(home, { ...own, at: "2026-10-01", asked: typo }), UNPROVEN);
   await checkOwner(home, { at: "2026-10-07", owner: "back" });
+  // Made before either move: theirs, but it refuses, and they ask again.
+  await assert.rejects(checkOwner(home, { at: "2026-10-01", owner: "back" }), FORMER);
   // The other address was `back`'s until the 6th, and someone else has it now.
   const next = { owner: "next" };
   await assert.rejects(checkOwner(typo, { ...next, at: "2026-10-04" }), FORMER);
