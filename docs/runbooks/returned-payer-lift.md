@@ -38,6 +38,8 @@ For each row, look up these Rails accounts:
 - Rails has replaced its address with `user_<its own id>_…`, or
 - there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
 
+One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
+
 Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another.
 
 Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
