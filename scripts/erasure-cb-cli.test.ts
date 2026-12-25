@@ -6289,7 +6289,8 @@ void test("CLI native request: an address a member has left stops the run by nam
       "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'target',?,?,'done')",
       [randomUUID(), former, f.hmac],
     );
-    const file = async (request: { hmac?: string; userId?: string }) => {
+    type Named = { hmac?: string; userId?: string; askedHmac?: string };
+    const file = async (request: Named) => {
       const bytes = canonicalNativeRequests({
         ...native.reviewed,
         requests: [{ ...native.request, ...request }],
@@ -6297,7 +6298,7 @@ void test("CLI native request: an address a member has left stops the run by nam
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
     };
-    const refuses = async (request: { hmac?: string; userId?: string }, code: string) => {
+    const refuses = async (request: Named, code: string) => {
       await file(request);
       await assert.rejects(
         runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
@@ -6311,9 +6312,9 @@ void test("CLI native request: an address a member has left stops the run by nam
       [randomUUID(), f.hmac, sha("elsewhere")],
     );
     await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
-    await refuses({ userId: "other" }, "NATIVE_REQUEST_ACCOUNT_MISMATCH");
+    await refuses({ userId: "other", askedHmac: f.hmac }, "NATIVE_REQUEST_ACCOUNT_MISMATCH");
     // Nor does naming the new owner turn that old request into theirs.
-    await refuses({ userId: "target" }, "NATIVE_REQUEST_FORMER_ADDRESS");
+    await refuses({ userId: "target", askedHmac: f.hmac }, "NATIVE_REQUEST_FORMER_ADDRESS");
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
     // The other member left long before the request, but the target was moved
     // onto the address after it, so the target can't be who asked.
@@ -6330,10 +6331,16 @@ void test("CLI native request: an address a member has left stops the run by nam
       f.hmac,
     ]);
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // Naming the target doesn't make it theirs: they never had the address asked
+    // about until later. An account alone, or an address alone, isn't a request.
+    await refuses({ userId: "target", askedHmac: f.hmac }, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    await refuses({ userId: "target" }, "NATIVE_REQUEST_FILE_INVALID");
+    await refuses({ askedHmac: former }, "NATIVE_REQUEST_FILE_INVALID");
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
     // The target's own request, first filed under the address they left. It is
-    // filed again under their address now, with their id. The other member's
-    // record stays.
-    await file({ hmac: f.hmac, userId: "target" });
+    // filed again under their address now, with their id and the address they
+    // asked about. The other member's record stays.
+    await file({ hmac: f.hmac, userId: "target", askedHmac: former });
     await f.dry();
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
@@ -6353,9 +6360,16 @@ for (const userId of [undefined, "target"])
         "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'other',?,?,'done','2022-01-01')",
         [randomUUID(), f.hmac, sha("elsewhere")],
       );
+      // Filed by account, it needs the target's own move off the address asked about.
+      const askedHmac = userId && sha("asked about");
+      if (askedHmac)
+        await f.db.execute(
+          "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,?,?,?,'done')",
+          [randomUUID(), userId, askedHmac, f.hmac],
+        );
       const bytes = canonicalNativeRequests({
         ...native.reviewed,
-        requests: [{ ...native.request, userId }],
+        requests: [{ ...native.request, userId, askedHmac }],
       });
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);

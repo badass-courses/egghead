@@ -605,22 +605,32 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   );
 });
 
+const mail = (name: string) => `${name}@example.invalid`;
 const october = (day: number) => `2026-10-0${day} 00:00:00.000`;
 /** Runs the former-owner check for one request. `owner` has the address now. */
 async function checkOwner(
   address: string,
-  input: { at?: string; owner?: string | string[]; userId?: string; tables?: Column[] } = {},
+  input: {
+    at?: string;
+    owner?: string | string[];
+    userId?: string;
+    /** The address first asked about, when a request names its account. */
+    asked?: string;
+    tables?: Column[];
+  } = {},
 ) {
   const hmac = await suppressionHmac(address, key);
+  const askedHmac = input.asked ? await suppressionHmac(input.asked, key) : undefined;
   await refuseWrongAccount(
     db,
     input.tables ?? columns,
-    [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId }],
+    [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId, askedHmac }],
     new Map([input.owner ?? []].flat().map((id) => [id, { hmac }])),
   );
 }
 const FORMER = { code: "NATIVE_REQUEST_FORMER_ADDRESS" };
 const MISMATCH = { code: "NATIVE_REQUEST_ACCOUNT_MISMATCH" };
+const UNPROVEN = { code: "NATIVE_REQUEST_ACCOUNT_UNPROVEN" };
 
 void test("a request naming an address a member has left stops for review, whatever the change's progress", async () => {
   // a -> b -> c, both finished; d -> e waits on Stripe; two others are undone.
@@ -636,10 +646,15 @@ void test("a request naming an address a member has left stops for review, whate
   await sequence(["c", "e", "f", "g", "h", "i", "stranger"], (name) =>
     checkOwner(`${name}@example.invalid`),
   );
-  // Before the DDL is applied the table is absent, and nothing reads it.
-  await checkOwner("a@example.invalid", {
-    tables: columns.filter((column) => column.table !== "egghead_MemberEmailChange"),
-  });
+  // Before the DDL is applied the table is absent, and nothing reads it. An
+  // account can't be named then: nothing could prove it.
+  const tables = columns.filter((column) => column.table !== "egghead_MemberEmailChange");
+  await checkOwner("a@example.invalid", { tables });
+  const c = "c@example.invalid";
+  await assert.rejects(
+    checkOwner(c, { tables, owner: "moved", userId: "moved", asked: "a@example.invalid" }),
+    UNPROVEN,
+  );
   await db.execute(
     "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back')",
   );
@@ -660,15 +675,22 @@ void test("a request made before its address changed hands never erases the new 
     checkOwner("passed@example.invalid", { ...named, at: "2026-11-01" }),
     FORMER,
   );
-  // Their own request, made since, does.
-  await checkOwner("passed@example.invalid", { ...named, at: "2026-11-20" });
+  // Their own request, made since, needs no name. With one, nothing proves it.
+  await assert.rejects(
+    checkOwner("passed@example.invalid", {
+      ...named,
+      at: "2026-11-20",
+      asked: "passed@example.invalid",
+    }),
+    UNPROVEN,
+  );
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
 });
 
 void test("a request made before someone was moved onto its address never erases them", async () => {
   const x = "x@example.invalid";
-  const found = (at: string, userId?: string) =>
-    checkOwner(x, { at, owner: "late", ...(userId ? { userId } : {}) });
+  const found = (at: string, asked?: string) =>
+    checkOwner(x, { at, owner: "late", ...(asked ? { userId: "late", asked } : {}) });
   // Nobody ever left x. `late` was moved onto it on the 5th.
   await plantEmailChange("late", "l@example.invalid", x, "stripe_pending", october(5));
   await assert.rejects(found("2026-10-03"), FORMER);
@@ -679,12 +701,41 @@ void test("a request made before someone was moved onto its address never erases
   await assert.rejects(found("2026-10-03"), FORMER);
   await found("2026-10-07");
   // `late` asked under l, before the move. Filed again under x, they are named.
-  await found("2026-10-03", "late");
+  await found("2026-10-03", "l@example.invalid");
+  // Someone else asked about x or e: naming `late` can't make it theirs.
+  await assert.rejects(found("2026-10-03", x), UNPROVEN);
+  await assert.rejects(found("2026-10-03", "e@example.invalid"), UNPROVEN);
+  // Asked about l once `late` had left it: not provably theirs either.
+  await assert.rejects(found("2026-10-07", "l@example.invalid"), UNPROVEN);
   // Someone else's move onto x, before `late` had it, isn't about `late`.
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'late'");
   await plantEmailChange("early", "e-0@example.invalid", x, "done", october(4));
   await found("2026-10-03");
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'early'");
+});
+
+void test("an account named on a request had the address asked about when it was made", async () => {
+  const asked = (address: string, requested = "2026-10-03") =>
+    checkOwner(mail("n"), { at: requested, owner: "named", userId: "named", asked: mail(address) });
+  // l -> m on the 4th, m -> n on the 6th.
+  await plantEmailChange("named", mail("m"), mail("n"), "done", october(6));
+  await plantEmailChange("named", mail("l"), mail("m"), "done", october(4));
+  await asked("l");
+  await asked("m", "2026-10-05");
+  // They left m after this request too, but only reached it after the request.
+  await assert.rejects(asked("m"), UNPROVEN);
+  await assert.rejects(asked("l", "2026-10-05"), UNPROVEN);
+  await assert.rejects(asked("n"), UNPROVEN);
+  // Another member's move off the address asked about proves nothing.
+  await plantEmailChange("another", mail("p"), mail("n"), "undone", october(3));
+  await assert.rejects(asked("p", "2026-10-02"), UNPROVEN);
+  await asked("l", "2026-10-02");
+  // Moved exactly when they asked reads as before it.
+  await assert.rejects(asked("l", "2026-10-04T00:00:00.000Z"), UNPROVEN);
+  // Two first moves at one moment: a person has to work out which it was.
+  await plantEmailChange("named", mail("l"), mail("z"), "done", october(4));
+  await assert.rejects(asked("l"), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('named', 'another')");
 });
 
 void test("an undo counts from when it happened, for both addresses", async () => {
@@ -694,7 +745,13 @@ void test("an undo counts from when it happened, for both addresses", async () =
   await plantEmailChange("back", typo, home, "moved_back", october(6));
   // Made while `back` wasn't there, so it could be anyone's.
   await assert.rejects(checkOwner(home, { at: "2026-10-04", owner: "back" }), FORMER);
-  await checkOwner(home, { at: "2026-10-04", owner: "back", userId: "back" });
+  // They had the other address then, so only a request about that one is theirs.
+  const own = { owner: "back", userId: "back" };
+  await assert.rejects(checkOwner(home, { ...own, at: "2026-10-04", asked: home }), UNPROVEN);
+  await checkOwner(home, { ...own, at: "2026-10-04", asked: typo });
+  // Before either move they had home, though that change was undone.
+  await checkOwner(home, { ...own, at: "2026-10-01", asked: home });
+  await assert.rejects(checkOwner(home, { ...own, at: "2026-10-01", asked: typo }), UNPROVEN);
   await checkOwner(home, { at: "2026-10-07", owner: "back" });
   // The other address was `back`'s until the 6th, and someone else has it now.
   const next = { owner: "next" };
@@ -707,12 +764,13 @@ void test("an undo counts from when it happened, for both addresses", async () =
 });
 
 void test("a request filed by account needs that account to have the address now", async () => {
-  await plantEmailChange("first", "x@example.invalid", "y@example.invalid", "done");
-  await plantEmailChange("first", "y@example.invalid", "x@example.invalid", "done");
+  const x = "x@example.invalid";
+  await plantEmailChange("first", x, "y@example.invalid", "done", october(2));
+  await plantEmailChange("first", "y@example.invalid", x, "done", october(3));
   // Back on an address it once left: only the account id can say who is meant.
   const early = "2026-10-01";
-  await assert.rejects(checkOwner("x@example.invalid", { at: early, owner: "first" }), FORMER);
-  await checkOwner("x@example.invalid", { at: early, owner: "first", userId: "first" });
+  await assert.rejects(checkOwner(x, { at: early, owner: "first" }), FORMER);
+  await checkOwner(x, { at: early, owner: "first", userId: "first", asked: x });
   // Out of date: someone else has the address, or the account is gone.
   const stale = { userId: "first" };
   await assert.rejects(checkOwner("y@example.invalid", { ...stale, owner: "second" }), MISMATCH);

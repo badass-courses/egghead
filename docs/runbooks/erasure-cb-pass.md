@@ -142,11 +142,15 @@ ORDER BY latest.createdAt;
 
 - **No row: stop.** No member has left this address, so there is nobody to name. Whoever has it now came after the request, or came back to it after an undo. Support must find out who asked, and file a fresh request with its own date if that person still wants it.
 - **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
-- **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and the account's `userId` added as the last field of the request.
+- **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and two fields added at the end, in this order: the account's `userId`, and `askedHmac`, the `hmac` of the original request.
 
 With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
 
-**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. It vouches for that account's own move onto the address, so the run can't tell the new owner from the member who asked. The run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
+**The run checks that the account had the address asked about.** The first change recorded for that account after `requestedAt` must have moved it off the `askedHmac` address. Otherwise it refuses with `NATIVE_REQUEST_ACCOUNT_UNPROVEN`: the account got there later, had already left, or never had it. **Don't change `askedHmac` or `requestedAt` to get past that.** Go back to Support. If the member still wants it, they make a fresh request from the address they have now, and it needs neither field.
+
+`userId` and `askedHmac` go together; one without the other refuses with `NATIVE_REQUEST_FILE_INVALID`.
+
+**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. The run also refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
 **A refiled request can refuse again.** If another member left the asking member's _new_ address after the original `requestedAt`, the run refuses for good, however often it is filed. Don't run the query again on the new address. Go back to Support for a fresh request from the member, and file that with its own date.
 
