@@ -155,6 +155,8 @@ export const planSchema = z.strictObject({
   format: z.literal(PLAN_FORMAT),
   id: z.uuid(),
   createdAt: z.iso.datetime(),
+  /** The whole request, so its case and reviewer are part of what is approved. */
+  requestSha256: hmac,
   undo: z.boolean(),
   userId: z.string(),
   fromHmac: hmac,
@@ -169,6 +171,7 @@ export const planSchema = z.strictObject({
   customers: z.array(customer),
 });
 export type ChangePlan = z.infer<typeof planSchema>;
+export const requestSha256 = (request: ChangeRequest) => bridgeHash(canonicalBridge(request));
 export const planText = (plan: ChangePlan) => `${canonicalBridge(plan)}\n`;
 
 export function parsePlanText(text: string, expected: string | undefined): ChangePlan {
@@ -187,7 +190,9 @@ export const receiptSchema = z
   // An undo trusts this plan to say what the member had, so it must be intact.
   .refine(
     ({ planSha256, request, plan }) =>
-      planSha256 === bridgeHash(planText(plan)) && !plan.undo && plan.userId === request.userId,
+      planSha256 === bridgeHash(planText(plan)) &&
+      !plan.undo &&
+      plan.requestSha256 === requestSha256(request),
   );
 export type ChangeReceipt = z.infer<typeof receiptSchema>;
 
@@ -254,7 +259,7 @@ function changedSince(receipt: ChangeReceipt, database: DatabaseFacts) {
 }
 
 export function draftPlan(
-  input: Pick<ChangePlan, "id" | "createdAt" | "target" | "live">,
+  input: Pick<ChangePlan, "id" | "createdAt" | "requestSha256" | "target" | "live">,
   move: Move,
   database: DatabaseFacts,
   stripe: StripeFacts,

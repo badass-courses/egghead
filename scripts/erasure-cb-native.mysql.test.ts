@@ -617,14 +617,24 @@ async function checkOwner(
     /** The address first asked about, when a request names its account. */
     asked?: string;
     tables?: Column[];
+    db?: Pick<Db, "execute">;
   } = {},
 ) {
   const hmac = await suppressionHmac(address, key);
   const askedHmac = input.asked ? await suppressionHmac(input.asked, key) : undefined;
+  const at = input.at ?? requestedAt;
   await refuseWrongAccount(
-    db,
+    input.db ?? db,
     input.tables ?? columns,
-    [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId, askedHmac }],
+    [
+      {
+        hmac,
+        // The request file refuses a named account with no time of day.
+        requestedAt: input.userId && !at.includes("T") ? `${at}T00:00:00.000Z` : at,
+        userId: input.userId,
+        askedHmac,
+      },
+    ],
     new Map([input.owner ?? []].flat().map((id) => [id, { hmac }])),
   );
 }
@@ -724,8 +734,14 @@ void test("a request made before someone was moved onto its address never erases
 });
 
 void test("an account named on a request had the address asked about when it was made", async () => {
-  const asked = (address: string, requested = "2026-10-03") =>
-    checkOwner(mail("n"), { at: requested, owner: "named", userId: "named", asked: mail(address) });
+  const asked = (address: string, requested = "2026-10-03", through: object = db) =>
+    checkOwner(mail("n"), {
+      at: requested,
+      owner: "named",
+      userId: "named",
+      asked: mail(address),
+      db: Object.assign(Object.create(db), through),
+    });
   // l -> m on the 4th, m -> n on the 6th.
   await plantEmailChange("named", mail("m"), mail("n"), "done", october(6));
   await plantEmailChange("named", mail("l"), mail("m"), "done", october(4));
@@ -745,8 +761,8 @@ void test("an account named on a request had the address asked about when it was
       db,
       columns,
       [
-        { hmac: n, requestedAt: "2026-10-02", userId: "named", askedHmac },
-        { hmac: q, requestedAt: "2026-10-02", userId: "another", askedHmac: p },
+        { hmac: n, requestedAt: "2026-10-02T00:00:00.000Z", userId: "named", askedHmac },
+        { hmac: q, requestedAt: "2026-10-02T00:00:00.000Z", userId: "another", askedHmac: p },
       ],
       new Map([
         ["named", { hmac: n }],
@@ -757,6 +773,20 @@ void test("an account named on a request had the address asked about when it was
   await file(l);
   // Moved exactly when they asked: nothing says which came first.
   await assert.rejects(asked("l", "2026-10-04T00:00:00.000Z"), UNPROVEN);
+  // An unreadable date on their own move proves nothing either.
+  const unreadable = {
+    execute: async (sql: string, values: string[]) => {
+      const [rows] = await db.query(sql, values);
+      return [
+        z
+          .array(z.record(z.string(), z.unknown()))
+          .parse(rows)
+          .map((row) => Object.assign(row, { movedAt: "0000-00-00 00:00:00.000" })),
+      ];
+    },
+  };
+  await asked("l");
+  await assert.rejects(asked("l", "2026-10-03", unreadable), UNPROVEN);
   // Two first moves at one moment: a person has to work out which it was.
   await plantEmailChange("named", mail("l"), mail("z"), "done", october(4));
   await assert.rejects(asked("l"), UNPROVEN);
@@ -777,13 +807,51 @@ void test("a named account never answers for someone else who had the address si
   await uma("2026-10-02T00:00:00.001Z");
   await uma("2026-10-03");
   // Someone else had it for a while since then, even if that was undone.
-  await sequence(["done", "undone"], async (state) => {
-    await plantEmailChange("pat", mail("p"), a, state, october(5));
-    await assert.rejects(uma("2026-10-03"), UNPROVEN);
-    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pat'");
-  });
+  await plantEmailChange("pat", mail("p"), a, "done", october(5));
+  await assert.rejects(uma("2026-10-03"), UNPROVEN);
+  await db.execute("UPDATE egghead_MemberEmailChange SET state = 'undone' WHERE userId = 'pat'");
+  // Undone, but nothing says when: that is a broken record, whatever its date.
+  await assert.rejects(uma("2026-10-03"), FORMER);
+  await db.execute(
+    "UPDATE egghead_MemberEmailChange SET createdAt = '2026-10-01' WHERE userId = 'pat'",
+  );
+  await assert.rejects(uma("2026-10-03"), FORMER);
+  await plantEmailChange("pat", a, mail("p"), "moved_back", october(5));
+  await assert.rejects(uma("2026-10-03"), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pat'");
   await uma("2026-10-03");
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('olga', 'uma')");
+});
+
+const namedFile = (requested: string, named: boolean) =>
+  `${JSON.stringify({
+    version: 1,
+    approval: "desk-review-fixture",
+    requests: [
+      {
+        hmac: "b".repeat(64),
+        requestedAt: requested,
+        reviewer: "desk",
+        supportReference: "case-1",
+        ...(named ? { userId: "uma", askedHmac: "a".repeat(64) } : {}),
+      },
+    ],
+  })}\n`;
+void test("a request that names its account needs the time of day, or it can name the wrong person", async () => {
+  // Uma is moved off a at 10:00. Its next owner signs up there and asks at 15:00.
+  const [a, b] = [mail("a"), mail("b")];
+  await plantEmailChange("uma", a, b, "done", "2026-10-03 10:00:00.000");
+  const uma = (at: string) => checkOwner(b, { at, owner: "uma", userId: "uma", asked: a });
+  await assert.rejects(uma("2026-10-03T15:00:00.000Z"), UNPROVEN);
+  // Filed as the day alone, it would mean midnight, and Uma would be erased.
+  await uma("2026-10-03T00:00:00.000Z");
+  assert.throws(() => parseNativeRequests(namedFile("2026-10-03", true)), {
+    code: "NATIVE_REQUEST_TIME_REQUIRED",
+  });
+  assert.equal(parseNativeRequests(namedFile("2026-10-03T15:00:00Z", true)).requests.length, 1);
+  // By address alone, an earlier time only makes it refuse more.
+  assert.equal(parseNativeRequests(namedFile("2026-10-03", false)).requests.length, 1);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'uma'");
 });
 
 void test("two members who swapped addresses are never taken for each other", async () => {
@@ -1324,4 +1392,13 @@ void test("a valid preflight from one branch never authorizes a write confirmed 
     JSON.stringify({ source: sourceFingerprint(shared, key, "dev"), branch: "main" }),
   );
   assert.throws(() => write(relabelled, "main"), /NATIVE_PREFLIGHT_SOURCE_MISMATCH/);
+});
+
+void test("an account made after the request is never erased for it", async () => {
+  await seedBuyer({ id: "newer" });
+  assert.equal(find(await capture(), "newer").group, "delete");
+  await db.execute(
+    "UPDATE egghead_User SET createdAt = '2026-12-01 09:00:00.001' WHERE id = 'newer'",
+  );
+  assert.equal(find(await capture(), "newer").group, "returned");
 });

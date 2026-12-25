@@ -6333,7 +6333,23 @@ void test("CLI native request: an address a member has left stops the run by nam
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
     // Naming the target doesn't make it theirs: they never had the address asked
     // about until later. An account alone, or an address alone, isn't a request.
-    await refuses({ userId: "target", askedHmac: f.hmac }, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    const others = { userId: "target", askedHmac: f.hmac };
+    await refuses(others, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    // The preflight says so too, before anything suppresses the address.
+    const suppressedAs = (to: string, from: string) =>
+      f.db.execute("UPDATE egghead_ErasureSuppression SET hmac = ? WHERE hmac = ?", [to, from]);
+    await suppressedAs(sha("not yet"), f.hmac);
+    await file(others);
+    const preflight = path.join(f.dir, "preflight.json");
+    await assert.rejects(
+      runCli([...f.args, "--native-preflight", "--out", preflight], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      { code: "NATIVE_REQUEST_ACCOUNT_UNPROVEN" },
+    );
+    await assert.rejects(readFile(preflight), { code: "ENOENT" });
+    await suppressedAs(f.hmac, sha("not yet"));
     await refuses({ userId: "target" }, "NATIVE_REQUEST_FILE_INVALID");
     await refuses({ askedHmac: former }, "NATIVE_REQUEST_FILE_INVALID");
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);

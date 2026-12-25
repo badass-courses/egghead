@@ -38,6 +38,7 @@ import {
   refuseChange,
   requestedAddresses,
   requestSchema,
+  requestSha256,
   type ChangePlan,
   type ChangeReceipt,
   type ChangeRequest,
@@ -93,20 +94,26 @@ export async function planChange(
   await db.query("SET TRANSACTION READ ONLY");
   await db.beginTransaction();
   let database: DatabaseFacts;
-  let customers: StripeFacts;
   try {
     database = await readDatabase(db, id, move);
-    customers = await readStripe(stripe, db, move, { mapped: database.mappedCustomers, live });
   } finally {
     await db.rollback();
   }
+  // Outside the transaction: Stripe can be slow, and a long one gets killed.
+  const customers = await readStripe(stripe, db, move, { mapped: database.mappedCustomers, live });
   return {
     move,
     database,
     customers,
     refusals: judgeMove(move, database, customers, input.receipt),
     plan: draftPlan(
-      { id, createdAt: new Date(Date.now()).toISOString(), target, live },
+      {
+        id,
+        createdAt: new Date(Date.now()).toISOString(),
+        requestSha256: requestSha256(input.request),
+        target,
+        live,
+      },
       move,
       database,
       customers,
@@ -134,8 +141,13 @@ async function moveAccount(
       refuseChange("TRY_AGAIN");
     const refusals = judgeMove(move, database, customers, receipt);
     if (refusals.length) refuseChange(...refusals);
-    const { id, createdAt } = plan;
-    const now = draftPlan({ id, createdAt, target, live }, move, database, customers);
+    const { id, createdAt, requestSha256: approved } = plan;
+    const now = draftPlan(
+      { id, createdAt, requestSha256: approved, target, live },
+      move,
+      database,
+      customers,
+    );
     if (planText(now) !== planText(plan)) refuseChange("PLAN_MISMATCH");
     // Unverified until the member signs in through the new address.
     await db.query("UPDATE egghead_User SET email = ?, emailVerified = NULL WHERE id = ?", [
@@ -197,6 +209,9 @@ async function moveCustomers(
       await stripe.customers.update(id, { email: move.to });
       const after = await stripe.customers.retrieve(id);
       if (after.deleted || customerAt(after.email, move) !== "to") refuseChange("STRIPE_FAILED");
+      // Another run finished and was undone while this write was on its way, so
+      // Stripe now has the wrong address. Say so: a person has to put it right.
+      if ((await readRecord(db, plan.id, move)) !== pending) refuseChange("CHANGED_SINCE");
       return true;
     },
   );
@@ -221,6 +236,7 @@ export async function applyChange(
     plan.undo !== undo ||
     plan.target !== deps.target ||
     plan.live !== deps.live ||
+    plan.requestSha256 !== requestSha256(input.request) ||
     plan.userId !== move.userId ||
     plan.fromHmac !== move.fromHmac ||
     plan.toHmac !== move.toHmac ||
@@ -252,6 +268,8 @@ export async function applyChange(
   // Nothing else may have moved the account since the first step.
   const standing = await readDatabase(db, plan.id, move);
   if (standing.user?.email !== "to" || standing.record !== pending) refuseChange("CHANGED_SINCE");
+  // An erasure that has begun: the pass deletes the account, so write no more.
+  if (standing.suppressed) refuseChange("ADDRESS_SUPPRESSED");
   let changed: boolean[];
   try {
     changed = await moveCustomers(deps, plan, move, pending);

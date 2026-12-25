@@ -18,6 +18,7 @@ import {
 } from "@egghead/core/membership-offer";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
+import { bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { normalizeEmail } from "../apps/web/src/access/rails-access-delta";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
@@ -42,6 +43,8 @@ import {
 } from "./member-email-change";
 import {
   EmailChangeRefused,
+  planText,
+  receiptSchema,
   requestedAddresses,
   type RefusalCode,
 } from "./member-email-change-model";
@@ -171,7 +174,8 @@ function fakeStripe() {
         throw outage();
       }
       const found = customers.get(id);
-      return found ? structuredClone(found) : { id, deleted: true };
+      // Stripe keeps nothing else about a deleted customer.
+      return found && !found.deleted ? structuredClone(found) : { id, deleted: true };
     },
     list: async ({ email }: { email: string }) =>
       page([...customers.values()].filter((row) => !row.deleted && row.email === email)),
@@ -903,7 +907,8 @@ void test("every other refusal, each on its own, and nothing is written", async 
     });
     assert.deepEqual(run.dry.refusals, [entry.code], `case ${n}`);
     assert.equal(run.dry.planSha256, null);
-    await assert.rejects(readFile(run.plan), "a refused dry run saves no plan");
+    // A refused dry run saves no plan.
+    await assert.rejects(readFile(run.plan), { code: "ENOENT" });
     assert.deepEqual(await account(who), before);
     assert.deepEqual(fake.state.updates, []);
   });
@@ -965,7 +970,7 @@ void test("anything that changes between the dry run and the apply refuses, and 
   assert.deepEqual(await account(buyer), untouched(buyer));
   assert.deepEqual(fake.state.updates, []);
 
-  // Every guard is judged again under the lock, not only at the dry run.
+  // Every guard is judged again by the apply, not only by the dry run.
   const late: [RefusalCode, (who: Member) => Promise<unknown>][] = [
     ["CHECKOUT_IN_PROGRESS", (who) => intentFor(who, who.oldEmail, "session_open")],
     ["NEW_ADDRESS_RESERVED", (who) => intentFor(who, who.newEmail, "started")],
@@ -1052,6 +1057,12 @@ void test("a stop before, during or after Stripe's write finishes on the next ru
   });
 });
 
+/** Everything is written, and then the commit fails. */
+const uncommitted: Hook = (connection) => {
+  Object.assign(connection, {
+    commit: () => Promise.reject(new Error("synthetic commit failure")),
+  });
+};
 void test("a failure inside the database step leaves all of it as it was", async () => {
   const fake = fakeStripe();
   const who = await member();
@@ -1071,10 +1082,13 @@ void test("a failure inside the database step leaves all of it as it was", async
   // The receipt was already saved, and the same command goes on from there.
   assert.equal((await run.apply()).state, "done");
 
-  // An undo is whole too: its two records and the account go together.
+  // An undo is whole too: its two records and the account go together, even
+  // when every one of them was written and only the last step fails.
   await signIn(who.userId, 2);
   const undo = await change(fake, who, { undo: run.receipt });
   await assert.rejects(undo.apply(0, failing), /synthetic write failure/);
+  assert.deepEqual(await account(who), { ...moved(who), sessions: 1 });
+  await assert.rejects(undo.apply(0, script(fake, uncommitted)), /synthetic commit failure/);
   assert.deepEqual(await account(who), { ...moved(who), sessions: 1 });
   const back = "SELECT 1 FROM egghead_MemberEmailChange WHERE userId = ? AND state = 'moved_back'";
   assert.deepEqual(await readRows(back, [who.userId]), []);
@@ -1258,7 +1272,64 @@ void test("a resume writes only to a customer that is still this member's", asyn
   fake.state.failure = null;
   Object.assign(fake.customers.get(deleted) ?? {}, { deleted: true });
   assert.equal((await stopped.apply())["customersChanged"], 0);
+  // Only the first member's customer was ever written.
+  assert.deepEqual(fake.state.updates, [id]);
   assert.deepEqual(await account(gone), moved(gone));
+});
+
+void test("a stopped change never goes on for someone erased since", async () => {
+  const fake = fakeStripe();
+  const stopped = async () => {
+    const who = await member();
+    await pays(fake, who);
+    const run = await change(fake, who);
+    fake.state.failure = "before";
+    await refuses(run.apply(), "STRIPE_FAILED");
+    fake.state.failure = null;
+    return { who, run };
+  };
+  const suppressed = await stopped();
+  await suppress(suppressed.who.newEmail);
+  await refuses(suppressed.run.apply(), "ADDRESS_SUPPRESSED");
+  assert.equal((await account(suppressed.who)).state, "stripe_pending");
+  const { who, run } = await stopped();
+  await db.query("UPDATE egghead_User SET id = 'erased-member' WHERE id = ?", [who.userId]);
+  await refuses(run.apply(), "CHANGED_SINCE");
+  assert.deepEqual(fake.state.updates, []);
+});
+
+void test("a write that lands after an undo is reported, never taken for done", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const id = await pays(fake, who);
+  const run = await change(fake, who);
+  fake.state.failure = "before";
+  await refuses(run.apply(), "STRIPE_FAILED");
+  fake.state.failure = null;
+  const paused = gate<void>();
+  const resume = gate<void>();
+  const update = fake.stripe.customers.update.bind(fake.stripe.customers);
+  let first = true;
+  Object.assign(fake.stripe.customers, {
+    update: async (customer: string, input: { email: string }) => {
+      if (first) {
+        first = false;
+        paused.resolve();
+        await resume.wait();
+      }
+      return update(customer, input);
+    },
+  });
+  // Every check has passed and its write is on the way.
+  const slow = run.apply();
+  await paused.wait();
+  assert.equal((await run.apply()).state, "done");
+  assert.equal((await (await change(fake, who, { undo: run.receipt })).apply()).state, "undone");
+  resume.resolve();
+  await refuses(slow, "CHANGED_SINCE");
+  // Nothing can take that write back, so the runbook allows one run at a time.
+  assert.equal(fake.customers.get(id)?.email, who.newEmail);
+  assert.equal((await account(who)).state, "undone");
 });
 
 void test("a slow run can't put the new address back after an undo", async () => {
@@ -1303,7 +1374,8 @@ void test("a plan is good for a day, but a change it started can always finish",
   let clock = later(DAY + 1000);
   await refuses(run.apply(), "PLAN_EXPIRED");
   assert.deepEqual(await account(who), untouched(who));
-  await assert.rejects(readFile(run.receipt), "nothing started, so no receipt");
+  // Nothing started, so there is no receipt.
+  await assert.rejects(readFile(run.receipt), { code: "ENOENT" });
   clock.restore();
   clock = later(DAY - 60_000);
   fake.state.failure = "before";
@@ -1397,6 +1469,17 @@ void test("an undo waits for its change to finish, and can stop at Stripe itself
   // The first change's receipt can't undo the second.
   const never = await change(fake, who, { undo: run.receipt });
   assert.deepEqual(never.dry.refusals, ["CHANGE_ALREADY_UNDONE"]);
+  // Nor can it once both stand: the member has moved on from its address.
+  const third = `third-${who.userId}@example.invalid`;
+  const onward = await change(fake, who, {
+    request: await requestFile(who, { oldEmail: who.newEmail, newEmail: third }),
+  });
+  await onward.apply();
+  const passed = await change(fake, who, { undo: next.receipt });
+  assert.ok(passed.dry.refusals?.includes("ACCOUNT_EMAIL_MISMATCH"));
+  assert.equal(passed.dry.planSha256, null);
+  // Newest first: then the one before it can be undone too.
+  await (await change(fake, who, { undo: onward.receipt })).apply();
   const stopped = await change(fake, who, { undo: next.receipt });
   fake.state.failure = "before";
   await refuses(stopped.apply(), "STRIPE_FAILED");
@@ -1404,9 +1487,9 @@ void test("an undo waits for its change to finish, and can stop at Stripe itself
   fake.state.failure = null;
   assert.equal((await stopped.apply())["resumed"], true);
   assert.equal(fake.customers.get(id)?.email, who.oldEmail);
-  // Two undos, one of them finished on a second run: two moves back.
+  // Three undos, one of them finished on a second run: three moves back.
   const back = "SELECT 1 FROM egghead_MemberEmailChange WHERE userId = ? AND state = 'moved_back'";
-  assert.equal((await readRows(back, [who.userId])).length, 2);
+  assert.equal((await readRows(back, [who.userId])).length, 3);
 });
 
 void test("undo refuses once something else changed", async () => {
@@ -1490,7 +1573,41 @@ void test("the table holds hashes only, and the files are private", async () => 
   await writeFile(next.receipt, "{}\n", { mode: 0o600 });
   await refuses(next.apply(1), "INPUT_INVALID");
   assert.equal(await readFile(next.receipt, "utf8"), "{}\n");
+  // Nor is a sound one, from a change that still stands.
+  const other = await member();
+  const standing = await change(fake, other);
+  await standing.apply();
+  const sound = await readFile(standing.receipt, "utf8");
+  await refuses(
+    runMemberEmailChange(swapped(next.argv(1), "--receipt", standing.receipt), script(fake)),
+    "INPUT_INVALID",
+  );
+  assert.equal(await readFile(standing.receipt, "utf8"), sound);
   assert.equal((await account(who)).email, who.oldEmail);
+});
+
+void test("the case and the reviewer are part of what was approved", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const run = await change(fake, who);
+  await mapInOrder(
+    [{ supportReference: "case-2" }, { reviewer: "Someone Else" }],
+    async (overrides) =>
+      refuses(
+        runMemberEmailChange(
+          swapped(run.argv(), "--request", await requestFile(who, overrides)),
+          script(fake),
+        ),
+        "PLAN_MISMATCH",
+      ),
+  );
+  assert.deepEqual(await account(who), untouched(who));
+  // Written another way, the same request is the same approval.
+  const spaced = join(await dir(), "request.json");
+  const request = JSON.parse(await readFile(run.argv()[1] ?? "", "utf8"));
+  await writeFile(spaced, JSON.stringify(request, null, 2), { mode: 0o600 });
+  const same = await runMemberEmailChange(swapped(run.argv(), "--request", spaced), script(fake));
+  assert.equal("state" in same && same.state, "done");
 });
 
 void test("an edited receipt can't undo anything", async () => {
@@ -1499,20 +1616,35 @@ void test("an edited receipt can't undo anything", async () => {
   const run = await change(fake, who);
   await run.apply();
   const text = await readFile(run.receipt, "utf8");
+  const copy = async (receipt: string) => {
+    const path = join(await dir(), "receipt.json");
+    await writeFile(path, receipt, { mode: 0o600 });
+    return path;
+  };
   await mapInOrder(
     [
       ['"accounts":[]', `"accounts":[{"provider":"github","ref":"${"a".repeat(64)}"}]`],
       ['"mappedCustomers":[]', '"mappedCustomers":["cus_x"]'],
+      ['"supportReference":"case-1"', '"supportReference":"case-2"'],
     ] as const,
     async ([from, to]) => {
       assert.ok(text.includes(from));
-      const undo = join(await dir(), "receipt.json");
-      await writeFile(undo, text.replace(from, to), { mode: 0o600 });
-      await refuses(change(fake, who, { undo }), "INPUT_INVALID");
+      await refuses(
+        change(fake, who, { undo: await copy(text.replace(from, to)) }),
+        "INPUT_INVALID",
+      );
     },
   );
   assert.deepEqual(await account(who), moved(who));
-  assert.deepEqual((await change(fake, who, { undo: run.receipt })).dry.refusals, []);
+  // Those values are well formed: with the hash redone, the file reads. What the
+  // receipt says the member had is then no longer what they have.
+  const parsed = receiptSchema.parse(JSON.parse(text));
+  const plan = { ...parsed.plan, mappedCustomers: ["cus_x"] };
+  const redone = { ...parsed, plan, planSha256: bridgeHash(planText(plan)) };
+  const forged = await change(fake, who, { undo: await copy(JSON.stringify(redone)) });
+  assert.deepEqual(forged.dry.refusals, ["CHANGED_SINCE"]);
+  // An unedited copy works.
+  assert.deepEqual((await change(fake, who, { undo: await copy(text) })).dry.refusals, []);
 });
 
 const refused = (...codes: string[]) =>

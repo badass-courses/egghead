@@ -101,7 +101,13 @@ export function decodeNativeRequestBytes(bytes: Uint8Array): string {
   }
 }
 
-/** Strict and canonical: duplicate keys, reordering or reformatting all refuse. */
+/** Strict and canonical: duplicate keys, reordering or reformatting all refuse.
+ *
+ * A request that names its account needs the time of day. Its proof is which
+ * move came first after the request, and a bare date means midnight: a member
+ * moved off an address that morning would look like they asked about it, when
+ * the person who took the address next asked that afternoon.
+ */
 export function parseNativeRequests(bytes: string): NativeRequestFile {
   let file: NativeRequestFile;
   try {
@@ -114,6 +120,8 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   // An account and the address it is claimed from only mean something together.
   if (file.requests.some(({ userId, askedHmac }) => (userId === undefined) !== !askedHmac))
     refuse("NATIVE_REQUEST_FILE_INVALID");
+  if (file.requests.some((request) => request.userId && !request.requestedAt.includes("T")))
+    refuse("NATIVE_REQUEST_TIME_REQUIRED");
   if (canonicalNativeRequests(file) !== bytes) refuse("NATIVE_REQUEST_FILE_NONCANONICAL");
   return file;
 }
@@ -347,8 +355,9 @@ const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
  * - anyone was moved onto it after the request was made: whoever has it now
  *   got it then or later, so they can't be who asked. The one moved need not
  *   have it still, because emails also change in ways nobody records;
- * - an undone change to or from it has no `moved_back` row: the record is
- *   incomplete, and nothing says when the member came back.
+ * - an undone change to or from it, or to or from the address first asked
+ *   about, has no `moved_back` row: the record is incomplete, and nothing says
+ *   when the member came back.
  * A change at the moment of the request counts as after it. A request made
  * after those changes is the new owner's, and carries on. The desk
  * reviews a refusal and files again under the member's current address with
@@ -394,8 +403,10 @@ export async function refuseWrongAccount(
   );
   const moves = recordedMoves.parse(raw);
   const undone = moves.filter((move) => UNDONE.has(move.state));
-  const unclear = requests.some(({ hmac, requestedAt, userId }) => {
-    if (undone.some((move) => touches(move, hmac) && !cameBack(move, moves))) return true;
+  const incomplete = undone.filter((move) => !cameBack(move, moves));
+  const unclear = requests.some(({ hmac, requestedAt, userId, askedHmac }) => {
+    if (incomplete.some((move) => touches(move, hmac) || touches(move, askedHmac ?? hmac)))
+      return true;
     const nobody = holders(hmac).length === 0;
     return moves.some((move) => {
       // An undone change says nothing by itself: its `moved_back` row has the time.
