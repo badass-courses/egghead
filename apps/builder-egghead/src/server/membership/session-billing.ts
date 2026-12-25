@@ -95,8 +95,9 @@ function payable(flow: Flow, billing: SessionBilling | null): never {
  * on the first read. Stripe doesn't promise that, so a session just closed that
  * is only part way there is read again: up to three more times, 500 ms apart,
  * and no new read once 2 s have passed since the first. Each re-read may take
- * at most 3 s. That is 1.5 s of pauses plus up to 6 Stripe calls, and no more
- * than about 2 s + 3 s past the first unsettled read. Web gives the whole
+ * at most 3 s. That is 1.5 s of pauses plus up to 6 Stripe calls, and at most
+ * about 5.5 s past the first unsettled read: a re-read that starts just before
+ * 2 s, its 3 s, then one more pause before the cap refuses. Web gives the whole
  * builder call 15 s, and the membership route allows 30 (`maxDuration`).
  */
 export const SETTLE_READS = 4
