@@ -140,14 +140,27 @@ used, and that a live Stripe key only ever meets the production database.
 
 6. Keep the whole folder. `receipt.json` is the only way to undo.
 
-## When the new address came from a deleted spare
+## When the new address belongs to a spare account
 
 A member sometimes has a second account, and Support deletes it so the member can use its
 address. **Deleting it blocks the address.** The member then can't sign in on the new site
 with it, or gets no access there, even though the account they pay with is fine.
 
-Changing the spare to another address blocks nothing. Do that instead of deleting it
-when you can.
+**Park the spare instead of deleting it.** Parking means changing its address in Rails to
+one nobody uses, which blocks nothing.
+
+1. **Pick an address that can't receive mail.** It must not look like
+   `user_<id>_<8 hex characters>@example.com`. Rails writes that when it deletes someone,
+   so the account would count as erased.
+2. **Change the spare's address first.** Rails passes the new address on to Stripe and to
+   the contact record.
+3. **Check every contact of the spare.** Rails can't give two contacts the same address, so
+   a second one can keep the freed address without an error. None may still have it.
+4. **Only then unsubscribe the spare.** Rails stores an unsubscribe by address, for the
+   account and for each of its contacts. Any other order can unsubscribe the account the
+   member keeps.
+5. **Never tell the member that a parked account was deleted.** Say that it still exists,
+   that it isn't used, and that we'll delete it if they ask.
 
 If the spare is already deleted, unblocking the address is part of the same job. Don't
 close the case before it's done:
