@@ -3,9 +3,9 @@ import { Suspense, use } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { PostPlayer } from '@/app/(content)/posts/_components/post-player'
-import { reprocessTranscript } from '@/app/(content)/posts/[slug]/edit/actions'
+import { VideoIsStuck } from '@/components/content/video-is-stuck'
 import { NewLessonVideoForm } from '@/components/resources-crud/new-lesson-video-form'
-import { useTranscript } from '@/hooks/use-transcript'
+import { useEditorVideo } from '@/hooks/use-editor-video'
 import {
 	Post,
 	POST_TYPES_WITH_VIDEO,
@@ -20,9 +20,8 @@ import {
 } from '@/lib/posts-query'
 import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
-import { api } from '@/trpc/react'
+import { TranscriptIsSlow } from '@/transcript-editor/transcript-dialog'
 import { getOGImageUrlForResourceAPI } from '@/utils/get-og-image-url-for-resource'
-import { videoRefetchInterval } from '@/utils/video-refetch-interval'
 import { RefreshCcw } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
 import ReactMarkdown from 'react-markdown'
@@ -81,24 +80,15 @@ export const PostMetadataFormFields: React.FC<{
 		string | null | undefined
 	>(initialVideoResourceId)
 
-	const { data: videoResource } = api.videoResources.get.useQuery(
-		{ videoResourceId },
-		{
-			refetchInterval: ({ state }) =>
-				videoRefetchInterval(videoResourceId, state.data),
-		},
-	)
+	const { videoResource, waitingFor, slow, failed, reprocess } =
+		useEditorVideo(videoResourceId)
+	const transcriptPending = waitingFor === 'transcript' && !slow
 
 	const [videoUploadStatus, setVideoUploadStatus] = React.useState<
 		'loading' | 'finalizing upload'
 	>('loading')
 
 	const [replacingVideo, setReplacingVideo] = React.useState(false)
-
-	const [transcript] = useTranscript({
-		videoResourceId,
-		initialTranscript: videoResource?.transcript,
-	})
 
 	const primaryTagImageUrl = post.tags?.find(
 		(tagRow) => tagRow.tagId === post.fields.primaryTagId,
@@ -126,9 +116,6 @@ export const PostMetadataFormFields: React.FC<{
 											setVideoUploadStatus('finalizing upload')
 											setVideoResourceId(videoResourceId)
 										}}
-										onVideoResourceCreated={(videoResourceId) =>
-											setVideoResourceId(videoResourceId)
-										}
 									/>
 									<Button
 										variant="ghost"
@@ -151,13 +138,15 @@ export const PostMetadataFormFields: React.FC<{
 												Replace Video
 											</Button>
 										</div>
-									) : videoResource ? (
-										<div className="bg-muted flex aspect-video h-full w-full items-center justify-center p-5">
-											video is {videoResource.state}
-										</div>
 									) : (
-										<div className="bg-muted flex aspect-video h-full w-full items-center justify-center p-5">
-											video is {videoUploadStatus}
+										<div className="bg-muted flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5">
+											video is {videoResource?.state ?? videoUploadStatus}
+											{(failed || (waitingFor === 'video' && slow)) && (
+												<VideoIsStuck
+													state={videoResource?.state}
+													onReplace={() => setReplacingVideo(true)}
+												/>
+											)}
 										</div>
 									)}
 								</>
@@ -169,9 +158,6 @@ export const PostMetadataFormFields: React.FC<{
 									setVideoUploadStatus('finalizing upload')
 									setVideoResourceId(videoResourceId)
 								}}
-								onVideoResourceCreated={(videoResourceId) =>
-									setVideoResourceId(videoResourceId)
-								}
 							/>
 						)}
 					</Suspense>
@@ -374,10 +360,8 @@ export const PostMetadataFormFields: React.FC<{
 											variant="ghost"
 											size="icon"
 											type="button"
-											onClick={async (event) => {
-												event.preventDefault()
-												await reprocessTranscript({ videoResourceId })
-											}}
+											onClick={reprocess}
+											disabled={transcriptPending || failed}
 											title="Reprocess"
 										>
 											<RefreshCcw className="w-3" />
@@ -390,8 +374,13 @@ export const PostMetadataFormFields: React.FC<{
 							</TooltipProvider>
 						)}
 					</div>
+					{waitingFor === 'transcript' && slow && (
+						<TranscriptIsSlow transcript={videoResource.transcript} />
+					)}
 					<ReactMarkdown className="prose prose-sm dark:prose-invert before:from-background before:bg-linear-to-t relative mt-3 h-48 max-w-none overflow-hidden before:absolute before:bottom-0 before:left-0 before:z-10 before:h-24 before:w-full before:to-transparent before:content-[''] md:h-auto md:before:h-0">
-						{transcript ? transcript : 'Transcript Processing'}
+						{waitingFor && !slow
+							? 'Transcript Processing'
+							: videoResource.transcript || 'No transcript'}
 					</ReactMarkdown>
 				</div>
 			)}

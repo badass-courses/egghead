@@ -174,9 +174,17 @@ export function EditEventForm({
 	videoResource: VideoResource | null
 }) {
 	const router = useRouter()
+	// Kept here because every refresh builds EventForm again from nothing.
+	const uploadedVideoId = React.useRef<string | null>(null)
 
 	const EventForm = withResourceForm(
-		(props) => <EventFormFields {...props} videoResource={videoResource} />,
+		(props) => (
+			<EventFormFields
+				{...props}
+				videoResource={videoResource}
+				uploadedVideoId={uploadedVideoId}
+			/>
+		),
 		{
 			...eventFormConfig,
 			onSave: async (resource, hasNewSlug) => {
@@ -230,8 +238,10 @@ const EventFormFields = ({
 	form,
 	resource,
 	videoResource,
+	uploadedVideoId,
 }: ResourceFormProps<Event, typeof EventSchema> & {
 	videoResource: VideoResource | null
+	uploadedVideoId: React.RefObject<string | null>
 }) => {
 	const { theme, forcedTheme } = useTheme()
 
@@ -247,6 +257,7 @@ const EventFormFields = ({
 				form={form}
 				event={resource}
 				videoResource={videoResource}
+				uploadedVideoId={uploadedVideoId}
 				initialVideoResourceId={
 					form.getValues('fields.videoResourceId' as any) || null
 				}
