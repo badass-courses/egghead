@@ -549,6 +549,20 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
     "REFUND_INCOMPLETE",
   ],
   [
+    "a paid invoice whose plan isn't listed, however old",
+    (held) => {
+      held.state.invoices.push({
+        ...held.invoice,
+        id: "in_loose",
+        created: held.invoice.created - 90 * 86_400,
+        subscription: "sub_unseen",
+        charge: "ch_loose",
+      });
+      held.state.charges.push({ ...held.charge, id: "ch_loose" });
+    },
+    "REFUND_INCOMPLETE",
+  ],
+  [
     "a second customer at the address with a running plan",
     (held) => {
       held.state.customers.push({ id: "cus_second", email: held.email });
