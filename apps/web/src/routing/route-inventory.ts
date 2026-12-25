@@ -218,6 +218,60 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     ),
     note: "Single topic and single instructor only; -and- lists are not split.",
   },
+  {
+    legacy: "/instructors/hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/instructors/hiro-nishimura",
+    disposition: redirect("former-instructor-hiroko-nishimura", "/q?instructor=hiroko-nishimura"),
+  },
+  {
+    legacy: "/q/resources-by-hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/resources-by-hiro-nishimura",
+    disposition: redirect(
+      "former-instructor-resources-hiroko-nishimura",
+      "/q?instructor=hiroko-nishimura",
+    ),
+  },
+  {
+    legacy: "/q/react-resources-by-hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/react-resources-by-hiro-nishimura",
+    disposition: redirect(
+      "former-instructor-topic-hiroko-nishimura",
+      "/q?q=react&instructor=hiroko-nishimura",
+    ),
+  },
+  {
+    legacy: "/instructors/matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/instructors/matias-francisco-hernandez-arellano",
+    disposition: redirect("former-instructor-matias-hernandez", "/q?instructor=matias-hernandez"),
+  },
+  {
+    legacy: "/q/resources-by-matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/resources-by-matias-francisco-hernandez-arellano",
+    disposition: redirect(
+      "former-instructor-resources-matias-hernandez",
+      "/q?instructor=matias-hernandez",
+    ),
+  },
+  {
+    legacy: "/q/react-resources-by-matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/react-resources-by-matias-francisco-hernandez-arellano",
+    disposition: redirect(
+      "former-instructor-topic-matias-hernandez",
+      "/q?q=react&instructor=matias-hernandez",
+    ),
+  },
 
   // Public content.
   app("/", "page.tsx", "/", served("/")),
@@ -1085,6 +1139,69 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "legacyRoutes",
     "/enhanced_transcripts/123",
     retire("rails-enhanced-transcripts"),
+  ),
+  nextRedirect(
+    "/articles/new-to-angularjs-start-learning-here",
+    "contentIndexRoutes",
+    "/articles/new-to-angularjs-start-learning-here",
+    redirect("old-article-new-to-angularjs", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/recording-a-great-coding-screencast",
+    "contentIndexRoutes",
+    "/articles/recording-a-great-coding-screencast",
+    redirect("old-article-coding-screencast", "/q?q=screencast"),
+  ),
+  nextRedirect(
+    "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    "contentIndexRoutes",
+    "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    redirect("old-article-angularjs-directive", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/gentle-introduction-to-the-react-flux-architecture",
+    "contentIndexRoutes",
+    "/articles/gentle-introduction-to-the-react-flux-architecture",
+    redirect("old-article-react-flux", "/q/flux"),
+  ),
+  nextRedirect(
+    "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    "contentIndexRoutes",
+    "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    redirect("old-article-angularjs-cheat-sheets", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/get-started-contributing-to-javascript-open-source",
+    "contentIndexRoutes",
+    "/articles/get-started-contributing-to-javascript-open-source",
+    redirect(
+      "old-article-open-source",
+      "/get-started-contributing-to-java-script-open-source~wxufb",
+    ),
+  ),
+  nextRedirect(
+    "/articles/mastering-react-on-egghead-io",
+    "contentIndexRoutes",
+    "/articles/mastering-react-on-egghead-io",
+    redirect("old-article-mastering-react", "/q/react"),
+  ),
+  nextRedirect(
+    "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    "contentIndexRoutes",
+    "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    redirect("old-article-callbags-rxjs", "/q/rxjs"),
+  ),
+  nextRedirect(
+    "/articles/async-actions-with-redux-sagas",
+    "contentIndexRoutes",
+    "/articles/async-actions-with-redux-sagas",
+    redirect("old-article-redux-sagas", "/q/redux"),
+  ),
+  nextRedirect(
+    "/articles/what-is-state-why-do-i-need-to-manage-it",
+    "contentIndexRoutes",
+    "/articles/what-is-state-why-do-i-need-to-manage-it",
+    redirect("old-article-what-is-state", "/q?q=state+management"),
   ),
   nextRedirect(
     "/articles/:all*",
