@@ -19,6 +19,12 @@ const LABELS = {
   disconnected: "Disconnected",
 } satisfies Record<MemberGithubState, string>;
 
+const SUPPORT = (
+  <a className="underline underline-offset-4" href="mailto:support@egghead.io">
+    support@egghead.io
+  </a>
+);
+
 function MemberGithubNote({
   state,
   githubSignInOn,
@@ -29,11 +35,8 @@ function MemberGithubNote({
       <>
         <p>GitHub is disconnected. You can sign in with an email link.</p>
         <p className="mt-1">
-          Want to use GitHub again? Email{" "}
-          <a className="underline underline-offset-4" href="mailto:support@egghead.io">
-            support@egghead.io
-          </a>
-          .
+          Want to use GitHub again? Email {SUPPORT} from your egghead email address and tell us your
+          GitHub username.
         </p>
       </>
     );
@@ -44,12 +47,14 @@ function MemberGithubNote({
   return (
     <>
       {state === "not-connected" ? (
-        <p>GitHub can still sign you in if it has verified your egghead email address.</p>
+        <p className="mb-1">
+          GitHub can still sign you in if your GitHub account uses your egghead email address.
+        </p>
       ) : null}
       <p>
         {state === "connected" ? "Disconnecting" : "Turning it off"} stops GitHub sign-in and signs
         you out everywhere else. You can still sign in with an email link. To turn GitHub back on,
-        you’ll need to email support.
+        you’ll need to email {SUPPORT}.
       </p>
     </>
   );
