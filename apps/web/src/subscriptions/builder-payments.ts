@@ -29,6 +29,24 @@ function unavailable(): never {
   throw new FixedMessageError("Membership payments are unavailable");
 }
 
+/** Whether each action opens a Stripe page that returns to our site. Builder
+ * requires the apex flag on exactly these once the domain moves, so every
+ * action must say: a new one doesn't compile until it does. */
+const OPENS_STRIPE_PAGE: Record<MembershipRequest["action"], boolean> = {
+  customer: false,
+  checkout: true,
+  expire: false,
+  portal: true,
+  "adopted-portal": true,
+  "guest-portal": true,
+  "signup-checkout": true,
+  "signup-expire": false,
+  "team-checkout": true,
+  "team-signup-checkout": true,
+  "expire-team-checkout": false,
+  "expire-team-signup-checkout": false,
+};
+
 async function submit(input: MembershipRequest): Promise<unknown> {
   if (
     (input.action === "team-checkout" || input.action === "team-signup-checkout") &&
@@ -42,14 +60,9 @@ async function submit(input: MembershipRequest): Promise<unknown> {
   subscriptionWriterOptions();
   // Bind the expected destination to the signed operation. A staggered rollout
   // must fail closed rather than open a payment on the wrong domain.
-  const redirect =
-    input.action === "checkout" ||
-    input.action === "signup-checkout" ||
-    input.action === "team-checkout" ||
-    input.action === "team-signup-checkout" ||
-    input.action === "portal" ||
-    input.action === "adopted-portal";
-  const body = JSON.stringify(redirect && isMembershipApex() ? { ...input, apex: true } : input);
+  const body = JSON.stringify(
+    OPENS_STRIPE_PAGE[input.action] && isMembershipApex() ? { ...input, apex: true } : input,
+  );
   const headers = signMembershipRequest(MEMBER_PATH, body, key);
   try {
     const token = await getVercelOidcToken();
@@ -153,7 +166,7 @@ export async function expireBuilderCheckout(
 }
 
 export async function builderPortal(
-  input: Extract<MembershipRequest, { action: "portal" | "adopted-portal" }>,
+  input: Extract<MembershipRequest, { action: "portal" | "adopted-portal" | "guest-portal" }>,
 ) {
   const result = z
     .object({
