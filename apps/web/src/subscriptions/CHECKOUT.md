@@ -794,19 +794,25 @@ says who acts:
   `database-error` for whichever step failed. A retry may settle it.
 
 The other way round, a team attempt mirrors itself onto the personal
-organization, and that mirror never expires on its own. Before reserving a
-signed-in individual checkout, `settleTeamMirror` settles the buyer's own team
-attempt when the mirror's token is that attempt's pin:
+organization, and that mirror never expires on its own. In a signed-in
+individual checkout, after the buyer, seat, product and price refusals and
+before the billing check, `settleTeamMirror` settles the buyer's own team
+attempt when the mirror's token is that attempt's pin. It reads the personal
+organization by id and never creates it. It runs before the billing check
+because a card declined on the team session leaves an `incomplete` plan on the
+buyer's own customer, which that check refuses. The billing check still runs
+afterwards, so a team session paid during the close stops the purchase:
 
-| Team attempt                                                       | Result                                                               |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `pay_opening`, no session and no pinned expiry                     | Released (`releaseUnpinnedAttempt`), individual checkout continues   |
-| `pay_open` with a session, and the buyer has a saved customer      | Closed through builder as a seat change would, then `pay_expired`    |
-| Pinned with no session, paid, parked, another buyer's or attempt's | Left alone: individual checkout answers `checkout-pending` as before |
-| A close that reads back paid or open, or any error                 | Left alone, as above                                                 |
+| Team attempt                                                       | Result                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_opening`, no session and no pinned expiry                     | Released (`releaseUnpinnedAttempt`), individual checkout continues                                                                                                                                                                                  |
+| `pay_open` with a session, and the buyer has a saved customer      | Closed through builder as a seat change would, then `pay_expired`. A declined plan on that session is read back until Stripe ends it (`awaitSubscriptionEnd`, about two seconds at most); if it has not ended, `checkout-pending`, so a retry works |
+| Pinned with no session, paid, parked, another buyer's or attempt's | Left alone: individual checkout answers `checkout-pending` as before                                                                                                                                                                                |
+| A close that reads back paid or open, or any error                 | Left alone, as above                                                                                                                                                                                                                                |
 
-Web logs `[individual] Cleared an abandoned team checkout` with `outcome`, or
-`[individual] Kept a team checkout attempt` with `reason`, and nothing else.
+Web logs `[individual] Cleared an abandoned team checkout` with `outcome` (and
+`plan: "not-ended-yet"` when it answered `checkout-pending`), or `[individual]
+Kept a team checkout attempt` with `reason`, and nothing else.
 
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order

@@ -225,6 +225,9 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   // The customer as Stripe now holds it: a create stamps its own metadata.
   let made: Omit<typeof customer, "metadata"> & { metadata: Record<string, string> } = customer;
   const triedPlan = () => ({ ...subscription, status: tried?.subscription });
+  // Reads of the declined plan that still show it incomplete after a close.
+  let endLag = 0;
+  let endPending = false;
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
@@ -359,8 +362,15 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
           ],
           has_more: false,
         });
-      if (path === "/v1/subscriptions/" + subscription.id && tried)
+      if (path === "/v1/subscriptions/" + subscription.id && tried) {
+        // Stripe ends a closed session's declined plan a moment after the close.
+        if (endPending && endLag > 0) endLag -= 1;
+        else if (endPending) {
+          endPending = false;
+          tried = { subscription: "incomplete_expired", invoices: ["void"] };
+        }
         return Response.json(triedPlan());
+      }
       if (path === "/v1/invoices" && tried) {
         expect(url.searchParams.get("subscription")).toBe(subscription.id);
         return Response.json({
@@ -401,7 +411,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       } else if (path === lookup + "/expire") {
         expect(request.headers.get("idempotency-key")).toBe("egghead-team-expire:" + session.id);
         status = "expired";
-        if (tried) tried = { subscription: "incomplete_expired", invoices: ["void"] };
+        if (tried && endLag > 0) endPending = true;
+        else if (tried) tried = { subscription: "incomplete_expired", invoices: ["void"] };
       } else if (path !== lookup) throw new Error("Unexpected Stripe request");
       if (status === "complete") {
         return Response.json({
@@ -432,6 +443,14 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     sessionExpands,
     pay: () => {
       status = "complete";
+    },
+    /** After a close, the declined plan still reads incomplete this many times. */
+    endLater: (reads: number) => {
+      endLag = reads;
+      if (reads === 0 && endPending) {
+        endPending = false;
+        tried = { subscription: "incomplete_expired", invoices: ["void"] };
+      }
     },
     decline: (left = { subscription: "incomplete", invoices: ["open"] }) => {
       tried = left;
@@ -535,6 +554,7 @@ async function start(
     sessionExpands,
     pay,
     decline,
+    endLater,
     lapse,
     subscribeElsewhere,
     endElsewhere,
@@ -885,6 +905,7 @@ async function start(
     creates,
     closes,
     decline,
+    endLater,
     lapse,
     subscribeElsewhere,
     endElsewhere,
@@ -1875,6 +1896,43 @@ for (const customer of ["saved", "new"] as const) {
     }
     expect(checkout.closes()).toBe(1);
     expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose team card was declined has it closed, then buys individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    // A declined card leaves an incomplete plan on the buyer's own customer.
+    checkout.decline();
+    await individualThrough(checkout);
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} whose declined team plan ends a moment after the close still buys individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.decline();
+    checkout.endLater(2);
+    await individualThrough(checkout);
+    expect(checkout.closes()).toBe(1);
+  });
+  it(`a ${buyer} whose declined team plan has not ended yet is asked to try again, then buys`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.decline();
+    checkout.endLater(99);
+    // Not billing-elsewhere: a retry works once Stripe ends the plan.
+    expect(await checkout.buyIndividual()).toEqual(pending);
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    checkout.endLater(0);
+    await individualThrough(checkout);
+  });
+  it(`a ${buyer} whose team session was paid during the close is refused individually`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    // Paid while the session still reads open: builder will not close it.
+    checkout.decline({ subscription: "active", invoices: ["paid"] });
+    // The billing check still runs after the settle, and stops a second payment.
+    expect(await checkout.buyIndividual()).toEqual({
+      status: "refused",
+      reason: "billing-elsewhere",
+    });
+    expect(checkout.creates()).toBe(1);
   });
   it(`a ${buyer} whose team checkout timed out buys individually`, async () => {
     const checkout = await start("annual", 5, false, customer);

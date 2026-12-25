@@ -450,6 +450,13 @@ export async function createMembershipCheckout(input: {
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
+    // An abandoned team checkout leaves a mirror that never expires on its own,
+    // and a declined team card leaves a plan the billing check refuses. Settle
+    // this buyer's own team attempt first; the billing check below still runs.
+    // Imported here: team checkout already imports this module.
+    const { settleTeamMirror } = await import("./team-mirror-settle");
+    if ((await settleTeamMirror(services, user, input.requestOrigin)) === "pending")
+      return { status: "refused", reason: "checkout-pending" } as const;
     const customer = await findMembershipCustomer(
       db,
       user.id,
@@ -471,13 +478,6 @@ export async function createMembershipCheckout(input: {
     id: user.id,
     email: user.email,
   });
-  // An abandoned team checkout leaves a mirror that never expires on its own.
-  // Settle this buyer's own team attempt first, or they stay "pending" for good.
-  // Imported here: team checkout already imports this module.
-  if (configuration.live) {
-    const { settleTeamMirror } = await import("./team-mirror-settle");
-    await settleTeamMirror(services, user, organization.id, input.requestOrigin);
-  }
   const terms = volume?.terms;
   const checkoutDecision = await reserveSubscriptionCheckout(
     user.id,
