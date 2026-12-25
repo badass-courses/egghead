@@ -289,7 +289,15 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
     { name: "an account the receipt doesn't count", value: withAccounts([account], 0) },
     {
       name: "an account whose deletion ended before it began",
-      value: withAccounts([{ ...account, lastCompletedAt: account.firstStartedAt }]),
+      value: withAccounts([{ ...account, firstCompletedAt: account.firstStartedAt }]),
+    },
+    {
+      name: "an account whose last deletion ended before its first",
+      value: withAccounts([{ ...account, lastCompletedAt: later(account.firstCompletedAt, -1) }]),
+    },
+    {
+      name: "an account that doesn't say when its first deletion ended",
+      value: withAccounts([{ ...account, firstCompletedAt: undefined }]),
     },
     {
       name: "as many rows as the limit",
