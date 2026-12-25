@@ -90,8 +90,8 @@ const clock = vi.hoisted(() => ({ skipped: 0 }));
 const headers = new Headers({ host: "github-sign-in.example.test", "x-forwarded-proto": "https" });
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 vi.mock("next/navigation", () => ({
-  redirect: () => {
-    throw new Error("Unexpected redirect");
+  redirect: (path: string) => {
+    throw new Error(`redirect:${path}`);
   },
   useRouter: () => ({ refresh: () => {} }),
 }));
@@ -162,6 +162,11 @@ db.run = (raw, values) => {
     for (const [token, { userId }] of db.sessions)
       if (userId === first && token !== second) db.sessions.delete(token);
     return 1;
+  }
+  if (sql === Q.renameUser) {
+    const user = db.users.get(String(second));
+    if (user) user["name"] = first;
+    return user ? 1 : 0;
   }
   if (sql === Q.noteGithubDisconnected) {
     const user = db.users.get(String(second));
@@ -1010,6 +1015,71 @@ describe("a sign-in that cannot finish", () => {
       expect(db.sessions.size).toBe(0);
     },
   );
+});
+
+describe("saving a display name", () => {
+  /** Send the profile page's name form from this browser; where it goes next. */
+  async function rename(jar: Jar, name: string) {
+    headers.set("cookie", [...jar].map((pair) => pair.join("=")).join("; "));
+    const form = new FormData();
+    form.set("name", name);
+    try {
+      const { updateProfileName } = await import("../../src/app/profile/actions");
+      await updateProfileName(form);
+      return "no redirect";
+    } catch (error) {
+      return error instanceof Error ? error.message : "";
+    } finally {
+      headers.delete("cookie");
+    }
+  }
+  const NOT_SAVED = "redirect:/profile?error=name-not-saved";
+  const nameOf = (id: string) => db.users.get(id)?.["name"];
+  async function signedIn() {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    for (const id of ["member", "other"]) Object.assign(db.users.get(id) ?? {}, { name: "Before" });
+    db.sql.length = 0;
+    return jar;
+  }
+
+  it("stores the trimmed name for this member only", async () => {
+    const jar = await signedIn();
+    expect(await rename(jar, "  Åsa 🥚 ")).toBe("redirect:/profile?updated=name");
+    expect([nameOf("member"), nameOf("other")]).toEqual(["Åsa 🥚", "Before"]);
+    expect(db.sql.slice(-2)).toEqual([Q.renameUser, Q.userById]);
+    // The same name again is still a success.
+    expect(await rename(jar, "Åsa 🥚")).toBe("redirect:/profile?updated=name");
+    expect(logs).toEqual([]);
+  });
+  it.each([
+    ["the login may not write", Q.renameUser, "ER_COLUMNACCESS_DENIED_ERROR"],
+    ["the read back fails", Q.userById, `ER_FOR_${MEMBER}`],
+    ["another name was stored", Q.renameUser, "Changed"],
+    ["the member is gone", Q.renameUser, "delete"],
+  ])("says so and changes nothing when %s", async (_how, statement, effect) => {
+    const jar = await signedIn();
+    db.during = async (sql) => {
+      if (sql !== statement) return;
+      if (effect.startsWith("ER_"))
+        throw Object.assign(new Error(`failed for ${MEMBER}`), { code: effect });
+      if (effect === "delete") db.users.delete("member");
+      else Object.assign(db.users.get("member") ?? {}, { name: effect });
+    };
+    expect(await rename(jar, "After")).toBe(NOT_SAVED);
+    expect(nameOf("member")).toBe("Before");
+    // A known code, or "other": never the message, nor a code it does not know.
+    const code = effect === "ER_COLUMNACCESS_DENIED_ERROR" ? effect : "other";
+    expect(logs).toEqual([["[profile] Display name was not saved", code]]);
+  });
+  it("writes nothing for a refused name or a signed-out browser", async () => {
+    const jar = await signedIn();
+    expect(await rename(jar, "   ")).toBe("redirect:/profile?error=invalid-name");
+    expect(await rename(jar, "x".repeat(81))).toBe("redirect:/profile?error=invalid-name");
+    expect(await rename(new Map(), "After")).toBe("redirect:/login?callbackUrl=%2Fprofile");
+    expect(db.sql).not.toContain(Q.renameUser);
+    expect(nameOf("member")).toBe("Before");
+  });
 });
 
 describe("disconnecting GitHub", () => {
