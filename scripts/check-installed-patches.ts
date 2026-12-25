@@ -1,5 +1,5 @@
-// Runs before each app's `next build`. Fails the build when a patch in
-// `patches/` isn't in every installed copy of its package. Vercel installs over
+// Runs before each app's `next build`. Fails the build when a patch listed under
+// `patchedDependencies` isn't in every installed copy of its package. Vercel installs over
 // a restored `node_modules`, and pnpm can report success there while a copy is
 // still unpatched.
 //
@@ -16,50 +16,87 @@ type Patch = { id: string; files: PatchedFile[] };
 
 const lines = (text: string) => text.replaceAll("\r\n", "\n").split("\n");
 
+/** Whether `text` has `block` as whole lines, one after another. */
+const has = (text: string, block: string) => `\n${text}\n`.includes(`\n${block}\n`);
+
 /** What each patched file must contain: every hunk as it reads afterwards. */
-export function patchedFiles(diff: string): PatchedFile[] {
+export function patchedFiles(diff: string, name: string): PatchedFile[] {
   const files: PatchedFile[] = [];
   let left = { old: 0, new: 0 };
-  let block: string[] = [];
+  let before: string[] = [];
+  let after: string[] = [];
   for (const line of lines(diff)) {
     if (left.old > 0 || left.new > 0) {
       const mark = line[0] ?? " ";
       if (mark === "\\") continue;
-      if (mark !== "+") left.old--;
+      if (mark !== "+") {
+        left.old--;
+        before.push(line.slice(1));
+      }
       if (mark !== "-") {
         left.new--;
-        block.push(line.slice(1));
+        after.push(line.slice(1));
       }
-      if (left.old === 0 && left.new === 0) files.at(-1)?.blocks.push(block.join("\n"));
+      if (left.old > 0 || left.new > 0) continue;
+      const block = after.join("\n");
+      if (has(before.join("\n"), block))
+        throw new Error(
+          `${name} has a hunk that only removes lines, so the check can't tell it from the original. Leave a comment where they were.`,
+        );
+      files.at(-1)?.blocks.push(block);
       continue;
     }
     const target = /^\+\+\+ (.+)$/.exec(line)?.[1];
     if (target) {
-      if (!target.startsWith("b/")) throw new Error(`Can't check a patch that removes a file`);
+      if (!target.startsWith("b/")) throw new Error(`${name} removes a file, which isn't checked`);
       files.push({ file: target.slice(2), blocks: [] });
     }
     const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     if (hunk) {
       left = { old: Number(hunk[1] ?? 1), new: Number(hunk[2] ?? 1) };
-      block = [];
+      before = [];
+      after = [];
     }
   }
   return files;
 }
 
-/** pnpm names a patch file after its package: `@scope__name@1.2.3.patch`. */
+/** pnpm's own list, `patchedDependencies` in pnpm-workspace.yaml: package and
+ * patch file, one to a line. A line this can't read stops the build. */
+function listedPatches(root: string): { id: string; file: string }[] {
+  const config = lines(readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8"));
+  const start = config.findIndex((line) => line.startsWith("patchedDependencies:"));
+  if (start === -1) return [];
+  const listed: { id: string; file: string }[] = [];
+  for (const [index, line] of config.slice(start).entries()) {
+    if (index === 0 ? /^patchedDependencies:\s*$/.test(line) : /^\s*(#.*)?$/.test(line)) continue;
+    if (index > 0 && /^\S/.test(line)) break;
+    const [, , id, , file] = /^\s+(["']?)([^"'\s]+)\1:\s+(["']?)([^"'\s]+)\3\s*$/.exec(line) ?? [];
+    if (!id || !file) throw new Error(`Can't read this line in pnpm-workspace.yaml: ${line}`);
+    listed.push({ id, file });
+  }
+  return listed;
+}
+
 function readPatches(root: string): Patch[] {
+  return listedPatches(root).map(({ id, file }) => {
+    if (!/.@\d+\.\d+\.\d+[^\s|]*$/.test(id))
+      throw new Error(`${id} is patched without one exact version, so the check can't find it`);
+    const files = patchedFiles(readFileSync(path.join(root, file), "utf8"), file);
+    if (files.length === 0 || files.some((entry) => entry.blocks.length === 0))
+      throw new Error(`${file} has nothing to check`);
+    return { id, files };
+  });
+}
+
+/** Files in `patches/` that pnpm was never told about, so it never applies them. */
+function unlistedPatches(root: string): string[] {
   const folder = path.join(root, "patches");
   if (!existsSync(folder)) return [];
+  const listed = new Set(listedPatches(root).map(({ file }) => path.join(root, file)));
   return readdirSync(folder)
-    .filter((file) => file.endsWith(".patch"))
-    .toSorted()
-    .map((file) => {
-      const files = patchedFiles(readFileSync(path.join(folder, file), "utf8"));
-      if (files.length === 0 || files.some((entry) => entry.blocks.length === 0))
-        throw new Error(`patches/${file} has nothing to check`);
-      return { id: file.slice(0, -".patch".length).replace("__", "/"), files };
-    });
+    .filter((file) => file.endsWith(".patch") && !listed.has(path.join(folder, file)))
+    .toSorted();
 }
 
 function subfolders(folder: string): string[] {
@@ -100,38 +137,43 @@ function linkedPackages(root: string): Set<string> {
   return found;
 }
 
-export function checkInstalledPatches(root: string) {
+export function checkInstalledPatches(folder: string) {
+  const root = realpathSync(folder);
   const patches = readPatches(root);
   const copies = new Map<string, string[]>(patches.map((patch) => [patch.id, []]));
-  for (const folder of linkedPackages(root)) {
-    const file = path.join(folder, "package.json");
+  for (const copy of linkedPackages(root)) {
+    const file = path.join(copy, "package.json");
     if (!existsSync(file)) continue;
     const parsed = manifest.safeParse(JSON.parse(readFileSync(file, "utf8")));
-    if (parsed.success) copies.get(`${parsed.data.name}@${parsed.data.version}`)?.push(folder);
+    if (parsed.success) copies.get(`${parsed.data.name}@${parsed.data.version}`)?.push(copy);
   }
-  const errors: string[] = [];
+  const errors = unlistedPatches(root).map(
+    (file) =>
+      `patches/${file} isn't listed under patchedDependencies, so pnpm never applies it. List it or delete it.`,
+  );
+  const unpatched: string[] = [];
   const passed: string[] = [];
   for (const { id, files } of patches) {
     const folders = copies.get(id) ?? [];
     if (folders.length === 0) errors.push(`${id} has a patch but isn't installed.`);
-    const before = errors.length;
-    for (const folder of folders) {
+    const before = unpatched.length;
+    for (const copy of folders) {
       const missing = files.filter(({ file, blocks }) => {
-        const installed = path.join(folder, file);
+        const installed = path.join(copy, file);
         if (!existsSync(installed)) return true;
         const text = lines(readFileSync(installed, "utf8")).join("\n");
-        return blocks.some((block) => !text.includes(block));
+        return blocks.some((block) => !has(text, block));
       });
       if (missing.length > 0)
-        errors.push(
-          `${id} is installed without its patch in ${path.relative(root, folder)}: ` +
+        unpatched.push(
+          `${id} is installed without its patch in ${path.relative(root, copy)}: ` +
             missing.map((entry) => entry.file).join(", "),
         );
     }
-    if (errors.length === before && folders.length > 0)
+    if (unpatched.length === before && folders.length > 0)
       passed.push(`${id} (${folders.length} ${folders.length === 1 ? "copy" : "copies"})`);
   }
-  return { errors, passed };
+  return { errors, passed, unpatched };
 }
 
 // Real paths on both sides, so a symlinked checkout still runs the check.
@@ -139,13 +181,16 @@ if (
   process.argv[1] &&
   realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
 ) {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const { errors, passed } = checkInstalledPatches(root);
-  if (errors.length > 0) {
-    console.error(
-      `Patch check failed:\n${errors.join("\n")}\n` +
-        "Install again from an empty node_modules. On Vercel, redeploy without the build cache.",
-    );
+  // Another folder can be named, for the tests.
+  const root = process.argv[2] ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const { errors, passed, unpatched } = checkInstalledPatches(root);
+  if (errors.length + unpatched.length > 0) {
+    console.error(["Patch check failed:", ...errors, ...unpatched].join("\n"));
+    if (unpatched.length > 0)
+      console.error(
+        "Install again from an empty node_modules. On Vercel, redeploy without the build cache: " +
+          "a plain redeploy restores this node_modules, and Next's own cache of the old code.",
+      );
     process.exitCode = 1;
   } else {
     console.log(`Patch check passed: ${passed.join(", ") || "no patches"}`);
