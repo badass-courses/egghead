@@ -69,3 +69,16 @@ for (const handler of [GET, POST]) {
     );
   }
 }
+it("does not block the session endpoint in free mode", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  const response = await GET(new NextRequest("https://egghead.io/api/coursebuilder/session"));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("get");
+});
+it("does not block the Stripe webhook in free mode", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  const url = "https://egghead.io/api/coursebuilder/webhook/stripe";
+  const response = await POST(new NextRequest(url, { method: "POST" }));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("post");
+});

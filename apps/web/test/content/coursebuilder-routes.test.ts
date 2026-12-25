@@ -52,17 +52,35 @@ const actions = Object.keys({
   refund: true,
   "create-magic-link": true,
 } satisfies Record<CourseBuilderAction, true>);
-const open = new Set(["GET session", "POST webhook/stripe"]);
 
-/** Other ways to write an open route or a closed one. */
-const spellings = [
+/** Every action but the two with an open route, in every spelling. */
+const closedActions = actions
+  .filter((action) => action !== "session" && action !== "webhook")
+  .flatMap((action) => [
+    action,
+    `${action}/`,
+    `${action}/stripe`,
+    `/${action}`,
+    `${action.charAt(0).toUpperCase()}${action.slice(1)}`,
+    `%${action.charCodeAt(0).toString(16)}${action.slice(1)}`,
+    `session/${action}`,
+    `session/../${action}`,
+    `session/%2e%2e/${action}`,
+    `webhook/stripe/${action}`,
+    `${action}?productId=synthetic`,
+    `${action}?next=/api/coursebuilder/session`,
+    `${action}#/session`,
+  ]);
+
+/** Other ways to write the two open routes. */
+const nearlyOpen = [
   "",
   "session/",
   "/session",
   "Session",
   "%73ession",
   "session/stripe",
-  "session/claimed",
+  "webhook",
   "webhook/stripe/",
   "webhook//stripe",
   "/webhook/stripe",
@@ -70,15 +88,6 @@ const spellings = [
   "webhook/strip%65",
   "webhook%2Fstripe",
   "webhook/deepgram",
-  "webhook/stripe/claimed",
-  "claimed/",
-  "/claimed",
-  "Claimed",
-  "%63laimed",
-  "session/../claimed",
-  "session/%2e%2e/claimed",
-  "claimed?next=/api/coursebuilder/session",
-  "claimed#/session",
   "future-action",
 ];
 
@@ -100,12 +109,11 @@ beforeEach(() => {
 
 const closed = methods.flatMap((method) =>
   [
-    ...actions.flatMap((action) => [action, `${action}/stripe`, `${action}?productId=synthetic`]),
-    ...spellings,
-  ]
-    .filter((path) => !open.has(`${method} ${path}`))
-    .filter((path) => !(method === "GET" && path === "session?productId=synthetic"))
-    .map((path) => [method, path] as const),
+    ...closedActions,
+    ...nearlyOpen,
+    // Each open route answers one method only.
+    method === "GET" ? "webhook/stripe" : "session",
+  ].map((path) => [method, path] as const),
 );
 
 it.each(closed)("%s closes %s", async (method, path) => {
@@ -149,14 +157,26 @@ it("hands a signed webhook to the package", async () => {
     payload: body,
     secret: "synthetic-webhook-secret",
   });
-  await POST(
+  const response = await POST(
     new NextRequest("https://egghead.io/api/coursebuilder/webhook/stripe", {
       method: "POST",
       body,
       headers: { "stripe-signature": signature },
     }),
   );
+  expect(response.status).toBe(200);
   expect(handlers.POST).toHaveBeenCalledOnce();
+});
+
+it("keeps both open routes on beta, which acknowledges a webhook and does nothing", async () => {
+  io.beta.mockReturnValue(true);
+  const session = await call("GET", "session");
+  expect(session.status).toBe(200);
+  expect(await session.json()).toMatchObject({ user: null });
+  const webhook = await call("POST", "webhook/stripe");
+  expect(webhook.status).toBe(200);
+  expect(await webhook.json()).toEqual({ received: true, skipped: "writes-blocked" });
+  expect(handlers.POST).not.toHaveBeenCalled();
 });
 
 it.each(methods)("%s sends an old membership link to pricing, except on beta", async (method) => {
