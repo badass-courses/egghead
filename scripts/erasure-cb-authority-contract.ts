@@ -3,7 +3,11 @@ import { z } from "zod";
 import { refuse } from "./erasure-cb-evidence";
 
 export const AUTHORITY_START = "2026-02-04T00:00:00.000Z";
-export const AUTHORITY_POLICY = "completed-deletion-start-v2";
+export const AUTHORITY_POLICY = "completed-deletion-start-v4";
+/** Queries run on the address of the organization's own region. */
+export const AUTHORITY_API_HOST = "us-east-1.aws.edge.axiom.co";
+/** Axiom's own maximum, and far more than there are. An answer this long may be cut off. */
+export const AUTHORITY_ROW_LIMIT = 50_000;
 const iso = z.iso.datetime().refine((value) => new Date(value).toISOString() === value);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative();
@@ -28,7 +32,7 @@ export function authorityQueries(endTime: string, validationNowMs = Date.now()) 
     refuse("AUTHORITY_RANGE_INVALID");
   const filter = `['egghead-rails']\n| where _time >= datetime(${AUTHORITY_START}) and _time < datetime(${end})\n| where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")`;
   return {
-    apl: `${filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc`,
+    apl: `${filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc\n| limit ${AUTHORITY_ROW_LIMIT}`,
     countApl: `${filter}\n| summarize row_count = count()`,
   };
 }
@@ -37,7 +41,7 @@ export const completedDeletionReceiptSchema = z
     version: z.literal(2),
     policy: z.literal(AUTHORITY_POLICY),
     dataset: z.literal("egghead-rails"),
-    apiHost: z.literal("api.axiom.co"),
+    apiHost: z.literal(AUTHORITY_API_HOST),
     apl: z.string(),
     countApl: z.string(),
     startTime: z.literal(AUTHORITY_START),
@@ -48,6 +52,8 @@ export const completedDeletionReceiptSchema = z
     no_email: count,
     matchedEvents: count,
     authorityRecords: count,
+    /** Accounts whose starts name no address. Rails has to say whose they are. */
+    withoutAddress: count,
     held: z
       .object({
         noCompletedDeletion: count,
@@ -59,6 +65,30 @@ export const completedDeletionReceiptSchema = z
       .strict(),
   })
   .strict();
+/**
+ * `erasedAt` and `completedAt` are the deletion that erased the address. The other
+ * two cover everything logged for the account: when its first deletion started,
+ * and when its last one finished.
+ */
+const axiomRecordSchema = z
+  .object({
+    hmac: digest,
+    erasedAt: iso,
+    completedAt: iso,
+    firstStartedAt: iso,
+    lastCompletedAt: iso,
+    source: z.literal("axiom-completed-deletion-start"),
+  })
+  .strict();
+/**
+ * A finished deletion that names no address. `account` is the keyed hash of the
+ * Rails id. It dates nobody until Rails shows which address belonged to it.
+ */
+const withoutAddressSchema = z
+  .object({ account: digest, firstStartedAt: iso, lastCompletedAt: iso })
+  .strict();
+const sortedUnique = (values: string[]) =>
+  values.every((value, index) => index === 0 || (values[index - 1] ?? "") < value);
 export const axiomAuthorityReceiptSchema = completedDeletionReceiptSchema.extend({
   authoritySha256: digest,
 });
@@ -69,16 +99,13 @@ export function axiomAuthoritySchemaAt(validationNowMs: number) {
       version: z.literal(2),
       approval: z.string().min(1),
       receipt: completedDeletionReceiptSchema,
-      records: z.array(
-        z
-          .object({
-            hmac: digest,
-            erasedAt: iso,
-            completedAt: iso,
-            source: z.literal("axiom-completed-deletion-start"),
-          })
-          .strict(),
-      ),
+      records: z.array(axiomRecordSchema),
+      withoutAddress: z.array(withoutAddressSchema),
+      /**
+       * Addresses the log does name, but without one clear date. Rails must not
+       * give them a date by account instead.
+       */
+      heldByAddress: z.array(digest),
     })
     .strict()
     .superRefine((authority, ctx) => {
@@ -103,11 +130,24 @@ export function axiomAuthoritySchemaAt(validationNowMs: number) {
         receipt.authorityRecords !== authority.records.length ||
         receipt.matchedEvents > receipt.rowCount ||
         receipt.authorityRecords > receipt.matchedEvents ||
+        receipt.rowCount >= AUTHORITY_ROW_LIMIT ||
+        receipt.withoutAddress !== authority.withoutAddress.length ||
+        !sortedUnique(authority.withoutAddress.map((row) => row.account)) ||
+        !sortedUnique(authority.heldByAddress) ||
         authority.records.some(
           (record) =>
-            record.erasedAt < receipt.startTime ||
+            record.firstStartedAt < receipt.startTime ||
+            record.erasedAt < record.firstStartedAt ||
             record.completedAt <= record.erasedAt ||
-            record.completedAt >= receipt.endTime,
+            record.lastCompletedAt < record.completedAt ||
+            record.lastCompletedAt >= receipt.endTime ||
+            authority.heldByAddress.includes(record.hmac),
+        ) ||
+        authority.withoutAddress.some(
+          (row) =>
+            row.firstStartedAt < receipt.startTime ||
+            row.lastCompletedAt <= row.firstStartedAt ||
+            row.lastCompletedAt >= receipt.endTime,
         )
       ) {
         ctx.addIssue({ code: "custom", message: "AUTHORITY_COMPLETION_RECEIPT_INVALID" });
@@ -115,7 +155,7 @@ export function axiomAuthoritySchemaAt(validationNowMs: number) {
     });
 }
 export const axiomAuthoritySchema = withAuthorityValidationInstant(axiomAuthoritySchemaAt);
-export const CUSTODY_AUTHORITY_POLICY = "completed-deletion-or-custody-v3";
+export const CUSTODY_AUTHORITY_POLICY = "completed-deletion-or-custody-v5";
 export const AUTHORITY_SOURCE_TOLERANCE_MS = 1000;
 // Permit small producer/validator clock differences, never evidence from a later run.
 export const CUSTODY_EVIDENCE_CLOCK_SKEW_MS = 60_000;
@@ -212,14 +252,6 @@ export function custodyEraseInputSchemaAt(validationNowMs: number) {
 }
 export const custodyEraseInputSchema = withAuthorityValidationInstant(custodyEraseInputSchemaAt);
 export type CustodyEraseRecord = z.infer<typeof custodyEraseRecordSchema>;
-const axiomRecordSchema = z
-  .object({
-    hmac: digest,
-    erasedAt: iso,
-    completedAt: iso,
-    source: z.literal("axiom-completed-deletion-start"),
-  })
-  .strict();
 export function resolveCustodyAuthority(
   axiom: z.infer<typeof axiomAuthoritySchema>,
   custody: CustodyEraseRecord[],

@@ -295,15 +295,29 @@ Axiom-only authority remains **version 2**, byte-for-byte unchanged. Mixed Axiom
 
 - The root contains `version`, `approval`, `receipt` and `records`.
 - Authority and external receipt files use one exact canonical wire form: UTF-8 without a BOM; recursively ascending ASCII object keys; preserved array order; two-space JSON indentation; a colon followed by one space; commas followed by a newline between entries; no trailing commas; empty arrays/objects as `[]`/`{}`; and exactly one trailing LF. Non-empty containers put each entry on its own indented line. Strings use standard JSON escaping; all strings in the validated authority schema are ASCII. Node and Ruby must produce identical bytes. Node sealing, Ruby bootstrap/direct export and the receipt requery reader compare the original file bytes to this serialization after parsing/validation. Duplicate members, reordered keys, extra whitespace and alternate spellings refuse rather than being silently normalized. Generators write this form directly. Regenerate old noncanonical v2 files; do not hand-edit custody bytes. The separate compact fixed-order query-descriptor hash format is unchanged. Legacy v1 authority retains its explicit refusal code before canonical checking.
-- Every record contains HMAC, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. Completion must follow the start and precede the query end.
-- The embedded completion receipt is version 2 with policy `completed-deletion-start-v2`. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
+- Every record contains HMAC, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. Completion must follow the start and precede the query end. `firstStartedAt` and `lastCompletedAt` cover everything logged for that account: its first start and its last completion. They go into the Rails evidence as `firstDeletionStartedAt` and `lastDeletionCompletedAt`.
+- `withoutAddress` lists finished deletions that name no address, and `heldByAddress` the candidate addresses that the log names without one clear date. Both are described below.
+- The embedded completion receipt is version 2 with policy `completed-deletion-start-v4`. A file with an older policy refuses: collect it again. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
 - The Node task sealer, Ruby bootstrap before boot, and direct Ruby exporter validate this contract and its query/candidate bindings. A real v1 start-only file refuses with `AUTHORITY_V1_START_ONLY_REFUSED`; regenerate it through the collector. Adding a label or a completion-looking field to old bytes is not an upgrade.
 
 There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-2 authority bytes with the embedded completion receipt.
 
-The chosen date is the latest unambiguous completed episode's **start**, not its completion, so activity during deletion cannot be hidden by a later timestamp. Only starts with the same Rails user ID, canonical time and normalized email HMAC are duplicates. Different normalized emails at the same time remain distinct starts and force review. Completion duplicates deduplicate by user ID and time; an extra completion before a later start cannot complete that start. Omit the subject's authority record and increment its aggregate `held` reason when:
+The chosen date is the **start** of the last completed deletion that names the address, not its completion, so activity during deletion cannot be hidden by a later timestamp.
 
-- Different starts precede one completion. Do not guess that a worker/service double-start is one episode.
+- **Two starts are one deletion** only for the same Rails id, the same address and less than a second apart. Two workers can pick up the same deletion. The first start counts. Different addresses at the same time remain distinct starts and force review.
+- **A later deletion under the account's own scrambled address** (`user_<own id>_<8 hex>@example.com`) doesn't move the date or cancel it: there was nothing left to erase. A later deletion under any other address, or under none, holds.
+
+**Deletions without an address.** Rails stopped logging the address in late November 2026, on purpose, so the log alone can't say whose deletion that was. The collector lists every finished one under `withoutAddress`, by a keyed hash of the Rails id, and only if none of that account's starts names an address. The Rails reader then gives its date to a candidate only when all of this holds:
+
+- the log never names the candidate's address (it isn't in `heldByAddress`), and no custody receipt speaks for it;
+- its opt-outs in Rails all name one existing account;
+- that account is scrambled under its own id.
+
+The date is then the account's **first** start, so nothing that happened between two deletions is hidden. Anything else stays without a date. These people still count under `held.noCompletedDeletion` in the collector's receipt, because the collector can't know.
+
+Completion duplicates deduplicate by user ID and time; an extra completion before a later start cannot complete that start. Omit the subject's authority record and increment its aggregate `held` reason when:
+
+- Different starts, a second or more apart, precede one completion.
 - One HMAC maps to different Rails user IDs, or a start has no valid user ID.
 - No completed deletion can be matched.
 - The latest start has no completion. The collector has no CB activity input, so a possible return must hold.
@@ -312,7 +326,7 @@ A completion must be strictly after its start and within the fixed query window;
 
 No tombstone-to-deletion-instance custody source exists in the current schema: its `createdAt` is a load time, not erasure evidence. This completed-episode rule is the owner-approved fallback, not proof of a tombstone instance binding. The subsequent CB dry read and custody review must still check every activity/sign-in signal after the chosen start; returned users must remain held, never erased.
 
-The collector never prints or persists raw query rows/emails/IDs. Starts without email increment `no_email`; completions need no email. Invalid/out-of-window timestamps refuse. Absence of an event means unknown time, never a synthesized date.
+The collector never prints or persists raw query rows/emails/IDs. Rails ids appear only as the keyed hashes above. Starts without email increment `no_email`; completions need no email. Invalid/out-of-window timestamps refuse. Absence of an event means unknown time, never a synthesized date.
 
 The fixed start is `2026-02-04T00:00:00.000Z`. Choose an explicit UTC end once and retain it for the re-query; do not use a moving `now()` in APL. Exact APL for an example frozen end of `2026-12-02T18:00:00.000Z`:
 
@@ -322,11 +336,12 @@ The fixed start is `2026-02-04T00:00:00.000Z`. Choose an explicit UTC end once a
 | where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")
 | project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']
 | order by _time asc
+| limit 50000
 ```
 
-The companion completeness query uses the identical dataset, time filter and event filter, replacing the final two lines with `| summarize row_count = count()`. The script records **both actual APL strings and exact start/end** in `authority.receipt.json`. It requests uncached tabular results, refuses partial/estimated data and requires returned row count to match the separate count query. Truncation is a refusal, not missing authority silently interpreted as zero. There is no hard-coded expected event count; missing-email and matching counts are measured on each read.
+The companion completeness query uses the identical dataset, time filter and event filter, replacing the final three lines with `| summarize row_count = count()`. The script records **both actual APL strings and exact start/end** in `authority.receipt.json`. It requests uncached tabular results, refuses partial/estimated data and requires returned row count to match the separate count query. Truncation is a refusal, not missing authority silently interpreted as zero. Axiom cuts an answer at 1,000 rows unless the query asks for more, so it asks for 50,000, Axiom's maximum. An answer or a count that long refuses with `AXIOM_RESULT_AT_ROW_LIMIT`. There is no hard-coded expected event count; missing-email and matching counts are measured on each read.
 
-After preparation, lease `AXIOM_QUERY_TOKEN` and the unchanged suppression key into the custody process. The API host is pinned to `api.axiom.co`; any different `AXIOM_API_HOST`, including the EU endpoint, refuses before HTTP. Node tools accept `ERASURE_SUPPRESSION_HMAC_KEY` or the existing prefixed name, rejecting different dual values. The CB CLI itself still needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`. Use fresh output names for the verification read:
+After preparation, lease `AXIOM_QUERY_TOKEN` and the unchanged suppression key into the custody process. The API host is pinned to `us-east-1.aws.edge.axiom.co`, the region the `egghead-rails` dataset is in; any different `AXIOM_API_HOST` refuses before HTTP. The old `api.axiom.co` query address closes on December 31, 2026. Node tools accept `ERASURE_SUPPRESSION_HMAC_KEY` or the existing prefixed name, rejecting different dual values. The CB CLI itself still needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`. Use fresh output names for the verification read:
 
 ```sh
 FIXED_QUERY_END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -405,7 +420,7 @@ pnpm erasure:cb:authority \
 
 For requery add `--verify-receipt` and use new output paths as in the v2 example. The same-query requery recomputes v3 resolution, source/basis counts and all SHA commitments. Without custody arguments, the existing v2 bytes and command behavior are unchanged.
 
-The canonical v3 authority has `version`, `approval`, `receipt`, `records`, and `sources`. `sources.axiom` is the original complete canonical v2 authority; `sources.custody` is the pinned custody input. `records` contains **one resolved record per HMAC**, never one record per source. Both Node and Ruby independently reconstruct resolution from those retained sources before accepting the file. The embedded receipt retains the original query descriptor and Axiom event counts, switches to policy `completed-deletion-or-custody-v3`, adds `custodySha256`, and records:
+The canonical v3 authority has `version`, `approval`, `receipt`, `records`, and `sources`. `sources.axiom` is the original complete canonical v2 authority; `sources.custody` is the pinned custody input. `records` contains **one resolved record per HMAC**, never one record per source. Both Node and Ruby independently reconstruct resolution from those retained sources before accepting the file. The embedded receipt retains the original query descriptor and Axiom event counts, switches to policy `completed-deletion-or-custody-v5`, adds `custodySha256`, and records:
 
 ```ts
 {

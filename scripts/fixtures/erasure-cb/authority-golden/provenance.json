@@ -1,0 +1,13 @@
+{
+  "files": {
+    "collector.candidates.golden": "73af22dceb9b5a9744b587ff1527516dfae2566c5b43f34a5c77128c45c2190d",
+    "collector.authority.golden": "12cb396c84f43da82e995ee3a8a4fc2c76c8c26a860c64eb5bcea2cb9f76a3e4",
+    "collector.receipt.golden": "acf42307d2c3acb9ca0107a42b2de8eb1bf49899307a86f540158a37d5de0dcc",
+    "empty.candidates.golden": "3dc3bee872e1fe6f2ac87138125bf993b4911b56dbd67e138a72d7e80f98717a",
+    "empty.authority.golden": "2522b79dab341570de05c110d0f68c2550993be7de68f93a58566bd67630ba7e",
+    "empty.receipt.golden": "2e14f60e85e9983a2b3f805c70efdd8333cb923d4ac5e4815d5343dab1e38838",
+    "populated.candidates.golden": "aa542702ef9e97990bfccb0c8d17a239fa0af3ac3f986cd4a9ab6dcec402ed3a",
+    "populated.authority.golden": "40452e84386097d48fc78898eb0ff30fde95ea78e5cacc55ce56c54a1f3005dc",
+    "populated.receipt.golden": "e0f447218ffe7a14f92513dbddcdea6e758959226b71284352355ed3c06362b6"
+  }
+}

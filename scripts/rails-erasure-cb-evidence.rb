@@ -27,7 +27,9 @@ begin
   authority = JSON.parse(authority_bytes)
   validation_now = defined?(ERASURE_CB_VALIDATION_NOW) ? ERASURE_CB_VALIDATION_NOW : Time.now
   events = ErasureCbSupport.completed_authority(authority_bytes, candidate_bytes, validation_now: validation_now)
-  dates = events.to_h { |row| [row.fetch('hmac'), row.fetch('erasedAt')] }
+  axiom = authority.fetch('version') == 3 ? authority.fetch('sources').fetch('axiom') : authority
+  deletions_by_account = axiom.fetch('withoutAddress').to_h { |row| [row.fetch('account'), row] }
+  held_by_address = axiom.fetch('heldByAddress')
   ActiveRecord::Base.logger = nil
   hash_email = ->(email) { ErasureCbSupport.hash_email(email, key) }
   user_ids = Hash.new { |h, k| h[k] = [] }
@@ -37,6 +39,18 @@ begin
   live_users = Hash.new { |h, k| h[k] = [] }
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
+  # Rails no longer logs the address of a deletion. The opt-out it left behind
+  # still says whose address this was, so the account's own log can date it. Only
+  # if everything agrees: the log never names this address, no custody receipt
+  # speaks for it, its opt-outs name one account, and that account is erased
+  # under its own id. Anything else stays without a date.
+  deletion_by_account = lambda do |digest, users, bindings, unresolved, custody|
+    ids = bindings.map(&:first).uniq
+    next nil if custody || unresolved.positive? || held_by_address.include?(digest) || ids.length != 1
+    owner = users.find { |user| user.id == ids.first }
+    next nil unless owner && /\Auser_#{owner.id}_[0-9a-f]{8}@example\.com\z/.match?(owner.email.to_s)
+    deletions_by_account[ErasureCbSupport.rails_account_hmac(owner.id, key)]
+  end
   ErasureCbSupport.fact_family('transaction')
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
@@ -134,8 +148,10 @@ begin
           otherLiveUsers: live_users[digest].uniq.count { |id| id != bound_id } }
       end
       ErasureCbSupport.fact_family('authority')
-      source_record = events.find { |row| row.fetch('hmac') == digest }
       custody_records = authority.dig('sources', 'custody', 'records') || []
+      by_account = deletion_by_account.call(digest, users, optout_bindings[digest], unresolved_bindings[digest], custody_records.any? { |row| row.fetch('hmac') == digest })
+      source_record = events.find { |row| row.fetch('hmac') == digest }
+      source_record ||= by_account && by_account.merge('erasedAt' => by_account.fetch('firstStartedAt'), 'source' => 'axiom-completed-deletion-start')
       # A custody row rejected by the existing resolver must not be reopened by
       # the clockless fallback (including unresolved upper-bound evidence).
       unresolved_custody = source_record.nil? && custody_records.find { |row| row.fetch('hmac') == digest }
@@ -144,8 +160,13 @@ begin
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
       extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, railsUserCount: users.length, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
-      extra[:authoritySource] = source_record.fetch('source') if source_record
-      erasure_at = dates[digest]
+      if source_record
+        extra[:authoritySource] = source_record.fetch('source')
+        # A custody receipt doesn't say either of these.
+        extra[:firstDeletionStartedAt] = source_record['firstStartedAt']
+        extra[:lastDeletionCompletedAt] = source_record['lastCompletedAt']
+      end
+      erasure_at = source_record&.fetch('erasedAt')
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
       ErasureCbSupport.fact_family('facts')
       facts << { hmac: digest, evidence: extra.merge({ erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' }) }
