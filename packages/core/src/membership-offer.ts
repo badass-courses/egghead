@@ -301,6 +301,9 @@ export function membershipDestination(origin: string | undefined) {
       origin === MEMBERSHIP_APEX
         ? "egghead-individual-apex-cancel-v1"
         : "egghead-individual-cancel-v1",
+    /** Past invoices on the Manage profile: required on for the apex, off elsewhere.
+     * The cancel-only profile never shows them. */
+    portalInvoices: origin === MEMBERSHIP_APEX,
   } as const;
 }
 
