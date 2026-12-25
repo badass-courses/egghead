@@ -153,7 +153,7 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 			// Sol r4 pay p2: the buyer may pay between the retrieve and the expire,
 			// and Stripe then refuses the expire. A finished session reports its
 			// status, so web shows already paid; anything else stays an error.
-			const again = await readAfterFailedClose(readAgain(stripe, session.id), 'signup', session.id)
+			const again = await readAfterFailedClose(readAgain(stripe, session.id), 'signup', session.id, error)
 			if (again.status === 'open') throw error
 			return again
 		})
