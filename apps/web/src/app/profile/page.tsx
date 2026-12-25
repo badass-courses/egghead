@@ -162,10 +162,13 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
       : await getMembershipBillingSummary(currentUser.id);
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
-  // A teammate's billing is null, so they never see it.
-  const pastDueText = teammateMembership
-    ? null
-    : pastDueNotice(membershipBilling, Boolean(teamSubscription));
+  // Manage Membership and cancel. A past-due member can lose library access
+  // while Stripe still retries the card, and is exactly who needs them.
+  const showsBillingControls =
+    !teammateMembership && (hasLibraryMembership || Boolean(membershipBilling?.pastDue));
+  // A past-due plan always shows both buttons the notice names (above). A
+  // teammate's billing is null, so they never see it.
+  const pastDueText = pastDueNotice(membershipBilling);
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
   const membershipDescription = isEggheadFreeMode()
@@ -347,7 +350,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               ) : null}
             </div>
 
-            {hasLibraryMembership && !teammateMembership ? (
+            {showsBillingControls ? (
               <div className="grid w-full justify-items-stretch gap-3 md:w-auto md:min-w-48">
                 {teamSubscription ? (
                   <Link

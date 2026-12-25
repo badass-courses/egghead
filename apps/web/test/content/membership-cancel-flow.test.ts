@@ -94,7 +94,7 @@ afterEach(() => {
 describe("membership cancel flow", () => {
   it("sends a production member's cancel to the builder portal's cancel flow", async () => {
     production();
-    const { adapter } = member();
+    const { adapter } = member({ status: "past_due" });
     api.portal.mockResolvedValue("https://billing.stripe.com/p/session/cancel");
     await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBe(
       "https://billing.stripe.com/p/session/cancel",
@@ -113,7 +113,7 @@ describe("membership cancel flow", () => {
     "sends an adopted team's owner to the adopted portal (flow %s)",
     async (flow) => {
       production();
-      member({}, adoptedFields);
+      member({ status: "past_due" }, adoptedFields);
       api.adopted.mockResolvedValue("https://billing.stripe.com/p/session/adopted");
       await expect(getMembershipBillingPortalUrl("buyer", flow)).resolves.toBe(
         "https://billing.stripe.com/p/session/adopted",
@@ -136,7 +136,7 @@ describe("membership cancel flow", () => {
     "sends a guest buyer's plan to the guest portal (flow %s)",
     async (flow) => {
       production();
-      member({ metadata: guestStamp });
+      member({ status: "past_due", metadata: guestStamp });
       api.guest.mockResolvedValue("https://billing.stripe.com/p/session/guest");
       await expect(getMembershipBillingPortalUrl("buyer", flow)).resolves.toBe(
         "https://billing.stripe.com/p/session/guest",
@@ -156,7 +156,7 @@ describe("membership cancel flow", () => {
     },
   );
 
-  it("checks an adoption first, then a guest stamp, then the regular portal", async () => {
+  it("sends an adopted row to the adopted portal even with a guest stamp, and a stamp with a userId to the regular portal", async () => {
     production();
     api.adopted.mockResolvedValue("https://billing.stripe.com/p/session/adopted");
     member({ metadata: guestStamp }, adoptedFields);
@@ -207,7 +207,7 @@ describe("membership cancel flow", () => {
     ["a member", { ownerId: "buyer" }],
     ["an adopted team", adoptedFields],
   ])("refuses the cancel flow for %s outside the production writer", async (_, fields) => {
-    const { fallback } = member({}, fields);
+    const { fallback } = member({ status: "past_due" }, fields);
     await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
     expect(api.direct).not.toHaveBeenCalled();
     expect(api.portal).not.toHaveBeenCalled();
@@ -221,11 +221,11 @@ describe("membership cancel flow", () => {
   // with 400. The profile then shows the billing-unavailable notice.
   it("turns a builder refusal of the cancel flow into no URL", async () => {
     production();
-    member();
+    member({ status: "past_due" });
     api.portal.mockRejectedValue(new FixedMessageError("Membership payments are unavailable"));
     await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
     production();
-    member({}, adoptedFields);
+    member({ status: "past_due" }, adoptedFields);
     api.adopted.mockRejectedValue(new FixedMessageError("Membership payments are unavailable"));
     await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
   });
@@ -256,4 +256,61 @@ it.each([
     },
   });
   expect(await getMembershipBillingSummary("buyer")).toMatchObject({ pastDue });
+});
+
+const summaryPlan = {
+  status: "past_due",
+  current_period_end: 1_900_000_000,
+  latest_invoice: null,
+  items: {
+    data: [
+      {
+        quantity: 3,
+        price: {
+          id: "price_fixture",
+          currency: "usd",
+          unit_amount: 2500,
+          billing_scheme: "per_unit",
+          recurring: { interval: "year", interval_count: 1 },
+        },
+      },
+    ],
+  },
+};
+// Each row as its writer stores it: native checkouts through the store,
+// adopted Rails teams through the handover store.
+it.each([
+  [
+    "a signed-in team",
+    { metadata: { bulk: "true", userId: "buyer" } },
+    { ownerId: "buyer", membershipKind: "team", seats: 3 },
+    true,
+  ],
+  [
+    "a guest team",
+    { metadata: { ...guestStamp, bulk: "true" } },
+    { ownerId: "buyer", membershipKind: "team", seats: 3 },
+    true,
+  ],
+  ["an adopted Rails team", {}, { ...adoptedFields, membershipKind: "team", seats: 3 }, true],
+  [
+    "an individual plan",
+    { metadata: { bulk: "false", userId: "buyer" } },
+    { ownerId: "buyer", membershipKind: "individual", seats: 1 },
+    false,
+  ],
+  [
+    "a team handed back to Rails",
+    {},
+    {
+      ...adoptedFields,
+      handover: { ...adoptedFields.handover, state: "released", releasedAt: 2 },
+      membershipKind: "team",
+      seats: 3,
+    },
+    false,
+  ],
+])("marks %s's billing summary team %s", async (_, plan, fields, team) => {
+  member({ ...summaryPlan, ...plan }, fields);
+  expect(await getMembershipBillingSummary("buyer")).toMatchObject({ pastDue: true, team });
 });
