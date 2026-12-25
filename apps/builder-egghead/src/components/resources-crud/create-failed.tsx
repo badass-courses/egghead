@@ -4,7 +4,10 @@
  */
 export function CreateFailed() {
 	return (
-		<p role="alert" className="text-destructive text-sm">
+		<p
+			role="alert"
+			className="bg-destructive text-destructive-foreground rounded-md p-3 text-sm"
+		>
 			Something went wrong. Your post may still have been created, so check{' '}
 			<a className="underline" href="/posts" target="_blank">
 				the post list
