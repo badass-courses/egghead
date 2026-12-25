@@ -54,8 +54,9 @@ the event. `egghead-subscription-payment-receipt` then:
    the outcome. The suppression rule is
    [the renewal notice's](../renewal/README.md#renewal-specific-suppression). Only the
    Postmark call sits between the claim and the record:
-   - a suppression lookup or row that can't be read, a render error or a configuration
-     error throws before the claim, and the step retries;
+   - a suppression lookup or row that can't be read, a plan that starts later than our
+     clock, a render error or a configuration error throws before the claim, and the step
+     retries;
    - Postmark 401, 403 or 429 accepted nothing: the claim is `released` and the step
      throws, so Inngest retries and takes the claim back (per-invoice concurrency 1).
      When the retries run out, `onFailure` alerts and the row stays `released`;

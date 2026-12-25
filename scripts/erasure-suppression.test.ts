@@ -135,7 +135,7 @@ void test("import filter skips suppressed addresses", async () => {
         { email: address, id: 1 },
         { email: "kept@example.test", id: 2 },
       ],
-      check,
+      () => check,
     ),
     [{ email: "kept@example.test", id: 2 }],
   );
@@ -192,8 +192,7 @@ void test("missing key refuses imports and sends with a counted address-free war
     warn: (message: string) => warnings.push(message),
   };
   assert.deepEqual(
-    await unsuppressedRows(
-      [{ email: address }],
+    await unsuppressedRows([{ email: address }], () =>
       createSuppressionCheck({ ...input, purpose: "import" }),
     ),
     [],

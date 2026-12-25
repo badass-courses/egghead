@@ -11,7 +11,7 @@ Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whites
 | Condition              | Imports                                                                                                    | Mail                                                                                |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | Active hash matches    | Skip progress/feed rows; refuse access run; block cold recovery                                            | Refuse delivery and verification tokens, except the one form-scoped allowance below |
-| Hash is lifted         | Still held without explicit source-bound import authority                                                  | Generic mail and SDK tokens still refuse; an account lift is not mail consent       |
+| Hash is lifted         | Held, except progress and feed rows of the Rails account the lift names (below)                            | Generic mail and SDK tokens still refuse; an account lift is not mail consent       |
 | Key missing or empty   | Import no new rows                                                                                         | Refuse with `erasure_suppression_key_missing: send_refused count=1`                 |
 | Table/lookup fails     | Stop before writes                                                                                         | Stop, do not silently allow                                                         |
 | Import address missing | Progress/cold skip or refuse; access retains unresolved-identity holds and checks current target addresses | Not a supported recipient                                                           |
@@ -28,6 +28,8 @@ Re-registration is allowed, as in Rails. **Leave `EGGHEAD_ERASURE_BLOCK_REGISTRA
 The generic token adapter, public Auth.js email endpoint, invites, lifecycle mail, broadcasts and imports never consult or consume the allowance. They remain blocked while the entry is active. The allowance is **not** an address-wide suppression bypass.
 
 Only Auth.js's completed email sign-in callback, after verifying and consuming the link, sets `liftedAt` and `liftedSource = 'self sign-in'`. Its `verificationRequest` callback cannot lift. The row, original source and load timestamp remain. A structured `erasure_suppression_lifted` log contains only time and source, no address, hash, token or nonce. Replayed or invalid links do not add a lift. Only explicitly named account-access lookups may honour the lift. Generic sends, SDK verification tokens and imports retain the tombstone; a lift timestamp alone is not source-bound import proof.
+
+**The one exception is the progress and feed-token imports.** They take a lifted address's row when the lift names the Rails account the row belongs to (`railsReturnedUserId`), by the same rule as the access bridge (`apps/web/src/access/account-lift.ts`). The Rails address and the matched CourseBuilder address must each be unlisted or lifted for that account. A lift for another account, one from a sign-in, a future lift, or a new erasure since keeps the row out. The deleted account's own rows stay out. Cold recovery and the access run still hold every lifted address.
 
 State model: `suppressed → allowance → link_pending → lifted`. Allowance expiry returns to suppression but does not reset the daily quota. Token-insert failure rolls back its claim; delivery failure does not authorize another email that day. The builder currently exposes Egghead OAuth rather than its own email-entry form and gets no allowance path; its generic mail lookup retains all tombstones, while its separately named account-access predicate may honour a lift.
 
@@ -51,7 +53,7 @@ The requested-link sender is private to the Auth.js provider closure. It takes o
 
 Every path uses `isImportIdentitySuppressed` in the shared core. A match on either side refuses that identity. A missing required email or source HMAC also refuses it. Null, empty and whitespace-only addresses after Ruby-compatible normalization are missing evidence, not a digest candidate. They are held before progress identity matching or any grant/token writes; the shared HMAC primitive refuses an empty normalized address. Access source preflight still leaves null or blank source-email identities held by its planner; each actual mutation checks its current recipient in the write transaction.
 
-Imports read one hash-list snapshot per source run or batch, not one query per source row. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
+Imports read one hash-list snapshot per source run or batch, not one query per source row. If someone in it is listed, progress and feed imports read the lifts once as well; a missing column or an unreadable lift stops them before writes. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
 
 ## Operator export and load
 
@@ -93,6 +95,12 @@ Do not run these steps during implementation. An approved operator owns the live
 7. Require the committed loader receipt with matching digest and verified count. Reruns are idempotent. Lease the same existing key into both apps and import jobs. Privately verify Ruby/Node digest agreement with an invented known-answer address; do not print a key or real address, or send live mail as a probe.
 8. Before stopping Rails, repeat export and append-only load after intervening erasures. Rails-off waits on a fresh final sync, verified keys, and the deployed two-step self-sign-in behavior. Future erasures append the same normalized HMAC through an approved privacy workflow. Before erasing a newly confirmed subject, run `pnpm erasure:lift-check --hashes <private-subject-hashes-file>` with a reader lease; active lifts cause nonzero exit and require the [explicit approved re-arm](./returned-payer-lift.md#explicit-approved-re-arm). Its completed Axiom/custody receipt event must be strictly after the lift. Historical bootstrap/top-up never re-arms; capture time proves no new erasure. Re-erasure produces the same HMAC, so top-up alone cannot detect it. The desk's external erase wrapper must call the check/re-arm step. Unconfirmed asks and a missed operational re-arm remain residuals. This adds no public erasure endpoint.
 
+## Imports and erasures
+
+**Don't start a progress or feed import while an erasure runs, or the other way round.** An import reads the list once per batch, so it can write back someone whose address was added after that read.
+
+For a member with a lift, the import checks for itself: it reads the lift again in the write transaction and locks it. If the lift has ended, it stops with "A lift ended during this import". Run it again.
+
 ## Fresh feed-token export after this change
 
 **Old feed exports cannot be used for the next import.** The importer requires the current four-column source-HMAC header independently of row validation. Every nonempty data row must contain valid source-HMAC proof before any other validation can reject it. A missing or malformed HMAC on an invalid-token row refuses the whole sync before the target connection or absent-row revocation. Header-only legacy exports and headerless files are refused; an empty current-format export is separately refused as having no valid rows. They have token/email SHA256 but no Rails source email HMAC. A SHA256 cannot be converted back to the address or to the keyed suppression digest. Obtain a fresh export even if an old file otherwise parses successfully.
@@ -108,6 +116,11 @@ bin/rails runner /approved/path/rails-export-feed-tokens.rb /private/new-feed-ex
 The export runs in a repeatable-read, explicitly read-only Rails transaction. The output columns are `rails_user_id,token_sha256,email_sha256,email_hmac`. Only the Rails id and hashes leave Rails. The exclusive mode-600 file never overwrites a file; missing source emails or an export failure remove this attempt's partial file. Require the successful count-only completion receipt before using it. Transfer the completed file through the approved private channel, never attach it to a PR. The historical SQL export constant and old two/three-column CSVs are diagnostic references only, not valid input for a new sync.
 
 Run the existing feed-token dry run on the fresh file, review its match/revocation counts, and obtain the existing live-load approval before `--apply`. Source HMAC evidence uses the same unchanged key as the target suppression list. Suppressed rows are excluded from matches; existing full-sync absent-row revocation and its mass-revoke guard remain in force.
+
+**Read two counts in the dry run before `--apply`:**
+
+- `suppressedByErasure`: members the suppression list keeps out. The sync revokes their token, which is right for someone erased.
+- `liftedButHeld`: members whose lift covers only one of their two addresses, the one in Rails or the one here. **If `activeTokens` is above 0, stop.** The sync would switch off a working feed for that many members. Lift the other address first. If it already ran, lift it and import again: the same feed URL then works again.
 
 Offline exporter verification: `ruby scripts/rails-export-feed-tokens.test.rb` uses synthetic users with no Rails/database and checks HMAC parity, private output, overwrite refusal, incomplete-file cleanup and missing-key refusal.
 

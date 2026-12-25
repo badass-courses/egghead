@@ -1,3 +1,4 @@
+import { DO_NOT_CONTACT_SOURCE } from "../db/erasure-suppression";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -118,6 +119,7 @@ export type LiftHeld = {
   kind: ReturnedClassification["kind"] | "identity_held";
   reason:
     | ReturnedClassification["reason"]
+    | "asked_never_to_be_contacted"
     | "current_cb_source_binding_unproven"
     | "not_a_payer"
     | "deletion_requests_not_read"
@@ -312,6 +314,11 @@ export async function planReturnedLifts(input: {
       counts.held++;
       if (subject.paid) counts.paidHeld++;
     };
+    // No proof and no approval overrides this: the person asked for no contact at all.
+    if (before.source === DO_NOT_CONTACT_SOURCE) {
+      hold("asked_never_to_be_contacted", "identity_held");
+      return;
+    }
     if (payersOnly && !subject.paid) {
       hold("not_a_payer");
       return;

@@ -54,6 +54,12 @@ export type Hit = {
   key: Row;
   column: string;
   kind: "email" | "reference" | "user-reference";
+  /** It names an account this run already deleted, not a newer one at the address. */
+  erasedAccount?: true;
+  /** The account the row belongs to, if it says. */
+  owner?: string;
+  /** When the row was made. Missing if its table doesn't say. */
+  createdAt?: Cell;
 };
 export type Discovery = {
   matches: Map<string, Match>;
@@ -211,7 +217,8 @@ export async function discover(
     references?: Map<string, Set<string>>;
     expectedCandidateSha?: string;
     requiredHashes?: string[];
-    requiredSubjects?: { id: string; hmac: string }[];
+    /** People already deleted, with the ids of their deleted memberships. */
+    requiredSubjects?: { id: string; hmac: string; memberships: string[] }[];
     onReadTimeout?: (error: unknown) => Promise<void>;
   } = {},
 ): Promise<Discovery> {
@@ -248,14 +255,41 @@ export async function discover(
     owners.add(hmac);
     references.set(value, owners);
   };
-  const hit = (hmac: string, table: string, row: Row, column: string, kind: Hit["kind"]) => {
+  // A row can name only the membership, never the person, as a membership's role does.
+  const erasedIds = (options.requiredSubjects ?? []).flatMap(({ id, hmac, memberships }) =>
+    [id, ...memberships].map((value) => ({ value, hmac })),
+  );
+  const erasedAccounts = new Set(erasedIds.map(({ value }) => value));
+  const dated = new Set(
+    columns.filter((column) => column.column === "createdAt").map((column) => column.table),
+  );
+  const hit = (
+    hmac: string,
+    table: string,
+    row: Row,
+    column: string,
+    kind: Hit["kind"],
+    value?: string,
+  ) => {
+    const erased =
+      value !== undefined && erasedAccounts.has(value) ? { erasedAccount: true as const } : {};
     const keyRow = Object.fromEntries(
       primary(columns, table).map((name) => [name, row[name] ?? null]),
     );
-    const identity = sha({ hmac, table, keyRow, column, kind });
+    const identity = sha({ hmac, table, keyRow, column, kind, ...erased });
     if (!seenHits.has(identity)) {
       seenHits.add(identity);
-      result.hits.push({ hmac, table, key: keyRow, column, kind });
+      const owner = table === "egghead_User" ? row["id"] : row["userId"];
+      result.hits.push({
+        hmac,
+        table,
+        key: keyRow,
+        column,
+        kind,
+        ...erased,
+        ...(typeof owner === "string" ? { owner } : {}),
+        ...(dated.has(table) ? { createdAt: row["createdAt"] ?? null } : {}),
+      });
     }
   };
   const scan = async (table: string, census: boolean) => {
@@ -268,7 +302,7 @@ export async function discover(
       db,
       table,
       columns,
-      select,
+      select: dated.has(table) ? [...select, "createdAt"] : select,
       decodeBinary: true,
       ...(table === "egghead_ContentResource" ? { pageSize: 25 } : {}),
       page: async (rows) => {
@@ -284,6 +318,7 @@ export async function discover(
                   row,
                   column,
                   subjects.get(value) === hmac ? "user-reference" : "reference",
+                  value,
                 );
             const emails = values.flatMap(extractEmails);
             await sequence([...new Set(emails.filter((s) => s.includes("@")))], async (email) => {
@@ -325,10 +360,10 @@ export async function discover(
     subjects.set(id, match.hmac);
     reference(id, match.hmac);
   }
-  for (const subject of options.requiredSubjects ?? [])
-    if (hashes.has(subject.hmac)) {
-      subjects.set(subject.id, subject.hmac);
-      reference(subject.id, subject.hmac);
+  for (const { value, hmac } of erasedIds)
+    if (hashes.has(hmac)) {
+      subjects.set(value, hmac);
+      reference(value, hmac);
     }
   for (const [id, owners] of options.references ?? [])
     for (const hmac of owners) if (matchedHashes.has(hmac)) reference(id, hmac);
@@ -411,6 +446,8 @@ export async function schemaSql(db: Db, columns: Column[]) {
 }
 const orderedCells = (value: Row) =>
   Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b));
+/** Equal for equal rows, whatever order their columns were selected in. */
+export const rowDigest = (row: Row) => sha(orderedCells(row));
 export async function lockPrimaryRows(
   db: Db,
   columns: Column[],
@@ -434,8 +471,7 @@ export async function lockPrimaryRows(
       refuse("LOCKED_PRIMARY_KEY_DRIFT");
     for (const row of batch.rows) {
       const actual = byKey.get(keyOf(row));
-      if (!actual || sha(orderedCells(actual)) !== sha(orderedCells(row)))
-        refuse("LOCKED_PRIMARY_KEY_DRIFT");
+      if (!actual || rowDigest(actual) !== rowDigest(row)) refuse("LOCKED_PRIMARY_KEY_DRIFT");
       result.push(actual);
     }
   });
@@ -520,7 +556,8 @@ export async function targeted(input: {
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
-  // this is not global mapping-first ordering and requires external writer/DDL quiet.
+  // this is not global mapping-first ordering. A writer taking the same rows in another
+  // order can deadlock with this one: MySQL stops one side, and either is safe to rerun.
   await read("egghead_MerchantCustomer", "userId", [id]);
   await sequence(
     [...policyTables].filter((table) => table !== "egghead_User"),

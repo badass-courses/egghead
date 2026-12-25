@@ -27,6 +27,7 @@ import {
   isSignupLinkRowFor,
   signupCheckoutIdentifier,
 } from "../apps/web/src/signup/native-signup-identifiers";
+import { date } from "./erasure-cb-date";
 import {
   boundRailsId,
   preAxiomHold,
@@ -52,6 +53,7 @@ export const scalar = z.preprocess(
   z.union([z.string(), z.number(), z.boolean(), z.null(), binaryCell]),
 );
 export type Cell = z.infer<typeof scalar>;
+export { date };
 export type Row = Record<string, Cell>;
 export type Snapshot = Record<string, Row[]>;
 export type Column = { table: string; column: string; dataType: string; primary: boolean };
@@ -244,14 +246,6 @@ export function keyed(value: unknown, key: string): string {
   return createHmac("sha256", key)
     .update(JSON.stringify(canonical(value)))
     .digest("hex");
-}
-export function date(value: Cell | undefined): number | null {
-  if (typeof value !== "string") return null;
-  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(value)) return null;
-  const parsed = Date.parse(
-    /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value.replace(" ", "T")}Z`,
-  );
-  return Number.isFinite(parsed) ? parsed : null;
 }
 function rows(snapshot: Snapshot, table: string): Row[] {
   return snapshot[`egghead_${table}`] ?? [];

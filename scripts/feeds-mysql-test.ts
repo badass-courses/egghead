@@ -56,6 +56,14 @@ async function main() {
   try {
     const ddl = readFileSync(new URL("sql/erasure-suppression.sql", import.meta.url), "utf8");
     await connection.query(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+    const [columns] = await connection.query<mysql.RowDataPacket[]>(
+      "SHOW COLUMNS FROM egghead_ErasureSuppression LIKE 'railsReturnedUserId'",
+    );
+    if (columns.length === 0) {
+      const lift = readFileSync(new URL("sql/returned-payer-lift.sql", import.meta.url), "utf8");
+      const start = lift.indexOf("ALTER TABLE");
+      await connection.query(lift.slice(start, lift.indexOf(";", start)));
+    }
   } finally {
     await connection.end();
   }
