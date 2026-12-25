@@ -462,7 +462,8 @@ const billingPage = async (fake: Fake, team: Team, userId: string) => {
 
 // --- Running the script ----------------------------------------------------
 
-type Hook = (sql: string) => Promise<unknown> | undefined;
+/** Runs before each statement. "skip": the statement quietly does nothing. */
+type Hook = (sql: string) => Promise<unknown> | "skip" | undefined;
 const connectTo =
   (fake: Fake, hook: Hook = () => undefined, target = "f".repeat(64)) =>
   async (): Promise<ChangeDeps> => {
@@ -470,8 +471,7 @@ const connectTo =
     const query = connection.query.bind(connection);
     Object.assign(connection, {
       query: async (sql: string, values?: unknown[]) => {
-        await hook(sql);
-        return query(sql, values);
+        return (await hook(sql)) === "skip" ? [[]] : query(sql, values);
       },
     });
     return { db: connection, stripe: fake.stripe, target, live: true, hash };
@@ -769,26 +769,71 @@ void test("an event that waits for the change writes its billing and keeps the n
   assert.deepEqual(await administrators(team), everywhere(team, team.next));
 });
 
-void test("the change waits for an event that got there first, and keeps its billing", async () => {
-  const fake = fakeStripe();
-  const team = await teamOf(fake, "signed");
+/** Start the change while someone else has the plan row, then let them write. */
+async function behind(fake: Fake, team: Team, sql: string, values: unknown[]) {
   const run = await change(fake, team);
   const held = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
   await held.beginTransaction();
   await held.query("SELECT id FROM egghead_Subscription WHERE id = ? FOR UPDATE", [
     team.subscriptionId,
   ]);
-  const applying = run.apply();
+  const applying = Promise.allSettled([run.apply()]);
   await untilBlocked();
-  await held.query(
-    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.currentPeriodEnd', ?) WHERE id = ?",
-    [PERIOD_END + DAY, team.subscriptionId],
-  );
+  await held.query(sql, [...values, team.subscriptionId]);
   await held.commit();
   await held.end();
-  assert.equal((await applying).state, "done");
-  assert.equal(Reflect.get(await storedState(team), "currentPeriodEnd"), PERIOD_END + DAY);
-  assert.deepEqual(await administrators(team), everywhere(team, team.next));
+  const [result] = await applying;
+  return result;
+}
+
+void test("the change waits for whoever got there first, and judges what they wrote", async () => {
+  const fake = fakeStripe();
+  // An event: its billing stays.
+  const renewed = await teamOf(fake, "signed");
+  const applied = await behind(
+    fake,
+    renewed,
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.currentPeriodEnd', ?) WHERE id = ?",
+    [PERIOD_END + DAY],
+  );
+  assert.equal(applied.status, "fulfilled");
+  assert.equal(Reflect.get(await storedState(renewed), "currentPeriodEnd"), PERIOD_END + DAY);
+  assert.deepEqual(await administrators(renewed), everywhere(renewed, renewed.next));
+  // The new administrator's seat was taken away.
+  const seatless = await teamOf(fake, "signed");
+  const refused = await behind(
+    fake,
+    seatless,
+    "UPDATE egghead_Subscription SET fields = JSON_REMOVE(fields, '$.membershipState.assignments[1]') WHERE id = ?",
+    [],
+  );
+  await refuses(
+    refused.status === "rejected" ? Promise.reject(refused.reason) : Promise.resolve(),
+    "NEW_ADMINISTRATOR_NOT_ON_TEAM",
+  );
+  assert.deepEqual(await administrators(seatless), everywhere(seatless, seatless.old));
+  assert.deepEqual(inStripe(fake, seatless), stripeNames(seatless, seatless.old));
+});
+
+void test("a write that did nothing is seen before the commit", async () => {
+  const fake = fakeStripe();
+  await mapInOrder(
+    [
+      "UPDATE egghead_Subscription",
+      "UPDATE egghead_MerchantCustomer",
+      "UPDATE egghead_OrganizationMembership",
+    ],
+    async (statement) => {
+      const team = await teamOf(fake, "moved");
+      const run = await change(fake, team);
+      await refuses(
+        run.apply(connectTo(fake, (sql) => (sql.startsWith(statement) ? "skip" : undefined))),
+        "TEAM_RECORDS_DISAGREE",
+      );
+      assert.deepEqual(await administrators(team), everywhere(team, team.old));
+      assert.deepEqual(inStripe(fake, team), stripeNames(team, team.old));
+    },
+  );
 });
 
 // --- A customer of their own -------------------------------------------------
@@ -853,6 +898,12 @@ void test("a running plan of their own refuses, wherever it is known", async () 
   const here = await teamOf(fake, "signed");
   await ownCustomer(fake, here.next, "past_due");
   assert.deepEqual((await change(fake, here)).dry.refusals, ["NEW_ADMINISTRATOR_HAS_A_PLAN"]);
+  // Only we know it: in Stripe that customer has another address.
+  const oursOnly = await teamOf(fake, "signed");
+  const elsewhere = fake.customers.get(await ownCustomer(fake, oursOnly.next, "active"));
+  assert.ok(elsewhere);
+  elsewhere.email = "accounts@example.invalid";
+  assert.deepEqual((await change(fake, oursOnly)).dry.refusals, ["NEW_ADMINISTRATOR_HAS_A_PLAN"]);
   // Only Stripe knows it.
   const stripeOnly = await teamOf(fake, "signed");
   await ownCustomer(fake, stripeOnly.next, "active", false);
@@ -986,13 +1037,23 @@ void test("the team has to be a running one that is billed here", async () => {
     importedOnly.subscriptionId,
   ]);
   assert.deepEqual(await dry(importedOnly), ["RAILS_OWNS_BILLING"]);
-  // Stripe says Rails, now or at the next planned switch.
-  const marked = await teamOf(fake, "moved");
-  const customer = fake.customers.get(marked.customerId);
-  assert.ok(customer);
-  customer.metadata["egghead_owner_timeline"] = `rails@0;cb@1700000000;rails@${nowSeconds + DAY}`;
-  customer.metadata["egghead_owner"] = "rails";
-  assert.deepEqual(await dry(marked), ["RAILS_OWNS_BILLING"]);
+  // Stripe says Rails: until a planned switch, after one, or unreadably.
+  await mapInOrder(
+    [
+      [`rails@0;cb@${nowSeconds + DAY}`, "cb"],
+      [`rails@0;cb@1700000000;rails@${nowSeconds + DAY}`, "rails"],
+      ["rails@0;cb@1700000000", "rails"],
+      ["sometime", "cb"],
+    ] as const,
+    async ([timeline, owner]) => {
+      const marked = await teamOf(fake, "moved");
+      const customer = fake.customers.get(marked.customerId);
+      assert.ok(customer);
+      customer.metadata["egghead_owner_timeline"] = timeline;
+      customer.metadata["egghead_owner"] = owner;
+      assert.deepEqual(await dry(marked), ["RAILS_OWNS_BILLING"], timeline);
+    },
+  );
 });
 
 void test("records that disagree about the administrator stop it", async () => {
@@ -1243,6 +1304,24 @@ void test("only the approved plan runs, for a day, on the database it was made f
   );
   await refuses(run.apply(), "PLAN_MISMATCH");
   assert.deepEqual(await administrators(team), everywhere(team, team.old));
+
+  // Stripe changed after the dry run: they bought a plan of their own.
+  const bought = await teamOf(fake, "signed");
+  const overtaken = await change(fake, bought);
+  await ownCustomer(fake, bought.next, "active", false);
+  await refuses(overtaken.apply(), "NEW_ADMINISTRATOR_HAS_A_PLAN");
+  assert.deepEqual(await administrators(bought), everywhere(bought, bought.old));
+
+  // Finishing one that stopped needs the same approval, too.
+  const paused = await teamOf(fake, "signed");
+  const resumed = await halfway(fake, paused);
+  await refuses(resumed.apply(connectTo(fake, undefined, "e".repeat(64))), "PLAN_MISMATCH");
+  const approved = await readFile(resumed.base[1] ?? "", "utf8");
+  await writeFile(resumed.base[1] ?? "", approved.replace("case-1", "case-2"));
+  await refuses(resumed.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(inStripe(fake, paused), stripeNames(paused, paused.old));
+  await writeFile(resumed.base[1] ?? "", approved);
+  assert.equal((await resumed.apply()).state, "done");
 
   const late = await teamOf(fake, "signed");
   const old = await change(fake, late);
