@@ -77,6 +77,9 @@ async function linkedGithubUser(providerAccountId: string) {
  */
 async function findGithubMember(github: { id: string; emails: readonly string[] }) {
   requireConstrainedAuth();
+  // Without it, nothing would hold the session to the member chosen here.
+  const callback = runningGithubCallback();
+  if (!callback) throw new Error("GitHub sign-in ran outside its callback");
   const linked = await linkedGithubUser(github.id);
   const found = await github.emails.reduce(
     async (previous, email) => {
@@ -98,8 +101,7 @@ async function findGithubMember(github: { id: string; emails: readonly string[] 
   const refused = await isLoginOnlySuppressed(email);
   if (found.suppressed || refused || isErasureSentinelUser({ id, email })) return null;
   // Auth.js gets only the address, so the session is held to this id as well.
-  const callback = runningGithubCallback();
-  if (callback) callback.memberId = id;
+  callback.memberId = id;
   return email;
 }
 
@@ -170,7 +172,8 @@ export function getLoginOnlyAuthStorage() {
       throw new Error("Login-only registration is closed");
     },
     // Auth.js looks a GitHub member up again after `findGithubMember` chose one.
-    // If a link or address changed in between, no session is stored.
+    // If a link or address changed in between, no session is stored. Nor is one
+    // stored, or an old one ended, once the callback itself has ended.
     //
     // Auth.js never sees the session a GitHub callback replaces, so it is ended
     // here: that browser can no longer use it. The new one is stored first, and
@@ -180,10 +183,11 @@ export function getLoginOnlyAuthStorage() {
       const github = runningGithubCallback();
       if (github && github.memberId !== session.userId)
         throw new Error("GitHub sign-in reached a member it did not choose");
+      github?.signal.throwIfAborted();
       const created = await adapter.createSession(session);
       const replaced = github?.replacedSession;
       try {
-        if (replaced) await adapter.deleteSession?.(replaced);
+        if (replaced && !github?.signal.aborted) await adapter.deleteSession?.(replaced);
       } catch {
         console.error("[auth] GitHub sign-in could not end the replaced session");
       }

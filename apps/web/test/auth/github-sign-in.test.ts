@@ -61,9 +61,13 @@ vi.mock("next/server", async (importOriginal) => {
 });
 vi.mock("node:timers/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:timers/promises")>()),
-  // The response floor; its timing has its own tests.
-  setTimeout: async () => {},
+  // The response floor: skip the wait and move the clock it reads. Its timing
+  // has its own tests.
+  setTimeout: async (ms: number) => {
+    clock.skipped += ms;
+  },
 }));
+const clock = vi.hoisted(() => ({ skipped: 0 }));
 const headers = new Headers({ host: "github-sign-in.example.test", "x-forwarded-proto": "https" });
 vi.mock("next/headers", () => ({
   headers: async () => headers,
@@ -148,6 +152,9 @@ const github = {
   id: GITHUB_ID,
   emails: new Array<GithubEmail>(),
   down: "",
+  /** The endpoints asked, in order, and what happens during each request. */
+  calls: new Array<string>(),
+  during: async (_call: string): Promise<void> => {},
   /** The most addresses GitHub gives per page, whatever is asked. */
   largestPage: 100,
 };
@@ -199,6 +206,10 @@ beforeEach(() => {
   db.fails = false;
   db.during = async () => {};
   logs.length = 0;
+  const now = performance.now.bind(performance);
+  vi.spyOn(performance, "now").mockImplementation(() => now() + clock.skipped);
+  github.calls.length = 0;
+  github.during = async () => {};
   Object.assign(github, { id: GITHUB_ID, emails: verified(MEMBER), down: "", largestPage: 100 });
   seedUser("member", MEMBER);
   seedUser("other", OTHER);
@@ -225,6 +236,8 @@ beforeEach(() => {
     const call = url.pathname.split("/").at(-1);
     if (!["github.com", "api.github.com"].includes(url.hostname))
       throw new Error("Unexpected network");
+    github.calls.push(String(call));
+    await github.during(String(call));
     if (github.down === call) return Response.json({ message: "down" }, { status: 503 });
     if (call === "access_token")
       return Response.json({ access_token: ACCESS_TOKEN, token_type: "bearer", scope: "" });
@@ -273,12 +286,8 @@ async function request(jar: Jar, path: string, body?: URLSearchParams, signal?: 
   return response;
 }
 
-/** Sign in from the start, and report where the browser ends up. */
-async function signIn(
-  jar: Jar = new Map(),
-  answer: Record<string, string> = { code: CODE },
-  signal?: AbortSignal,
-) {
+/** Ask to sign in, and report where the browser is sent. */
+async function startSignIn(jar: Jar) {
   const csrf: unknown = await (await request(jar, "csrf")).json();
   const csrfToken = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
   if (typeof csrfToken !== "string") throw new Error("Missing CSRF token");
@@ -287,12 +296,20 @@ async function signIn(
     "signin/github",
     new URLSearchParams({ csrfToken, callbackUrl: `${BASE}/profile` }),
   );
-  const authorize = new URL(start.headers.get("location") ?? "");
+  return new URL(start.headers.get("location") ?? "");
+}
+/** Sign in from the start, and report where the browser ends up. */
+async function signIn(
+  jar: Jar = new Map(),
+  answer: Record<string, string> = { code: CODE },
+  signal?: AbortSignal,
+) {
+  const authorize = await startSignIn(jar);
   const state = authorize.searchParams.get("state");
   const before = db.sql.length;
   const response = await request(
     jar,
-    `callback/github?${new URLSearchParams({ ...answer, ...(state ? { state } : {}) })}`,
+    `callback/github?${new URLSearchParams({ ...(state ? { state } : {}), ...answer })}`,
     undefined,
     signal,
   );
@@ -535,15 +552,17 @@ describe("everyone else is refused", () => {
     const { authConfig } = await import("../../src/coursebuilder/auth-config");
     const { withLoginOnlyRequestPhase } =
       await import("../../src/coursebuilder/login-only-deferred-work");
-    const providerAccountId = String(GITHUB_ID);
-    const answer = withLoginOnlyRequestPhase(async () =>
-      authConfig.callbacks.signIn({
-        account: { provider: "github", type: "oauth", providerAccountId },
-        profile: { email: MEMBER },
-        user: { id: "member", email: MEMBER },
-      }),
-    );
-    expect(await answer).toBe("/login?error=GithubNoMember");
+    const callback = vi.spyOn(authConfig.callbacks, "signIn");
+    expect((await signIn()).location).toBe(`${BASE}/profile`);
+    const [decided] = callback.mock.calls[0] ?? [];
+    if (!decided?.profile) throw new Error("Missing GitHub profile");
+    const ask = async (input: typeof decided) =>
+      withLoginOnlyRequestPhase(async () => authConfig.callbacks.signIn(input));
+    expect(await ask(decided)).toBe(true);
+    // The same profile. Entries leave out the decision, which has a symbol key.
+    const undecided = Object.fromEntries(Object.entries(decided.profile));
+    expect(undecided).toMatchObject({ id: GITHUB_ID, email: MEMBER });
+    expect(await ask({ ...decided, profile: undecided })).toBe("/login?error=GithubNoMember");
   });
   it("a GitHub response cannot claim to be a member", async () => {
     github.emails = verified(UNKNOWN);
@@ -563,6 +582,21 @@ describe("everyone else is refused", () => {
   });
 });
 
+/** End the callback early, by hand, while its work goes on for a moment. */
+async function earlyEnd(how: string) {
+  const leave = new AbortController();
+  const timers = vi.spyOn(globalThis, "setTimeout");
+  const { GITHUB_CALLBACK_TIMEOUT_MS } = await import("../../src/coursebuilder/github-callback");
+  const end = async () => {
+    const limit = timers.mock.calls.find(([, delay]) => delay === GITHUB_CALLBACK_TIMEOUT_MS);
+    if (!limit) throw new Error("Missing time limit");
+    if (how === "the browser leaves") leave.abort();
+    else limit[0]();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  return { signal: leave.signal, end };
+}
+
 describe("a sign-in that cannot finish", () => {
   it.each([
     ["no member", NO_MEMBER, () => (github.emails = verified(UNKNOWN))],
@@ -581,37 +615,130 @@ describe("a sign-in that cannot finish", () => {
     expect(db.sql).not.toContain(Q.deleteSession);
   });
   it.each([
-    ["a second member past the first page", () => [MEMBER, ...strangers(99), OTHER], 100],
-    ["a suppressed address past the first page", () => [MEMBER, ...strangers(99), UNKNOWN], 100],
-    ["a full page and no word of another", () => [MEMBER, ...strangers(99)], 100],
+    ["an unread second member", () => [MEMBER, ...strangers(99), OTHER], 100],
+    ["an unread suppressed address", () => [MEMBER, ...strangers(99), UNKNOWN], 100],
+    ["exactly one full page", () => [MEMBER, ...strangers(99)], 100],
     ["a short page that names a next one", () => [MEMBER, ...strangers(50)], 50],
-  ])("more addresses than were read: %s", async (_kind, emails, largestPage) => {
+  ])("fails closed on a list that may go on: %s", async (_kind, emails, largestPage) => {
     await suppress(UNKNOWN);
     Object.assign(github, { emails: verified(...emails()), largestPage });
     await expectRefused(UNFINISHED);
+    // One page is read, and nobody is looked up from part of a list.
+    expect(github.calls).toEqual(["access_token", "user", "emails"]);
+    expect(db.sql).toEqual([]);
+  });
+  const linkToOther = () => {
+    db.accounts.length = 0;
+    seedLink("other");
+  };
+  const moveAddress = () => {
+    seedUser("member", "moved@example.test");
+    seedUser("other", MEMBER);
+  };
+  // The link is read for the choice, by Auth.js before its `signIn` callback,
+  // then for the session. A change shows from the read after the one named.
+  it.each([
+    ["a link appears", "just after the choice", false, linkToOther, Q.userByEmail, 1, NO_MEMBER],
+    [
+      "a link appears",
+      "just before the session",
+      false,
+      linkToOther,
+      Q.userByAccount,
+      2,
+      UNFINISHED,
+    ],
+    ["the link moves", "just after the choice", true, linkToOther, Q.userByAccount, 1, NO_MEMBER],
+    [
+      "the link moves",
+      "just before the session",
+      true,
+      linkToOther,
+      Q.userByAccount,
+      2,
+      UNFINISHED,
+    ],
+    [
+      "the address moves",
+      "just after the choice",
+      false,
+      moveAddress,
+      Q.userByEmail,
+      1,
+      UNFINISHED,
+    ],
+    [
+      "the address moves",
+      "just before the session",
+      false,
+      moveAddress,
+      Q.userByAccount,
+      2,
+      UNFINISHED,
+    ],
+  ])(
+    "%s to another member %s",
+    async (_change, _when, linked, change, statement, read, expected) => {
+      if (linked) seedLink("member");
+      const jar: Jar = new Map();
+      let reads = 0;
+      db.during = async (sql) => {
+        if (sql === statement && ++reads === read) change();
+      };
+      expect((await signIn(jar)).location).toBe(expected);
+      expect(reads).toBeGreaterThanOrEqual(read);
+      expect(db.sessions.size).toBe(0);
+      expect(db.sql).not.toContain(Q.createSession);
+      expect(await sessionUser(jar)).toBeNull();
+      expectPrivateLogs();
+    },
+  );
+  it("a member lookup outside a GitHub callback", async () => {
+    const { getLoginOnlyAuthStorage } = await import("../../src/server/beta-auth-storage");
+    const { withLoginOnlyRequestPhase } =
+      await import("../../src/coursebuilder/login-only-deferred-work");
+    const { withGithubCallbackDeadline } = await import("../../src/coursebuilder/github-callback");
+    const { NextRequest } = await import("next/server");
+    const find = async () =>
+      getLoginOnlyAuthStorage().findGithubMember({ id: String(GITHUB_ID), emails: [MEMBER] });
+    await expect(withLoginOnlyRequestPhase(find)).rejects.toThrow("outside its callback");
+    expect(db.sql).toEqual([]);
+    const inside = async () => withGithubCallbackDeadline(find, new NextRequest(BASE));
+    expect(await withLoginOnlyRequestPhase(inside)).toBe(MEMBER);
   });
   it.each([
-    ["the GitHub id is linked to", () => seedLink("other")],
-    [
-      "the address moves to",
-      () => {
-        seedUser("member", "moved@example.test");
-        seedUser("other", MEMBER);
-      },
-    ],
-  ])("%s another member after one was chosen", async (_change, change) => {
+    ["GET", "callback/github", true],
+    ["GET", "callback/github/", true],
+    ["GET", "callback//github//", true],
+    ["GET", "/callback/github", true],
+    ["GET", "callback/./github", true],
+    ["GET", "callback\\github", true],
+    ["POST", "callback/github", true],
+    ["POST", "callback//github/", true],
+    ["HEAD", "callback/github", false],
+    ["GET", "callback/%67ithub", false],
+    ["GET", "callback%2Fgithub", false],
+    ["GET", "callback/github%2F", false],
+    ["GET", "callback/github%20", false],
+    ["GET", "callback/GitHub", false],
+    ["GET", "Callback/github", false],
+    ["GET", "callback/github;x", false],
+    ["GET", "callback/github/x", false],
+    ["POST", "callback/%67ithub", false],
+  ])("%s %s is a GitHub callback, or nothing: %s", async (method, path, isCallback) => {
+    const { NextRequest } = await import("next/server");
+    const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
     const jar: Jar = new Map();
-    let reads = 0;
-    // Read for the choice, by Auth.js before its callback, then for the session.
-    db.during = async (sql) => {
-      if (sql === Q.userByAccount && ++reads === 2) change();
-    };
-    expect((await signIn(jar)).location).toBe(UNFINISHED);
-    expect(reads).toBe(3);
-    expect(db.sessions.size).toBe(0);
-    expect(db.sql).not.toContain(Q.createSession);
-    expect(await sessionUser(jar)).toBeNull();
-    expectPrivateLogs();
+    const state = (await startSignIn(jar)).searchParams.get("state") ?? "";
+    const input = new NextRequest(
+      `${BASE}/api/auth/${path}?${new URLSearchParams({ code: CODE, state })}`,
+      { method, headers: { cookie: [...jar].map((pair) => pair.join("=")).join("; ") } },
+    );
+    const response = await (method === "POST" ? POST : GET)(input);
+    const signedIn = response.headers.get("location") === `${BASE}/profile`;
+    expect(signedIn).toBe(isCallback);
+    expect(db.sessions.size).toBe(isCallback ? 1 : 0);
+    if (!isCallback) expect([github.calls, db.sql]).toEqual([[], []]);
   });
   it("cancelled at GitHub", async () => {
     const { location, sql } = await signIn(new Map(), { error: "access_denied" });
@@ -623,6 +750,13 @@ describe("a sign-in that cannot finish", () => {
     seedLink("member");
     github.down = call;
     await expectRefused(UNFINISHED);
+  });
+  it("a wrong state, with the real cookies", async () => {
+    const jar: Jar = new Map();
+    const { location, sql } = await signIn(jar, { code: CODE, state: "forged" });
+    expect(location).toBe(UNFINISHED);
+    expect([github.calls, sql]).toEqual([[], []]);
+    expect(await sessionUser(jar)).toBeNull();
   });
   it("no state cookie", async () => {
     const answer = await request(new Map(), `callback/github?code=${CODE}&state=forged`);
@@ -663,38 +797,80 @@ describe("a sign-in that cannot finish", () => {
     expect(await sessionUser(jar)).toBeNull();
     expectPrivateLogs();
   });
-  it.each([
-    ["the browser leaves", 499],
-    ["the time limit passes", 302],
-  ])("%s while the new session is stored: the old one stays", async (how, status) => {
-    const jar: Jar = new Map();
-    github.emails = verified(OTHER);
-    await signIn(jar);
-    github.emails = verified(MEMBER);
+  const EARLY_ENDS: Array<[string, number, string | null]> = [
+    ["the browser leaves", 499, null],
+    ["the time limit passes", 302, UNFINISHED],
+  ];
+  it.each(EARLY_ENDS)(
+    "%s during GitHub's answer: nothing follows",
+    async (how, status, expected) => {
+      const { signal, end } = await earlyEnd(how);
+      github.during = async (call) => {
+        if (call === "user") await end();
+      };
+      const { response, location } = await signIn(new Map(), { code: CODE }, signal);
+      expect([response.status, location]).toEqual([status, expected]);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(github.calls).toEqual(["access_token", "user"]);
+      expect(db.sql).toEqual([]);
+      expectPrivateLogs();
+    },
+  );
+  it.each(["before", "while"])("a callback that ended %s the session is stored", async (when) => {
+    // The database stays open here, so only the ended callback can stop it.
+    const { getLoginOnlyAuthStorage } = await import("../../src/server/beta-auth-storage");
+    const { withLoginOnlyRequestPhase } =
+      await import("../../src/coursebuilder/login-only-deferred-work");
+    const { withGithubCallbackDeadline } = await import("../../src/coursebuilder/github-callback");
+    const { NextRequest } = await import("next/server");
+    const storage = getLoginOnlyAuthStorage();
+    const expires = new Date("2099-01-01T00:00:00Z");
+    db.sessions.set("old", { sessionToken: "old", userId: "other", expires });
     const leave = new AbortController();
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    const { GITHUB_CALLBACK_TIMEOUT_MS } = await import("../../src/coursebuilder/github-callback");
-    let finished = false;
+    const cookie = `${SESSION}=old`;
+    const input = new NextRequest(BASE, { headers: { cookie }, signal: leave.signal });
     db.during = async (sql) => {
-      if (sql !== Q.createSession) return;
-      const limit = timers.mock.calls.find(([, delay]) => delay === GITHUB_CALLBACK_TIMEOUT_MS);
-      if (how === "the browser leaves") leave.abort();
-      else limit?.[0]();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      finished = true;
+      if (sql === Q.createSession) leave.abort();
     };
-    const { response } = await signIn(jar, { code: CODE }, leave.signal);
-    expect(response.status).toBe(status);
-    expect(finished).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(finished).toBe(true);
-    // The new row is stored, but nobody holds its cookie.
-    expect(db.sessions.size).toBe(2);
+    const store = async () => {
+      await storage.findGithubMember({ id: String(GITHUB_ID), emails: [MEMBER] });
+      if (when === "before") leave.abort();
+      return storage.createSession({ sessionToken: "new", userId: "member", expires });
+    };
+    const stored = withLoginOnlyRequestPhase(async () => withGithubCallbackDeadline(store, input));
+    if (when === "before") await expect(stored).rejects.toThrow("aborted");
+    else await stored;
+    expect([...db.sessions.keys()]).toEqual(when === "before" ? ["old"] : ["old", "new"]);
     expect(db.sql).not.toContain(Q.deleteSession);
-    db.during = async () => {};
-    expect(await sessionUser(jar)).toBe("other");
-    expectPrivateLogs();
+    expect(logs).toEqual([]);
   });
+  it.each(EARLY_ENDS)(
+    "%s while the new session is stored: the old one stays",
+    async (how, status, expected) => {
+      const jar: Jar = new Map();
+      github.emails = verified(OTHER);
+      await signIn(jar);
+      github.emails = verified(MEMBER);
+      const { signal, end } = await earlyEnd(how);
+      let finished = false;
+      db.during = async (sql) => {
+        if (sql !== Q.createSession) return;
+        await end();
+        finished = true;
+      };
+      const { response, location } = await signIn(jar, { code: CODE }, signal);
+      expect([response.status, location]).toEqual([status, expected]);
+      expect(finished).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(finished).toBe(true);
+      // The new row is stored, but nobody holds its cookie.
+      expect(db.sessions.size).toBe(2);
+      expect(db.sql).not.toContain(Q.deleteSession);
+      db.during = async () => {};
+      expect(await sessionUser(jar)).toBe("other");
+      expectPrivateLogs();
+    },
+  );
   it.each(["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "AUTH_DATABASE_URL", "POSTMARK_API_KEY"])(
     "%s missing: the constrained configuration is still required",
     async (name) => {
