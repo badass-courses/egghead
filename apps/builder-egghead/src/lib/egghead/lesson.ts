@@ -77,12 +77,20 @@ export async function createEggheadLesson(input: {
 
 	const eggheadLessonId = eggheadLessonResult.rows[0].id
 
-	await inngest.send({
-		name: EGGHEAD_LESSON_CREATED_EVENT,
-		data: {
-			id: eggheadLessonId,
-		},
-	})
+	try {
+		await inngest.send({
+			name: EGGHEAD_LESSON_CREATED_EVENT,
+			data: {
+				id: eggheadLessonId,
+			},
+		})
+	} catch (error) {
+		// Stopping here would leave this lesson with no post in the builder.
+		console.error(
+			`Lesson ${eggheadLessonId} created, but its event was not sent`,
+			error,
+		)
+	}
 
 	return eggheadLessonId
 }

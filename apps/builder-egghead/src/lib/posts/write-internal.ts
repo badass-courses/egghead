@@ -33,7 +33,6 @@ import {
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
 	endEggheadLesson,
-	getEggheadUserProfile,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -42,7 +41,7 @@ import {
 } from '../egghead'
 import { createNewPostVersion } from '../posts-version-query'
 import { EggheadTag } from '../tags'
-import { usesCourseBuilderPosts } from '../posts-new-query'
+import { requireEggheadProfile, usesCourseBuilderPosts } from '../posts-new-query'
 import {
 	refreshCourseChildren,
 	refreshPostInTypeSense,
@@ -178,7 +177,17 @@ export async function writePostUpdateToDatabase(input: {
 
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
 	const local = usesCourseBuilderPosts()
+	const { eggheadLessonId } = currentPost.fields
+	let eggheadUserId: number | undefined
 	if (!local) {
+		const nextHash = generateContentHash({
+			...currentPost,
+			fields: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug },
+		})
+		// A changed lesson gets a new version in this person's name. Look them up
+		// first: from here on, a failure would leave the edit half saved.
+		if (eggheadLessonId && nextHash !== versionHash(currentPost))
+			eggheadUserId = (await requireEggheadProfile(updatedById)).id
 		const postGuid = postSlug.split('~')[1] || guid()
 		await syncLegacyPost(currentPost, postUpdate, action, postSlug, postGuid)
 	}
@@ -204,19 +213,23 @@ export async function writePostUpdateToDatabase(input: {
 
 	// getPost may already have initialized the version on this read.
 	const previous = local ? updatedPost : currentPost
-	const currentContentHash = previous.currentVersionId?.split('~')[1]
 
-	if (newContentHash !== currentContentHash) {
-		await createNewPostVersion(updatedPost, updatedById)
-		if (local) updatedPost.currentVersionId = `version~${newContentHash}`
-		else if (updatedPost.fields.eggheadLessonId) {
-			const { id: eggheadUserId } = await getEggheadUserProfile(updatedById)
-			await createEggheadLessonVersion({
-				eggheadLessonId: updatedPost.fields.eggheadLessonId,
-				eggheadUserId,
-				versionNote: 'Post metadata updated',
-			})
+	try {
+		if (newContentHash !== versionHash(previous)) {
+			await createNewPostVersion(updatedPost, updatedById)
+			if (local) updatedPost.currentVersionId = `version~${newContentHash}`
+			else if (eggheadLessonId && eggheadUserId) {
+				await createEggheadLessonVersion({
+					eggheadLessonId,
+					eggheadUserId,
+					versionNote: 'Post metadata updated',
+				})
+			}
 		}
+	} catch (error) {
+		// The edit is saved by now, so carry on and update search.
+		if (local) throw error
+		console.error(`Post ${updatedPost.id} saved without a new version`, error)
 	}
 
 	try {
@@ -228,6 +241,8 @@ export async function writePostUpdateToDatabase(input: {
 
 	return updatedPost
 }
+
+const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]
 
 async function syncLegacyPost(
 	currentPost: Post,

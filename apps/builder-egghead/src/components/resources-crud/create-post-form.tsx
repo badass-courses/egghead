@@ -19,6 +19,8 @@ import {
 	Input,
 } from '@coursebuilder/ui'
 
+import { CreateFailed } from './create-failed'
+
 export function CreatePostForm({
 	resourceType,
 	onCreate,
@@ -49,17 +51,18 @@ export function CreatePostForm({
 		},
 	})
 
+	const [failed, setFailed] = React.useState(false)
 	const internalOnSubmit = async (values: {
 		fields: { title: string; postType: z.infer<typeof PostTypeSchema> }
 	}) => {
+		setFailed(false)
 		const resource = await createPost({
 			title: values.fields.title,
 			postType: PostTypeSchema.parse(values.fields.postType),
-		})
+		}).catch(() => null)
+		if (!resource) return setFailed(true)
 		form.reset()
-		if (resource) {
-			await onCreate(resource)
-		}
+		await onCreate(resource)
 	}
 
 	return (
@@ -107,6 +110,7 @@ export function CreatePostForm({
 						/>
 					)}
 				</div>
+				{failed && <CreateFailed />}
 				<div className="mt-4 flex gap-2">
 					{onCancel && (
 						<Button type="button" variant="outline" onClick={onCancel}>

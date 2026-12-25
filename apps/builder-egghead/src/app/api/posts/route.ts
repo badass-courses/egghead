@@ -132,6 +132,9 @@ export async function PUT(request: NextRequest) {
     });
     return NextResponse.json(updatedPost, { headers: corsHeaders });
   } catch (error) {
+    if (error instanceof PostWriteRefusal) {
+      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders });
+    }
     console.error("Failed to update post", error);
     return NextResponse.json(
       { error: "Failed to update post" },
