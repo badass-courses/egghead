@@ -46,6 +46,9 @@ on:
       - "scripts/sql/erasure-suppression.sql"
       - "apps/builder-egghead/test/fixtures/live-schema.sql"
       - "scripts/sql/rails-access-*"
+      - "scripts/github-links*"
+      - "scripts/sql/rails-github-links-export.sql"
+      - "apps/web/src/coursebuilder/github-disconnected.ts"
       - ".github/workflows/db-tests.yml"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -116,6 +119,10 @@ jobs:
         run: pnpm progress:import:test
       - name: Team handover Rails read (psql)
         run: pnpm subscription:rails-pg-test
+      - name: GitHub links Rails export (psql)
+        env:
+          GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm github:links:pg-test
 
   access-delta:
     runs-on: ubuntu-24.04
@@ -163,6 +170,12 @@ jobs:
           # Private test files go outside the checkout (scripts/private-scratch.ts).
           TMPDIR: ${{ runner.temp }}
         run: pnpm member:email-change:mysql-test
+      - name: GitHub links (native MySQL)
+        env:
+          GITHUB_LINKS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm github:links:mysql-test
       - name: Rails lockfile Ruby runtime
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
         with:
