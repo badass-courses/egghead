@@ -290,6 +290,10 @@ void describe("one grant per plan", () => {
     assertKept(run([edge, legacy()], withBoth([edge, legacy({})])), "ends_within_a_day");
     const past = plan({ ends: new Date(NOW + COVER_MARGIN_MS + 1000).toISOString() });
     assert.deepEqual(covered(run([past, legacy()], withBoth([past, legacy({})]))), [LEGACY]);
+    // Without a live row there is nothing to lose, so the open grant is never made.
+    const fresh = run([edge, legacy()]);
+    assert.equal(isLive(fresh.after, legacyRow()), false);
+    assert.deepEqual(review(fresh), []);
     // The next run, after they renew, tidies them up.
     const kept = run([edge, legacy()], withBoth([edge, legacy({})])).after;
     const later = run([plan({ ends: at(31) }), legacy()], kept, { atMs: NOW + 2 * DAY });
@@ -299,6 +303,11 @@ void describe("one grant per plan", () => {
   void test("an account plan without a seat for them, or one CourseBuilder runs, keeps both", () => {
     const noSeat = plan({ member: false });
     assertKept(run([noSeat, legacy()], withBoth([noSeat, legacy({})])), "no_seat");
+    // Somebody else has the seat they pay for.
+    const people = [PERSON, "302"];
+    const given = plan({ person: "302", seat: "8502" });
+    const before = withBoth([given, legacy({})], people);
+    assertKept(run([given, legacy()], before, { people }), "no_seat");
     const adopted: CbSnapshot = {
       ...withBoth(),
       handedOver: [{ organizationId: ids.org(ACCOUNT), sourceId: PLAN }],
@@ -373,6 +382,9 @@ void describe("one grant per plan", () => {
       at(-1),
     );
     assert.ok(isLive(run([plan(), legacy(own)], closed).after, legacyRow()));
+    // The same customer, but the old record names a Stripe subscription Rails has no account plan for.
+    const stored = { ...SAME_PLAN, stripeSubscriptionIdPresent: true };
+    assert.ok(isLive(run([plan(), legacy(stored)], closed).after, legacyRow()));
     // An old plan that never had an account beside it, and nobody to list.
     const alone = run([legacy(own)], closed);
     assert.ok(isLive(alone.after, legacyRow()));
