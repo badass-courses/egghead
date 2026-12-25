@@ -17,6 +17,7 @@ import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
 import { getEnv } from "../../env";
 import { getMembershipBillingSummary } from "../../subscriptions/billing";
+import { pastDueNotice } from "../../subscriptions/past-due-notice";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
 import { productionWriterRequested } from "../../subscriptions/production";
@@ -161,6 +162,10 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
       : await getMembershipBillingSummary(currentUser.id);
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
+  // A teammate's billing is null, so they never see it.
+  const pastDueText = teammateMembership
+    ? null
+    : pastDueNotice(membershipBilling, Boolean(teamSubscription));
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
   const membershipDescription = isEggheadFreeMode()
@@ -337,13 +342,8 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.
                 </p>
               ) : null}
-              {!teammateMembership &&
-              membershipBilling?.pastDue &&
-              !membershipBilling.cancelAtPeriodEnd ? (
-                <p className="mt-3 text-sm font-bold text-rust">
-                  Your last payment did not go through. Update your card under Manage Membership, or
-                  cancel below.
-                </p>
+              {pastDueText ? (
+                <p className="mt-3 text-sm font-bold text-rust">{pastDueText}</p>
               ) : null}
             </div>
 
