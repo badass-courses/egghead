@@ -25,6 +25,7 @@ import { ensurePersonalOrganization } from "./personal-organization";
 import { hasOverlappingBilling, membershipPortalConfiguration } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
 import { safeErrorSummary } from "./alerts";
+import { settleIndividualReservation } from "./individual-settle";
 import {
   advancePaymentAttempt,
   releaseUnpinnedAttempt,
@@ -144,6 +145,13 @@ export async function openTeamCheckout(input: {
           userId: buyer.user.id,
           organizationId: (await ensurePersonalOrganization(buyer.user)).organization.id,
         };
+  // An old individual checkout holds the personal organization. Settle it from
+  // Stripe first, so a finished or abandoned one does not block a team.
+  if (identity.kind === "signed") {
+    const settled = await settleIndividualReservation(services, identity);
+    if (settled === "pending") return teamPricing(quote) + "&error=checkout-pending";
+    if (settled === "support") return support;
+  }
   const decision = await reservePaymentAttempt(db, {
     buyer: identity,
     email,
@@ -155,8 +163,12 @@ export async function openTeamCheckout(input: {
   // attempt that never pinned its Stripe expiry is given back.
   const release = async (reason: TeamRefusal) => {
     try {
-      if (await releaseUnpinnedAttempt(db, decision.attempt))
-        console.warn(TEAM_ATTEMPT_RELEASED, { reason });
+      const result = await releaseUnpinnedAttempt(db, decision.attempt);
+      if (result === "released") console.warn(TEAM_ATTEMPT_RELEASED, { reason });
+      // Past the pin, or another tab released it first: normal. Anything else
+      // may leave the buyer blocked.
+      else if (result !== "pinned" && result !== "already-released")
+        console.warn(TEAM_ATTEMPT_KEPT, { reason, kept: result });
     } catch (error) {
       console.warn(TEAM_ATTEMPT_RELEASE_FAILED, { reason, error: safeErrorSummary(error) });
     }
@@ -182,6 +194,7 @@ export async function openTeamCheckout(input: {
 }
 
 export const TEAM_ATTEMPT_RELEASED = "[team] Released a checkout attempt that never reached Stripe";
+export const TEAM_ATTEMPT_KEPT = "[team] Kept a refused checkout attempt";
 const TEAM_ATTEMPT_RELEASE_FAILED = "[team] Could not release a refused checkout attempt";
 type TeamRefusal =
   | "identity"
