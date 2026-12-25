@@ -60,9 +60,7 @@ export async function saveLessonsWatchedSignedOut(): Promise<{ callAgain: boolea
   try {
     const user = await getCurrentUser();
     if (!user?.id) return { callAgain: false };
-    const { claimedLessonIds, callAgain } = await claimAnonymousLessonCompletions(user.id);
-    if (claimedLessonIds.length > 0) evictProgressSnapshots(user.id);
-    return { callAgain };
+    return await claimAnonymousLessonCompletions(user.id, () => evictProgressSnapshots(user.id));
   } catch (error) {
     logger.error(
       error instanceof Error ? error : new Error("Unknown anonymous lesson progress claim failure"),

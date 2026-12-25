@@ -424,6 +424,29 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     // The course has gained a lesson they haven't watched.
     await code.completeCourseIfFinished({ ...course, lessonIds: ["a", "b", "new"] });
     expect(await stored()).toEqual(finished);
+
+    // Old enough, and with a source of its own, that any change to the row would show.
+    await admin.query(
+      `UPDATE egghead_ResourceProgress SET updatedAt = '2020-01-01', completedAt = '2020-01-01',
+        fields = JSON_OBJECT('source', 'kept') WHERE resourceId = 'course'`,
+    );
+    const wholeRows = async () => {
+      const [rows] = await admin.query<RowDataPacket[]>(
+        "SELECT * FROM egghead_ResourceProgress ORDER BY resourceId",
+      );
+      return rows;
+    };
+    const before = await wholeRows();
+    await code.completeCourseIfFinished(course);
+    await code.completeCourseIfFinished(course);
+    expect(await wholeRows()).toEqual(before);
+
+    // One that was finished and then wasn't can be finished again.
+    await admin.query(
+      "UPDATE egghead_ResourceProgress SET completedAt = NULL WHERE resourceId = 'course'",
+    );
+    await code.completeCourseIfFinished(course);
+    expect((await stored())[2]).toMatchObject({ completedAt: expect.any(Date) });
   });
 
   it("adds lessons watched signed out, and leaves every row already there", async () => {

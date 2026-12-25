@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   saved: new Array<{ userId: string; resourceIds: readonly string[]; source: string }>(),
   save: async () => {},
   courses: new Array<object>(),
+  finishCourse: async () => {},
   evicted: new Array<string>(),
   logs: new Array<unknown>(),
 }));
@@ -38,7 +39,10 @@ vi.mock("../content/course", () => ({
 }));
 vi.mock("./course-progress", () => ({
   syncCourseProgressForUser: vi.fn(),
-  completeCourseIfFinished: async (input: object) => void state.courses.push(input),
+  completeCourseIfFinished: async (input: object) => {
+    await state.finishCourse();
+    state.courses.push(input);
+  },
 }));
 vi.mock("../content/lesson", () => ({
   getLessonById: async (id: string) => {
@@ -74,6 +78,7 @@ beforeEach(() => {
   for (const list of [state.lookups, state.saved, state.evicted, state.logs, state.courses])
     list.length = 0;
   state.save = async () => {};
+  state.finishCourse = async () => {};
   state.lessonLookup = async () => {};
   live();
 });
@@ -172,6 +177,25 @@ describe("lessons watched signed out", () => {
     ]);
     // A course that is gone is no reason to keep trying.
     expect([state.logs, state.cookie]).toEqual([[], undefined]);
+  });
+
+  it("show their ticks even when finishing the course fails, and it is tried again", async () => {
+    state.lessons.set("one", "react");
+    state.finishCourse = async () => {
+      throw new Error("write failed");
+    };
+    await openLesson();
+    expect(savedTo()).toEqual(["member"]);
+    expect(state.evicted).toEqual(["lesson-progress:member"]);
+    expect([state.courses, state.logs.length]).toEqual([[], 1]);
+
+    state.user = { id: "second" };
+    expect(await pending()).toBe(false);
+    state.user = { id: "member" };
+    state.finishCourse = async () => {};
+    await openLesson();
+    expect(state.courses).toHaveLength(1);
+    expect(state.cookie).toBeUndefined();
   });
 
   it("wait for the same member when saving fails, and never go to a second", async () => {

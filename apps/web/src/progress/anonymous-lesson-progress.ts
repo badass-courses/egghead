@@ -73,7 +73,8 @@ export async function hasLessonsToSaveFor(userId: string) {
 }
 
 // Anonymous progress is best-effort: response cookie writes cannot be merged atomically across
-// tabs, so simultaneous completions may race. Authenticated progress remains database-backed.
+// tabs, so simultaneous completions may race. One answered only after a sign-in and both claim
+// calls would bring back a list with no member. Authenticated progress remains database-backed.
 export async function recordAnonymousLessonCompletion(
   resourceId: string,
 ): Promise<AnonymousCompletionWriteResult> {
@@ -109,15 +110,16 @@ export async function anonymousLessonAccess(resourceId: string) {
  * The cookie is the visitor's own input: it gives at most
  * `ANONYMOUS_LESSON_LIMIT` ids, and only the id of a real lesson is stored.
  * Saving twice changes nothing, and a failure leaves them for this member.
+ * `onSaved` runs once the lessons are stored, even if their course then fails.
  */
-export async function claimAnonymousLessonCompletions(userId: string) {
+export async function claimAnonymousLessonCompletions(userId: string, onSaved?: () => void) {
   const { member, lessonIds: heldIds, hold, forget } = await heldLessons();
   if (heldIds.length === 0 || (member !== null && member !== userId)) {
-    return { claimedLessonIds: [], callAgain: false };
+    return { callAgain: false };
   }
   if (member === null) {
     hold({ member: userId, lessonIds: heldIds });
-    return { claimedLessonIds: [], callAgain: true };
+    return { callAgain: true };
   }
 
   // Null only when there is no such lesson. A database that can't answer throws.
@@ -130,6 +132,7 @@ export async function claimAnonymousLessonCompletions(userId: string) {
       resourceIds: claimedLessonIds,
       source: "anonymous_cookie_claim",
     });
+    onSaved?.();
     const slugs = new Set(lessons.flatMap((lesson) => lesson.parentCourseSlug ?? []));
     await Promise.all(
       [...slugs].map(async (slug) => {
@@ -141,5 +144,5 @@ export async function claimAnonymousLessonCompletions(userId: string) {
     );
   }
   forget();
-  return { claimedLessonIds, callAgain: false };
+  return { callAgain: false };
 }
