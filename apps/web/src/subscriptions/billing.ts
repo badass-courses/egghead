@@ -232,7 +232,13 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
       // Bought while signed out: the customer and plan carry the signup intent.
       if (isGuestPlan(membership.stripeSubscription.metadata))
         return await guestOwnerPortal(
-          { userId, customerId, subscriptionId, ...(flow ? { flow } : {}) },
+          {
+            userId,
+            customerId,
+            subscriptionId,
+            planMetadata: membership.stripeSubscription.metadata,
+            ...(flow ? { flow } : {}),
+          },
           getEggheadMysqlPool(),
         );
       return flow

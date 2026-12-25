@@ -11,6 +11,9 @@ export type GuestPortalInput = {
   userId: string;
   customerId: string;
   subscriptionId: string;
+  /** The plan's own Stripe metadata. Its intent stamp only picks among this
+   * user's intent rows; it can never bring in someone else's. */
+  planMetadata: Record<string, string>;
   flow?: PortalFlow;
 };
 
@@ -28,9 +31,10 @@ export function isGuestPlan(metadata: Record<string, string> | null | undefined)
  * regular portal refuses them. Web proves the owner from its own records: the
  * renewal resolver names this user as the plan's one native owner (subscription
  * row, merchant customer row and customer), the user is active and not erased,
- * and exactly one signup intent row is bound to this user. That row's intent id
- * goes to the builder, never one read from Stripe or the request. The builder
- * then checks that Stripe's customer and plan carry that same intent.
+ * and the plan's intent stamp names a signup intent row bound to this same user.
+ * The stamp only picks among this user's rows, so a buyer with two intent rows
+ * (two emails, or an email change) opens each plan with its own intent. The
+ * builder then checks that Stripe's customer and plan carry that same intent.
  */
 export async function guestOwnerPortal(
   input: GuestPortalInput,
@@ -44,10 +48,13 @@ export async function guestOwnerPortal(
     !(await activeUser(db, input.userId))
   )
     return null;
+  const stamp = z.uuid().safeParse(input.planMetadata["signup_intent_id"]);
+  if (!stamp.success) return null;
   const intents = intentRows.parse(
-    await db.execute("SELECT intentId FROM egghead_NativeSignupIntent WHERE userId = ?", [
-      input.userId,
-    ]),
+    await db.execute(
+      "SELECT intentId FROM egghead_NativeSignupIntent WHERE intentId = ? AND userId = ?",
+      [stamp.data, input.userId],
+    ),
   )[0];
   const intent = intents.length === 1 ? intents[0] : undefined;
   if (!intent) return null;
