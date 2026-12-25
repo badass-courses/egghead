@@ -52,9 +52,9 @@ export function acceptSignupStart(
 export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<void>;
 
 /** Postmark through the shared delivery path, which re-checks suppression. */
-export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
+export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  await sendEmail(
+  return sendEmail(
     signupEmail(
       plan.kind === "payment_received"
         ? { kind: plan.kind, to, from }
@@ -63,6 +63,38 @@ export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
     { apiKey: getEnv("POSTMARK_API_KEY") },
   );
 };
+
+export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
+  await deliverSignupStartEmail(plan, to);
+};
+
+/**
+ * The start, run now rather than deferred, for a click whose holder proved the
+ * link (continueSignupCheckout's reissue), so the click can say whether the
+ * email went. `sent` only for a checkout link that delivery sent, or logged
+ * where delivery is switched off. Anything else is `refused` and the buyer
+ * starts again from pricing, which routes them afresh: another route, an
+ * erased or held address, a route that needs the account database (that runs
+ * only deferred), or a failed send (which throws to the caller).
+ */
+export async function sendSignupStartNow(
+  input: {
+    readonly emailNormalized: string;
+    readonly plan: ProInterval;
+    readonly quote: SignupQuote;
+    readonly origin: string;
+  },
+  deps: SignupStartPlanDeps,
+  deliver: (
+    plan: SignupStartPlan,
+    to: string,
+  ) => Promise<{ readonly status: string }> = deliverSignupStartEmail,
+): Promise<"sent" | "refused"> {
+  const planned = await planSignupStartEmail(input, deps);
+  if (planned.kind !== "continue_checkout") return "refused";
+  const { status } = await deliver(planned, input.emailNormalized);
+  return status === "sent" || status === "suppressed" ? "sent" : "refused";
+}
 
 /**
  * Hand the start to the bounded deferred pipeline and return at once: routing,
