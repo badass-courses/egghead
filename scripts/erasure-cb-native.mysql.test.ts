@@ -848,10 +848,21 @@ void test("a request that names its account needs the time of day, or it can nam
   await assert.rejects(uma("2026-10-03T15:00:00.000Z"), UNPROVEN);
   // Filed as the day alone, it would mean midnight, and Uma would be erased.
   await uma("2026-10-03T00:00:00.000Z");
-  assert.throws(() => parseNativeRequests(namedFile("2026-10-03", true)), {
-    code: "NATIVE_REQUEST_TIME_REQUIRED",
-  });
-  assert.equal(parseNativeRequests(namedFile("2026-10-03T15:00:00Z", true)).requests.length, 1);
+  // So does a bare date something turned into a time, and a minute alone means
+  // its first second.
+  for (const at of [
+    "2026-10-03",
+    "2026-10-03T00:00:00Z",
+    "2026-10-03T00:00:00.000Z",
+    "2026-10-03T15:00Z",
+  ])
+    assert.throws(
+      () => parseNativeRequests(namedFile(at, true)),
+      { code: "NATIVE_REQUEST_TIME_REQUIRED" },
+      at,
+    );
+  for (const at of ["2026-10-03T15:00:00Z", "2026-10-03T00:00:00.001Z", "2026-10-03T00:00:01Z"])
+    assert.equal(parseNativeRequests(namedFile(at, true)).requests.length, 1, at);
   // By address alone, an earlier time only makes it refuse more.
   assert.equal(parseNativeRequests(namedFile("2026-10-03", false)).requests.length, 1);
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'uma'");
@@ -894,6 +905,25 @@ void test("an undone change without its move back stops every request for either
     await both(false);
     await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('back', 'someone')");
   });
+});
+
+void test("a change made twice and undone twice needs both moves back on record", async () => {
+  const [home, typo] = [mail("home"), mail("typo")];
+  const check = () => checkOwner(home, { at: "2026-10-09", owner: "twice" });
+  await plantEmailChange("twice", home, typo, "undone", october(2));
+  await plantEmailChange("twice", home, typo, "undone", october(4));
+  // Only the second undo was recorded, so the first is still a gap.
+  await plantEmailChange("twice", typo, home, "moved_back", october(5));
+  await assert.rejects(check(), FORMER);
+  // Two moves back, but both before the second change.
+  await db.execute(
+    "UPDATE egghead_MemberEmailChange SET createdAt = '2026-10-03' WHERE userId = 'twice' AND state = 'moved_back'",
+  );
+  await plantEmailChange("twice", typo, home, "moved_back", october(3));
+  await assert.rejects(check(), FORMER);
+  await plantEmailChange("twice", typo, home, "moved_back", october(5));
+  await check();
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'twice'");
 });
 
 void test("an undo counts from when it happened, for both addresses", async () => {

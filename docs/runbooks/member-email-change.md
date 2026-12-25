@@ -26,8 +26,8 @@ Rails import all rely on it.
 It leaves alone linked GitHub accounts, feed URLs, team seats and Stripe
 customers that Rails owns.
 
-It prints counts, codes and short hashes. It never prints an address, a name or
-a Stripe id.
+It prints counts, codes, hashes and the change's own id. It never prints an
+address, a name or a Stripe id.
 
 ## Before you start
 
@@ -42,16 +42,23 @@ a Stripe id.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
+  `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply, or it refuses with
+  `APPROVAL_REQUIRED`.
 - A new private folder for each attempt, on durable storage outside the
   repository, never a temporary directory. The folder needs mode 0700 and every
-  file in it 0600:
+  file in it 0600. Fill in the first three values, and keep the quotes:
 
   ```sh
+  CUSTODY="/full/path/to/the/private/custody/folder"
+  DATABASE="the database name"
+  BRANCH="the branch name"
   umask 077
-  PRIVATE="$(mktemp -d "$CUSTODY/member-email-change-XXXXXX")"
+  PRIVATE="$(mktemp -d "${CUSTODY:?}/member-email-change-XXXXXX")"
   ```
 
-  `$CUSTODY` is Lockjaw's own private folder.
+- A line in Lockjaw's private list for every folder, refused attempts and undos
+  included: the case, the account id and the folder. Folder names say nothing, so
+  [deleting them](#what-to-keep-and-when-to-delete-it) depends on it.
 
 The script checks that the suppression key is the one the erasure pass last
 used, and that a live Stripe key only ever meets the production database.
@@ -75,7 +82,7 @@ used, and that a live Stripe key only ever meets the production database.
 
    ```sh
    pnpm member:email-change --request "$PRIVATE/request.json" \
-     --plan "$PRIVATE/plan.json" --database <name> --branch <branch>
+     --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH"
    ```
 
 3. Read the result.
@@ -94,32 +101,69 @@ used, and that a live Stripe key only ever meets the production database.
 
 4. **Check each linked GitHub account.** The hash in the output can't say whose
    it is, and the count alone isn't a check.
-   - Lockjaw reads the member's `providerAccountId` from `egghead_Account`,
-     privately, and looks up its public username
-     (`https://api.github.com/user/<id>`).
+   - Lockjaw reads the member's linked accounts with a read-only login, and keeps
+     the output private:
+
+     ```sql
+     SELECT provider, providerAccountId FROM egghead_Account
+     WHERE userId = 'the account id' ORDER BY provider, providerAccountId;
+     ```
+
+   - Each GitHub `providerAccountId` has a public username at
+     `https://api.github.com/user/<providerAccountId>`.
    - Support asks the member for their GitHub username, without saying what we
      found.
    - The two must match, for every account. If one doesn't, or nobody can confirm
      it, stop.
 
-5. Apply that exact plan within 24 hours. `--expect-plan` is `planSha256` from
-   the dry run, and `--confirm-linked-accounts` is the number of accounts that
-   matched. The plan covers the whole request, so changing the case reference or
-   the reviewer needs a new dry run.
+5. Apply that exact plan. A first apply has to start within 24 hours of the dry
+   run; one that picks up a change it already started can come later.
+   `--expect-plan` is `planSha256` from the dry run, and
+   `--confirm-linked-accounts` is the number of accounts that matched. The plan
+   covers the whole request, so changing the case reference or the reviewer needs
+   a new dry run.
 
    ```sh
+   PLAN_SHA="planSha256 from the dry run"
+   LINKED="how many linked accounts matched"
    EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED=true pnpm member:email-change \
      --request "$PRIVATE/request.json" --plan "$PRIVATE/plan.json" \
-     --database <name> --branch <branch> --apply \
-     --expect-plan <sha256> --confirm-linked-accounts <n> \
+     --database "$DATABASE" --branch "$BRANCH" --apply \
+     --expect-plan "$PLAN_SHA" --confirm-linked-accounts "$LINKED" \
      --receipt "$PRIVATE/receipt.json"
    ```
 
    `"state":"done"` means everything agrees.
 
-6. Keep `receipt.json`. It is the only way to undo, and it holds both addresses.
-   Lockjaw keeps it privately for 30 days after `done`, then deletes it. If the
-   member is erased, Lockjaw deletes it at once.
+6. Keep the whole folder. `receipt.json` is the only way to undo.
+
+## What to keep, and when to delete it
+
+Every file here is personal data. `request.json` and `receipt.json` hold both
+addresses, and `plan.json` holds the account id and Stripe customer ids. Always
+delete the **whole folder**, never one file, and cross it off the list.
+
+- **A finished change or undo:** Lockjaw keeps its folder for 30 days after `done`
+  or `undone`, then deletes it. Until an undo says `undone`, keep its folder and
+  the original one.
+- **A refused attempt:** delete it once it's certain that nothing was recorded. A
+  dry run never records anything. For an apply, this must return no row for the
+  `id` in its `plan.json`:
+
+  ```sql
+  SELECT id, state, createdAt FROM egghead_MemberEmailChange
+  WHERE userId = 'the account id';
+  ```
+
+- **The member is erased:** delete every folder for that member as soon as the
+  pass reports a clean readback, refused attempts and undos included. Find them in
+  the list by account id, because one member can have several cases. Then run
+  this. It must print nothing:
+
+  ```sh
+  USER_ID="the account id"
+  grep -rlF -- "${USER_ID:?}" "${CUSTODY:?}"/member-email-change-*
+  ```
 
 ## If it stops partway
 
@@ -132,20 +176,49 @@ with the new address since.
 old address is already out. Run it again soon: until the two agree, checkout stays
 shut for the member and the change can't be undone.
 
-`TRY_AGAIN` means run the same command again, too.
+`TRY_AGAIN` and `UNEXPECTED_FAILURE` mean run the same command again, too. If it
+keeps happening, a person has to look.
+
+**`CHANGED_SINCE`: run the same command once more, and only once.** Two runs at the
+same time can stop one of them with nothing wrong.
+
+- `alreadyDone` means the other run finished it. There is nothing to repair.
+- `CHANGE_ALREADY_UNDONE` means it was undone since. Stop. The slow run may have
+  put the new address back in Stripe, so a person checks each of the member's
+  customers there by hand.
+- Anything else: stop. A person has to look.
+
+**`CHANGE_ALREADY_UNDONE`: stop.** Somebody undid this change, probably on purpose.
+Never make it again, in this folder or a new one, unless Support asks for it as a
+new request.
+
+`ADDRESS_SUPPRESSED`: stop. See the end of the next section.
 
 For any other refusal from an apply:
 
 1. **Keep the old folder and its receipt.** If the change was recorded, that
-   receipt is the only way to finish or undo it.
+   receipt is the only way to finish or undo it. Save these before you make a new
+   one, or "the old apply" will use the wrong files:
+
+   ```sh
+   OLD_PRIVATE="$PRIVATE"
+   OLD_PLAN_SHA="$PLAN_SHA"
+   ```
+
 2. Do a new dry run in a new folder.
 3. If that says `ANOTHER_CHANGE_UNFINISHED` or `ACCOUNT_EMAIL_MISMATCH`, the first
-   change was probably recorded. Go back to the old folder and run its apply
-   again. It finishes the change, or says it's already done. If it refuses, a
-   person has to look. Don't start another change on top of it.
-4. If the new dry run passes, run the old folder's apply once more before you
-   trust it. A change can have finished without printing so. If the old apply says
-   `done`, you are finished. Go on in the new folder only if it refuses again.
+   change was probably recorded. Run the old apply again, with the files in
+   `$OLD_PRIVATE` and `$OLD_PLAN_SHA`. It finishes the change, or says it's
+   already done. If it refuses, a person has to look. Don't start another change
+   on top of it.
+4. If the new dry run passes, run the old apply once more before you trust it. A
+   change can have finished without printing so.
+   - `done`: you are finished.
+   - `CHANGED_SINCE`, `CHANGE_ALREADY_UNDONE` or `ADDRESS_SUPPRESSED`: stop, as
+     above. The new dry run can pass because the change was undone, and applying it
+     would repeat a mistake somebody has already put right.
+   - `STRIPE_FAILED`, `TRY_AGAIN` or `UNEXPECTED_FAILURE`: keep to the old folder.
+   - Any other refusal: go on in the new folder.
 
 ### A pending change that keeps refusing
 
@@ -154,13 +227,22 @@ each customer is. Never edit its row, and never start another change on top of i
 
 1. Find the customer that stops it. It was mapped to another account, its owner
    changed, or it has an address that is neither of the two.
-2. A person works out whose it is and puts that one fact right: the mapping, the
-   owner, or the address in Stripe. Piston reviews the fix before anyone makes it.
+2. A person works out whose it is.
+   - **It really belongs to someone else now: leave it with them.** Never map it
+     back to get past this. Page Piston. The change stays pending until there is a
+     reviewed fix.
+   - **It's this member's and one fact is wrong:** put that right. It's the
+     mapping, the owner, or the address in Stripe, which must become one of the
+     change's two addresses. Piston reviews the fix before anyone makes it.
 3. Run the same apply again. It finishes the change.
 4. If the new address was the mistake, undo it now.
 
 `ADDRESS_SUPPRESSED` is different: an erasure has begun for one of the addresses.
-Stop, and leave it to the erasure runbook.
+Stop, and leave it to [the erasure runbook](erasure-cb-pass.md). The pass doesn't
+need the change to finish. It erases the account from either pending state and
+deletes the change's row with it. It finds the member's Stripe customers by their
+saved ids, so one that still has the other address is checked too. It never writes
+to Stripe, so that customer keeps the address it has.
 
 ## Undo
 
@@ -176,31 +258,35 @@ until the change reports `done`. If it stopped partway, run its apply again.
 already writing to Stripe could put the new address back after the undo. It would
 say `CHANGED_SINCE`, but it can't take that write back.
 
-Use a new private folder. `$RECEIPT` is the original change's `receipt.json`, in
-its own folder.
+Make a new private folder, as in ["Before you start"](#before-you-start). **Keep both
+folders until it says `undone`.** Finishing an undo that stopped partway needs the
+original receipt and the undo's own plan.
 
 Dry run:
 
 ```sh
+RECEIPT="/full/path/to/the/original/folder/receipt.json"
 pnpm member:email-change --undo "$RECEIPT" \
-  --plan "$PRIVATE/plan.json" --database <name> --branch <branch>
+  --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH"
 ```
 
-Then apply that plan within 24 hours. `--expect-plan` is `planSha256` from the
-undo's own dry run, not the original one:
+Then apply that plan, starting within 24 hours. Both values come from the undo's
+own dry run, not the original one:
 
 ```sh
+PLAN_SHA="planSha256 from the undo's dry run"
+LINKED="how many linked accounts the undo's dry run lists"
 EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED=true pnpm member:email-change \
   --undo "$RECEIPT" --plan "$PRIVATE/plan.json" \
-  --database <name> --branch <branch> --apply \
-  --expect-plan <sha256> --confirm-linked-accounts <n>
+  --database "$DATABASE" --branch "$BRANCH" --apply \
+  --expect-plan "$PLAN_SHA" --confirm-linked-accounts "$LINKED"
 ```
 
 `"state":"undone"` means everything agrees. It ends every session again.
 
 It runs only while nothing else about the member changed: the same address,
-linked accounts and Stripe customers, and nobody else on the old address. If it
-says `CHANGED_SINCE`, another dry run won't help. Go back to Support.
+linked accounts and Stripe customers, and nobody else on the old address. If its
+dry run says `CHANGED_SINCE`, another one won't help. Go back to Support.
 
 **Someone who moved more than once:** each change has its own receipt. Undo the
 newest first, then the one before it.
@@ -245,20 +331,20 @@ stops partway" before you treat the change as not made.
 | `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                                                                                           |
 | `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides.                                                                                                               |
 | `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire.                                                                                                                                                 |
-| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop.                                                                                                                                                                                       |
+| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop. The erasure pass can finish even if this change stopped partway.                                                                                                                      |
 | `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                                                                               |
 | `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support.                                                                                                                                                                    |
 | `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look.                                                                                                        |
 | `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                                                                              |
 | `ANOTHER_CHANGE_UNFINISHED`                                                                                | An earlier change, or the one you want to undo, is waiting on Stripe. Finish it from its own folder first.                                                                                                      |
-| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | There is nothing to undo, or it is undone already. Check that this is the right receipt.                                                                                                                        |
+| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | On an undo: there is nothing to undo, or it is undone already. Check that this is the right receipt. On an apply, somebody undid this change. Stop, and don't make it again.                                    |
 | `OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT`                                                                      | Rails already moved the member, and someone else has the old address now. Ending its access could hurt them. A person has to look.                                                                              |
 | `STRIPE_FAILED`                                                                                            | Our database has changed and Stripe may not have. Run the same command again soon.                                                                                                                              |
 | `TRY_AGAIN`                                                                                                | Another run, a checkout or a sign-up had the same rows. Another run may have recorded the change. Wait a minute, then run the same command again. If it keeps happening, look for another run before you retry. |
 | `UNEXPECTED_FAILURE`                                                                                       | The outcome is unknown. Keep the folder and run the same command again. If it repeats, a person has to look.                                                                                                    |
 | `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                 |
 | `PLAN_MISMATCH`                                                                                            | Something changed since the dry run. Follow "If it stops partway".                                                                                                                                              |
-| `CHANGED_SINCE`                                                                                            | On an undo, something else about the member changed. On an apply, the account or its record moved during the run, and Stripe may have the wrong address. A person has to compare the two.                       |
+| `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run. Run the same command once more, and follow "If it stops partway".                   |
 | `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                    |
 
 ## Before the first real member
@@ -296,4 +382,4 @@ never touches Stripe.
 5. Undo it from the receipt. Check that the first address signs in, the second
    doesn't, and the customer has the first address again.
 6. Leave the member on its first address, or remove it with the erasure runbook.
-7. Delete the private folder.
+7. Delete both private folders, and cross them off the list.

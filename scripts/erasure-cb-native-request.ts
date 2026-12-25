@@ -44,7 +44,9 @@ const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const nativeRequestSchema = z.strictObject({
   /** The address's suppression HMAC, never the address. */
   hmac: hmacSchema,
-  /** The person's own request. Date-only means midnight UTC; at most milliseconds. */
+  /** When the person's own message arrived, converted to UTC and never
+   * estimated: a local time written as UTC can put it before a move it came
+   * after. Date-only means midnight UTC; at most milliseconds. */
   requestedAt: z.union([
     z.iso.date(),
     z.iso.datetime().refine((value) => !/\.\d{4,}Z$/.test(value)),
@@ -101,6 +103,11 @@ export function decodeNativeRequestBytes(bytes: Uint8Array): string {
   }
 }
 
+/** A time of day with its seconds. Exact midnight is far more often a bare date
+ * that something filled in than a message that arrived then. */
+const isExactTime = (requestedAt: string) =>
+  /T\d{2}:\d{2}:\d{2}/.test(requestedAt) && Date.parse(requestedAt) % 86_400_000 !== 0;
+
 /** Strict and canonical: duplicate keys, reordering or reformatting all refuse.
  *
  * A request that names its account needs the time of day. Its proof is which
@@ -120,7 +127,7 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   // An account and the address it is claimed from only mean something together.
   if (file.requests.some(({ userId, askedHmac }) => (userId === undefined) !== !askedHmac))
     refuse("NATIVE_REQUEST_FILE_INVALID");
-  if (file.requests.some((request) => request.userId && !request.requestedAt.includes("T")))
+  if (file.requests.some((request) => request.userId && !isExactTime(request.requestedAt)))
     refuse("NATIVE_REQUEST_TIME_REQUIRED");
   if (canonicalNativeRequests(file) !== bytes) refuse("NATIVE_REQUEST_FILE_NONCANONICAL");
   return file;
@@ -334,16 +341,27 @@ const movedSince = (move: RecordedMove, requestedAt: string) =>
 const touches = (move: RecordedMove, hmac: string) =>
   move.oldHmac === hmac || move.newHmac === hmac;
 
-/** The undo of this change is on record: the same member, the other way, later. */
-const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
-  moves.some(
+/** The undo of this change is on record: the same member, the other way, later.
+ * Someone can make one change twice and undo both, so each undone change needs
+ * a move back of its own: from this one on, there must be as many as undos. */
+function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
+  const own = moves.filter((move) => move.userId === undone.userId);
+  const back = own.filter(
     (move) =>
       move.state === "moved_back" &&
-      move.userId === undone.userId &&
       move.oldHmac === undone.newHmac &&
       move.newHmac === undone.oldHmac &&
       move.movedAt >= undone.movedAt,
   );
+  const undos = own.filter(
+    (move) =>
+      UNDONE.has(move.state) &&
+      move.oldHmac === undone.oldHmac &&
+      move.newHmac === undone.newHmac &&
+      !(move.movedAt < undone.movedAt),
+  );
+  return back.length >= undos.length;
+}
 
 /**
  * Refuses a request that could mean someone other than who has its address now
@@ -371,6 +389,11 @@ const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
  * own changes only: another member's move to or from the address it has now,
  * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
+ *
+ * This proves only what operators recorded. An account could reach the address
+ * after the request by a change nobody recorded, then be moved off it here, and
+ * pass. So Support also confirms, some other way, that the account is the
+ * person's who asked.
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,

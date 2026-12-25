@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { z } from "zod";
+import { ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import { sealPlan, openPlan, inspectSentinel, type CliDependencies } from "./erasure-cb-pass";
@@ -6226,7 +6227,7 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   const request = {
     hmac: f.hmac,
-    requestedAt: "2023-01-02T00:00:00.000Z",
+    requestedAt: "2023-01-02T09:30:00.000Z",
     reviewer: "fixture-reviewer",
     supportReference: "case-fixture",
   };
@@ -6289,7 +6290,7 @@ void test("CLI native request: an address a member has left stops the run by nam
       "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'target',?,?,'done')",
       [randomUUID(), former, f.hmac],
     );
-    type Named = { hmac?: string; userId?: string; askedHmac?: string };
+    type Named = { hmac?: string; userId?: string; askedHmac?: string; requestedAt?: string };
     const file = async (request: Named) => {
       const bytes = canonicalNativeRequests({
         ...native.reviewed,
@@ -6339,16 +6340,20 @@ void test("CLI native request: an address a member has left stops the run by nam
     const suppressedAs = (to: string, from: string) =>
       f.db.execute("UPDATE egghead_ErasureSuppression SET hmac = ? WHERE hmac = ?", [to, from]);
     await suppressedAs(sha("not yet"), f.hmac);
-    await file(others);
     const preflight = path.join(f.dir, "preflight.json");
-    await assert.rejects(
-      runCli([...f.args, "--native-preflight", "--out", preflight], f.env, {
-        http: emptyHttp,
-        emit: f.emit,
-      }),
-      { code: "NATIVE_REQUEST_ACCOUNT_UNPROVEN" },
-    );
-    await assert.rejects(readFile(preflight), { code: "ENOENT" });
+    const refusesFirst = async (request: Named, code: string) => {
+      await file(request);
+      await assert.rejects(
+        runCli([...f.args, "--native-preflight", "--out", preflight], f.env, {
+          http: emptyHttp,
+          emit: f.emit,
+        }),
+        { code },
+      );
+      await assert.rejects(readFile(preflight), { code: "ENOENT" });
+    };
+    await refusesFirst(others, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    await refusesFirst({ ...others, requestedAt: "2023-01-02" }, "NATIVE_REQUEST_TIME_REQUIRED");
     await suppressedAs(f.hmac, sha("not yet"));
     await refuses({ userId: "target" }, "NATIVE_REQUEST_FILE_INVALID");
     await refuses({ askedHmac: former }, "NATIVE_REQUEST_FILE_INVALID");
@@ -6365,6 +6370,71 @@ void test("CLI native request: an address a member has left stops the run by nam
       { userId: "other" },
     ]);
   }));
+
+// The member asked while an operator's change waited on Stripe. The change can't
+// go on once their address is suppressed, so only the pass can finish.
+for (const state of ["stripe_pending", "undo_pending"])
+  void test(`CLI native request: a member whose email change stopped at ${state} is still erased, and their billing still holds`, async () =>
+    fixture(async (f) => {
+      await applyMigration(f, "0004-member-email-change.sql");
+      await nativeTarget(f);
+      // The address the account isn't on. Their Stripe customer still has it.
+      const stale = "stale@example.invalid";
+      const staleHmac = await suppressionHmac(stale, key);
+      const plant = (from: string, to: string, recorded: string, day: number) =>
+        f.db.execute(
+          "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'target',?,?,?,?)",
+          [randomUUID(), from, to, recorded, `2022-01-0${day}`],
+        );
+      if (state === "stripe_pending") await plant(staleHmac, f.hmac, state, 1);
+      else {
+        await plant(f.hmac, staleHmac, state, 1);
+        await plant(staleHmac, f.hmac, "moved_back", 2);
+      }
+      await f.db.execute(
+        "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
+      );
+      const billing = (status: string) => {
+        const read: string[] = [];
+        const http: typeof fetch = async (raw) => {
+          const url = new URL(raw instanceof Request ? raw.url : raw);
+          read.push(url.pathname);
+          const customer = { id: "cus_saved", email: stale };
+          const subscription = { id: "sub_saved", created: 100, status };
+          const data = url.search.includes(encodeURIComponent(stale))
+            ? [customer]
+            : url.pathname === "/v1/subscriptions" &&
+                url.searchParams.get("customer") === customer.id
+              ? [subscription]
+              : [];
+          return Response.json({ data, has_more: false });
+        };
+        return { http, read };
+      };
+      // By the saved customer, not by its address: a live plan is still seen.
+      await runCli([...f.args, "--out", `${f.out}.live`], f.env, {
+        http: billing("active").http,
+        emit: f.emit,
+      });
+      const held = await receiptData(`${f.out}.live`);
+      assert.equal(held.expectedDeleteCount, 0);
+      assert.equal(held.groups["paid"], 1);
+
+      const { http, read } = billing("canceled");
+      assert.equal(await runCli([...f.args, "--out", f.out], f.env, { http, emit: f.emit }), 0);
+      assert.ok(read.includes("/v1/subscriptions"));
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http, emit: f.emit }), 0);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_User WHERE id = 'target'"),
+        [],
+      );
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_MemberEmailChange"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT identifier, userId FROM egghead_MerchantCustomer"),
+        [{ identifier: "cus_saved", userId: ERASURE_SENTINEL_USER_ID }],
+      );
+    }));
 
 for (const userId of [undefined, "target"])
   void test(`CLI native request ${userId ? "filed by account" : "by address"}: stopped after the account is gone, a restart refuses and the readback finishes`, async () =>

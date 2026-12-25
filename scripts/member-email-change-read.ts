@@ -130,6 +130,17 @@ export async function readRecord(db: Connection, id: string, move: Move, lock = 
   return row.state;
 }
 
+/** An erasure has begun for either address. */
+export async function readSuppressed(db: Connection, move: Move, lock = "") {
+  const rows = await select(
+    db,
+    anyRow,
+    `SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac IN (?, ?) LIMIT 1${lock}`,
+    [move.fromHmac, move.toHmac],
+  );
+  return rows.length > 0;
+}
+
 /** Settled sign-ups; a `started` one also ends when its link expires. */
 const SETTLED_INTENTS = "'fulfilled', 'pay_fulfilled', 'pay_expired'";
 
@@ -214,12 +225,7 @@ export async function readDatabase(
   // Shared locks: an erasure or another member's change that lands first is
   // seen, and one that comes later waits for this commit.
   const forShare = lock ? " FOR SHARE" : "";
-  const suppressed = await select(
-    db,
-    anyRow,
-    `SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac IN (?, ?) LIMIT 1${forShare}`,
-    [move.fromHmac, move.toHmac],
-  );
+  const suppressed = await readSuppressed(db, move, forShare);
   const record = await readRecord(db, id, move, lock);
   const unfinished = await select(
     db,
@@ -264,7 +270,7 @@ export async function readDatabase(
     toHeldByAnother: another.some((holder) => placed(holder.email, move) !== "from"),
     fromHeldByAnother: another.some((holder) => placed(holder.email, move) === "from"),
     toWasAnothers: anothers.length > 0,
-    suppressed: suppressed.length > 0,
+    suppressed,
     toReserved: open.some((intent) => intent.identityHmac === move.toHmac),
     checkoutOpen: reservationOpen || open.some((intent) => intent.identityHmac !== move.toHmac),
     rails: await railsPlace(db, move, user?.legacyRailsUserId ?? null),

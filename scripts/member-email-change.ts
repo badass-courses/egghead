@@ -54,6 +54,7 @@ import {
   readDatabase,
   readRecord,
   readStripe,
+  readSuppressed,
   type StripeClient,
 } from "./member-email-change-read";
 
@@ -185,7 +186,8 @@ async function moveAccount(
 
 /** Set and read back every customer this plan changes. Safe to repeat. A
  * resume can come much later, so each customer is proved again just before its
- * write: still this member's, and this change still waiting on Stripe.
+ * write: still this member's, this change still waiting on Stripe, and no
+ * erasure begun for either address.
  */
 async function moveCustomers(
   deps: ChangeDeps,
@@ -206,11 +208,13 @@ async function moveCustomers(
         return refuseChange("STRIPE_CUSTOMER_UNCLEAR");
       if (judged.fact.at === "to") return false;
       if ((await readRecord(db, plan.id, move)) !== pending) return refuseChange("CHANGED_SINCE");
+      if (await readSuppressed(db, move)) return refuseChange("ADDRESS_SUPPRESSED");
       await stripe.customers.update(id, { email: move.to });
       const after = await stripe.customers.retrieve(id);
       if (after.deleted || customerAt(after.email, move) !== "to") refuseChange("STRIPE_FAILED");
-      // Another run finished and was undone while this write was on its way, so
-      // Stripe now has the wrong address. Say so: a person has to put it right.
+      // Another run finished while this write was on its way. If that is all,
+      // Stripe is right. If it was undone too, Stripe now has the wrong address.
+      // Stop here, and running this again says which.
       if ((await readRecord(db, plan.id, move)) !== pending) refuseChange("CHANGED_SINCE");
       return true;
     },

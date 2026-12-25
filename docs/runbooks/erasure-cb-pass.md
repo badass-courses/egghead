@@ -119,7 +119,7 @@ Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other sub
 
 A change at the very moment of the request counts as after it. A request made after those changes is the new owner's and carries on.
 
-It also refuses when a change to or from the address, or the one first asked about, was undone and the undo has no `moved_back` row of its own. The record is incomplete, so filing again won't help: page Piston.
+It also refuses when a change to or from the address, or the one first asked about, was undone and the undo has no `moved_back` row of its own. Two undos need two. The record is incomplete, so filing again won't help: page Piston.
 
 Find every account that used to have the address, each with its newest recorded hash and when that was set:
 
@@ -147,7 +147,7 @@ ORDER BY latest.createdAt;
 - **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
 - **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and two fields added at the end, in this order: the account's `userId`, and `askedHmac`, the `hmac` of the original request.
 
-**`requestedAt` then needs the exact time the request was received,** like `2026-12-01T15:04:00Z`. A date alone refuses with `NATIVE_REQUEST_TIME_REQUIRED`, because it means midnight: a member who left the address that morning would look like they asked, when its next owner did that afternoon. If the first filing had only the date, use the time the request really arrived. If nobody knows it, the member makes a fresh request. Never guess a time.
+**`requestedAt` then needs the exact time the request was received,** like `2026-12-01T15:04:00Z`. It is when the person's message reached us, **converted to UTC**: 15:00 in Los Angeles in December is `23:00:00Z`, and written as `15:00:00Z` it could come before a change it really came after. A date alone, exact midnight UTC or a time without seconds refuses with `NATIVE_REQUEST_TIME_REQUIRED`. A date means midnight, so a member who left the address that morning would look like they asked, when its next owner did that afternoon. If the first filing had only the date, use the time the request really arrived. If nobody knows it, or it really was midnight, the member makes a fresh request. Never estimate or round a time.
 
 With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
 
@@ -157,7 +157,11 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 `userId` and `askedHmac` go together; one without the other refuses with `NATIVE_REQUEST_FILE_INVALID`. A request filed earlier with only `userId` must be filed again with `askedHmac`, and its new file hash used.
 
-**The account must be older than the request.** One created after `requestedAt` holds as `returned` and is never erased for it. That date is when the person joined the new site: a member who came from Rails can't qualify here at all.
+**That proves only what operators recorded.** An account could reach the address after the request by a change nobody recorded, then be moved off it by an operator, and pass. So before anyone files with a `userId`, Support confirms separately that the account belongs to the person who asked.
+
+**The account must be older than the request.** One created after `requestedAt` holds as `returned` and is never erased for it.
+
+**A member who came from Rails can't use this path,** with or without a `userId`. Rails knows them, so they hold with `NATIVE_REQUEST_INELIGIBLE`, as above. Their request goes to the Rails erasure first. This pass then takes its time from that erasure, like every other Rails member's.
 
 **Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. The run also refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address, or was moved onto it, after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
@@ -169,8 +173,9 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 **What an erasure leaves of a former address:**
 
-- **Receipts.** Lockjaw keeps an email change's `receipt.json` for 30 days, and it holds both addresses. After an erasure, delete that member's receipts at once.
+- **Private folders.** Every email change, undo and refused attempt has one, and its files hold both addresses, the account id and Stripe customer ids. After a clean readback, Lockjaw deletes **every folder for that member** at once, as ["What to keep, and when to delete it"](member-email-change.md#what-to-keep-and-when-to-delete-it) says. It has how to find them.
 - The pass deletes the member's own `egghead_MemberEmailChange` rows with the rest of the account, by `userId`.
+- **A change that stopped partway doesn't hold the erasure.** `stripe_pending` and `undo_pending` rows go with the others. The email change script refuses to finish them once the address is suppressed, so don't wait for it. The member's Stripe customer can still have the other address. The pass finds it by its saved id, so a live subscription on it still holds the erasure, and it never changes the customer.
 - Former addresses get no suppression row. Nothing recreates an account under one by itself: the Rails import uses the address Rails has now, and a paid sign-up needs its own saved sign-up row. Someone else may own the address by then, and suppressing it would lock them out.
 - Another member's row can still hold the same hash, if they had the address at a different time. That is intended: it is their record, and `egghead_ErasureSuppression` keeps the erased address's hash anyway.
 
