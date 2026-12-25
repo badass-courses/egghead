@@ -8,6 +8,7 @@ import {
   MANAGED_GRACE_DAYS,
   managedAccessEnd,
   MANAGED_TEAM_NOT_PAID,
+  membershipGrants,
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
@@ -576,6 +577,26 @@ void describe("managed team grants end after the paid-to day", () => {
     assert.equal(resumed({ ...first, railsUserIds: [] }).sha256, approved.sha256);
     const otherEnd = resumed({ ...first, to: { ...first.to, expiresAt: at(40) } });
     assert.equal(otherEnd.sha256, approved.sha256);
+
+    // A seat that goes shows as one.
+    const seat = before.memberships.find((row) => membershipGrants(row));
+    assert.ok(seat?.organizationId);
+    const membership = {
+      ...seat,
+      fields: { ...seat.fields, hasAccountMemberRole: false },
+      organizationId: seat.organizationId,
+      invitedById: seat.userId,
+      createdAt: at(0),
+    };
+    const op = { kind: "membership_update", key: "k", membership, reasons: ["fields"] } as const;
+    assert.deepEqual(managedOtherRemovals({ ...result.plan, ops: [op] }, before), [
+      {
+        key: "k",
+        kind: "membership_update",
+        railsUserIds: [PERSON],
+        to: { userId: seat.userId, organizationId: seat.organizationId, seat: false },
+      },
+    ]);
   });
 
   void test("a kept grant shows what it is worth, and a change needs a new approval", () => {
@@ -604,6 +625,18 @@ void describe("managed team grants end after the paid-to day", () => {
     // No live row at all: nothing is kept, and the person is held.
     const none = run([team(null, "no_period_end")], EMPTY);
     assert.deepEqual(worth(none), [["no_period_end", false, null, false]]);
+    // A closed row is no live row, whatever end it had.
+    const closed = {
+      ...dated.after,
+      entitlements: dated.after.entitlements.map((row) =>
+        Object.assign({}, row, { deletedAt: at(-1) }),
+      ),
+    };
+    const undatedOnly = [team(null, "no_period_end")];
+    assert.deepEqual(worth(run(undatedOnly, closed)), [["no_period_end", false, null, false]]);
+    // A plan of their own that arrives with this import counts already.
+    const arrives = run(undated, openRow());
+    assert.deepEqual(worth(arrives), [["no_period_end", true, null, true]]);
     // Two kept grants don't count as Pro elsewhere for each other.
     const two = [team(null, "no_period_end"), team(null, "no_period_end", PERSON, "7703")];
     const both = run(two, openRow([team(day(20)), team(day(20), null, PERSON, "7703")]));
