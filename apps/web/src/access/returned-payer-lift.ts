@@ -237,8 +237,8 @@ export async function planReturnedLifts(input: {
   maxAgeMs?: number;
   /** Plan only accounts with a running plan. */
   payersOnly?: boolean;
-  /** Accounts a person has read. Always needed for a kept account. When given,
-   * it covers every paying subject of either kind. */
+  /** Accounts a person has read. Always needed for a kept account. When given, it is
+   * the whole scope: nobody else is planned, whether they pay or not. */
   approved?: LiftApproved;
   deletionRequests?: DeletionRequests;
 }) {
@@ -372,7 +372,7 @@ export async function planReturnedLifts(input: {
       hold("approval_needs_case_reference");
       return;
     }
-    if (!approval && (facts.kind === "kept_account" || (approved && subject.paid))) {
+    if (!approval && (approved || facts.kind === "kept_account")) {
       hold("not_approved");
       return;
     }

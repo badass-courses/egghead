@@ -96,12 +96,12 @@ The operator configures separate reader/writer username pins and an approved `RE
      --plan "$PRIVATE/lift-plan.json" --held "$PRIVATE/held.json"
    ```
 
-   `--payers-only` holds everyone without a running plan, as `not_a_payer`.
+   `--payers-only` holds everyone without a running plan, as `not_a_payer`. That includes someone who bought lifetime access and has no plan, so leave it out when you give a list.
 
    Kept accounts need four more files. The two deletion files are the ones [the access bridge reads](../../scripts/access-bridge.md), at most five minutes old. Without them a kept account is held as `deletion_requests_not_read`.
 
    ```sh
-   pnpm returned:lift --payers-only --proof "$PRIVATE/proof.json" \
+   pnpm returned:lift --proof "$PRIVATE/proof.json" \
      --pending "$PRIVATE/pending.json" --open "$PRIVATE/open-erasure.json" \
      --approved "$PRIVATE/approved.json" --approvals "$PRIVATE/approvals.json" \
      --plan "$PRIVATE/lift-plan.json" --held "$PRIVATE/held.json"
@@ -119,7 +119,7 @@ The operator configures separate reader/writer username pins and an approved `RE
    }
    ```
 
-   When a list is given, it covers every paying account of either kind, and anyone not on it is held as `not_approved`.
+   **When you give a list, only the accounts on it can be lifted.** Everyone else is held, whether they pay or not. The reason is `not_approved`, unless an earlier check already holds them with its own.
 
    **Use the account's id on the new site, not its Rails id.** The tool refuses a Rails id. The person who reads the cases gives Rails ids to Lockjaw, who looks each one up with a read-only login and writes the list:
 

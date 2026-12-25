@@ -866,7 +866,7 @@ void test("every approved id the plan can't use is reported, and a Rails id is r
     }),
   );
 });
-void test("an approved list covers returned payers too, and leaves plans without one alone", async () => {
+void test("an approved list is the whole scope, and plans without one keep working", async () => {
   const f = await liftFixture();
   assert.equal((await planReturnedLifts(f)).plan.ops[0]?.kept, null);
   const other = await planReturnedLifts({ ...f, approved: approvedList(null, "cb-gone") });
@@ -876,8 +876,64 @@ void test("an approved list covers returned payers too, and leaves plans without
   const subject = f.proof.subjects[0];
   assert.ok(subject);
   subject.paid = false;
-  const unpaid = await planReturnedLifts({ ...f, approved: approvedList(null, "cb-gone") });
-  assert.equal(unpaid.counts.planned, 1);
+  assert.equal((await planReturnedLifts(f)).counts.planned, 1);
+  assert.equal(await onlyHold({ ...f, approved: approvedList(null, "cb-gone") }), "not_approved");
+});
+void test("a list of two lifts a payer and a lifetime buyer, and holds a returned account nobody read", async () => {
+  const f = await liftFixture();
+  const [payer] = f.proof.subjects;
+  const [row] = f.snapshot.rows;
+  assert.ok(payer && row);
+  const add = async (email: string, erased: string, returned: string) => {
+    const hash = await suppressionHmac(email, f.key);
+    const subject = structuredClone(payer);
+    // Neither pays for a plan: Rails has no running subscription for a lifetime buyer.
+    Object.assign(subject, { hmac: hash, paid: false });
+    for (const binding of subject.bindings) {
+      binding.optOutId = `1${erased}`;
+      binding.ownerUserId = erased;
+      if (binding.owner) binding.owner.railsUserId = erased;
+    }
+    for (const user of subject.liveUsers)
+      Object.assign(user, { railsUserId: returned, identityHmac: hash });
+    f.proof.subjects.push(subject);
+    f.snapshot.rows.push({ ...row, hmac: hash });
+    f.snapshot.users.push({ id: `cb${returned}`, email, legacyRailsUserId: returned });
+    return hash;
+  };
+  const lifetime = await add("lifetime@example.invalid", "11", "21");
+  const unread = await add("unread@example.invalid", "12", "22");
+  // Without a list, a returned account that pays nothing is planned like the rest.
+  assert.equal((await planReturnedLifts(f)).counts.planned, 3);
+  const approved = {
+    ...approvedList(null),
+    accounts: ["cb20", "cb21"].map((userId) => ({ userId, caseRef: null })),
+  };
+  const planned = await planReturnedLifts({ ...f, approved });
+  assert.deepEqual(
+    planned.plan.ops.map((op) => [op.hmac, op.paid]),
+    [
+      [payer.hmac, true],
+      [lifetime, false],
+    ],
+  );
+  assert.deepEqual(
+    planned.held.map((held) => [held.hmac, held.userId, held.reason]),
+    [[unread, "cb22", "not_approved"]],
+  );
+  assert.deepEqual(
+    planned.approvalOutcomes.map(({ outcome }) => outcome),
+    ["planned", "planned"],
+  );
+  // --payers-only would leave the lifetime buyer out even though a person read them.
+  const payersOnly = await planReturnedLifts({ ...f, approved, payersOnly: true });
+  assert.deepEqual(
+    payersOnly.approvalOutcomes.map(({ outcome, reason }) => [outcome, reason]),
+    [
+      ["planned", null],
+      ["unused", "not_a_payer"],
+    ],
+  );
 });
 void test("a payers-only plan holds everyone without a running plan", async () => {
   const f = await liftFixture();
