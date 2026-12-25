@@ -42,9 +42,12 @@ const AWAITING_PAYMENT = new Set(["incomplete", "past_due", "unpaid"]);
  * - `unpaid-invoice`: Stripe can still take a payment; support chases it;
  * - `not-this-reservation`: the session belongs to someone else's reservation, a bug;
  * - `unknown-state`: a session state this code does not know;
- * - `declined-open`: a card was tried on the open session and builder would not
- *   close it, so its plan may still take money. Builder logs why. A retry
- *   settles it only once Stripe has ended the plan and voided the invoice;
+ * - `declined-open`: a card was tried on the open session and the close failed,
+ *   so its plan may still take money. Builder refused it, or the call never got
+ *   an answer (a network failure), so builder's own line may be missing. A
+ *   retry settles it only once Stripe has ended the plan and voided the invoice.
+ *   If the close did land, the retry finds the session `expired`, reads the plan
+ *   itself and logs `unpaid-invoice` while the plan is still `incomplete`;
  * - `no-merchant-account`: the Pro product has no merchant account, so a lost
  *   session can't be looked up. A configuration fault;
  * - `unreadable-history`, `changed`, and `stripe-error` or `close-error` for
@@ -232,6 +235,9 @@ async function sessionOutcome(
         return "closed";
       case "complete":
         return { keep: "plan-running" };
+      default:
+        status satisfies never;
+        return { keep: "unknown-state" };
     }
   }
   if (session.status !== "expired" && session.status !== "complete")

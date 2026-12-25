@@ -857,11 +857,14 @@ says who acts:
 - `plan-running`: a running or just-paid plan. Normal; the buyer is a member.
 - `unpaid-invoice`: Stripe can still take a payment. Support chases it.
 - `not-this-reservation` or `unknown-state`: a bug. Tell the engineers.
-- `declined-open`: a card was tried on the open session and builder refused to
-  close it, so its plan may still take money. Builder's own line says why: look
-  for `individual-expired-still-payable` or `individual-closed-unchecked` at the
-  same time and follow it. A retry settles it only once Stripe has ended the plan
-  and voided its invoice, which builder then reads.
+- `declined-open`: a card was tried on the open session and the close failed,
+  so its plan may still take money. Builder may have refused it: look for
+  `individual-expired-still-payable` or `individual-closed-unchecked` at the
+  same time and follow it. That line may be missing, because a network failure
+  gets this label too. Then read the session in Stripe. A retry settles it only
+  once Stripe has ended the plan and voided its invoice. If the close did land,
+  the retry finds the session `expired` and logs `unpaid-invoice` while the
+  plan is still `incomplete`.
 - `no-merchant-account`: the Pro product has no merchant account, so a lost
   session can't be looked up. A configuration fault: tell the engineers.
 - `unreadable-history` (more than one page of sessions, or two for one token),
@@ -967,7 +970,10 @@ answers `already-paid` and alerts `guest-team-expired-paid`, every time, so the
 buyer can't buy again. Repair it by hand only once all of this is true:
 
 1. In Stripe, every payment on the team session's subscription was refunded in
-   full, and the subscription has ended (`canceled` or `incomplete_expired`).
+   full, and each refund shows `succeeded`, not `pending`. The subscription has
+   ended (`canceled` or `incomplete_expired`). No invoice on it is `draft`,
+   `open` or `uncollectible`: void any that is, because a canceled
+   subscription can keep an open invoice that someone can still pay.
 2. In one transaction, lock the buyer's `egghead_NativeSignupIntent` row
    (`SELECT ... FOR UPDATE`). Check it is still `pay_expired`, with the same
    identity, attempt and `sessionId` as the session you checked. If anything

@@ -240,6 +240,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   const calls: string[] = [];
   // Every session create's idempotency key, in order.
   const createKeys: string[] = [];
+  // Every individual session create: its attempt and the expiry it asked for (0: none).
+  const individualCreates: Array<{ attempt: string; expiresAt: number }> = [];
   const sessionExpands: Array<{ method: string; path: string; expands: string[] }> = [];
   let status: "open" | "expired" | "complete" = "open";
   let expires = 0;
@@ -270,6 +272,20 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       calls.push(request.method + " " + path);
       if (request.method === "POST" && path === "/v1/checkout/sessions")
         createKeys.push(request.headers.get("idempotency-key") ?? "");
+      const individualAttempt = form.get("metadata[egghead_checkout_id]");
+      // A signed-in individual order: one seat, on an organization (a team is bulk,
+      // a guest signup has no organization).
+      if (
+        request.method === "POST" &&
+        path === "/v1/checkout/sessions" &&
+        individualAttempt &&
+        form.get("metadata[bulk]") === "false" &&
+        form.has("metadata[organizationId]")
+      )
+        individualCreates.push({
+          attempt: individualAttempt,
+          expiresAt: Number(form.get("expires_at") ?? 0),
+        });
       if (path.startsWith("/v1/checkout/sessions")) {
         sessionExpands.push({ method: request.method, path, expands });
       }
@@ -501,6 +517,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     stripe,
     calls,
     createKeys,
+    individualCreates,
     sessionExpands,
     pay: () => {
       status = "complete";
@@ -617,6 +634,7 @@ async function start(
     stripe,
     calls,
     createKeys,
+    individualCreates,
     sessionExpands,
     pay,
     decline,
@@ -951,6 +969,20 @@ async function start(
       )
       .parse(rows)[0];
   }
+  /** Moves the reservation's pinned expiry by `seconds`, as if pinned earlier. */
+  async function shiftExpiry(seconds: number) {
+    await pool.query(
+      "UPDATE egghead_Organization SET fields = JSON_SET(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt', JSON_EXTRACT(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt') + ?) WHERE id = ?",
+      [seconds, personalOrgId(userId)],
+    );
+  }
+  /** The reservation as one made before web pinned an expiry. */
+  async function unpinExpiry() {
+    await pool.query(
+      "UPDATE egghead_Organization SET fields = JSON_REMOVE(fields, '$.stripeSubscriptionCheckout.checkoutExpiresAt') WHERE id = ?",
+      [personalOrgId(userId)],
+    );
+  }
   async function marker() {
     const [rows] = await pool.query(
       "SELECT JSON_EXTRACT(fields, '$.stripeSubscriptionCheckout') AS marker FROM egghead_Organization WHERE id = ?",
@@ -1004,6 +1036,9 @@ async function start(
     userId,
     creates,
     createAttempts,
+    individualCreates,
+    unpinExpiry,
+    shiftExpiry,
     closes,
     decline,
     breakSessionReads,
@@ -2220,7 +2255,63 @@ for (const customer of ["saved", "new"] as const) {
     assert.ok(asked);
     expect(Math.abs(asked - (reservedAt + CHECKOUT_SESSION_SECONDS))).toBeLessThanOrEqual(5);
     expect(await checkout.marker()).toMatchObject({ checkoutExpiresAt: asked });
+    // Every create of this one attempt, a replay included, asked for that value.
+    const sent = checkout.individualCreates;
+    expect(sent.length).toBeGreaterThan(0);
+    expect(new Set(sent.map((create) => create.attempt)).size).toBe(1);
+    expect(sent.map((create) => create.expiresAt)).toEqual(sent.map(() => asked));
   });
+  it(`a ${buyer}'s create that failed is replayed with the same expiry`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.inFlightIndividual(async () => {
+      throw new Error("Stripe is unavailable");
+    });
+    await checkout.buyIndividual().catch(() => null);
+    // Pinned a minute earlier: the replay must send the stored value, not a new one.
+    await checkout.shiftExpiry(-60);
+    checkout.inFlightIndividual(async () => {});
+    expect(await checkout.buyIndividual()).toMatchObject({ status: "ready" });
+    const sent = checkout.individualCreates;
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    assert.ok(first && second && first.expiresAt);
+    expect(second).toEqual({ attempt: first.attempt, expiresAt: first.expiresAt - 60 });
+    expect(await checkout.marker()).toMatchObject({ checkoutExpiresAt: first.expiresAt - 60 });
+  });
+  it(`a ${buyer}'s reservation from before the pin replays its create without an expiry`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    checkout.inFlightIndividual(async () => {
+      throw new Error("Stripe is unavailable");
+    });
+    await checkout.buyIndividual().catch(() => null);
+    await checkout.unpinExpiry();
+    checkout.inFlightIndividual(async () => {});
+    expect(await checkout.buyIndividual()).toMatchObject({ status: "ready" });
+    const sent = checkout.individualCreates;
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    assert.ok(first && second && first.expiresAt);
+    // The retry is built from the reservation alone, which now holds no
+    // expiry, as one made before web pinned it: it asks for none.
+    expect(second).toEqual({ attempt: first.attempt, expiresAt: 0 });
+    expect(await checkout.marker()).not.toHaveProperty("checkoutExpiresAt");
+  });
+  // A reservation now lapses with its 35-minute session, not after 24 hours.
+  // The billing check before every reservation still stops a second payment.
+  for (const [what, left] of [
+    ["was paid", { status: "complete", plan: "active", invoice: "paid" }],
+    ["had a card declined", { status: "expired", plan: "incomplete", invoice: "open" }],
+  ] as const)
+    it(`a ${buyer} whose individual session ran out and ${what}, before any webhook, can't start a second checkout`, async () => {
+      const checkout = await start("annual", 5, false, customer);
+      checkout.lapse();
+      await checkout.leaveIndividual({ ...left, age: CHECKOUT_SESSION_SECONDS + 600 });
+      expect(await checkout.buyIndividual()).toEqual({
+        status: "refused",
+        reason: "billing-elsewhere",
+      });
+      expect(checkout.individualCreates).toEqual([]);
+    });
   it(`a team click from a ${buyer} while the individual create is in flight opens no team session`, async () => {
     const checkout = await start("annual", 5, false, customer);
     let teamClick: unknown = null;
