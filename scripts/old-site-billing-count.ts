@@ -30,6 +30,7 @@ import {
 } from "../apps/web/src/subscriptions/access";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { IMPORTED_GRANT_SOURCE } from "../apps/web/src/subscriptions/grants/policy";
+import { getGrantPeriodEnd } from "../apps/web/src/subscriptions/grants/provider-period";
 import { snapshotMysqlOptions } from "../apps/web/src/subscriptions/grants/read-snapshot";
 import { replayGetFetch } from "../apps/web/src/subscriptions/grants/replay-fetch";
 import {
@@ -44,7 +45,6 @@ import {
 } from "../apps/web/src/subscriptions/imported-portal";
 import type { RenewalSql } from "../apps/web/src/subscriptions/renewal/journal";
 import { scopedStripeFetch } from "../apps/web/src/subscriptions/shadow/stripe-reader";
-import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
 import { handoverState, isTeamSubscription } from "../apps/web/src/subscriptions/team-contracts";
 import { privateBridgePath, writeBridgePrivate } from "./access-bridge-private";
 
@@ -206,6 +206,9 @@ async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R
   return [...results].toSorted(([a], [b]) => a - b).map(([, result]) => result);
 }
 
+/** Ids the old site made up for gifts and invoiced customers, whom Stripe never had. */
+const STAND_IN_PLAN = /^(sub|cus)_(gift_)?not_in_stripe/;
+
 const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata);
 
 /** A bad row is one plan's answer. A failed read ends the count. */
@@ -338,9 +341,10 @@ export async function countOldSiteBilling(input: {
   );
   // Unpaid, paused or ended on Stripe, or on another Stripe account than this key's.
   const live = await liveSources(db, now);
-  const notOnStripe = map
+  const absent = map
     .filter((row) => live.has(row.sourceId) && !running.has(row.id))
     .map((row) => row.id);
+  const notOnStripe = absent.filter((id) => !STAND_IN_PLAN.test(id));
   const owners = new Map<string, ReturnType<typeof importedPlanOwner>>();
   function ownerOf(plan: RunningPlan) {
     const known = owners.get(plan.id);
@@ -419,7 +423,7 @@ export async function countOldSiteBilling(input: {
     };
   }
   const counted = await inLanes(oldSite, async (plan): Promise<Counted> => {
-    const renewsAt = getStripeSubscriptionCurrentPeriodEnd(plan);
+    const renewsAt = getGrantPeriodEnd(plan);
     const facts = {
       subscriptionId: plan.id,
       customerId: plan.customer.id,
@@ -482,6 +486,8 @@ export async function countOldSiteBilling(input: {
         /** The import still gives access for these, and Stripe doesn't have them
          * running. Many at once: the key is for another Stripe account. */
         importedButNotRunning: notOnStripe.length,
+        /** The same for gifts and invoiced customers. Stripe never had those. */
+        importedWithoutStripe: absent.length - notOnStripe.length,
         /** Members with the owner role on a team, or a grant, whose running plan
          * somebody else pays for, or nobody we know. */
         ownersNotPaying: new Set(ownersNotPaying.map((row) => row.userId)).size,

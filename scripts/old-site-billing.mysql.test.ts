@@ -132,11 +132,13 @@ async function account(
     expired?: boolean;
     /** False leaves only the owner's own seat, as an early import once did. */
     team?: boolean;
+    /** The start of the plan's id. */
+    named?: string;
   } = {},
 ) {
   const sourceId = railsId();
   const organizationId = `org_${sourceId}`;
-  const plan = `sub_${sourceId}`;
+  const plan = `${options.named ?? "sub_"}${sourceId}`;
   if (options.mapped !== false)
     await db.execute(
       "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
@@ -702,7 +704,12 @@ void test("a plan the new site bills is counted by name, and only our own record
     sub_row_ended: "new_site_not_recorded",
     sub_row_elsewhere: "new_site_not_recorded",
   });
-  const { importedButNotRunning: _, ownersNotPaying: __, ...running } = counted.report.running;
+  const {
+    importedButNotRunning: _,
+    importedWithoutStripe: __,
+    ownersNotPaying: ___,
+    ...running
+  } = counted.report.running;
   assert.deepEqual(running, { onStripe: 7, newSite: 2, newSiteImported: 1, oldSite: 5 });
   assert.deepEqual(
     counted.ids.newSitePlans.map((row) => [row.subscriptionId, row.imported, row.recorded]),
@@ -773,10 +780,19 @@ void test("an import that gives access for a plan Stripe doesn't have running is
     await account([await person()], { closed: true }),
   ];
   const unmapped = await account([await person()], { mapped: false });
+  const without = (await count([stripePlan(running.plan)])).report.running;
+  // The old site's own ids, for a gift and for two customers it invoiced.
+  const standIns = await mapInOrder(
+    ["sub_gift_not_in_stripe_", "sub_not_in_stripe_", "cus_not_in_stripe_"],
+    async (named) => account([await person()], { named }),
+  );
   const { report, ids } = await count([stripePlan(running.plan)]);
-  // Other cases left theirs behind, so only these five are looked at.
+  assert.equal(without.importedWithoutStripe, 0);
+  assert.equal(report.running.importedWithoutStripe, 3);
+  assert.equal(report.running.importedButNotRunning, without.importedButNotRunning);
+  // Other cases left theirs behind, so only these eight are looked at.
   assert.deepEqual(
-    [running, gone, ended, closed, unmapped].filter(({ plan }) =>
+    [running, gone, ended, closed, unmapped, ...standIns].filter(({ plan }) =>
       ids.importedButNotRunning.includes(plan),
     ),
     [gone],
@@ -814,15 +830,18 @@ void test("renewals: earliest date, 7 and 30 days, and nothing for a plan set to
   // Set to end only after its next renewal, and one Stripe gives no date for.
   const late = await account([await person()], { mapped: false });
   const undated = await account([await person()], { mapped: false });
+  const empty = await account([await person()], { mapped: false });
   const { report } = await count([
     ...made,
     { ...stripePlan(late.plan, { renewsIn: 40 }), cancel_at: NOW + 50 * DAY },
     { ...stripePlan(undated.plan), current_period_end: null },
+    // An old team without a seat left still renews, and has a date.
+    stripePlan(empty.plan, { renewsIn: 45, seats: 0 }),
     stripePlan(ending.plan, { renewsIn: 1, ending: true, status: "past_due" }),
   ]);
   assert.deepEqual(report.noButton.reasons, {
     no_map_row: {
-      plans: 8,
+      plans: 9,
       earliestRenewal: "2026-12-28",
       renewingWithin7Days: 2,
       renewingWithin30Days: 4,
