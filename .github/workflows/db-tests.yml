@@ -30,6 +30,7 @@ on:
       - "scripts/access-delta*"
       - "scripts/access-bridge*"
       - "scripts/returned-payer-*"
+      - "scripts/lifted-plan-mail*"
       - "scripts/sql/returned-payer-lift.sql"
       - "scripts/rails-returned-payer-proof.rb"
       - "scripts/erasure-cb-*"

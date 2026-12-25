@@ -68,7 +68,7 @@
     "renewal:dry-run": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-renewal-dry-run.ts",
     "renewal:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/renewal/mysql.integration.ts && TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/renewal/native.mysql.integration.ts",
     "receipt:test": "pnpm --filter @egghead/web exec vitest run src/subscriptions/receipt",
-    "receipt:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/receipt/mysql.integration.ts",
+    "receipt:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/receipt/mysql.integration.ts && TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/lifted-plan-mail.mysql.test.ts",
     "feeds:test": "pnpm --filter @egghead/web exec vitest run src/feeds",
     "feeds:mysql-test": "tsx --tsconfig apps/web/tsconfig.json scripts/feeds-mysql-test.ts",
     "feeds:parity": "tsx --tsconfig apps/web/tsconfig.json scripts/feeds-parity.ts",

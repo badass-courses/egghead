@@ -393,6 +393,8 @@ await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry,
     const checkRenewal = renewalSuppression({
       db: renewalDb,
       key: f.key,
+      // The plan is newer than the lift, so nobody needs to know who owns it.
+      ownerRailsUserId: null,
       subscriptionCreated: Math.floor((now + 1000) / 1000),
       now: () => now + 10_000,
     });
