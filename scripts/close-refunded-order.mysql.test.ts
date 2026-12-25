@@ -832,10 +832,13 @@ void test("a guest team session stamped only with its attempt is this order's", 
   held.state.sessions.push({
     ...held.session,
     id: "cs_attempt",
-    status: "open",
+    // Only this order's own sessions are refused for this.
+    payment_status: "unpaid",
+    subscription: null,
+    invoice: null,
     metadata: { egghead_checkout_id: held.pin.id },
   });
-  assert.deepEqual((await close(held)).dry.refusals, ["SESSION_OPEN"]);
+  assert.deepEqual((await close(held)).dry.refusals, ["SESSION_UNCLEAR", "PAYMENT_UNCLEAR"]);
 });
 
 void test("a guest's own account counts, whatever address Stripe has on its customer", async () => {

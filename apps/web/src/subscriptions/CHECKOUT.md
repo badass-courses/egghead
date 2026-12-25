@@ -1261,6 +1261,10 @@ It reads our record, then Stripe, and closes the order only if all of this is tr
   counts as this order's, whatever checkout or older plan it is for. One paid before
   that, for something else, doesn't need a refund, and the approver sees each of those.
 - **None of the buyer's sessions is still open,** for this order or any other.
+- **No other session of the buyer's shows a payment that we can't match to an
+  invoice,** unless it expired before our record was made. This relies on checkout
+  taking cards only, where the money is taken before the session expires. If we ever
+  add a payment method that settles later, look at this check again first.
 - **The time the session was due to expire is more than five minutes ago,** even for a
   `complete` one, so no other can appear.
 
