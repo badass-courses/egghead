@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { ids, railsUser } from "../../../../scripts/access-delta.fixtures";
@@ -51,16 +50,8 @@ export async function openKeptAccount(url: string, key: string) {
   const hash = await suppressionHmac(KEPT_EMAIL, key);
 
   const seed = async () => {
-    const ddl = readFileSync(
-      new URL("../../../../scripts/sql/returned-payer-lift.sql", import.meta.url),
-      "utf8",
-    ).replace(/^--.*$/gm, "");
-    await sequenceBridge(
-      [
-        ...ddl.split(";").filter((statement) => statement.trim()),
-        "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, sourceId varchar(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE)",
-      ],
-      (statement) => db.query(statement),
+    await db.query(
+      "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, sourceId varchar(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE)",
     );
     const later = new Date(Date.now() + minutes(60 * 24)).toISOString().slice(0, 19);
     const rows: [table: string, row: Record<string, string | number | null>][] = [

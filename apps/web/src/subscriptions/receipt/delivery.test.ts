@@ -28,11 +28,12 @@ const prepare = (
   fetchEmail: typeof fetch,
   db: RenewalSql = noTombstones,
   to: RenewalRecipient = recipient,
+  subscriptionCreated = 1_700_000_000,
 ) =>
   prepareStripeReceipt({
     recipient: to,
     facts,
-    subscriptionCreated: 1_700_000_000,
+    subscriptionCreated,
     db,
     apiKey: "synthetic-postmark-token",
     suppressionKey: SUPPRESSION_KEY,
@@ -100,6 +101,21 @@ describe("receipt transport", () => {
     };
     expect(await send(fetchEmail, tombstoned)).toEqual({ status: "erased" });
     expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("an address that can't be hashed throws before any claim, and isn't called erased", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    await expect(prepare(fetchEmail, noTombstones, { ...recipient, email: " \t" })).rejects.toThrow(
+      "Receipt suppression lookup unavailable",
+    );
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("a plan that starts after our clock throws before any claim, and isn't called erased", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    const at = (created: number) => prepare(fetchEmail, noTombstones, recipient, created);
+    await expect(at(1_800_000_001)).rejects.toThrow("Receipt suppression lookup unavailable");
+    expect(await at(1_800_000_000)).toMatchObject({ status: "ready" });
   });
   describe("a lifted owner whose plan is older than the lift", () => {
     const lifted = {
