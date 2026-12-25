@@ -811,6 +811,40 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       },
     );
 
+    it("a member whose Rails account the lift names keeps their feed token until a re-erasure", async () => {
+      const { runLegacyFeedTokenImport } = await import("./token-import-run");
+      const email = "lifted-feed@example.test";
+      const run = async (railsUserId: string) => {
+        const file = exportFile(`lifted-${railsUserId}.csv`, [
+          ["8999", "a".repeat(64), "", feedFixtureHmac(email)],
+        ]);
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET railsReturnedUserId = ? WHERE source = 'fixture'",
+          [railsUserId],
+        );
+        return (await runLegacyFeedTokenImport({ file, apply: false })).matchedCbUsers;
+      };
+      await db.execute(
+        "INSERT INTO egghead_User (id, email, fields) VALUES ('u_lifted_feed', ?, ?)",
+        [email, JSON.stringify({ legacyRailsUserId: "8999" })],
+      );
+      await db.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt) VALUES (?, 'fixture', '2026-12-02', '2026-12-01')",
+        [feedFixtureHmac(email)],
+      );
+      try {
+        expect(await run("8999")).toBe(1);
+        expect(await run("8998")).toBe(0);
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET reErasedAt = '2026-12-03' WHERE source = 'fixture'",
+        );
+        expect(await run("8999")).toBe(0);
+      } finally {
+        await db.execute("DELETE FROM egghead_ErasureSuppression WHERE source = 'fixture'");
+        await db.execute("DELETE FROM egghead_User WHERE id = 'u_lifted_feed'");
+      }
+    });
+
     it("old export refuses before upsert or absent-row revocation", async () => {
       const { runLegacyFeedTokenImport } = await import("./token-import-run");
       const file = join(workDir, "old.csv");

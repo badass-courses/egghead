@@ -43,8 +43,10 @@ const tombstones = z.tuple([
   z.unknown(),
 ]);
 
-/** Throws when the query fails, or when a row isn't what the schema says. */
-async function suppressionRows(db: RenewalSql, hmac: string) {
+/** Throws when the address can't be hashed, the query fails, or a row isn't what the
+ * schema says. */
+async function suppressionRows(db: RenewalSql, email: string, key: string) {
+  const hmac = await suppressionHmac(email, key);
   return tombstones.parse(
     await db.execute(
       "SELECT liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
@@ -77,8 +79,7 @@ export function renewalSuppression(input: {
         input.subscriptionCreated * 1000 > now
       )
         return true;
-      const hmac = await suppressionHmac(email, input.key);
-      const rows = await suppressionRows(input.db, hmac).catch(() => null);
+      const rows = await suppressionRows(input.db, email, input.key).catch(() => null);
       if (rows === null) {
         input.onUnreadable?.();
         return true;

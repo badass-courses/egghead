@@ -79,10 +79,11 @@ export async function importBatch(
     const key = railsUserIdKey(user.legacyRailsUserId);
     if (key) userByRailsId.set(key, user);
   }
-  const { check, contains } = mysqlSuppressionLookup(connection);
+  const lookup = mysqlSuppressionLookup(connection);
   const decisions = await Promise.all(
     batch.map(async (row) => {
       const user = userByRailsId.get(row.railsUserId);
+      const { check, contains } = lookup.forAccount(row.railsUserId);
       if (
         !user ||
         (await isImportIdentitySuppressed({

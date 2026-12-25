@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEggheadMysqlConnection } from "../db/local-docker";
 import { assertFeedSourceHmacs, importBatch, runLegacyFeedTokenImport } from "./token-import-run";
 import { parseLegacyFeedTokenExport } from "./token-import";
@@ -15,10 +15,12 @@ import type { CbContentCatalog } from "../progress/import-catalog";
 
 const fixture = vi.hoisted(() => {
   const hashes: string[] = [];
+  const lifts: Record<string, unknown>[] = [];
   return {
     source: "rails-source@example.test",
     target: "cb-target@example.test",
     hashes,
+    lifts,
     execute: vi.fn(),
     query: vi.fn(),
     open: vi.fn(),
@@ -59,10 +61,12 @@ const catalog: CbContentCatalog = {
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
   fixture.hashes = [];
+  fixture.lifts = [];
   fixture.open.mockReset();
   fixture.execute.mockReset();
   fixture.query.mockReset();
   fixture.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("railsReturnedUserId")) return [fixture.lifts, []];
     if (sql.includes("egghead_ErasureSuppression"))
       return [fixture.hashes.map((hash) => ({ hmac: hash })), []];
     if (sql.includes("egghead_User"))
@@ -128,6 +132,93 @@ for (const side of ["source", "target"] as const) {
     expect(fixture.query).not.toHaveBeenCalled();
   });
 }
+/** As the driver returns a MySQL DECIMAL. */
+const ms = (iso: string) => String(Date.parse(iso));
+describe("addresses lifted for one Rails account", () => {
+  const now = new Date("2026-12-10T00:00:00Z");
+  const lift = (email: string, row: Record<string, unknown> = {}) => ({
+    hmac: hmac(email),
+    liftedAt: ms("2026-12-02T00:00:00Z"),
+    railsReturnedAt: ms("2026-12-01T00:00:00Z"),
+    railsReturnedUserId: "1",
+    reErasedAt: null,
+    ...row,
+  });
+  const feed = async () => {
+    vi.spyOn(Date, "now").mockReturnValue(now.getTime());
+    const row = {
+      railsUserId: "1",
+      tokenSha256: "a".repeat(64),
+      emailSha256: null,
+      emailHmac: hmac(fixture.source),
+    };
+    const connection = await createEggheadMysqlConnection();
+    return (await importBatch(connection, [row], { apply: false, importId: "fixture" })).matched;
+  };
+  const progress = async () => {
+    const receipt = emptyProgressImportReceipt({
+      mode: "dry_run",
+      runId: "fixture",
+      source: "fixture",
+      afterRailsUserId: 0,
+      catalog,
+      startedAt: now,
+    });
+    await importProgressBatch({
+      db: await createEggheadMysqlConnection(),
+      users: [
+        { railsUserId: 1, email: fixture.source, lastActiveAt: now, lessons: [], series: [] },
+      ],
+      catalog,
+      receipt,
+      unmapped: new UnmappedContentTally(),
+      apply: false,
+      now,
+    });
+    return receipt.users.matchedByLegacyRailsUserId;
+  };
+  beforeEach(() => {
+    fixture.hashes = [hmac(fixture.source), hmac(fixture.target)];
+    fixture.lifts = [lift(fixture.source), lift(fixture.target)];
+  });
+  afterEach(() => vi.restoreAllMocks());
+  it("both imports take the member whose Rails account the lift names", async () => {
+    expect(await feed()).toBe(1);
+    expect(await progress()).toBe(1);
+  });
+  it.each<[string, () => void]>([
+    ["only the source address is lifted", () => void fixture.lifts.pop()],
+    ["only the target address is lifted", () => void fixture.lifts.shift()],
+    [
+      "the lift names another account",
+      () => (fixture.lifts[1] = lift(fixture.target, { railsReturnedUserId: "2" })),
+    ],
+    [
+      "the address was erased again since",
+      () => (fixture.lifts[0] = lift(fixture.source, { reErasedAt: ms("2026-12-03T00:00:00Z") })),
+    ],
+    [
+      "the lift is in the future",
+      () => (fixture.lifts[0] = lift(fixture.source, { liftedAt: ms("2026-12-11T00:00:00Z") })),
+    ],
+    ["the key is missing", () => vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "")],
+  ])("both hold them when %s", async (_case, change) => {
+    change();
+    expect(await feed()).toBe(0);
+    expect(await progress()).toBe(0);
+  });
+  it("both stop when a lift can't be read", async () => {
+    fixture.lifts = [lift(fixture.source, { liftedAt: "soon" })];
+    await expect(feed()).rejects.toThrow();
+    await expect(progress()).rejects.toThrow();
+  });
+  it("nobody listed means no lift is read", async () => {
+    fixture.hashes = [];
+    fixture.lifts = [lift(fixture.source, { liftedAt: "soon" })];
+    expect(await feed()).toBe(1);
+    expect(await progress()).toBe(1);
+  });
+});
 it.each([null, "", " \t\r\n", "\0\v\f"])(
   "progress holds a normalized-empty source %j before a legacy-id match",
   async (email) => {

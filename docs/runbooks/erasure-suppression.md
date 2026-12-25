@@ -11,7 +11,7 @@ Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whites
 | Condition              | Imports                                                                                                    | Mail                                                                                |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | Active hash matches    | Skip progress/feed rows; refuse access run; block cold recovery                                            | Refuse delivery and verification tokens, except the one form-scoped allowance below |
-| Hash is lifted         | Still held without explicit source-bound import authority                                                  | Generic mail and SDK tokens still refuse; an account lift is not mail consent       |
+| Hash is lifted         | Held, except progress and feed rows of the Rails account the lift names (below)                            | Generic mail and SDK tokens still refuse; an account lift is not mail consent       |
 | Key missing or empty   | Import no new rows                                                                                         | Refuse with `erasure_suppression_key_missing: send_refused count=1`                 |
 | Table/lookup fails     | Stop before writes                                                                                         | Stop, do not silently allow                                                         |
 | Import address missing | Progress/cold skip or refuse; access retains unresolved-identity holds and checks current target addresses | Not a supported recipient                                                           |
@@ -28,6 +28,8 @@ Re-registration is allowed, as in Rails. **Leave `EGGHEAD_ERASURE_BLOCK_REGISTRA
 The generic token adapter, public Auth.js email endpoint, invites, lifecycle mail, broadcasts and imports never consult or consume the allowance. They remain blocked while the entry is active. The allowance is **not** an address-wide suppression bypass.
 
 Only Auth.js's completed email sign-in callback, after verifying and consuming the link, sets `liftedAt` and `liftedSource = 'self sign-in'`. Its `verificationRequest` callback cannot lift. The row, original source and load timestamp remain. A structured `erasure_suppression_lifted` log contains only time and source, no address, hash, token or nonce. Replayed or invalid links do not add a lift. Only explicitly named account-access lookups may honour the lift. Generic sends, SDK verification tokens and imports retain the tombstone; a lift timestamp alone is not source-bound import proof.
+
+**The one exception is the progress and feed-token imports.** They take a lifted address's row when the lift names the Rails account the row belongs to (`railsReturnedUserId`), by the same rule as the access bridge (`apps/web/src/access/account-lift.ts`). The Rails address and the matched CourseBuilder address must each be unlisted or lifted for that account. A lift for another account, one from a sign-in, a future lift, or a new erasure since keeps the row out. The deleted account's own rows stay out. Cold recovery and the access run still hold every lifted address.
 
 State model: `suppressed → allowance → link_pending → lifted`. Allowance expiry returns to suppression but does not reset the daily quota. Token-insert failure rolls back its claim; delivery failure does not authorize another email that day. The builder currently exposes Egghead OAuth rather than its own email-entry form and gets no allowance path; its generic mail lookup retains all tombstones, while its separately named account-access predicate may honour a lift.
 
@@ -51,7 +53,7 @@ The requested-link sender is private to the Auth.js provider closure. It takes o
 
 Every path uses `isImportIdentitySuppressed` in the shared core. A match on either side refuses that identity. A missing required email or source HMAC also refuses it. Null, empty and whitespace-only addresses after Ruby-compatible normalization are missing evidence, not a digest candidate. They are held before progress identity matching or any grant/token writes; the shared HMAC primitive refuses an empty normalized address. Access source preflight still leaves null or blank source-email identities held by its planner; each actual mutation checks its current recipient in the write transaction.
 
-Imports read one hash-list snapshot per source run or batch, not one query per source row. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
+Imports read one hash-list snapshot per source run or batch, not one query per source row. If someone in it is listed, progress and feed imports read the lifts once as well; a missing column or an unreadable lift stops them before writes. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
 
 ## Operator export and load
 

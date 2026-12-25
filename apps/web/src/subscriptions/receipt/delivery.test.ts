@@ -101,6 +101,14 @@ describe("receipt transport", () => {
     expect(await send(fetchEmail, tombstoned)).toEqual({ status: "erased" });
     expect(fetchEmail).not.toHaveBeenCalled();
   });
+  it("an address that can't be hashed throws before any claim, and isn't called erased", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    await expect(prepare(fetchEmail, noTombstones, { ...recipient, email: " \t" })).rejects.toThrow(
+      "Receipt suppression lookup unavailable",
+    );
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
   describe("a lifted owner whose plan is older than the lift", () => {
     const lifted = {
       liftedAt: new Date(1_790_000_000_000),

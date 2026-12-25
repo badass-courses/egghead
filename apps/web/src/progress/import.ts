@@ -3,7 +3,7 @@ import {
   unsuppressedRows,
   type SuppressionCheck,
 } from "@egghead/core/erasure-suppression";
-import { mysqlSuppressionCheck } from "../access/erasure-suppression";
+import { mysqlSuppressionLookup } from "../access/erasure-suppression";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import type { Connection } from "mysql2/promise";
 import { randomUUID } from "node:crypto";
@@ -906,8 +906,10 @@ export async function importProgressBatch(
   },
 ) {
   const { db, catalog, receipt } = input;
-  const check = input.isSuppressed ?? mysqlSuppressionCheck(db);
-  const users = await unsuppressedRows(input.users, check);
+  const lookup = mysqlSuppressionLookup(db, () => input.now.getTime());
+  const checkFor = (user: RailsUserProgress) =>
+    input.isSuppressed ?? lookup.forAccount(String(user.railsUserId)).check;
+  const users = await unsuppressedRows(input.users, checkFor);
   receipt.users.suppressedByErasure += input.users.length - users.length;
   receipt.users.seen += input.users.length - users.length;
   const matches = await matchCbUsers(db, users, input.emailOwners);
@@ -918,7 +920,7 @@ export async function importProgressBatch(
         match?.status === "matched" &&
         isImportIdentitySuppressed({
           identities: [{ email: user.email }, { email: match.cbEmail }],
-          check,
+          check: checkFor(user),
         })
       );
     }),

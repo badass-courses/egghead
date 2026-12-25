@@ -716,6 +716,36 @@ describe.skipIf(!testDatabaseUrl)(
       },
     );
 
+    it("imports a lifted member's history for the Rails account the lift names, and no other", async () => {
+      const email = "alpha@example.test";
+      const run = async (railsReturnedUserId: string) => {
+        await db.execute("DELETE FROM egghead_ErasureSuppression");
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02', '2025-12-01', ?)",
+          [await suppressionHmac(email, "synthetic-progress-fixture-key"), railsReturnedUserId],
+        );
+        const receipt = await runProgressImport({
+          db,
+          apply: true,
+          source: memoryRailsProgressSource([
+            {
+              railsUserId: 101,
+              email,
+              lastActiveAt: RAILS_DAY(11),
+              lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: RAILS_DAY(11) }],
+              series: [],
+            },
+          ]),
+        });
+        return [receipt.users.suppressedByErasure, receipt.rows.toInsert + receipt.rows.toUpdate];
+      };
+      const before = await snapshot(db);
+      expect(await run("102")).toEqual([1, 0]);
+      expect(await snapshot(db)).toEqual(before);
+      expect(await run("101")).toEqual([0, 1]);
+      expect(await snapshot(db)).not.toEqual(before);
+    });
+
     it.each([null, "", " \t\r\n", "\0\v\f"])(
       "holds normalized-empty Rails email %j despite a legacy-id match",
       async (email) => {
