@@ -11,8 +11,10 @@ import {
 import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
 import { readFile } from "node:fs/promises";
+import { railsAccountHmac } from "./erasure-cb-deletion-log";
 import {
   axiomAuthoritySchema,
+  AUTHORITY_ROW_LIMIT,
   canonicalAuthorityBytes,
   custodyEraseRecordSchema,
   CUSTODY_EVIDENCE_CLOCK_SKEW_MS,
@@ -30,7 +32,7 @@ import {
 
 const key = "synthetic-authority-key";
 function golden(file: string) {
-  return readFile(new URL("fixtures/erasure-cb/v2-golden/" + file, import.meta.url), "utf8");
+  return readFile(new URL("fixtures/erasure-cb/authority-golden/" + file, import.meta.url), "utf8");
 }
 const endTime = "2026-03-01T00:00:00.000Z";
 const rows = [
@@ -89,8 +91,8 @@ function httpFor(
 ): typeof fetch {
   return (raw, options) => {
     const url = new URL(raw instanceof Request ? raw.url : raw);
-    assert.equal(url.origin, "https://api.axiom.co");
-    assert.equal(url.pathname, "/v1/datasets/_apl");
+    assert.equal(url.origin, "https://us-east-1.aws.edge.axiom.co");
+    assert.equal(url.pathname, "/v1/query/_apl");
     assert.equal(url.searchParams.get("nocache"), "true");
     assert.equal(options?.method, "POST");
     assert.equal(options?.redirect, "error");
@@ -122,7 +124,7 @@ async function input() {
     token: "synthetic-query-token",
   };
 }
-void test("authority pins api.axiom.co and refuses every alternate host before HTTP", async () => {
+void test("authority pins its region's address and refuses every alternate host before HTTP", async () => {
   const args = await input();
   let calls = 0;
   const http: typeof fetch = (url, options) => {
@@ -130,14 +132,24 @@ void test("authority pins api.axiom.co and refuses every alternate host before H
     return httpFor(rows)(url, options);
   };
   await sequence(
-    ["api.eu.axiom.co", "api.axiom.co.evil.invalid", "https://api.axiom.co", ""],
+    [
+      "api.axiom.co",
+      "eu-central-1.aws.edge.axiom.co",
+      "us-east-1.aws.edge.axiom.co.evil.invalid",
+      "https://us-east-1.aws.edge.axiom.co",
+      "",
+    ],
     async (apiHost) => {
       await assert.rejects(collectAuthority({ ...args, apiHost, http }), /AXIOM_API_HOST_REFUSED/);
     },
   );
   assert.equal(calls, 0);
-  const accepted = await collectAuthority({ ...args, apiHost: "api.axiom.co", http });
-  assert.equal(accepted.receipt.apiHost, "api.axiom.co");
+  const accepted = await collectAuthority({
+    ...args,
+    apiHost: "us-east-1.aws.edge.axiom.co",
+    http,
+  });
+  assert.equal(accepted.receipt.apiHost, "us-east-1.aws.edge.axiom.co");
   assert.equal(calls, 2);
 });
 void test("authority counts source starts but holds missing completions deterministically", async () => {
@@ -164,6 +176,168 @@ void test("authority counts source starts but holds missing completions determin
 function completed(time = "2026-02-06T01:00:00Z", user_id = 42) {
   return { _time: time, event_time: time, email: null, event: "user.deletion_completed", user_id };
 }
+function started(time: string, email: string | null, user_id = 42) {
+  return { _time: time, event_time: time, email, event: "user.deletion_started", user_id };
+}
+const day = (time: string) => `2026-02-06T${time}Z`;
+const own = "erase@example.invalid";
+const scrambled = "user_42_0a1b2c3d@example.com";
+async function dated(data: Record<string, unknown>[]) {
+  const args = await input();
+  const result = await collectAuthority({ ...args, http: httpFor(data) });
+  const reversed = await collectAuthority({ ...args, http: httpFor(data.toReversed()) });
+  assert.equal(result.authorityBytes, reversed.authorityBytes, "row order changes nothing");
+  const authority = axiomAuthoritySchema.parse(JSON.parse(result.authorityBytes));
+  return { authority, record: authority.records[0], held: authority.receipt.held };
+}
+
+void test("two starts less than a second apart are one deletion, from the first", async () => {
+  await sequence(["10:00:00.122", "10:00:01.120"], async (second) => {
+    const { record } = await dated([
+      started(day("10:00:00.121"), own),
+      started(day(second), own),
+      completed(day("10:00:02.483")),
+    ]);
+    assert.equal(record?.erasedAt, day("10:00:00.121"));
+    assert.equal(record?.completedAt, day("10:00:02.483"));
+  });
+  const apart = await dated([
+    started(day("10:00:00.121"), own),
+    started(day("10:00:01.121"), own),
+    completed(day("10:00:02.483")),
+  ]);
+  assert.equal(apart.record, undefined);
+  assert.equal(apart.held.ambiguousStarts, 1);
+});
+void test("starts a moment apart, each a little after the last, don't run together", async () => {
+  // Counted from the first: the third is over a second later, so it's another one.
+  const { record, held } = await dated([
+    started(day("10:00:00.000"), own),
+    started(day("10:00:00.900"), own),
+    started(day("10:00:01.800"), own),
+    completed(day("10:00:03.000")),
+  ]);
+  assert.equal(record, undefined);
+  assert.equal(held.ambiguousStarts, 1);
+});
+void test("the same two starts for two accounts stay two, and hold", async () => {
+  const { record, held } = await dated([
+    started(day("10:00:00.121"), own),
+    started(day("10:00:00.122"), own, 43),
+    completed(day("10:00:00.483")),
+    completed(day("10:00:00.484"), 43),
+  ]);
+  assert.equal(record, undefined);
+  assert.equal(held.conflictingUserIds, 1);
+});
+void test("deleting the scrambled account again doesn't take the first date away", async () => {
+  // The log of a real account, with other days: both deletions started twice.
+  const { record } = await dated([
+    started(day("22:54:48.121"), own),
+    started(day("22:54:48.122"), own),
+    completed(day("22:54:48.483")),
+    started(day("22:56:02.172"), scrambled),
+    started(day("22:56:02.172"), scrambled),
+    completed(day("22:56:02.608")),
+  ]);
+  assert.ok(record);
+  const { hmac: _hmac, ...times } = record;
+  assert.deepEqual(times, {
+    erasedAt: day("22:54:48.121"),
+    completedAt: day("22:54:48.483"),
+    firstStartedAt: day("22:54:48.121"),
+    lastCompletedAt: day("22:56:02.608"),
+    source: "axiom-completed-deletion-start",
+  });
+});
+void test("a later deletion under any other address still holds", async () => {
+  await sequence(
+    [
+      "another@example.invalid",
+      // Scrambled, but another account's.
+      "user_43_0a1b2c3d@example.com",
+      "user_42_0a1b2c3@example.com",
+      "User_42_0a1b2c3d@example.com",
+      null,
+    ],
+    async (later) => {
+      const { record, held, authority } = await dated([
+        started(day("10:00:00"), own),
+        completed(day("10:00:01")),
+        started(day("11:00:00"), later),
+        completed(day("11:00:01")),
+      ]);
+      assert.equal(record, undefined, String(later));
+      assert.equal(held.ambiguousStarts, 1);
+      assert.equal(authority.heldByAddress.length, 1);
+    },
+  );
+});
+void test("an unfinished later deletion holds, even under the scrambled address", async () => {
+  const { record, held } = await dated([
+    started(day("10:00:00"), own),
+    completed(day("10:00:01")),
+    started(day("11:00:00"), scrambled),
+  ]);
+  assert.equal(record, undefined);
+  assert.equal(held.uncompletedLatestStart, 1);
+});
+void test("a real return and second deletion keeps the later date, and says when the first began", async () => {
+  const { record } = await dated([
+    started(day("10:00:00"), own),
+    completed(day("10:00:01")),
+    started(day("20:00:00"), own),
+    completed(day("20:00:01")),
+  ]);
+  assert.equal(record?.erasedAt, `${day("20:00:00").slice(0, -1)}.000Z`);
+  assert.equal(record?.firstStartedAt, `${day("10:00:00").slice(0, -1)}.000Z`);
+});
+void test("a deletion logged without an address is listed by account, and dates nobody here", async () => {
+  const { authority, held } = await dated([
+    started(day("10:00:00.000"), null),
+    started(day("10:00:00.001"), null),
+    completed(day("10:00:02.000")),
+    // Not finished, so not listed.
+    started(day("12:00:00.000"), null, 43),
+    // One start with an address rules the account out.
+    started(day("12:00:00.000"), null, 44),
+    completed(day("12:00:01.000"), 44),
+    started(day("13:00:00.000"), "another@example.invalid", 44),
+    completed(day("13:00:01.000"), 44),
+  ]);
+  assert.deepEqual(authority.records, []);
+  assert.equal(held.noCompletedDeletion, 1);
+  assert.deepEqual(authority.heldByAddress, [], "the log never names this address");
+  assert.deepEqual(authority.withoutAddress, [
+    {
+      account: railsAccountHmac("42", key),
+      firstStartedAt: day("10:00:00.000"),
+      lastCompletedAt: day("10:00:02.000"),
+    },
+  ]);
+  assert.equal(authority.receipt.withoutAddress, 1);
+});
+void test("exactly 1,000 rows are read whole, and an answer as long as the limit is refused", async () => {
+  const args = await input();
+  const many = (count: number) =>
+    Array.from({ length: count }, (_, index) => completed(day("10:00:00"), index + 100));
+  const thousand = await collectAuthority({
+    ...args,
+    http: httpFor([started(day("09:00:00"), own), ...many(998), completed(day("09:00:01"))]),
+  });
+  assert.equal(thousand.receipt.rowCount, 1000);
+  assert.equal(thousand.receipt.authorityRecords, 1);
+  assert.match(thousand.receipt.apl, /\n\| limit 50000$/);
+  assert.doesNotMatch(thousand.receipt.countApl, /limit/);
+  const limit = many(AUTHORITY_ROW_LIMIT);
+  // Cut off, whatever the count says: both agree, or the count saw more or fewer.
+  await sequence([AUTHORITY_ROW_LIMIT, AUTHORITY_ROW_LIMIT + 1, 5], async (count) => {
+    await assert.rejects(collectAuthority({ ...args, http: httpFor(limit, count) }), {
+      code: "AXIOM_RESULT_AT_ROW_LIMIT",
+    });
+  });
+});
+
 void test("one completed episode uses its start, not the later completion", async () => {
   const args = await input();
   const result = await collectAuthority({ ...args, http: httpFor([rows[0] ?? {}, completed()]) });
@@ -172,6 +346,8 @@ void test("one completed episode uses its start, not the later completion", asyn
       hmac: await suppressionHmac("erase@example.invalid", key),
       erasedAt: "2026-02-06T00:00:00.000Z",
       completedAt: "2026-02-06T01:00:00.000Z",
+      firstStartedAt: "2026-02-06T00:00:00.000Z",
+      lastCompletedAt: "2026-02-06T01:00:00.000Z",
       source: "axiom-completed-deletion-start",
     },
   ]);
@@ -331,9 +507,17 @@ void test("authority refuses invalid timestamps even without email, and rejects 
   assert.throws(() => authorityQueries("2026-02-01T00:00:00Z"), /AUTHORITY_RANGE_INVALID/);
 });
 
-void test("Axiom-only collector and receipt bytes match golden output generated at base revision 31a25a9", async () => {
+void test("collector and receipt bytes match the committed golden files", async () => {
   const args = await input();
-  const result = await collectAuthority({ ...args, http: httpFor([rows[0] ?? {}, completed()]) });
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([
+      rows[0] ?? {},
+      completed(),
+      started("2026-02-07T00:00:00Z", null, 43),
+      completed("2026-02-07T00:00:02Z", 43),
+    ]),
+  });
   assert.equal(args.candidateBytes, await golden("collector.candidates.golden"));
   assert.equal(result.authorityBytes, await golden("collector.authority.golden"));
   assert.equal(canonicalAuthorityBytes(result.receipt), await golden("collector.receipt.golden"));

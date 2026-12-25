@@ -91,6 +91,10 @@ export const railsFactSchema = z.object({
   preAxiomUnresolvedBindings: z.number().int().nonnegative().optional(),
   preAxiomLiveSubscriptions: z.number().int().nonnegative().optional(),
   authoritySource: z.enum(["axiom-completed-deletion-start", "custody-erase-receipt"]).optional(),
+  // Everything Rails logged for the account: when its first deletion started, and
+  // when its last one finished. Null when a custody receipt gave the date.
+  firstDeletionStartedAt: z.iso.datetime().nullable().optional(),
+  lastDeletionCompletedAt: z.iso.datetime().nullable().optional(),
   authorityConflict: z.boolean().optional(),
   custodyUnresolvedUpperBound: z.boolean().optional(),
   // How many Rails users the address resolved to. Absent in older evidence,
@@ -101,6 +105,8 @@ export const railsFactSchema = z.object({
     .regex(/^[1-9][0-9]*$/)
     .nullable()
     .optional(),
+  /** The account and its contacts have no address left but the account's own scrambled one. */
+  onlyOwnScrambledAddress: z.boolean().optional(),
   // Set together, only when a deleted account's address is on newer Rails
   // accounts today. Every other fact here is then the deleted account's alone.
   ownRailsUserId: z

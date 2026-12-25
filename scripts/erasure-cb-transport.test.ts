@@ -23,6 +23,7 @@ import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
 import {
+  AUTHORITY_ROW_LIMIT,
   authorityQueries,
   axiomAuthoritySchema,
   parseCompletedAuthority,
@@ -138,7 +139,7 @@ function chunkLog(line: string, size = 149_000) {
   );
 }
 function golden(file: string) {
-  return readFile(new URL("fixtures/erasure-cb/v2-golden/" + file, import.meta.url), "utf8");
+  return readFile(new URL("fixtures/erasure-cb/authority-golden/" + file, import.meta.url), "utf8");
 }
 function bundleUrl() {
   const date = new Date()
@@ -190,21 +191,31 @@ void test("v2 authority requires completed provenance, exact query descriptor an
     { ...authority, receipt: { ...authority.receipt, candidateSha256: "0".repeat(64) } },
     {
       ...authority,
-      records: authority.records.map(({ hmac, erasedAt, source }) => ({
-        hmac,
-        erasedAt,
-        source,
-        completedAt: erasedAt,
-      })),
+      records: authority.records.map((record) =>
+        Object.assign({}, record, { completedAt: record.erasedAt }),
+      ),
     },
   ])
     assert.throws(() => sealTaskInput({ ...input, authorityBytes: JSON.stringify(invalid) }));
 });
+const later = (time: string, ms: number) => new Date(Date.parse(time) + ms).toISOString();
 void test("Node and the real Ruby exporter reject the same malformed authority files without output", async (t) => {
   const input = handoff();
   const authority = parseCompletedAuthority(input.authorityBytes);
+  assert.ok(authority.version === 2);
   const record = authority.records[0];
   assert.ok(record);
+  const rest = authority.records.slice(1);
+  const account = {
+    account: "a".repeat(64),
+    firstStartedAt: record.erasedAt,
+    lastCompletedAt: later(record.erasedAt, 5000),
+  };
+  const withAccounts = (accounts: object[], counted = accounts.length) => ({
+    ...authority,
+    receipt: { ...authority.receipt, withoutAddress: counted },
+    withoutAddress: accounts,
+  });
   const endTime = "2026-11-02T18:00:00.000Z";
   const queries = authorityQueries(endTime);
   const otherWindowReceipt = {
@@ -252,6 +263,42 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
       value: { ...authority, receipt: { ...authority.receipt, version: "2" } },
     },
     {
+      name: "first start after the date",
+      value: {
+        ...authority,
+        records: [{ ...record, firstStartedAt: later(record.erasedAt, 1) }, ...rest],
+      },
+    },
+    {
+      name: "last completion before the date's own",
+      value: {
+        ...authority,
+        records: [{ ...record, lastCompletedAt: later(record.completedAt, -1) }, ...rest],
+      },
+    },
+    {
+      name: "a dated address that is also held",
+      value: { ...authority, heldByAddress: [record.hmac] },
+    },
+    {
+      name: "held addresses out of order",
+      value: { ...authority, heldByAddress: ["b".repeat(64), "a".repeat(64)] },
+    },
+    { name: "an account listed twice", value: withAccounts([account, account]) },
+    { name: "an account the receipt doesn't count", value: withAccounts([account], 0) },
+    {
+      name: "an account whose deletion ended before it began",
+      value: withAccounts([{ ...account, lastCompletedAt: account.firstStartedAt }]),
+    },
+    {
+      name: "as many rows as the limit",
+      value: { ...authority, receipt: { ...authority.receipt, rowCount: AUTHORITY_ROW_LIMIT } },
+    },
+    {
+      name: "the address Axiom is closing",
+      value: { ...authority, receipt: { ...authority.receipt, apiHost: "api.axiom.co" } },
+    },
+    {
       name: "receipt from a different window",
       value: { ...authority, receipt: otherWindowReceipt },
     },
@@ -271,7 +318,7 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
     },
     {
       name: "raw duplicated authority version",
-      bytes: input.authorityBytes.replace('  "version": 2\n}', '  "version": 1, "version": 2\n}'),
+      bytes: input.authorityBytes.replace('\n  "version": 2', '\n  "version": 1, "version": 2'),
     },
     {
       name: "raw reordered keys",
@@ -282,6 +329,8 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
             approval: authority.approval,
             receipt: authority.receipt,
             records: authority.records,
+            withoutAddress: authority.withoutAddress,
+            heldByAddress: authority.heldByAddress,
           },
           null,
           2,
@@ -597,14 +646,11 @@ void test("Node sealing and both Ruby authority passes use one injected validati
     canonicalAuthorityBytes(parseCompletedAuthority(merged.authorityBytes, now).records),
   );
 });
-void test("Node and Ruby v2 bytes match immutable collector, empty and populated goldens from 31a25a9", async () => {
+void test("Node and Ruby bytes match the committed collector, empty and populated golden files", async () => {
   const provenance = z
-    .object({
-      baseRevision: z.literal("31a25a94018f87231121a1b02ebd674fe9ef7e73"),
-      files: z.record(z.string(), z.string()),
-    })
+    .object({ files: z.record(z.string(), z.string()) })
     .parse(JSON.parse(await golden("provenance.json")));
-  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-v2-golden-"));
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-golden-"));
   await sequence(["collector", "empty", "populated"], async (prefix) => {
     const candidates = await golden(prefix + ".candidates.golden");
     const bytes = await golden(prefix + ".authority.golden");
@@ -675,6 +721,23 @@ void test("Node and Ruby canonical bytes agree for populated and empty authority
       /AUTHORITY_RECEIPT_NONCANONICAL/,
     );
   });
+});
+void test("Node and Ruby refuse a date file from before the deletion log rules changed", async () => {
+  const before = fileURLToPath(new URL("fixtures/erasure-cb/authority-v2.json", import.meta.url));
+  const candidates = fileURLToPath(new URL("fixtures/erasure-cb/candidates.json", import.meta.url));
+  const bytes = await readFile(before, "utf8");
+  assert.throws(() => parseCompletedAuthority(bytes), z.ZodError);
+  await assert.rejects(
+    run("ruby", [
+      "-r",
+      helper,
+      "-e",
+      "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
+      before,
+      candidates,
+    ]),
+    /date_authority_keys/,
+  );
 });
 void test("Ruby also rejects legacy authority before model reads", async () => {
   const legacy = fileURLToPath(new URL("fixtures/erasure-cb/authority-v1.json", import.meta.url));

@@ -111,11 +111,14 @@ export type RailsFacts = {
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
   railsUserCount?: number | undefined;
+  onlyOwnScrambledAddress?: boolean | undefined;
   ownRailsUserId?: string | undefined;
   newerRailsAccounts?: NewerRailsAccount[] | undefined;
   subscriptionIds?: string[];
   importedAt?: string | null;
   erasureAt: string | null;
+  firstDeletionStartedAt?: string | null | undefined;
+  lastDeletionCompletedAt?: string | null | undefined;
   userCreatedAt: string | null;
   lastSignInAt: string | null;
   customerIds: string[];
@@ -253,6 +256,22 @@ export function keyed(value: unknown, key: string): string {
   return createHmac("sha256", key)
     .update(JSON.stringify(canonical(value)))
     .digest("hex");
+}
+const DAY_MS = 86400000;
+/** Rails can note one more sign-in from the browser someone deleted their account in.
+ * That isn't a return: no address leads to the account any more, and it was within a
+ * day. The day counts from the last completion, because an earlier run may not have
+ * finished. The erasure date itself is the start, so that everything after it counts
+ * as activity. A later sign-in, or anything else after that date, still holds. */
+function signInFromDeletion(rail: RailsFacts): boolean {
+  const signedInAt = date(rail.lastSignInAt);
+  const completedAt = date(rail.lastDeletionCompletedAt ?? null);
+  return (
+    rail.onlyOwnScrambledAddress === true &&
+    signedInAt !== null &&
+    completedAt !== null &&
+    signedInAt <= completedAt + DAY_MS
+  );
 }
 function rows(snapshot: Snapshot, table: string): Row[] {
   return snapshot[`egghead_${table}`] ?? [];
@@ -726,9 +745,7 @@ export async function buildPlan(input: {
         r["status"] !== "Refunded" &&
         (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
     );
-    // With a newer account on the address, nobody can sign in to the deleted one by
-    // address. A later time there is a browser that was still signed in, not a return.
-    if (!rail?.newerRailsAccounts && afterErasure(date(rail?.lastSignInAt))) returned = true;
+    if (rail && afterErasure(date(rail.lastSignInAt)) && !signInFromDeletion(rail)) returned = true;
     if (
       rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||
       rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))

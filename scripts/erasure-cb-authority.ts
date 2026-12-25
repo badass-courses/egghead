@@ -10,8 +10,18 @@ import { errorCode, refuse } from "./erasure-cb-evidence";
 import { candidateHandoffSchema, suppressionKey } from "./erasure-cb-transport";
 
 import {
+  deletionHistory,
+  episodeForAddress,
+  namesNoAddress,
+  railsAccountHmac,
+  startAddress,
+  type DeletionStart,
+} from "./erasure-cb-deletion-log";
+import {
+  AUTHORITY_API_HOST,
   AUTHORITY_START,
   AUTHORITY_POLICY,
+  AUTHORITY_ROW_LIMIT,
   authorityQueries,
   authorityReceiptSchema,
   axiomAuthorityReceiptSchema,
@@ -93,11 +103,11 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     refuse("AUTHORITY_CANDIDATE_DUPLICATE");
   const endTime = new Date(iso.parse(input.endTime)).toISOString();
   const queries = authorityQueries(endTime, validationNowMs);
-  const apiHost = "api.axiom.co";
+  const apiHost = AUTHORITY_API_HOST;
   if (input.apiHost !== undefined && input.apiHost !== apiHost) refuse("AXIOM_API_HOST_REFUSED");
   const query = async (apl: string) => {
     const response = await (input.http ?? fetch)(
-      "https://api.axiom.co/v1/datasets/_apl?format=tabular&nocache=true",
+      `https://${apiHost}/v1/query/_apl?format=tabular&nocache=true`,
       {
         method: "POST",
         redirect: "error",
@@ -112,11 +122,14 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
   const counted = await query(queries.countApl);
   if (counted.length !== 1) refuse("AXIOM_COUNT_INVALID");
   const expected = z.number().int().nonnegative().parse(counted[0]?.["row_count"]);
+  // The count is a second query, so on its own it could agree with a cut-off answer.
+  if (expected >= AUTHORITY_ROW_LIMIT) refuse("AXIOM_RESULT_AT_ROW_LIMIT");
   const rows = await query(queries.apl);
+  if (rows.length >= AUTHORITY_ROW_LIMIT) refuse("AXIOM_RESULT_AT_ROW_LIMIT");
   if (rows.length !== expected) refuse("AXIOM_RESULT_COUNT_MISMATCH");
   const starts = new Map<string, { time: string; userId: string | null }[]>();
   const completions = new Map<string, Set<string>>();
-  const startsByUser = new Map<string, Map<string, { time: string; hmac: string | null }>>();
+  const startsByUser = new Map<string, DeletionStart[]>();
   const held = {
     noCompletedDeletion: 0,
     uncompletedLatestStart: 0,
@@ -159,16 +172,15 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
         ? await suppressionHmac(email, input.key)
         : null;
     if (userId !== null) {
-      const events =
-        startsByUser.get(userId) ?? new Map<string, { time: string; hmac: string | null }>();
-      events.set(JSON.stringify([eventTime, hmac]), { time: eventTime, hmac });
+      const events = startsByUser.get(userId) ?? [];
+      events.push({ time: eventTime, address: startAddress(userId, email, hmac) });
       startsByUser.set(userId, events);
     }
-    if (email === null || !normalizeSuppressionEmail(email)) {
+    if (hmac === null) {
       noEmail++;
       return;
     }
-    if (hmac === null || !candidates.hmacs.includes(hmac)) return;
+    if (!candidates.hmacs.includes(hmac)) return;
     matchedEvents++;
     const events = starts.get(hmac) ?? [];
     events.push({ time: eventTime, userId });
@@ -183,63 +195,57 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
       endTime,
     }),
   );
+  // One Rails account's whole log, whatever address each line names: a completion
+  // for another start must not close this one.
+  const historyOf = (userId: string) =>
+    deletionHistory(startsByUser.get(userId) ?? [], [...(completions.get(userId) ?? [])]);
   const records: {
     hmac: string;
     erasedAt: string;
     completedAt: string;
+    firstStartedAt: string;
+    lastCompletedAt: string;
     source: "axiom-completed-deletion-start";
   }[] = [];
+  const heldByAddress: string[] = [];
+  const recordFor = (hmac: string, events: { userId: string | null }[]) => {
+    const [first] = events;
+    if (!first) return "noCompletedDeletion";
+    if (events.some((event) => event.userId === null)) return "missingUserId";
+    if (events.some((event) => event.userId !== first.userId)) return "conflictingUserIds";
+    const history = historyOf(first.userId ?? "");
+    // No CB activity is supplied here. CB grouping separately checks all activity
+    // after the chosen *start*, not the completion.
+    if (history.held !== null) return history.held;
+    const erased = episodeForAddress(history.episodes, hmac);
+    if (!erased) return "ambiguousStarts";
+    records.push({
+      hmac,
+      erasedAt: erased.startedAt,
+      completedAt: erased.completedAt,
+      firstStartedAt: history.firstStartedAt,
+      lastCompletedAt: history.lastCompletedAt,
+      source: "axiom-completed-deletion-start",
+    });
+    return null;
+  };
   for (const hmac of candidates.hmacs.toSorted()) {
     const events = starts.get(hmac) ?? [];
-    if (events.some((event) => event.userId === null)) {
-      held.missingUserId++;
-      continue;
-    }
-    const userIds = new Set(events.map((event) => event.userId));
-    if (userIds.size > 1) {
-      held.conflictingUserIds++;
-      continue;
-    }
-    const userId = events[0]?.userId;
-    // Include starts under other/scrubbed addresses for this user: their
-    // completions must not accidentally close this HMAC's earlier start.
-    const times = userId
-      ? [...(startsByUser.get(userId)?.values() ?? [])].toSorted((a, b) =>
-          a.time.localeCompare(b.time),
-        )
-      : [];
-    const finished = userId ? [...(completions.get(userId) ?? [])].toSorted() : [];
-    // A completion can close only the immediately preceding episode. Two
-    // different starts before it are ambiguous, not a license to choose the later one.
-    let pending: { time: string; hmac: string | null }[] = [];
-    let chosen: { time: string; hmac: string | null; completedAt: string } | undefined;
-    let ambiguous = false;
-    let cursor = 0;
-    for (const completedAt of finished) {
-      while (cursor < times.length && (times[cursor]?.time ?? "") < completedAt) {
-        const time = times[cursor++];
-        if (time !== undefined) pending.push(time);
-      }
-      if (pending.length > 1) ambiguous = true;
-      const start = pending[0];
-      if (pending.length === 1 && start) chosen = { ...start, completedAt };
-      pending = [];
-    }
-    if (ambiguous) held.ambiguousStarts++;
-    else if (chosen === undefined) held.noCompletedDeletion++;
-    // No CB activity is supplied here. An uncompleted later retry must hold,
-    // never advance authority past a possible return. CB grouping separately
-    // checks all activity/sign-in after the chosen *start*, not completion time.
-    else if (cursor < times.length) held.uncompletedLatestStart++;
-    else if (chosen.hmac !== hmac) held.ambiguousStarts++;
-    else
-      records.push({
-        hmac,
-        erasedAt: chosen.time,
-        completedAt: chosen.completedAt,
-        source: "axiom-completed-deletion-start",
-      });
+    const reason = recordFor(hmac, events);
+    if (reason === null) continue;
+    held[reason]++;
+    if (events.length) heldByAddress.push(hmac);
   }
+  // For these only Rails can say whose address it was. Listed for every account,
+  // because nothing here shows which of them are candidates.
+  const withoutAddress = [...startsByUser]
+    .flatMap(([userId, events]) => {
+      const history = namesNoAddress(events) ? historyOf(userId) : null;
+      if (history === null || history.held !== null) return [];
+      const { firstStartedAt, lastCompletedAt } = history;
+      return [{ account: railsAccountHmac(userId, input.key), firstStartedAt, lastCompletedAt }];
+    })
+    .toSorted((a, b) => a.account.localeCompare(b.account));
   const completionReceipt = {
     version: 2,
     policy: AUTHORITY_POLICY,
@@ -254,6 +260,7 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     no_email: noEmail,
     matchedEvents,
     authorityRecords: records.length,
+    withoutAddress: withoutAddress.length,
     held,
   };
   const authority = axiomAuthoritySchemaAt(validationNowMs).parse({
@@ -261,6 +268,8 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     approval: `axiom-query:${querySha256}`,
     receipt: completionReceipt,
     records,
+    withoutAddress,
+    heldByAddress,
   });
   const authorityBytes = canonicalAuthorityBytes(authority);
   const receipt = axiomAuthorityReceiptSchema.parse({
@@ -318,7 +327,7 @@ async function main() {
     endTime: z.string().parse(args.end),
     key: suppressionKey(process.env),
     token: z.string().min(1).parse(process.env["AXIOM_QUERY_TOKEN"]),
-    apiHost: process.env["AXIOM_API_HOST"] ?? "api.axiom.co",
+    apiHost: process.env["AXIOM_API_HOST"] ?? AUTHORITY_API_HOST,
     ...(custody ? { custody } : {}),
   });
   if (args["verify-receipt"]) {
@@ -339,6 +348,7 @@ async function main() {
       rowCount: result.receipt.rowCount,
       no_email: result.receipt.no_email,
       authorityRecords: result.receipt.authorityRecords,
+      withoutAddress: result.receipt.withoutAddress,
       held: result.receipt.held,
       ...(result.receipt.version === 3
         ? {

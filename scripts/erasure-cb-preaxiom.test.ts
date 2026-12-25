@@ -833,6 +833,8 @@ async function withNewerAccount() {
   binding.otherLiveUsers = 1;
   Object.assign(input.facts, {
     erasureAt: "2026-01-01T00:00:00.000Z",
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
     authoritySource: "axiom-completed-deletion-start",
     resolvedRailsUserId: null,
     railsUserCount: 2,
@@ -891,6 +893,13 @@ void test("anything unclear about the newer account, or any use of the old one, 
       newer([{ railsUserId: "41", createdAt: "2026-01-01T00:00:00.000Z" }]),
     ],
     ["no creation date", "newer_account_unclear", newer([{ railsUserId: "41", createdAt: null }])],
+    [
+      "a log that doesn't say when the first deletion started",
+      "newer_account_unclear",
+      (input) => {
+        input.facts.firstDeletionStartedAt = null;
+      },
+    ],
     [
       "one of two is older",
       "newer_account_unclear",
@@ -998,6 +1007,68 @@ void test("anything unclear about the newer account, or any use of the old one, 
     const group = name === "Session" ? "returned" : "held: unresolved coverage";
     assert.equal(candidate?.group, group, name);
     assert.equal(candidate?.holdReason, reason, name);
+  });
+});
+
+void test("a newer account made between two deletions is compared with the first one", async () => {
+  // Deleted, a new account 25 seconds later, and the deletion run once more after that.
+  const input = await withNewerAccount();
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:01:14.000Z",
+    newerRailsAccounts: [{ railsUserId: "41", createdAt: "2026-01-01T00:00:25.000Z" }],
+    onlyOwnScrambledAddress: true,
+    lastSignInAt: "2026-01-01T01:50:00.000Z",
+  });
+  assert.equal((await planFixture(input)).candidates[0]?.group, "delete");
+});
+
+type EvidenceFacts = Awaited<ReturnType<typeof fixture>>["facts"];
+const groupAfterSignIn = async (
+  facts: Partial<EvidenceFacts>,
+  snapshot: Record<string, Record<string, string>[]> = {},
+) => {
+  const input = await fixture();
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T06:00:00.000Z",
+    authoritySource: "axiom-completed-deletion-start",
+    onlyOwnScrambledAddress: true,
+    lastSignInAt: "2026-01-01T07:55:00.000Z",
+    ...facts,
+  });
+  Object.assign(input.snapshot, snapshot);
+  return (await planFixture(input)).candidates[0]?.group;
+};
+void test("a sign-in within a day of the deletion isn't a return when no address leads to the account", async () => {
+  assert.equal(await groupAfterSignIn({}), "delete");
+  // The day counts from the last completion, not from the start.
+  assert.equal(await groupAfterSignIn({ lastSignInAt: "2026-01-02T06:00:00.000Z" }), "delete");
+  const after = { createdAt: "2026-01-01T07:55:00.000Z" };
+  const returned: [string, Partial<EvidenceFacts>, Record<string, Record<string, string>[]>?][] = [
+    ["a millisecond more than a day", { lastSignInAt: "2026-01-02T06:00:00.001Z" }],
+    ["another address on the account", { onlyOwnScrambledAddress: false }],
+    ["evidence that doesn't say", { onlyOwnScrambledAddress: undefined }],
+    ["no completion in the log", { lastDeletionCompletedAt: null }],
+    ["a subscription afterwards", { subscriptions: [{ ...after, live: false }] }],
+    [
+      "a purchase afterwards",
+      { purchases: [{ ...after, unrefunded: false, selfInitiated: true }] },
+    ],
+    [
+      "a session on the new site",
+      {},
+      { egghead_Session: [{ sessionToken: "s", userId: "synthetic", ...after }] },
+    ],
+    [
+      "a lesson on the new site",
+      {},
+      { egghead_ResourceProgress: [{ userId: "synthetic", resourceId: "r", ...after }] },
+    ],
+  ];
+  await sequence(returned, async ([name, facts, snapshot]) => {
+    assert.equal(await groupAfterSignIn(facts, snapshot), "returned", name);
   });
 });
 

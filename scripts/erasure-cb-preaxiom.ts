@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { date } from "./erasure-cb-date";
 import type { Row, RailsFacts, StripeEvidence, Match } from "./erasure-cb-model";
 
 export const preAxiomBindingSchema = z
@@ -247,7 +248,8 @@ export function newerAccountHold(input: {
   const { user, rails, selected } = input;
   const own = boundRailsId(user);
   const newer = rails.newerRailsAccounts ?? [];
-  const deletedAt = rails.erasureAt === null ? NaN : Date.parse(rails.erasureAt);
+  // The first deletion, not the last: an account made between two may be theirs.
+  const deletedAt = date(rails.firstDeletionStartedAt ?? null) ?? NaN;
   if (own === null || rails.ownRailsUserId !== own) return "binding_unclear";
   const ids = new Set(newer.map((account) => account.railsUserId));
   if (
