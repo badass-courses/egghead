@@ -272,6 +272,10 @@ describe("addresses lifted for one Rails account", () => {
       () => (fixture.lifts[1] = lift(fixture.target, { railsReturnedUserId: "2" })),
     ],
     [
+      "the lift has no return time",
+      () => (fixture.lifts[1] = lift(fixture.target, { railsReturnedAt: null })),
+    ],
+    [
       "the address was erased again since",
       () => (fixture.lifts[0] = lift(fixture.source, { reErasedAt: ms("2026-12-03T00:00:00Z") })),
     ],
