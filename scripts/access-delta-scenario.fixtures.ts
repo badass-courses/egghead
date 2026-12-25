@@ -65,11 +65,21 @@ export const EMPTY: CbSnapshot = {
 export function run(
   lines: readonly Line[],
   snapshot: CbSnapshot = EMPTY,
-  options: { atMs?: number; people?: readonly string[]; pro?: readonly string[] } = {},
+  options: {
+    atMs?: number;
+    people?: readonly string[];
+    pro?: readonly string[];
+    give?: readonly string[];
+  } = {},
 ) {
   const atMs = options.atMs ?? NOW;
   const source = railsExport(lines, atMs, options.people, options.pro);
-  const analysis = analyze(source, snapshot, atMs);
+  const analysis = analyze(
+    source,
+    snapshot,
+    atMs,
+    options.give ? { giveLegacyGrants: new Set(options.give) } : {},
+  );
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
   assert.deepEqual(analysis.coveredWithoutAccountGrant, []);

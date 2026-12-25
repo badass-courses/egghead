@@ -70,7 +70,8 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - any op takes something from a held user (`revokesOnHeldUsers.ops`; must read 0). The receipt joins revokes, expiries, seat-flag clears, an `entitlement_update` that moves a row to another user or organization or brings its expiry forward (except a managed row taking exactly the end listed in `endedManagedGrants`), and a `membership_update` that moves a seat, to the Rails ids they reach: through the row's `railsUserId`, its linked user, or, for an organization row, every member whose seat flag grants. An op whose row is not in the snapshot counts in `missingTargets`, which must also read 0. Either count above 0 is a bug: do not apply;
    - there are orphan grants (`orphanGrants`): grant lines for a Rails user with no user line. Their rows are revoked (below), so look first: an export that dropped user lines would read as paying users deleted. Accept with `--accept-orphan-grants <orphanGrants.sha256>`;
    - legacy grants would be closed because an account grant pays for the same plan (`backingGrants.coveredByAccountGrant`; see [One grant per plan](#one-grant-per-plan)). **Somebody checks that list against Stripe before it is approved**: the import can't ask Stripe. Then pass `--accept-covered-by-account-grant <coveredByAccountGrant.sha256>`. They have their own line in the summary and in `changes.byClass` (`covered_by_account_grant`), and `entitlement_revoke` counts only people who lost a grant for any other reason. `--allow-large-revoke` does not approve them, and they don't count toward its alarm;
-   - a legacy grant marked that way would leave its person without a live account grant (`withoutAccountGrant`). The receipt works this out again from the simulated rows. It must be empty; anything else is a bug: do not apply;
+   - a legacy grant marked that way would leave its person without a live grant from that same account subscription (`withoutAccountGrant`). A dry run works this out from the simulated rows, and the apply checks the real ones again. It must be empty; anything else is a bug: do not apply;
+   - old subscriptions are not given because their row was closed as covered, or their account plan ended or isn't paid (`backingGrants.legacyNotGiven`; see [Old grants that aren't given](#old-grants-that-arent-given)). **Somebody checks each one in Stripe**, names the people who still pay with `--give-legacy-grant <legacySubscriptionId>:<railsUserId>`, dry-runs again, and passes `--accept-legacy-not-given <legacyNotGiven.sha256>`;
    - non-held users keep all access only through an organization row held for a held member's seat (`heldOrganizationReach`: over-granted after the simulated apply through that row). Rule on them, then pass `--accept-held-org-reach <heldOrganizationReach.sha256>`;
    - a first run has a granted source type without a matching `--accept-first-backing`;
    - a held seat flag (`heldSeatFlags`) has no ruling. A seat flag on an organization with CourseBuilder-native grants (a Stripe team) is held because clearing it also cuts the native grant. Rule on each by membership id with `--held-seat-flag <membershipId>=clear` (revoke the seat; the member loses the native grant too) or `=keep` (leave it; that member's over-grant is accepted). A held seat keeps its flag and the role it implies; every other change Rails made to the membership still applies. A ruling for a membership that is not held fails the gate;
@@ -116,7 +117,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
-   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-ended-managed`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
+   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, `--accept-ended-managed`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
    - the export is older than `--max-export-age` (default `2h`; accepts `90m`, `2h`, `1d`) or dated in the future;
    - a fresh read of CourseBuilder no longer produces the same plan;
    - the gate fails.
@@ -176,7 +177,7 @@ One JSON object per line, ordered by kind then id:
 - `subscription`: an account subscription in an enabled status, with status, quantity, period start and end (UTC ISO; Rails stores epoch seconds), and every member with `hasMemberRole` (scoped `account_member`) and `hasOwnerRole`. Role-only members have a null `railsAccountUserId`.
 - `purchase`: a viewable sellable purchase (`expires_at` null or in the future, and not `access_revoked`), with its bulk flag and coupon country restriction. `refunded` purchases are viewable in Rails, so they are exported.
 - `pro_holder`: a user holding the global `pro` role, which is what Rails checks (`Ability#lesson_permissions` calls `is_pro?`; `UserStatusVerifier` syncs it from `Subscription::ProStatusChecker`), with `lastSignInOn`: `GREATEST(current_sign_in_at, last_sign_in_at)` as a date, null if never.
-- `backing_grant`: live legacy backing for users Rails grants as pro (`pro`, `basic` or a special role). `gift` is `Gift.active` (`claimed_at` within `COALESCE(duration_months, 12)` months; a NULL `claimed_at` or 0 months is never active), with that end as `expiresAt`. `managed_subscription` is membership of a managed subscription with `is_active`, joined to `subscriptions` through `subscription_id`. It grants only if that row has `cancelled_on IS NULL` and a `currentPeriodEnd` date at most 30 days before the export's UTC date. The export marks every other case, and any date in the past, with `heldReason` (`no_subscription`, `cancelled`, `no_period_end`, `period_end_stale`). Managed-only holders never fall back to a recent-sign-in grant. `legacy_subscription` is `Subscription.active` (`cancelled_on IS NULL` and `willCancelAfterPeriod = false`; NULL is not false), with `currentPeriodEnd` as metadata only. It also carries `accountMatch`: the Rails account with the same Stripe customer, whether that account has an account subscription in any status, and whether a Stripe subscription id stored on the old record belongs to one of them. The match runs inside the export SQL, so no Stripe id is exported, and only real `cus_` ids match.
+- `backing_grant`: live legacy backing for users Rails grants as pro (`pro`, `basic` or a special role). `gift` is `Gift.active` (`claimed_at` within `COALESCE(duration_months, 12)` months; a NULL `claimed_at` or 0 months is never active), with that end as `expiresAt`. `managed_subscription` is membership of a managed subscription with `is_active`, joined to `subscriptions` through `subscription_id`. It grants only if that row has `cancelled_on IS NULL` and a `currentPeriodEnd` date at most 30 days before the export's UTC date. The export marks every other case, and any date in the past, with `heldReason` (`no_subscription`, `cancelled`, `no_period_end`, `period_end_stale`). Managed-only holders never fall back to a recent-sign-in grant. `legacy_subscription` is `Subscription.active` (`cancelled_on IS NULL` and `willCancelAfterPeriod = false`; NULL is not false), with `currentPeriodEnd` as metadata only. It also carries `accountMatch`: every Rails account with the same Stripe customer, whether one of them has an account subscription in any status, and whether a Stripe subscription id stored on the old record belongs to one of them. The match runs inside the export SQL, so no Stripe id is exported, and only real `cus_` ids match.
 - `manifest`: the last line, with per-kind counts from the same snapshot, and `backedWithoutPro`: live backing per source for users Rails does not grant as pro (counted, never exported).
 
 The parser refuses an older format, a `legacy_subscription` line without `accountMatch`, a file without the manifest, with lines after it, with counts that disagree, or with duplicate users. A truncated export therefore can never read as "these people lost access". A grant line for a Rails user with no `user` line is an orphan: held, listed in `orphanGrants`, and the gate fails until accepted.
@@ -205,30 +206,52 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 Rails can hold one plan twice: an old legacy subscription and an account subscription. The account grant ends with the paid period. The legacy grant has no end date, so on its own it would keep Pro open after the member cancels. A legacy grant is **covered**, and not given, when all of these hold:
 
 - the old record and an account in Rails have the same Stripe customer;
-- that customer has exactly one running account subscription (`trialing`, `active`, `past_due` or `unpaid`), counted over every account with that customer. Rails allows only one such account; if there were ever two, neither matches;
+- that customer has exactly one running account subscription (`trialing`, `active`, `past_due` or `unpaid`), counted over every account with that customer. Rails allows only one such account; if there were ever two, nothing is covered;
 - the person has a member seat on it, and it gives access right now;
 - if the old record stores a Stripe subscription id (almost none do), it is that subscription's;
 - if the legacy row is live, the account grant lasts more than a day past the export.
 
 The row is then closed as an `entitlement_revoke` with the reason `covered_by_account_grant`, also stored as `revokedReason`. The person keeps Pro through the account grant and loses it when that ends. Rollback puts the row back exactly.
 
-Anything else stays, and `backingGrants.legacyAccountReview` lists the ones beside an account plan, with a reason:
+**When a covered member renews,** the live grant writer extends the account grant from Stripe's own events, so no import has to run for them. A daily bridge check mails the desk when an account grant is behind Rails.
 
-| Reason                   | Meaning                                                                                                                 |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `no_stripe_customer`     | Either side has no Stripe customer.                                                                                     |
-| `different_customer`     | A seat on somebody else's plan, for example a team, beside their own old plan. Also a customer that two accounts share. |
-| `different_subscription` | The old record stores another Stripe subscription id.                                                                   |
-| `several_running_plans`  | Two or more running account subscriptions on that customer.                                                             |
-| `account_plan_ended`     | The customer's account subscription is no longer running.                                                               |
-| `account_plan_not_paid`  | It is running, but gives no access now.                                                                                 |
-| `no_seat`                | The person has no member seat on it.                                                                                    |
-| `handed_over`            | CourseBuilder owns that team.                                                                                           |
-| `ends_within_a_day`      | The account grant ends too soon to rely on.                                                                             |
+The day of margin counts from the export's time, not from the apply. `--apply` refuses an export older than `--max-export-age` (default 2 hours) and reads CourseBuilder again, so with the default at least 22 hours are left when a row closes.
 
-`ends_within_a_day` means a member renewing that afternoon can't lose access. A second run some days later is normal: it closes those rows once the plan has renewed.
+A live row that isn't covered always stays. `backingGrants.legacyAccountReview` lists the ones beside an account plan, with a reason:
 
-**A closed row is not given back** while its customer has an account subscription in Rails, even an ended one (`row: "not_restored"`). Otherwise a plan that Stripe gives up on would bring the grant with no end date back on the next import. That person isn't treated as bare `pro` either. A plan of its own, with no such account subscription, is restored as before.
+| Reason                   | Meaning                                                                                                        | What to do                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `no_stripe_customer`     | Either side has no Stripe customer.                                                                            | Find both plans in Stripe by email. If they are one plan, fix the customer id in Rails and export again.     |
+| `different_customer`     | The old record's customer has no account plan. For example, a seat on a team's plan beside their own old plan. | Nothing if the person really pays for both. If they don't, end the old record in Rails.                      |
+| `shared_customer`        | Two or more Rails accounts have that customer.                                                                 | Clear the customer id on the wrong account in Rails, then export again.                                      |
+| `different_subscription` | The old record stores a Stripe subscription id that is none of the customer's account subscriptions.           | Look that subscription up. If it still runs, the person pays for two plans; if it ended, end the old record. |
+| `several_running_plans`  | Two or more running account subscriptions on that customer.                                                    | Ask whether they meant to buy both. Cancel and refund a double, then export again.                           |
+| `account_plan_ended`     | The customer's account subscription, or the one the old record names, no longer runs.                          | Check whether Stripe still bills the old plan. If not, end the old record in Rails.                          |
+| `account_plan_not_paid`  | It runs, but gives no access now.                                                                              | Wait for Stripe's retries, or for the member to pay. Once it is paid, the next import tidies up.             |
+| `no_seat`                | The person has no member seat on it.                                                                           | Give them their seat in Rails, or leave it if the seat belongs to somebody else.                             |
+| `handed_over`            | CourseBuilder owns that team.                                                                                  | Check that CourseBuilder gives them access, then end the old record in Rails.                                |
+| `ends_within_a_day`      | The account grant ends too soon to rely on.                                                                    | Nothing. The next import closes the row once the plan has renewed.                                           |
+
+`ends_within_a_day` means a member renewing that afternoon can't lose access. A second run some days later is normal.
+
+#### Old grants that aren't given
+
+Without a live row, an old grant that nobody pays for would open Pro with no end date. Two kinds are never given by themselves (`row: "not_given"`):
+
+- the row was closed as `covered_by_account_grant` before. It stays closed whatever the match says now;
+- the row was never made, or was closed for another reason, and the reason is `account_plan_ended` or `account_plan_not_paid`.
+
+These people don't get a new bare `pro` grant either. A bare `pro` grant they already have stays, and the entry says `liveBarePro: true`. Every other reason is given as before and only listed (`row: "granted"`).
+
+They are on one list, `backingGrants.legacyNotGiven`, and the plan doesn't apply until somebody has checked each one in Stripe:
+
+1. Look up the member in Stripe. Do they still pay for the old plan?
+2. If they do, add `--give-legacy-grant <legacySubscriptionId>:<railsUserId>`, once per person. A named grant is given even past `--legacy-stale-days`. A name that isn't on the list fails the gate.
+3. Dry-run again, then pass `--accept-legacy-not-given` with `backingGrants.legacyNotGiven.sha256` for the people who are left.
+
+A named grant is an ordinary live row afterwards, so later imports keep it without the name.
+
+After an apply, the receipt checks the rows it closed again on what the database holds: `apply.verify.coveredClosed` counts them, and `apply.verify.coveredWithoutAccountGrant` must be empty. If it isn't, the command exits 2.
 
 ### Managed teams end after the paid-to day
 

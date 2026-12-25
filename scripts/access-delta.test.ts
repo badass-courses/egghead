@@ -332,6 +332,20 @@ function opFor(ops: readonly DeltaOp[], kind: DeltaOp["kind"], id: string) {
   return ops.find((op) => op.kind === kind && op.key.endsWith(`:${id}`));
 }
 
+/** How many old grants a dry run doesn't give, and the list's sha. */
+const notGivenIn = async (out: string) => {
+  const receipt = await readFile(path.join(out, "receipt.json"), "utf8");
+  const found = /"legacyNotGiven":\{"count":(\d+),"sha256":"([0-9a-f]{64})"/.exec(
+    JSON.stringify(JSON.parse(receipt)),
+  );
+  assert.ok(found?.[1] && found[2]);
+  return { count: Number(found[1]), sha: found[2] };
+};
+
+/** The old grant of a person whose subscription is `78<person>`. */
+const oldGrantId = (person: string) =>
+  ids.backingEntitlement("rails_legacy_subscription", `78${person}`, person);
+
 /** Member 103's old subscription, as an export line. */
 function oldPlanLine(match: Parameters<typeof backingGrant>[4]) {
   const dates = { currentPeriodEnd: "2026-11-30" };
@@ -3925,6 +3939,8 @@ void describe(
         underGrantUsers: 0,
         overGrantUsers: 0,
         missingIdentityUsers: 0,
+        coveredClosed: 0,
+        coveredWithoutAccountGrant: [],
       });
 
       // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
@@ -4970,6 +4986,7 @@ void describe(
       const runCli = (file: string, out: string, extra: readonly string[]) =>
         cliRaw(["--export", file, "--out", out, ...extra]);
       const write = ["--apply", "--confirm-database", database];
+      const july = await images();
       try {
         // As it is today: member 103 holds the account grant and the old one.
         const clock = Date.now();
@@ -4997,7 +5014,7 @@ void describe(
           "second.jsonl",
           [
             ...novemberData(),
-            oldPlanLine({ railsAccountId: "7003", accountSubscriptionOnRecord: true }),
+            oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
           ],
           0,
           () => clock,
@@ -5040,6 +5057,13 @@ void describe(
         );
         assert.ok(row?.["deletedAt"]);
         assert.match(JSON.stringify(row["metadata"]), /"revokedReason":"covered_by_account_grant"/);
+        assert.match(
+          JSON.stringify(
+            JSON.parse(await readFile(path.join(approved, "apply-receipt.json"), "utf8")),
+          ),
+          /"coveredClosed":1,"coveredWithoutAccountGrant":\[\]/,
+          "checked again on the rows after the run",
+        );
 
         // A second run with the same facts changes nothing.
         const closed = await images();
@@ -5064,6 +5088,36 @@ void describe(
         );
         assert.equal(rolled.code, 0, rolled.stderr);
         assert.deepEqual(await images(), both, "every column as it was before the run");
+
+        // The first plan, saved as a file from before this rule: it knows none
+        // of the new inputs, and it still rolls back.
+        const saved: unknown = JSON.parse(await readFile(path.join(firstOut, "plan.json"), "utf8"));
+        assert.ok(typeof saved === "object" && saved !== null);
+        const inputs: unknown = Reflect.get(saved, "gateInputs");
+        assert.ok(typeof inputs === "object" && inputs !== null);
+        for (const key of [
+          "acceptCoveredByAccountGrant",
+          "acceptLegacyNotGiven",
+          "giveLegacyGrants",
+        ])
+          assert.ok(Reflect.deleteProperty(inputs, key));
+        const older = path.join(dir, "older-plan.json");
+        await writeFile(older, JSON.stringify(saved), { mode: 0o600 });
+        const undone = await cliRaw(
+          [
+            "--plan",
+            older,
+            "--applied",
+            path.join(firstOut, "cursor.json"),
+            "--expect-plan",
+            await planShaIn(firstOut),
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(undone.code, 0, undone.stderr);
+        assert.deepEqual(await images(), july, "back to before the first import");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -5080,7 +5134,7 @@ void describe(
       const user = ids.user("103");
       const ends = Date.parse("2026-12-15T00:00:00.000Z");
       assert.equal((await runtimeAccess(user, 555, ends)).granted, true, "the bug: never ends");
-      await load({ railsAccountId: "7003", accountSubscriptionOnRecord: true });
+      await load({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true });
       assert.equal((await runtimeAccess(user)).granted, true);
       assert.equal((await runtimeAccess(user, 555, ends - 1000)).granted, true);
       assert.equal((await runtimeAccess(user, 555, ends)).granted, false);
@@ -5199,6 +5253,123 @@ void describe(
         assert.equal((await runtimeAccess(user, 555, clock)).granted, true);
         assert.equal((await runtimeAccess(user, 555, midnight(56) - 1000)).granted, true);
         assert.equal((await runtimeAccess(user, 555, midnight(56))).granted, false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the check after an apply reads the real rows", async () => {
+      await resetToJuly();
+      const both = exportWith([oldPlanLine({})]);
+      const first = await run.analyzeDatabase(db, both, NOW_MS, SMALL);
+      await applyAll(first.plan.ops, cursorFor(first.plan.ops), { batchSize: 50 }, both);
+      const source = exportWith([
+        oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+      ]);
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      const done = await applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 50 }, source);
+      assert.equal(done.verify.coveredClosed, 1);
+      assert.deepEqual(done.verify.coveredWithoutAccountGrant, []);
+      // Something closes their account grant after the plan was checked.
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+        [ids.user("103")],
+      );
+      const again = await applyAll(plan.ops, done.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(again.verify.coveredWithoutAccountGrant, [
+        ids.backingEntitlement("rails_legacy_subscription", "7801", "103"),
+      ]);
+    });
+
+    void test("one grant per plan: the CLI gives no old grant until somebody checked Stripe, and then only the named one", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-not-given-"));
+      try {
+        // Two people whose account plan ended, with no old grant in CourseBuilder.
+        const people = ["141", "142"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          backingGrant(
+            "legacy_subscription",
+            `78${person}`,
+            person,
+            { currentPeriodEnd: "2026-11-30" },
+            { railsAccountIds: [`79${person}`], accountSubscriptionOnRecord: true },
+          ),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "ended.jsonl",
+          [...novemberData(), ...people.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const unread = path.join(dir, "unread");
+        const reviewed = await cli(["--export", file, "--out", unread]);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(reviewed.stderr, /2 of them not given until somebody checks Stripe/);
+        assert.equal((await notGivenIn(unread)).count, 2);
+        const refused = await apply(file, unread, ["--expect-plan", await planShaIn(unread)]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /check each one in Stripe/);
+
+        // 142 pays through the old plan.
+        const give = ["--give-legacy-grant", "78142:142"];
+        const accept = FIXTURE_ACCEPT_ARGS.map((arg) =>
+          arg === "rails_legacy_subscription=1" ? "rails_legacy_subscription=2" : arg,
+        );
+        const runCli = (out: string, extra: readonly string[]) =>
+          cliRaw(["--export", file, "--out", out, ...accept, ...extra]);
+        const named = path.join(dir, "named");
+        await runCli(named, give);
+        const { count, sha } = await notGivenIn(named);
+        assert.equal(count, 1);
+        const approval = [...give, "--accept-legacy-not-given", sha];
+        const out = path.join(dir, "approved");
+        const ready = await runCli(out, approval);
+        assert.match(ready.stderr, /gate pass/);
+        const write = [
+          "--expect-plan",
+          await planShaIn(out),
+          "--confirm-database",
+          database,
+          "--batch-size",
+          "1",
+        ];
+        const without = await runCli(out, ["--apply", ...write, "--accept-legacy-not-given", sha]);
+        assert.equal(without.code, 1);
+        assert.match(
+          without.stderr,
+          /gate inputs differ from the reviewed dry run \(.*giveLegacyGrants/,
+        );
+
+        // Stop once the named row is in: the resume still knows the name.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const at = plan.ops.findIndex((op) => op.key.endsWith(`:${oldGrantId("142")}`));
+        assert.ok(at >= 0 && at < plan.ops.length - 1);
+        const stopped = await runCli(out, [
+          "--apply",
+          ...write,
+          ...approval,
+          "--max-batches",
+          String(at + 1),
+        ]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const resumed = await runCli(out, ["--resume", ...write, ...approval]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        const live = await query(
+          "SELECT id FROM egghead_Entitlement WHERE id IN (?, ?) AND deletedAt IS NULL",
+          [oldGrantId("141"), oldGrantId("142")],
+        );
+        assert.deepEqual(
+          live.map((row) => row["id"]),
+          [oldGrantId("142")],
+        );
+        // The next import needs no name for a grant that is there.
+        const next = await cli(["--export", file, "--out", path.join(dir, "next")]);
+        assert.match(next.stderr, /: 0 changes;/);
+        assert.match(next.stderr, /1 of them not given/);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

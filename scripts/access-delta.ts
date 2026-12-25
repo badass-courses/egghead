@@ -118,6 +118,7 @@ function usage(message?: string): never {
       "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-ended-managed <sha256>] " +
+      "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -186,6 +187,16 @@ function seatFlagRulings(values: readonly string[]) {
     rulings.set(match[1], match[2]);
   }
   return rulings;
+}
+
+/** `<legacySubscriptionId>:<railsUserId>` names from repeated `--give-legacy-grant`, sorted. */
+function legacyGives(values: readonly string[]) {
+  for (const value of values) {
+    if (!/^[1-9]\d*:[1-9]\d*$/.test(value)) {
+      usage(`--give-legacy-grant ${value}: expected <legacySubscriptionId>:<railsUserId>`);
+    }
+  }
+  return [...new Set(values)].toSorted();
 }
 
 /** `backingGrants.bySourceType` from an earlier receipt (and the file's sha256), without trusting its shape. */
@@ -282,6 +293,8 @@ async function main() {
       "accept-held-org-reach": { type: "string" },
       "accept-covered-by-account-grant": { type: "string" },
       "accept-ended-managed": { type: "string" },
+      "accept-legacy-not-given": { type: "string" },
+      "give-legacy-grant": { type: "string", multiple: true },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -326,6 +339,7 @@ async function main() {
   const rulingsRecord = Object.fromEntries(
     [...rulings].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   );
+  const giveLegacyGrants = legacyGives(values["give-legacy-grant"] ?? []);
   const previousBacking = await previousBackingCounts(values["previous-receipt"]);
   const legacyStaleDays = positiveInt(
     values["legacy-stale-days"],
@@ -347,6 +361,8 @@ async function main() {
     acceptHeldOrgReach: values["accept-held-org-reach"] ?? null,
     acceptCoveredByAccountGrant: values["accept-covered-by-account-grant"] ?? null,
     acceptEndedManaged: values["accept-ended-managed"] ?? null,
+    acceptLegacyNotGiven: values["accept-legacy-not-given"] ?? null,
+    giveLegacyGrants,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -427,7 +443,13 @@ async function main() {
   }
   if (mode === "resume" && !existingCursor) usage(`--resume: no cursor.json in ${outDir}`);
   const analysisNowMs = analysisClockMs(railsExport, nowOverride);
-  const analyzeOptions = { pass, seatFlagRulings: rulings, legacyStaleDays, bareProActiveDays };
+  const analyzeOptions = {
+    pass,
+    seatFlagRulings: rulings,
+    legacyStaleDays,
+    bareProActiveDays,
+    giveLegacyGrants: new Set(giveLegacyGrants),
+  };
   const db = getEggheadDatabase();
 
   try {
@@ -597,6 +619,14 @@ async function main() {
         );
         exitCode = 2;
       }
+      const uncovered = result.verify.coveredWithoutAccountGrant.length;
+      if (uncovered > 0) {
+        console.error(
+          `access-delta: ${uncovered} old grants were closed but their account grant is not there ` +
+            "(apply.verify.coveredWithoutAccountGrant); roll this plan back or fix those people now",
+        );
+        exitCode = 2;
+      }
     }
 
     // One serialized shape, shared with the handover runner's check (PR 189 M2).
@@ -614,10 +644,12 @@ async function main() {
       coveredByAccountGrant: covered,
       endedManagedGrants: ended,
       legacyAccountReview: review,
+      legacyNotGiven: withheld,
     } = built.backingGrants;
     console.error(
       `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}); ` +
-        `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at`,
+        `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at, ` +
+        `${withheld.count} of them not given until somebody checks Stripe (sha256 ${withheld.sha256})`,
     );
     console.error(
       `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ended.count} (grants that end because the team cancelled or stopped paying; sha256 ${ended.sha256}); ` +

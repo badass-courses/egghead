@@ -12,6 +12,7 @@ import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppress
 
 import {
   ACCESS_DELTA_LAW,
+  ALL_ACCESS_TYPE,
   computeDeltaPlan,
   BACKING_SOURCE_TYPES,
   COVER_MARGIN_MS,
@@ -24,6 +25,7 @@ import {
   emailKeyFor,
   IDENTITY_OP_KINDS,
   identityConflicts,
+  legacyGrantName,
   resolveIdentities,
   simulateApply,
   SUBSCRIPTION_SOURCE_TYPE,
@@ -31,6 +33,7 @@ import {
   type BackingSourceType,
   type CbEntitlement,
   type CbSnapshot,
+  type CoveredLegacyGrant,
   type GatedSourceType,
   type DeltaOp,
   type DeltaOpKind,
@@ -80,6 +83,7 @@ export interface AnalyzeOptions {
   readonly legacyStaleDays?: number;
   /** Default 365 days. */
   readonly bareProActiveDays?: number;
+  readonly giveLegacyGrants?: ReadonlySet<string>;
 }
 
 /** Default for `--max-identity-ops`: email updates plus links in one plan. */
@@ -658,36 +662,49 @@ export function backingGrowth(
   });
 }
 
-/** Entitlement ids of covered removals that leave no live account grant for the same user. */
+const paidKey = (userId: string, sourceId: string) => JSON.stringify([userId, sourceId]);
+
+/**
+ * Entitlement ids of covered legacy grants whose person has no live grant from
+ * that same account subscription lasting past the margin. `after` is the
+ * simulated state in a dry run, and the real rows after an apply.
+ */
 export function coveredWithoutAccountGrant(
-  ops: readonly DeltaOp[],
+  covered: readonly CoveredLegacyGrant[],
   after: CbSnapshot,
   nowMs: number,
 ): string[] {
-  const covered = new Set(
+  if (covered.length === 0) return [];
+  const paid = new Set(
+    after.entitlements.flatMap((row) =>
+      row.deletedAt === null &&
+      row.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
+      row.entitlementType === ALL_ACCESS_TYPE &&
+      row.userId !== null &&
+      row.expiresAt !== null &&
+      Date.parse(row.expiresAt) > nowMs + COVER_MARGIN_MS
+        ? [paidKey(row.userId, row.sourceId)]
+        : [],
+    ),
+  );
+  const userById = new Map(after.entitlements.map((row) => [row.id, row.userId]));
+  return covered.flatMap((entry) => {
+    const userId = userById.get(entry.entitlementId) ?? null;
+    return userId !== null && paid.has(paidKey(userId, entry.railsAccountSubscriptionId))
+      ? []
+      : [entry.entitlementId];
+  });
+}
+
+/** Entitlement ids the ops close because an account grant covers them. */
+function coveredRemovalIds(ops: readonly DeltaOp[]): ReadonlySet<string> {
+  return new Set(
     ops.flatMap((op) =>
       op.kind === "entitlement_revoke" && op.reason === COVERED_BY_ACCOUNT_GRANT
         ? [op.entitlementId]
         : [],
     ),
   );
-  if (covered.size === 0) return [];
-  const paid = new Set(
-    after.entitlements
-      .filter(
-        (row) =>
-          row.deletedAt === null &&
-          row.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
-          row.expiresAt !== null &&
-          Date.parse(row.expiresAt) > nowMs + COVER_MARGIN_MS,
-      )
-      .map((row) => row.userId),
-  );
-  const userById = new Map(after.entitlements.map((row) => [row.id, row.userId]));
-  return [...covered].filter((id) => {
-    const userId = userById.get(id) ?? null;
-    return userId === null || !paid.has(userId);
-  });
 }
 
 /** The receipt's line for other removals from people on an ended managed team. */
@@ -710,6 +727,9 @@ export function analyze(
     ...(options.bareProActiveDays === undefined
       ? {}
       : { bareProActiveDays: options.bareProActiveDays }),
+    ...(options.giveLegacyGrants === undefined
+      ? {}
+      : { giveLegacyGrants: options.giveLegacyGrants }),
   };
   const nowIso = new Date(nowMs).toISOString();
   const fullPlan = computeDeltaPlan(railsExport, snapshot, nowMs, planOptions);
@@ -749,6 +769,8 @@ export function analyze(
   }
 
   const count = (test: (op: DeltaOp) => boolean) => plan.ops.filter(test).length;
+  // None in an identity pass, which closes nothing.
+  const removals = coveredRemovalIds(plan.ops);
   const subscriptionRows = new Set(
     snapshot.entitlements
       .filter((row) => row.sourceType === "rails_account_subscription")
@@ -788,7 +810,11 @@ export function analyze(
     before,
     after,
     remainingAfterSimulation,
-    coveredWithoutAccountGrant: coveredWithoutAccountGrant(plan.ops, simulated, nowMs),
+    coveredWithoutAccountGrant: coveredWithoutAccountGrant(
+      plan.coveredByAccountGrant.filter((entry) => removals.has(entry.entitlementId)),
+      simulated,
+      nowMs,
+    ),
     largeRevoke: {
       revokes,
       entitlementRevokes,
@@ -1117,6 +1143,8 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptHeldOrgReach: null,
       acceptCoveredByAccountGrant: null,
       acceptEndedManaged: null,
+      acceptLegacyNotGiven: null,
+      giveLegacyGrants: [],
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1200,7 +1228,7 @@ export function buildReceipt(
   byClass[MANAGED_TEAM_OTHER_REMOVAL] = 0;
   const otherRemovals = managedOtherRemovals(plan, analysis.snapshot);
   const otherRemovalKeys = new Set(otherRemovals.map((removal) => removal.key));
-  const removed = new Set<string>();
+  const removed = coveredRemovalIds(plan.ops);
   const dated = new Set<string>();
   for (const op of plan.ops) {
     const unpaid = hasReason(op, [MANAGED_TEAM_NOT_PAID]);
@@ -1213,9 +1241,6 @@ export function buildReceipt(
           : op.kind;
     byClass[name] = (byClass[name] ?? 0) + 1;
     if (unpaid && "entitlement" in op) dated.add(op.entitlement.id);
-    if (name === COVERED_BY_ACCOUNT_GRANT && op.kind === "entitlement_revoke") {
-      removed.add(op.entitlementId);
-    }
   }
   const coveredGrants = plan.coveredByAccountGrant
     .filter((entry) => removed.has(entry.entitlementId))
@@ -1245,6 +1270,15 @@ export function buildReceipt(
     byReason: countBy(plan.legacyAccountReview, (entry) => entry.reason),
     byRow: countBy(plan.legacyAccountReview, (entry) => entry.row),
     subscriptions: plan.legacyAccountReview,
+  };
+  // No live grant, and giving one would never end: a person checks each in Stripe.
+  const withheld = plan.legacyAccountReview.filter((entry) => entry.row === "not_given");
+  const legacyNotGiven = {
+    ...heldList(withheld.map(legacyGrantName)),
+    grants: withheld,
+    byReason: countBy(withheld, (entry) => entry.reason),
+    acceptedSha256: context.gateInputs.acceptLegacyNotGiven,
+    givenByName: context.gateInputs.giveLegacyGrants,
   };
   const reasons = countBy(
     plan.ops.flatMap((op) =>
@@ -1426,6 +1460,19 @@ export function buildReceipt(
           "then pass --accept-covered-by-account-grant with its sha256",
       );
     }
+    if (legacyNotGiven.count > 0 && legacyNotGiven.sha256 !== legacyNotGiven.acceptedSha256) {
+      failures.push(
+        `${legacyNotGiven.count} old subscriptions are not given: a closed row, or an account plan on the same customer that ended or isn't paid ` +
+          "(backingGrants.legacyNotGiven.grants); check each one in Stripe, name the people who pay through the old plan with " +
+          "--give-legacy-grant <legacySubscriptionId>:<railsUserId>, dry-run again, " +
+          "then pass --accept-legacy-not-given with backingGrants.legacyNotGiven.sha256",
+      );
+    }
+    if (plan.unusedLegacyGives.length > 0) {
+      failures.push(
+        `--give-legacy-grant names old subscriptions that are not on the not-given list: ${plan.unusedLegacyGives.join(", ")}`,
+      );
+    }
     for (const [sourceType, current] of Object.entries(backing.bySourceType)) {
       const acceptedCount = gate.acceptFirstBacking[sourceType];
       if (acceptedCount !== undefined && acceptedCount !== current) {
@@ -1506,6 +1553,7 @@ export function buildReceipt(
       coveredByAccountGrant: covered,
       endedManagedGrants: endedManaged,
       legacyAccountReview: accountReview,
+      legacyNotGiven,
     },
     subscriptionBoundaryLoss: analysis.subscriptionBoundaryLoss,
     heldLegacySubscriptions: heldLegacy,
@@ -1679,6 +1727,22 @@ export async function applyAndVerify(
     throw new VerificationReadError(error);
   });
   const remainingOps = selectUserOps(verify.plan.ops, verify.snapshot, options.onlyUsers);
+  // The rows this plan closed as covered, checked again on what the database holds now.
+  const removals = coveredRemovalIds(ops);
+  const closed = new Set(
+    verify.snapshot.entitlements.flatMap((row) => (row.deletedAt === null ? [] : [row.id])),
+  );
+  const coveredNow = new Map(
+    verify.plan.coveredLegacy.map((entry) => [entry.entitlementId, entry] as const),
+  );
+  const closedAsCovered = [...removals].filter((id) => closed.has(id));
+  const withoutGrant = new Set(
+    coveredWithoutAccountGrant(
+      closedAsCovered.flatMap((id) => coveredNow.get(id) ?? []),
+      verify.snapshot,
+      options.analysisNowMs,
+    ),
+  );
   const totalMs = batchTimings.reduce((sum, timing) => sum + timing.ms, 0);
   return {
     cursor: finalCursor,
@@ -1694,6 +1758,11 @@ export async function applyAndVerify(
       underGrantUsers: verify.before.summary.underGrantUsers,
       overGrantUsers: verify.before.summary.overGrantUsers,
       missingIdentityUsers: verify.before.summary.missingIdentityUsers,
+      coveredClosed: closedAsCovered.length,
+      /** Closed as covered, but the account grant that covers it isn't there. */
+      coveredWithoutAccountGrant: closedAsCovered.filter(
+        (id) => !coveredNow.has(id) || withoutGrant.has(id),
+      ),
     },
     verifyAnalysis: verify,
   };
