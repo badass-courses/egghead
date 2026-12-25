@@ -85,7 +85,7 @@ const axiomRecordSchema = z
  * Rails id. It dates nobody until Rails shows which address belonged to it.
  */
 const withoutAddressSchema = z
-  .object({ account: digest, firstStartedAt: iso, lastCompletedAt: iso })
+  .object({ account: digest, firstStartedAt: iso, firstCompletedAt: iso, lastCompletedAt: iso })
   .strict();
 const sortedUnique = (values: string[]) =>
   values.every((value, index) => index === 0 || (values[index - 1] ?? "") < value);
@@ -146,7 +146,8 @@ export function axiomAuthoritySchemaAt(validationNowMs: number) {
         authority.withoutAddress.some(
           (row) =>
             row.firstStartedAt < receipt.startTime ||
-            row.lastCompletedAt <= row.firstStartedAt ||
+            row.firstCompletedAt <= row.firstStartedAt ||
+            row.lastCompletedAt < row.firstCompletedAt ||
             row.lastCompletedAt >= receipt.endTime,
         )
       ) {

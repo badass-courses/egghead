@@ -209,6 +209,7 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
   const account = {
     account: "a".repeat(64),
     firstStartedAt: record.erasedAt,
+    firstCompletedAt: later(record.erasedAt, 2000),
     lastCompletedAt: later(record.erasedAt, 5000),
   };
   const withAccounts = (accounts: object[], counted = accounts.length) => ({

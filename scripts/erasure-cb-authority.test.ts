@@ -291,6 +291,8 @@ void test("a new deletion that starts before both workers of the last one are do
     started(day("10:00:00.005"), own),
     completed(day("10:00:02.000")),
   ];
+  // On its own, one completion for two workers is normal.
+  assert.equal((await dated(first)).record?.erasedAt, day("10:00:00.000"));
   // The second worker's completion looks like the end of the new deletion.
   const { record, held } = await dated([
     ...first,
@@ -307,6 +309,32 @@ void test("a new deletion that starts before both workers of the last one are do
     completed(day("10:05:01.000")),
   ]);
   assert.equal(after.record?.erasedAt, day("10:05:00.000"));
+  // A run on the scrambled account in between doesn't hide the missing worker.
+  const hidden = await dated([
+    ...first,
+    started(day("10:00:03.000"), scrambled),
+    completed(day("10:00:04.000")),
+    started(day("10:05:00.000"), own),
+    completed(day("10:05:01.000")),
+  ]);
+  assert.equal(hidden.record, undefined);
+  assert.equal(hidden.held.ambiguousStarts, 1);
+});
+void test("an account deleted twice without an address says when the first one ended", async () => {
+  const { authority } = await dated([
+    started(day("10:00:00.000"), null),
+    completed(day("10:00:02.000")),
+    started(day("12:00:00.000"), null),
+    completed(day("12:00:03.000")),
+  ]);
+  assert.deepEqual(authority.withoutAddress, [
+    {
+      account: railsAccountHmac("42", key),
+      firstStartedAt: day("10:00:00.000"),
+      firstCompletedAt: day("10:00:02.000"),
+      lastCompletedAt: day("12:00:03.000"),
+    },
+  ]);
 });
 void test("the same address again within a minute of the last completion holds", async () => {
   // It could be the second worker, slow to start, or somebody who came back.
@@ -354,6 +382,7 @@ void test("a deletion logged without an address is listed by account, and dates 
     {
       account: railsAccountHmac("42", key),
       firstStartedAt: day("10:00:00.000"),
+      firstCompletedAt: day("10:00:02.000"),
       lastCompletedAt: day("10:00:02.000"),
     },
   ]);

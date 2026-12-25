@@ -39,6 +39,7 @@
   "withoutAddress": [
     {
       "account": "b7d33149fbfdd8ea8a55302feaea90398d65773495053bb2a2976449a936694b",
+      "firstCompletedAt": "2026-02-07T00:00:02.000Z",
       "firstStartedAt": "2026-02-07T00:00:00.000Z",
       "lastCompletedAt": "2026-02-07T00:00:02.000Z"
     }

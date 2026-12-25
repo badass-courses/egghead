@@ -2,7 +2,7 @@
   "apiHost": "us-east-1.aws.edge.axiom.co",
   "apl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-03-01T00:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc\n| limit 50000",
   "authorityRecords": 1,
-  "authoritySha256": "12cb396c84f43da82e995ee3a8a4fc2c76c8c26a860c64eb5bcea2cb9f76a3e4",
+  "authoritySha256": "b60393c8bb46a9131a30236286a8362076447f56eebe4350d769583ff488624b",
   "candidateSha256": "73af22dceb9b5a9744b587ff1527516dfae2566c5b43f34a5c77128c45c2190d",
   "countApl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-03-01T00:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| summarize row_count = count()",
   "dataset": "egghead-rails",

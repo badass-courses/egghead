@@ -44,8 +44,10 @@ begin
   iso = ->(value) { value&.utc&.iso8601(3) }
   # Rails no longer logs the address of a deletion. The deletion itself opts the
   # account out before it replaces the address, so a hashed opt-out made between
-  # the logged start and end shows whose address it erased. The account's own log
-  # can then date it. Only if everything else agrees too: the log never names this
+  # the logged start and end shows whose address it erased. Only the login's own
+  # opt-out does: the account's contacts are opted out too, and somebody else can
+  # be using a contact's address. The account's own log can then date it. Only if
+  # everything else agrees too: the log never names this
   # address, no custody receipt speaks for it, its opt-outs name one account, and
   # that account is erased under its own id. Anything else stays without a date.
   # An older opt-out proves nothing: the address or the deletion may have been
@@ -57,7 +59,9 @@ begin
     next nil unless owner && own_scrambled.call(owner)
     deletion = deletions_by_account[ErasureCbSupport.rails_account_hmac(owner.id, key)]
     next nil unless deletion
-    window = deletion.fetch('firstStartedAt')..deletion.fetch('lastCompletedAt')
+    # Its first deletion only. Two workers can run it. The one that gets the row lock
+    # first opts out and commits, and neither completes before that.
+    window = deletion.fetch('firstStartedAt')..deletion.fetch('firstCompletedAt')
     deletion if hashed_opt_outs[digest].any? { |made_at| window.cover?(made_at) }
   end
   # Whether nobody can reach this account by address any more: it has only its own
@@ -101,7 +105,6 @@ begin
         if contact&.user_id
           user_ids[digest] << contact.user_id
           optout_bindings[digest] << [contact.user_id, 'contact']
-          hashed_opt_outs[digest] << iso.call(optout.created_at) unless stored_hmac.to_s.empty? || optout.created_at.nil?
         else
           unresolved_bindings[digest] += 1
         end

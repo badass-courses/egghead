@@ -26,7 +26,14 @@ type Episode = {
 };
 export type DeletionHistory =
   | { held: HeldReason }
-  | { held: null; episodes: Episode[]; firstStartedAt: string; lastCompletedAt: string };
+  | {
+      held: null;
+      episodes: Episode[];
+      firstStartedAt: string;
+      /** The end of the first deletion: whichever of its workers completed first. */
+      firstCompletedAt: string;
+      lastCompletedAt: string;
+    };
 
 /** `email` is what the log line has. `hmac` is its suppression hash, if it has an address. */
 export function startAddress(
@@ -42,6 +49,32 @@ export function startAddress(
 const nameOf = (address: StartAddress) => (typeof address === "string" ? address : address.hmac);
 // At the same instant, the start that still had the address comes first.
 const order = (start: { address: string }) => (start.address === SCRAMBLED ? 1 : 0);
+
+/**
+ * Whether a new deletion could have been ended by a worker of an earlier one. Two
+ * workers often log one completion between them, and then the other could still be
+ * running. That only matters once a new deletion starts, never for a single one. A
+ * new start under the scrambled address doesn't matter either: it gives no date.
+ */
+function anotherWorkerCouldEnd(
+  deletions: readonly { time: string; address: string; workers: number }[],
+  finished: readonly string[],
+): boolean {
+  let workersSoFar = 0;
+  for (const [index, { time, address, workers }] of deletions.entries()) {
+    const previous = deletions[index - 1];
+    if (previous && address !== SCRAMBLED) {
+      const done = finished.filter((at) => at <= time);
+      if (
+        done.length < workersSoFar ||
+        done.filter((at) => at > previous.time).length < previous.workers
+      )
+        return true;
+    }
+    workersSoFar += workers;
+  }
+  return false;
+}
 
 /** Pairs each completion with the one deletion it can have ended. */
 export function deletionHistory(
@@ -82,26 +115,19 @@ export function deletionHistory(
         previousCompletion: finished.findLast((time) => time <= start.time) ?? null,
       });
   }
-  const [first] = deletions;
+  const [first] = episodes;
   const lastCompletedAt = finished.at(-1);
-  if (!episodes.length || !first || lastCompletedAt === undefined)
-    return { held: "noCompletedDeletion" };
+  if (!first || lastCompletedAt === undefined) return { held: "noCompletedDeletion" };
   // A later try that never finished could follow a return. It holds.
   if (cursor < deletions.length) return { held: "uncompletedLatestStart" };
-  // Two workers complete twice. If one is still at it when the next deletion starts,
-  // its completion could pass for the next one's. Under the scrambled address the
-  // next one never gives the date, so there it doesn't matter.
-  const overlaps = deletions.some(({ time, workers }, index) => {
-    const next = deletions[index + 1];
-    return (
-      next !== undefined &&
-      next.address !== SCRAMBLED &&
-      workers > 1 &&
-      finished.filter((at) => at > time && at <= next.time).length < workers
-    );
-  });
-  if (overlaps) return { held: "ambiguousStarts" };
-  return { held: null, episodes, firstStartedAt: first.time, lastCompletedAt };
+  if (anotherWorkerCouldEnd(deletions, finished)) return { held: "ambiguousStarts" };
+  return {
+    held: null,
+    episodes,
+    firstStartedAt: first.startedAt,
+    firstCompletedAt: first.completedAt,
+    lastCompletedAt,
+  };
 }
 
 /**
