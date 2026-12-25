@@ -609,14 +609,14 @@ const october = (day: number) => `2026-10-0${day} 00:00:00.000`;
 /** Runs the former-owner check for one request. `owner` has the address now. */
 async function checkOwner(
   address: string,
-  input: { at?: string; owner?: string; userId?: string; tables?: Column[] } = {},
+  input: { at?: string; owner?: string | string[]; userId?: string; tables?: Column[] } = {},
 ) {
   const hmac = await suppressionHmac(address, key);
   await refuseWrongAccount(
     db,
     input.tables ?? columns,
     [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId }],
-    new Map(input.owner ? [[input.owner, { hmac }]] : []),
+    new Map([input.owner ?? []].flat().map((id) => [id, { hmac }])),
   );
 }
 const FORMER = { code: "NATIVE_REQUEST_FORMER_ADDRESS" };
@@ -654,6 +654,14 @@ void test("a request made before its address changed hands never erases the new 
   await assert.rejects(check("2026-11-10T12:00:00.499Z"), FORMER);
   await check("2026-11-10T12:00:00.500Z");
   await check("2026-11-20");
+  // Naming the new owner on the first owner's request doesn't make it theirs.
+  const named = { owner: "second", userId: "second" };
+  await assert.rejects(
+    checkOwner("passed@example.invalid", { ...named, at: "2026-11-01" }),
+    FORMER,
+  );
+  // Their own request, made since, does.
+  await checkOwner("passed@example.invalid", { ...named, at: "2026-11-20" });
   // Undone: the first owner never really left it.
   await db.execute("UPDATE egghead_MemberEmailChange SET state = 'undone' WHERE userId = 'first'");
   await check("2026-11-01");
@@ -671,6 +679,14 @@ void test("a request filed by account needs that account to have the address now
   const stale = { userId: "first" };
   await assert.rejects(checkOwner("y@example.invalid", { ...stale, owner: "second" }), MISMATCH);
   await assert.rejects(checkOwner("y@example.invalid", stale), MISMATCH);
+  // The pass erases by address, so a second account on it would go too.
+  await sequence(
+    [
+      ["first", "twin"],
+      ["twin", "first"],
+    ],
+    (owner) => assert.rejects(checkOwner("x@example.invalid", { ...stale, owner }), MISMATCH),
+  );
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
 });
 
@@ -730,6 +746,9 @@ void test("the runbook's former-address query names every past owner, each with 
     await now("first", "f-2@example.invalid"),
   ]);
   assert.deepEqual(await owners("stranger@example.invalid"), []);
+  // Two changes at the same moment: both come back, and the runbook says stop.
+  await plantEmailChange("first", "f-2@example.invalid", "f-3@example.invalid", "done", october(4));
+  assert.equal((await owners("f-1@example.invalid")).length, 2);
   await db.execute(
     "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('first', 'second', 'third')",
   );
