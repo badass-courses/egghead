@@ -60,7 +60,10 @@ changes ownership at checkout.
   ended or closed grant still counts, because a member whose payment failed needs billing most.
   Several plans open together on one Stripe customer. Live plans on several customers, any plan
   that fails a check, a running new-site plan beside an old one, or a banned or erased owner get
-  the Support text instead. A teammate never gets a button. Both buttons repeat the lookup.
+  the Support text instead. So does a Stripe customer with another member's plan on it, even an
+  ended one. A teammate never gets a button.
+- Both buttons repeat the lookup and read Stripe again. Cancel ends the one past-due plan. If the
+  payment went through since the page was shown, it opens Manage instead.
 - The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
   An old-site plan shows its next invoice's amount, because many carry a lifelong discount. With
   no next invoice, or several plans, the price reads "Not available". The plan and its buttons
