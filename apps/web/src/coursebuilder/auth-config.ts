@@ -18,17 +18,18 @@ import { getAuthSecret } from "./auth-secret";
 import { isEmailAuthEnabled } from "./email-auth";
 import { isEmailDeliveryEnabled } from "./email-delivery";
 import { createPostmarkEmailProvider } from "./email-provider";
-import { createGithubProvider } from "./github-provider";
+import { createGithubProvider, githubCredentials } from "./github-provider";
 
 const LOCAL_EMAIL_FROM = "egghead development <no-reply@egghead.local>";
 const authSecret = getAuthSecret();
 
 export function isGithubAuthConfigured() {
-  if (!isAuthEnabled() || isLoginOnlyCanary()) return false;
-  const githubClientId = getEnv("GITHUB_CLIENT_ID");
-  const githubClientSecret = getEnv("GITHUB_CLIENT_SECRET");
+  return isAuthEnabled() && githubCredentials() !== null;
+}
 
-  return Boolean(githubClientId && githubClientSecret);
+/** Connecting GitHub from the profile writes a link; existing-member sign-in never does. */
+export function isGithubConnectAvailable() {
+  return isGithubAuthConfigured() && !isLoginOnlyCanary();
 }
 
 export function isEmailAuthConfigured() {
@@ -46,17 +47,16 @@ export function isEmailAuthConfigured() {
 
 function getAuthProviders(): NextAuthConfig["providers"] {
   if (!isAuthEnabled()) return [];
-  const githubClientId = getEnv("GITHUB_CLIENT_ID");
-  const githubClientSecret = getEnv("GITHUB_CLIENT_SECRET");
+  const github = githubCredentials();
   const postmarkApiKey = getEnv("POSTMARK_API_KEY");
   const postmarkFromEmail = getEnv("POSTMARK_FROM_EMAIL");
   const providers: NextAuthConfig["providers"] = [];
 
-  if (!isLoginOnlyCanary() && githubClientId && githubClientSecret) {
+  if (github) {
     providers.push(
       createGithubProvider({
-        clientId: githubClientId,
-        clientSecret: githubClientSecret,
+        ...github,
+        ...(loginOnlyStorage ? { findMember: loginOnlyStorage.findGithubMember } : {}),
         ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),
       }),
     );
@@ -104,6 +104,7 @@ const resolvedAuthConfig = createAuthConfig({
   ...(loginOnlyStorage
     ? {
         allowNewUsers: false,
+        githubMembersOnly: true,
         authorizeSignIn: async (email: string | null | undefined, phase) => {
           requireConstrainedAuth();
           // Initial requests acknowledge every identity identically. Storage

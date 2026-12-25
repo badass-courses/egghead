@@ -630,7 +630,8 @@ it.each(["member", "unknown", "suppressed", "erased"])(
   },
 );
 
-it("assembled canary exposes only magic links even with GitHub credentials present", async () => {
+it("assembled canary exposes only magic links without GitHub credentials", async () => {
+  vi.stubEnv("GITHUB_CLIENT_SECRET", undefined);
   expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
   await request("signin/github");
   await request("callback/github?code=synthetic");
@@ -2741,7 +2742,7 @@ it("apex without the pilot flag retains scoped login, suppression and paid links
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", undefined);
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   const { authConfig } = await import("../../src/coursebuilder/auth-config");
-  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
   await expect(
     authConfig.adapter?.createUser?.({
       id: "must-not-be-created",

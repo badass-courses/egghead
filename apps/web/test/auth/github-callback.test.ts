@@ -16,7 +16,10 @@ import {
   isGithubCallback,
   withGithubCallbackDeadline,
 } from "../../src/coursebuilder/github-callback";
-import { createGithubProvider } from "../../src/coursebuilder/github-provider";
+import {
+  createGithubProvider,
+  type FindGithubMember,
+} from "../../src/coursebuilder/github-provider";
 import {
   admitGithubCallback,
   admitLoginOnlyRequest,
@@ -27,9 +30,10 @@ import {
 } from "../../src/coursebuilder/login-only-response-floor";
 import { createMemoryAuthStore } from "./auth-store";
 
-// The real route, Auth.js and login-only GitHub provider. The assembled app
-// does not register that provider yet, so `server/auth` is replaced by the same
-// Auth.js handler over an in-memory store. GitHub is a fake `fetch`.
+// The real route, Auth.js and existing-member GitHub provider, for the limits
+// and session handling. `server/auth` is replaced by the same Auth.js handler
+// over an in-memory store, and GitHub is a fake `fetch`. The assembled app's own
+// member rules are in `github-sign-in.test.ts`.
 const platform = vi.hoisted(() => ({
   handler: (_request: Request): Promise<Response> => Promise.reject(new Error("No handler")),
   afterTasks: new Array<() => Promise<void> | void>(),
@@ -89,16 +93,22 @@ function githubResponse(call: GithubCall) {
 function githubCall(url: string): GithubCall {
   if (url === "https://github.com/login/oauth/access_token") return "token";
   if (url === "https://api.github.com/user") return "user";
-  if (url === "https://api.github.com/user/emails") return "emails";
+  if (url === "https://api.github.com/user/emails?per_page=100") return "emails";
   throw new Error("Unexpected network");
 }
+
+const findMember: FindGithubMember = async ({ id, emails: [email] }) => {
+  const account = { provider: "github", providerAccountId: id };
+  const linked = await store.adapter.getUserByAccount?.(account);
+  return (linked ?? (email ? await store.adapter.getUserByEmail?.(email) : null))?.email ?? null;
+};
 
 const config: NextAuthConfig = withValueFreeAuthLogger(
   {
     ...createAuthConfig({
       adapter: store.adapter,
       providers: [
-        createGithubProvider({ clientId: "synthetic", clientSecret: "synthetic", loginOnly: true }),
+        createGithubProvider({ clientId: "synthetic", clientSecret: "synthetic", findMember }),
       ],
       secret: "synthetic-github-callback-secret",
     }),
@@ -120,6 +130,8 @@ beforeEach(async () => {
     EGGHEAD_RUNTIME: "production",
     EGGHEAD_LOGIN_ONLY_CANARY: "1",
     AUTH_URL: BASE,
+    GITHUB_CLIENT_ID: "synthetic",
+    GITHUB_CLIENT_SECRET: "synthetic",
   }))
     vi.stubEnv(name, value);
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
@@ -307,7 +319,7 @@ it.each(["wrong", "missing", "someone else's", "no cookie"])(
     const params = new URLSearchParams({ code: CODE, ...(state ? { state } : {}) });
     const response = await route(jar, `/api/auth/callback/github?${params}`);
     absorb(jar, response);
-    expect(response.headers.get("location")).toContain(`${BASE}/login?error=`);
+    expect(response.headers.get("location")).toBe(UNFINISHED);
     expect(github.calls).toEqual([]);
     expect(await signedInAs(jar)).toBeNull();
     assertPrivateLogs();
@@ -406,7 +418,7 @@ it("a GitHub request made after the callback has ended is never sent", async () 
   const answer = await withGithubCallbackDeadline(async () => {
     late.push(AsyncLocalStorage.bind(() => githubFetch("https://api.github.com/user")));
     return "done";
-  }, new AbortController().signal);
+  }, new NextRequest(BASE));
   expect(answer).toBe("done");
   await expect(late[0]?.()).rejects.toThrow("sign-in has ended");
   expect(github.calls).toEqual([]);
@@ -419,7 +431,7 @@ it.each(CALLS)("does not follow a redirect from the %s endpoint", async (call) =
   github.redirects = call;
   const response = await send();
   absorb(jar, response);
-  expect(response.headers.get("location")).toContain(`${BASE}/login?error=`);
+  expect(response.headers.get("location")).toBe(UNFINISHED);
   expect(github.calls.at(-1)).toBe(call);
   expect(await signedInAs(jar)).toBeNull();
 });
@@ -480,7 +492,7 @@ it("beta and standard sign-in keep their checks and plain fetch", () => {
   const standard = createGithubProvider(options).options;
   expect(standard).not.toHaveProperty("checks");
   expect(standard?.[customFetch]).toBeUndefined();
-  const loginOnly = createGithubProvider({ ...options, loginOnly: true }).options;
+  const loginOnly = createGithubProvider({ ...options, findMember }).options;
   expect(loginOnly).toHaveProperty("checks", ["pkce", "state"]);
   expect(loginOnly?.[customFetch]).toBe(githubFetch);
 });
@@ -504,8 +516,7 @@ it.each(CALLS)("gives up on a %s request that never answers", async (call) => {
   absorb(jar, response);
   expect(elapsed).toBeGreaterThanOrEqual(GITHUB_CALL_TIMEOUT_MS);
   expect(elapsed).toBeLessThan(GITHUB_CALLBACK_TIMEOUT_MS);
-  expect(response.headers.get("location")).toContain(`${BASE}/login?error=`);
-  expect(response.headers.get("location")).not.toContain("GithubEmailUnverified");
+  expect(response.headers.get("location")).toBe(UNFINISHED);
   expect(github.calls.at(-1)).toBe(call);
   expect(github.aborted).toBeGreaterThan(0);
   expect(logs.filter(([line]) => line === GITHUB_SIGN_IN_TIMED_OUT)).toHaveLength(1);
@@ -539,8 +550,7 @@ it("a failed email request is a failure, not an unverified address", async () =>
   await store.seedUser(EMAIL);
   github.emailsStatus = 503;
   const response = await (await callback(new Map()))();
-  expect(response.headers.get("location")).toContain(`${BASE}/login?error=`);
-  expect(response.headers.get("location")).not.toContain("GithubEmailUnverified");
+  expect(response.headers.get("location")).toBe(UNFINISHED);
   assertPrivateLogs();
 });
 
