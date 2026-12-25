@@ -187,10 +187,19 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
         first_name: null,
         last_name: null,
         can_contact: true,
-        current_sign_in_at: null,
-        last_sign_in_at: null,
+        current_sign_in_at: "2026-12-01T00:00:00Z",
+        last_sign_in_at: "2026-12-01T00:00:00Z",
         created_at: "2020-01-01T00:00:00Z",
-        stripe_customer_id: null,
+        stripe_customer_id: "cus_newer",
+      });
+    if (twin)
+      models["Subscription"]?.push({
+        user_id: 3,
+        stripe_id: "cus_newer",
+        stripe_subscription_id: "sub_newer",
+        created_at: "2026-12-01T00:00:00Z",
+        cancelled_on: null,
+        state: "active",
       });
     const modelPath = `${dir}/models-${twin}.json`,
       output = `${dir}/sealed-${twin}`;
@@ -242,6 +251,17 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
         otherLiveUsers: twin ? 1 : 0,
       },
     ]);
+    // The deleted account's facts stand alone; the newer one is only named and dated.
+    assert.equal(evidence.ownRailsUserId, twin ? "2" : undefined);
+    assert.deepEqual(
+      evidence.newerRailsAccounts,
+      twin ? [{ railsUserId: "3", createdAt: "2020-01-01T00:00:00.000Z" }] : undefined,
+    );
+    assert.equal(evidence.railsUserCount, twin ? 2 : 1);
+    assert.deepEqual(evidence.customerIds, ["cus_account"]);
+    assert.deepEqual(evidence.subscriptionIds, ["sub_account"]);
+    assert.equal(evidence.userCreatedAt, "2020-02-01T00:00:00.000Z");
+    assert.equal(evidence.lastSignInAt, null);
     assert.equal(evidence.resolvedRailsUserId, twin ? null : "2");
     assert.equal(evidence.preAxiomReadComplete, true);
     assert.equal(evidence.coverage, "partial"); // Missing temporal date, not a partial DB read.

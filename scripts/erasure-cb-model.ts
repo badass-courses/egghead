@@ -27,9 +27,13 @@ import {
   isSignupLinkRowFor,
   signupCheckoutIdentifier,
 } from "../apps/web/src/signup/native-signup-identifiers";
+import { date } from "./erasure-cb-date";
+import { importedOrganizations } from "./erasure-cb-organization";
 import {
   boundRailsId,
+  newerAccountHold,
   preAxiomHold,
+  type NewerRailsAccount,
   type PreAxiomBinding,
   type PreAxiomHold,
   type AuthoritySource,
@@ -52,6 +56,7 @@ export const scalar = z.preprocess(
   z.union([z.string(), z.number(), z.boolean(), z.null(), binaryCell]),
 );
 export type Cell = z.infer<typeof scalar>;
+export { date };
 export type Row = Record<string, Cell>;
 export type Snapshot = Record<string, Row[]>;
 export type Column = { table: string; column: string; dataType: string; primary: boolean };
@@ -77,6 +82,8 @@ export type Candidate = {
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
+  /** Rails ids that have this address today and aren't this person; omitted when none. */
+  newerRailsUserIds?: string[];
 };
 export type StripeEvidence = Map<
   string,
@@ -104,6 +111,8 @@ export type RailsFacts = {
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
   railsUserCount?: number | undefined;
+  ownRailsUserId?: string | undefined;
+  newerRailsAccounts?: NewerRailsAccount[] | undefined;
   subscriptionIds?: string[];
   importedAt?: string | null;
   erasureAt: string | null;
@@ -244,14 +253,6 @@ export function keyed(value: unknown, key: string): string {
   return createHmac("sha256", key)
     .update(JSON.stringify(canonical(value)))
     .digest("hex");
-}
-export function date(value: Cell | undefined): number | null {
-  if (typeof value !== "string") return null;
-  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(value)) return null;
-  const parsed = Date.parse(
-    /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value.replace(" ", "T")}Z`,
-  );
-  return Number.isFinite(parsed) ? parsed : null;
 }
 function rows(snapshot: Snapshot, table: string): Row[] {
   return snapshot[`egghead_${table}`] ?? [];
@@ -452,6 +453,16 @@ export async function buildPlan(input: {
       (r) => r["personalOrganizationUserId"] === id,
     );
     const organizationIds = ids(organizations);
+    const imported = importedOrganizations({
+      id,
+      railsUserId: boundRailsId(user),
+      snapshot,
+      asOf,
+    });
+    const leavable = (table: string, organizationId: Cell | undefined) =>
+      typeof organizationId === "string" &&
+      imported.has(organizationId) &&
+      (table === "egghead_OrganizationMembership" || table === "egghead_Entitlement");
     const customers = rows(snapshot, "MerchantCustomer").filter((r) => r["userId"] === id);
     const customerIds = ids(customers);
     const charges = rows(snapshot, "MerchantCharge").filter(
@@ -476,6 +487,7 @@ export async function buildPlan(input: {
       if (
         orgId !== null &&
         orgId !== undefined &&
+        !(relatedMemberships.includes(row) && leavable("egghead_OrganizationMembership", orgId)) &&
         !rows(snapshot, "Organization").some(
           (org) => org["id"] === orgId && org["personalOrganizationUserId"] === id,
         )
@@ -513,7 +525,12 @@ export async function buildPlan(input: {
       "egghead_MerchantSession",
       rows(snapshot, "MerchantSession").filter((r) => merchantSessionIds.has(r["id"] ?? null)),
     );
-    selected.set("egghead_Organization", organizations);
+    selected.set("egghead_Organization", [
+      ...organizations,
+      ...rows(snapshot, "Organization").filter(
+        (row) => typeof row["id"] === "string" && imported.get(row["id"]) === "alone",
+      ),
+    ]);
     selected.set(
       "egghead_OrganizationMembership",
       rows(snapshot, "OrganizationMembership").filter(owns),
@@ -709,7 +726,9 @@ export async function buildPlan(input: {
         r["status"] !== "Refunded" &&
         (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
     );
-    if (afterErasure(date(rail?.lastSignInAt))) returned = true;
+    // With a newer account on the address, nobody can sign in to the deleted one by
+    // address. A later time there is a browser that was still signed in, not a return.
+    if (!rail?.newerRailsAccounts && afterErasure(date(rail?.lastSignInAt))) returned = true;
     if (
       rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||
       rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))
@@ -851,6 +870,7 @@ export async function buildPlan(input: {
         if (
           relatedOrg !== null &&
           relatedOrg !== undefined &&
+          !leavable(table, relatedOrg) &&
           !rows(snapshot, "Organization").some(
             (org) => org["id"] === relatedOrg && org["personalOrganizationUserId"] === id,
           )
@@ -944,7 +964,10 @@ export async function buildPlan(input: {
         } else if (table === "egghead_Organization") {
           set = { personalOrganizationUserId: null, name: TOMBSTONE, fields: "{}" };
           if ("image" in row) set["image"] = null;
-          if (row["personalOrganizationUserId"] !== id)
+          if (
+            row["personalOrganizationUserId"] !== id &&
+            !(typeof row["id"] === "string" && imported.get(row["id"]) === "alone")
+          )
             candidate.blockers.push("shared organization identity copy");
           if (
             rows(snapshot, "OrganizationMembership").some(
@@ -1008,6 +1031,8 @@ export async function buildPlan(input: {
       rail?.resolvedRailsUserId &&
       boundRailsId(user) &&
       rail.resolvedRailsUserId !== boundRailsId(user);
+    if (rail?.newerRailsAccounts)
+      candidate.newerRailsUserIds = rail.newerRailsAccounts.map((row) => row.railsUserId);
     if (
       rail?.authorityConflict ||
       candidate.blockers.includes("AUTHORITY_SOURCE_CONFLICT") ||
@@ -1024,6 +1049,14 @@ export async function buildPlan(input: {
     } else if (rail?.custodyUnresolvedUpperBound) {
       candidate.holdReason = "custody_unresolved_upper_bound";
       candidate.group = "erasure-time-unknown";
+    } else if (!native && !timeUnknown && rail?.newerRailsAccounts) {
+      const reason = newerAccountHold({ user, rails: rail, selected, stripe: stripeState });
+      if (reason) {
+        candidate.holdReason = reason;
+        candidate.blockers.push(reason);
+        // A paid or returned person is held already and keeps that group.
+        if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";
+      }
     } else if (
       // A native subject has no Rails id by definition; its own rules above
       // require that the CB user carries no Rails binding either.
@@ -1036,7 +1069,13 @@ export async function buildPlan(input: {
       candidate.blockers.push("binding_unclear");
       candidate.group = "held: unresolved coverage";
     } else if (timeUnknown) {
-      const reason = preAxiomHold({ user, rails: rail, selected, stripe: stripeState });
+      const reason = preAxiomHold({
+        user,
+        rails: rail,
+        selected,
+        stripe: stripeState,
+        importedOrganizations: imported,
+      });
       if (reason) candidate.holdReason = reason;
       else if (reviewedGroup !== "delete") {
         candidate.holdReason = reviewedGroup === "returned" ? "returned" : "paid";
@@ -1225,6 +1264,10 @@ export function publicReceipt(input: {
     legacyIndexMarkers: plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
+    newerRailsAccounts: plan.candidates.reduce(
+      (sum, c) => sum + (c.newerRailsUserIds?.length ?? 0),
+      0,
+    ),
     unfinishedEmailChanges: plan.candidates.reduce((sum, c) => sum + unfinishedEmailChanges(c), 0),
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
@@ -1237,6 +1280,7 @@ export function publicReceipt(input: {
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
+      newerRailsAccounts: c.newerRailsUserIds?.length ?? 0,
       unfinishedEmailChanges: unfinishedEmailChanges(c),
       tables: Object.fromEntries(
         c.group === "delete"

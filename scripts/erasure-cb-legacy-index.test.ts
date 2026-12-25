@@ -31,7 +31,7 @@ import {
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 import { LEGACY_INDEX_ROTATION_PURGE_SQL } from "./erasure-cb-legacy-index";
-import { runCli, key, fixture, setup } from "./fixtures/erasure-cb/cli-fixture";
+import { emptyHttp, runCli, key, fixture, setup } from "./fixtures/erasure-cb/cli-fixture";
 
 // --- The legacy identity index erasure policy (CB sign-up slice 1's index) ---
 // Index keys are synthetic 32-byte hex; neither equals the suppression key.
@@ -1548,3 +1548,137 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
     }),
   );
 });
+
+/**
+ * Rails 777 was deleted in 2023 and is the new-site account. Rails 888 opened an
+ * account in 2024 with the address 777 used to have.
+ */
+async function withNewerRailsAccount(f: IndexFixture, createdAt = "2024-01-01T00:00:00.000Z") {
+  await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+  await bindRailsId(f, "777");
+  await addLegacyIndex(f);
+  const [fact] = f.evidence.facts;
+  assert.ok(fact);
+  const bytes = sealPlan(
+    {
+      ...f.evidence,
+      facts: [
+        {
+          hmac: fact.hmac,
+          evidence: {
+            ...fact.evidence,
+            authoritySource: "axiom-completed-deletion-start",
+            preAxiomReadComplete: true,
+            preAxiomUnresolvedBindings: 0,
+            preAxiomLiveSubscriptions: 0,
+            resolvedRailsUserId: null,
+            railsUserCount: 2,
+            ownRailsUserId: "777",
+            newerRailsAccounts: [{ railsUserId: "888", createdAt }],
+            preAxiomBindings: [
+              {
+                railsUserId: "777",
+                optOutSource: "login",
+                scrambled: true,
+                namesClear: true,
+                canContact: false,
+                otherLiveUsers: 1,
+              },
+            ],
+          },
+        },
+      ],
+    },
+    key,
+    "rails-evidence",
+  );
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+}
+const dryNewer = (f: IndexFixture, env: NodeJS.ProcessEnv) =>
+  runCli([...f.args, "--out", f.out], env, { http: emptyHttp, emit: f.emit });
+const newerReceipt = async (f: IndexFixture) =>
+  z
+    .object({
+      expectedDeleteCount: z.number(),
+      newerRailsAccounts: z.number(),
+      holdReasons: z.record(z.string(), z.number()),
+    })
+    .parse(JSON.parse(await readFile(f.out, "utf8")));
+
+void test("a newer Rails account has the address: the old account goes by its own Rails id, and only that id is marked erased", async () =>
+  fixture(async (f) => {
+    await withNewerRailsAccount(f);
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [
+        { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "777" },
+        { emailHmac: await indexHmac("clean@example.invalid", INDEX_KEY_A), railsUserId: "888" },
+      ],
+    });
+    const env = indexEnv(f);
+    assert.equal(await dryNewer(f, env), 0);
+    const receipt = await newerReceipt(f);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.newerRailsAccounts, 1);
+    assert.equal((await readFile(f.out, "utf8")).includes('"888"'), false);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(await targetExists(f), 0);
+    // The newer account's own index row, at another address of theirs, is still there.
+    assert.deepEqual(await indexRows(f), [
+      `888:${await indexHmac("clean@example.invalid", INDEX_KEY_A)}`,
+    ]);
+    const marker = await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A));
+    assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
+  }));
+
+void test("a newer Rails account's index row at the shared address holds the old account", async () =>
+  fixture(async (f) => {
+    await withNewerRailsAccount(f);
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [
+        { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "888" },
+      ],
+    });
+    assert.equal(await dryNewer(f, indexEnv(f)), 3);
+    const receipt = await newerReceipt(f);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.deepEqual(receipt.holdReasons, { "cb_activity:LegacyIdentityIndex": 1 });
+  }));
+
+void test("a Rails account from before the deletion holds the old account", async () =>
+  fixture(async (f) => {
+    await withNewerRailsAccount(f, "2022-12-31T00:00:00.000Z");
+    assert.equal(await dryNewer(f, indexEnv(f)), 3);
+    const receipt = await newerReceipt(f);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.deepEqual(receipt.holdReasons, { newer_account_unclear: 1 });
+  }));
+
+// An import between the plan and the run could make the address mean the newer person.
+for (const moment of ["before the run", "after its last check of everyone"] as const)
+  void test(`the new-site account becomes the newer Rails account's ${moment}: nothing is deleted`, async () =>
+    fixture(async (f) => {
+      await withNewerRailsAccount(f);
+      const env = indexEnv(f);
+      assert.equal(await dryNewer(f, env), 0);
+      const apply = await f.applyArgs();
+      const deps: CliDependencies = { http: emptyHttp, emit: f.emit };
+      if (moment === "before the run") {
+        await bindRailsId(f, "888");
+        await assert.rejects(runCli(apply.argv, env, deps), { code: "NOTHING_DELETABLE" });
+      } else {
+        deps.beforeTransaction = async () => {
+          await bindRailsId(f, "888");
+        };
+        assert.equal(await runCli(apply.argv, env, deps), 2);
+      }
+      assert.equal(await targetExists(f), 1);
+      assert.deepEqual(await markerRows(f), []);
+    }));

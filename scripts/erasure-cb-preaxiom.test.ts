@@ -824,3 +824,202 @@ void test("dispute permission failure is stripe_unknown; open disputed guest ide
     assert.equal(plan.candidates[0]?.holdReason, denied ? "stripe_unknown" : "paid");
   });
 });
+
+/** A deleted account (Rails 17) whose address is on a newer Rails account (Rails 41) today. */
+async function withNewerAccount() {
+  const input = await fixture();
+  const binding = input.facts.preAxiomBindings?.[0];
+  assert.ok(binding);
+  binding.otherLiveUsers = 1;
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    authoritySource: "axiom-completed-deletion-start",
+    resolvedRailsUserId: null,
+    railsUserCount: 2,
+    ownRailsUserId: "17",
+    newerRailsAccounts: [{ railsUserId: "41", createdAt: "2026-02-01T00:00:00.000Z" }],
+  });
+  return input;
+}
+
+void test("a deleted account goes by its own Rails id when a newer account has its address", async () => {
+  const input = await withNewerAccount();
+  const imported = { userId: "synthetic", createdAt: "2025-12-01T00:00:00Z" };
+  input.snapshot["egghead_ResourceProgress"] = [
+    { ...imported, resourceId: "r", fields: '{"source":"rails_progress_import"}' },
+  ];
+  input.snapshot["egghead_Entitlement"] = [
+    { ...imported, id: "e", sourceType: "rails_legacy_basic_role" },
+  ];
+  input.snapshot["egghead_LegacyFeedToken"] = [{ ...imported, id: "t" }];
+  const plan = await planFixture(input);
+  const [candidate] = plan.candidates;
+  assert.equal(candidate?.group, "delete");
+  assert.deepEqual(candidate?.newerRailsUserIds, ["41"]);
+  const receipt = publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 });
+  assert.equal(receipt.newerRailsAccounts, 1);
+  assert.equal(receipt.targets[0]?.newerRailsAccounts, 1);
+  assert.equal(JSON.stringify(receipt).includes('"41"'), false, "counted, never named, in public");
+});
+
+void test("anything unclear about the newer account, or any use of the old one, holds", async () => {
+  type Input = Awaited<ReturnType<typeof fixture>>;
+  const newer = (accounts: NonNullable<Input["facts"]["newerRailsAccounts"]>, live = 1) => {
+    return (input: Input) => {
+      input.facts.newerRailsAccounts = accounts;
+      const binding = input.facts.preAxiomBindings?.[0];
+      if (binding) binding.otherLiveUsers = live;
+    };
+  };
+  const later = "2026-02-01T00:00:00.000Z";
+  const used = (table: string, row: Record<string, string | null> = {}) => {
+    return (input: Input) => {
+      input.snapshot[`egghead_${table}`] = [
+        { id: "row", userId: "synthetic", createdAt: "2025-12-01T00:00:00Z", ...row },
+      ];
+    };
+  };
+  const cases: [string, string, (input: Input) => void][] = [
+    [
+      "created before the deletion",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: "2025-12-31T23:59:59.999Z" }]),
+    ],
+    [
+      "created at the moment of the deletion",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: "2026-01-01T00:00:00.000Z" }]),
+    ],
+    ["no creation date", "newer_account_unclear", newer([{ railsUserId: "41", createdAt: null }])],
+    [
+      "one of two is older",
+      "newer_account_unclear",
+      newer(
+        [
+          { railsUserId: "41", createdAt: later },
+          { railsUserId: "42", createdAt: "2025-01-01T00:00:00.000Z" },
+        ],
+        2,
+      ),
+    ],
+    [
+      "a live account nobody named",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: later }], 2),
+    ],
+    [
+      "the newer account is this one",
+      "newer_account_unclear",
+      newer([{ railsUserId: "17", createdAt: later }]),
+    ],
+    [
+      "the facts are another account's",
+      "binding_unclear",
+      (input) => {
+        input.facts.ownRailsUserId = "18";
+      },
+    ],
+    [
+      "the new-site account is bound to the newer Rails account",
+      "binding_unclear",
+      (input) => {
+        Object.assign(input.snapshot["egghead_User"]?.[0] ?? {}, {
+          legacyRailsUserId: "41",
+          fields: '{"legacyRailsUserId":"41"}',
+        });
+      },
+    ],
+    [
+      "the old account isn't scrambled",
+      "binding_unclear",
+      (input) => {
+        const binding = input.facts.preAxiomBindings?.[0];
+        if (binding) binding.scrambled = false;
+      },
+    ],
+    [
+      "a verified address",
+      "cb_activity:User",
+      (input) => {
+        Object.assign(input.snapshot["egghead_User"]?.[0] ?? {}, {
+          emailVerified: "2025-12-01T00:00:00Z",
+        });
+      },
+    ],
+    ...[
+      "Session",
+      "Account",
+      "VerificationToken",
+      "LessonProgress",
+      "ResourceProgress",
+      "Purchase",
+      "PersonalAccessToken",
+      "DeviceAccessToken",
+      "DeviceVerification",
+      "UserRole",
+      "UserPermission",
+      // Not on the undated rule's list: it is the "nothing else" half of this one.
+      "Profile",
+      "UserPrefs",
+      "CommunicationPreference",
+      "NativeSignupIntent",
+      "MemberEmailChange",
+      "MerchantCustomer",
+    ].map((table): [string, string, (input: Input) => void] => [
+      table,
+      `cb_activity:${table}`,
+      used(table),
+    ]),
+    [
+      "a grant of our own",
+      "cb_activity:Entitlement",
+      used("Entitlement", { sourceType: "stripe_subscription" }),
+    ],
+    [
+      "an open dispute",
+      "paid",
+      (input) => {
+        input.stripe.set("synthetic", { live: 0, latest: 0, complete: true, openDisputes: 1 });
+      },
+    ],
+    [
+      "disputes not read",
+      "stripe_unknown",
+      (input) => {
+        input.stripe.set("synthetic", { live: 0, latest: 0, complete: true });
+      },
+    ],
+  ];
+  await sequence(cases, async ([name, reason, alter]) => {
+    const input = await withNewerAccount();
+    alter(input);
+    const [candidate] = (await planFixture(input)).candidates;
+    // Any session at all already counts as a return.
+    const group = name === "Session" ? "returned" : "held: unresolved coverage";
+    assert.equal(candidate?.group, group, name);
+    assert.equal(candidate?.holdReason, reason, name);
+  });
+});
+
+void test("without a proven deletion date a newer account still holds, and so does older evidence", async () => {
+  const undated = await withNewerAccount();
+  undated.facts.erasureAt = null;
+  delete undated.facts.authoritySource;
+  assert.equal((await planFixture(undated)).candidates[0]?.holdReason, "returned");
+  const older = await withNewerAccount();
+  delete older.facts.ownRailsUserId;
+  delete older.facts.newerRailsAccounts;
+  assert.equal((await planFixture(older)).candidates[0]?.holdReason, "binding_unclear");
+});
+
+void test("a payment after the deletion still says so", async () => {
+  const input = await withNewerAccount();
+  input.stripe.set("synthetic", {
+    live: 0,
+    latest: 0,
+    complete: true,
+    openDisputes: 0,
+    paidChargesAfterErasure: 1,
+  });
+  assert.equal((await planFixture(input)).candidates[0]?.group, "charged after erasure");
+});

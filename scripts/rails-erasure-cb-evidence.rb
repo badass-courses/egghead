@@ -78,7 +78,23 @@ begin
       ErasureCbSupport.fact_family('bound_users')
       user_fields = %w[id email first_name last_name can_contact created_at current_sign_in_at last_sign_in_at]
       user_fields << 'stripe_customer_id' if User.column_names.include?('stripe_customer_id')
-      users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
+      bound_ids = optout_bindings[digest].map(&:first).uniq
+      newer_ids = live_users[digest].uniq - bound_ids
+      own = bound_ids.length == 1 && unresolved_bindings[digest].zero? ? User.where(id: bound_ids).select(user_fields).to_a.first : nil
+      # A deleted (scrambled) account whose address someone's newer account uses now.
+      # Every fact below is then the deleted account's alone. The newer accounts are
+      # only named and dated. resolvedRailsUserId stays nil, so a pass that doesn't
+      # know these two fields still holds the person.
+      apart = own && scrambled.call(own.email) && newer_ids.any?
+      newer_accounts = []
+      if apart
+        users = [own]
+        User.where(id: newer_ids).select(:id, :created_at).to_a.each do |user|
+          newer_accounts << { railsUserId: user.id.to_s, createdAt: iso.call(user.created_at) }
+        end
+      else
+        users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
+      end
       customers = []
       subscriptions = []
       subscription_ids = []
@@ -143,8 +159,9 @@ begin
       authority_conflict = !!unresolved_custody && !upper_bound
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
-      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, railsUserCount: users.length, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 && !apart ? users.first.id.to_s : nil, railsUserCount: users.length + newer_accounts.length, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
       extra[:authoritySource] = source_record.fetch('source') if source_record
+      extra.merge!(ownRailsUserId: own.id.to_s, newerRailsAccounts: newer_accounts) if apart
       erasure_at = dates[digest]
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
       ErasureCbSupport.fact_family('facts')

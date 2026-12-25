@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { date, keyed, type Match, type RailsFacts, type Snapshot } from "./erasure-cb-model";
 
-import { preAxiomBindingSchema } from "./erasure-cb-preaxiom";
+import { newerRailsAccountSchema, preAxiomBindingSchema } from "./erasure-cb-preaxiom";
 
 export class ErasureError extends Error {
   constructor(readonly code: string) {
@@ -101,6 +101,13 @@ export const railsFactSchema = z.object({
     .regex(/^[1-9][0-9]*$/)
     .nullable()
     .optional(),
+  // Set together, only when a deleted account's address is on newer Rails
+  // accounts today. Every other fact here is then the deleted account's alone.
+  ownRailsUserId: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .optional(),
+  newerRailsAccounts: z.array(newerRailsAccountSchema).nonempty().optional(),
   importedAt: z.iso.datetime().nullable().default(null),
   erasureAt: z.iso.datetime().nullable(),
   userCreatedAt: z.iso.datetime().nullable(),

@@ -12,6 +12,13 @@ export const preAxiomBindingSchema = z
   })
   .strict();
 export type PreAxiomBinding = z.infer<typeof preAxiomBindingSchema>;
+export const newerRailsAccountSchema = z
+  .object({
+    railsUserId: z.string().regex(/^[1-9][0-9]*$/),
+    createdAt: z.iso.datetime().nullable(),
+  })
+  .strict();
+export type NewerRailsAccount = z.infer<typeof newerRailsAccountSchema>;
 export type AuthoritySource =
   | "axiom-completed-deletion-start"
   | "custody-erase-receipt"
@@ -26,9 +33,16 @@ export type PreAxiomHold =
   | "authored"
   | "paid"
   | "stripe_unknown"
-  | "custody_unresolved_upper_bound";
+  | "custody_unresolved_upper_bound"
+  // The address is on a newer Rails account, and something about it isn't clear.
+  | "newer_account_unclear";
 
-function object(value: unknown): Record<string, unknown> | null {
+/** Who gets an open-dispute read: only these are held on one. */
+export const readsOpenDisputes = (rails: RailsFacts | undefined): boolean =>
+  (rails?.preAxiomBindings !== undefined && !rails.erasureAt) ||
+  rails?.newerRailsAccounts !== undefined;
+
+export function jsonObject(value: unknown): Record<string, unknown> | null {
   if (typeof value === "string") {
     try {
       return z.record(z.string(), z.unknown()).parse(JSON.parse(value));
@@ -43,7 +57,7 @@ function object(value: unknown): Record<string, unknown> | null {
 // alternate bridge metadata or timestamp can substitute for this binding.
 export function boundRailsId(user: Row): string | null {
   const id = user["legacyRailsUserId"];
-  const fields = object(user["fields"]);
+  const fields = jsonObject(user["fields"]);
   return typeof id === "string" && /^[1-9][0-9]*$/.test(id) && fields?.["legacyRailsUserId"] === id
     ? id
     : null;
@@ -97,6 +111,10 @@ export function preAxiomHold(input: {
   rails: RailsFacts | undefined;
   selected: ReadonlyMap<string, Row[]>;
   stripe: ReturnType<StripeEvidence["get"]>;
+  /** Only newerAccountHold sets this, once it has checked every other account. */
+  otherAccountsAreNewer?: boolean;
+  /** Organizations from our import that this person can leave (erasure-cb-organization.ts). */
+  importedOrganizations?: ReadonlyMap<string, unknown>;
 }): PreAxiomHold | null {
   const { user, rails, selected, stripe } = input;
   const id = boundRailsId(user);
@@ -108,7 +126,7 @@ export function preAxiomHold(input: {
     return "AUTHORITY_SOURCE_CONFLICT";
   if (!id || !bindings || !binding || rails?.preAxiomUnresolvedBindings !== 0)
     return "binding_unclear";
-  if (binding.otherLiveUsers > 0) return "returned";
+  if (binding.otherLiveUsers > 0 && !input.otherAccountsAreNewer) return "returned";
   if (!binding.scrambled || !binding.namesClear || binding.canContact !== false)
     return "binding_unclear";
   const get = (name: string) => selected.get(`egghead_${name}`) ?? [];
@@ -129,7 +147,7 @@ export function preAxiomHold(input: {
   if (user["emailVerified"] !== null && user["emailVerified"] !== undefined)
     return "cb_activity:User";
   for (const name of ["LessonProgress", "ResourceProgress"]) {
-    if (get(name).some((row) => object(row["fields"])?.["source"] !== "rails_progress_import"))
+    if (get(name).some((row) => jsonObject(row["fields"])?.["source"] !== "rails_progress_import"))
       return `cb_activity:${name}`;
   }
   if (
@@ -150,11 +168,20 @@ export function preAxiomHold(input: {
   )
     return "authored";
   // No live/deleted flag in the reviewed org schema: an extant org is live.
-  if (get("OrganizationMembership").some((row) => row["userId"] === user["id"]))
+  if (
+    get("OrganizationMembership").some(
+      (row) =>
+        row["userId"] === user["id"] &&
+        !(
+          typeof row["organizationId"] === "string" &&
+          input.importedOrganizations?.has(row["organizationId"])
+        ),
+    )
+  )
     return "cb_activity:OrganizationMembership";
   let unknownSubscription = false;
   for (const row of [...get("Subscription"), ...get("MerchantSubscription")]) {
-    const fields = object(row["fields"]);
+    const fields = jsonObject(row["fields"]);
     const statuses: unknown[] = [row["status"]];
     // The top-level status is mandatory. JSON may omit its status key, but a
     // present key is independent evidence: neither source may mask the other.
@@ -196,5 +223,53 @@ export function preAxiomHold(input: {
     rails.preAxiomLiveSubscriptions > 0
   )
     return "paid";
+  return null;
+}
+
+/** What our Rails import writes. A row anywhere else means someone used the account. */
+const importedTables = new Set([
+  "egghead_User",
+  "egghead_LessonProgress",
+  "egghead_ResourceProgress",
+  "egghead_Entitlement",
+  "egghead_LegacyFeedToken",
+]);
+
+// A deleted Rails account whose address is on a newer Rails account today. The
+// address no longer says who is meant, so the account's own Rails id has to, and
+// it may go only if nobody ever used it here. Anything unclear holds.
+export function newerAccountHold(input: {
+  user: Row;
+  rails: RailsFacts;
+  selected: ReadonlyMap<string, Row[]>;
+  stripe: ReturnType<StripeEvidence["get"]>;
+}): PreAxiomHold | null {
+  const { user, rails, selected } = input;
+  const own = boundRailsId(user);
+  const newer = rails.newerRailsAccounts ?? [];
+  const deletedAt = rails.erasureAt === null ? NaN : Date.parse(rails.erasureAt);
+  if (own === null || rails.ownRailsUserId !== own) return "binding_unclear";
+  const ids = new Set(newer.map((account) => account.railsUserId));
+  if (
+    ids.size !== newer.length ||
+    ids.has(own) ||
+    // Every live account on the address is accounted for, not just some.
+    rails.preAxiomBindings?.some((binding) => binding.otherLiveUsers !== newer.length) !== false ||
+    // One that existed before the deletion, or can't be dated, may be the same person's.
+    !newer.every(({ createdAt }) => createdAt !== null && Date.parse(createdAt) > deletedAt)
+  )
+    return "newer_account_unclear";
+  const hold = preAxiomHold({ ...input, otherAccountsAreNewer: true });
+  if (hold) return hold;
+  for (const [table, rows] of selected) {
+    if (!rows.length || importedTables.has(table)) continue;
+    // The sign-up index is found by address too, so a row can be the newer account's.
+    if (
+      table === "egghead_LegacyIdentityIndex" &&
+      rows.every(({ railsUserId }) => railsUserId === own || railsUserId === Number(own))
+    )
+      continue;
+    return `cb_activity:${table.replace(/^egghead_/, "")}`;
+  }
   return null;
 }
