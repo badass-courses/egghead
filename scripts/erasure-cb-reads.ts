@@ -54,6 +54,8 @@ export type Hit = {
   key: Row;
   column: string;
   kind: "email" | "reference" | "user-reference";
+  /** It names an account this run already deleted, not a newer one at the address. */
+  erasedAccount?: true;
 };
 export type Discovery = {
   matches: Map<string, Match>;
@@ -248,14 +250,24 @@ export async function discover(
     owners.add(hmac);
     references.set(value, owners);
   };
-  const hit = (hmac: string, table: string, row: Row, column: string, kind: Hit["kind"]) => {
+  const erasedAccounts = new Set((options.requiredSubjects ?? []).map(({ id }) => id));
+  const hit = (
+    hmac: string,
+    table: string,
+    row: Row,
+    column: string,
+    kind: Hit["kind"],
+    value?: string,
+  ) => {
+    const erased =
+      value !== undefined && erasedAccounts.has(value) ? { erasedAccount: true as const } : {};
     const keyRow = Object.fromEntries(
       primary(columns, table).map((name) => [name, row[name] ?? null]),
     );
-    const identity = sha({ hmac, table, keyRow, column, kind });
+    const identity = sha({ hmac, table, keyRow, column, kind, ...erased });
     if (!seenHits.has(identity)) {
       seenHits.add(identity);
-      result.hits.push({ hmac, table, key: keyRow, column, kind });
+      result.hits.push({ hmac, table, key: keyRow, column, kind, ...erased });
     }
   };
   const scan = async (table: string, census: boolean) => {
@@ -284,6 +296,7 @@ export async function discover(
                   row,
                   column,
                   subjects.get(value) === hmac ? "user-reference" : "reference",
+                  value,
                 );
             const emails = values.flatMap(extractEmails);
             await sequence([...new Set(emails.filter((s) => s.includes("@")))], async (email) => {

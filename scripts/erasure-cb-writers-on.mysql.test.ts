@@ -51,6 +51,12 @@ const journal = async (f: Fixture) =>
       .split("\n")
       .map((line) => JSON.parse(line)),
   );
+type Journal = Awaited<ReturnType<typeof journal>>;
+/** What the last scan found about people the run had erased. */
+const leftOver = (rows: Journal) => rows.find((row) => row.event === "rediscovery")?.["remaining"];
+/** The held people it noticed a change on, so it did compare them. */
+const compared = (rows: Journal) =>
+  rows.filter((row) => row.event === "held_data_changed").map((row) => row.subject);
 const holdOf = async (f: Fixture, id: string) =>
   (await journal(f)).find((row) => row.event === "user_held" && row.subject === subject(id))?.code;
 
@@ -95,6 +101,31 @@ async function twoPeople(f: Fixture) {
 }
 const apply = (f: Fixture, argv: string[], deps: CliDependencies = {}) =>
   runCli(argv, f.env, { http, emit, ...deps });
+
+/** The read-only look that can follow any apply, from the plan the apply saved. */
+async function readbackLater(f: Fixture, deps: CliDependencies = {}) {
+  const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
+  const out = path.join(f.dir, "resume.jsonl");
+  const argv = [
+    ...f.args.slice(0, 6),
+    "--readback-only",
+    sealed,
+    "--readback-sha",
+    sha(await readFile(sealed, "utf8")),
+    "--out",
+    out,
+  ];
+  const outcome = await runCli(argv, f.env, { http, emit, ...deps }).catch((error: unknown) =>
+    error instanceof ErasureError ? error.code : Promise.reject(error),
+  );
+  const rows = z.array(entry).parse(
+    (await readFile(out, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  );
+  return { outcome, rows };
+}
 
 /** The production progress statement, on a connection of its own. */
 async function saveProgress(f: Fixture, userId: string, lesson: string) {
@@ -231,6 +262,32 @@ void test("the second connection waits on none of the pass's locks and adds none
       assert.match(sql, /^\s*SELECT/);
       assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE/);
     }
+  }));
+
+void test("one second connection serves two people, and nothing the first left open hides a new row", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let opened = 0;
+    assert.equal(
+      await apply(f, argv, {
+        connect: (raw, mode) => {
+          if (mode === "read-only") opened++;
+          return fixtureConnect(raw, mode);
+        },
+        beforeRead: async (phase, id, db) => {
+          if (phase !== "commit-check") return;
+          if (id === "target") {
+            // What a session left in a transaction would do: keep showing now.
+            await db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+          } else await saveProgress(f, id, "late");
+        },
+      }),
+      2,
+    );
+    assert.equal(opened, 1);
+    assert.equal(await usersNamed(f, "target"), 0);
+    assert.equal(await usersNamed(f, "second"), 1);
+    assert.equal(await holdOf(f, "second"), "ROWS_CHANGED_BEFORE_COMMIT");
   }));
 
 void test("the second connection running out of time holds that person; the next gets a new one", async () =>
@@ -514,6 +571,58 @@ void test("a rollback that didn't undo the pass's own deletes is caught by the l
     );
   }));
 
+void test("a broken connection isn't read as the database refusing a statement", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        beforeMutations: (candidate) => {
+          assert.equal(candidate.id, "target", "nobody after them is touched");
+          // As Node reports it: a number, but no SQL state.
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", errno: -104 });
+        },
+      }),
+    );
+    assert.equal(await usersNamed(f, "target"), 1);
+    assert.equal(await usersNamed(f, "second"), 1);
+    assert.equal(await holdOf(f, "target"), undefined);
+  }));
+
+void test("a statement the database refuses holds one person", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate, db) => {
+          if (candidate.id === "target") await db.query("SELECT missing FROM egghead_User");
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(await holdOf(f, "target"), "SQL_ERROR_HELD");
+  }));
+
+void test("a person who ran out of time after a write is still compared in full", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    // One table's change outlives a rollback that said yes. Their user row is fine.
+    await assert.rejects(
+      apply(f, argv, {
+        beforeRead: async (phase, id) => {
+          if (phase === "commit-check" && id === "target")
+            throw new ErasureError("TRANSACTION_READBACK_BUDGET_EXCEEDED");
+        },
+        rollback: async (db) => {
+          await db.rollback();
+          await db.query("DELETE FROM egghead_Purchase WHERE userId='target'");
+        },
+      }),
+      { code: "HELD_DATA_READBACK_DRIFT" },
+    );
+    assert.equal(await usersNamed(f, "target"), 1);
+  }));
+
 void test("a held person a writer changes again later in the run is recorded, not a fault", async () =>
   fixture(async (f) => {
     const { argv } = await twoPeople(f);
@@ -540,20 +649,10 @@ void test("a held person a writer changes again later in the run is recorded, no
       },
     );
     // The saved readback plan carries the same record, so a resume agrees.
-    const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
-    const resume = [
-      ...f.args.slice(0, 6),
-      "--readback-only",
-      sealed,
-      "--readback-sha",
-      sha(await readFile(sealed, "utf8")),
-      "--out",
-      path.join(f.dir, "resume.jsonl"),
-    ];
-    assert.equal(await runCli(resume, f.env, { http, emit }), 2);
-    const resumed = await readFile(path.join(f.dir, "resume.jsonl"), "utf8");
-    assert.ok(resumed.includes('"event":"held_data_changed"'));
-    assert.ok(resumed.includes('"writers":{"state":"grant-writer-paused"'));
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, 2);
+    assert.ok(later.rows.some((row) => row.event === "held_data_changed"));
+    assert.deepEqual(later.rows.at(-1)?.["writers"], { state: "running" });
   }));
 
 /** The production store that lifts a block when its owner signs in again. */
@@ -605,8 +704,58 @@ void test("a sign-in that would lift the block waits for the pass, and finds the
     assert.equal(await usersNamed(f, "target"), 0);
   }));
 
+void test("a row about an erased person that lands after the pass's last look at its table is found later", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    // A request that was already under way with the old id. The run is over.
+    assert.equal(await apply(f, argv), 0);
+    const clean = (await journal(f)).at(-1);
+    assert.equal(clean?.event, "clean_readback");
+    assert.equal(clean?.["readbackPlan"], "apply.jsonl.readback-sealed");
+    await saveProgress(f, "target", "late");
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, "FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+    assert.deepEqual(leftOver(later.rows), [
+      {
+        prefix: f.hmac.slice(0, 16),
+        table: "egghead_ResourceProgress",
+        rows: 1,
+        ofErasedAccount: 1,
+      },
+    ]);
+  }));
+
+void test("a row added to a table between the second read and COMMIT is caught by the final scan", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        commit: async (db) => {
+          // Every table has had its second read by now.
+          if (!(await count(f, "SELECT COUNT(*) AS n FROM egghead_ResourceProgress")))
+            await saveProgress(f, "target", "late");
+          await db.query("COMMIT");
+        },
+      }),
+      { code: "FINAL_SUPPRESSION_REDISCOVERY_FAILED" },
+    );
+    assert.deepEqual(leftOver(await journal(f)), [
+      {
+        prefix: f.hmac.slice(0, 16),
+        table: "egghead_ResourceProgress",
+        rows: 1,
+        ofErasedAccount: 1,
+      },
+    ]);
+  }));
+
 void test("a person who asks for a link while the pass deletes them gets a new, empty account", async () =>
   fixture(async (f) => {
+    // Someone held in the same run: they have to be compared all the same.
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('third','c@example.invalid','2020-01-04 00:00:00')",
+    );
+    await block(f, "c@example.invalid");
     const { argv } = await twoPeople(f);
     const email = "erase@example.invalid";
     const pool = mysql.createPool({ uri: f.raw, timezone: "Z", connectionLimit: 1 });
@@ -618,6 +767,7 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
       await assert.rejects(
         apply(f, argv, {
           beforeMutations: async (candidate) => {
+            if (candidate.id === "third") await saveProgress(f, "third", "late");
             if (candidate.id !== "target") return;
             asking = signIn.askForLink();
             await untilLockWait(f);
@@ -628,6 +778,16 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
       assert.equal(await asking, true);
       assert.equal(await usersNamed(f, "target"), 0);
       assert.equal(await usersNamed(f, "second"), 0);
+      assert.equal(await usersNamed(f, "third"), 1);
+      const signedIn = (table: string) => ({
+        prefix: f.hmac.slice(0, 16),
+        table,
+        rows: 1,
+        ofErasedAccount: 0,
+      });
+      const stopped = await journal(f);
+      assert.deepEqual(leftOver(stopped), [signedIn("egghead_VerificationToken")]);
+      assert.deepEqual(compared(stopped), [subject("third")]);
 
       const clicked = await signIn.clickLink();
       assert.equal(clicked.status, 302);
@@ -641,6 +801,16 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         );
       assert.equal(await joined("egghead_Session"), 1);
       assert.equal(await joined("egghead_Purchase"), 0);
+      // The later scan names every row the sign-in made, and nothing else.
+      const later = await readbackLater(f);
+      assert.equal(later.outcome, "FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+      assert.deepEqual(leftOver(later.rows), [
+        signedIn("egghead_Session"),
+        signedIn("egghead_User"),
+        // The clicked link's row stays until it expires.
+        signedIn("egghead_VerificationToken"),
+      ]);
+      assert.deepEqual(compared(later.rows), [subject("third")]);
     } finally {
       await pool.end();
     }
@@ -763,13 +933,52 @@ void test("the receipt and the journal say what the writers were doing", async (
     assert.deepEqual(receipt.writers, { state: "running" });
     assert.ok(!("grantWriterPauseReference" in receipt));
     const { argv } = await f.applyArgs();
-    const flag = argv.indexOf("--grant-writer-paused");
-    const invalid = argv.with(flag + 1, "no");
-    await assert.rejects(apply(f, invalid), { code: "GRANT_WRITER_PAUSE_REFERENCE_INVALID" });
-    assert.equal(await apply(f, argv.toSpliced(flag, 2)), 0);
+    await assert.rejects(apply(f, [...argv, "--grant-writer-paused", "no"]), {
+      code: "GRANT_WRITER_PAUSE_REFERENCE_INVALID",
+    });
+    // Approved for a run with the writers on.
+    await assert.rejects(apply(f, [...argv, "--grant-writer-paused", "lockjaw-env-readback:off"]), {
+      code: "WRITERS_STATE_CHANGED",
+    });
+    assert.equal(await usersNamed(f, "target"), 1);
+    assert.equal(await apply(f, argv), 0);
     const rows = await journal(f);
     for (const event of ["apply_started", "clean_readback"])
       assert.deepEqual(rows.find((row) => row.event === event)?.["writers"], { state: "running" });
+  }));
+
+void test("a receipt approved for a paused grant writer is refused when it is on, or paused for another reason", async () =>
+  fixture(async (f) => {
+    f.args.push("--grant-writer-paused", "lockjaw-env-readback:off");
+    await f.dry();
+    const { argv } = await f.applyArgs();
+    const flag = argv.indexOf("--grant-writer-paused");
+    await sequence(
+      [argv.toSpliced(flag, 2), argv.with(flag + 1, "lockjaw-env-readback:new")],
+      (other) => assert.rejects(apply(f, other), { code: "WRITERS_STATE_CHANGED" }),
+    );
+    assert.equal(await apply(f, argv), 0);
+    assert.deepEqual((await journal(f)).at(-1)?.["writers"], {
+      state: "grant-writer-paused",
+      reference: "lockjaw-env-readback:off",
+    });
+  }));
+
+void test("what the pass sent reads the same after it is sealed and opened again", async () =>
+  fixture(async (f) => {
+    // A date, a number past what JavaScript holds exactly, JSON and a null: a value
+    // that came back as another type would hide the pass's own change.
+    await f.db.query(
+      "CREATE TABLE sealed_values (id BIGINT UNSIGNED PRIMARY KEY, at DATETIME(3), day DATE, n INT, price DECIMAL(20,4), fields JSON, note TEXT)",
+    );
+    await f.db.query(
+      "INSERT INTO sealed_values VALUES (18446744073709551615,'2023-01-02 03:04:05.678','2023-01-02',7,12.3400,'{\"a\":1}',NULL)",
+    );
+    const rows = await queryRows(f.db, "SELECT * FROM sealed_values");
+    assert.deepEqual(JSON.parse(JSON.stringify(rows)), rows);
+    assert.deepEqual(openPlan(sealPlan({ rows }, key), key), { rows });
+    for (const value of Object.values(rows[0] ?? {}))
+      assert.ok(value === null || ["string", "number"].includes(typeof value), typeof value);
   }));
 
 void test("a receipt or readback plan from before this change is refused", async () =>
@@ -858,6 +1067,8 @@ void test("a held person's changed rows are judged by the statements the pass se
   assert.deepEqual(judge([row], { undone: [change(null)] }), same);
   assert.deepEqual(judge([], { undone: [change(null)] }), ours);
   assert.deepEqual(judge([renamed], { undone: [change(null)] }), theirs);
+  // It would have moved the row to someone else. The person no longer has it.
+  assert.deepEqual(judge([], { undone: [change({ name: null })] }), ours);
   // It sent an update and rolled back. One of its values there is enough to stop.
   const update = change({ email: "erased", name: "A" });
   assert.deepEqual(judge([{ ...row, email: "erased" }], { undone: [update] }), ours);
