@@ -543,6 +543,7 @@ function readers(completedAt: number, existing = false): SignupRouteReaders {
   return {
     isSuppressed: async () => false,
     cbUserExists: async () => existing,
+    isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,
     legacyIndex: {
       newestCompletedRun: async () => ({ seq: 1, completedAt, keyFingerprint: "fixture" }),

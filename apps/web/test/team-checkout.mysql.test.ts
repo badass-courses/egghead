@@ -1017,6 +1017,7 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
             billingOverlap: async () => false,
             routeReaders: {
               cbUserExists: async () => Boolean(actor),
+              isFormerAddress: async () => false,
               isSuppressed: async () => false,
               railsIdHeldByOtherCbUser: async () => false,
               legacyIndex: {
@@ -2244,6 +2245,7 @@ it("keeps guest individual checkout off line_items through MembershipStripePayme
       billingOverlap: async () => false,
       routeReaders: {
         cbUserExists: async () => false,
+        isFormerAddress: async () => false,
         isSuppressed: async () => false,
         railsIdHeldByOtherCbUser: async () => false,
         legacyIndex: {

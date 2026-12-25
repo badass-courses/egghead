@@ -98,6 +98,7 @@ function fulfillmentDeps(db: ReturnType<typeof getMembershipDatabase>, cbUserExi
     billingOverlap: async () => false,
     routeReaders: {
       cbUserExists: async () => cbUserExists,
+      isFormerAddress: async () => false,
       isSuppressed: async () => false,
       railsIdHeldByOtherCbUser: async () => false,
       legacyIndex: {

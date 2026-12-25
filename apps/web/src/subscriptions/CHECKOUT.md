@@ -438,7 +438,9 @@ hold codes are:
 - `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
   subscription appeared), or the address was erasure-suppressed. Suppression
   found inside the fulfilment transaction also parks here (reason
-  `suppressed`). Cancel the new subscription and refund it, or move the buyer by
+  `suppressed`). Reason `former_address` means an operator moved a member off
+  this address (`egghead_MemberEmailChange`), so ask which account they meant
+  to pay for. Cancel the new subscription and refund it, or move the buyer by
   hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Cancel the new

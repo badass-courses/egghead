@@ -243,6 +243,7 @@ function deps(
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => options.suppressed ?? false,
+    isFormerAddress: async () => false,
     cbUserExists: async (email) =>
       (await rows("SELECT id FROM egghead_User WHERE email = ?", [email])).length > 0,
     railsIdHeldByOtherCbUser: async (railsUserId, email) =>
@@ -1181,6 +1182,7 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
   const base = deps();
   const routes: readonly [string, Partial<SignupRouteReaders>][] = [
     ["suppressed", { isSuppressed: async () => true }],
+    ["former_address", { isFormerAddress: async () => true }],
     [
       "index_unavailable",
       { legacyIndex: { ...base.routeReaders.legacyIndex, newestCompletedRun: async () => null } },
@@ -1309,6 +1311,7 @@ void test("PR 172 H3: an account whose address only folds onto the payer's is so
       label,
     );
     const readers = liveRouteDeps().routeReaders;
+    assert.equal(await readers.isFormerAddress(buyer.email), false, label);
     assert.equal(await readers.cbUserExists(buyer.email), false, label);
     assert.equal(
       await readers.railsIdHeldByOtherCbUser(parseRailsUserId(otherRailsId), buyer.email),
@@ -1468,10 +1471,16 @@ function racingStart(
   buyer: Guest,
   between: () => Promise<void>,
   readers: SignupRouteReaders = liveRouteDeps().routeReaders,
+  team?: { interval: "annual"; quantity: number },
 ) {
   const minted: string[] = [];
   const plan = planSignupStartEmail(
-    { emailNormalized: buyer.email, plan: null, origin: "https://egghead.example" },
+    {
+      emailNormalized: buyer.email,
+      plan: null,
+      origin: "https://egghead.example",
+      ...(team ? { team } : {}),
+    },
     {
       route: async (email) => {
         const route = await resolvePaidSignupRouteForTest(email, readers);
@@ -1619,6 +1628,37 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
       buyer.identityHmac,
     ]);
     assert.equal(await start(), kind, held);
+  });
+});
+
+void test("a held payment wins over a former address, for an individual and a team", async () => {
+  const buyer = await guest("held-former");
+  const team = { interval: "annual", quantity: 5 } as const;
+  const starts = async () => [
+    (await racingStart(buyer, async () => {}).plan).kind,
+    (await racingStart(buyer, async () => {}, undefined, team).plan).kind,
+  ];
+  // The member is moved off this address while its checkout is open.
+  await pool.query(
+    "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, ?, ?, ?, 'done')",
+    [randomUUID(), randomUUID(), buyer.identityHmac, "e".repeat(64)],
+  );
+  assert.deepEqual(await resolvePaidSignupRouteForTest(buyer.email, liveRouteDeps().routeReaders), {
+    kind: "rails",
+    reason: "former_address",
+  });
+  assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+  // The payment lands, and is parked because of the move.
+  await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
+  assert.equal((await state(buyer))?.["state"], "parked");
+  assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+  // A paid team order is held in its own states.
+  await mapInOrder(["paid_pending", "pay_parked"], async (held) => {
+    await pool.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      held,
+      buyer.identityHmac,
+    ]);
+    assert.deepEqual(await starts(), ["payment_received", "payment_received"], held);
   });
 });
 

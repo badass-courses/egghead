@@ -1,6 +1,7 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { getAuthMysqlPool } from "../db/auth-database";
+import { isMissingTableError } from "../db/missing-table";
 import { isHeldPayment } from "../db/native-signup-intents";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
@@ -19,9 +20,6 @@ export function nativeSignupStartAvailable(env: Readonly<Record<string, string |
   return isNativeSignupEnabled(env) && signInLinksAvailable();
 }
 
-const NO_SUCH_TABLE = 1146;
-const driverErrno = z.object({ errno: z.literal(NO_SUCH_TABLE) });
-
 /** True once the reviewed intent DDL is applied. A missing table is the only
  * "not ready" answer; any other failure is thrown, never read as permission.
  */
@@ -33,7 +31,7 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
       (error: unknown) => ({ error }),
     );
   if (!failure) return true;
-  if (driverErrno.safeParse(failure.error).success) return false;
+  if (isMissingTableError(failure.error)) return false;
   // Value-free: a driver error can carry SQL text or connection details.
   throw new Error("Native signup readiness check failed");
 }
@@ -57,7 +55,7 @@ export async function hasHeldPayment(
     );
   if ("rows" in read) return intentStates.parse(read.rows).some((row) => isHeldPayment(row.state));
   // No table yet, so nobody has paid here.
-  if (driverErrno.safeParse(read.error).success) return false;
+  if (isMissingTableError(read.error)) return false;
   // Value-free: a driver error can carry the identity.
   throw new Error("Native signup payment check failed");
 }
