@@ -59,7 +59,7 @@ vi.mock("@/db", () => ({
 const { createPost, updatePost } = await import("@/lib/posts/write");
 const { POST, PUT } = await import("@/app/api/posts/route");
 
-const railsId = (userId: string) => (userId === "writer" ? 77 : 88);
+const railsId = (userId: string) => ({ writer: 77, boss: 99 })[userId] ?? 88;
 const storedPost = (row: object) =>
   PostSchema.parse({
     createdAt: new Date("2026-01-01"),
@@ -72,8 +72,9 @@ const storedPost = (row: object) =>
     tags: [],
     ...row,
   });
-const contributor = (id: string) => {
-  const user = { id, roles: [{ id: "r", name: "contributor", description: null, active: true }] };
+type RoleName = "contributor" | "admin";
+const person = (id: string, name: RoleName) => {
+  const user = { id, roles: [{ id: "r", name, description: null, active: true }] };
   return { user, ability: getAbility({ user }) };
 };
 const signedOut = { session: null, ability: getAbility({}) };
@@ -95,8 +96,8 @@ const changes = (title: string) => ({
 
 const ways = {
   browser: {
-    signIn: (id: string) => {
-      const { user, ability } = contributor(id);
+    signIn: (id: string, role: RoleName = "contributor") => {
+      const { user, ability } = person(id, role);
       mocks.session.mockResolvedValue({ session: { user }, ability });
     },
     create: () => createPost({ title: "First title", postType: "lesson" }),
@@ -104,9 +105,9 @@ const ways = {
   },
   // An API token comes with no session at all.
   api: {
-    signIn: (id: string) => {
+    signIn: (id: string, role: RoleName = "contributor") => {
       mocks.session.mockResolvedValue(signedOut);
-      mocks.device.mockResolvedValue(contributor(id));
+      mocks.device.mockResolvedValue(person(id, role));
     },
     create: async () =>
       answer(await POST(request("POST", { title: "First title", postType: "lesson" }))),
@@ -191,5 +192,12 @@ describe.each(Object.entries(ways))("a contributor, from the %s", (_, way) => {
     expect(lessons()).toMatchObject([{ title: "First title", version: 1 }]);
     expect(versions()).toHaveLength(1);
     expect(mocks.index).not.toHaveBeenCalled();
+  });
+
+  it("gets a version in the admin's name when an admin edits their lesson", async () => {
+    const id = existingLesson();
+    way.signIn("boss", "admin");
+    await way.edit(id, "Second title");
+    expect(versions()).toMatchObject([{ user_id: 77 }, { id: 2, lesson_id: 1, user_id: 99 }]);
   });
 });
