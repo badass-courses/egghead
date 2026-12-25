@@ -90,7 +90,7 @@ export function VideoUploader({
 						onClientUploadComplete={(response) => {
 							setIsUploading(false)
 							setIsSent(false)
-							setAnswerIsLate(false)
+							setAnswerIsLate(response.length === 0)
 							for (const { name, serverData } of response) {
 								// The server's answer. It can be missing, whatever the type says.
 								if (!serverData) {
