@@ -11,6 +11,7 @@
 //   3. Stripe, each value read back: the customer's address, so the old
 //      administrator can buy a plan of their own again, and their id where one
 //      is, so the new one can open billing.
+import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -39,6 +40,7 @@ import {
   administratorRequestSchema,
   draftPlan,
   fitsPlan,
+  inPlace,
   judgeTeam,
   moveOf,
   parsePlanText,
@@ -46,6 +48,7 @@ import {
   planText,
   refuse,
   requestSha256,
+  sameAddress,
   teamPlace,
   type AdministratorPlan,
   type AdministratorReceipt,
@@ -221,7 +224,11 @@ const unread = (...refusals: AdministratorRefusal[]): StripeFacts => ({
   refusals,
   customer: null,
   subscription: null,
+  cards: [],
 });
+const MOST_INVOICES = 1000;
+type Reference = string | { id: string } | null | undefined;
+const idOf = (value: Reference) => (typeof value === "string" ? value : (value?.id ?? null));
 
 /** The team's Stripe customer and plan, and anything else on the new
  * administrator's address that still bills. */
@@ -248,8 +255,13 @@ async function readStripe(
     status: "all",
     limit: 100,
   });
+  const methods = await stripe.customers.listPaymentMethods(stripeCustomerId, { limit: 100 });
+  const invoices = await stripe.invoices
+    .list({ customer: stripeCustomerId, limit: 100 })
+    .autoPagingToArray({ limit: MOST_INVOICES });
   const reached = newEmail === null ? new Set<string>() : await customersReached(stripe, newEmail);
-  if (page.has_more || !reached) return unread("STRIPE_READ_INCOMPLETE");
+  if (page.has_more || methods.has_more || invoices.length >= MOST_INVOICES || !reached)
+    return unread("STRIPE_READ_INCOMPLETE");
   const plan = page.data.find((row) => row.id === stripeSubscriptionId);
   const userId = customer.metadata["userId"] || null;
   const planUserId = plan?.metadata["userId"] || null;
@@ -268,6 +280,17 @@ async function readStripe(
     (row) =>
       row.id !== stripeSubscriptionId && (userId !== null || row.status !== "incomplete_expired"),
   );
+  // The billing page lists every invoice. The old site sold other things on the
+  // same customer; a payment without an invoice isn't on that page.
+  const onCustomer = new Set<string | null>(page.data.map((row) => row.id));
+  const purchases = invoices.filter((row) => !onCustomer.has(idOf(row.subscription)));
+  const cards = [
+    ...methods.data.map((method) => method.id),
+    idOf(customer.invoice_settings.default_payment_method),
+    idOf(customer.default_source),
+    idOf(plan.default_payment_method),
+    idOf(plan.default_source),
+  ].filter((card) => card !== null);
   const billing = await mapInOrder(
     [...reached].filter((id) => id !== stripeCustomerId).toSorted(),
     (id) => liveBilling(stripe, id),
@@ -278,6 +301,7 @@ async function readStripe(
         ? []
         : (["NOT_A_RUNNING_TEAM"] as const)),
       ...(others.length ? (["OTHER_PLAN_ON_CUSTOMER"] as const) : []),
+      ...(purchases.length ? (["OTHER_PURCHASE_ON_CUSTOMER"] as const) : []),
       ...(billing.includes(null) ? (["STRIPE_READ_INCOMPLETE"] as const) : []),
       ...(billing.some((plans) => plans?.length)
         ? (["NEW_ADMINISTRATOR_HAS_A_PLAN"] as const)
@@ -285,7 +309,20 @@ async function readStripe(
     ],
     customer: { email: customer.email, userId },
     subscription: { userId: planUserId },
+    cards: [...new Set(cards)].toSorted((a, b) => a.localeCompare(b)),
   };
+}
+
+/** The team as the database has it now, from one moment. */
+async function teamNow(deps: ChangeDeps, request: AdministratorRequest, move: Move) {
+  const { db } = deps;
+  await db.query("SET TRANSACTION READ ONLY");
+  await db.beginTransaction();
+  try {
+    return await readTeam(deps, request.subscriptionId, move);
+  } finally {
+    await db.rollback();
+  }
 }
 
 /** Read everything and judge it. Writes nothing. */
@@ -294,22 +331,18 @@ async function assess(
   request: AdministratorRequest,
   receipt: AdministratorReceipt | null,
 ) {
-  const { db } = deps;
   const move = moveOf(request, receipt !== null);
-  await db.query("SET TRANSACTION READ ONLY");
-  await db.beginTransaction();
-  let team: TeamFacts;
-  try {
-    team = await readTeam(deps, request.subscriptionId, move);
-  } finally {
-    await db.rollback();
-  }
+  const team = await teamNow(deps, request, move);
   const fromDatabase = judgeTeam(team, move, receipt, Date.now());
   // Outside the transaction: Stripe can be slow, and a long one gets killed.
   const stripe = team?.linked && !team.onRails ? await readStripe(deps, move, team) : unread();
   const refusals = [...new Set([...fromDatabase, ...stripe.refusals])];
-  if (receipt && team && stripe.customer && !fitsPlan(receipt.plan, team, stripe))
-    refusals.push("CHANGED_SINCE");
+  if (receipt && team && stripe.customer) {
+    if (!fitsPlan(receipt.plan, team, stripe)) refusals.push("CHANGED_SINCE");
+    // Cards that went away are no reason: the old administrator gets nobody's.
+    const before = new Set(receipt.plan.cards);
+    if (stripe.cards.some((card) => !before.has(card))) refusals.push("CARD_ADDED_SINCE");
+  }
   return { move, team, stripe, refusals };
 }
 
@@ -366,14 +399,25 @@ async function moveTeam(
       );
     const after = await readTeam(deps, request.subscriptionId, move, true);
     if (!after || teamPlace(after, move) !== "after") refuse("TEAM_RECORDS_DISAGREE");
-    await db.commit();
+    await db.commit().catch(() => refuse("COMMIT_UNKNOWN"));
   } catch (error) {
-    await db.rollback();
+    // It fails too when the connection is gone, and the first error says more.
+    await db.rollback().catch(() => undefined);
     // A deadlock or a lock wait: nothing was written.
     if (errno(error) === 1213 || errno(error) === 1205) refuse("TRY_AGAIN");
     throw error;
   }
 }
+
+/** What may have come up in Stripe since the team moved, and what nobody may see
+ * or pay for by this change. A plan that ended is no reason to leave it half done. */
+const STOPS: ReadonlySet<AdministratorRefusal> = new Set([
+  "STRIPE_READ_INCOMPLETE",
+  "OTHER_PLAN_ON_CUSTOMER",
+  "OTHER_PURCHASE_ON_CUSTOMER",
+  "NEW_ADMINISTRATOR_HAS_A_PLAN",
+  "CARD_ADDED_SINCE",
+]);
 
 /** Set and read back what the plan moves in Stripe. Safe to repeat. */
 async function moveStripe(
@@ -383,20 +427,25 @@ async function moveStripe(
   receipt: AdministratorReceipt | null,
 ) {
   const { stripe } = deps;
-  /** This change still stands, and nobody else has touched Stripe since. */
+  const { customer, subscription } = plan;
+  /** This change still stands, nobody else has touched Stripe since, and what is
+   * left to write is still right. Read again before every write. */
   const standing = async () => {
     const now = await assess(deps, request, receipt);
     if (!now.team || teamPlace(now.team, now.move) !== "after") return refuse("CHANGED_SINCE");
+    if (!now.stripe.customer) return refuse(...now.stripe.refusals);
+    if (!fitsPlan(plan, now.team, now.stripe)) return refuse("CHANGED_SINCE");
+    if (inPlace(plan, now.stripe)) return now.stripe;
     // Banned, or an erasure has begun: write their address nowhere.
-    if (now.team.newEmail === null)
-      return refuse("NEW_ADMINISTRATOR_UNAVAILABLE", "CHANGE_PENDING");
-    if (!now.stripe.customer) return refuse(...now.stripe.refusals, "CHANGE_PENDING");
-    if (!fitsPlan(plan, now.team, now.stripe)) return refuse("CHANGED_SINCE", "CHANGE_PENDING");
-    return now.stripe;
+    if (now.team.newEmail === null) return refuse("NEW_ADMINISTRATOR_UNAVAILABLE");
+    // Their account has another address now, and this one may be somebody else's.
+    if (customer.emailIsTheirs && !sameAddress(now.team.newEmail, customer.email.after))
+      return refuse("CHANGED_SINCE");
+    const stops = now.refusals.filter((code) => STOPS.has(code));
+    return stops.length ? refuse(...stops) : now.stripe;
   };
   const wrote: string[] = [];
   const before = await standing();
-  const { customer, subscription } = plan;
   if (
     before.customer?.email !== customer.email.after ||
     before.customer?.userId !== customer.userId.after
@@ -414,13 +463,7 @@ async function moveStripe(
     });
     wrote.push("plan");
   }
-  const done = await standing();
-  if (
-    done.customer?.email !== customer.email.after ||
-    done.customer?.userId !== customer.userId.after ||
-    done.subscription?.userId !== subscription.userId.after
-  )
-    refuse("STRIPE_FAILED", "CHANGE_PENDING");
+  if (!inPlace(plan, await standing())) refuse("STRIPE_FAILED");
   return wrote;
 }
 
@@ -431,13 +474,12 @@ async function applyChange(
     readonly plan: AdministratorPlan;
     readonly request: AdministratorRequest;
     readonly receipt: AdministratorReceipt | null;
-    /** Saves the receipt. Called before the first write. */
-    readonly saveReceipt: () => Promise<void>;
+    /** Saves the receipt, or marks it as undone. Called before the first write. */
+    readonly saveRecord: () => Promise<void>;
   },
 ) {
   const { plan, request, receipt } = input;
-  const facts = await assess(deps, request, receipt);
-  const { move, team, stripe } = facts;
+  const move = moveOf(request, receipt !== null);
   if (
     plan.undo !== move.undo ||
     plan.fromUserId !== move.from ||
@@ -447,39 +489,48 @@ async function applyChange(
     plan.requestSha256 !== requestSha256(request)
   )
     refuse("PLAN_MISMATCH");
-  if (!team) return refuse("TEAM_NOT_FOUND");
-  const resumed = teamPlace(team, move) === "after";
+  const found = await teamNow(deps, request, move);
+  if (!found) return refuse("TEAM_NOT_FOUND");
+  const resumed = teamPlace(found, move) === "after";
   if (!resumed) {
+    const facts = await assess(deps, request, receipt);
     if (facts.refusals.length) refuse(...facts.refusals);
     // Only the first write: a change that stopped partway must still finish.
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuse("PLAN_EXPIRED");
-    await input.saveReceipt();
-    await moveTeam(deps, plan, request, receipt, stripe);
+    await input.saveRecord();
+    await moveTeam(deps, plan, request, receipt, facts.stripe);
   }
-  let stripeChanged: string[];
+  // The team has moved. Whatever goes wrong now has to say so.
   try {
-    stripeChanged = await moveStripe(deps, plan, request, receipt);
+    const stripeChanged = await moveStripe(deps, plan, request, receipt);
+    // The rule that decides who gets the notices, and part of who opens billing.
+    const recipient = await renewalRecipient(deps.db, plan.subscription.id, plan.customer.id);
+    if (recipient?.userId !== move.to) refuse("TEAM_RECORDS_DISAGREE");
+    return { state: plan.undo ? "undone" : "done", resumed, stripeChanged };
   } catch (error) {
-    if (error instanceof AdministratorChangeRefused) throw error;
-    // The team has moved, and Stripe didn't answer.
-    return refuse("STRIPE_FAILED", "CHANGE_PENDING");
+    // Anything else is Stripe or the database not answering.
+    const codes: readonly AdministratorRefusal[] =
+      error instanceof AdministratorChangeRefused ? error.codes : ["STRIPE_FAILED"];
+    return refuse(...codes, "CHANGE_PENDING");
   }
-  // The rule that decides who gets the notices, and part of who opens billing.
-  const recipient = await renewalRecipient(deps.db, plan.subscription.id, plan.customer.id);
-  if (recipient?.userId !== move.to) refuse("TEAM_RECORDS_DISAGREE", "CHANGE_PENDING");
-  return { state: plan.undo ? "undone" : "done", resumed, stripeChanged };
 }
 
 const moves = ({ before, after }: { before: string | null; after: string | null }) =>
   before !== after;
 
 /** Yes or no only: the plan file has the ids and both addresses. */
-function report(plan: AdministratorPlan | null, refusals: readonly AdministratorRefusal[]) {
+function report(
+  plan: AdministratorPlan | null,
+  refusals: readonly AdministratorRefusal[],
+  alreadyMoved = false,
+) {
   if (!plan) return { mode: "dry-run", refusals, planSha256: null };
   return {
     mode: "dry-run",
     undo: plan.undo,
     refusals,
+    /** This person runs the team already, so there may be nothing left to do. */
+    alreadyMoved,
     planSha256: bridgeHash(planText(plan)),
     oldKeepsSeat: plan.oldKeepsSeat,
     movesOwnerFlag: plan.movesOwnerFlag,
@@ -491,6 +542,16 @@ function report(plan: AdministratorPlan | null, refusals: readonly Administrator
 const required = (value: string | undefined) => value || refuse("INPUT_INVALID");
 /** A missing, open or malformed custody file: say so, never what it holds. */
 const usable = <T>(work: Promise<T>) => work.catch(() => refuse("INPUT_INVALID"));
+/** Beside the receipt: the change it belongs to is never run again after an undo. */
+const undoneMark = (receiptPath: string) => `${receiptPath}.undone`;
+const exists = (path: string) =>
+  lstat(path).then(
+    () => true,
+    (error: unknown) => {
+      if (z.object({ code: z.literal("ENOENT") }).safeParse(error).success) return false;
+      return refuse("INPUT_INVALID");
+    },
+  );
 const load = <T>(path: string, schema: z.ZodType<T>) =>
   usable(readPaidPrivate(path).then((content) => schema.parse(JSON.parse(content))));
 
@@ -521,6 +582,7 @@ export async function runTeamAdministratorChange(
     ? parsePlanText(await usable(readPaidPrivate(planPath)), values["expect-plan"])
     : null;
   const receiptPath = plan && !receipt ? required(values.receipt) : null;
+  if (receiptPath && (await exists(undoneMark(receiptPath)))) refuse("ALREADY_UNDONE");
   const deps = await connect({
     database: required(values.database),
     branch: required(values.branch),
@@ -530,12 +592,18 @@ export async function runTeamAdministratorChange(
     if (!plan) {
       const facts = await assess(deps, request, receipt);
       if (facts.refusals.length) return report(null, facts.refusals);
+      const { move, team } = facts;
       const drafted = draft(deps, request, receipt, facts, new Date().toISOString());
       await usable(writeBridgePrivate(planPath, planText(drafted)));
-      return report(drafted, []);
+      return report(drafted, [], Boolean(team && teamPlace(team, move) === "after"));
     }
-    const saveReceipt = async () => {
-      if (!receiptPath) return;
+    const saveRecord = async () => {
+      if (!receiptPath) {
+        const mark = undoneMark(required(values.undo));
+        if (!(await exists(mark)))
+          await usable(writeBridgePrivate(mark, `${bridgeHash(planText(plan))}\n`));
+        return;
+      }
       const content = `${canonicalBridge({
         format: "egghead-team-administrator-change-receipt/v1",
         planSha256: bridgeHash(planText(plan)),
@@ -549,7 +617,7 @@ export async function runTeamAdministratorChange(
     };
     return {
       mode: "apply",
-      ...(await applyChange(deps, { plan, request, receipt, saveReceipt })),
+      ...(await applyChange(deps, { plan, request, receipt, saveRecord })),
     };
   } finally {
     await deps.db.end();

@@ -28,9 +28,16 @@ export type AdministratorRefusal =
   | "STRIPE_READ_INCOMPLETE"
   | "STRIPE_CUSTOMER_UNCLEAR"
   | "OTHER_PLAN_ON_CUSTOMER"
+  | "OTHER_PURCHASE_ON_CUSTOMER"
+  /** An undo would hand it to the old administrator. */
+  | "CARD_ADDED_SINCE"
   | "STRIPE_FAILED"
   /** Since the plan, or since the change an undo takes back. */
   | "CHANGED_SINCE"
+  /** The change was undone, or an undo has begun. */
+  | "ALREADY_UNDONE"
+  /** The database didn't say whether it committed. The same command finds out. */
+  | "COMMIT_UNKNOWN"
   /** With another code: the team has its new administrator, and Stripe isn't
    * finished. Running the same command again finishes it. */
   | "CHANGE_PENDING"
@@ -88,7 +95,15 @@ const planSchema = z.strictObject({
   /** Only a team moved over from Rails has the owner flag on its members. */
   movesOwnerFlag: z.boolean(),
   /** Addresses in clear: this file is private, and someone has to read them. */
-  customer: z.strictObject({ id, email: moved, userId: moved }),
+  customer: z.strictObject({
+    id,
+    email: moved,
+    /** It was the old administrator's own, not an address of the team's. */
+    emailIsTheirs: z.boolean(),
+    userId: moved,
+  }),
+  /** Every card and other payment method on the customer before the change. */
+  cards: z.array(id),
   subscription: z.strictObject({ id, userId: moved }),
 });
 export type AdministratorPlan = z.infer<typeof planSchema>;
@@ -201,9 +216,11 @@ export type StripeFacts = {
   readonly refusals: readonly AdministratorRefusal[];
   readonly customer: { readonly email: string; readonly userId: string | null } | null;
   readonly subscription: { readonly userId: string | null } | null;
+  /** The ids of every payment method on it, the defaults included. */
+  readonly cards: readonly string[];
 };
 
-const sameAddress = (a: string | null, b: string | null) =>
+export const sameAddress = (a: string | null, b: string | null) =>
   a !== null && b !== null && a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /** The address and the id move only where they are the old administrator's. A
@@ -221,12 +238,16 @@ export function draftPlan(
     before: now,
     after: now === move.from ? move.to : now,
   });
-  const email: Moved = receipt
-    ? { before: customer.email, after: receipt.plan.customer.email.before }
-    : {
-        before: customer.email,
-        after: sameAddress(customer.email, team.oldEmail) ? team.newEmail : customer.email,
-      };
+  const emailIsTheirs = receipt
+    ? receipt.plan.customer.emailIsTheirs
+    : sameAddress(customer.email, team.oldEmail);
+  // An undo restores an address of the team's own as it was. A person gets the
+  // address they have today.
+  const kept = receipt ? receipt.plan.customer.email.before : customer.email;
+  const email: Moved = {
+    before: customer.email,
+    after: emailIsTheirs ? team.newEmail : kept,
+  };
   return {
     format: PLAN_FORMAT,
     ...input,
@@ -239,7 +260,8 @@ export function draftPlan(
       team.state?.assignments.some((assignment) => assignment.userId === move.from),
     ),
     movesOwnerFlag: team.members.some((member) => member.owner),
-    customer: { id: team.stripeCustomerId, email, userId: tag(customer.userId) },
+    customer: { id: team.stripeCustomerId, email, emailIsTheirs, userId: tag(customer.userId) },
+    cards: [...stripe.cards],
     subscription: { id: team.stripeSubscriptionId, userId: tag(subscription.userId) },
   };
 }
@@ -264,3 +286,9 @@ export function fitsPlan(
     within(stripe.subscription?.userId, plan.subscription.userId)
   );
 }
+
+/** Every value the plan moves in Stripe is where it should end up. */
+export const inPlace = (plan: AdministratorPlan, { customer, subscription }: StripeFacts) =>
+  customer?.email === plan.customer.email.after &&
+  customer.userId === plan.customer.userId.after &&
+  subscription?.userId === plan.subscription.userId.after;
