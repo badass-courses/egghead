@@ -122,14 +122,19 @@ jobs:
         run: pnpm progress:import:test
       - name: Team handover Rails read (psql)
         run: pnpm subscription:rails-pg-test
+      - name: Paid-access Rails export (psql)
+        env:
+          ACCESS_EXPORT_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm access:delta:pg-test
       - name: GitHub links Rails export (psql)
         env:
           GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
         run: pnpm github:links:pg-test
 
-  access-delta:
+  # The three jobs below were one, called access-delta, of about 20 minutes. None
+  # needs anything from another, so they run side by side.
+  access-suites:
     runs-on: ubuntu-24.04
-    # Access delta, erasure native and auth wiring run serially (about 14-15 minutes); 15 cut off the last step.
     timeout-minutes: 25
     services:
       mysql:
@@ -199,15 +204,98 @@ jobs:
           RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_db_test node --import tsx --test scripts/returned-payer-lift.mysql.test.ts
           RETURNED_LIFT_KIND=kept_account RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_kept_test node --import tsx --test scripts/returned-payer-lift.mysql.test.ts
           RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_cli_test node --import tsx --test scripts/returned-payer-lift.cli.mysql.test.ts
-      # Reuse this throwaway MySQL instead of paying for another service/job setup.
+
+  erasure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      mysql:
+        # The version the suite is run against locally.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Rails lockfile Ruby runtime
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
+        with:
+          ruby-version: "3.1.3" # Deployed Rails .ruby-version / Gemfile.lock.
+      - name: Verify exact Rails Ruby
+        run: ruby -e 'abort "wrong Ruby" unless RUBY_VERSION == "3.1.3" && RUBY_PATCHLEVEL == 185; puts RUBY_DESCRIPTION'
       - name: CourseBuilder erasure native CLI and table policies (MySQL)
         env:
           ERASURE_MYSQL_FIXTURE_URL: mysql://root:root@127.0.0.1:3306/
         run: pnpm exec vitest run packages/core/src/erasure-sentinel.test.ts && pnpm erasure:test && pnpm erasure:cb:mysql-test
+
+  auth-wiring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      mysql:
+        # The version the suite is run against locally.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Production auth, sender, invite and import wiring (native MySQL)
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
+
+  # Merging waits for a check with this name. It's green only if all three passed.
+  # Without always() it would be skipped after a failure, and GitHub counts a
+  # skipped check as passed.
+  access-delta:
+    if: always()
+    needs: [access-suites, erasure, auth-wiring]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: All three jobs passed
+        env:
+          ACCESS_SUITES: ${{ needs.access-suites.result }}
+          ERASURE: ${{ needs.erasure.result }}
+          AUTH_WIRING: ${{ needs.auth-wiring.result }}
+        run: |
+          echo "access-suites: $ACCESS_SUITES, erasure: $ERASURE, auth-wiring: $AUTH_WIRING"
+          test "$ACCESS_SUITES $ERASURE $AUTH_WIRING" = "success success success"
 
   # Subscription and billing suites. `pnpm check` runs these locally; nothing
   # else in CI does, so a change under apps/web/src/subscriptions or inngest

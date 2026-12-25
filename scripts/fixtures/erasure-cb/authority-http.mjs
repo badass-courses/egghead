@@ -4,7 +4,10 @@ import { readFileSync } from "node:fs";
 const rows = JSON.parse(readFileSync(process.env.ERASURE_AUTHORITY_FIXTURE, "utf8"));
 globalThis.fetch = async (url, options) => {
   assert.equal(typeof url, "string");
-  assert.equal(url, "https://api.axiom.co/v1/datasets/_apl?format=tabular&nocache=true");
+  assert.equal(
+    url,
+    "https://us-east-1.aws.edge.axiom.co/v1/query/_apl?format=tabular&nocache=true",
+  );
   assert.equal(options.method, "POST");
   assert.equal(options.redirect, "error");
   const { apl } = JSON.parse(options.body);

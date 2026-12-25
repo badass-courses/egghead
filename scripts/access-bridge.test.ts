@@ -28,7 +28,7 @@ import {
   bridgeTarget,
   type BridgeDb,
 } from "../apps/web/src/access/access-bridge-mysql";
-import { ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
+import { backingGrant, ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
 import { privateBridgePath, writeBridgePrivate } from "./access-bridge";
 import { privateScratchRoot } from "./private-scratch";
 
@@ -69,7 +69,7 @@ export async function bridgeFixture(now = BRIDGE_NOW) {
     },
     {
       kind: "manifest",
-      format: "egghead-rails-access-export/v3",
+      format: "egghead-rails-access-export/v4",
       exportedAt: capturedAt,
       counts: {
         user: 5,
@@ -110,6 +110,7 @@ export async function bridgeFixture(now = BRIDGE_NOW) {
     organizationIds: [ids.org("7001")],
     suppressionHmacs: [canary.hmac],
     mappedSourceIds: [],
+    handedOver: [],
     writerEnabled: false,
   };
   const inputs: BridgeInputs = {
@@ -905,4 +906,310 @@ await test("writer map identifiers are exact canonical decimal strings, never tr
   await assert.rejects(readMapped("09001"));
   await assert.rejects(readMapped("9001 "));
   await assert.rejects(readMapped("SUB_9001"));
+});
+
+/** Person 105's old subscription, on the same Stripe customer as their account's plan. */
+function withOldPlan(
+  f: Awaited<ReturnType<typeof bridgeFixture>>,
+  running = true,
+  match: Parameters<typeof backingGrant>[4] = {},
+) {
+  const old = backingGrant(
+    "legacy_subscription",
+    "7801",
+    "105",
+    { currentPeriodEnd: "2026-12-10" },
+    { railsAccountIds: ["7001"], accountSubscriptionOnRecord: true, ...match },
+  );
+  const { kind: _kind, ...manifest } = f.rails.manifest;
+  const lines = [
+    ...f.rails.users,
+    ...f.rails.basicGrants,
+    ...(running ? f.rails.subscriptions : []),
+    { kind: "pro_holder", railsUserId: "105" },
+    old,
+    {
+      kind: "manifest",
+      ...manifest,
+      counts: {
+        ...manifest.counts,
+        subscription: running ? 1 : 0,
+        pro_holder: 1,
+        backing_grant: 1,
+      },
+    },
+  ];
+  return {
+    ...f,
+    rails: parseRailsAccessExport(lines.map((line) => JSON.stringify(line)).join("\n")),
+  };
+}
+const oldGrant = (
+  deletedAt: string | null,
+  revokedReason = "covered_by_account_grant",
+): BridgeSnapshot["entitlements"][number] => ({
+  id: ids.backingEntitlement("rails_legacy_subscription", "7801", "105"),
+  entitlementType: "egghead_all_access_subscription",
+  userId: ids.user("105"),
+  organizationId: null,
+  organizationMembershipId: null,
+  sourceType: "rails_legacy_subscription",
+  sourceId: "7801:105",
+  metadata: { railsUserId: "105", ...(deletedAt === null ? {} : { revokedReason }) },
+  expiresAt: null,
+  deletedAt,
+});
+const legacyOps = (plan: BridgePlan) =>
+  plan.ops.filter((op) => op.after.sourceType === "rails_legacy_subscription");
+const legacyList = (draft: Awaited<ReturnType<typeof buildBridgePlan>>) =>
+  draft.legacyReview.map((entry) => [entry.railsSourceId, entry.userId, entry.reason, entry.row]);
+
+/** The bridge's plan and alarm writes no old grant and stays quiet. */
+async function assertNotWritten(
+  running: boolean,
+  row: ReturnType<typeof oldGrant> | null,
+  listed: string | null = null,
+  match: Parameters<typeof backingGrant>[4] = {},
+) {
+  const f = withOldPlan(await bridgeFixture(), running, match);
+  if (row) f.snapshot.entitlements.push(row);
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(legacyOps(plan), []);
+  assert.deepEqual(
+    legacyList(plan),
+    listed === null ? [] : [["7801", ids.user("105"), listed, "not_given"]],
+  );
+  assert.equal(plan.counts.ambiguous, 0);
+  await runApply(plan, f);
+  assert.equal((await bridgeMismatch(f)).alarm, false);
+}
+
+await test("the bridge never writes an old grant the account grant covers, new or closed", async () => {
+  const closed = oldGrant("2026-11-01T00:00:00.000Z");
+  await assertNotWritten(true, null);
+  await assertNotWritten(true, closed);
+  // The account plan has ended since: the closed grant still stays closed.
+  await assertNotWritten(false, closed, "account_plan_ended");
+  // So does one that was closed for another reason, or never made.
+  await assertNotWritten(false, oldGrant(closed.deletedAt, "expired"), "account_plan_ended");
+  await assertNotWritten(false, null, "account_plan_ended");
+});
+
+await test("the bridge never gives back a grant closed as covered, whatever the match says now", async () => {
+  const closed = oldGrant("2026-11-01T00:00:00.000Z");
+  await assertNotWritten(true, closed, "different_customer", {
+    railsAccountIds: [],
+    accountSubscriptionOnRecord: false,
+  });
+  await assertNotWritten(true, closed, "no_stripe_customer", {
+    stripeCustomerIdPresent: false,
+    railsAccountIds: [],
+    accountSubscriptionOnRecord: false,
+  });
+  await assertNotWritten(true, closed, "shared_customer", { railsAccountIds: ["7001", "7009"] });
+});
+
+await test("the bridge writes the old grant when the account grant can't be written, and says so", async () => {
+  // Person 105 has no team membership in CourseBuilder, and the bridge never makes one.
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.memberships = [];
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(
+    legacyOps(plan).map((op) => [op.kind, op.after.userId, op.after.expiresAt]),
+    [["add", ids.user("105"), null]],
+  );
+  assert.equal(
+    plan.ops.some((op) => op.after.sourceType === "rails_account_subscription"),
+    false,
+  );
+  assert.deepEqual(legacyList(plan), [
+    ["7801", ids.user("105"), "account_grant_missing", "granted"],
+  ]);
+  const applied = await runApply(plan, f);
+  assert.equal(applied.heldCount, 0);
+  assert.equal(applied.written, plan.ops.length);
+  // The next run leaves it: the import closes it once the account grant is there.
+  const next = await buildBridgePlan(f);
+  assert.deepEqual(next.ops, []);
+  assert.deepEqual(legacyList(next), []);
+});
+
+await test("an account grant that turns up before the apply takes the old grant's place", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  const memberships = f.snapshot.memberships;
+  const seat = (await buildBridgePlan(f)).ops.find(
+    (op) => op.after.sourceType === "rails_account_subscription",
+  )?.after;
+  assert.ok(seat);
+  f.snapshot.memberships = [];
+  const plan = await buildBridgePlan(f);
+  assert.equal(legacyOps(plan).length, 1);
+  f.snapshot.memberships = memberships;
+  f.snapshot.entitlements.push(seat);
+  const applied = await runApply(plan, f);
+  assert.equal(applied.heldCount, 1);
+  assert.deepEqual(applied.held[0]?.detail, "source-no-longer-authorized");
+  assert.equal(
+    f.snapshot.entitlements.some((row) => row.id === oldGrant(null).id),
+    false,
+  );
+  // Live already, with nothing to write for it: the old grant is still left out.
+  const next = await buildBridgePlan(f);
+  assert.deepEqual(next.ops, []);
+  assert.deepEqual(legacyList(next), []);
+  // An expired one doesn't count.
+  seat.expiresAt = "2026-11-01T00:00:00.000Z";
+  f.snapshot.memberships = [];
+  assert.equal(legacyOps(await buildBridgePlan(f)).length, 1);
+});
+
+async function assertHeldElsewhere(own: "writer" | "exhausted") {
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.memberships = [];
+  const source = f.rails.subscriptions[0]?.railsAccountSubscriptionId;
+  assert.ok(source);
+  if (own === "writer") f.snapshot.mappedSourceIds = [source];
+  else {
+    f.inputs.exhausted.pairs = [
+      { stripeSubscriptionId: "sub_fixture", railsAccountSubscriptionId: source },
+    ];
+  }
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(legacyOps(plan), [], own);
+  assert.deepEqual(legacyList(plan), [
+    ["7801", ids.user("105"), "account_grant_held", "not_given"],
+  ]);
+}
+
+await test("the bridge gives no old grant in place of a plan the writer or the exhausted list decides", async () => {
+  await assertHeldElsewhere("writer");
+  await assertHeldElsewhere("exhausted");
+});
+
+const forPerson = (op: BridgePlan["ops"][number]) => op.after.userId === ids.user("105");
+
+await test("the bridge gives no old grant when the account grant is held for a person to look at", async () => {
+  const seat = (await buildBridgePlan(withOldPlan(await bridgeFixture()))).ops.find(
+    (op) => op.after.sourceType === "rails_account_subscription",
+  )?.after;
+  assert.ok(seat);
+  type Snapshot = Awaited<ReturnType<typeof bridgeFixture>>["snapshot"];
+  const changes: readonly [string, (snapshot: Snapshot) => void][] = [
+    [
+      "the membership is somebody else's",
+      (snapshot) => {
+        for (const row of snapshot.memberships) row.userId = "someone-else";
+      },
+    ],
+    [
+      "CourseBuilder doesn't have the team",
+      (snapshot) => {
+        snapshot.organizationIds = [];
+      },
+    ],
+    [
+      "the account grant was closed",
+      (snapshot) => {
+        snapshot.entitlements.push({ ...seat, deletedAt: "2026-11-01T00:00:00.000Z" });
+      },
+    ],
+    [
+      "it was closed, and the membership is gone",
+      (snapshot) => {
+        snapshot.memberships = [];
+        snapshot.entitlements.push({ ...seat, deletedAt: "2026-11-01T00:00:00.000Z" });
+      },
+    ],
+    [
+      "its row belongs to somebody else, and the membership is gone",
+      (snapshot) => {
+        snapshot.memberships = [];
+        snapshot.entitlements.push({ ...seat, userId: "someone-else" });
+      },
+    ],
+  ];
+  await Promise.all(
+    changes.map(async ([name, change]) => {
+      const f = withOldPlan(await bridgeFixture());
+      change(f.snapshot);
+      const plan = await buildBridgePlan(f);
+      assert.deepEqual(plan.ops.filter(forPerson), [], name);
+      assert.ok(plan.counts.ambiguous > 0, name);
+      assert.deepEqual(
+        legacyList(plan),
+        [["7801", ids.user("105"), "account_grant_held", "not_given"]],
+        name,
+      );
+    }),
+  );
+});
+
+await test("the bridge says an old grant is given only when it is in the plan", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.memberships = [];
+  // Closed for another reason: the bridge never opens a closed row again.
+  f.snapshot.entitlements.push(oldGrant("2026-11-01T00:00:00.000Z", "expired"));
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(plan.ops.filter(forPerson), []);
+  assert.deepEqual(legacyList(plan), [
+    ["7801", ids.user("105"), "account_grant_missing", "not_given"],
+  ]);
+});
+
+await test("a team CourseBuilder owns: the bridge keeps to the import's answer for the old grant", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  const source = f.rails.subscriptions[0]?.railsAccountSubscriptionId;
+  assert.ok(source);
+  f.snapshot.handedOver = [{ sourceId: source, organizationId: ids.org("7001") }];
+  f.snapshot.mappedSourceIds = [source];
+  const plan = await buildBridgePlan(f);
+  assert.equal(legacyOps(plan).length, 1);
+  assert.deepEqual(legacyList(plan), [["7801", ids.user("105"), "handed_over", "granted"]]);
+  // Closed as covered before the handover: it stays closed.
+  f.snapshot.entitlements.push(oldGrant("2026-11-01T00:00:00.000Z"));
+  const closed = await buildBridgePlan(f);
+  assert.deepEqual(legacyOps(closed), []);
+  assert.deepEqual(legacyList(closed), [["7801", ids.user("105"), "handed_over", "not_given"]]);
+});
+
+const readMarker = (fields: unknown) =>
+  readBridgeSnapshot(
+    {
+      execute: async (sql) => [
+        sql.includes("FROM egghead_Subscription")
+          ? [{ id: "eh_sub_1", organizationId: ids.org("7001"), fields }]
+          : [],
+        [],
+      ],
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => {},
+    },
+    false,
+  );
+
+await test("the bridge reads the handover markers, and refuses one it can't read", async () => {
+  const marker = {
+    state: "adopted",
+    sourceId: "9005",
+    organizationId: ids.org("7001"),
+  };
+  const adopted = [{ sourceId: "9005", organizationId: ids.org("7001") }];
+  assert.deepEqual((await readMarker({ handover: marker })).handedOver, adopted);
+  assert.deepEqual((await readMarker(JSON.stringify({ handover: marker }))).handedOver, adopted);
+  assert.deepEqual(
+    (await readMarker({ handover: { ...marker, state: "released" } })).handedOver,
+    [],
+  );
+  await assert.rejects(readMarker({ handover: { state: "adopted" } }), /does not parse/);
+});
+
+await test("the bridge leaves a covered grant that is still live for the import to close", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.entitlements.push(oldGrant(null));
+  const plan = await buildBridgePlan(f);
+  assert.equal(plan.counts.unchanged, 1);
+  assert.equal(plan.counts["would-shorten-or-end"], 0);
+  await runApply(plan, f);
+  assert.equal((await bridgeMismatch(f)).alarm, false);
 });
