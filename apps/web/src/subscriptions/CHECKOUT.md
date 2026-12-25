@@ -66,10 +66,11 @@ closes a portal.
 Someone who bought while signed out, individual or team, has a Stripe customer
 and plan stamped with the signup intent, never a user id, and nothing re-tags
 them. The regular portal needs `userId` on both, so web sends a plan stamped
-`signup: native` with no `userId` to `guest-portal`. The plan's intent stamp
-must name a signup intent row bound to the same user, so someone with two rows
-(two emails, or after an email change) opens each plan with its own intent. It
-never writes Stripe metadata.
+`signup: native` with no `userId` to `guest-portal`. Web proves the owner from
+our subscription and customer rows (the renewal resolver), then sends the
+intent id stamped on the plan; builder proves the customer and every plan carry
+that one intent. Web never reads the signup intent row: retention deletes
+fulfilled rows a week after they expire. It never writes Stripe metadata.
 
 A guest buyer whose plan has fully ended can't buy again yet, like any past
 member: signed out they are sent to sign in, and signed in the checkout refuses

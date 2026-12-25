@@ -57,9 +57,9 @@ changes ownership at checkout.
 - Someone who bought while signed out opens billing through the builder's `guest-portal`
   action, for an individual or a team plan, in both the normal and the cancel flow. Web
   requires the renewal resolver to name this user as the plan's one native owner, an active
-  user who is not banned or erased, and the plan's intent stamp to name a signup intent row
-  bound to that same user; a user with two rows opens each plan with its own intent, and a
-  stamp naming another user's intent, or no row, refuses. The builder requires the
+  user who is not banned or erased, and an intent id stamped on the plan, which it sends on.
+  It does not read the signup intent row: retention deletes fulfilled rows. The builder
+  requires the
   guest customer for exactly that intent, the managed plan live, on that customer, stamped
   for the same intent with no user id and in `active`, `past_due` or `trialing`, and every
   other plan on the customer to be that guest's canceled or expired attempt. It writes no

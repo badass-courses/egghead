@@ -11,13 +11,10 @@ export type GuestPortalInput = {
   userId: string;
   customerId: string;
   subscriptionId: string;
-  /** The plan's own Stripe metadata. Its intent stamp only picks among this
-   * user's intent rows; it can never bring in someone else's. */
+  /** The plan's own Stripe metadata, which carries the signup intent stamp. */
   planMetadata: Record<string, string>;
   flow?: PortalFlow;
 };
-
-const intentRows = z.tuple([z.array(z.object({ intentId: z.uuid() })), z.unknown()]);
 
 /** A plan a signed-out checkout made: stamped with the signup intent, never a
  * user. Only chooses the path; the builder checks the Stripe facts. */
@@ -29,12 +26,16 @@ export function isGuestPlan(metadata: Record<string, string> | null | undefined)
  * The portal for someone who bought while signed out. Their Stripe customer and
  * plan carry the signup intent, not a user id, and nothing re-tags them, so the
  * regular portal refuses them. Web proves the owner from its own records: the
- * renewal resolver names this user as the plan's one native owner (subscription
- * row, merchant customer row and customer), the user is active and not erased,
- * and the plan's intent stamp names a signup intent row bound to this same user.
- * The stamp only picks among this user's rows, so a buyer with two intent rows
- * (two emails, or an email change) opens each plan with its own intent. The
- * builder then checks that Stripe's customer and plan carry that same intent.
+ * renewal resolver names this user as the plan's one native owner: our
+ * subscription row's owner, our merchant customer row's user and that row's
+ * Stripe customer id all agree. The user must be active and not erased.
+ *
+ * The signup intent row is not part of the proof: native-signup-retention
+ * deletes fulfilled rows a week after they expire, so a lookup would lock a
+ * guest out of billing for good. The intent id comes from the plan's own
+ * stamp, and the builder proves the customer and every plan on it carry that
+ * one intent. The plan is already bound to this user by our own rows, so its
+ * stamp can't bring in someone else's customer.
  */
 export async function guestOwnerPortal(
   input: GuestPortalInput,
@@ -50,20 +51,12 @@ export async function guestOwnerPortal(
     return null;
   const stamp = z.uuid().safeParse(input.planMetadata["signup_intent_id"]);
   if (!stamp.success) return null;
-  const intents = intentRows.parse(
-    await db.execute(
-      "SELECT intentId FROM egghead_NativeSignupIntent WHERE intentId = ? AND userId = ?",
-      [stamp.data, input.userId],
-    ),
-  )[0];
-  const intent = intents.length === 1 ? intents[0] : undefined;
-  if (!intent) return null;
   return open({
     action: "guest-portal",
     userId: input.userId,
     customerId: input.customerId,
     subscriptionId: input.subscriptionId,
-    signupIntentId: intent.intentId,
+    signupIntentId: stamp.data,
     ...(input.flow ? { flow: input.flow } : {}),
   });
 }
