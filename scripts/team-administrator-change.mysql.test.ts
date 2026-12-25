@@ -80,7 +80,7 @@ beforeAll(async () => {
 });
 
 /** Everything the script prints, and every refusal it throws, is checked. */
-const PERSONAL = /@|Synthetic|cus_|sub_|person-\d/;
+const PERSONAL = /@|Synthetic|cus_|sub_|pm_|person-\d/;
 const printed: string[] = [];
 for (const method of ["log", "info", "warn", "error", "debug"] as const)
   console[method] = (...values: unknown[]) => {
@@ -95,6 +95,8 @@ type FakeCustomer = {
   email: string | null;
   metadata: Record<string, string>;
   livemode: boolean;
+  invoice_settings?: { default_payment_method: string | { id: string } | null };
+  default_source?: string | null;
 };
 type FakePlan = {
   id: string;
@@ -104,6 +106,8 @@ type FakePlan = {
   metadata: Record<string, string>;
   livemode: boolean;
   cancel_at_period_end: boolean;
+  default_payment_method?: string | null;
+  default_source?: string | null;
 };
 /** `before`: nothing is written. `lost`: written, but the reply never comes.
  * `ignored`: Stripe says yes and keeps the old value. */
@@ -119,11 +123,15 @@ const page = <T>(data: T[]) => ({ data: structuredClone(data), has_more: false }
 function fakeStripe() {
   const customers = new Map<string, FakeCustomer>();
   const plans = new Map<string, FakePlan>();
-  const state: { customer: Failure; plan: Failure; writes: string[] } = {
-    customer: null,
-    plan: null,
-    writes: [],
-  };
+  /** Payment methods by customer, and invoices with the plan each is for. */
+  const cards = new Map<string, string[]>();
+  const invoices: { id: string; customer: string; subscription: string | null }[] = [];
+  const state: {
+    customer: Failure;
+    plan: Failure;
+    unread: "customer" | "invoices" | null;
+    writes: string[];
+  } = { customer: null, plan: null, unread: null, writes: [] };
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
@@ -145,9 +153,18 @@ function fakeStripe() {
   };
   Object.assign(stripe.customers, {
     retrieve: async (id: string) => {
+      if (state.unread === "customer") throw outage();
       const found = customers.get(id);
-      return found ? structuredClone(found) : { id, deleted: true };
+      return found
+        ? {
+            invoice_settings: { default_payment_method: null },
+            default_source: null,
+            ...structuredClone(found),
+          }
+        : { id, deleted: true };
     },
+    listPaymentMethods: async (id: string) =>
+      page((cards.get(id) ?? []).map((card) => ({ id: card }))),
     list: async ({ email }: { email: string }) =>
       page([...customers.values()].filter((row) => row.email === email)),
     search: async ({ query }: { query: string }) => {
@@ -169,11 +186,25 @@ function fakeStripe() {
       return page(
         [...plans.values()]
           .filter((row) => row.customer === customer)
-          .map((row) => Object.assign(structuredClone(row), { items })),
+          .map((row) =>
+            Object.assign(
+              { default_payment_method: null, default_source: null },
+              structuredClone(row),
+              { items },
+            ),
+          ),
       );
     },
     update: async (id: string, input: { metadata: Record<string, string> }) =>
       write(state.plan, plans.get(id), input),
+  });
+  Object.assign(stripe.invoices, {
+    list: ({ customer }: { customer: string }) => ({
+      autoPagingToArray: async ({ limit }: { limit: number }) => {
+        if (state.unread === "invoices") throw outage();
+        return structuredClone(invoices.filter((row) => row.customer === customer).slice(0, limit));
+      },
+    }),
   });
   Object.assign(stripe.billingPortal.configurations, {
     retrieve: async (id: string) => ({
@@ -205,7 +236,7 @@ function fakeStripe() {
       url: "https://billing.stripe.com/p/session/fixture",
     }),
   });
-  return { stripe, customers, plans, state };
+  return { stripe, customers, plans, cards, invoices, state };
 }
 type Fake = ReturnType<typeof fakeStripe>;
 
@@ -299,6 +330,8 @@ async function teamOf(
     livemode: true,
     cancel_at_period_end: false,
   });
+  fake.cards.set(customerId, [`pm_${n}`]);
+  fake.invoices.push({ id: `in_${n}`, customer: customerId, subscription: stripeId });
   await db.query("INSERT INTO egghead_Organization (id, name) VALUES (?, ?)", [
     organizationId,
     `egghead-personal:${old.userId}`,
@@ -469,7 +502,12 @@ const connectTo =
   async (): Promise<ChangeDeps> => {
     const connection = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
     const query = connection.query.bind(connection);
+    const execute = connection.execute.bind(connection);
     Object.assign(connection, {
+      execute: async (sql: string, values: string[]) => {
+        await hook(sql);
+        return execute(sql, values);
+      },
       query: async (sql: string, values?: unknown[]) => {
         return (await hook(sql)) === "skip" ? [[]] : query(sql, values);
       },
@@ -585,6 +623,7 @@ for (const origin of ["signed", "guest", "moved"] as const)
     assert.deepEqual(customer, {
       id: team.customerId,
       email: { before: old.email, after: next.email },
+      emailIsTheirs: true,
       userId: { before: id[0], after: id[1] },
     });
     assert.deepEqual(subscription, {
@@ -612,6 +651,11 @@ for (const origin of ["signed", "guest", "moved"] as const)
     assert.equal(recipient.email, next.email);
     const { url } = z.object({ url: z.string() }).parse(await billingPage(fake, team, next.userId));
     assert.ok(url.startsWith("https://billing.stripe.com/"));
+
+    // A new dry run says there is nothing left to hand over.
+    const again = await change(fake, team);
+    assert.deepEqual([again.dry.refusals, again.dry["alreadyMoved"]], [[], true]);
+    assert.equal(run.dry["alreadyMoved"], false);
 
     // Running it again changes nothing.
     const writes = fake.state.writes.length;
@@ -1158,6 +1202,26 @@ void test("Stripe has to be clear about the customer and the plan", async () => 
   // where billing checks the id on every plan.
   assert.deepEqual(await spoil("signed", another("incomplete_expired")), other);
   assert.deepEqual(await spoil("guest", another("incomplete_expired")), []);
+  // So would the invoice for something else the team bought.
+  const invoice = (subscription: string | null) => (customer: FakeCustomer) =>
+    void fake.invoices.push({ id: `in_more_${++sequence}`, customer: customer.id, subscription });
+  assert.deepEqual(await spoil("signed", invoice(null)), ["OTHER_PURCHASE_ON_CUSTOMER"]);
+  assert.deepEqual(await spoil("moved", invoice("sub_elsewhere")), ["OTHER_PURCHASE_ON_CUSTOMER"]);
+  // One for an attempt that never went through is that attempt's.
+  assert.deepEqual(
+    await spoil("guest", (customer, plan) => {
+      another("incomplete_expired")(customer, plan);
+      invoice(`${plan.id}b`)(customer);
+    }),
+    [],
+  );
+  // More than anybody reads.
+  assert.deepEqual(
+    await spoil("signed", (customer, plan) =>
+      Array.from({ length: 1000 }, () => invoice(plan.id)(customer)),
+    ),
+    ["STRIPE_READ_INCOMPLETE"],
+  );
 });
 
 void test("a billing address of the team's own stays", async () => {
@@ -1270,6 +1334,168 @@ void test("an unfinished change writes nothing more once the team or the person 
   customer.email = "accounts@example.invalid";
   await refuses(second.apply(), "CHANGED_SINCE", "CHANGE_PENDING");
   assert.equal(customer.email, "accounts@example.invalid");
+});
+
+/** Finish or undo, with something new in Stripe since the team moved. */
+async function interrupted(undo: boolean) {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  let run = await change(fake, team);
+  if (undo) {
+    await run.apply();
+    run = await change(fake, team, { undo: run.receipt });
+  }
+  fake.state.customer = "before";
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+  fake.state.customer = null;
+  const customer = fake.customers.get(team.customerId);
+  assert.ok(customer);
+  const [from, to] = undo ? [team.next, team.old] : [team.old, team.next];
+  assert.deepEqual(await administrators(team), everywhere(team, to));
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, from));
+  return { fake, team, run, customer, from, to };
+}
+
+for (const undo of [false, true])
+  void test(`${undo ? "an undo" : "a change"} that stopped writes nothing once Stripe has something new`, async () => {
+    const cases: [
+      (at: Awaited<ReturnType<typeof interrupted>>) => Promise<() => unknown> | (() => unknown),
+      AdministratorRefusal,
+    ][] = [
+      [
+        ({ fake, team }) => {
+          const plan = fake.plans.get(team.stripeId);
+          assert.ok(plan);
+          fake.plans.set("sub_second", { ...plan, id: "sub_second" });
+          return () => fake.plans.delete("sub_second");
+        },
+        "OTHER_PLAN_ON_CUSTOMER",
+      ],
+      [
+        ({ fake, team }) => {
+          fake.invoices.push({ id: "in_extra", customer: team.customerId, subscription: null });
+          return () => fake.invoices.pop();
+        },
+        "OTHER_PURCHASE_ON_CUSTOMER",
+      ],
+      [
+        async ({ fake, to }) => {
+          const own = await ownCustomer(fake, to, "active", false);
+          return () => fake.customers.delete(own);
+        },
+        "NEW_ADMINISTRATOR_HAS_A_PLAN",
+      ],
+    ];
+    await mapInOrder(cases, async ([spoil, code]) => {
+      const at = await interrupted(undo);
+      const { length } = at.fake.state.writes;
+      const putBack = await spoil(at);
+      await refuses(at.run.apply(), code, "CHANGE_PENDING");
+      assert.equal(at.fake.state.writes.length, length);
+      assert.deepEqual(inStripe(at.fake, at.team), stripeNames(at.team, at.from));
+      // Once a person has sorted it out, the same command finishes.
+      putBack();
+      assert.equal((await at.run.apply()).state, undo ? "undone" : "done");
+      assert.deepEqual(inStripe(at.fake, at.team), stripeNames(at.team, at.to));
+      // Finished is finished, whatever comes up in Stripe later.
+      await spoil(at);
+      assert.deepEqual((await at.run.apply()).stripeChanged, []);
+    });
+  });
+
+void test("an address the person has left since the plan is written nowhere", async () => {
+  await mapInOrder([false, true], async (undo) => {
+    const { fake, team, run, from, to } = await interrupted(undo);
+    const now = `new-${to.email}`;
+    await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [now, to.userId]);
+    await refuses(run.apply(), "CHANGED_SINCE", "CHANGE_PENDING");
+    assert.deepEqual(inStripe(fake, team), stripeNames(team, from));
+    if (undo) return;
+    // Only an undo gets out of it.
+    await (await change(fake, team, { undo: run.receipt })).apply();
+    assert.deepEqual(inStripe(fake, team), stripeNames(team, team.old));
+  });
+  // The same address in capitals is the same address.
+  const { run, to } = await interrupted(false);
+  await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    to.email.toUpperCase(),
+    to.userId,
+  ]);
+  assert.equal((await run.apply()).state, "done");
+  // An address of the team's own isn't anybody's to leave.
+  const fake = fakeStripe();
+  const shared = await teamOf(fake, "signed");
+  const customer = fake.customers.get(shared.customerId);
+  assert.ok(customer);
+  customer.email = "accounts@example.invalid";
+  const kept = await change(fake, shared);
+  fake.state.customer = "before";
+  await refuses(kept.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+  fake.state.customer = null;
+  await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    `new-${shared.next.email}`,
+    shared.next.userId,
+  ]);
+  assert.equal((await kept.apply()).state, "done");
+  assert.equal(customer.email, "accounts@example.invalid");
+});
+
+void test("after the team has moved, every failure says the change is unfinished", async () => {
+  const fake = fakeStripe();
+  // The first read of the second try.
+  await mapInOrder(["customer", "invoices"] as const, async (unread) => {
+    const { team, run, fake: own } = await interrupted(false);
+    own.state.unread = unread;
+    await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+    own.state.unread = null;
+    assert.equal((await run.apply()).state, "done");
+    assert.deepEqual(inStripe(own, team), stripeNames(team, team.next));
+  });
+  // The database, while it proves who gets the notices.
+  const team = await teamOf(fake, "signed");
+  const run = await change(fake, team);
+  await refuses(
+    run.apply(
+      connectTo(fake, (sql) =>
+        sql.includes("GrantSubscriptionMap") ? Promise.reject(outage()) : undefined,
+      ),
+    ),
+    "STRIPE_FAILED",
+    "CHANGE_PENDING",
+  );
+  assert.equal((await run.apply()).state, "done");
+});
+
+void test("a commit nobody confirmed is named, and the same command finds out", async () => {
+  const fake = fakeStripe();
+  await mapInOrder([true, false], async (committed) => {
+    const team = await teamOf(fake, "signed");
+    const run = await change(fake, team);
+    await refuses(
+      run.apply(async () => {
+        const deps = await connectTo(fake)();
+        const commit = deps.db.commit.bind(deps.db);
+        Object.assign(deps.db, {
+          commit: async () => {
+            if (committed) await commit();
+            deps.db.destroy();
+            throw outage();
+          },
+          end: async () => undefined,
+        });
+        return deps;
+      }),
+      "COMMIT_UNKNOWN",
+    );
+    assert.deepEqual(
+      await administrators(team),
+      everywhere(team, committed ? team.next : team.old),
+    );
+    assert.deepEqual(inStripe(fake, team), stripeNames(team, team.old));
+    const finished = await run.apply();
+    assert.deepEqual([finished.state, finished["resumed"]], ["done", committed]);
+    assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
+  });
 });
 
 void test("only the approved plan runs, for a day, on the database it was made for", async () => {
@@ -1424,6 +1650,112 @@ void test("an undo refuses once somebody has changed the team, the address or th
   assert.deepEqual(await undone((team) => ownCustomer(fake, team.old, "active")), [
     "NEW_ADMINISTRATOR_HAS_A_PLAN",
   ]);
+});
+
+void test("an undo never hands over a card that was added since", async () => {
+  const added: ((fake: Fake, customer: FakeCustomer, plan: FakePlan) => void)[] = [
+    (fake, customer) => void fake.cards.get(customer.id)?.push("pm_theirs"),
+    (_, customer) => (customer.invoice_settings = { default_payment_method: "pm_theirs" }),
+    (_, customer) => (customer.invoice_settings = { default_payment_method: { id: "pm_theirs" } }),
+    (_, customer) => (customer.default_source = "card_theirs"),
+    (_, __, plan) => (plan.default_payment_method = "pm_theirs"),
+    (_, __, plan) => (plan.default_source = "card_theirs"),
+  ];
+  await mapInOrder(added, async (add) => {
+    const fake = fakeStripe();
+    const team = await teamOf(fake, "signed");
+    const run = await change(fake, team);
+    await run.apply();
+    const undo = await change(fake, team, { undo: run.receipt });
+    const customer = fake.customers.get(team.customerId);
+    const plan = fake.plans.get(team.stripeId);
+    assert.ok(customer && plan);
+    const before = structuredClone({ customer, plan });
+    add(fake, customer, plan);
+    assert.deepEqual((await change(fake, team, { undo: run.receipt })).dry.refusals, [
+      "CARD_ADDED_SINCE",
+    ]);
+    // Also when it was added after the undo's dry run.
+    await refuses(undo.apply(), "CARD_ADDED_SINCE");
+    assert.deepEqual(await administrators(team), everywhere(team, team.next));
+    // Once it is off the customer, the undo runs. A card that went is no reason.
+    fake.cards.set(customer.id, []);
+    Object.assign(customer, {
+      invoice_settings: { default_payment_method: null },
+      default_source: null,
+    });
+    Object.assign(plan, { default_payment_method: null, default_source: null });
+    assert.deepEqual(inStripe(fake, team), {
+      email: before.customer.email,
+      customer: before.customer.metadata["userId"],
+      plan: before.plan.metadata["userId"],
+    });
+    assert.equal((await (await change(fake, team, { undo: run.receipt })).apply()).state, "undone");
+  });
+  // Added while an undo was stopped partway: the address stays the new one's.
+  const { fake, team, run } = await interrupted(true);
+  fake.cards.get(team.customerId)?.push("pm_theirs");
+  await refuses(run.apply(), "CARD_ADDED_SINCE", "CHANGE_PENDING");
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
+});
+
+void test("an undo gives a person the address they have today, and a team its own back", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  const run = await change(fake, team);
+  await run.apply();
+  const today = `today-${team.old.email}`;
+  await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [today, team.old.userId]);
+  const undo = await change(fake, team, { undo: run.receipt });
+  assert.deepEqual(undo.dry.refusals, []);
+  await undo.apply();
+  assert.deepEqual(inStripe(fake, team), { ...stripeNames(team, team.old), email: today });
+
+  const shared = await teamOf(fake, "signed");
+  const customer = fake.customers.get(shared.customerId);
+  assert.ok(customer);
+  customer.email = "accounts@example.invalid";
+  const kept = await change(fake, shared);
+  await kept.apply();
+  await (await change(fake, shared, { undo: kept.receipt })).apply();
+  assert.deepEqual(inStripe(fake, shared), {
+    ...stripeNames(shared, shared.old),
+    email: "accounts@example.invalid",
+  });
+});
+
+void test("a change that was undone never runs again with the same receipt", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  const run = await change(fake, team);
+  await run.apply();
+  const undo = await change(fake, team, { undo: run.receipt });
+  // A dry run of the undo leaves the change as it was.
+  assert.equal((await run.apply()).state, "done");
+  await undo.apply();
+  assert.equal((await stat(`${run.receipt}.undone`)).mode & 0o077, 0);
+  await refuses(run.apply(), "ALREADY_UNDONE");
+  assert.deepEqual(await administrators(team), everywhere(team, team.old));
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.old));
+  // The undo itself can still be repeated, and a new change can be made.
+  assert.deepEqual((await undo.apply()).stripeChanged, []);
+  assert.equal((await (await change(fake, team)).apply()).state, "done");
+
+  // The mark is there before the undo's first write.
+  const second = await teamOf(fake, "signed");
+  const forward = await change(fake, second);
+  await forward.apply();
+  const stopped = await change(fake, second, { undo: forward.receipt });
+  await assert.rejects(
+    stopped.apply(
+      connectTo(fake, (sql) =>
+        sql.startsWith("UPDATE egghead_Subscription") ? Promise.reject(outage()) : undefined,
+      ),
+    ),
+    /synthetic/,
+  );
+  await refuses(forward.apply(), "ALREADY_UNDONE");
+  assert.equal((await stopped.apply()).state, "undone");
 });
 
 void test("the command prints codes only", async () => {

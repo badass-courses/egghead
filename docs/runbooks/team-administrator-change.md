@@ -43,7 +43,7 @@ and check the plan and the card in Stripe two hours after it.
 
 - A short-lived database login that can read and write, never the app's own.
 - A Stripe key for the same mode as the database. It needs to read and write
-  customers and subscriptions.
+  customers and subscriptions, and to read payment methods and invoices.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
@@ -87,13 +87,15 @@ and check the plan and the card in Stripe two hours after it.
    ```
 
 3. `refusals` must be empty. If it isn't, there is no plan. See
-   [the table](#refusals).
+   [the table](#refusals). `"alreadyMoved":true` means the new person runs the team
+   already. If an earlier change stopped, finish that one instead of starting another.
 
 4. **Open `plan.json` and read it.** Nothing else catches the wrong team or person.
    - `customer.email` has the address before and after. Compare both, character by
      character, with what Support verified. If they are the same, the team has a
      billing address of its own, or the old administrator's address in Stripe is out
      of date. Ask Support which, before you go on.
+   - `customer.emailIsTheirs` says whether that address is the old administrator's own.
    - `customer.id` must be the team's customer in Stripe.
    - `oldKeepsSeat` says whether the old administrator has a seat now.
 
@@ -121,22 +123,42 @@ finished. Run it again soon. Until it says `done`, the new administrator may not
 able to open the billing page, and neither can the old one. A renewal, a failed
 payment or a cancellation in between is safe.
 
-If it comes with one of these codes, running it again won't help:
+`COMMIT_UNKNOWN` means the database didn't say whether it saved the change. Run the
+same command again to find out.
 
-- `CHANGED_SINCE`: somebody changed the address or the id in Stripe. Don't overwrite
-  it. A person has to look.
+If `CHANGE_PENDING` comes with one of these codes, running it again won't help yet:
+
+- `CHANGED_SINCE`: somebody changed the address or the id in Stripe, or the new
+  administrator has a new address on their account. Don't overwrite it. If only their
+  account's address changed, undo the change and make a new one. Otherwise a person
+  has to look.
+- `OTHER_PLAN_ON_CUSTOMER` or `OTHER_PURCHASE_ON_CUSTOMER`: something else was bought
+  on the team's customer since. A person has to separate the two in Stripe first.
+- `NEW_ADMINISTRATOR_HAS_A_PLAN`: they bought a plan of their own since. End that one
+  first, or undo the change.
+- `CARD_ADDED_SINCE`, on an undo: see [Undo](#undo).
 - `NEW_ADMINISTRATOR_UNAVAILABLE`: the new administrator was banned, or their erasure
   has begun. Undo the change.
 
 ## Undo
 
-It gives the team back to the old administrator, with the address and the id Stripe
-had before. It also works on a change that stopped partway. First make sure no run of
-the change is still going, on any machine.
+It gives the team back to the old administrator, with the id Stripe had before. If the
+address was their own, Stripe gets the one their account has today. An address of the
+team's own comes back as it was. It also works on a change that stopped partway. First
+make sure no run of the change is still going, on any machine.
 
 It refuses once somebody has changed the administrator, the address or the id since,
 if the old administrator has lost the seat they had, or if they now pay for a plan of
 their own.
+
+**It also refuses if a card was added since the change (`CARD_ADDED_SINCE`).** The old
+administrator would get somebody else's card. Ask the new administrator, then remove
+that card in Stripe. Until the old administrator adds a card, a renewal can fail. Tell
+the new administrator that invoices from their time stay on the team's customer, where
+the old one can open them.
+
+Starting an undo leaves `receipt.json.undone` beside the receipt. From then on the
+change itself refuses with `ALREADY_UNDONE`, and only the undo can be finished.
 
 Make a new private folder, keep the old one, and do a dry run:
 
@@ -189,6 +211,10 @@ never single files, and cross them off the list.
 | `NOT_A_RUNNING_TEAM`                                                   | The plan has ended, is paused or isn't a team. There is nothing to hand over. They can buy a new one.                                                                                         |
 | `RAILS_OWNS_BILLING`                                                   | The old site still bills this team. This script can't change it.                                                                                                                              |
 | `OTHER_PLAN_ON_CUSTOMER`                                               | The team's Stripe customer has another plan, maybe an ended one. The new administrator would see its invoices. A person has to look.                                                          |
+| `OTHER_PURCHASE_ON_CUSTOMER`                                           | The team's Stripe customer has an invoice that isn't for a plan. The new administrator would see it. A person has to look.                                                                    |
+| `CARD_ADDED_SINCE`                                                     | A card was added since the change. See [Undo](#undo).                                                                                                                                         |
+| `ALREADY_UNDONE`                                                       | An undo of this change was started. Finish that one, or make a new change in a new folder.                                                                                                    |
+| `COMMIT_UNKNOWN`                                                       | The database didn't confirm. Run the same command again.                                                                                                                                      |
 | `TEAM_RECORDS_DISAGREE`, `STRIPE_CUSTOMER_UNCLEAR`                     | Our records or Stripe don't agree on whose team this is. A person has to look.                                                                                                                |
 | `STRIPE_READ_INCOMPLETE`                                               | Stripe didn't return everything. Try again. If it repeats, a person has to look.                                                                                                              |
 | `STRIPE_FAILED`, `CHANGE_PENDING`                                      | Follow ["If it stops partway"](#if-it-stops-partway).                                                                                                                                         |
