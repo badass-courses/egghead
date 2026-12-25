@@ -319,6 +319,17 @@ void test("a new deletion that starts before both workers of the last one are do
   ]);
   assert.equal(hidden.record, undefined);
   assert.equal(hidden.held.ambiguousStarts, 1);
+  // Nor does the end of a deletion that started before the log begins.
+  const older = await dated([
+    completed(day("09:00:00.000")),
+    ...first,
+    started(day("10:00:03.000"), scrambled),
+    completed(day("10:00:04.000")),
+    started(day("10:05:00.000"), own),
+    completed(day("10:05:01.000")),
+  ]);
+  assert.equal(older.record, undefined);
+  assert.equal(older.held.ambiguousStarts, 1);
 });
 void test("an account deleted twice without an address says when the first one ended", async () => {
   const { authority } = await dated([
