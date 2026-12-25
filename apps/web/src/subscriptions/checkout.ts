@@ -28,6 +28,7 @@ import {
 } from "./checkout-reservation";
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import { ensurePersonalOrganization } from "./personal-organization";
+import { buyerHasHeldPayment } from "../signup/native-signup-runtime";
 import {
   checkoutSupportReference,
   reportSubscriptionReceipt,
@@ -330,6 +331,11 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
     if (!account?.verified || !account.imported || account.email !== user.email)
       return { status: "refused", reason: "contact-support" } as const;
   }
+  // They've paid already, and access is still on its way. Support finishes it.
+  // Read before access: a delivery gives access and closes the order in one
+  // step, so one that lands between the reads is seen by whichever comes next.
+  if (await buyerHasHeldPayment(user.email))
+    return { status: "refused", reason: "contact-support" } as const;
   const currentSubscription = await getCurrentSubscriptionForUser(user.id);
   if (currentSubscription) {
     return { status: "refused", reason: "existing" } as const;
