@@ -28,6 +28,7 @@ import {
 } from "./checkout-reservation";
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import { ensurePersonalOrganization } from "./personal-organization";
+import { buyerHasHeldPayment } from "../signup/native-signup-runtime";
 import {
   checkoutSupportReference,
   reportSubscriptionReceipt,
@@ -336,6 +337,9 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
   }
   if (await hasLibraryAccess(user.id))
     return { status: "refused", reason: "already-covered" } as const;
+  // They've paid already, and access is still on its way. Support finishes it.
+  if (await buyerHasHeldPayment(user.email))
+    return { status: "refused", reason: "contact-support" } as const;
 
   return null;
 }

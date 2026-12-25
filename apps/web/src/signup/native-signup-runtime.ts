@@ -1,8 +1,9 @@
-import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { isMissingTableError } from "../db/missing-table";
-import { isHeldPayment } from "../db/native-signup-intents";
+import { isHeldPayment, isOpenPayment } from "../db/native-signup-intents";
+import { getMembershipServices } from "../subscriptions/catalog";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
@@ -36,28 +37,62 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
   throw new Error("Native signup readiness check failed");
 }
 
-const intentStates = z.array(z.object({ state: z.string() }));
+const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string().nullable() }));
 
-/** This identity has paid, and Support or a retry still has to finish it.
- * A failed read throws: never read as "hasn't paid".
+/** This identity has paid, and access, Support or a retry still has to finish
+ * it. An order whose checkout was opened may have been paid since, so Stripe is
+ * asked about that one. A failed read throws: never read as "hasn't paid".
  */
 export async function hasHeldPayment(
   client: SqlQueryClient,
   identityHmac: string,
+  sessionComplete: (sessionId: string) => Promise<boolean> = membershipSessionComplete,
 ): Promise<boolean> {
   const read = await client
-    .query("SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1", [
-      identityHmac,
-    ])
+    .query(
+      "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+      [identityHmac],
+    )
     .then(
       ([rows]) => ({ rows }),
       (error: unknown) => ({ error }),
     );
-  if ("rows" in read) return intentStates.parse(read.rows).some((row) => isHeldPayment(row.state));
+  if ("rows" in read) {
+    const [row] = intentPayments.parse(read.rows);
+    if (!row) return false;
+    if (isHeldPayment(row.state)) return true;
+    return isOpenPayment(row.state) && row.sessionId !== null
+      ? sessionComplete(row.sessionId)
+      : false;
+  }
   // No table yet, so nobody has paid here.
   if (isMissingTableError(read.error)) return false;
   // Value-free: a driver error can carry the identity.
   throw new Error("Native signup payment check failed");
+}
+
+/** Stripe's answer about one recorded checkout. Only an open or expired one is
+ * unfinished; anything we can't read, or that isn't ours, throws.
+ */
+async function membershipSessionComplete(sessionId: string): Promise<boolean> {
+  const services = getMembershipServices();
+  const session = await services?.payments.stripe.checkout.sessions
+    .retrieve(sessionId)
+    .catch(() => null);
+  if (session?.id === sessionId && session.livemode === services?.configuration.live) {
+    if (session.status === "complete") return true;
+    if (session.status === "open" || session.status === "expired") return false;
+  }
+  // Value-free: a Stripe error can carry the session.
+  throw new Error("Native signup payment check failed");
+}
+
+/** hasHeldPayment for the address a signed-in buyer is checking out with. */
+export async function buyerHasHeldPayment(email: string): Promise<boolean> {
+  return hasHeldPayment(
+    getMembershipSqlClient(),
+    await signupIdentityHmac(normalizeSuppressionEmail(email)),
+  );
 }
 
 /** The erasure suppression HMAC: the intent's identity and lock key. */

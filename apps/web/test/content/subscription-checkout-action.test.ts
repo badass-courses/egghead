@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const fixture = vi.hoisted(() => {
   let fields: Record<string, unknown> = {};
@@ -15,6 +17,9 @@ const fixture = vi.hoisted(() => {
   const current = vi.fn(async () => null);
   const imported = vi.fn(async () => false);
   const suppressed = vi.fn(async () => false);
+  const readSession = vi.fn();
+  // The buyer's row in the signup intent table, for the held-payment check.
+  const intent = vi.fn<(sql: string, values: unknown[]) => Promise<unknown[]>>(async () => []);
   const services = vi.fn(() => ({
     configuration: { live: false, localPreview: false },
     adapter: { createMerchantCustomer: vi.fn() },
@@ -22,7 +27,7 @@ const fixture = vi.hoisted(() => {
       stripe: {
         customers: {},
         products: { retrieve: readProduct },
-        checkout: { sessions: { create: createSession } },
+        checkout: { sessions: { create: createSession, retrieve: readSession } },
       },
     },
     db: { query: { merchantAccount: { findFirst: async () => ({ id: "merchant", status: 1 }) } } },
@@ -42,6 +47,8 @@ const fixture = vi.hoisted(() => {
   const activeProduct = vi.fn(async () => ({ prices: [{ id: "monthly" }, { id: "annual" }] }));
   return {
     createSession,
+    readSession,
+    intent,
     readProduct,
     resolvePrice,
     current,
@@ -57,6 +64,9 @@ const fixture = vi.hoisted(() => {
 });
 vi.mock("../../src/subscriptions/database", () => ({
   getMembershipDatabase: () => ({ transaction: fixture.transaction }),
+  getMembershipSqlClient: () => ({
+    query: async (sql: string, values: unknown[]) => [await fixture.intent(sql, values), []],
+  }),
 }));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: () => ({ transaction: fixture.transaction }),
@@ -171,6 +181,74 @@ it("holds a suppressed identity for support before any checkout writes", async (
   expect(fixture.services).not.toHaveBeenCalled();
   expect(fixture.transaction).not.toHaveBeenCalled();
   expect(fixture.createSession).not.toHaveBeenCalled();
+});
+const intentKey = () => suppressionHmac("buyer@example.test", "synthetic-key");
+const nothingSold = () => {
+  expect(fixture.transaction).not.toHaveBeenCalled();
+  expect(fixture.createSession).not.toHaveBeenCalled();
+};
+it.each(["parked", "paid_pending", "pay_parked"])(
+  "sends a buyer whose earlier order is %s to Support instead of selling again",
+  async (state) => {
+    fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+    const user = { ...input.user, email: "Buyer@Example.test" };
+    expect(await createMembershipCheckout({ ...input, user })).toEqual({
+      status: "refused",
+      reason: "contact-support",
+    });
+    // The record is found by the member's own address, however it's typed.
+    expect(fixture.intent.mock.calls).toEqual([
+      [
+        "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+        [await intentKey()],
+      ],
+    ]);
+    expect(fixture.readSession).not.toHaveBeenCalled();
+    nothingSold();
+  },
+);
+it.each(["session_open", "pay_open"])(
+  "asks Stripe about an earlier %s order before selling",
+  async (state) => {
+    const earlier = { id: "cs_earlier", livemode: false };
+    const read = (session: object) => {
+      fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+      fixture.readSession.mockResolvedValueOnce(session);
+      return createMembershipCheckout(input);
+    };
+    expect(await read({ ...earlier, status: "complete" })).toEqual({
+      status: "refused",
+      reason: "contact-support",
+    });
+    expect(fixture.readSession).toHaveBeenCalledExactlyOnceWith("cs_earlier");
+    nothingSold();
+    // Anything we can't trust or read is not "hasn't paid".
+    await mapInOrder(
+      [
+        { ...earlier, status: "open", id: "cs_other" },
+        { ...earlier, status: "open", livemode: true },
+        { ...earlier, status: null },
+      ],
+      (session) => expect(read(session)).rejects.toThrow("Native signup payment check failed"),
+    );
+    fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+    fixture.readSession.mockRejectedValueOnce(new Error("No such session: cs_earlier"));
+    await expect(createMembershipCheckout(input)).rejects.toThrow(
+      new Error("Native signup payment check failed"),
+    );
+    nothingSold();
+    // Never paid: they can buy.
+    await mapInOrder(["open", "expired"], async (status) =>
+      expect(await read({ ...earlier, status })).toMatchObject({ status: "ready" }),
+    );
+  },
+);
+it("sells nothing while the earlier order can't be read", async () => {
+  fixture.intent.mockRejectedValueOnce(new Error("lost connection"));
+  await expect(createMembershipCheckout(input)).rejects.toThrow(
+    new Error("Native signup payment check failed"),
+  );
+  nothingSold();
 });
 it("the synthetic catalogue object needs items, not a customer field", () => {
   expect(

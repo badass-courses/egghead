@@ -24,6 +24,19 @@ const namedBuyer = z.union([
   z.object({ userId: z.string().min(1) }).transform((m) => ({ userId: m.userId })),
 ]);
 
+/** The one alert for a held team order the record step didn't mark. */
+export function reportTeamHoldUnrecorded(
+  sessionId: string,
+  reason: string,
+  detail: Record<string, string | null> = {},
+) {
+  reportSubscriptionAlert("team-hold-unrecorded", {
+    reference: checkoutSupportReference(sessionId),
+    reason,
+    ...detail,
+  });
+}
+
 /** The buyer's lock key. Stripe metadata only finds the record; the record
  * itself must then name this session (holdPaidTeamOrder).
  * Both lookups match approved membership-writer statements word for word
@@ -67,16 +80,10 @@ export async function recordHeldTeamOrder(
     readonly now: () => Date;
   },
 ): Promise<TeamOrderHold | "unpaid" | "failed"> {
-  const unrecorded = (reason: string, detail: Record<string, string | null> = {}) =>
-    reportSubscriptionAlert("team-hold-unrecorded", {
-      reference: checkoutSupportReference(sessionId),
-      reason,
-      ...detail,
-    });
   try {
     const session = paidSession.safeParse(await deps.readSession(sessionId));
     if (!session.success || session.data.id !== sessionId) {
-      unrecorded("unpaid");
+      reportTeamHoldUnrecorded(sessionId, "unpaid");
       return "unpaid";
     }
     const db = deps.db();
@@ -85,11 +92,11 @@ export async function recordHeldTeamOrder(
     const outcome = identityHmac
       ? await holdPaidTeamOrder(db, { identityHmac, sessionId, now: deps.now() })
       : "unmatched";
-    if (outcome === "unmatched") unrecorded(outcome);
+    if (outcome === "unmatched") reportTeamHoldUnrecorded(sessionId, outcome);
     return outcome;
   } catch (error) {
     const { name, type, code } = safeErrorSummary(error);
-    unrecorded("failed", { name, type, code });
+    reportTeamHoldUnrecorded(sessionId, "failed", { name, type, code });
     return "failed";
   }
 }
