@@ -49,28 +49,23 @@ export async function prepareStripeReceipt(input: {
   const suppressionKey = input.suppressionKey;
   if (!isUsableSuppressionKey(suppressionKey))
     throw new FixedMessageError("Receipt suppression key missing or invalid");
-  // An erased person gets no mail; a lifted erasure covers only later subscriptions.
-  // The renewal check fails closed on a lookup error. Here that would record a permanent
-  // 'erased' and drop the receipt, so a failed query throws before the claim and retries.
-  let lookupFailed = false;
-  const db: RenewalSql = {
-    async execute(sql, values) {
-      try {
-        return await input.db.execute(sql, values);
-      } catch (error) {
-        lookupFailed = true;
-        throw error;
-      }
-    },
-  };
+  // An erased person gets no mail. A lifted one gets it for a plan started since, or for
+  // the plan of the Rails account the lift names (renewalSuppression).
+  // The renewal check fails closed on a lookup it can't read. Here that would record a
+  // permanent 'erased' and drop the receipt, so it throws before the claim and retries.
+  let unreadable = false;
   const suppressed = renewalSuppression({
-    db,
+    db: input.db,
     key: suppressionKey,
+    ownerRailsUserId: input.recipient.legacyUserId,
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
+    onUnreadable: () => {
+      unreadable = true;
+    },
   });
   const erased = await suppressed(input.recipient.email);
-  if (lookupFailed) throw new FixedMessageError("Receipt suppression lookup unavailable");
+  if (unreadable) throw new FixedMessageError("Receipt suppression lookup unavailable");
   if (erased) return { status: "erased" };
   const apiKey = input.apiKey;
   if (!apiKey) throw new FixedMessageError("Receipt Postmark key missing");
