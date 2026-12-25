@@ -70,6 +70,11 @@ import {
 } from "../apps/web/src/access/rails-access-shadow";
 import type { WriterPlanOptions } from "../apps/web/src/access/writer-plans";
 
+import {
+  keptManagedGrants,
+  openManagedRows,
+  type OpenManagedRow,
+} from "./access-delta-managed-rows";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 
 export const RECEIPT_FORMAT = "egghead-access-delta-receipt/v1";
@@ -183,6 +188,8 @@ export interface DeltaAnalysis {
    * each plan has a `--mapped-plan` ruling.
    */
   readonly paidWithoutAccess: readonly PaidWithoutAccess[];
+  /** Every managed row without an end, and what this plan does with it. None in an identity pass. */
+  readonly openManagedRows: readonly OpenManagedRow[];
   readonly largeRevoke: {
     /** Every op that removes, moves or shortens access, except covered legacy grants. */
     readonly revokes: number;
@@ -194,10 +201,8 @@ export interface DeltaAnalysis {
     readonly seatClearsByUpdate: number;
     /** `entitlement_expire` on a subscription row (formerly exempt from expiry). */
     readonly subscriptionExpires: number;
-    /** Grants whose end date moves earlier, except ended managed grants (their own approval). */
+    /** Grants whose end date moves earlier, except managed grants (their own approval). */
     readonly datesMovedEarlier: number;
-    /** Paying managed teams' open grants getting their first end date. Shown, not in `revokes`. */
-    readonly managedFirstEnds: number;
     readonly threshold: number;
     readonly tripped: boolean;
   };
@@ -583,6 +588,40 @@ export function revokesOnHeldUsers(
   return { heldUsers: held.size, ops, users: users.size, byKind, missingTargets };
 }
 
+/** What a changed row becomes, or null for one that is closed. */
+function changedTo(op: DeltaOp): ManagedOtherRemoval["to"] {
+  if (op.kind === "entitlement_update") {
+    const { userId, organizationId, expiresAt } = op.entitlement;
+    return { userId, organizationId, expiresAt };
+  }
+  if (op.kind === "membership_update") {
+    const { userId, organizationId } = op.membership;
+    return { userId, organizationId, seat: membershipGrants(op.membership) };
+  }
+  return null;
+}
+
+/**
+ * The reviewed removals and what is left of them, in one list. Once part of a
+ * plan is written, a removal can reach fewer people than it did, so the
+ * reviewed entry counts, unless the rest does something the review didn't show.
+ */
+function wholeRemovals(
+  reviewed: readonly ManagedOtherRemoval[],
+  remaining: readonly ManagedOtherRemoval[],
+): ManagedOtherRemoval[] {
+  const byKey = new Map(reviewed.map((removal) => [removal.key, removal]));
+  for (const removal of remaining) {
+    const known = byKey.get(removal.key);
+    const shown =
+      known !== undefined &&
+      JSON.stringify(known.to) === JSON.stringify(removal.to) &&
+      removal.railsUserIds.every((id) => known.railsUserIds.includes(id));
+    if (!shown) byKey.set(removal.key, removal);
+  }
+  return [...byKey.values()].toSorted((a, b) => (a.key < b.key ? -1 : 1));
+}
+
 /**
  * What else this plan takes from people on an ended managed team, apart from
  * the managed row itself. They aren't held, so the normal rules apply to their
@@ -592,14 +631,16 @@ export function revokesOnHeldUsers(
 export function managedOtherRemovals(
   plan: Pick<DeltaPlan, "ops" | "managedEnds" | "endedManagedUserIds">,
   snapshot: CbSnapshot,
-) {
+): ManagedOtherRemoval[] {
   const reached = removalReach(plan, snapshot);
   return plan.ops.flatMap((op) => {
     if (op.kind === "entitlement_revoke" && op.reason) return [];
     const railsUserIds = [...new Set(reached(op))]
       .filter((id) => plan.endedManagedUserIds.has(id))
       .toSorted(byRailsId);
-    return railsUserIds.length === 0 ? [] : [{ key: op.key, kind: op.kind, railsUserIds }];
+    return railsUserIds.length === 0
+      ? []
+      : [{ key: op.key, kind: op.kind, railsUserIds, to: changedTo(op) }];
   });
 }
 
@@ -783,6 +824,9 @@ export function analysisForUsers(
     plan: {
       ...analysis.plan,
       ops: selectUserOps(analysis.plan.ops, analysis.snapshot, onlyUsers),
+      endlessManaged: analysis.plan.endlessManaged.filter((grant) =>
+        onlyUsers.includes(grant.railsUserId),
+      ),
     },
     coveredWithoutAccountGrant: analysis.coveredWithoutAccountGrant.filter((id) => chosen.has(id)),
     paidWithoutAccess: analysis.paidWithoutAccess.filter((entry) =>
@@ -921,22 +965,13 @@ export function analyze(
     op.kind === "entitlement_update" &&
     hasReason(op, ["userId_changed", "entitlementType_changed", "organizationId_changed"]);
   const entitlementMoves = count(isMove);
-  const openManagedRows = new Set(
-    snapshot.entitlements
-      .filter(
-        (row) =>
-          row.sourceType === BACKING_SOURCE_TYPES.managed_subscription && row.expiresAt === null,
-      )
-      .map((row) => row.id),
+  const datesMovedEarlier = count(
+    (op) =>
+      op.kind === "entitlement_update" &&
+      hasReason(op, ["expires_at_earlier"]) &&
+      !hasReason(op, MANAGED_END_REASONS) &&
+      !isMove(op),
   );
-  const isEarlier = (op: DeltaOp) =>
-    op.kind === "entitlement_update" &&
-    hasReason(op, ["expires_at_earlier"]) &&
-    !hasReason(op, [MANAGED_TEAM_NOT_PAID]);
-  const isFirstEnd = (op: DeltaOp) =>
-    op.kind === "entitlement_update" && openManagedRows.has(op.entitlement.id);
-  const managedFirstEnds = count((op) => isEarlier(op) && isFirstEnd(op));
-  const datesMovedEarlier = count((op) => isEarlier(op) && !isFirstEnd(op) && !isMove(op));
   const seatClearsByUpdate = count(
     (op) =>
       op.kind === "membership_update" &&
@@ -970,6 +1005,7 @@ export function analyze(
       pass === "identity"
         ? []
         : coveredWithoutAccountGrant(plan.coveredLegacy, simulated, nowMs, removals),
+    openManagedRows: pass === "identity" ? [] : openManagedRows(railsExport, plan, snapshot),
     paidWithoutAccess:
       pass === "identity"
         ? []
@@ -988,7 +1024,6 @@ export function analyze(
       seatClearsByUpdate,
       subscriptionExpires,
       datesMovedEarlier,
-      managedFirstEnds,
       threshold,
       tripped: revokes > threshold,
     },
@@ -1414,15 +1449,7 @@ export function buildReceipt(
   byClass[MANAGED_TEAM_OTHER_REMOVAL] = 0;
   const remainingRemovals = managedOtherRemovals(plan, analysis.snapshot);
   const otherRemovalKeys = new Set(remainingRemovals.map((removal) => removal.key));
-  // A resume shows the reviewed ones too, and one the review didn't have changes the hash.
-  const otherRemovals = [
-    ...new Map(
-      [...remainingRemovals, ...(context.reviewedOtherRemovals ?? [])].map((removal) => [
-        removal.key,
-        removal,
-      ]),
-    ).values(),
-  ].toSorted((a, b) => (a.key < b.key ? -1 : 1));
+  const otherRemovals = wholeRemovals(context.reviewedOtherRemovals ?? [], remainingRemovals);
   // A resume shows the whole approved lists, with the rows written before the stop.
   const approvedOps = [...(context.appliedOps ?? []), ...plan.ops];
   const removed = coveredRemovalIds(approvedOps);
@@ -1501,7 +1528,9 @@ export function buildReceipt(
       ...datedGrants.map(
         (grant) => `${grant.railsSourceId}:${grant.railsUserId}:${grant.expiresAt}`,
       ),
-      ...otherRemovals.map((removal) => `other:${removal.key}`),
+      ...otherRemovals.map(
+        ({ key, railsUserIds, to }) => `other:${JSON.stringify([key, railsUserIds, to])}`,
+      ),
     ]).sha256,
     grants: datedGrants,
     /** On a team that no longer pays, with their end from an earlier run: nothing to approve. */
@@ -1558,11 +1587,27 @@ export function buildReceipt(
   const gate = context.gateInputs;
   const backing = backingCounts(railsExport, plan, Date.parse(railsExport.manifest.exportedAt));
   const growth = backingGrowth(backing.bySourceType, context.previousBackingCounts);
-  const managedKept = [...plan.heldManagedSubscriptions, ...plan.keptManagedSubscriptions];
+  const managedKept = keptManagedGrants(
+    plan,
+    analysis.snapshot,
+    Date.parse(railsExport.manifest.exportedAt),
+  );
   const heldManaged = {
-    ...heldList(managedKept.map((held) => `${held.railsSourceId}:${held.railsUserId}`)),
+    // What the grant is worth to the person is in the hash: a changed one needs a new look.
+    ...heldList(
+      managedKept.map((held) =>
+        [
+          held.railsSourceId,
+          held.railsUserId,
+          held.reason,
+          held.liveRow ? (held.expiresAt ?? "no_end") : "no_row",
+          held.proElsewhere ? "pro_elsewhere" : "no_other_pro",
+        ].join(":"),
+      ),
+    ),
     subscriptions: managedKept,
   };
+  const unexplainedRows = analysis.openManagedRows.filter((row) => row.outcome === "unexplained");
   const heldLegacy = {
     ...heldList(plan.heldLegacySubscriptions.map((held) => held.railsSourceId)),
     staleDays: gate.legacyStaleDays,
@@ -1730,6 +1775,18 @@ export function buildReceipt(
         `${heldManaged.count} managed subscriptions held or kept without current paid-through backing; pass --accept-stale-managed with heldManagedSubscriptions.sha256`,
       );
     }
+    if (plan.endlessManaged.length > 0) {
+      failures.push(
+        `${plan.endlessManaged.length} managed grants would never end, because their team's paid-to date is too late to store ` +
+          "(backingGrants.endlessManagedGrants); correct the date in Rails and export again",
+      );
+    }
+    if (unexplainedRows.length > 0) {
+      failures.push(
+        `${unexplainedRows.length} managed grants without an end are not accounted for (backingGrants.openManagedRows, outcome "unexplained"); ` +
+          "do not apply, find out why first",
+      );
+    }
     if (
       managedEnds.count + managedEnds.otherRemovals.count > 0 &&
       managedEnds.sha256 !== managedEnds.acceptedSha256
@@ -1863,6 +1920,13 @@ export function buildReceipt(
       previous: context.previousBackingCounts,
       coveredByAccountGrant: covered,
       managedEnds,
+      endlessManagedGrants: { count: plan.endlessManaged.length, grants: plan.endlessManaged },
+      /** To compare, row by row, with the same rows read straight from the database. */
+      openManagedRows: {
+        count: analysis.openManagedRows.length,
+        byOutcome: countBy(analysis.openManagedRows, (row) => row.outcome),
+        rows: analysis.openManagedRows,
+      },
       legacyAccountReview: accountReview,
       legacyNotGiven,
     },

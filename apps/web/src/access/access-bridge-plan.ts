@@ -1,6 +1,7 @@
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import {
+  BACKING_SOURCE_TYPES,
   buildExpectedProjection,
   legacyEntitlementId,
   legacyRowState,
@@ -552,7 +553,12 @@ export async function buildBridgePlan(input: {
       });
       return;
     }
-    if (current && current.expiresAt !== null && expected.expiresAt === null) {
+    // A managed grant always ends. One without an end has a date too late to store.
+    const wouldOpen =
+      current === null
+        ? expected.sourceType === BACKING_SOURCE_TYPES.managed_subscription
+        : current.expiresAt !== null;
+    if (wouldOpen && expected.expiresAt === null) {
       counts.would_become_open_ended++;
       held.push({
         userId: user.id,

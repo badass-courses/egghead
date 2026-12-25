@@ -3097,9 +3097,14 @@ void describe(
         );
         // r1: the released plan is applied, and Rails drives the team again.
         const back = path.join(dir, "handback");
-        const backDry = await cli(["--export", file, "--out", back]);
+        // Its plan has a map row and no open grant, so somebody rules on it after a look at Stripe.
+        const unruled = await cli(["--export", file, "--out", path.join(dir, "unruled")]);
+        assert.match(unruled.stderr, /gate FAIL/);
+        const ruling = ["--mapped-plan", "9004=rails"];
+        const backDry = await cli(["--export", file, "--out", back, ...ruling]);
         assert.equal(backDry.code, 0, backDry.stderr);
-        const backApplied = await apply(file, back, ["--expect-plan", await planShaIn(back)]);
+        const backPlan = ["--expect-plan", await planShaIn(back)];
+        const backApplied = await apply(file, back, [...backPlan, ...ruling]);
         assert.equal(backApplied.code, 0, backApplied.stderr);
         const backReceipt: unknown = JSON.parse(
           await readFile(path.join(back, "receipt.json"), "utf8"),
@@ -3152,6 +3157,8 @@ void describe(
         railsExport,
         await store.readCbSnapshot(db, railsExport, SMALL),
         NOW_MS,
+        // The plan has a map row: the new seat arrives only on a ruling for Rails.
+        { writerPlans: { exhausted: new Set(), rulings: new Map([["9004", "rails"]]) } },
       ).plan;
       const seat = opFor(plan.ops, "entitlement_grant", ids.seatEntitlement("9004", "8006"));
       assert.ok(seat && seat.kind === "entitlement_grant");
@@ -5089,7 +5096,7 @@ void describe(
         assert.equal(reviewed.code, 0, reviewed.stderr);
         assert.match(reviewed.stderr, /gate FAIL/);
         assert.match(reviewed.stderr, /covered_by_account_grant 1 \(these people keep Pro/);
-        assert.match(reviewed.stderr, /other access removals 0;/);
+        assert.match(reviewed.stderr, /other access removals 0, 0 of them earlier end dates;/);
         assert.deepEqual(await images(), both, "a dry run writes nothing");
         const unapproved = await apply(second, out, [
           "--expect-plan",
@@ -5276,6 +5283,10 @@ void describe(
         assert.match(
           reviewed.stderr,
           /managed_team_not_paid 1 .*managed_team_dated 0 .*; 0 other removals for people on ended teams; 0 have their end already; 0 are kept/,
+        );
+        assert.match(
+          reviewed.stderr,
+          /managed_open_rows 1 without an end before this plan, 0 of them unexplained; 0 managed grants would never end/,
         );
         assert.deepEqual(await images(), open, "a dry run writes nothing");
         const unapproved = await apply(stopped, out, ["--expect-plan", await planShaIn(out)]);

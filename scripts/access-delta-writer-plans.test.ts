@@ -506,16 +506,21 @@ void describe("rulings, the alarm and the saved plan", () => {
     }
   });
 
-  void test("a managed team's first end date is shown apart and doesn't trip the alarm", () => {
+  void test("a managed team's first or earlier end has its own approval and doesn't trip the alarm", () => {
     const managed = backingGrant("managed_subscription", "7702", PERSON, {
       currentPeriodEnd: at(20).slice(0, 10),
     });
     const first = run([managed], EMPTY);
     const open = edit(first.after, () => ({ expiresAt: null }));
     const result = run([managed], open);
-    assert.equal(alarm(result).managedFirstEnds, 1);
-    assert.equal(alarm(result).datesMovedEarlier, 0);
-    assert.equal(alarm(result).revokes, 0);
+    const shorter = backingGrant("managed_subscription", "7702", PERSON, {
+      currentPeriodEnd: at(10).slice(0, 10),
+    });
+    for (const dated of [result, run([shorter], result.after)]) {
+      assert.equal(dated.plan.managedEnds.length, 1);
+      assert.equal(alarm(dated).datesMovedEarlier, 0);
+      assert.equal(alarm(dated).revokes, 0);
+    }
   });
 
   void test("more than fifty earlier dates stop the import", () => {

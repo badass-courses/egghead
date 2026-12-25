@@ -953,6 +953,13 @@ function backingKey(grant: Pick<RailsBackingGrant, "source" | "railsSourceId" | 
   return `${BACKING_SOURCE_TYPES[grant.source]}:${grant.railsSourceId}:${grant.railsUserId}`;
 }
 
+/** The CourseBuilder row id of a managed team member's grant. */
+export function managedRowId(
+  grant: Pick<RailsBackingGrant, "railsSourceId" | "railsUserId">,
+): string {
+  return projectionIds.entitlement(backingKey({ source: "managed_subscription", ...grant }));
+}
+
 /** The CourseBuilder row id of a legacy subscription's grant. */
 export function legacyEntitlementId(
   grant: Pick<RailsBackingGrant, "railsSourceId" | "railsUserId">,
@@ -1240,6 +1247,12 @@ export interface EndedManagedGrant extends HeldLegacySubscription {
   readonly entitlementId: string;
   readonly expiresAt: string;
 }
+
+/** A managed grant whose paid-to date is too late to store, so it would never end. */
+export type EndlessManagedGrant = Pick<
+  EndedManagedGrant,
+  "railsSourceId" | "railsUserId" | "currentPeriodEnd" | "entitlementId"
+>;
 
 /** A managed grant and its end. `in_grace`: past the paid-to day, inside the days after it. */
 export type ManagedEnd = Omit<EndedManagedGrant, "reason"> & {
@@ -1940,6 +1953,8 @@ export interface DeltaPlan {
   readonly managedEnds: readonly ManagedEnd[];
   /** Every managed grant of a team that pays or is in the grace, with its end. */
   readonly paidManaged: readonly ManagedEnd[];
+  /** Managed grants whose date is too late to store. The gate refuses them. */
+  readonly endlessManaged: readonly EndlessManagedGrant[];
   /** Every live row on a team Rails no longer shows as paid, with rows that have their end already. */
   readonly endedManaged: readonly EndedManagedGrant[];
   /** Everyone with a live managed row on such a team, whether or not this plan changes it. */
@@ -2064,8 +2079,6 @@ export function deltaScope(
   const orphanIds = new Set(railsExport.orphanRailsUserIds);
   // Rails can leave a team switched on after it cancels or stops paying. A
   // member's live row then gets its end, and nothing about that person is held.
-  const managedRowId = (grant: Pick<RailsBackingGrant, "railsSourceId" | "railsUserId">) =>
-    projectionIds.entitlement(backingKey({ source: "managed_subscription", ...grant }));
   // Without a usable date a live row stays as it is and is listed.
   const undatedManaged = backing.heldManaged.filter(
     (held) =>
@@ -2087,6 +2100,21 @@ export function deltaScope(
       ? []
       : [{ ...held, entitlementId, expiresAt }];
   });
+  // A paid-to date past what the database can store would silently mean "no end".
+  const endlessManaged = backing.live.flatMap((grant): EndlessManagedGrant[] =>
+    grant.source === "managed_subscription" &&
+    managedAccessEnd(grant) === null &&
+    !orphanIds.has(grant.railsUserId)
+      ? [
+          {
+            railsSourceId: grant.railsSourceId,
+            railsUserId: grant.railsUserId,
+            currentPeriodEnd: railsTimestampToIso(grant.currentPeriodEnd),
+            entitlementId: managedRowId(grant),
+          },
+        ]
+      : [],
+  );
   const paidManaged = backing.live.flatMap((grant): ManagedEnd[] => {
     const expiresAt = managedAccessEnd(grant);
     const paidThrough = managedAccessEnd({ ...grant, heldReason: "cancelled" });
@@ -2224,6 +2252,7 @@ export function deltaScope(
     heldManaged,
     keptManaged: undatedManaged.filter((held) => !undatedOnlyIds.has(held.railsUserId)),
     paidManaged,
+    endlessManaged,
     endedManaged,
     staleByGrantedUser,
     projectedExport,
@@ -2661,11 +2690,7 @@ export function computeDeltaPlan(
   }
 
   const endedManagedById = new Map(scope.endedManaged.map((ended) => [ended.entitlementId, ended]));
-  const keptManagedRowIds = new Set(
-    scope.keptManaged.map((kept) =>
-      projectionIds.entitlement(backingKey({ source: "managed_subscription", ...kept })),
-    ),
-  );
+  const keptManagedRowIds = new Set(scope.keptManaged.map(managedRowId));
   const coveredById = new Map(scope.covered.map(({ entry }) => [entry.entitlementId, entry]));
   const coveredByAccountGrant: CoveredLegacyGrant[] = [];
   let revokeHeldForIdentity = 0;
@@ -2884,6 +2909,7 @@ export function computeDeltaPlan(
     keptManagedSubscriptions: scope.keptManaged,
     managedEnds,
     paidManaged: scope.paidManaged,
+    endlessManaged: scope.endlessManaged,
     endedManaged: scope.endedManaged,
     endedManagedUserIds: new Set(scope.endedManaged.map((ended) => ended.railsUserId)),
     coveredByAccountGrant,

@@ -188,7 +188,24 @@ const planFile = z.object({
    * resume shows it again: once applied, the rows no longer show what they lost.
    */
   managedOtherRemovals: z
-    .array(z.object({ key: z.string(), kind: z.string(), railsUserIds: z.array(z.string()) }))
+    .array(
+      z.object({
+        key: z.string(),
+        kind: z.string(),
+        railsUserIds: z.array(z.string()),
+        /** What the row becomes. Null when it is closed. */
+        to: z
+          .object({
+            userId: z.string().nullable(),
+            organizationId: z.string().nullable(),
+            /** An entitlement's new end; null is no end. */
+            expiresAt: iso.optional(),
+            /** Whether a membership still has its seat. */
+            seat: z.boolean().optional(),
+          })
+          .nullable(),
+      }),
+    )
     .default([]),
 });
 

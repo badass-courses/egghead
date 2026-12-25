@@ -705,6 +705,8 @@ async function main() {
     const {
       coveredByAccountGrant: covered,
       managedEnds: ends,
+      openManagedRows: openRows,
+      endlessManagedGrants: endless,
       legacyAccountReview: review,
       legacyNotGiven: withheld,
     } = built.backingGrants;
@@ -721,6 +723,9 @@ async function main() {
         `${MANAGED_TEAM_DATED} ${onPaidTeams} (the same on teams that pay or are in the grace), sha256 ${ends.sha256}; ` +
         `${ends.otherRemovals.count} other removals for people on ended teams; ${ends.alreadyEnded.count} have their end already; ` +
         `${built.heldManagedSubscriptions.count} are kept as they are, without a date or without a row`,
+    );
+    console.error(
+      `access-delta: managed_open_rows ${openRows.count} without an end before this plan, ${openRows.byOutcome["unexplained"] ?? 0} of them unexplained; ${endless.count} managed grants would never end`,
     );
     if (pass === "full") {
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;
