@@ -7,7 +7,6 @@ import {
   COVER_MARGIN_MS,
   COVERED_BY_ACCOUNT_GRANT,
   legacyGrantName,
-  membershipGrants,
   parseRailsAccessExport,
   projectionIds,
   RailsExportError,
@@ -16,29 +15,29 @@ import {
 } from "../apps/web/src/access/rails-access-delta";
 import { parsePlan, serializePlan } from "../apps/web/src/access/rails-access-delta-plan";
 import {
-  backingGrant,
-  ids,
-  member,
-  proHolder,
-  railsUser,
-  subscription,
-} from "./access-delta.fixtures";
-import {
   analyze,
-  buildReceipt,
+  analysisForUsers,
   coveredWithoutAccountGrant,
   defaultGateInputs,
-  type DeltaAnalysis,
 } from "./access-delta-run";
+import {
+  at,
+  DAY,
+  EMPTY,
+  hasPro,
+  railsExport,
+  isLive,
+  NOW,
+  PERSON,
+  receipt,
+  run,
+  type Line,
+  type Run,
+} from "./access-delta-scenario.fixtures";
+import { backingGrant, ids, member, subscription } from "./access-delta.fixtures";
 
-const NOW = Date.parse("2026-11-19T11:00:00.000Z");
-const DAY = 86_400_000;
-const at = (days: number) => new Date(NOW + days * DAY).toISOString();
-
-type Line = { kind: string; [key: string]: unknown };
 type Match = Parameters<typeof backingGrant>[4];
 
-const PERSON = "301";
 const LEGACY = "7801";
 const ACCOUNT = "7501";
 const PLAN = "9501";
@@ -78,123 +77,33 @@ const plan = (
 });
 const legacy = (match: Match = SAME_PLAN, id = LEGACY, ends = at(20), person = PERSON): Line =>
   backingGrant("legacy_subscription", id, person, { currentPeriodEnd: ends.slice(0, 10) }, match);
-/** Rails says pro, signed in yesterday: the bare-pro window would grant them. */
-const activePro = (person = PERSON): Line => ({
-  ...proHolder(person),
-  lastSignInOn: at(-1).slice(0, 10),
-});
-
-function railsExport(
-  lines: readonly Line[],
-  atMs = NOW,
-  people: readonly string[] = [PERSON],
-  pro = people,
-) {
-  const all = [
-    ...people.map((id): Line => railsUser(id)),
-    ...lines,
-    ...pro.map((id) => activePro(id)),
-  ];
-  const counts: Record<string, number> = {
-    user: 0,
-    role_grant: 0,
-    basic_grant: 0,
-    subscription: 0,
-    purchase: 0,
-    pro_holder: 0,
-    backing_grant: 0,
-  };
-  for (const line of all) counts[line.kind] = (counts[line.kind] ?? 0) + 1;
-  const manifest = {
-    kind: "manifest",
-    format: "egghead-rails-access-export/v4",
-    exportedAt: new Date(atMs).toISOString(),
-    counts,
-  };
-  return parseRailsAccessExport([...all, manifest].map((line) => JSON.stringify(line)).join("\n"));
-}
-
-const EMPTY: CbSnapshot = {
-  users: [],
-  exportEmailKeys: {},
-  entitlements: [],
-  memberships: [],
-  organizationIds: [],
-  handedOver: [],
-  movedOffExportEmail: [],
-};
-
-/** One import: the plan, and CourseBuilder after it. */
-function run(
-  lines: readonly Line[],
-  snapshot: CbSnapshot = EMPTY,
-  options: {
-    atMs?: number;
-    people?: readonly string[];
-    pro?: readonly string[];
-    give?: readonly string[];
-  } = {},
-) {
-  const atMs = options.atMs ?? NOW;
-  const source = railsExport(lines, atMs, options.people, options.pro);
-  const analysis = analyze(
-    source,
-    snapshot,
-    atMs,
-    options.give ? { giveLegacyGrants: new Set(options.give) } : {},
-  );
-  assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
-  assert.equal(analysis.after.summary.underGrantUsers, 0);
-  assert.deepEqual(analysis.coveredWithoutAccountGrant, []);
-  const after = simulateApply(snapshot, analysis.plan.ops, new Date(atMs).toISOString());
-  return { source, analysis, plan: analysis.plan, after };
-}
-type Run = ReturnType<typeof run>;
-
 /** Before this rule: the legacy record isn't matched, so the person holds both grants. */
 const withBoth = (lines: readonly Line[] = [plan(), legacy({})], people?: readonly string[]) =>
   run(lines, EMPTY, people ? { people } : {}).after;
 
-const isLive = (snapshot: CbSnapshot, id: string) =>
-  snapshot.entitlements.some((row) => row.id === id && row.deletedAt === null);
-/** Does CourseBuilder give this person Pro at that moment? */
-function hasPro(snapshot: CbSnapshot, atMs: number, person = PERSON) {
-  const userId = snapshot.users.find((user) => user.legacyRailsUserId === person)?.id;
-  assert.ok(userId);
-  const teams = new Set(
-    snapshot.memberships
-      .filter((row) => row.userId === userId && membershipGrants(row))
-      .map((row) => row.organizationId),
-  );
-  return snapshot.entitlements.some(
-    (row) =>
-      row.deletedAt === null &&
-      (row.userId === userId || (row.organizationId !== null && teams.has(row.organizationId))) &&
-      (row.expiresAt === null || Date.parse(row.expiresAt) > atMs),
-  );
-}
 const review = (result: Run) =>
   result.plan.legacyAccountReview.map((entry) => [entry.railsSourceId, entry.reason, entry.row]);
 const covered = (result: Run) =>
   result.plan.coveredByAccountGrant.map((entry) => entry.railsSourceId);
 
-function receipt(
-  result: { source: Run["source"]; analysis: DeltaAnalysis },
-  inputs = {},
-  appliedOps: Run["plan"]["ops"] = [],
-) {
-  return buildReceipt(result.source, result.analysis, {
-    mode: "dry-run",
-    generatedAt: new Date(NOW).toISOString(),
-    target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "fixture_test" },
-    gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
-    previousBackingCounts: {},
-    appliedOps,
-  });
-}
-
 const names = (list: ReturnType<typeof receipt>["backingGrants"]["legacyNotGiven"]) =>
   list.grants.map(legacyGrantName);
+
+const asksFor = (from: Run, inputs: object) => receipt(from, inputs).gate.failures.join("\n");
+const nameFailures = (result: Run) =>
+  receipt(result).gate.failures.filter((line) => line.startsWith("--give-legacy-grant"));
+/** How many have no live grant, how many have no user, and how many fail the check. */
+const withoutGrants = (snapshot: CbSnapshot, source: Run["source"]) => {
+  const block = receipt({ source, analysis: analyze(source, snapshot, NOW) }).backingGrants
+    .coveredByAccountGrant;
+  return [block.noLiveGrant.count, block.withoutUser.count, block.withoutAccountGrant.length];
+};
+
+/** CourseBuilder owns one team: by default one that has nothing to do with them. */
+const ownsTeam = (team: Partial<CbSnapshot["handedOver"][number]>): CbSnapshot => ({
+  ...EMPTY,
+  handedOver: [{ organizationId: ids.org("7999"), sourceId: "9999", ...team }],
+});
 
 /** The person keeps both grants and is listed for this reason. */
 function assertKept(result: Run, reason: string) {
@@ -203,6 +112,23 @@ function assertKept(result: Run, reason: string) {
   assert.ok(isLive(result.after, legacyRow()));
   assert.deepEqual(review(result), [[LEGACY, reason, "kept"]]);
 }
+
+/** An export's last line, for one backing line in this format. */
+const manifestFor = (format: string) =>
+  JSON.stringify({
+    kind: "manifest",
+    format,
+    exportedAt: at(0),
+    counts: {
+      user: 0,
+      role_grant: 0,
+      basic_grant: 0,
+      subscription: 0,
+      purchase: 0,
+      pro_holder: 0,
+      backing_grant: 1,
+    },
+  });
 
 void describe("one grant per plan", () => {
   void test("same plan on both sides: the grant with no end date goes, and a cancel ends Pro at the period end", () => {
@@ -551,12 +477,14 @@ void describe("one grant per plan", () => {
     assert.equal(block.count, 2);
     assert.deepEqual(names(block), [`${LEGACY}:${PERSON}`, "7802:302"]);
     assert.deepEqual(block.byReason, { account_plan_ended: 2 });
-    const asks = (from: Run, inputs: object) => receipt(from, inputs).gate.failures.join("\n");
-    assert.match(asks(result, {}), /2 old subscriptions are not given.*check each one in Stripe/);
-    assert.match(asks(result, { acceptLegacyNotGiven: "0".repeat(64) }), /2 old subscriptions/);
-    assert.match(asks(result, { allowLargeRevoke: true }), /2 old subscriptions/);
+    assert.match(
+      asksFor(result, {}),
+      /2 old subscriptions are not given.*check each one in Stripe/,
+    );
+    assert.match(asksFor(result, { acceptLegacyNotGiven: "0".repeat(64) }), /2 old subscriptions/);
+    assert.match(asksFor(result, { allowLargeRevoke: true }), /2 old subscriptions/);
     assert.doesNotMatch(
-      asks(result, { acceptLegacyNotGiven: block.sha256 }),
+      asksFor(result, { acceptLegacyNotGiven: block.sha256 }),
       /old subscriptions are not given/,
     );
     // One of them pays through the old plan: naming them changes the list and its hash.
@@ -566,7 +494,7 @@ void describe("one grant per plan", () => {
     const left = receipt(named).backingGrants.legacyNotGiven;
     assert.deepEqual(names(left), [`${LEGACY}:${PERSON}`]);
     assert.notEqual(left.sha256, block.sha256);
-    assert.match(asks(named, { acceptLegacyNotGiven: block.sha256 }), /1 old subscriptions/);
+    assert.match(asksFor(named, { acceptLegacyNotGiven: block.sha256 }), /1 old subscriptions/);
   });
 
   void test("a named grant is given, and later imports keep it without the name", () => {
@@ -593,17 +521,15 @@ void describe("one grant per plan", () => {
   });
 
   void test("a name that isn't on the list fails the gate", () => {
-    const failure = (result: Run) =>
-      receipt(result).gate.failures.filter((line) => line.startsWith("--give-legacy-grant"));
     const give = [`${LEGACY}:${PERSON}`, "9999:301"];
     const typo = run([legacy()], EMPTY, { give });
     assert.deepEqual(typo.plan.unusedLegacyGives, ["9999:301"]);
-    assert.equal(failure(typo).length, 1);
+    assert.equal(nameFailures(typo).length, 1);
     // Covered: the account grant pays for it, so nobody can ask for the open one.
     const covering = run([plan(), legacy()], withBoth(), { give: [`${LEGACY}:${PERSON}`] });
     assert.deepEqual(covered(covering), [LEGACY]);
-    assert.equal(failure(covering).length, 1);
-    assert.deepEqual(failure(run([legacy()], EMPTY, { give: [`${LEGACY}:${PERSON}`] })), []);
+    assert.equal(nameFailures(covering).length, 1);
+    assert.deepEqual(nameFailures(run([legacy()], EMPTY, { give: [`${LEGACY}:${PERSON}`] })), []);
   });
 
   void test("managed and gift grants are never touched, even beside a covered plan", () => {
@@ -768,16 +694,78 @@ void describe("one grant per plan", () => {
     assert.deepEqual(held.coveredWithoutAccountGrant, []);
     const block = receipt({ source: noEmail, analysis: held }).backingGrants.coveredByAccountGrant;
     assert.deepEqual([block.count, block.noLiveGrant.count], [0, 0]);
+    // An old row that gives them nothing doesn't count: it ended, or it is somebody else's.
+    for (const change of [{ expiresAt: at(-1) }, { userId: "someone-else" }, { userId: null }]) {
+      const useless = {
+        ...holding,
+        entitlements: holding.entitlements.map((row) => Object.assign({}, row, change)),
+      };
+      const missed = coveredWithoutAccountGrant(held.plan.coveredLegacy, useless, NOW, new Set());
+      assert.deepEqual(missed, [legacyRow()], JSON.stringify(change));
+    }
+    const later = {
+      ...holding,
+      entitlements: holding.entitlements.map((row) => Object.assign({}, row, { expiresAt: at(1) })),
+    };
+    assert.deepEqual(
+      coveredWithoutAccountGrant(held.plan.coveredLegacy, later, NOW, new Set()),
+      [],
+    );
+  });
+
+  void test("a run for chosen people isn't stopped by somebody else's missing account grant", () => {
+    const people = [PERSON, "302"];
+    const theirs = plan({ id: "9502", account: "7502", person: "302", seat: "8502" });
+    const lines = [
+      plan(),
+      legacy(),
+      theirs,
+      legacy({ ...SAME_PLAN, railsAccountIds: ["7502"] }, "7802", at(20), "302"),
+    ];
+    const source = railsExport(lines, NOW, people);
+    const noEmail = {
+      ...source,
+      users: source.users.map((user) =>
+        user.railsUserId === PERSON ? Object.assign({}, user, { email: null }) : user,
+      ),
+    };
+    const linked = {
+      ...withBoth([plan(), theirs], people),
+      entitlements: [],
+      memberships: [],
+    };
+    const analysis = analyze(noEmail, linked, NOW);
+    assert.deepEqual(analysis.coveredWithoutAccountGrant, [legacyRow()]);
+    assert.equal(analysisForUsers(analysis, undefined), analysis);
+    const other = analysisForUsers(analysis, ["302"]);
+    assert.deepEqual(other.coveredWithoutAccountGrant, []);
+    assert.ok(other.plan.ops.length > 0 && other.plan.ops.length < analysis.plan.ops.length);
+    assert.deepEqual(analysisForUsers(analysis, [PERSON]).coveredWithoutAccountGrant, [
+      legacyRow(),
+    ]);
+  });
+
+  void test("a covered person without a CourseBuilder user has a list of their own", () => {
+    const source = railsExport([plan(), legacy()]);
+    const noEmail = {
+      ...source,
+      users: source.users.map((user) => Object.assign({}, user, { email: null })),
+    };
+    // No email and no user: the plan can't make one, and neither grant could be written.
+    assert.deepEqual(withoutGrants(EMPTY, noEmail), [0, 1, 0]);
+    // Linked in CourseBuilder: they have a user, and the check names them.
+    assert.deepEqual(
+      withoutGrants({ ...withBoth(), entitlements: [], memberships: [] }, noEmail),
+      [1, 0, 1],
+    );
+    // A user this plan makes counts as one.
+    assert.deepEqual(withoutGrants(EMPTY, source), [1, 0, 0]);
   });
 
   void test("the list says when the checker has to look at another subscription or team", () => {
     const stored = { ...SAME_PLAN, stripeSubscriptionIdPresent: true };
     const unpaid = plan({ status: "unpaid" });
-    const owns = (team: Partial<CbSnapshot["handedOver"][number]>): CbSnapshot => ({
-      ...EMPTY,
-      handedOver: [{ organizationId: ids.org("7999"), sourceId: "9999", ...team }],
-    });
-    const byAccount = owns({ organizationId: ids.org(ACCOUNT) });
+    const byAccount = ownsTeam({ organizationId: ids.org(ACCOUNT) });
     const cases: readonly [readonly Line[], CbSnapshot, string, readonly string[], string[]][] = [
       [[legacy()], EMPTY, "account_plan_ended", [], []],
       [[legacy(stored)], EMPTY, "account_plan_ended", [], ["names_another_subscription"]],
@@ -792,7 +780,7 @@ void describe("one grant per plan", () => {
       [[legacy()], byAccount, "account_plan_ended", [], ["coursebuilder_team"]],
       [
         [unpaid, legacy()],
-        owns({ sourceId: PLAN }),
+        ownsTeam({ sourceId: PLAN }),
         "account_plan_not_paid",
         [PLAN],
         ["coursebuilder_team"],
@@ -889,29 +877,14 @@ void describe("one grant per plan", () => {
 
   void test("an export from before this rule is refused", () => {
     const old = JSON.stringify({ ...legacy(), accountMatch: undefined });
-    const manifest = (format: string) =>
-      JSON.stringify({
-        kind: "manifest",
-        format,
-        exportedAt: at(0),
-        counts: {
-          user: 0,
-          role_grant: 0,
-          basic_grant: 0,
-          subscription: 0,
-          purchase: 0,
-          pro_holder: 0,
-          backing_grant: 1,
-        },
-      });
     assert.throws(
-      () => parseRailsAccessExport(`${old}\n${manifest("egghead-rails-access-export/v4")}`),
+      () => parseRailsAccessExport(`${old}\n${manifestFor("egghead-rails-access-export/v4")}`),
       new RailsExportError("line 1: legacy_subscription without accountMatch"),
     );
     assert.throws(
       () =>
         parseRailsAccessExport(
-          `${JSON.stringify(legacy())}\n${manifest("egghead-rails-access-export/v3")}`,
+          `${JSON.stringify(legacy())}\n${manifestFor("egghead-rails-access-export/v3")}`,
         ),
       RailsExportError,
     );

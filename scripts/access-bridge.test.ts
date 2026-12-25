@@ -8,6 +8,7 @@ import {
   buildBridgePlan,
   bridgeMismatch,
   bridgeBinding,
+  noneCanBeMade,
 } from "../apps/web/src/access/access-bridge-plan";
 import { liftedForAccount } from "../apps/web/src/access/account-lift";
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
@@ -1102,6 +1103,12 @@ await test("the bridge gives no old grant when the account grant is held for a p
       },
     ],
     [
+      "they are in the team, under another membership id",
+      (snapshot) => {
+        for (const row of snapshot.memberships) row.id = `other-${row.id}`;
+      },
+    ],
+    [
       "CourseBuilder doesn't have the team",
       (snapshot) => {
         snapshot.organizationIds = [];
@@ -1142,6 +1149,21 @@ await test("the bridge gives no old grant when the account grant is held for a p
       );
     }),
   );
+});
+
+await test("a membership of another team, or another person's, doesn't hold the old grant back", async () => {
+  const other = (await bridgeFixture()).snapshot.memberships[0];
+  assert.ok(other);
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.memberships = [
+    { ...other, id: "other-team", organizationId: ids.org("7999") },
+    { ...other, id: "other-person", userId: "someone-else" },
+  ];
+  const plan = await buildBridgePlan(f);
+  assert.equal(legacyOps(plan).length, 1);
+  assert.deepEqual(legacyList(plan), [
+    ["7801", ids.user("105"), "account_grant_missing", "granted"],
+  ]);
 });
 
 await test("the bridge says an old grant is given only when it is in the plan", async () => {
@@ -1212,4 +1234,98 @@ await test("the bridge leaves a covered grant that is still live for the import 
   assert.equal(plan.counts["would-shorten-or-end"], 0);
   await runApply(plan, f);
   assert.equal((await bridgeMismatch(f)).alarm, false);
+});
+
+/** Person 105 in a managed team that Rails shows as paid to this date. */
+function withManagedTeam(f: Awaited<ReturnType<typeof bridgeFixture>>, paidTo: string) {
+  const { kind: _kind, ...manifest } = f.rails.manifest;
+  const lines = [
+    ...f.rails.users,
+    ...f.rails.basicGrants,
+    ...f.rails.subscriptions,
+    { kind: "pro_holder", railsUserId: "105" },
+    backingGrant("managed_subscription", "7702", "105", { currentPeriodEnd: paidTo }),
+    {
+      kind: "manifest",
+      ...manifest,
+      counts: { ...manifest.counts, pro_holder: 1, backing_grant: 1 },
+    },
+  ];
+  return {
+    ...f,
+    rails: parseRailsAccessExport(lines.map((line) => JSON.stringify(line)).join("\n")),
+  };
+}
+const managedGrant = (expiresAt: string | null): BridgeSnapshot["entitlements"][number] => ({
+  ...oldGrant(null),
+  id: ids.backingEntitlement("rails_managed_subscription", "7702", "105"),
+  sourceType: "rails_managed_subscription",
+  sourceId: "7702:105",
+  expiresAt,
+});
+const managedOps = (plan: Awaited<ReturnType<typeof buildBridgePlan>>) =>
+  plan.ops
+    .filter((op) => op.after.sourceType === "rails_managed_subscription")
+    .map((op) => [op.kind, op.after.expiresAt]);
+
+await test("the bridge ends a managed grant 30 days after the team's paid-to day, and never opens one", async () => {
+  const added = await buildBridgePlan(withManagedTeam(await bridgeFixture(), "2026-12-10"));
+  assert.deepEqual(managedOps(added), [["add", "2027-01-10T00:00:00.000Z"]]);
+
+  // An open row from before this rule is the import's to date. No alarm meanwhile.
+  const open = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  open.snapshot.entitlements.push(managedGrant(null));
+  const waiting = await buildBridgePlan(open);
+  assert.deepEqual(managedOps(waiting), []);
+  assert.equal(waiting.counts["would-shorten-or-end"], 1);
+  await runApply(waiting, open);
+  assert.equal((await bridgeMismatch(open)).alarm, false);
+
+  // The team pays: a dated row moves later, even one whose date has passed.
+  const extended = async (from: string) => {
+    const paid = withManagedTeam(await bridgeFixture(), "2026-12-10");
+    paid.snapshot.entitlements.push(managedGrant(from));
+    return managedOps(await buildBridgePlan(paid));
+  };
+  const later = [["extend", "2027-01-10T00:00:00.000Z"]];
+  assert.deepEqual(await extended("2026-11-01T00:00:00.000Z"), later);
+  assert.deepEqual(await extended("2026-12-01T00:00:00.000Z"), later);
+});
+
+await test("the bridge never brings a managed end forward and never reopens a closed grant", async () => {
+  const early = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  early.snapshot.entitlements.push(managedGrant("2027-02-01T00:00:00.000Z"));
+  const kept = await buildBridgePlan(early);
+  assert.deepEqual(managedOps(kept), []);
+  assert.equal(kept.counts["would-shorten-or-end"], 1);
+  assert.deepEqual(
+    kept.would.map((entry) => [entry.reason, entry.proposedExpiresAt]),
+    [["shortening", "2027-01-10T00:00:00.000Z"]],
+  );
+
+  const closed = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  closed.snapshot.entitlements.push({
+    ...managedGrant("2026-11-01T00:00:00.000Z"),
+    deletedAt: "2026-11-02T00:00:00.000Z",
+  });
+  const left = await buildBridgePlan(closed);
+  assert.deepEqual(managedOps(left), []);
+  assert.equal(left.counts.ambiguous, 1);
+});
+
+await test("an old grant is written only when the plan knows the dated ones and none can be made", () => {
+  const row = oldGrant(null);
+  assert.equal(
+    noneCanBeMade([], () => true),
+    false,
+    "no dated grant at all: we don't know why",
+  );
+  assert.equal(
+    noneCanBeMade([row, row], () => true),
+    true,
+  );
+  assert.equal(
+    noneCanBeMade([row, managedGrant(null)], (entry) => entry === row),
+    false,
+  );
 });

@@ -83,14 +83,21 @@ A covered grant without a live row is left out if the account grant is live or i
 the same plan. Otherwise there are two cases:
 
 - `account_grant_missing`: the account grant can't be made yet, because the person
-  has no team membership in CourseBuilder. The bridge writes the old grant, and the
-  next import closes it. If it can't write that either, the entry says `not_given`.
+  has no membership of that team in CourseBuilder, under any id. The bridge writes
+  the old grant, and the next import closes it. If it can't write that either, the
+  entry says `not_given`.
 - `account_grant_held`: the account grant is held on purpose, so the old one isn't
   written in its place. The grant writer or the exhausted list decides on that plan,
   or a row or membership doesn't match and somebody has to look (`ambiguous`).
 
 `legacyReview` in the output counts these people by reason. The receipt has the
 list, as `legacySubscriptions`. It holds member ids, so keep it private.
+
+A managed team's grant ends 30 days after the team's paid-to day. The bridge adds
+it with that end and moves a dated one forward when the team pays. An open-ended one
+from before that rule is counted as `would-shorten-or-end` until the import
+dates it. So is a dated one whose end would move earlier. A closed grant stays
+closed and counts as `ambiguous`.
 
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
