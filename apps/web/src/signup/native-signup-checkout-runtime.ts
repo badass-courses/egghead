@@ -39,10 +39,12 @@ import {
   type SignupSessionPorts,
   type SignupStripeSession,
 } from "./native-signup-checkout";
-import { deferSignupStart } from "./native-signup-defer";
+import { deferSignupStart, sendSignupStartNow } from "./native-signup-defer";
 import {
   beginSignupCheckoutAttempt,
   claimSignupCheckoutLink,
+  quotedLinkLostOffer,
+  takeLinkForReissue,
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
@@ -430,6 +432,11 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
       return settleGuestTeamAttempt(services, linkToken, now);
     },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
+    lostOffer: async (linkToken, now) =>
+      typeof linkToken === "string" && quotedLinkLostOffer(getMembershipDatabase(), linkToken, now),
+    takeForReissue: (linkToken, now) =>
+      takeLinkForReissue(getMembershipDatabase(), { linkToken, now }),
+    reissue: (input) => sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps()),
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
     restart: ({ emailNormalized, plan }) =>

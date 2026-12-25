@@ -959,15 +959,17 @@ refused or failed close, only the error's fixed fields.
 
 For Support:
 
-- **A discounted link sent while a guest's team checkout is still open** never
-  reaches the click: the team attempt holds the row, so the discount isn't
-  stored with the link, and the page sends the buyer to pricing with
-  `error=offer-changed`. Every new discounted link does the same while that team
-  checkout stays open (this predates the settle). A full-price link works: its
-  click closes the team checkout, but at full price. Until that is fixed,
-  Support passes it to the engineers, who close the team attempt by hand. The
-  buyer's next discounted link then works, since issue stores the discount on
-  a closed team attempt.
+- **A discounted link sent while a guest's team checkout is still open** can't
+  store its discount: the team attempt holds the row. Its page shows the
+  current offer for the link's discount instead. The click checks that offer
+  again first: if it changed (a coupon withdrawn or expired, another country, a
+  new amount), the buyer goes to pricing with `error=offer-changed` and the team
+  checkout is left alone. Otherwise the click closes the team checkout, as any
+  link's click does, and emails a new link with the discount stored, sent during
+  the click. The buyer sees the check-email page only once that email went. If
+  it couldn't be sent, they see `error=checkout-retry`; the team checkout is
+  closed by then, so a new start from pricing stores the discount and works.
+  Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
   `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
   Lockjaw resolves it as above.

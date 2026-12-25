@@ -38,8 +38,15 @@ import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import {
   claimSignupCheckoutLink,
   issueSignupCheckoutLink,
+  quotedLinkLostOffer,
   recordSignupCheckoutSession,
+  takeLinkForReissue,
+  reviewSignupQuote,
 } from "../src/signup/native-signup-intent-store";
+import { pinSignupQuote, startSignupQuote } from "../src/signup/signup-discount";
+import { resolveDiscount } from "@egghead/discounts/catalog";
+import { sendSignupStartNow } from "../src/signup/native-signup-defer";
+import { NATIVE_SIGNUP_FLAG_ENV } from "../src/signup/signup-route";
 import {
   continueSignupCheckout,
   type SignupCheckoutDeps,
@@ -3526,4 +3533,235 @@ it("keeps guest individual checkout off line_items through MembershipStripePayme
     assignedSeats: 1,
   });
   expect(await hasCheckoutSeat(rows.userId, rows.subscriptionId, subscriptionId)).toBe(true);
+});
+
+// A discounted link sent while this guest's team checkout was still open never
+// stored its offer: the team attempt held the row. The page shows the current
+// offer, and the click checks it, closes the team checkout and emails a new link.
+const regional = {
+  selection: "ppp",
+  interval: "monthly",
+  amount: { percentOff: 45 },
+  coupon: "regional",
+  duration: { kind: "forever" },
+  expiresAt: null,
+};
+const coupon = {
+  selection: "coupon:SAVE",
+  interval: "monthly",
+  amount: { amountOffCents: 500 },
+  coupon: "save",
+  duration: { kind: "once" },
+  expiresAt: null,
+};
+function offer(rows: readonly unknown[]) {
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(rows));
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  vi.stubEnv(NATIVE_SIGNUP_FLAG_ENV, "1");
+}
+/** The start's link, made while the team attempt holds the row. */
+async function quotedLink(checkout: Checkout, selection: string, country: string) {
+  const terms = resolveDiscount(selection, "monthly", country);
+  assert.ok(terms);
+  const quote = pinSignupQuote(terms);
+  const link = await issueSignupCheckoutLink(checkout.db, {
+    identityHmac: checkout.identityHmac,
+    emailNormalized: checkout.email,
+    now: new Date(),
+    quote,
+  });
+  assert.equal(link.kind, "issued");
+  const token = link.kind === "issued" ? link.linkToken : "";
+  // The offer was never stored, so the page can't review it.
+  expect(await reviewSignupQuote(checkout.db, token, new Date())).toBeNull();
+  return { token, quote, terms };
+}
+/** The click as the route runs it, with the page's fields for `terms`. Only
+ * the route and the mail delivery are fakes. */
+function lostClick(
+  link: { readonly token: string; readonly terms: { readonly total: number } },
+  shown: { readonly selection: string; readonly key: string },
+  country: string,
+  send: (url: string) => Promise<{ readonly status: string }>,
+) {
+  const form = new FormData();
+  form.set("plan", "monthly");
+  form.set("discountSelection", shown.selection);
+  form.set("discountKey", shown.key);
+  form.set("quotedCents", String(link.terms.total));
+  const live = runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN);
+  const deps: SignupCheckoutDeps = {
+    ...live,
+    route: async () => ({ kind: "cb_new" }),
+    reissue: (input) =>
+      sendSignupStartNow(
+        { ...input, origin: MEMBERSHIP_ORIGIN },
+        { ...runtimeSignupStartDeps(), route: async () => ({ kind: "cb_new" }) },
+        async (planned) => send("url" in planned ? planned.url : ""),
+      ),
+  };
+  return continueSignupCheckout(
+    {
+      linkToken: link.token,
+      offer: startSignupQuote(form, "monthly", new Headers({ "x-vercel-ip-country": country })),
+      selection: {
+        priceId: PRO_PRODUCT + "-monthly",
+        quotedCents: String(link.terms.total),
+        plan: "monthly",
+        origin: MEMBERSHIP_ORIGIN,
+        country,
+      },
+    },
+    deps,
+  );
+}
+const newLink = (url: string) => new URL(url).searchParams.get("t") ?? "";
+const shownFor = (link: {
+  readonly quote: { readonly selection: string; readonly key: string };
+}) => ({
+  selection: link.quote.selection,
+  key: link.quote.key,
+});
+
+describe("a signed-out buyer's discounted link sent while their team checkout was open", () => {
+  for (const [name, rows, selection, country] of [
+    ["a regional price", [regional], "ppp", "SK"],
+    ["a coupon", [coupon], "coupon:SAVE", "US"],
+  ] as const)
+    it(`${name}: the click closes the team checkout and emails one new link that keeps the offer`, async () => {
+      offer(rows);
+      const checkout = await start("annual", 5, true);
+      const link = await quotedLink(checkout, selection, country);
+      // The page's read changes nothing, here or in Stripe.
+      const before = { row: await checkout.intentRow(), calls: checkout.calls.length };
+      expect(await quotedLinkLostOffer(checkout.db, link.token, new Date())).toBe(true);
+      expect({ row: await checkout.intentRow(), calls: checkout.calls.length }).toEqual(before);
+      const sent: string[] = [];
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(
+        await lostClick(link, shownFor(link), country, async (url) => {
+          sent.push(url);
+          return { status: "sent" };
+        }),
+      ).toEqual({ kind: "check_email" });
+      expect(checkout.closes()).toBe(1);
+      expect(sent).toHaveLength(1);
+      // The new link holds the offer the buyer saw, and works; the old one is spent.
+      const [url] = sent;
+      assert.ok(url);
+      expect(await reviewSignupQuote(checkout.db, newLink(url), new Date())).toEqual(link.quote);
+      expect(await claimLink(checkout, link.token)).toBeNull();
+      expect(await claimLink(checkout, newLink(url))).toMatchObject({ quote: link.quote });
+    });
+
+  it("a coupon withdrawn between the page and the click: offer-changed, and the team checkout is left alone", async () => {
+    offer([coupon]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "coupon:SAVE", "US");
+    offer([]);
+    const sent: string[] = [];
+    expect(
+      await lostClick(link, shownFor(link), "US", async (url) => {
+        sent.push(url);
+        return { status: "sent" };
+      }),
+    ).toEqual({ kind: "refused", reason: "offer-changed" });
+    expect(checkout.closes()).toBe(0);
+    expect(sent).toEqual([]);
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+    // Nothing spent: the link still finds its lost offer.
+    expect(await quotedLinkLostOffer(checkout.db, link.token, new Date())).toBe(true);
+  });
+
+  it("a coupon that expired between the page and the click: offer-changed, nothing closed", async () => {
+    offer([coupon]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "coupon:SAVE", "US");
+    offer([{ ...coupon, expiresAt: 1 }]);
+    expect(await lostClick(link, shownFor(link), "US", async () => ({ status: "sent" }))).toEqual({
+      kind: "refused",
+      reason: "offer-changed",
+    });
+    expect(checkout.closes()).toBe(0);
+  });
+
+  it("two clicks at once send one email", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    const sent: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const record = async (url: string) => {
+      sent.push(url);
+      return { status: "sent" };
+    };
+    const results = await Promise.all([
+      lostClick(link, shownFor(link), "SK", record),
+      lostClick(link, shownFor(link), "SK", record),
+    ]);
+    expect(results.filter((result) => result.kind === "check_email")).toHaveLength(1);
+    expect(results.filter((result) => result.kind !== "check_email")).toEqual([
+      { kind: "refused", reason: "checkout-pending" },
+    ]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("once the team checkout is closed, only one of two clicks at once may spend the link", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await settleGuest(link.token)).toBe("proceed");
+    const taken = await Promise.all([
+      takeLinkForReissue(checkout.db, { linkToken: link.token, now: new Date() }),
+      takeLinkForReissue(checkout.db, { linkToken: link.token, now: new Date() }),
+    ]);
+    expect(taken.filter((email) => email === checkout.email)).toHaveLength(1);
+    expect(taken.filter((email) => email === null)).toHaveLength(1);
+    // Spent: a later click finds nothing to take.
+    expect(
+      await takeLinkForReissue(checkout.db, { linkToken: link.token, now: new Date() }),
+    ).toBeNull();
+  });
+  it("a team session paid by the click answers already-paid and sends nothing", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    checkout.pay();
+    const sent: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(
+      await lostClick(link, shownFor(link), "SK", async (url) => {
+        sent.push(url);
+        return { status: "sent" };
+      }),
+    ).toEqual({ kind: "refused", reason: "already-paid" });
+    expect(sent).toEqual([]);
+    expect(checkout.closes()).toBe(0);
+  });
+
+  it("a new link that couldn't be sent: try again, and a new start from pricing keeps the offer", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(
+      await lostClick(link, shownFor(link), "SK", async () => {
+        throw new Error("Postmark is unavailable");
+      }),
+    ).toEqual({ kind: "refused", reason: "checkout-retry" });
+    // The team checkout is closed: the row is an ordinary closed team attempt.
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    const again = await issueSignupCheckoutLink(checkout.db, {
+      identityHmac: checkout.identityHmac,
+      emailNormalized: checkout.email,
+      now: new Date(),
+      quote: link.quote,
+    });
+    assert.equal(again.kind, "issued");
+    const token = again.kind === "issued" ? again.linkToken : "";
+    expect(await reviewSignupQuote(checkout.db, token, new Date())).toEqual(link.quote);
+    expect(await quotedLinkLostOffer(checkout.db, token, new Date())).toBe(false);
+  });
 });
