@@ -296,16 +296,48 @@ export function applyNativeRequests(input: {
   return { rails, findings };
 }
 
+const recordedMoves = z.array(
+  z.object({
+    userId: z.string(),
+    oldHmac: hmacSchema,
+    newHmac: hmacSchema,
+    state: z.string(),
+    // DATETIME holds UTC.
+    movedAt: z.string().transform((text) => Date.parse(`${text.replace(" ", "T")}Z`)),
+  }),
+);
+type RecordedMove = z.infer<typeof recordedMoves>[number];
+
+const UNDONE: ReadonlySet<string> = new Set(["undo_pending", "undone"]);
+
+const touches = (move: RecordedMove, hmac: string) =>
+  move.oldHmac === hmac || move.newHmac === hmac;
+
+/** The undo of this change is on record: the same member, the other way, later. */
+const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
+  moves.some(
+    (move) =>
+      move.state === "moved_back" &&
+      move.userId === undone.userId &&
+      move.oldHmac === undone.newHmac &&
+      move.newHmac === undone.oldHmac &&
+      move.movedAt >= undone.movedAt,
+  );
+
 /**
  * Refuses a request that could mean someone other than who has its address now
  * (egghead_MemberEmailChange). The pass finds people by the address they have
  * now, and addresses are reassigned, so it must not guess:
  * - nobody has the address now: the request could be from its former owner;
- * - someone has it, but another member left it after the request was made: the
- *   request is that member's, and the pass would erase the new owner;
- * - someone has it, but was moved onto it after the request was made: they
- *   can't be who asked, whoever that was.
- * A request made after those changes is the new owner's, and carries on. The desk
+ * - another member left it after the request was made: the request is that
+ *   member's, and the pass would erase the new owner;
+ * - anyone was moved onto it after the request was made: whoever has it now
+ *   got it then or later, so they can't be who asked. The one moved need not
+ *   have it still, because emails also change in ways nobody records;
+ * - an undone change to or from it has no `moved_back` row: the record is
+ *   incomplete, and nothing says when the member came back.
+ * A change at the moment of the request counts as after it. A request made
+ * after those changes is the new owner's, and carries on. The desk
  * reviews a refusal and files again under the member's current address with
  * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
  * and be the only one with the address. Naming it answers for its own changes
@@ -330,30 +362,22 @@ export async function refuseWrongAccount(
   if (!requests.length || !columns.some((column) => column.table === table)) return;
   const hashes = requests.map((request) => request.hmac);
   const marks = hashes.map(() => "?").join(", ");
-  // An undone change says nothing by itself: its `moved_back` row has the time.
+  // `newHmac` has no index. Only an operator adds rows, so a scan is cheap.
   const [raw] = await db.execute<RowDataPacket[]>(
-    `SELECT userId, oldHmac, newHmac, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE (oldHmac IN (${marks}) OR newHmac IN (${marks})) AND state NOT IN ('undo_pending', 'undone')`,
+    `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks}) OR newHmac IN (${marks})`,
     [...hashes, ...hashes],
   );
-  const moves = z
-    .array(
-      z.object({
-        userId: z.string(),
-        oldHmac: hmacSchema,
-        newHmac: hmacSchema,
-        movedAt: z.string(),
-      }),
-    )
-    .parse(raw);
+  const moves = recordedMoves.parse(raw);
+  const undone = moves.filter((move) => UNDONE.has(move.state));
   const unclear = requests.some(({ hmac, requestedAt, userId }) => {
-    const now = holders(hmac);
+    if (undone.some((move) => touches(move, hmac) && !cameBack(move, moves))) return true;
+    const nobody = holders(hmac).length === 0;
     return moves.some((move) => {
-      if (move.userId === userId) return false;
-      // DATETIME holds UTC. An unreadable date can't clear the request.
-      const since = !(Date.parse(`${move.movedAt.replace(" ", "T")}Z`) <= Date.parse(requestedAt));
-      const left = move.oldHmac === hmac && (since || now.length === 0);
-      const arrived = move.newHmac === hmac && since && now.includes(move.userId);
-      return left || arrived;
+      // An undone change says nothing by itself: its `moved_back` row has the time.
+      if (move.userId === userId || UNDONE.has(move.state)) return false;
+      // An unreadable date can't clear the request.
+      const since = !(move.movedAt < Date.parse(requestedAt));
+      return (move.oldHmac === hmac && (since || nobody)) || (move.newHmac === hmac && since);
     });
   });
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");

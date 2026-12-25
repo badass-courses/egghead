@@ -115,9 +115,11 @@ Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other sub
 
 - moved a member off the address, and nobody has it now;
 - moved a member off the address after the request was made;
-- moved whoever has it now onto the address after the request was made. They can't be who asked.
+- moved anyone onto the address after the request was made. Whoever has it now got it then or later, so they can't be who asked.
 
-A request made after those changes is the new owner's and carries on.
+A change at the very moment of the request counts as after it. A request made after those changes is the new owner's and carries on.
+
+It also refuses when a change to or from the address was undone and the undo has no `moved_back` row of its own. The record is incomplete, so filing again won't help: page Piston.
 
 Find every account that used to have the address, each with its newest recorded hash and when that was set:
 
@@ -140,7 +142,8 @@ WHERE latest.state NOT IN ('undo_pending', 'undone')
 ORDER BY latest.createdAt;
 ```
 
-- **No row: stop.** No member has left this address, so there is nobody to name. Whoever has it now came after the request, or came back to it after an undo. Support must find out who asked, and file a fresh request with its own date if that person still wants it.
+- **No row: stop.** No member has left this address, so there is nobody to name. Whoever has it now came after the request, or came back to it after an undo. That includes a member who asked before a move that was later undone: the request may well be theirs, but the run can't tell. Support must find out who asked, and file a fresh request with its own date if that person still wants it.
+- **A row whose `newHmac` is the request's own hash, with `createdAt` at or after `requestedAt`: stop,** as for no row. That member came back to the address after the request was made.
 - **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
 - **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and the account's `userId` added as the last field of the request.
 
