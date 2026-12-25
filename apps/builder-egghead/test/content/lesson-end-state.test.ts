@@ -26,6 +26,7 @@ vi.mock("@/lib/egghead", async () => ({
   ...(await import("@/lib/egghead/course")),
   ...(await import("@/lib/egghead/utils")),
   createEggheadLessonVersion: vi.fn(),
+  getEggheadUserProfile: async () => ({ id: 77 }),
   writeLegacyTaggingsToEgghead: vi.fn(),
 }));
 vi.mock("@/db", () => ({
