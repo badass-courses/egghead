@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { checkoutSupportReference } from "../../src/subscriptions/alerts";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const fixture = vi.hoisted(() => {
@@ -183,6 +184,9 @@ it("holds a suppressed identity for support before any checkout writes", async (
   expect(fixture.createSession).not.toHaveBeenCalled();
 });
 const intentKey = () => suppressionHmac("buyer@example.test", "synthetic-key");
+const checkFailed = new Error("Native signup payment check failed");
+const line = (kind: string, detail: object) =>
+  `[egghead-subscriptions] ${kind} ${JSON.stringify(detail)}`;
 const nothingSold = () => {
   expect(fixture.transaction).not.toHaveBeenCalled();
   expect(fixture.createSession).not.toHaveBeenCalled();
@@ -216,26 +220,62 @@ it.each(["session_open", "pay_open"])(
       fixture.readSession.mockResolvedValueOnce(session);
       return createMembershipCheckout(input);
     };
-    expect(await read({ ...earlier, status: "complete" })).toEqual({
-      status: "refused",
-      reason: "contact-support",
-    });
-    expect(fixture.readSession).toHaveBeenCalledExactlyOnceWith("cs_earlier");
+    await mapInOrder(["paid", "no_payment_required"], async (payment_status) =>
+      expect(await read({ ...earlier, status: "complete", payment_status })).toEqual({
+        status: "refused",
+        reason: "contact-support",
+      }),
+    );
+    // A buyer is waiting, so the read is short.
+    expect(fixture.readSession.mock.calls[0]).toEqual([
+      "cs_earlier",
+      {},
+      { timeout: 5000, maxNetworkRetries: 1 },
+    ]);
     nothingSold();
-    // Anything we can't trust or read is not "hasn't paid".
+    // Anything we can't trust or read is not "hasn't paid", and isn't "has paid".
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const reference = checkoutSupportReference("cs_earlier");
+    const missing = line("alert=earlier-payment-missing", { reference });
+    const unpaid = (status: string | null, payment: string) =>
+      line("alert=earlier-payment-unpaid", { reference, status, payment });
     await mapInOrder(
       [
-        { ...earlier, status: "open", id: "cs_other" },
-        { ...earlier, status: "open", livemode: true },
-        { ...earlier, status: null },
-      ],
-      (session) => expect(read(session)).rejects.toThrow("Native signup payment check failed"),
+        [{ id: "cs_other", status: "open" }, missing],
+        [{ livemode: true, status: "open" }, missing],
+        [{ status: "complete", payment_status: "unpaid" }, unpaid("complete", "unpaid")],
+        [{ status: null, payment_status: "paid" }, unpaid(null, "paid")],
+      ] as const,
+      async ([session, alert]) => {
+        errors.mockClear();
+        await expect(read({ ...earlier, ...session })).rejects.toThrow(checkFailed);
+        expect(errors.mock.calls).toEqual([[alert]]);
+      },
     );
-    fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
-    fixture.readSession.mockRejectedValueOnce(new Error("No such session: cs_earlier"));
-    await expect(createMembershipCheckout(input)).rejects.toThrow(
-      new Error("Native signup payment check failed"),
+    const failing = async (error: Error) => {
+      errors.mockClear();
+      fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+      fixture.readSession.mockRejectedValueOnce(error);
+      await expect(createMembershipCheckout(input)).rejects.toThrow(checkFailed);
+    };
+    const type = "StripeInvalidRequestError";
+    await failing(
+      Object.assign(new Error("No such session: cs_earlier"), { type, code: "resource_missing" }),
     );
+    // Trying again can't help this buyer, so it's an alert.
+    expect(errors.mock.calls).toEqual([[missing]]);
+    expect(warnings).not.toHaveBeenCalled();
+    await failing(Object.assign(new Error("timed out on cs_earlier"), { type: "StripeAPIError" }));
+    expect(errors).not.toHaveBeenCalled();
+    const detail = {
+      source: "stripe",
+      reference,
+      name: "Error",
+      type: "StripeAPIError",
+      code: null,
+    };
+    expect(warnings.mock.calls).toEqual([[line("warning=earlier-payment-unreadable", detail)]]);
     nothingSold();
     // Never paid: they can buy.
     await mapInOrder(["open", "expired"], async (status) =>
@@ -244,10 +284,15 @@ it.each(["session_open", "pay_open"])(
   },
 );
 it("sells nothing while the earlier order can't be read", async () => {
-  fixture.intent.mockRejectedValueOnce(new Error("lost connection"));
-  await expect(createMembershipCheckout(input)).rejects.toThrow(
-    new Error("Native signup payment check failed"),
-  );
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const lost = Object.assign(new Error("lost buyer@example.test"), { code: "ECONNRESET" });
+  fixture.intent.mockRejectedValueOnce(lost);
+  await expect(createMembershipCheckout(input)).rejects.toThrow(checkFailed);
+  expect(warnings.mock.calls).toEqual([
+    [
+      '[egghead-subscriptions] warning=earlier-payment-unreadable {"source":"database","name":"Error","type":null,"code":"ECONNRESET"}',
+    ],
+  ]);
   nothingSold();
 });
 it("the synthetic catalogue object needs items, not a customer field", () => {

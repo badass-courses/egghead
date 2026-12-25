@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   checkoutFailureSession,
   reportSubscriptionSkip,
+  safeErrorSummary,
   SUBSCRIPTION_DATA_ERROR_CODES,
 } from "../subscriptions/alerts";
 import {
@@ -229,8 +230,9 @@ export async function handleCheckoutSessionCompleted(
       await run("record held team order", async () => ({
         outcome: await recordTeamHold(stripeCheckoutSession.id),
       }));
-    } catch {
-      reportTeamHoldUnrecorded(stripeCheckoutSession.id, "failed");
+    } catch (error) {
+      const { name, type, code } = safeErrorSummary(error);
+      reportTeamHoldUnrecorded(stripeCheckoutSession.id, "failed", { name, type, code });
     }
   };
   const { snapshot, skipped } = await loadSnapshotStep(run, loadBilling, detail);

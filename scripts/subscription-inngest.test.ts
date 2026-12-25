@@ -979,7 +979,8 @@ await mapInOrder(
 await test("a held team order whose record step runs out of retries still ends held, with one more alert", async () => {
   const fixture = checkoutHarness({});
   fixture.deps.recordTeamHold = async () => {
-    throw new Error("No answer about buyer@example.invalid");
+    const message = "No answer about buyer@example.invalid";
+    throw Object.assign(new Error(message), { name: "StepError", code: "ECONNRESET" });
   };
   fixture.deps.createRows = async () => {
     throw new SubscriptionDataError("checkout-buyer-unverified", "hold fixture");
@@ -997,7 +998,10 @@ await test("a held team order whose record step runs out of retries still ends h
       .map((call) => String(call.arguments[0]))
       .filter((line) => line.includes("alert=team-hold-unrecorded "));
     assert.equal(lines.length, 1);
-    assert.match(lines[0] ?? "", /"reason":"failed"/);
+    assert.match(
+      lines[0] ?? "",
+      /"reason":"failed","name":"StepError","type":null,"code":"ECONNRESET"/,
+    );
     assert.doesNotMatch(lines[0] ?? "", /buyer@/);
   } finally {
     alerts.mock.restore();

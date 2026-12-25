@@ -5,6 +5,12 @@ import { isMissingTableError } from "../db/missing-table";
 import { isHeldPayment, isOpenPayment } from "../db/native-signup-intents";
 import { getMembershipServices } from "../subscriptions/catalog";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
+import {
+  checkoutSupportReference,
+  reportSubscriptionAlert,
+  reportSubscriptionWarning,
+  safeErrorSummary,
+} from "../subscriptions/alerts";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
@@ -37,6 +43,15 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
   throw new Error("Native signup readiness check failed");
 }
 
+/** While this is thrown, nobody is sold to or told anything. Value-free: a
+ * driver or Stripe error can carry the identity or the session, so only its
+ * name, type and code are logged. */
+const checkFailed = () => new Error("Native signup payment check failed");
+function reportUnreadable(source: "database" | "stripe", error: unknown, reference?: string) {
+  const { name, type, code } = safeErrorSummary(error);
+  reportSubscriptionWarning("earlier-payment-unreadable", { source, reference, name, type, code });
+}
+
 const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string().nullable() }));
 
 /** This identity has paid, and access, Support or a retry still has to finish
@@ -46,7 +61,7 @@ const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string
 export async function hasHeldPayment(
   client: SqlQueryClient,
   identityHmac: string,
-  sessionComplete: (sessionId: string) => Promise<boolean> = membershipSessionComplete,
+  sessionPaid: (sessionId: string) => Promise<boolean> = membershipSessionPaid,
 ): Promise<boolean> {
   const read = await client
     .query(
@@ -61,30 +76,56 @@ export async function hasHeldPayment(
     const [row] = intentPayments.parse(read.rows);
     if (!row) return false;
     if (isHeldPayment(row.state)) return true;
-    return isOpenPayment(row.state) && row.sessionId !== null
-      ? sessionComplete(row.sessionId)
-      : false;
+    return isOpenPayment(row.state) && row.sessionId !== null ? sessionPaid(row.sessionId) : false;
   }
   // No table yet, so nobody has paid here.
   if (isMissingTableError(read.error)) return false;
-  // Value-free: a driver error can carry the identity.
-  throw new Error("Native signup payment check failed");
+  reportUnreadable("database", read.error);
+  throw checkFailed();
 }
 
-/** Stripe's answer about one recorded checkout. Only an open or expired one is
- * unfinished; anything we can't read, or that isn't ours, throws.
+/** A buyer is waiting on this read, and can try again. */
+const SESSION_READ = { timeout: 5000, maxNetworkRetries: 1 };
+const PAID = new Set(["paid", "no_payment_required"]);
+
+/** Stripe's answer about one recorded checkout. An open or expired one is
+ * unfinished, and a complete one counts only once it's paid. Anything else
+ * throws: a completed checkout with no payment may still be charged, and one we
+ * can't read may have been. The buyer stays blocked by a session that is
+ * complete and unpaid, or that Stripe doesn't have, so those raise an alert.
  */
-async function membershipSessionComplete(sessionId: string): Promise<boolean> {
+async function membershipSessionPaid(sessionId: string): Promise<boolean> {
+  const reference = checkoutSupportReference(sessionId);
   const services = getMembershipServices();
-  const session = await services?.payments.stripe.checkout.sessions
-    .retrieve(sessionId)
-    .catch(() => null);
-  if (session?.id === sessionId && session.livemode === services?.configuration.live) {
-    if (session.status === "complete") return true;
-    if (session.status === "open" || session.status === "expired") return false;
+  const read = await (async () => {
+    if (!services) return { error: new Error("Membership payments are unavailable") };
+    return {
+      session: await services.payments.stripe.checkout.sessions.retrieve(
+        sessionId,
+        {},
+        SESSION_READ,
+      ),
+    };
+  })().catch((error: unknown) => ({ error }));
+  if ("error" in read) {
+    if (safeErrorSummary(read.error).code === "resource_missing")
+      reportSubscriptionAlert("earlier-payment-missing", { reference });
+    else reportUnreadable("stripe", read.error, reference);
+    throw checkFailed();
   }
-  // Value-free: a Stripe error can carry the session.
-  throw new Error("Native signup payment check failed");
+  const { session } = read;
+  if (session.id !== sessionId || session.livemode !== services?.configuration.live) {
+    reportSubscriptionAlert("earlier-payment-missing", { reference });
+    throw checkFailed();
+  }
+  if (session.status === "open" || session.status === "expired") return false;
+  if (session.status === "complete" && PAID.has(session.payment_status)) return true;
+  reportSubscriptionAlert("earlier-payment-unpaid", {
+    reference,
+    status: session.status,
+    payment: session.payment_status,
+  });
+  throw checkFailed();
 }
 
 /** hasHeldPayment for the address a signed-in buyer is checking out with. */

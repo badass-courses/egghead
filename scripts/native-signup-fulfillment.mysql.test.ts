@@ -1473,7 +1473,7 @@ function racingStart(
   readers: SignupRouteReaders = liveRouteDeps().routeReaders,
   team?: { interval: "annual"; quantity: number },
   /** What Stripe says about an open order's session. */
-  sessionComplete: (sessionId: string) => Promise<boolean> = async () => false,
+  sessionPaid: (sessionId: string) => Promise<boolean> = async () => false,
 ) {
   const minted: string[] = [];
   const plan = planSignupStartEmail(
@@ -1493,7 +1493,7 @@ function racingStart(
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
       hasHeldPayment: (identityHmac) =>
-        hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionComplete),
+        hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionPaid),
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {

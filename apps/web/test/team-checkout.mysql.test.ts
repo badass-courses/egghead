@@ -32,6 +32,8 @@ import { proFixtureProduct, proFixturePrice } from "../../../scripts/subscriptio
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
+import { continueSignupCheckout } from "../src/signup/native-signup-checkout";
+import { runtimeSignupCheckoutDeps } from "../src/signup/native-signup-checkout-runtime";
 import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import {
   claimSignupCheckoutLink,
@@ -2174,6 +2176,63 @@ it("a guest whose team payment has no delivery yet gets no link to pay again", a
   expect(await startEmail(checkout, "cb_new")).toEqual({ kind: "payment_received" });
   expect(await liveLinks(checkout)).toEqual(links);
   expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+});
+
+for (const form of ["the same team form", "a team form with more seats", "the individual form"])
+  it(`a link emailed before a team payment can't be used to pay again: ${form}`, async () => {
+    const checkout = await start("annual", 5, true);
+    const mail = await startEmail(checkout, "cb_new");
+    assert.ok(mail.kind === "continue_checkout");
+    const linkToken = new URL(mail.url).searchParams.get("t");
+    assert.ok(linkToken);
+    const creates = checkout.creates();
+    checkout.pay();
+    fixture.route.mockResolvedValue({ kind: "cb_new" });
+    if (form === "the individual form")
+      expect(
+        await continueSignupCheckout(
+          {
+            linkToken,
+            selection: {
+              priceId: PRO_PRODUCT + "-annual",
+              quotedCents: String(proSeatCents("annual", 1)),
+              plan: "annual",
+              origin: MEMBERSHIP_ORIGIN,
+              country: "US",
+            },
+          },
+          runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
+        ),
+      ).toEqual({ kind: "link_invalid" });
+    else
+      expect(
+        await openTeamCheckout({
+          buyer: { linkToken },
+          quote: checkout.quoteFor(form === "the same team form" ? 5 : 9),
+          requestOrigin: MEMBERSHIP_ORIGIN,
+          // The form's action sends a failure to Support as well.
+        }).catch(() => support),
+      ).toBe(support);
+    expect(checkout.creates()).toBe(creates);
+    expect(await checkout.intentRow()).toMatchObject({
+      state: "pay_open",
+      sessionId: checkout.opened.id,
+    });
+  });
+
+it("a refunded buyer can buy again once their order is released, and not before", async () => {
+  const checkout = await start("annual", 5, true);
+  checkout.pay();
+  // A refund leaves the session complete and paid, and our record as it was.
+  expect(await startEmail(checkout, "cb_new")).toEqual({ kind: "payment_received" });
+  // What the release leaves behind.
+  await getEggheadMysqlPool().query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ? AND state = 'pay_open'",
+    [checkout.identityHmac],
+  );
+  expect((await startEmail(checkout, "cb_new")).kind).toBe("continue_checkout");
+  const next = await checkout.reserve(6);
+  expect(next.pin.id).not.toBe(checkout.attempt.pin.id);
 });
 
 it("a guest who pays for a team, then signs up, can't pay again as an individual or a team", async () => {
