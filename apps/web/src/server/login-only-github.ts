@@ -1,0 +1,86 @@
+import type { AdapterSession } from "@auth/core/adapters";
+import { z } from "zod";
+
+import { hasDisconnectedGithub } from "../coursebuilder/github-disconnected";
+import { requireConstrainedAuth } from "../coursebuilder/login-only-canary";
+import { getAuthMysqlPool, type AuthSqlConnection } from "../db/auth-database";
+import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
+import { authTransaction } from "../db/auth-transaction";
+import { requireProfileOwner } from "../profile/contracts";
+
+const memberRows = z.array(z.object({ id: z.string(), fields: z.unknown() }));
+const linkRows = z.array(z.object({ providerAccountId: z.string() }));
+
+async function readMember(connection: AuthSqlConnection, sql: string, userId: string) {
+  const [rows] = await connection.execute(sql, [userId]);
+  return memberRows.parse(rows).find((member) => member.id === userId);
+}
+
+/** Store a GitHub sign-in's session unless its member has disconnected GitHub.
+ * Both this and a Disconnect lock the member's row first, so one waits for the
+ * other: a Disconnect that finishes first is seen here, and one that finishes
+ * second ends the session stored here. If the callback ends before the commit,
+ * nothing is stored.
+ */
+export async function storeGithubSession(session: AdapterSession, callback: AbortSignal) {
+  requireConstrainedAuth();
+  return authTransaction(async (connection) => {
+    const member = await readMember(
+      connection,
+      AUTH_QUERY_FINGERPRINTS.userByIdForUpdate,
+      session.userId,
+    );
+    if (!member || hasDisconnectedGithub(member))
+      throw new Error("GitHub sign-in reached a member it may not sign in");
+    callback.throwIfAborted();
+    await connection.execute(AUTH_QUERY_FINGERPRINTS.createSession, [
+      session.sessionToken,
+      session.userId,
+      session.expires,
+    ]);
+    callback.throwIfAborted();
+    return session;
+  }, getAuthMysqlPool("request"));
+}
+
+/** Turn GitHub sign-in off for the signed-in member: leave the note, delete
+ * their stored links, and end every session but this browser's. A session does
+ * not say how it began, so ending the others is the only way to be sure none
+ * came from GitHub. All of it happens, or none.
+ */
+export async function disconnectMemberGithub(input: {
+  actorUserId: string | null;
+  profileUserId: string;
+  emailSignInAvailable: boolean;
+  /** This browser's session, which stays. */
+  sessionToken: string | null;
+}): Promise<{ status: "disconnected" } | { status: "last-sign-in-method" }> {
+  requireConstrainedAuth();
+  const userId = requireProfileOwner(input.actorUserId, input.profileUserId);
+  if (!input.emailSignInAvailable) return { status: "last-sign-in-method" };
+  await authTransaction(async (connection) => {
+    await connection.execute(AUTH_QUERY_FINGERPRINTS.noteGithubDisconnected, [
+      new Date().toISOString(),
+      userId,
+    ]);
+    const member = await readMember(connection, AUTH_QUERY_FINGERPRINTS.userById, userId);
+    if (!member || !hasDisconnectedGithub(member))
+      throw new Error("The GitHub disconnect was not stored");
+    const [links] = await connection.execute(AUTH_QUERY_FINGERPRINTS.githubLinksByUser, [userId]);
+    await Promise.all(
+      linkRows
+        .parse(links)
+        .map((link) =>
+          connection.execute(AUTH_QUERY_FINGERPRINTS.deleteGithubLink, [
+            userId,
+            link.providerAccountId,
+          ]),
+        ),
+    );
+    await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteOtherSessions, [
+      userId,
+      input.sessionToken ?? "",
+    ]);
+  }, getAuthMysqlPool("request"));
+  return { status: "disconnected" };
+}

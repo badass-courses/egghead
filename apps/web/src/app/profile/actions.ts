@@ -1,15 +1,20 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { isEmailAuthConfigured, isGithubConnectAvailable } from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { sessionToken } from "../../coursebuilder/github-callback";
+import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
+import { withLoginOnlyRequestPhase } from "../../coursebuilder/login-only-deferred-work";
 import { profileNameSchema } from "../../profile/contracts";
 import { updatePrivateProfileName } from "../../profile/data";
 import { disconnectPrivateGithubAccount } from "../../profile/github-disconnect";
 import { isReadOnlyBeta } from "../../runtime";
 import { signIn, signOut } from "../../server/auth";
+import { disconnectMemberGithub } from "../../server/login-only-github";
 import { getMembershipBillingPortalUrl } from "../../subscriptions/billing";
 
 export type GithubDisconnectActionResult =
@@ -79,11 +84,23 @@ export async function disconnectGithubAccount(): Promise<GithubDisconnectActionR
   if (!currentUser?.id) return { status: "unauthorized" };
 
   try {
-    const result = await disconnectPrivateGithubAccount({
+    const owner = {
       actorUserId: currentUser.id,
       profileUserId: currentUser.id,
       emailSignInAvailable: isEmailAuthConfigured() && Boolean(currentUser.email?.trim()),
-    });
+    };
+    if (isLoginOnlyCanary()) {
+      const sent = new Headers(await headers());
+      const result = await withLoginOnlyRequestPhase(async () =>
+        disconnectMemberGithub({
+          ...owner,
+          sessionToken: sessionToken(sent, true) ?? sessionToken(sent, false),
+        }),
+      );
+      if (result.status === "disconnected") revalidatePath("/profile");
+      return result;
+    }
+    const result = await disconnectPrivateGithubAccount(owner);
 
     if (result.status === "disconnected") {
       revalidatePath("/profile");
