@@ -362,6 +362,20 @@ describe("existing members sign in", () => {
       "postmark",
     ]);
   });
+  it("and the session answer holds only what the site uses", async () => {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    const [[token, stored] = []] = [...db.sessions];
+    const member = db.users.get("member");
+    Object.assign(member ?? {}, { role: "contributor", fields: '{"synthetic":"private"}' });
+    const answer = await (await request(jar, "session")).text();
+    expect(JSON.parse(answer)).toEqual({
+      user: { id: "member", name: "Synthetic", email: MEMBER, image: null, role: "contributor" },
+      expires: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+    });
+    expect(stored).toMatchObject({ userId: "member" });
+    expect(answer).not.toContain(String(token));
+  });
   it("on the production apex, which needs no pilot flag", async () => {
     vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
