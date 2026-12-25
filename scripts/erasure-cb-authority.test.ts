@@ -14,6 +14,7 @@ import { readFile } from "node:fs/promises";
 import { railsAccountHmac } from "./erasure-cb-deletion-log";
 import {
   axiomAuthoritySchema,
+  AUTHORITY_API_HOST,
   AUTHORITY_ROW_LIMIT,
   canonicalAuthorityBytes,
   custodyEraseRecordSchema,
@@ -129,6 +130,8 @@ void test("authority pins its region's address and refuses every alternate host 
   let calls = 0;
   const http: typeof fetch = (url, options) => {
     calls++;
+    // The receipt says where the query went, so the two must be the same.
+    assert.equal(new URL(z.string().parse(url)).host, AUTHORITY_API_HOST);
     return httpFor(rows)(url, options);
   };
   await sequence(

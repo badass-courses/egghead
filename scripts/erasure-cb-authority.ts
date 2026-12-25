@@ -107,7 +107,8 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
   if (input.apiHost !== undefined && input.apiHost !== apiHost) refuse("AXIOM_API_HOST_REFUSED");
   const query = async (apl: string) => {
     const response = await (input.http ?? fetch)(
-      `https://${apiHost}/v1/query/_apl?format=tabular&nocache=true`,
+      // Written out, so the outbound check can see it's fixed. The host is AUTHORITY_API_HOST.
+      "https://us-east-1.aws.edge.axiom.co/v1/query/_apl?format=tabular&nocache=true",
       {
         method: "POST",
         redirect: "error",
