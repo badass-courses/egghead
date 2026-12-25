@@ -173,6 +173,8 @@ export async function resolveMembershipIdentity(
   if (ids.size > 1) return rails("ambiguous_index");
   if (index.hits.some((hit) => hit.hasLiveRailsSubscription))
     return rails("live_rails_subscription");
+  const isFormerAddress = () =>
+    guarded("former_address_read_failed", () => readers.isFormerAddress(emailNormalized));
   const [only] = ids;
   if (
     only !== undefined &&
@@ -180,13 +182,14 @@ export async function resolveMembershipIdentity(
       readers.railsIdHeldByOtherCbUser(only, emailNormalized),
     ))
   )
-    return rails("rails_id_already_linked");
+    // An operator's move leaves the member's Rails id on their account, so the
+    // index can still list the address they left. That is a former address.
+    return rails((await isFormerAddress()) ? "former_address" : "rails_id_already_linked");
   if (await guarded("cb_user_read_failed", () => readers.cbUserExists(emailNormalized)))
     return { kind: "existing_cb_account" };
   // After the account check: a member who holds this address now keeps it. With
   // no holder, a sign-up here would start a second account beside the member's.
-  if (await guarded("former_address_read_failed", () => readers.isFormerAddress(emailNormalized)))
-    return rails("former_address");
+  if (await isFormerAddress()) return rails("former_address");
   return only === undefined ? { kind: "cb_new" } : { kind: "cb_link", railsUserId: only };
 }
 

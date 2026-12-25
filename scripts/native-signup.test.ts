@@ -154,25 +154,41 @@ void test("a held paid order comes before every fallback, on either site, for in
   await mapInOrder(starts, (input) =>
     mapInOrder(fallbacks, async ([route, overrides]) => {
       const label = `${"team" in input ? "team" : "individual"} ${JSON.stringify(route)}`;
-      const send = (held: () => Promise<boolean>, classicSells = true) =>
+      const send = (
+        held: () => Promise<boolean>,
+        classicSells = true,
+        account: Partial<SignupStartPlanDeps> = {},
+      ) =>
         planSignupStartEmail(
           input,
           fakeDeps(route, {
             ...overrides,
+            ...account,
             hasHeldPayment: held,
             classicSells: () => classicSells,
           }).deps,
         );
       const received = { kind: "payment_received" };
-      assert.deepEqual(await send(async () => true), received, label);
       // An erased address gets no mail at all once this site is egghead.io.
       const erased = route.kind === "rails" && route.reason === "suppressed";
-      assert.deepEqual(await send(async () => true, false), erased ? null : received, label);
+      // Paid comes first whether or not they have an account here. With one, an
+      // existing-account route signs them in before anything is held.
+      const accounts = [null, ...(route.kind === "rails" ? ["user-1"] : [])];
+      await mapInOrder(accounts, async (userId) => {
+        const paid = (classicSells: boolean) =>
+          send(async () => true, classicSells, { existingUserId: async () => userId });
+        assert.deepEqual(await paid(true), received, `${label} ${userId}`);
+        assert.deepEqual(await paid(false), erased ? null : received, `${label} ${userId}`);
+      });
       const help = { kind: "checkout_help", url: `${ORIGIN}/login` };
       const unpaid = await send(async () => false);
       if ("team" in input) assert.equal(unpaid?.kind, "team_support", label);
       else if (movedAway(route, overrides)) assert.deepEqual(unpaid, help, label);
       else assert.equal(unpaid?.kind, "rails_checkout", label);
+      const after = await send(async () => false, false);
+      if (erased) assert.equal(after, null, label);
+      else if ("team" in input) assert.equal(after?.kind, "team_support", label);
+      else assert.ok(after?.kind.startsWith("checkout_"), label);
       // Unreadable is not "hasn't paid": the start fails and nothing is sent.
       await mapInOrder([true, false], (classicSells) =>
         assert.rejects(
@@ -209,6 +225,9 @@ const urlOf = (result: SignupStartPlan | null) =>
 const heldAfterSwitch = (reason: RailsRouteReason, overrides: Partial<SignupStartPlanDeps> = {}) =>
   plan({ kind: "rails", reason }, { classicSells: () => false, ...overrides });
 
+const heldLine = (reason: string, team = "no") =>
+  `[egghead-subscriptions] warning=signup-held {"reason":"${reason}","team":"${team}"}`;
+
 void test("once this site is egghead.io, every held address gets a way forward, and never a classic link", async (t) => {
   const warned = t.mock.method(console, "warn", () => {});
   const later = new Set<RailsRouteReason>(["index_unavailable", "flag_off"]);
@@ -240,13 +259,68 @@ void test("once this site is egghead.io, every held address gets a way forward, 
     );
   });
   // The reason is logged for counting, with nothing about the person.
-  assert.equal(warned.mock.callCount(), (REASONS.length - 1) * 2);
-  for (const { arguments: line } of warned.mock.calls) {
-    assert.match(
-      String(line),
-      /^\[egghead-subscriptions\] warning=signup-held \{"reason":"[a-z_]+","team":"no"\}$/,
-    );
-  }
+  const logged = () => {
+    const lines = warned.mock.calls.map((call) => String(call.arguments));
+    warned.mock.resetCalls();
+    return lines;
+  };
+  assert.deepEqual(
+    logged(),
+    REASONS.flatMap((reason) =>
+      reason === "suppressed" ? [] : [heldLine(reason), heldLine(reason)],
+    ),
+  );
+  const after = { classicSells: () => false, ...NO_ACCOUNT };
+  await plan({ kind: "existing_cb_account" }, after);
+  await plan({ kind: "cb_new" }, { ...after, intentStoreReady: async () => false });
+  await planSignupStartEmail(
+    {
+      emailNormalized: EMAIL,
+      plan: "annual",
+      team: { interval: "annual", quantity: 5 },
+      origin: ORIGIN,
+    },
+    fakeDeps({ kind: "rails", reason: "former_address" }, after).deps,
+  );
+  assert.deepEqual(logged(), [
+    heldLine("account_moved"),
+    heldLine("intent_store_missing"),
+    heldLine("former_address", "yes"),
+  ]);
+});
+
+void test("before the switch, someone with an account on a moved address gets a sign-in link", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const { result } = await plan({ kind: "rails", reason: "former_address" });
+  assert.equal(result?.kind, "sign_in");
+});
+
+void test("a failed account read keeps the window open, and a failed log line keeps the email", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const unreadable = fakeDeps(
+    { kind: "rails", reason: "live_rails_subscription" },
+    {
+      classicSells: () => false,
+      existingUserId: async () => {
+        throw new Error("read failed");
+      },
+    },
+  );
+  await assert.rejects(
+    planSignupStartEmail(
+      { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN },
+      unreadable.deps,
+    ),
+    /read failed/,
+  );
+  assert.equal(
+    unreadable.calls.some((call) => call.startsWith("reserve")),
+    false,
+  );
+  warn.mock.mockImplementation(() => {
+    throw new Error("log failed");
+  });
+  assert.equal((await heldAfterSwitch("former_address", NO_ACCOUNT)).result?.kind, "checkout_help");
 });
 
 void test("a held start mails one inbox once per window, and a refusal mints nothing", async (t) => {

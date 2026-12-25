@@ -1218,6 +1218,18 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
         railsIdHeldByOtherCbUser: async () => true,
       },
     ],
+    // The same, once the member who has that Rails id was moved off the address.
+    [
+      "former_address",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: false }],
+        },
+        railsIdHeldByOtherCbUser: async () => true,
+        isFormerAddress: async () => true,
+      },
+    ],
   ];
   await mapInOrder(routes, async ([reason, readers]) => {
     const buyer = await guest(`r4-route-${reason}`);

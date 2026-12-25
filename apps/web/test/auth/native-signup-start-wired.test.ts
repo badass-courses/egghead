@@ -12,7 +12,7 @@ const EMAIL = "buyer-wired@example.invalid";
 const fixture = vi.hoisted(() => ({
   after: [] as (() => Promise<void>)[],
   events: [] as string[],
-  sent: [] as { to: string; subject: string; text: string }[],
+  sent: [] as { to: string; subject: string; text: string; html: string }[],
   route: { kind: "cb_new" } as SignupRoute,
   ready: true,
   held: false as boolean | "unreadable",
@@ -52,7 +52,7 @@ vi.mock("../../src/server/beta-auth-storage", () => ({
   createDeferredLoginOnlyStorage: () => ({}),
 }));
 vi.mock("../../src/coursebuilder/email-delivery", () => ({
-  sendEmail: async (email: { to: string; subject: string; text: string }) => {
+  sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
     fixture.events.push("send");
     fixture.sent.push(email);
     return { status: "sent" };
@@ -207,6 +207,21 @@ it("a held-payment read that fails sends nothing, and logs a line that names nob
 });
 
 const held = (reason: RailsRouteReason): SignupRoute => ({ kind: "rails", reason });
+/** Every link in a mail, and the page a sign-in link goes on to. */
+function linksIn({ text, html }: { text: string; html: string }) {
+  const links = [...`${text} ${html.replaceAll("&amp;", "&")}`.matchAll(/https?:[^\s"<]+/g)].map(
+    ([link]) => new URL(link),
+  );
+  return links.flatMap((link) => {
+    const next = link.searchParams.get("next");
+    return next ? [link.href, new URL(next, link).href] : [link.href];
+  });
+}
+const noClassicLink = (email: { text: string; html: string }) => {
+  const links = linksIn(email);
+  expect(links.length).toBeGreaterThanOrEqual(2);
+  for (const link of links) expect(new URL(link).searchParams.get("checkout")).not.toBe("classic");
+};
 
 it("before the switch, an address a member was moved off gets the short note, not a link to buy", async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -217,7 +232,7 @@ it("before the switch, an address a member was moved off gets the short note, no
   expect(fixture.sent.map((email) => email.subject)).toEqual([
     "We couldn't open your egghead checkout",
   ]);
-  expect(fixture.sent[0]?.text).not.toContain("checkout=classic");
+  fixture.sent.forEach(noClassicLink);
 });
 
 it("once this site is egghead.io, a held address still gets the same response, and never a classic link", async () => {
@@ -238,7 +253,10 @@ it("once this site is egghead.io, a held address still gets the same response, a
     expect(fixture.events).toEqual(["after-scheduled", "response"]);
     await drainAfter();
     expect(fixture.sent.map((email) => email.subject)).toEqual(subject ? [subject] : []);
-    for (const email of fixture.sent) expect(email.text).not.toContain("checkout=classic");
+    fixture.sent.forEach(noClassicLink);
+    // Someone with an account goes on to the plan they chose.
+    if (subject === "Sign in to egghead")
+      expect(fixture.sent.flatMap(linksIn).some((link) => link.includes("plan=annual"))).toBe(true);
     return response;
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
