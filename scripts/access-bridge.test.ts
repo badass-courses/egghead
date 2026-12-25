@@ -8,6 +8,7 @@ import {
   buildBridgePlan,
   bridgeMismatch,
   bridgeBinding,
+  noneCanBeMade,
 } from "../apps/web/src/access/access-bridge-plan";
 import { liftedForAccount } from "../apps/web/src/access/account-lift";
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
@@ -1289,4 +1290,42 @@ await test("the bridge ends a managed grant 30 days after the team's paid-to day
   const later = [["extend", "2027-01-10T00:00:00.000Z"]];
   assert.deepEqual(await extended("2026-11-01T00:00:00.000Z"), later);
   assert.deepEqual(await extended("2026-12-01T00:00:00.000Z"), later);
+});
+
+await test("the bridge never brings a managed end forward and never reopens a closed grant", async () => {
+  const early = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  early.snapshot.entitlements.push(managedGrant("2027-02-01T00:00:00.000Z"));
+  const kept = await buildBridgePlan(early);
+  assert.deepEqual(managedOps(kept), []);
+  assert.equal(kept.counts["would-shorten-or-end"], 1);
+  assert.deepEqual(
+    kept.would.map((entry) => [entry.reason, entry.proposedExpiresAt]),
+    [["shortening", "2027-01-10T00:00:00.000Z"]],
+  );
+
+  const closed = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  closed.snapshot.entitlements.push({
+    ...managedGrant("2026-11-01T00:00:00.000Z"),
+    deletedAt: "2026-11-02T00:00:00.000Z",
+  });
+  const left = await buildBridgePlan(closed);
+  assert.deepEqual(managedOps(left), []);
+  assert.equal(left.counts.ambiguous, 1);
+});
+
+await test("an old grant is written only when the plan knows the dated ones and none can be made", () => {
+  const row = oldGrant(null);
+  assert.equal(
+    noneCanBeMade([], () => true),
+    false,
+    "no dated grant at all: we don't know why",
+  );
+  assert.equal(
+    noneCanBeMade([row, row], () => true),
+    true,
+  );
+  assert.equal(
+    noneCanBeMade([row, managedGrant(null)], (entry) => entry === row),
+    false,
+  );
 });

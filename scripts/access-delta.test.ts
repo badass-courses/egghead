@@ -323,6 +323,18 @@ async function writeExportIn(
   return file;
 }
 
+/** Stop after this many changes, one per batch. */
+const oneByOne = (count: string) => ["--batch-size", "1", "--max-batches", count];
+
+/** The managed ends and the clock in a saved receipt. */
+async function managedEndsIn(out: string, name: string) {
+  const value: unknown = JSON.parse(await readFile(path.join(out, name), "utf8"));
+  assert.ok(typeof value === "object" && value !== null && "backingGrants" in value);
+  assert.ok(typeof value.backingGrants === "object" && value.backingGrants !== null);
+  assert.ok("managedEnds" in value.backingGrants && "analysisClock" in value);
+  return { ends: value.backingGrants.managedEnds, clock: value.analysisClock };
+}
+
 /** The plan sha a dry run saved in `out`. */
 async function planShaIn(out: string) {
   return parsePlan(await readFile(path.join(out, "plan.json"), "utf8")).planSha256;
@@ -1787,7 +1799,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       {
         ops: unheld.plan.ops,
         heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
-        endedManagedGrants: result.plan.endedManagedGrants,
+        managedEnds: result.plan.managedEnds,
         barePro: result.plan.barePro,
         heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
       },
@@ -1850,7 +1862,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
         {
           ops: [revoke],
           heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
-          endedManagedGrants: result.plan.endedManagedGrants,
+          managedEnds: result.plan.managedEnds,
           barePro: result.plan.barePro,
           heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
         },
@@ -2054,7 +2066,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
     const result = analyze(held, julySnapshot(), NOW_MS);
     const scope = {
       heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
-      endedManagedGrants: result.plan.endedManagedGrants,
+      managedEnds: result.plan.managedEnds,
       barePro: result.plan.barePro,
       heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
     };
@@ -5221,20 +5233,20 @@ void describe(
         assert.match(reviewed.stderr, /gate FAIL/);
         assert.match(
           reviewed.stderr,
-          /managed_team_not_paid 1 .*; 0 other removals for those people; 0 more on such teams are held/,
+          /managed_team_not_paid 1 .*managed_team_dated 0 .*; 0 other removals for people on ended teams; 0 have their end already; 0 are kept/,
         );
         assert.deepEqual(await images(), open, "a dry run writes nothing");
         const unapproved = await apply(stopped, out, ["--expect-plan", await planShaIn(out)]);
         assert.equal(unapproved.code, 1);
-        assert.match(unapproved.stderr, /--accept-ended-managed/);
-        const sha = /managed_team_not_paid 1 .*sha256 ([0-9a-f]{64})/.exec(reviewed.stderr)?.[1];
+        assert.match(unapproved.stderr, /--accept-managed-ends/);
+        const sha = /managed_team_not_paid 1 .*sha256 ([0-9a-f]{64});/.exec(reviewed.stderr)?.[1];
         assert.ok(sha);
         // No managed grant is given any more, so the first-run count is 0.
         const accept = [
           ...FIXTURE_ACCEPT_ARGS.map((arg) =>
             arg === "rails_managed_subscription=1" ? "rails_managed_subscription=0" : arg,
           ),
-          "--accept-ended-managed",
+          "--accept-managed-ends",
           sha,
         ];
         const ended = await load("ended", stopped, accept);
@@ -5264,6 +5276,112 @@ void describe(
         assert.equal((await runtimeAccess(user, 555, clock)).granted, true);
         assert.equal((await runtimeAccess(user, 555, midnight(56) - 1000)).granted, true);
         assert.equal((await runtimeAccess(user, 555, midnight(56))).granted, false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("managed end: a stopped run for chosen people resumes on the same approval and clock", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-managed-resume-"));
+      const clock = Date.now() - 60_000;
+      const day = (days: number) => new Date(clock + days * 86_400_000).toISOString().slice(0, 10);
+      /** Everybody here is on a managed team: 120 and 103 on one that will cancel, 122 and 121 on another. */
+      const teams = [
+        ["7702", "121"],
+        ["7702", "122"],
+        ["7705", "103"],
+        ["7705", "120"],
+      ] as const;
+      const exportTeams = async (name: string, cancelled: boolean) => {
+        const file = path.join(dir, name);
+        const lines = shiftFixtureDates(novemberData(), clock).filter(
+          (line) =>
+            !line.includes('"managed_subscription"') &&
+            !(cancelled && line.includes('"railsAccountSubscriptionId":"9003"')),
+        );
+        const managed = teams.map(([team, person]) =>
+          JSON.stringify({
+            ...backingGrant("managed_subscription", team, person, {
+              currentPeriodEnd: team === "7705" && cancelled ? day(-10) : day(-29),
+            }),
+            heldReason: team === "7705" && cancelled ? "cancelled" : "period_end_stale",
+          }),
+        );
+        await writeFile(file, exportText([...lines, ...managed], new Date(clock).toISOString()));
+        return file;
+      };
+      const backing = (managed: number) =>
+        FIXTURE_ACCEPT_ARGS.map((arg) =>
+          arg === "rails_managed_subscription=1" ? `rails_managed_subscription=${managed}` : arg,
+        );
+      const write = ["--apply", "--confirm-database", database];
+      const open = () =>
+        query(
+          "SELECT sourceId FROM egghead_Entitlement WHERE sourceType = 'rails_managed_subscription' AND expiresAt IS NULL AND deletedAt IS NULL ORDER BY sourceId",
+        );
+      try {
+        const first = await exportTeams("first.jsonl", false);
+        const firstOut = path.join(dir, "first");
+        const load = ["--export", first, "--out", firstOut, ...backing(4)];
+        assert.match((await cliRaw(load)).stderr, /gate pass/);
+        const expected = ["--expect-plan", await planShaIn(firstOut)];
+        const loaded = await cliRaw([...load, ...write, ...expected]);
+        assert.equal(loaded.code, 0, loaded.stderr);
+        // As it is in CourseBuilder today: none of them has an end date.
+        await query(
+          "UPDATE egghead_Entitlement SET expiresAt = NULL WHERE sourceType = 'rails_managed_subscription'",
+        );
+        assert.equal((await open()).length, 4);
+
+        // One team cancels, and 103's own plan is gone too. 120 isn't chosen.
+        const file = await exportTeams("second.jsonl", true);
+        const onlyFile = path.join(dir, "only.txt");
+        await writeFile(onlyFile, "103\n121\n122\n");
+        const given = ["--export", file, "--only-users", onlyFile, ...backing(2)];
+        const look = await cliRaw([...given, "--out", path.join(dir, "look")]);
+        assert.match(look.stderr, /gate FAIL/);
+        assert.match(look.stderr, /managed_team_not_paid 1 .*managed_team_dated 2 /);
+        const sha = /sha256 ([0-9a-f]{64}); [1-9]\d* other removals for people/.exec(
+          look.stderr,
+        )?.[1];
+        assert.ok(sha);
+        const out = path.join(dir, "approved");
+        const approvedRun = [...given, "--out", out, "--accept-managed-ends", sha];
+        const dry = await cliRaw(approvedRun);
+        assert.match(dry.stderr, /gate pass/);
+        const approved = await managedEndsIn(out, "receipt.json");
+        const planned = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const kinds = planned.ops.map((op) => op.kind);
+        assert.deepEqual(kinds, [
+          "entitlement_update",
+          "entitlement_update",
+          "entitlement_update",
+          "membership_revoke",
+          "entitlement_revoke",
+          "entitlement_revoke",
+        ]);
+        assert.equal(planned.managedOtherRemovals.length, 3);
+
+        // Stopped after one date, and again after 103's seat is gone.
+        const plan = ["--expect-plan", await planShaIn(out), "--confirm-database", database];
+        const stopped = await cliRaw([...approvedRun, ...plan, "--apply", ...oneByOne("1")]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const further = await cliRaw([...approvedRun, ...plan, "--resume", ...oneByOne("3")]);
+        assert.equal(further.code, 3, further.stderr);
+        const halfway = await managedEndsIn(out, "resume-receipt.json");
+        const done = await cliRaw([...approvedRun, ...plan, "--resume"]);
+        assert.equal(done.code, 0, done.stderr);
+        const finished = await managedEndsIn(out, "resume-receipt.json");
+        for (const receipt of [halfway, finished]) assert.deepEqual(receipt, approved);
+        assert.equal(approved.clock, new Date(clock).toISOString(), "the export's own clock");
+        assert.deepEqual(
+          (await open()).map((row) => row["sourceId"]),
+          ["7705:120"],
+          "nobody else got a date",
+        );
+        assert.equal((await runtimeAccess(ids.user("103"), 555, clock)).granted, false);
+        assert.equal((await runtimeAccess(ids.user("122"), 555, clock)).granted, true);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

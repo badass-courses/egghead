@@ -140,6 +140,17 @@ INSERT INTO subscriptions (id, user_id, cancelled_on, stripe_id) VALUES
   (11, 11, '2026-01-01', 'cus_FixtureOne');
 INSERT INTO subscriptions (id, user_id, stripe_id) VALUES (12, 12, 'cus_FixtureOne');
 INSERT INTO gifts (id, user_id, claimed_at) VALUES (1, 11, now());
+-- Managed teams, one member each: paid, late, cancelled and late, cancelled without a
+-- date, no date, no subscription, and one that is switched off.
+INSERT INTO subscriptions (id, "currentPeriodEnd", cancelled_on) VALUES
+  (201, current_date, NULL), (202, current_date - 40, NULL),
+  (203, current_date - 40, current_date - 45), (204, NULL, current_date - 45),
+  (205, NULL, NULL), (207, current_date, NULL);
+INSERT INTO managed_subscriptions (id, subscription_id, is_active)
+  SELECT n, CASE WHEN n <> 306 THEN n - 100 END, n <> 307 FROM generate_series(301, 307) n;
+INSERT INTO users (id, email, managed_subscription_id)
+  SELECT n + 100, 'member-' || (n + 100) || '@example.test', n FROM generate_series(301, 307) n;
+INSERT INTO users_roles SELECT n, 1 FROM generate_series(401, 407) n;
 `;
 
 const match = (
@@ -198,6 +209,22 @@ await test(
       [["11", null]],
     );
     assert.equal(parsed.manifest.backedWithoutPro?.legacy_subscription, 1);
+    // A team that cancelled says so even when its date is long past or missing.
+    assert.deepEqual(
+      new Map(
+        parsed.backingGrants
+          .filter((grant) => grant.source === "managed_subscription")
+          .map((grant) => [grant.railsUserId, grant.heldReason]),
+      ),
+      new Map([
+        ["401", null],
+        ["402", "period_end_stale"],
+        ["403", "cancelled"],
+        ["404", "cancelled"],
+        ["405", "no_period_end"],
+        ["406", "no_subscription"],
+      ]),
+    );
 
     // The second running plan is under another account of the same customer, so
     // counting only this account's plans would cover the old grant. It stays,

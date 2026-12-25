@@ -618,6 +618,9 @@ export type DeltaOp =
 export const COVERED_BY_ACCOUNT_GRANT = "covered_by_account_grant";
 /** A managed grant dated because Rails no longer shows its team as paid. */
 export const MANAGED_TEAM_NOT_PAID = "managed_team_not_paid";
+/** A managed row that had no end gets one, or its end moves earlier: each needs an approval. */
+export const MANAGED_FIRST_END = "managed_first_end";
+export const MANAGED_EARLIER_END = "managed_earlier_end";
 
 /** What a closed row says about who closed it and why. Giving it back removes both. */
 export function revokedStamp(
@@ -1213,6 +1216,11 @@ export interface EndedManagedGrant extends HeldLegacySubscription {
   readonly expiresAt: string;
 }
 
+/** A managed grant and its end. `in_grace`: past the paid-to day, inside the days after it. */
+export type ManagedEnd = Omit<EndedManagedGrant, "reason"> & {
+  readonly reason: HeldLegacySubscription["reason"] | "paid" | "in_grace";
+};
+
 /**
  * Days a managed team that hasn't cancelled keeps access after its paid-to day.
  * Only an import moves the end forward when the team pays, and imports are run
@@ -1395,6 +1403,15 @@ type BackingFacts = Pick<
   RailsBackingGrant,
   "source" | "railsSourceId" | "railsUserId" | "expiresAt" | "currentPeriodEnd" | "heldReason"
 >;
+
+/** The approval a managed row's change needs, by its reasons: none for a later end. */
+function managedEndReasons(
+  change: { readonly reasons: readonly string[] },
+  existing: Pick<CbEntitlement, "expiresAt"> | undefined,
+): string[] {
+  if (!change.reasons.includes("expires_at_earlier")) return [];
+  return [existing?.expiresAt ? MANAGED_EARLIER_END : MANAGED_FIRST_END];
+}
 
 /** Gifts end on their own clock, managed teams after their paid-to day, legacy subscriptions never. */
 function backingEnd(grant: BackingFacts) {
@@ -1887,9 +1904,13 @@ export interface DeltaPlan {
   readonly heldLegacySubscriptions: readonly HeldLegacySubscription[];
   /** Unpaid managed teams with no paid-to date, or no live row to put it on: granted nothing. */
   readonly heldManagedSubscriptions: readonly HeldLegacySubscription[];
-  /** Managed rows this plan dates because Rails no longer shows their team as paid. */
-  readonly endedManagedGrants: readonly EndedManagedGrant[];
-  /** Every live one, with rows that have their end already. */
+  /** Managed rows without a paid-to date, of people something else grants: only the row is kept. */
+  readonly keptManagedSubscriptions: readonly HeldLegacySubscription[];
+  /** Managed rows this plan gives a first or an earlier end, whether or not their team pays. */
+  readonly managedEnds: readonly ManagedEnd[];
+  /** Every managed grant of a team that pays or is in the grace, with its end. */
+  readonly paidManaged: readonly ManagedEnd[];
+  /** Every live row on a team Rails no longer shows as paid, with rows that have their end already. */
   readonly endedManaged: readonly EndedManagedGrant[];
   /** Everyone with a live managed row on such a team, whether or not this plan changes it. */
   readonly endedManagedUserIds: ReadonlySet<string>;
@@ -1978,16 +1999,44 @@ export function deltaScope(
   const orphanIds = new Set(railsExport.orphanRailsUserIds);
   // Rails can leave a team switched on after it cancels or stops paying. A
   // member's live row then gets its end, and nothing about that person is held.
+  const managedRowId = (grant: Pick<RailsBackingGrant, "railsSourceId" | "railsUserId">) =>
+    projectionIds.entitlement(backingKey({ source: "managed_subscription", ...grant }));
+  // Without a usable date a live row stays as it is and is listed.
+  const undatedManaged = backing.heldManaged.filter(
+    (held) =>
+      managedAccessEnd({ ...held, heldReason: held.reason }) === null &&
+      !orphanIds.has(held.railsUserId) &&
+      cover.rowState(managedRowId(held)) === "live",
+  );
+  // Somebody with nothing but managed teams is held whole for such a row.
+  const undatedOnlyIds = new Set(
+    undatedManaged.map((held) => held.railsUserId).filter((id) => !grantedAnotherWay.has(id)),
+  );
   const endedManaged = backing.heldManaged.flatMap((held): EndedManagedGrant[] => {
     const expiresAt = managedAccessEnd({ ...held, heldReason: held.reason });
-    const entitlementId = projectionIds.entitlement(
-      backingKey({ source: "managed_subscription", ...held }),
-    );
+    const entitlementId = managedRowId(held);
     return expiresAt === null ||
       orphanIds.has(held.railsUserId) ||
+      undatedOnlyIds.has(held.railsUserId) ||
       cover.rowState(entitlementId) !== "live"
       ? []
       : [{ ...held, entitlementId, expiresAt }];
+  });
+  const paidManaged = backing.live.flatMap((grant): ManagedEnd[] => {
+    const expiresAt = managedAccessEnd(grant);
+    const paidThrough = managedAccessEnd({ ...grant, heldReason: "cancelled" });
+    if (grant.source !== "managed_subscription" || expiresAt === null || paidThrough === null)
+      return [];
+    return [
+      {
+        railsSourceId: grant.railsSourceId,
+        railsUserId: grant.railsUserId,
+        currentPeriodEnd: railsTimestampToIso(grant.currentPeriodEnd),
+        reason: Date.parse(paidThrough) > nowMs ? "paid" : "in_grace",
+        entitlementId: managedRowId(grant),
+        expiresAt,
+      },
+    ];
   });
   const endedManagedIds = new Set(endedManaged.map((ended) => ended.railsUserId));
   const heldManaged = backing.heldManaged.filter(
@@ -2095,6 +2144,8 @@ export function deltaScope(
     barePro,
     heldLegacy,
     heldManaged,
+    keptManaged: undatedManaged.filter((held) => !undatedOnlyIds.has(held.railsUserId)),
+    paidManaged,
     endedManaged,
     staleByGrantedUser,
     projectedExport,
@@ -2385,6 +2436,8 @@ export function computeDeltaPlan(
     });
   }
 
+  const paidManagedById = new Map(scope.paidManaged.map((paid) => [paid.entitlementId, paid]));
+  const managedEnds: ManagedEnd[] = [];
   for (const entitlement of expected.entitlements.values()) {
     const existing = entitlementsById.get(entitlement.id);
     const change = classifyEntitlement(entitlement, existing);
@@ -2397,17 +2450,24 @@ export function computeDeltaPlan(
       continue;
     }
     if (change) {
+      const paid = paidManagedById.get(entitlement.id);
+      const endReasons = paid === undefined ? [] : managedEndReasons(change, existing);
+      if (paid !== undefined && endReasons.length > 0) managedEnds.push(paid);
       ops.push({
         kind: change.kind,
         key: opKey(change.kind, entitlement.id),
         entitlement,
-        reasons: change.reasons,
+        reasons: [...endReasons, ...change.reasons],
       });
     }
   }
 
   const endedManagedById = new Map(scope.endedManaged.map((ended) => [ended.entitlementId, ended]));
-  const endedManagedGrants: EndedManagedGrant[] = [];
+  const keptManagedRowIds = new Set(
+    scope.keptManaged.map((kept) =>
+      projectionIds.entitlement(backingKey({ source: "managed_subscription", ...kept })),
+    ),
+  );
   const coveredById = new Map(scope.covered.map(({ entry }) => [entry.entitlementId, entry]));
   const coveredByAccountGrant: CoveredLegacyGrant[] = [];
   let revokeHeldForIdentity = 0;
@@ -2431,13 +2491,19 @@ export function computeDeltaPlan(
       // Paid to a later day: Rails' side has no grant for them, so this row is accepted by name.
       if (Date.parse(ended.expiresAt) > nowMs) heldEntitlementIds.add(row.id);
       if (change === null) continue;
-      endedManagedGrants.push(ended);
+      const endReasons = managedEndReasons(change, row);
+      if (endReasons.length > 0) managedEnds.push(ended);
       ops.push({
         kind: change.kind,
         key: opKey(change.kind, row.id),
         entitlement,
-        reasons: [MANAGED_TEAM_NOT_PAID, ...change.reasons],
+        reasons: [MANAGED_TEAM_NOT_PAID, ...endReasons, ...change.reasons],
       });
+      continue;
+    }
+    if (keptManagedRowIds.has(row.id)) {
+      // No paid-to date: the row stays, although something else grants this person.
+      heldEntitlementIds.add(row.id);
       continue;
     }
     if (heldLegacyRowIds.has(row.id)) {
@@ -2580,7 +2646,9 @@ export function computeDeltaPlan(
     projectedExport,
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,
-    endedManagedGrants,
+    keptManagedSubscriptions: scope.keptManaged,
+    managedEnds,
+    paidManaged: scope.paidManaged,
     endedManaged: scope.endedManaged,
     endedManagedUserIds: new Set(scope.endedManaged.map((ended) => ended.railsUserId)),
     coveredByAccountGrant,

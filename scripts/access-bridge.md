@@ -96,7 +96,8 @@ list, as `legacySubscriptions`. It holds member ids, so keep it private.
 A managed team's grant ends 30 days after the team's paid-to day. The bridge adds
 it with that end and moves a dated one forward when the team pays. An open-ended one
 from before that rule is counted as `would-shorten-or-end` until the import
-dates it.
+dates it. So is a dated one whose end would move earlier. A closed grant stays
+closed and counts as `ambiguous`.
 
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest

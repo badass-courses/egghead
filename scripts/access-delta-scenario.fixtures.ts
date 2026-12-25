@@ -6,6 +6,7 @@ import {
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import type { ManagedOtherRemoval } from "../apps/web/src/access/rails-access-delta-plan";
 import { proHolder, railsUser } from "./access-delta.fixtures";
 import { analyze, buildReceipt, defaultGateInputs, type DeltaAnalysis } from "./access-delta-run";
 
@@ -110,6 +111,7 @@ export function receipt(
   result: { source: Run["source"]; analysis: DeltaAnalysis },
   inputs = {},
   appliedOps: Run["plan"]["ops"] = [],
+  reviewedOtherRemovals: readonly ManagedOtherRemoval[] = [],
 ) {
   return buildReceipt(result.source, result.analysis, {
     mode: "dry-run",
@@ -118,5 +120,6 @@ export function receipt(
     gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
     previousBackingCounts: {},
     appliedOps,
+    reviewedOtherRemovals,
   });
 }
