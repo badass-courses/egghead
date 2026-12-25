@@ -1,23 +1,42 @@
+import { createHash } from 'node:crypto'
 import { setTimeout as pause } from 'node:timers/promises'
 import { isSessionSettled, readSessionBilling, type SessionBilling } from '@egghead/core/session-billing'
 import type { Client } from './requests'
 
 /** Fixed lines. `payable`: a closed checkout may still take money, so someone
  * should look at it. `forbidden`: this app's Stripe key lacks read access to
- * Invoices, so no session with a tried card can be closed.
+ * Invoices, so no session with a tried card can be closed. `unchecked`: this
+ * request closed a session but its first read after the close failed, so
+ * nothing says whether money can still come in. It carries only the session's
+ * support reference.
  */
 export const BILLING_ALERTS = {
 	signup: {
 		payable: '[signup] Expired signup checkout may still be payable alert=signup-expired-still-payable',
 		forbidden: '[signup] Stripe key cannot read invoices alert=signup-invoices-forbidden',
+		unchecked: '[signup] Closed a signup checkout, but could not check it alert=signup-closed-unchecked',
 	},
 	team: {
 		payable: '[team] Expired team checkout may still be payable alert=team-expired-still-payable',
 		forbidden: '[team] Stripe key cannot read invoices alert=team-invoices-forbidden',
+		unchecked: '[team] Closed a team checkout, but could not check it alert=team-closed-unchecked',
+	},
+	individual: {
+		payable:
+			'[checkout] Expired individual checkout may still be payable alert=individual-expired-still-payable',
+		forbidden: '[checkout] Stripe key cannot read invoices alert=individual-invoices-forbidden',
+		unchecked:
+			'[checkout] Closed an individual checkout, but could not check it alert=individual-closed-unchecked',
 	},
 } as const
 type Flow = keyof typeof BILLING_ALERTS
-type Session = Parameters<typeof readSessionBilling>[1]
+type Session = Parameters<typeof readSessionBilling>[1] & { id: string }
+
+/** The reference web logs for a session (checkoutSupportReference): support
+ * finds the checkout by it, and it names no buyer.
+ */
+export const supportReference = (sessionId: string) =>
+	createHash('sha256').update(sessionId).digest('hex').slice(0, 12)
 
 export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
 	readSessionBilling(stripe, session, (error) => {
@@ -36,7 +55,12 @@ export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
  * expired is checked once.
  */
 export async function assertSettled(stripe: Client, session: Session, flow: Flow, justClosed: boolean) {
-	const billing = await readBilling(stripe, session, flow)
+	// The first read has the same 3 s as each re-read. After a close, a failure
+	// here is the one sign left that the session may still take money.
+	const billing = await withinReadLimit(readBilling(stripe, session, flow)).catch((error: unknown) => {
+		if (justClosed) console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(session.id)}`)
+		throw error
+	})
 	if (isSessionSettled(billing)) return
 	if (!justClosed || !isSettling(billing)) payable(flow, billing)
 	return readAgain(stripe, session, flow, billing, SETTLE_READS - 1, performance.now())
@@ -64,7 +88,7 @@ async function readAgain(
 }
 
 /** Stripe's own client timeout is 80 s, longer than the function may run, so a
- * stuck re-read would be killed with no alert. Each re-read gets 3 s. Uses the
+ * stuck read would be killed with no alert. Each settle read gets 3 s. Uses the
  * global timer, not `pause`.
  */
 async function withinReadLimit<T>(read: Promise<T>): Promise<T> {

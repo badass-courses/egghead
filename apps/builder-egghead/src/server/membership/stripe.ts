@@ -21,6 +21,8 @@ import { adoptedPortal } from './adopted-portal'
 import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
+import { canCloseSession } from '@egghead/core/session-billing'
+import { assertSettled, readBilling } from './session-billing'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -108,14 +110,11 @@ async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	)
 		refuse()
 }
-async function expire(
-	stripe: Client,
-	input: Extract<MembershipRequest, { action: 'expire' }>,
-	env: Environment
-) {
-	const session = await stripe.checkout.sessions.retrieve(input.sessionId, {
-		expand: ['line_items'],
-	})
+type Expire = Extract<MembershipRequest, { action: 'expire' }>
+type Session = Awaited<ReturnType<Client['checkout']['sessions']['retrieve']>>
+
+/** This user's own individual session for this attempt, or a refusal. */
+function verifyExpire(session: Session, input: Expire, env: Environment) {
 	const tags = session.metadata
 	const lines = session.line_items
 	if (
@@ -135,24 +134,47 @@ async function expire(
 		lines.data[0].price?.id !== priceFor(tags['priceId'] ?? '', env).price
 	)
 		refuse()
-	if (session.status === 'complete' || session.status === 'expired')
+	return session
+}
+
+/** Close one of this user's individual sessions, under the same rules as a
+ * signup or team one (runSignupExpire). A declined card, or a bank prompt still
+ * waiting, leaves an `incomplete` subscription on the open session, which
+ * Stripe ends with it. An expired session counts only once nothing of it can be
+ * paid (assertSettled). A finished session reports its status untouched.
+ */
+async function expire(stripe: Client, input: Expire, env: Environment) {
+	const read = async () =>
+		verifyExpire(
+			await stripe.checkout.sessions.retrieve(input.sessionId, { expand: ['line_items'] }),
+			input,
+			env
+		)
+	// `justClosed`: see assertSettled.
+	const finished = async (session: Session, justClosed: boolean) => {
+		if (session.status === 'complete') return { status: session.status }
+		if (session.status !== 'expired') refuse()
+		await assertSettled(stripe, session, 'individual', justClosed)
 		return { status: session.status }
-	if (
-		session.status !== 'open' ||
-		session.payment_status !== 'unpaid' ||
-		session.payment_intent ||
-		session.subscription
-	)
-		refuse()
-	const closed = await stripe.checkout.sessions.expire(
-		session.id,
-		{},
-		{
-			idempotencyKey: 'egghead-expire-' + input.attempt,
-		}
-	)
-	if (closed.id !== session.id || closed.status !== 'expired' || !closed.livemode) refuse()
-	return { status: closed.status }
+	}
+	const session = await read()
+	if (session.status !== 'open') return finished(session, false)
+	if (session.payment_status !== 'unpaid' || session.payment_intent) refuse()
+	// Paid, or closed by another click, since the session was read.
+	if (!canCloseSession(await readBilling(stripe, session, 'individual')))
+		return finished(await read(), true)
+	const closed = await stripe.checkout.sessions
+		.expire(session.id, {}, { idempotencyKey: 'egghead-expire-' + input.attempt })
+		.catch(async (error: unknown) => {
+			// The buyer may pay between the read and the expire, and Stripe then
+			// refuses it. A finished session reports its status; anything else
+			// stays an error.
+			const again = await read()
+			if (again.status === 'open') throw error
+			return again
+		})
+	if (closed.id !== session.id || !closed.livemode) refuse()
+	return finished(closed, true)
 }
 
 /** No arbitrary Stripe methods, parameters, redirects, quantities or updates.
@@ -267,6 +289,7 @@ export async function runPayment(
 		live: true,
 		origin: destination.origin,
 		lapsedReturner: input.lapsedReturner === true,
+		expiresAt: input.expiresAt,
 	})
 	const session = await stripe.checkout.sessions.create(params, {
 		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
@@ -278,6 +301,7 @@ export async function runPayment(
 		session.customer !== input.customerId ||
 		session.metadata?.['egghead_checkout_id'] !== input.attempt ||
 		session.metadata?.[LAPSED_RETURNER_MARK] !== (input.lapsedReturner ? '1' : undefined) ||
+		(input.expiresAt !== undefined && session.expires_at !== input.expiresAt) ||
 		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||
