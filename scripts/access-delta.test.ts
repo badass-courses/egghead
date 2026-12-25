@@ -3932,6 +3932,7 @@ void describe(
         overGrantUsers: 0,
         missingIdentityUsers: 0,
         coveredClosed: 0,
+        coveredChecked: 0,
         coveredWithoutAccountGrant: [],
       });
 
@@ -5168,11 +5169,15 @@ void describe(
         );
       await removeAccountGrant();
       const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
-      // Stopped early, their account grant is still to come: nothing to report yet.
+      // Stopped right before it writes their account grant: nothing to report yet.
+      const stopAt = plan.ops.findIndex(
+        (op) => op.kind === "entitlement_grant" && op.entitlement.userId === ids.user("103"),
+      );
+      assert.ok(stopAt > 0);
       const stopped = await applyAll(
         plan.ops,
         cursorFor(plan.ops),
-        { batchSize: 1, maxBatches: 1 },
+        { batchSize: 1, maxBatches: stopAt },
         source,
       );
       assert.equal(stopped.cursor.complete, false);
