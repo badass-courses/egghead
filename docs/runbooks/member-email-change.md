@@ -140,6 +140,67 @@ used, and that a live Stripe key only ever meets the production database.
 
 6. Keep the whole folder. `receipt.json` is the only way to undo.
 
+## When the new address belongs to a spare account
+
+A member sometimes has a second account, and Support deletes it so the member can use its
+address. **Deleting it blocks the address.** The member then can't sign in on the new site
+with it, or gets no access there, even though the account they pay with is fine.
+
+**Park the spare instead of deleting it.** Parking means changing its address in Rails to
+one nobody uses, which blocks nothing.
+
+**Before you touch the spare, both of these must be true. If either isn't, stop and page
+Piston.**
+
+- **The member has opened a link sent to the spare's address.** Their word isn't enough. The
+  spare could be someone else's account, and parking it would lock that person out.
+- **The spare has nothing of its own:** no plan, no purchase and no team seat. Look in all
+  three places: its account in Rails, its customer in Stripe, and its account on the new site.
+
+Then:
+
+1. **Use `parked-<spare's Rails id>@example.com`.** Nobody can receive mail there. Don't use
+   another domain, because Rails has new addresses checked and may refuse it. Never use
+   `user_<id>_<8 hex characters>@example.com`. Rails writes that when it deletes someone, so
+   the account would count as erased.
+2. **Change the spare's address first.** Rails passes the new address on to Stripe and to
+   the contact record.
+3. **Check every contact of the spare.** Rails can't give two contacts the same address, so
+   a second one can keep the freed address without an error. If one still has it, change that
+   contact to `parked-<spare's Rails id>-contact-<contact id>@example.com` and check them all
+   again. Don't go on until none has it.
+4. **Only then unsubscribe the spare.** Rails stores an unsubscribe by address, for the
+   account and for each of its contacts. Any other order can unsubscribe the account the
+   member keeps.
+5. **Never tell the member that a parked account was deleted.** Say that it still exists,
+   that it isn't used, and that we'll delete it if they ask.
+
+If the spare is already deleted, unblocking the address is part of the same job. Don't
+close the case before it's done:
+
+1. **Check the address.** Lockjaw puts its hash in a private file and runs this, which
+   only reads:
+
+   ```sh
+   pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
+   ```
+
+   - `present` is 0: it isn't blocked now. The next suppression load adds it, so check
+     again after that load.
+   - `present` is 1 and `activeLifts` is 0: it's blocked. Go on.
+   - `activeLifts` is 1: it's already lifted. The command also exits with code 2 and names
+     `pnpm erasure:rearm`. That's expected here. Don't run it: it would block the address again.
+
+2. **Lift it only if the member proved the address by opening a link sent to it.** If
+   Support or anyone else typed it in, get that proof first.
+3. Follow [the lift runbook](returned-payer-lift.md) for a kept account, with this case as
+   the reference.
+4. Check that the member can sign in with the address and has their access.
+
+**If `pnpm member:email-change` refuses with `ADDRESS_SUPPRESSED`, stop and page Piston.** It refuses a
+suppressed address even after a lift, and the lift needs the account to have the address
+already. Don't edit the suppression table to get past it.
+
 ## What to keep, and when to delete it
 
 **Every file here is personal data, the plan file included.** `request.json` and
