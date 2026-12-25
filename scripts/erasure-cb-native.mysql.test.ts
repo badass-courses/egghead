@@ -46,6 +46,7 @@ import {
 } from "./erasure-cb-native-request";
 import { sourceFingerprint } from "./erasure-cb-evidence";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
+import { readSuppressed } from "./member-email-change-read";
 import {
   identifier,
   inventory,
@@ -77,6 +78,18 @@ const stripe: StripeEvidence = new Map();
 const rails = new Map<string, RailsFacts>();
 const hmacs = new Map<string, string>();
 const requests: NativeRequest[] = [];
+
+const connect = () =>
+  mysql.createConnection({
+    ...(socketPath
+      ? { socketPath }
+      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
+    user: decodeURIComponent(fixtureUrl.username),
+    password: decodeURIComponent(fixtureUrl.password),
+    dateStrings: true,
+    jsonStrings: true,
+    timezone: "Z",
+  });
 
 /** Rails evidence for an address Rails never knew. */
 const unknownToRails = (): RailsFacts => ({
@@ -357,16 +370,7 @@ async function migration(name: string) {
 }
 
 before(async () => {
-  db = await mysql.createConnection({
-    ...(socketPath
-      ? { socketPath }
-      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
-    user: decodeURIComponent(fixtureUrl.username),
-    password: decodeURIComponent(fixtureUrl.password),
-    dateStrings: true,
-    jsonStrings: true,
-    timezone: "Z",
-  });
+  db = await connect();
   await db.query(
     `CREATE DATABASE ${identifier(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
   );
@@ -605,22 +609,42 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   );
 });
 
+const mail = (name: string) => `${name}@example.invalid`;
 const october = (day: number) => `2026-10-0${day} 00:00:00.000`;
 /** Runs the former-owner check for one request. `owner` has the address now. */
 async function checkOwner(
   address: string,
-  input: { at?: string; owner?: string | string[]; userId?: string; tables?: Column[] } = {},
+  input: {
+    at?: string;
+    owner?: string | string[];
+    userId?: string;
+    /** The address first asked about, when a request names its account. */
+    asked?: string;
+    tables?: Column[];
+    db?: Pick<Db, "execute">;
+  } = {},
 ) {
   const hmac = await suppressionHmac(address, key);
+  const askedHmac = input.asked ? await suppressionHmac(input.asked, key) : undefined;
+  const at = input.at ?? requestedAt;
   await refuseWrongAccount(
-    db,
+    input.db ?? db,
     input.tables ?? columns,
-    [{ hmac, requestedAt: input.at ?? requestedAt, userId: input.userId }],
+    [
+      {
+        hmac,
+        // The request file refuses a named account with no time of day.
+        requestedAt: input.userId && !at.includes("T") ? `${at}T00:00:00.000Z` : at,
+        userId: input.userId,
+        askedHmac,
+      },
+    ],
     new Map([input.owner ?? []].flat().map((id) => [id, { hmac }])),
   );
 }
 const FORMER = { code: "NATIVE_REQUEST_FORMER_ADDRESS" };
 const MISMATCH = { code: "NATIVE_REQUEST_ACCOUNT_MISMATCH" };
+const UNPROVEN = { code: "NATIVE_REQUEST_ACCOUNT_UNPROVEN" };
 
 void test("a request naming an address a member has left stops for review, whatever the change's progress", async () => {
   // a -> b -> c, both finished; d -> e waits on Stripe; two others are undone.
@@ -640,10 +664,15 @@ void test("a request naming an address a member has left stops for review, whate
   });
   // Current, going back, already back, and never seen.
   await sequence(["c", "e", "f", "h", "stranger"], (name) => checkOwner(`${name}@example.invalid`));
-  // Before the DDL is applied the table is absent, and nothing reads it.
-  await checkOwner("a@example.invalid", {
-    tables: columns.filter((column) => column.table !== "egghead_MemberEmailChange"),
-  });
+  // Before the DDL is applied the table is absent, and nothing reads it. An
+  // account can't be named then: nothing could prove it.
+  const tables = columns.filter((column) => column.table !== "egghead_MemberEmailChange");
+  await checkOwner("a@example.invalid", { tables });
+  const c = "c@example.invalid";
+  await assert.rejects(
+    checkOwner(c, { tables, owner: "moved", userId: "moved", asked: "a@example.invalid" }),
+    UNPROVEN,
+  );
   await db.execute(
     "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back')",
   );
@@ -666,15 +695,22 @@ void test("a request made before its address changed hands never erases the new 
     checkOwner("passed@example.invalid", { ...named, at: "2026-11-01" }),
     FORMER,
   );
-  // Their own request, made since, does.
-  await checkOwner("passed@example.invalid", { ...named, at: "2026-11-20" });
+  // Their own request, made since, needs no name. With one, nothing proves it.
+  await assert.rejects(
+    checkOwner("passed@example.invalid", {
+      ...named,
+      at: "2026-11-20",
+      asked: "passed@example.invalid",
+    }),
+    UNPROVEN,
+  );
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'first'");
 });
 
 void test("a request made before someone was moved onto its address never erases them", async () => {
   const x = "x@example.invalid";
-  const found = (at: string, userId?: string) =>
-    checkOwner(x, { at, owner: "late", ...(userId ? { userId } : {}) });
+  const found = (at: string, asked?: string) =>
+    checkOwner(x, { at, owner: "late", ...(asked ? { userId: "late", asked } : {}) });
   // Nobody ever left x. `late` was moved onto it on the 5th.
   await plantEmailChange("late", "l@example.invalid", x, "stripe_pending", october(5));
   await assert.rejects(found("2026-10-03"), FORMER);
@@ -686,7 +722,12 @@ void test("a request made before someone was moved onto its address never erases
   await assert.rejects(found("2026-10-03"), FORMER);
   await found("2026-10-07");
   // `late` asked under l, before the move. Filed again under x, they are named.
-  await found("2026-10-03", "late");
+  await found("2026-10-03", "l@example.invalid");
+  // Someone else asked about x or e: naming `late` can't make it theirs.
+  await assert.rejects(found("2026-10-03", x), UNPROVEN);
+  await assert.rejects(found("2026-10-03", "e@example.invalid"), UNPROVEN);
+  // Asked about l once `late` had left it: not provably theirs either.
+  await assert.rejects(found("2026-10-07", "l@example.invalid"), UNPROVEN);
   // `early` was moved onto x on the 4th and left it some way nobody recorded.
   // `late` has it now, so they got it after that, and after the request.
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'late'");
@@ -694,6 +735,141 @@ void test("a request made before someone was moved onto its address never erases
   await assert.rejects(found("2026-10-03"), FORMER);
   await found("2026-10-05");
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'early'");
+});
+
+void test("an account named on a request had the address asked about when it was made", async () => {
+  const asked = (address: string, requested = "2026-10-03", through: object = db) =>
+    checkOwner(mail("n"), {
+      at: requested,
+      owner: "named",
+      userId: "named",
+      asked: mail(address),
+      db: Object.assign(Object.create(db), through),
+    });
+  // l -> m on the 4th, m -> n on the 6th.
+  await plantEmailChange("named", mail("m"), mail("n"), "done", october(6));
+  await plantEmailChange("named", mail("l"), mail("m"), "done", october(4));
+  await asked("l");
+  await asked("m", "2026-10-05");
+  // They left m after this request too, but only reached it after the request.
+  await assert.rejects(asked("m"), UNPROVEN);
+  await assert.rejects(asked("l", "2026-10-05"), UNPROVEN);
+  await assert.rejects(asked("n"), UNPROVEN);
+  // Another member's move off the address asked about proves nothing, even
+  // when a request in the same file names them too.
+  await plantEmailChange("another", mail("p"), mail("q"), "done", october(3));
+  const hash = (name: string) => suppressionHmac(mail(name), key);
+  const [n, p, q, l] = [await hash("n"), await hash("p"), await hash("q"), await hash("l")];
+  const file = (askedHmac: string) =>
+    refuseWrongAccount(
+      db,
+      columns,
+      [
+        { hmac: n, requestedAt: "2026-10-02T00:00:00.000Z", userId: "named", askedHmac },
+        { hmac: q, requestedAt: "2026-10-02T00:00:00.000Z", userId: "another", askedHmac: p },
+      ],
+      new Map([
+        ["named", { hmac: n }],
+        ["another", { hmac: q }],
+      ]),
+    );
+  await assert.rejects(file(p), UNPROVEN);
+  await file(l);
+  // Moved exactly when they asked: nothing says which came first.
+  await assert.rejects(asked("l", "2026-10-04T00:00:00.000Z"), UNPROVEN);
+  // One unreadable date among their own moves: it could be the first, so the
+  // readable one proves nothing.
+  const unreadable = {
+    execute: async (sql: string, values: string[]) => {
+      const [rows] = await db.query(sql, values);
+      return [
+        z
+          .array(z.record(z.string(), z.unknown()))
+          .parse(rows)
+          .map((row) =>
+            row["newHmac"] === n ? Object.assign(row, { movedAt: "0000-00-00 00:00:00.000" }) : row,
+          ),
+      ];
+    },
+  };
+  await asked("l");
+  await assert.rejects(asked("l", "2026-10-03", unreadable), UNPROVEN);
+  // Two first moves at one moment: a person has to work out which it was.
+  await plantEmailChange("named", mail("l"), mail("z"), "done", october(4));
+  await assert.rejects(asked("l"), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('named', 'another')");
+});
+
+void test("a named account never answers for someone else who had the address since the request", async () => {
+  // Olga left a on the 2nd. Uma got it in a way nobody recorded, then left it
+  // for b on the 4th.
+  const [a, b] = [mail("a"), mail("b")];
+  await plantEmailChange("olga", a, mail("o"), "done", october(2));
+  await plantEmailChange("uma", a, b, "done", october(4));
+  const uma = (at: string) => checkOwner(b, { at, owner: "uma", userId: "uma", asked: a });
+  // Olga's request about a, made while it was hers.
+  await assert.rejects(uma("2026-10-01"), UNPROVEN);
+  await assert.rejects(uma("2026-10-02T00:00:00.000Z"), UNPROVEN);
+  // Uma's own, made once Olga had gone: Olga's earlier move doesn't count.
+  await uma("2026-10-02T00:00:00.001Z");
+  await uma("2026-10-03");
+  // Someone else had it for a while since then, even if that was undone.
+  await plantEmailChange("pat", mail("p"), a, "done", october(5));
+  await assert.rejects(uma("2026-10-03"), UNPROVEN);
+  await db.execute("UPDATE egghead_MemberEmailChange SET state = 'undone' WHERE userId = 'pat'");
+  // Undone, but nothing says when: that is a broken record, whatever its date.
+  await assert.rejects(uma("2026-10-03"), FORMER);
+  await db.execute(
+    "UPDATE egghead_MemberEmailChange SET createdAt = '2026-10-01' WHERE userId = 'pat'",
+  );
+  await assert.rejects(uma("2026-10-03"), FORMER);
+  await plantEmailChange("pat", a, mail("p"), "moved_back", october(5));
+  await assert.rejects(uma("2026-10-03"), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pat'");
+  await uma("2026-10-03");
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('olga', 'uma')");
+});
+
+const namedFile = (requested: string, named: boolean) =>
+  `${JSON.stringify({
+    version: 1,
+    approval: "desk-review-fixture",
+    requests: [
+      {
+        hmac: "b".repeat(64),
+        requestedAt: requested,
+        reviewer: "desk",
+        supportReference: "case-1",
+        ...(named ? { userId: "uma", askedHmac: "a".repeat(64) } : {}),
+      },
+    ],
+  })}\n`;
+void test("a request that names its account needs the time of day, or it can name the wrong person", async () => {
+  // Uma is moved off a at 10:00. Its next owner signs up there and asks at 15:00.
+  const [a, b] = [mail("a"), mail("b")];
+  await plantEmailChange("uma", a, b, "done", "2026-10-03 10:00:00.000");
+  const uma = (at: string) => checkOwner(b, { at, owner: "uma", userId: "uma", asked: a });
+  await assert.rejects(uma("2026-10-03T15:00:00.000Z"), UNPROVEN);
+  // Filed as the day alone, it would mean midnight, and Uma would be erased.
+  await uma("2026-10-03T00:00:00.000Z");
+  // So does a bare date something turned into a time, and a minute alone means
+  // its first second.
+  for (const at of [
+    "2026-10-03",
+    "2026-10-03T00:00:00Z",
+    "2026-10-03T00:00:00.000Z",
+    "2026-10-03T15:00Z",
+  ])
+    assert.throws(
+      () => parseNativeRequests(namedFile(at, true)),
+      { code: "NATIVE_REQUEST_TIME_REQUIRED" },
+      at,
+    );
+  for (const at of ["2026-10-03T15:00:00Z", "2026-10-03T00:00:00.001Z", "2026-10-03T00:00:01Z"])
+    assert.equal(parseNativeRequests(namedFile(at, true)).requests.length, 1, at);
+  // By address alone, an earlier time only makes it refuse more.
+  assert.equal(parseNativeRequests(namedFile("2026-10-03", false)).requests.length, 1);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'uma'");
 });
 
 void test("two members who swapped addresses are never taken for each other", async () => {
@@ -735,6 +911,37 @@ void test("an undone change without its move back stops every request for either
   });
 });
 
+void test("a change made twice and undone twice needs both moves back on record", async () => {
+  const [home, typo] = [mail("home"), mail("typo")];
+  const check = () => checkOwner(home, { at: "2026-10-09", owner: "twice" });
+  await plantEmailChange("twice", home, typo, "undone", october(2));
+  await plantEmailChange("twice", home, typo, "undone", october(4));
+  // Only the second undo was recorded, so the first is still a gap.
+  await plantEmailChange("twice", typo, home, "moved_back", october(5));
+  await assert.rejects(check(), FORMER);
+  // Two moves back, but both before the second change.
+  await db.execute(
+    "UPDATE egghead_MemberEmailChange SET createdAt = '2026-10-03' WHERE userId = 'twice' AND state = 'moved_back'",
+  );
+  await plantEmailChange("twice", typo, home, "moved_back", october(3));
+  await assert.rejects(check(), FORMER);
+  await plantEmailChange("twice", typo, home, "moved_back", october(5));
+  await check();
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'twice'");
+});
+
+void test("two different changes, each undone, each count their own move back", async () => {
+  const [home, typo, other] = [mail("home"), mail("typo"), mail("other")];
+  const check = () => checkOwner(home, { at: "2026-10-09", owner: "pair" });
+  await plantEmailChange("pair", home, typo, "undone", october(2));
+  await plantEmailChange("pair", typo, home, "moved_back", october(3));
+  await plantEmailChange("pair", home, other, "undone", october(4));
+  await assert.rejects(check(), FORMER);
+  await plantEmailChange("pair", other, home, "moved_back", october(5));
+  await check();
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pair'");
+});
+
 void test("an undo counts from when it happened, for both addresses", async () => {
   const [home, typo] = ["home@example.invalid", "typo@example.invalid"];
   // `back` was moved off home on the 2nd and back onto it on the 6th.
@@ -742,7 +949,13 @@ void test("an undo counts from when it happened, for both addresses", async () =
   await plantEmailChange("back", typo, home, "moved_back", october(6));
   // Made while `back` wasn't there, so it could be anyone's.
   await assert.rejects(checkOwner(home, { at: "2026-10-04", owner: "back" }), FORMER);
-  await checkOwner(home, { at: "2026-10-04", owner: "back", userId: "back" });
+  // They had the other address then, so only a request about that one is theirs.
+  const own = { owner: "back", userId: "back" };
+  await assert.rejects(checkOwner(home, { ...own, at: "2026-10-04", asked: home }), UNPROVEN);
+  await checkOwner(home, { ...own, at: "2026-10-04", asked: typo });
+  // Before either move they had home, though that change was undone.
+  await checkOwner(home, { ...own, at: "2026-10-01", asked: home });
+  await assert.rejects(checkOwner(home, { ...own, at: "2026-10-01", asked: typo }), UNPROVEN);
   await checkOwner(home, { at: "2026-10-07", owner: "back" });
   // Made before either move: theirs, but it refuses, and they ask again.
   await assert.rejects(checkOwner(home, { at: "2026-10-01", owner: "back" }), FORMER);
@@ -757,12 +970,13 @@ void test("an undo counts from when it happened, for both addresses", async () =
 });
 
 void test("a request filed by account needs that account to have the address now", async () => {
-  await plantEmailChange("first", "x@example.invalid", "y@example.invalid", "done");
-  await plantEmailChange("first", "y@example.invalid", "x@example.invalid", "done");
+  const x = "x@example.invalid";
+  await plantEmailChange("first", x, "y@example.invalid", "done", october(2));
+  await plantEmailChange("first", "y@example.invalid", x, "done", october(3));
   // Back on an address it once left: only the account id can say who is meant.
   const early = "2026-10-01";
-  await assert.rejects(checkOwner("x@example.invalid", { at: early, owner: "first" }), FORMER);
-  await checkOwner("x@example.invalid", { at: early, owner: "first", userId: "first" });
+  await assert.rejects(checkOwner(x, { at: early, owner: "first" }), FORMER);
+  await checkOwner(x, { at: early, owner: "first", userId: "first", asked: x });
   // Out of date: someone else has the address, or the account is gone.
   const stale = { userId: "first" };
   await assert.rejects(checkOwner("y@example.invalid", { ...stale, owner: "second" }), MISMATCH);
@@ -975,6 +1189,7 @@ void test("a request for anyone Rails knew holds, and a native row without a req
 void test("the suppression writer adds only new rows and refuses any existing one, lifted or not", async () => {
   const fresh = await suppressionHmac("fresh-native@example.invalid", key);
   const lifted = await suppressionHmac("lifted@example.invalid", key);
+  const asked = (hmac: string) => [{ hmac, requestedAt }];
   await insert("ErasureSuppression", {
     hmac: lifted,
     source: "rails_mailkick",
@@ -982,7 +1197,7 @@ void test("the suppression writer adds only new rows and refuses any existing on
   });
   await db.beginTransaction();
   try {
-    assert.deepEqual(await appendNativeSuppressions(db, [fresh]), { written: 1 });
+    assert.deepEqual(await appendNativeSuppressions(db, asked(fresh), key), { written: 1 });
     await db.commit();
   } catch (error) {
     await db.rollback();
@@ -997,11 +1212,11 @@ void test("the suppression writer adds only new rows and refuses any existing on
   await db.beginTransaction();
   try {
     await assert.rejects(
-      appendNativeSuppressions(db, [lifted]),
+      appendNativeSuppressions(db, asked(lifted), key),
       /NATIVE_REQUEST_ALREADY_SUPPRESSED/,
     );
     await assert.rejects(
-      appendNativeSuppressions(db, [fresh]),
+      appendNativeSuppressions(db, asked(fresh), key),
       /NATIVE_REQUEST_ALREADY_SUPPRESSED/,
     );
   } finally {
@@ -1014,6 +1229,199 @@ void test("the suppression writer adds only new rows and refuses any existing on
   );
   assert.equal(still?.["source"], "rails_mailkick");
   assert.notEqual(still?.["liftedAt"], null);
+});
+
+/** Writes one request's row as the command does, on its own connection. */
+async function writeRow(
+  request: { address: string; at?: string; userId?: string; asked?: string },
+  writer: Db = db,
+) {
+  const hmac = await suppressionHmac(mail(request.address), key);
+  const askedHmac = request.asked ? await suppressionHmac(mail(request.asked), key) : undefined;
+  const row = { hmac, requestedAt: request.at ?? requestedAt, userId: request.userId, askedHmac };
+  await writer.beginTransaction();
+  try {
+    const result = await appendNativeSuppressions(writer, [row], key);
+    await writer.commit();
+    return result;
+  } catch (error) {
+    await writer.rollback();
+    throw error;
+  }
+}
+const suppressed = async (address: string) =>
+  (
+    await queryRows(db, "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ?", [
+      await suppressionHmac(mail(address), key),
+    ])
+  ).length > 0;
+const later = "2026-12-01 10:00:00.000";
+const move = (userId: string, from: string, to: string, state = "done", at = later) =>
+  plantEmailChange(userId, mail(from), mail(to), state, at);
+
+void test("a move recorded since the preflight stops the suppression rows, and leaves none behind", async () => {
+  // Off the address, onto it, and an undo with no move back on record.
+  await move("w-1", "w-left", "w-new");
+  await move("w-2", "w-old", "w-joined", "stripe_pending");
+  await move("w-3", "w-odd", "w-gone", "undone");
+  await sequence(["w-left", "w-joined", "w-odd"], async (address) => {
+    await assert.rejects(writeRow({ address }), FORMER, address);
+    assert.equal(await suppressed(address), false, address);
+  });
+  // One refusal stops the whole file.
+  const clean = await suppressionHmac(mail("w-clean"), key);
+  const left = await suppressionHmac(mail("w-left"), key);
+  await db.beginTransaction();
+  await assert.rejects(
+    appendNativeSuppressions(
+      db,
+      [clean, left].map((hmac) => ({ hmac, requestedAt })),
+      key,
+    ),
+    FORMER,
+  );
+  await db.rollback();
+  assert.equal(await suppressed("w-clean"), false);
+  // A move from before the request doesn't count: whoever has it now asked.
+  await move("w-4", "w-early", "w-elsewhere", "done", beforeRequest);
+  assert.deepEqual(await writeRow({ address: "w-early" }), { written: 1 });
+  assert.equal(await suppressed("w-early"), true);
+});
+
+void test("an account named on a request must still have the address when the rows are written", async () => {
+  const user = (id: string, address: string) =>
+    insert("User", { id, email: mail(address), role: "user" });
+  const at = "2026-12-01T09:00:00.000Z";
+  // Moved from w-a to w-b after asking about w-a. The request names w-b.
+  await user("w-named", "W-B");
+  await move("w-named", "w-a", "w-b");
+  const named = { address: "w-b", at, userId: "w-named", asked: "w-a" };
+  // Moved on again since the preflight: their first move still fits the request.
+  await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'w-named'", [mail("w-c")]);
+  await move("w-named", "w-b", "w-c", "done", "2026-12-01 11:00:00.000");
+  await assert.rejects(writeRow(named), MISMATCH);
+  // Gone altogether.
+  await assert.rejects(writeRow({ ...named, userId: "w-nobody" }), MISMATCH);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE oldHmac = ?", [
+    await suppressionHmac(mail("w-b"), key),
+  ]);
+  await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'w-named'", [mail("W-B")]);
+  // Someone else has had the address asked about since then.
+  await move("w-other", "w-x", "w-a", "done", "2026-12-01 12:00:00.000");
+  await assert.rejects(writeRow(named), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'w-other'");
+  assert.equal(await suppressed("w-b"), false);
+  assert.deepEqual(await writeRow(named), { written: 1 });
+  await db.execute("DELETE FROM egghead_User WHERE id = 'w-named'");
+});
+
+void test("before the email-change table exists, only a request that names no account is written", async () => {
+  await insert("User", { id: "w-early-named", email: mail("w-no-table"), role: "user" });
+  const named = { userId: "w-early-named", asked: "w-asked", at: "2026-12-01T09:00:00.000Z" };
+  await db.query("RENAME TABLE egghead_MemberEmailChange TO egghead_MemberEmailChange_away");
+  try {
+    // Nothing on record can prove which address the account had.
+    await assert.rejects(writeRow({ address: "w-no-table", ...named }), UNPROVEN);
+    assert.equal(await suppressed("w-no-table"), false);
+    assert.deepEqual(await writeRow({ address: "w-no-table" }), { written: 1 });
+  } finally {
+    await db.query("RENAME TABLE egghead_MemberEmailChange_away TO egghead_MemberEmailChange");
+    await db.execute("DELETE FROM egghead_User WHERE id = 'w-early-named'");
+  }
+});
+
+void test("an email change saved at the same moment is seen, or sees the rows", async () => {
+  const [writer, mover] = await Promise.all([connect(), connect()]);
+  try {
+    await sequence([writer, mover], async (connection) => {
+      await connection.query(`USE ${identifier(database)}`);
+      await connection.query("SET SESSION innodb_lock_wait_timeout = 10");
+    });
+    const waiting = async (id: number | null) => {
+      const [row] = await queryRows(
+        db,
+        "SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ? AND trx_state = 'LOCK WAIT'",
+        [id],
+      );
+      return Number(row?.["n"]) === 1;
+    };
+    const untilWaiting = async (id: number | null, left = 40): Promise<void> => {
+      if (await waiting(id)) return;
+      if (!left) assert.fail("never waited");
+      // InnoDB serves this table from a cache that only ages out after 100 ms.
+      await new Promise((done) => setTimeout(done, 150));
+      return untilWaiting(id, left - 1);
+    };
+    const changeOf = async (userId: string, from: string, to: string) => ({
+      userId,
+      from: mail(from),
+      to: mail(to),
+      fromHmac: await suppressionHmac(mail(from), key),
+      toHmac: await suppressionHmac(mail(to), key),
+      accountKey: "",
+      undo: false,
+    });
+    // The lookup is the email-change tool's own. This stands in for its save,
+    // which is moveAccount in member-email-change.ts: the lookup, the address
+    // and this row in one transaction. Keep the two alike.
+    const look = (change: Awaited<ReturnType<typeof changeOf>>) =>
+      readSuppressed(mover, change, " FOR SHARE");
+    const save = ({ userId, fromHmac, toHmac }: Awaited<ReturnType<typeof changeOf>>) =>
+      mover.execute(
+        "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'done', ?)",
+        [randomUUID(), userId, fromHmac, toHmac, later],
+      );
+    const refusedLater = (address: string) =>
+      writeRow({ address }, writer).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+    // A change off the address, then one onto it, whichever comes first.
+    await sequence(
+      [
+        ["w-off", "w-elsewhere-1"],
+        ["w-elsewhere-2", "w-on"],
+      ] as const,
+      async ([from, to]) => {
+        const address = from === "w-off" ? from : to;
+        // The change looks for an erasure, finds none, and saves. The rows wait for it.
+        const change = await changeOf(`w-${address}`, from, to);
+        await mover.beginTransaction();
+        assert.equal(await look(change), false);
+        const late = refusedLater(address);
+        await untilWaiting(writer.threadId);
+        await save(change);
+        await mover.commit();
+        assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code, address);
+        assert.equal(await suppressed(address), false, address);
+
+        // The rows are in first, and not saved yet. The change waits, then finds one.
+        const next = await changeOf("w-next", `${from}-next`, `${to}-next`);
+        const hmac = address === from ? next.fromHmac : next.toHmac;
+        await writer.beginTransaction();
+        await appendNativeSuppressions(writer, [{ hmac, requestedAt }], key);
+        await mover.beginTransaction();
+        const looked = look(next);
+        await untilWaiting(mover.threadId);
+        await writer.commit();
+        assert.equal(await looked, true, address);
+        await mover.rollback();
+      },
+    );
+
+    // A change already saving, that never looked: only the check's own lock waits for it.
+    await mover.beginTransaction();
+    await save(await changeOf("w-unlooked", "w-unsaved", "w-elsewhere-3"));
+    const late = refusedLater("w-unsaved");
+    await untilWaiting(writer.threadId);
+    await mover.commit();
+    assert.equal(z.object({ code: z.string() }).parse(await late).code, FORMER.code);
+    assert.equal(await suppressed("w-unsaved"), false);
+  } finally {
+    await Promise.all([writer.end(), mover.end()]);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId LIKE 'w-%'");
+  }
 });
 
 void test("the request pin covers raw bytes: a BOM or an invalid UTF-8 byte refuses even when pinned", async () => {
@@ -1227,4 +1635,13 @@ void test("a valid preflight from one branch never authorizes a write confirmed 
     JSON.stringify({ source: sourceFingerprint(shared, key, "dev"), branch: "main" }),
   );
   assert.throws(() => write(relabelled, "main"), /NATIVE_PREFLIGHT_SOURCE_MISMATCH/);
+});
+
+void test("an account made after the request is never erased for it", async () => {
+  await seedBuyer({ id: "newer" });
+  assert.equal(find(await capture(), "newer").group, "delete");
+  await db.execute(
+    "UPDATE egghead_User SET createdAt = '2026-12-01 09:00:00.001' WHERE id = 'newer'",
+  );
+  assert.equal(find(await capture(), "newer").group, "returned");
 });

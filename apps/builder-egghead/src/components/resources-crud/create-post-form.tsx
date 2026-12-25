@@ -19,18 +19,24 @@ import {
 	Input,
 } from '@coursebuilder/ui'
 
+import { CreateFailed } from './create-failed'
+import { submitCreate, type CreateProblem } from './submit-create'
+
 export function CreatePostForm({
 	resourceType,
 	onCreate,
 	createPost,
 	restrictToPostType,
 	onCancel,
+	createdNote,
 }: {
 	resourceType: string
 	onCreate: (resource: ContentResource) => Promise<void>
 	createPost: (values: NewPost) => Promise<ContentResource | null>
 	restrictToPostType?: string
 	onCancel?: () => void
+	/** What to tell the author if the post was created but `onCreate` failed. */
+	createdNote?: string
 }) {
 	const form = useForm<{ fields: { title: string; postType: z.infer<typeof PostTypeSchema> } }>({
 		resolver: zodResolver(
@@ -49,17 +55,25 @@ export function CreatePostForm({
 		},
 	})
 
+	// Read on every render, so the form tracks validity from the start. Read only
+	// once dirty, a title pasted in one go left the button off.
+	const { isDirty, isValid, isSubmitting } = form.formState
+	const [problem, setProblem] = React.useState<CreateProblem | null>(null)
 	const internalOnSubmit = async (values: {
 		fields: { title: string; postType: z.infer<typeof PostTypeSchema> }
 	}) => {
-		const resource = await createPost({
-			title: values.fields.title,
-			postType: PostTypeSchema.parse(values.fields.postType),
-		})
-		form.reset()
-		if (resource) {
-			await onCreate(resource)
-		}
+		setProblem(null)
+		setProblem(
+			await submitCreate({
+				form,
+				create: () =>
+					createPost({
+						title: values.fields.title,
+						postType: PostTypeSchema.parse(values.fields.postType),
+					}),
+				handOver: onCreate,
+			}),
+		)
 	}
 
 	return (
@@ -77,7 +91,7 @@ export function CreatePostForm({
 									it is about clearly.
 								</FormDescription>
 								<FormControl>
-									<Input {...field} />
+									<Input {...field} readOnly={isSubmitting} />
 								</FormControl>
 								<FormMessage />
 							</FormItem>
@@ -106,6 +120,7 @@ export function CreatePostForm({
 							)}
 						/>
 					)}
+					{problem && <CreateFailed problem={problem} created={createdNote} />}
 				</div>
 				<div className="mt-4 flex gap-2">
 					{onCancel && (
@@ -116,14 +131,9 @@ export function CreatePostForm({
 					<Button
 						type="submit"
 						variant="default"
-						disabled={
-							(form.formState.isDirty && !form.formState.isValid) ||
-							form.formState.isSubmitting
-						}
+						disabled={(isDirty && !isValid) || isSubmitting}
 					>
-						{form.formState.isSubmitting
-							? 'Creating...'
-							: `Create Draft ${resourceType}`}
+						{isSubmitting ? 'Creating...' : `Create Draft ${resourceType}`}
 					</Button>
 				</div>
 			</form>

@@ -49,7 +49,26 @@ vi.mock("mysql2/promise", () => ({
         execute: query,
         end: async () => {},
         pool: { on: () => {} },
-        getConnection: async () => Promise.reject(new Error("No transaction belongs here")),
+        // One transaction at a time: a rollback puts back what it found.
+        getConnection: async () => {
+          const copy = () => structuredClone([db.users, db.accounts, db.sessions] as const);
+          let before = copy();
+          return {
+            query,
+            execute: query,
+            beginTransaction: async () => {
+              before = copy();
+            },
+            commit: async () => {},
+            rollback: async () => {
+              const [users, accounts, sessions] = before;
+              db.users = users;
+              db.accounts = accounts;
+              db.sessions = sessions;
+            },
+            release: () => {},
+          };
+        },
       };
     },
   },
@@ -69,6 +88,13 @@ vi.mock("node:timers/promises", async (importOriginal) => ({
 }));
 const clock = vi.hoisted(() => ({ skipped: 0 }));
 const headers = new Headers({ host: "github-sign-in.example.test", "x-forwarded-proto": "https" });
+vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
+vi.mock("next/navigation", () => ({
+  redirect: (path: string) => {
+    throw new Error(`redirect:${path}`);
+  },
+  useRouter: () => ({ refresh: () => {} }),
+}));
 vi.mock("next/headers", () => ({
   headers: async () => headers,
   cookies: async () => ({ getAll: () => [], set: () => {} }),
@@ -110,7 +136,7 @@ db.run = (raw, values) => {
     return db.suppressed.has(String(first))
       ? [columns("egghead_ErasureSuppression", { hmac: first })]
       : [];
-  if (sql === Q.userById)
+  if (sql === Q.userById || sql === Q.userByIdForUpdate)
     return [...db.users.values()].filter((u) => u["id"] === first).map(userRow);
   if (sql === Q.userByEmail)
     return [...db.users.values()].filter((u) => collates(u["email"], first)).map(userRow);
@@ -132,6 +158,37 @@ db.run = (raw, values) => {
     return 1;
   }
   if (sql === Q.deleteSession) return db.sessions.delete(String(first)) ? 1 : 0;
+  if (sql === Q.deleteOtherSessions) {
+    for (const [token, { userId }] of db.sessions)
+      if (userId === first && token !== second) db.sessions.delete(token);
+    return 1;
+  }
+  if (sql === Q.renameUser) {
+    const user = db.users.get(String(second));
+    if (user) user["name"] = first;
+    return user ? 1 : 0;
+  }
+  if (sql === Q.noteGithubDisconnected) {
+    const user = db.users.get(String(second));
+    if (!user) return 0;
+    const { fields: before } = user;
+    const fields: unknown = typeof before === "string" ? JSON.parse(before) : {};
+    user["fields"] = JSON.stringify(Object.assign({}, fields, { githubDisconnectedAt: first }));
+    return 1;
+  }
+  if (sql === Q.githubLinksByUser)
+    return db.accounts
+      .filter((a) => a["userId"] === first && a["provider"] === "github")
+      .map((a) => columns("egghead_Account", a));
+  if (sql === Q.deleteGithubLink) {
+    const kept = db.accounts.filter(
+      (a) =>
+        a["userId"] !== first || a["provider"] !== "github" || a["providerAccountId"] !== second,
+    );
+    const deleted = db.accounts.length - kept.length;
+    db.accounts = kept;
+    return deleted;
+  }
   const session = db.sessions.get(String(first));
   if (sql === Q.sessionByToken) return session ? [columns("egghead_Session", session)] : [];
   if (sql === Q.sessionAndUser)
@@ -191,6 +248,12 @@ function seedUser(id: string, email: string) {
 function seedLink(userId: string, id = GITHUB_ID) {
   const providerAccountId = String(id);
   db.accounts.push({ userId, type: "oauth", provider: "github", providerAccountId });
+}
+/** What a Disconnect leaves on a member. */
+function noteDisconnected(id = "member") {
+  Object.assign(db.users.get(id) ?? {}, {
+    fields: '{"githubDisconnectedAt":"2026-12-24T00:00:00.000Z"}',
+  });
 }
 async function suppress(email: string) {
   db.suppressed.add(await suppressionHmac(email, KEY));
@@ -362,6 +425,39 @@ describe("existing members sign in", () => {
       "postmark",
     ]);
   });
+  it("and the session answer holds only what the site uses", async () => {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    const [[token, stored] = []] = [...db.sessions];
+    const member = db.users.get("member");
+    // Every stored column has a value, so none can be sent unnoticed.
+    const image = "https://images.example.test/member.png";
+    Object.assign(member ?? {}, {
+      role: "contributor",
+      fields: '{"synthetic":"private"}',
+      emailVerified: "2026-12-02 00:00:00.000",
+      image,
+    });
+    expect(Object.values(member ?? {})).not.toContain(null);
+    const expected = {
+      user: { id: "member", name: "Synthetic", email: MEMBER, image, role: "contributor" },
+      expires: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+    };
+    const answer = await (await request(jar, "session")).text();
+    expect(JSON.parse(answer)).toEqual(expected);
+    // Server code gets the same answer.
+    const { auth } = await import("../../src/server/auth");
+    const { withLoginOnlyRequestPhase } =
+      await import("../../src/coursebuilder/login-only-deferred-work");
+    headers.set("cookie", `${SESSION}=${String(token)}`);
+    try {
+      expect(await withLoginOnlyRequestPhase(async () => auth())).toEqual(expected);
+    } finally {
+      headers.delete("cookie");
+    }
+    expect(stored).toMatchObject({ userId: "member" });
+    expect(answer).not.toContain(String(token));
+  });
   it("on the production apex, which needs no pilot flag", async () => {
     vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
@@ -499,6 +595,20 @@ describe("everyone else is refused", () => {
       await suppress(MEMBER);
     },
     "two members": () => {
+      github.emails = verified(MEMBER, OTHER);
+    },
+    "disconnected, by address": () => noteDisconnected(),
+    "disconnected, link stored since": () => {
+      noteDisconnected();
+      seedLink("member");
+    },
+    "disconnected, linked, address of a healthy member": () => {
+      noteDisconnected();
+      seedLink("member");
+      github.emails = verified(OTHER);
+    },
+    "two members, one disconnected": () => {
+      noteDisconnected();
       github.emails = verified(MEMBER, OTHER);
     },
     "erasure sentinel by address": () => {
@@ -693,6 +803,26 @@ describe("a sign-in that cannot finish", () => {
       expectPrivateLogs();
     },
   );
+  // A Disconnect that lands during the callback wins, wherever it lands.
+  it.each([
+    ["just after the choice, by address", false, Q.userByEmail, 1],
+    ["just after the choice, by link", true, Q.userByAccount, 1],
+    ["before Auth.js reads the member again", true, Q.userByAccount, 2],
+    ["just before the session's own locked read", false, Q.userById, 1],
+  ])("the member disconnects GitHub %s", async (_when, linked, statement, read) => {
+    if (linked) seedLink("member");
+    const jar: Jar = new Map();
+    let reads = 0;
+    db.during = async (sql) => {
+      if (sql === statement && ++reads === read) noteDisconnected();
+    };
+    expect((await signIn(jar)).location).toBe(UNFINISHED);
+    expect(db.sql).toContain(Q.userByIdForUpdate);
+    expect(db.sql).not.toContain(Q.createSession);
+    expect(db.sessions.size).toBe(0);
+    expect(await sessionUser(jar)).toBeNull();
+    expectPrivateLogs();
+  });
   it("a member lookup outside a GitHub callback", async () => {
     const { getLoginOnlyAuthStorage } = await import("../../src/server/beta-auth-storage");
     const { withLoginOnlyRequestPhase } =
@@ -774,10 +904,12 @@ describe("a sign-in that cannot finish", () => {
     expectPrivateLogs();
   });
   it.each([
-    ["during the last read", Q.userById, 0],
-    // The database already has this one: the row stays, and nobody holds its cookie.
-    ["while the session is stored", Q.createSession, 1],
-  ])("the browser leaves %s", async (_when, statement, sessions) => {
+    ["during the first of several member lookups", Q.userByEmail],
+    ["during the last member read", Q.userById],
+    ["during the locked read", Q.userByIdForUpdate],
+    ["while the session is stored", Q.createSession],
+  ])("the browser leaves %s", async (_when, statement) => {
+    if (statement === Q.userByEmail) github.emails = verified(UNKNOWN, MEMBER, OTHER);
     const jar: Jar = new Map();
     const leave = new AbortController();
     db.during = async (sql) => {
@@ -791,8 +923,9 @@ describe("a sign-in that cannot finish", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     // No statement follows the one that was already with the database.
     expect(sql.at(-1)).toBe(statement);
+    expect(sql.filter((each) => each === statement)).toHaveLength(1);
     expect(db.sql).toHaveLength(sent);
-    expect(db.sessions.size).toBe(sessions);
+    expect(db.sessions.size).toBe(0);
     db.during = async () => {};
     expect(await sessionUser(jar)).toBeNull();
     expectPrivateLogs();
@@ -838,9 +971,9 @@ describe("a sign-in that cannot finish", () => {
       return storage.createSession({ sessionToken: "new", userId: "member", expires });
     };
     const stored = withLoginOnlyRequestPhase(async () => withGithubCallbackDeadline(store, input));
-    if (when === "before") await expect(stored).rejects.toThrow("aborted");
-    else await stored;
-    expect([...db.sessions.keys()]).toEqual(when === "before" ? ["old"] : ["old", "new"]);
+    await expect(stored).rejects.toThrow("aborted");
+    expect([...db.sessions.keys()]).toEqual(["old"]);
+    expect(db.sql.includes(Q.createSession)).toBe(when === "while");
     expect(db.sql).not.toContain(Q.deleteSession);
     expect(logs).toEqual([]);
   });
@@ -863,8 +996,8 @@ describe("a sign-in that cannot finish", () => {
       expect(finished).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 60));
       expect(finished).toBe(true);
-      // The new row is stored, but nobody holds its cookie.
-      expect(db.sessions.size).toBe(2);
+      // The new row is rolled back.
+      expect(db.sessions.size).toBe(1);
       expect(db.sql).not.toContain(Q.deleteSession);
       db.during = async () => {};
       expect(await sessionUser(jar)).toBe("other");
@@ -882,6 +1015,209 @@ describe("a sign-in that cannot finish", () => {
       expect(db.sessions.size).toBe(0);
     },
   );
+});
+
+describe("saving a display name", () => {
+  /** Send the profile page's name form from this browser; where it goes next. */
+  async function rename(jar: Jar, name: string) {
+    headers.set("cookie", [...jar].map((pair) => pair.join("=")).join("; "));
+    const form = new FormData();
+    form.set("name", name);
+    try {
+      const { updateProfileName } = await import("../../src/app/profile/actions");
+      await updateProfileName(form);
+      return "no redirect";
+    } catch (error) {
+      return error instanceof Error ? error.message : "";
+    } finally {
+      headers.delete("cookie");
+    }
+  }
+  const NOT_SAVED = "redirect:/profile?error=name-not-saved";
+  const nameOf = (id: string) => db.users.get(id)?.["name"];
+  async function signedIn() {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    for (const id of ["member", "other"]) Object.assign(db.users.get(id) ?? {}, { name: "Before" });
+    db.sql.length = 0;
+    return jar;
+  }
+
+  it("stores the trimmed name for this member only", async () => {
+    const jar = await signedIn();
+    expect(await rename(jar, "  Åsa 🥚 ")).toBe("redirect:/profile?updated=name");
+    expect([nameOf("member"), nameOf("other")]).toEqual(["Åsa 🥚", "Before"]);
+    expect(db.sql.slice(-2)).toEqual([Q.renameUser, Q.userById]);
+    // The same name again is still a success.
+    expect(await rename(jar, "Åsa 🥚")).toBe("redirect:/profile?updated=name");
+    expect(logs).toEqual([]);
+  });
+  it.each([
+    ["the login may not write", Q.renameUser, "ER_COLUMNACCESS_DENIED_ERROR"],
+    ["the read back fails", Q.userById, `ER_FOR_${MEMBER}`],
+    ["another name was stored", Q.renameUser, "Changed"],
+    ["the member is gone", Q.renameUser, "delete"],
+  ])("says so and changes nothing when %s", async (_how, statement, effect) => {
+    const jar = await signedIn();
+    db.during = async (sql) => {
+      if (sql !== statement) return;
+      if (effect.startsWith("ER_"))
+        throw Object.assign(new Error(`failed for ${MEMBER}`), { code: effect });
+      if (effect === "delete") db.users.delete("member");
+      else Object.assign(db.users.get("member") ?? {}, { name: effect });
+    };
+    expect(await rename(jar, "After")).toBe(NOT_SAVED);
+    expect(nameOf("member")).toBe("Before");
+    // A known code, or "other": never the message, nor a code it does not know.
+    const code = effect === "ER_COLUMNACCESS_DENIED_ERROR" ? effect : "other";
+    expect(logs).toEqual([["[profile] Display name was not saved", code]]);
+  });
+  it("writes nothing for a refused name or a signed-out browser", async () => {
+    const jar = await signedIn();
+    expect(await rename(jar, "   ")).toBe("redirect:/profile?error=invalid-name");
+    expect(await rename(jar, "x".repeat(81))).toBe("redirect:/profile?error=invalid-name");
+    expect(await rename(new Map(), "After")).toBe("redirect:/login?callbackUrl=%2Fprofile");
+    expect(db.sql).not.toContain(Q.renameUser);
+    expect(nameOf("member")).toBe("Before");
+  });
+});
+
+describe("disconnecting GitHub", () => {
+  /** Press Disconnect on the profile page in this browser. */
+  async function disconnect(jar: Jar) {
+    headers.set("cookie", [...jar].map((pair) => pair.join("=")).join("; "));
+    try {
+      const { disconnectGithubAccount } = await import("../../src/app/profile/actions");
+      return await disconnectGithubAccount();
+    } finally {
+      headers.delete("cookie");
+    }
+  }
+  const stored = (id: string): unknown => JSON.parse(String(db.users.get(id)?.["fields"]));
+
+  it.each([
+    ["linked", 1],
+    ["linked twice", 2],
+    ["matched by address only", 0],
+  ])("turns it off for a member %s, and only for them", async (_how, links) => {
+    Object.assign(db.users.get("member") ?? {}, { fields: '{"synthetic":{"kept":[1]}}' });
+    for (let index = 0; index < links; index++) seedLink("member", GITHUB_ID + index);
+    seedLink("other", GITHUB_ID + 9);
+    db.accounts.push({ userId: "member", provider: "egghead", providerAccountId: "1" });
+    const [here, elsewhere, theirs]: Jar[] = [new Map(), new Map(), new Map()];
+    if (!here || !elsewhere || !theirs) throw new Error("Missing browsers");
+    await signIn(here);
+    await signIn(elsewhere);
+    github.id += 9;
+    await signIn(theirs);
+    github.id = GITHUB_ID;
+
+    expect(await disconnect(here)).toEqual({ status: "disconnected" });
+    expect(stored("member")).toEqual({
+      synthetic: { kept: [1] },
+      githubDisconnectedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+    });
+    expect(stored("other")).toEqual({});
+    expect(db.accounts.map((a) => [a["userId"], a["provider"]])).toEqual([
+      ["other", "github"],
+      ["member", "egghead"],
+    ]);
+    // This browser stays signed in, the member's others do not, nobody else changes.
+    expect(await sessionUser(here)).toBe("member");
+    expect(await sessionUser(elsewhere)).toBeNull();
+    expect(await sessionUser(theirs)).toBe("other");
+    expect(await (await request(here, "session")).text()).not.toContain("githubDisconnected");
+    expect((await signIn()).location).toBe(NO_MEMBER);
+    github.id = GITHUB_ID + 1;
+    expect((await signIn()).location).toBe(NO_MEMBER);
+    expect(await disconnect(here)).toEqual({ status: "disconnected" });
+    expectPrivateLogs();
+  });
+  it.each([
+    ["the note", Q.noteGithubDisconnected],
+    ["reading the links", Q.githubLinksByUser],
+    ["a link", Q.deleteGithubLink],
+    ["the other sessions", Q.deleteOtherSessions],
+  ])("changes nothing when it fails at %s", async (_step, statement) => {
+    seedLink("member");
+    const jar: Jar = new Map();
+    await signIn(new Map());
+    await signIn(jar);
+    db.during = async (sql) => {
+      if (sql === statement) throw new Error(`failed for ${MEMBER}`);
+    };
+    expect(await disconnect(jar)).toEqual({ status: "error" });
+    db.during = async () => {};
+    expect(stored("member")).toEqual({});
+    expect([db.accounts.length, db.sessions.size]).toEqual([1, 2]);
+    expect((await signIn()).location).toBe(`${BASE}/profile`);
+    expectPrivateLogs();
+  });
+  it("reports a note the database did not keep", async () => {
+    seedLink("member");
+    const jar: Jar = new Map();
+    await signIn(jar);
+    db.during = async (sql) => {
+      if (sql === Q.noteGithubDisconnected)
+        Object.assign(db.users.get("member") ?? {}, { fields: "null" });
+    };
+    expect(await disconnect(jar)).toEqual({ status: "error" });
+    expect([stored("member"), db.accounts.length]).toEqual([{}, 1]);
+  });
+  it.each([
+    ["AUTH_URL", "https"],
+    ["AUTH_URL", "http"],
+    ["x-forwarded-proto", "https"],
+    ["x-forwarded-proto", "http"],
+  ])("acts for the cookie Auth.js reads when %s says %s", async (source, protocol) => {
+    vi.stubEnv("AUTH_URL", source === "AUTH_URL" ? BASE.replace("https", protocol) : undefined);
+    // Opposite to AUTH_URL when both are there, because AUTH_URL decides.
+    const other = protocol === "https" ? "http" : "https";
+    headers.set("host", new URL(BASE).host);
+    headers.set("x-forwarded-proto", source === "AUTH_URL" ? other : protocol);
+    const [read, unread] = protocol === "https" ? ["secure", "plain"] : ["plain", "secure"];
+    const expires = "2099-01-01 00:00:00.000";
+    for (const [sessionToken, userId] of [
+      [read, "member"],
+      ["elsewhere", "member"],
+      [unread, "other"],
+    ])
+      db.sessions.set(String(sessionToken), { sessionToken, userId, expires });
+    const sent: Jar = new Map([
+      [SESSION, "secure"],
+      ["authjs.session-token", "plain"],
+    ]);
+    try {
+      expect(await disconnect(sent)).toEqual({ status: "disconnected" });
+    } finally {
+      headers.delete("host");
+      headers.delete("x-forwarded-proto");
+    }
+    expect([...db.sessions.keys()]).toEqual([read, unread]);
+    expect(stored("member")).toHaveProperty("githubDisconnectedAt");
+    expect(stored("other")).toEqual({});
+  });
+  it("needs a signed-in member, and never acts for another", async () => {
+    seedLink("member");
+    expect(await disconnect(new Map())).toEqual({ status: "unauthorized" });
+    const { disconnectMemberGithub } = await import("../../src/server/login-only-github");
+    const { withLoginOnlyRequestPhase } =
+      await import("../../src/coursebuilder/login-only-deferred-work");
+    const ask = async (actorUserId: string | null, emailSignInAvailable: boolean) =>
+      withLoginOnlyRequestPhase(async () =>
+        disconnectMemberGithub({
+          actorUserId,
+          profileUserId: "member",
+          emailSignInAvailable,
+          sessionToken: "synthetic",
+        }),
+      );
+    await expect(ask("other", true)).rejects.toThrow();
+    await expect(ask(null, true)).rejects.toThrow();
+    // Without email links it would lock them out.
+    expect(await ask("member", false)).toEqual({ status: "last-sign-in-method" });
+    expect(db.sql).toEqual([]);
+  });
 });
 
 describe("with either GitHub setting missing", () => {
@@ -931,6 +1267,63 @@ describe("pages", () => {
     expect(text(UNVERIFIED)).toContain("no verified email address");
     expect(render(`${BASE}/login?error=Configuration`)).toBe("");
   });
+});
+
+describe("the GitHub box on the profile page", () => {
+  const TURN_OFF =
+    "stops GitHub sign-in and signs you out everywhere else. You can still sign in with an email link. To turn GitHub back on, you’ll need to email support@egghead.io.";
+  it.each([
+    ["connected", true, true, `GitHubConnectedDisconnectDisconnecting ${TURN_OFF}`],
+    ["connected", false, true, `GitHubConnectedDisconnectDisconnecting ${TURN_OFF}`],
+    [
+      "not-connected",
+      true,
+      true,
+      `GitHubNot connectedTurn offGitHub can still sign you in if your GitHub account uses your egghead email address.Turning it off ${TURN_OFF}`,
+    ],
+    [
+      "not-connected",
+      false,
+      true,
+      "GitHubNot connectedSigning in with GitHub isn’t available right now.",
+    ],
+    [
+      "disconnected",
+      true,
+      true,
+      "GitHubDisconnectedGitHub is disconnected. You can sign in with an email link.Want to use GitHub again? Email support@egghead.io from your egghead email address and tell us your GitHub username.",
+    ],
+    [
+      "connected",
+      true,
+      false,
+      "GitHubConnectedDisconnectGitHub is your only way to sign in right now, so you can’t disconnect it yet.",
+    ],
+    [
+      "connected",
+      false,
+      false,
+      "GitHubConnectedDisconnectSigning in with GitHub isn’t available right now.",
+    ],
+    [
+      "disconnected",
+      true,
+      false,
+      "GitHubDisconnectedGitHub is disconnected.Want to use GitHub again? Email support@egghead.io from your egghead email address and tell us your GitHub username.",
+    ],
+  ] as const)(
+    "%s (GitHub on: %s, email on: %s)",
+    async (state, githubSignInOn, emailSignInAvailable, expected) => {
+      const React = await import("react");
+      vi.stubGlobal("React", React);
+      const { MemberGithubControl } = await import("../../src/app/profile/member-github-control");
+      const html = renderToStaticMarkup(
+        React.createElement(MemberGithubControl, { state, githubSignInOn, emailSignInAvailable }),
+      );
+      expect(html.replace(/<[^>]*>/g, "").replaceAll("&#x27;", "'")).toBe(expected);
+      expect(html.includes('disabled=""')).toBe(!emailSignInAvailable && state !== "disconnected");
+    },
+  );
 });
 
 describe("beta keeps its own GitHub sign-in", () => {

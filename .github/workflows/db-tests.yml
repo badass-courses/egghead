@@ -14,6 +14,7 @@ on:
       - "apps/web/src/db/**"
       # The native auth harness must run for its own test/config-only changes.
       - "apps/web/test/auth/erasure-production-*"
+      - "apps/web/test/auth/kept-account-lift.ts"
       - "apps/web/vitest.auth.config.ts"
       - "scripts/progress-import*"
       - "scripts/sql/rails-progress-export*"
@@ -22,11 +23,15 @@ on:
       - "scripts/legacy-identity-index*"
       - "scripts/native-signup*.mysql.test.ts"
       - "scripts/team-checkout-fixture.ts"
+      - "scripts/close-refunded-order*"
+      - "scripts/refunded-order-fixture.ts"
       - "apps/web/test/team-checkout.mysql.test.ts"
       - "apps/builder-egghead/src/server/membership/**"
       - "scripts/access-delta*"
       - "scripts/access-bridge*"
-      - "scripts/returned-payer-lift*"
+      - "scripts/returned-payer-*"
+      - "scripts/lifted-plan-mail*"
+      - "scripts/sql/returned-payer-lift.sql"
       - "scripts/rails-returned-payer-proof.rb"
       - "scripts/erasure-cb-*"
       - "packages/core/**"
@@ -44,6 +49,9 @@ on:
       - "scripts/sql/erasure-suppression.sql"
       - "apps/builder-egghead/test/fixtures/live-schema.sql"
       - "scripts/sql/rails-access-*"
+      - "scripts/github-links*"
+      - "scripts/sql/rails-github-links-export.sql"
+      - "apps/web/src/coursebuilder/github-disconnected.ts"
       - ".github/workflows/db-tests.yml"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -114,6 +122,10 @@ jobs:
         run: pnpm progress:import:test
       - name: Team handover Rails read (psql)
         run: pnpm subscription:rails-pg-test
+      - name: GitHub links Rails export (psql)
+        env:
+          GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm github:links:pg-test
 
   access-delta:
     runs-on: ubuntu-24.04
@@ -155,6 +167,18 @@ jobs:
         env:
           SIGNUP_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/
         run: pnpm signup:mysql-test
+      - name: Operator email changes (native MySQL)
+        env:
+          MEMBER_EMAIL_CHANGE_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm member:email-change:mysql-test
+      - name: GitHub links (native MySQL)
+        env:
+          GITHUB_LINKS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm github:links:mysql-test
       - name: Rails lockfile Ruby runtime
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
         with:
@@ -173,6 +197,7 @@ jobs:
           ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_test node --import tsx --test scripts/access-bridge.mysql.test.ts
           ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_paid_test node --import tsx --test scripts/access-bridge-new-paid.mysql.test.ts
           RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_db_test node --import tsx --test scripts/returned-payer-lift.mysql.test.ts
+          RETURNED_LIFT_KIND=kept_account RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_kept_test node --import tsx --test scripts/returned-payer-lift.mysql.test.ts
           RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_cli_test node --import tsx --test scripts/returned-payer-lift.cli.mysql.test.ts
       # Reuse this throwaway MySQL instead of paying for another service/job setup.
       - name: CourseBuilder erasure native CLI and table policies (MySQL)
@@ -231,6 +256,13 @@ jobs:
         run: |
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE signup_fulfillment_test'); await c.end(); })"
           SUBSCRIPTION_MYSQL_URL=mysql://root:root@127.0.0.1:3306/signup_fulfillment_test pnpm subscription:team-proof:mysql-test
+      # Creates and drops its own *_test schema on this throwaway server.
+      - name: Closing a refunded order (native MySQL)
+        env:
+          CLOSE_REFUNDED_ORDER_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm signup:close-refunded:mysql-test
       # Fresh databases: both suites create their own tables and refuse a shared schema.
       - name: Renewal notices and payment receipts (native MySQL)
         run: |

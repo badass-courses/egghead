@@ -33,6 +33,8 @@ export type RetiredRoute = {
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
 import contentGaps from "./content-gap-redirects.json";
+import { COURSE_HOME_LINKS } from "./course-home-links";
+import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
 // Finite public content gaps captured from the live sitemaps and 720h request
 // paths on 2026-11-30. The public proxy uses this lookup after Next's existing
@@ -53,6 +55,12 @@ const contentGapRedirects = new Map<string, string>(
 export function contentGapDestination(pathname: string): string | undefined {
   const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   return contentGapRedirects.get(path);
+}
+
+// The proxy sends these, not a Next redirect: Next copies the whole query to
+// the destination, and these are other sites.
+export function courseHomeDestination(pathname: string): string | undefined {
+  return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
 }
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
@@ -127,6 +135,40 @@ export const LEGACY_REDIRECTS = [
   { id: "browse", source: "/browse/:all*", destination: "/q" },
   // Instructor pages are search placeholders until an instructor page exists.
   { id: "instructors", source: "/instructors", destination: "/q", temporary: true },
+  // Search finds an instructor by name, so an address that no longer spells the
+  // name needs a rule. "kentcdodds" still does, so it has none.
+  {
+    id: "former-instructor-hiroko-nishimura",
+    source: `/instructors/:former(${formerInstructorSlugPattern("hiroko-nishimura")})/:rest((?!feed(?:$|[./])).+)?`,
+    destination: "/q?instructor=hiroko-nishimura",
+    temporary: true,
+  },
+  {
+    id: "former-instructor-resources-hiroko-nishimura",
+    source: `/q/resources-by-:former(${formerInstructorSlugPattern("hiroko-nishimura")})`,
+    destination: "/q?instructor=hiroko-nishimura",
+  },
+  {
+    id: "former-instructor-topic-hiroko-nishimura",
+    source: `/q/:topic([^/]+?)-resources-by-:former(${formerInstructorSlugPattern("hiroko-nishimura")})`,
+    destination: "/q?q=:topic&instructor=hiroko-nishimura",
+  },
+  {
+    id: "former-instructor-matias-hernandez",
+    source: `/instructors/:former(${formerInstructorSlugPattern("matias-hernandez")})/:rest((?!feed(?:$|[./])).+)?`,
+    destination: "/q?instructor=matias-hernandez",
+    temporary: true,
+  },
+  {
+    id: "former-instructor-resources-matias-hernandez",
+    source: `/q/resources-by-:former(${formerInstructorSlugPattern("matias-hernandez")})`,
+    destination: "/q?instructor=matias-hernandez",
+  },
+  {
+    id: "former-instructor-topic-matias-hernandez",
+    source: `/q/:topic([^/]+?)-resources-by-:former(${formerInstructorSlugPattern("matias-hernandez")})`,
+    destination: "/q?q=:topic&instructor=matias-hernandez",
+  },
   {
     id: "instructor",
     source: "/instructors/:instructor",
@@ -266,6 +308,68 @@ export const LEGACY_REDIRECTS = [
   { id: "playlist", source: "/playlists/:slug((?!new$)[^/]+)", destination: "/courses/:slug" },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
   { id: "rails-article-index", source: "/articles", destination: "/blog" },
+  // Articles that were never imported go to related resources for now. The
+  // open-source one was: it only has a new address.
+  {
+    id: "old-article-new-to-angularjs",
+    source: "/articles/new-to-angularjs-start-learning-here",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-coding-screencast",
+    source: "/articles/recording-a-great-coding-screencast",
+    destination: "/q?q=screencast",
+    temporary: true,
+  },
+  {
+    id: "old-article-angularjs-directive",
+    source: "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-react-flux",
+    source: "/articles/gentle-introduction-to-the-react-flux-architecture",
+    destination: "/q/flux",
+    temporary: true,
+  },
+  {
+    id: "old-article-angularjs-cheat-sheets",
+    source:
+      "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-open-source",
+    source: "/articles/get-started-contributing-to-javascript-open-source",
+    destination: "/get-started-contributing-to-java-script-open-source~wxufb",
+  },
+  {
+    id: "old-article-mastering-react",
+    source: "/articles/mastering-react-on-egghead-io",
+    destination: "/q/react",
+    temporary: true,
+  },
+  {
+    id: "old-article-callbags-rxjs",
+    source: "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    destination: "/q/rxjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-redux-sagas",
+    source: "/articles/async-actions-with-redux-sagas",
+    destination: "/q/redux",
+    temporary: true,
+  },
+  {
+    id: "old-article-what-is-state",
+    source: "/articles/what-is-state-why-do-i-need-to-manage-it",
+    destination: "/q?q=state+management",
+    temporary: true,
+  },
   // /articles/<slug> and any Rails subpage under it (edit, versions, ...).
   { id: "rails-article", source: "/articles/:slug/:rest*", destination: "/blog/:slug" },
 

@@ -15,18 +15,6 @@ import { z } from 'zod'
 import { isEmpty } from '@coursebuilder/nodash'
 
 export const usersRouter = createTRPCRouter({
-	get: publicProcedure
-		.input(
-			z.object({
-				userId: z.string(),
-			}),
-		)
-		.query(async ({ ctx, input }) => {
-			return await db.query.users.findFirst({
-				where: (users, { eq }) => eq(users.id, input.userId),
-			})
-		}),
-
 	githubConnected: publicProcedure.query(async ({ ctx, input }) => {
 		const token = await getServerAuthSession()
 		if (!token.session?.user) return false
@@ -85,24 +73,22 @@ export const usersRouter = createTRPCRouter({
 				? activeRoles(assignments)
 				: assignments.map(({ role }) => role)
 			const isContributor = targetRoles.some((role) => role.name === 'contributor')
-			if (local && !isContributor) {
-				throw new TRPCError({ code: 'FORBIDDEN', message: 'Active contributor required' })
+			// Only a contributor's profile is stored, so anyone else is told no.
+			if (!isContributor) {
+				throw new TRPCError({ code: 'FORBIDDEN', message: 'Only contributors have a profile to save.' })
 			}
 
-			if (isContributor) {
-				try {
-					await updateContributorProfile(input)
-				} catch (error) {
-					if (error instanceof TRPCError) throw error
-					throw new TRPCError({
-						message: 'Failed to update contributor profile',
-						code: 'INTERNAL_SERVER_ERROR',
-					})
-				}
+			try {
+				await updateContributorProfile(input)
+			} catch (error) {
+				if (error instanceof TRPCError) throw error
+				throw new TRPCError({
+					message: 'Failed to update contributor profile',
+					code: 'INTERNAL_SERVER_ERROR',
+				})
 			}
 
 			return {
-				...(fullUser && fullUser.fields),
 				name: input.name,
 				twitter: input.twitter,
 				website: input.website,

@@ -35,6 +35,20 @@ export const AUTH_QUERY_FINGERPRINTS = {
    * expired marker, so a concurrent renewal can never delete a fresh one. */
   deleteExpiredToken:
     "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` <= ?)",
+  /** GitHub sign-in and Disconnect only: the member's row, locked. */
+  userByIdForUpdate:
+    "select `id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt` from `egghead_User` where `egghead_User`.`id` = ? for update",
+  /** The profile page's display name, and no other column. */
+  renameUser: "update `egghead_User` set `name` = ? where `egghead_User`.`id` = ?",
+  /** Disconnect only. It sets this one key and keeps every other. */
+  noteGithubDisconnected:
+    "update `egghead_User` set `fields` = json_set(coalesce(`egghead_User`.`fields`, json_object()), '$.githubDisconnectedAt', ?) where `egghead_User`.`id` = ?",
+  githubLinksByUser:
+    "select `providerAccountId` from `egghead_Account` where (`egghead_Account`.`userId` = ? and `egghead_Account`.`provider` = 'github')",
+  deleteGithubLink:
+    "delete from `egghead_Account` where (`egghead_Account`.`userId` = ? and `egghead_Account`.`provider` = 'github' and `egghead_Account`.`providerAccountId` = ?)",
+  deleteOtherSessions:
+    "delete from `egghead_Session` where (`egghead_Session`.`userId` = ? and `egghead_Session`.`sessionToken` <> ?)",
   suppressionByHash:
     "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` = ? and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
 } as const;

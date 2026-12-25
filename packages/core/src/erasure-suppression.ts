@@ -1,6 +1,8 @@
 export type SuppressionCheck = (email: string) => Promise<boolean>;
 /** Only explicitly requested account access may honour an account lift.
  * Sends and imports retain the tombstone, irrespective of lift provenance.
+ * The web app's progress and feed imports ask once more for one Rails account
+ * (apps/web/src/access/erasure-suppression.ts).
  */
 export type SuppressionPurpose = "access" | "import" | "send";
 
@@ -105,10 +107,12 @@ export async function isImportIdentitySuppressed(input: {
 /** Filter before identity matching or writes; never put addresses into receipts. */
 export async function unsuppressedRows<T extends { email: string | null }>(
   rows: readonly T[],
-  check: SuppressionCheck,
+  checkFor: (row: T) => SuppressionCheck,
 ): Promise<T[]> {
   const decisions = await Promise.all(
-    rows.map((row) => isImportIdentitySuppressed({ identities: [{ email: row.email }], check })),
+    rows.map((row) =>
+      isImportIdentitySuppressed({ identities: [{ email: row.email }], check: checkFor(row) }),
+    ),
   );
   return rows.filter((_, index) => decisions[index] === false);
 }

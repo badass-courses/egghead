@@ -17,8 +17,8 @@ export type SignupStartPlanDeps = {
   /** False while egghead_NativeSignupIntent is absent: route to Rails, never error. */
   readonly intentStoreReady: () => Promise<boolean>;
   readonly identityHmac: (emailNormalized: string) => Promise<string>;
-  /** True while a paid order for this identity waits on Support or a retry.
-   * Throws when it can't be read, so nothing is sent. */
+  /** True while a paid order for this identity waits on access, Support or a
+   * retry. Throws when it can't be read, so nothing is sent. */
   readonly hasHeldPayment: (identityHmac: string) => Promise<boolean>;
   /** True while egghead.io still runs the classic checkout. */
   readonly classicSells: () => boolean;
@@ -97,10 +97,10 @@ export function signInLinkUrl(
 
 /**
  * Off the request path: choose exactly one email for a confirmed start and
- * mint its token. The browser already has its neutral response. A parked paid
- * intent, which Support owns, gets a plain payment-received note with no link,
- * also when native signup can't take the address: nobody whose payment is held
- * is sent to pay again. No URL ever carries the email or its HMAC.
+ * mint its token. The browser already has its neutral response. A buyer whose
+ * payment arrived but isn't finished gets a plain payment-received note with no
+ * link, whatever the address's route is now: nobody who has paid is sent to pay
+ * again. No URL ever carries the email or its HMAC.
  *
  * Someone native signup can't take is held. While classic checkout sells, the
  * mail points at its public pricing page: no token, identity or capability. An
@@ -121,6 +121,7 @@ export async function planSignupStartEmail(
   deps: SignupStartPlanDeps,
 ): Promise<SignupStartPlan | null> {
   const page = (path: string) => new URL(path, input.origin).href;
+  const hasPaid = async () => deps.hasHeldPayment(await deps.identityHmac(input.emailNormalized));
   const route = await deps.route(input.emailNormalized);
   const now = deps.now();
   const signInAs = async (userId: string): Promise<SignupStartPlan> => {
@@ -140,7 +141,7 @@ export async function planSignupStartEmail(
   };
   const held = async (reason: HeldReason): Promise<SignupStartPlan | null> => {
     // Before anything else: nobody whose payment is held is sent to pay again.
-    const paid = await deps.hasHeldPayment(await deps.identityHmac(input.emailNormalized));
+    const paid = await hasPaid();
     const support = { kind: "team_support", url: page("/checkout/support") } as const;
     if (deps.classicSells()) {
       if (paid) return { kind: "payment_received" };
@@ -164,19 +165,22 @@ export async function planSignupStartEmail(
       ? { kind: "checkout_unavailable", url: page("/pricing") }
       : { kind: "checkout_help", url: page("/login") };
   };
-  const signIn = async () => {
+  const signIn = async (): Promise<SignupStartPlan | null> => {
     const userId = await deps.existingUserId(input.emailNormalized);
-    return userId ? signInAs(userId) : held("account_moved");
+    if (!userId) return held("account_moved");
+    return (await hasPaid()) ? { kind: "payment_received" } : signInAs(userId);
   };
   if (route.kind === "rails") return held(route.reason);
   if (route.kind === "existing_cb_account") return signIn();
   if (!(await deps.intentStoreReady())) return held("intent_store_missing");
+  if (await hasPaid()) return { kind: "payment_received" };
   const issued = await deps.issueCheckoutLink({
     identityHmac: await deps.identityHmac(input.emailNormalized),
     ...(input.quote ? { quote: input.quote } : {}),
     emailNormalized: input.emailNormalized,
     now,
   });
+  // Held since that check.
   if (issued.kind === "parked") return { kind: "payment_received" };
   // M7: paid and fulfilled since the route read. Its own account gets a
   // sign-in link; an address that account no longer has is held.

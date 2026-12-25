@@ -1,7 +1,7 @@
 import { courseBuilderAdapter } from '@/db'
 import { env } from '@/env.mjs'
 import { EventSchema, type Event } from '@/lib/events'
-import { getEventOrEventSeries } from '@/lib/events-query'
+import { getEventOrEventSeries } from '@/lib/events-read'
 import {
 	createGoogleCalendarEvent,
 	getGoogleCalendarEvent,

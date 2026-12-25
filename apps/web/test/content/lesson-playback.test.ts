@@ -203,6 +203,13 @@ for (const value of [undefined, "0", "true"]) {
   });
 }
 
+it("a lesson lookup is empty only when there is no such lesson, never when the database fails", async () => {
+  mocks.execute.mockReset().mockResolvedValue([[]]);
+  expect(await getLessonById("synthetic-lesson")).toBeNull();
+  mocks.execute.mockRejectedValue(new Error("no connection"));
+  await expect(getLessonById("synthetic-lesson")).rejects.toThrow("no connection");
+});
+
 it("keeps an author-free standalone CB lesson post on the free path", async () => {
   const { html } = await playback({ postType: "lesson", access: "free" });
   expect(html).toContain("lesson-video");

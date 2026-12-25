@@ -376,7 +376,7 @@ describe('Builder profiles', () => {
 	it('preserves unrelated profile and user fields on self and admin changes', async () => {
 		const stored = {
 			...author,
-			fields: { preserved: true },
+			fields: { preserved: true, private: 'stored' },
 			profiles: [{ fields: { preserved: true } }],
 		}
 		h.user.mockResolvedValue(stored)
@@ -406,14 +406,25 @@ describe('Builder profiles', () => {
 			bio: 'Edited',
 		})
 		const admin = await caller('admin', 'admin')
-		await admin.updateProfile({ ...profile, name: 'Admin Edit' })
+		// The answer repeats the edit and nothing else from the stored row.
+		const { userId: _, ...edited } = { ...profile, name: 'Admin Edit' }
+		expect(await admin.updateProfile({ ...profile, name: 'Admin Edit' })).toEqual(edited)
 		await admin.updateInstructorAccount(slack)
 		expect(await getInstructorByline('author')).toBe('Admin Edit')
 		expect(stored.fields).toEqual({
 			preserved: true,
+			private: 'stored',
 			slackId: 'member',
 			slackChannelId: 'channel',
 		})
+	})
+
+	it('has no call that looks up a member', () => {
+		expect(Object.keys(usersRouter._def.procedures).sort()).toEqual([
+			'githubConnected',
+			'updateInstructorAccount',
+			'updateProfile',
+		])
 	})
 
 	it('refuses cross-user edits and non-admin Slack changes before writes', async () => {
@@ -462,6 +473,22 @@ describe('Builder profiles', () => {
 		expect(h.update).not.toHaveBeenCalled()
 		expect(h.insert).not.toHaveBeenCalled()
 	})
+
+	it.each(['true', undefined])(
+		'never reports a save for someone who is not a contributor (local profiles: %s)',
+		async (local) => {
+			vi.stubEnv('EGGHEAD_BUILDER_LOCAL_PROFILES', local)
+			h.user.mockResolvedValue({ ...author, roles: [] })
+			const admin = await caller('admin', 'admin')
+			for (const who of [await caller(), admin])
+				await expect(who.updateProfile(profile)).rejects.toMatchObject({
+					code: 'FORBIDDEN',
+					message: 'Only contributors have a profile to save.',
+				})
+			expect(h.update).not.toHaveBeenCalled()
+			expect(h.insert).not.toHaveBeenCalled()
+		},
+	)
 
 	it('pauses each writer independently while keeping reads available', async () => {
 		enableLocalTags()

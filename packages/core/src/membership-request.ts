@@ -61,6 +61,8 @@ export type MembershipRequest =
       discount?: { selection: string; key: string } | undefined;
       /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
       lapsedReturner?: true | undefined;
+      /** Pinned per attempt, so a replayed create sends the same parameters. */
+      expiresAt?: number | undefined;
     }
   | {
       action: "expire";
