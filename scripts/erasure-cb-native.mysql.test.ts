@@ -773,7 +773,8 @@ void test("an account named on a request had the address asked about when it was
   await file(l);
   // Moved exactly when they asked: nothing says which came first.
   await assert.rejects(asked("l", "2026-10-04T00:00:00.000Z"), UNPROVEN);
-  // An unreadable date on their own move proves nothing either.
+  // One unreadable date among their own moves: it could be the first, so the
+  // readable one proves nothing.
   const unreadable = {
     execute: async (sql: string, values: string[]) => {
       const [rows] = await db.query(sql, values);
@@ -781,7 +782,9 @@ void test("an account named on a request had the address asked about when it was
         z
           .array(z.record(z.string(), z.unknown()))
           .parse(rows)
-          .map((row) => Object.assign(row, { movedAt: "0000-00-00 00:00:00.000" })),
+          .map((row) =>
+            row["newHmac"] === n ? Object.assign(row, { movedAt: "0000-00-00 00:00:00.000" }) : row,
+          ),
       ];
     },
   };

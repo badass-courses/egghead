@@ -1325,8 +1325,15 @@ void test("a write that lands after an undo is reported, never taken for done", 
   await paused.wait();
   assert.equal((await run.apply()).state, "done");
   assert.equal((await (await change(fake, who, { undo: run.receipt })).apply()).state, "undone");
+  // The member signs in again with their first address.
+  await db.query(
+    "INSERT INTO egghead_Session (sessionToken, userId, expires) VALUES (?, ?, UTC_TIMESTAMP() + INTERVAL 1 DAY)",
+    [`after-undo-${who.userId}`, who.userId],
+  );
   resume.resolve();
   await refuses(slow, "CHANGED_SINCE");
+  // It stopped there: they are still signed in.
+  assert.equal((await account(who)).sessions, 1);
   // Nothing can take that write back, so the runbook allows one run at a time.
   assert.equal(fake.customers.get(id)?.email, who.newEmail);
   assert.equal((await account(who)).state, "undone");
