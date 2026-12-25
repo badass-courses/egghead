@@ -1,4 +1,4 @@
-import { and, eq, isNull, lte } from "drizzle-orm";
+import { and, eq, isNull, lte, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { getCourseBuilderSchema } from "@coursebuilder/adapter-drizzle/mysql";
 import { mysqlTable } from "../../src/db/mysql-table";
@@ -99,6 +99,38 @@ export function compileAuthQueryShapes() {
           lte(schema.verificationTokens.expires, at),
         ),
       )
+      .toSQL().sql,
+    userByIdForUpdate: db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.id, id))
+      .for("update")
+      .toSQL().sql,
+    noteGithubDisconnected: db
+      .update(schema.users)
+      .set({
+        fields: sql`json_set(coalesce(${schema.users.fields}, json_object()), '$.githubDisconnectedAt', ${id})`,
+      })
+      .where(eq(schema.users.id, id))
+      .toSQL().sql,
+    githubLinksByUser: db
+      .select({ providerAccountId: schema.accounts.providerAccountId })
+      .from(schema.accounts)
+      .where(and(eq(schema.accounts.userId, id), sql`${schema.accounts.provider} = 'github'`))
+      .toSQL().sql,
+    deleteGithubLink: db
+      .delete(schema.accounts)
+      .where(
+        and(
+          eq(schema.accounts.userId, id),
+          sql`${schema.accounts.provider} = 'github'`,
+          eq(schema.accounts.providerAccountId, id),
+        ),
+      )
+      .toSQL().sql,
+    deleteOtherSessions: db
+      .delete(schema.sessions)
+      .where(and(eq(schema.sessions.userId, id), ne(schema.sessions.sessionToken, id)))
       .toSQL().sql,
     suppressionByHash: db
       .select({ hmac: erasureSuppression.hmac })
