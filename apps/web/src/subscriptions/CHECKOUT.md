@@ -861,6 +861,123 @@ says who acts:
   `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
   `database-error` for whichever step failed. A retry may settle it.
 
+The other way round, a team attempt mirrors itself onto the personal
+organization, and that mirror never expires on its own. In a signed-in
+individual checkout, after the buyer, seat, product and price refusals and
+before the billing check, `settleTeamMirror` settles the buyer's own team
+attempt when the mirror's token is that attempt's pin. It reads the personal
+organization by id and never creates it. It runs before the billing check
+because a card declined on the team session leaves an `incomplete` plan on the
+buyer's own customer, which that check refuses. The billing check still runs
+afterwards, so a team session paid during the close stops the purchase:
+
+| Team attempt                                                                                                          | Result                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_opening`, no session and no pinned expiry                                                                        | Released (`releaseUnpinnedAttempt`); the individual checkout continues. A team request still between its reserve and its pin then can't pin, so it opens nothing                                                                                                                                                 |
+| `pay_open` with a session, and the buyer has a saved customer                                                         | Closed through builder as a seat change would, then `pay_expired`. Builder answers only once a declined plan on that session has ended and its invoice is void (it reads again for up to 2 s). `expireBuilderTeamCheckout` then reads the session and its billing again with web's own key and requires the same |
+| That close refused, and the session completed or shows a paid invoice                                                 | Left alone. The billing check then refuses a second payment (`billing-elsewhere`)                                                                                                                                                                                                                                |
+| That close refused for any other reason: a plan still ending, or a session web cannot read                            | `checkout-pending`. The attempt stays `pay_open`, so a retry reads the closed session once and settles it then. Not `billing-elsewhere`: the half-ended plan is this team order's own                                                                                                                            |
+| A close builder answers `complete`                                                                                    | Left alone, as a paid session above                                                                                                                                                                                                                                                                              |
+| Paid (`paid_pending`), parked or fulfilled                                                                            | Left alone. The billing check normally refuses (`billing-elsewhere`); if it doesn't, the mirror answers `checkout-pending`                                                                                                                                                                                       |
+| Pinned with no session, `pay_open` with no saved customer, another buyer's or attempt's, or an error before the close | Left alone: `checkout-pending`, as before. See the waiting buyers below                                                                                                                                                                                                                                          |
+
+Web logs `[individual] Cleared an abandoned team checkout` with `outcome`, or
+`[individual] Kept a team checkout attempt` with `reason`, and nothing else.
+`close-refused` is builder or web's own check refusing the close;
+`close-failed` is a close that went through while recording its expiry failed.
+Both carry only the error's fixed fields.
+
+Signed-in buyers who still wait, with no automatic way out (none is new: before
+this change they waited too):
+
+- **A team create pinned with no session** (`pay_opening`): after 23 hours, once
+  Stripe confirms no session for that checkout key, Lockjaw records
+  `no_session_created` through the audited manual resolution (below).
+- **No saved customer** for a `pay_open` attempt,
+- **an email changed since the team attempt** (the identity lookup finds no
+  row for the new address), and
+- **a close builder always refuses**, such as a saved customer that differs
+  from the session's: Support passes the buyer's account and the time of the
+  attempt to the engineers, who settle the attempt by hand.
+
+A signed-out buyer's team attempt sits on the same identity row as their
+individual signup. Before, issue still sent an individual link for a
+`pay_open` or `pay_expired` row, but the claim refused it, so every link read
+"This link has expired" until the row was cleared, about seven days after
+expiry for `pay_expired` and never for `pay_open`. Now the click settles that
+team attempt before the claim, through `settleGuestTeamAttempt`. Only the
+holder of a valid, unused link gets that far (`guestTeamAttemptForLink`, which
+reads the link under the intent lock and never spends it). An address typed
+into a form closes nothing. The second read, under the identity lock, must find
+the same intent, attempt and session as the first, or the click waits.
+
+| The row, at the click                                                                                     | Result                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_open` with a session                                                                                 | Closed through builder as a team seat change would, then `pay_expired`, and the offer is given back (below). The claim starts a fresh individual attempt                                                                                                                                                                                                                                                                         |
+| That close refused, for a plan still ending or any other reason                                           | `checkout-pending`. The link isn't spent, so the same link works on a retry                                                                                                                                                                                                                                                                                                                                                      |
+| That session completed, or shows a paid invoice                                                           | `already-paid`: the thanks page says no payment is needed, with Support. No second checkout                                                                                                                                                                                                                                                                                                                                      |
+| `pay_expired`, its team session still on record: closed by another click, the team page or a refund close | After a refund close of this attempt, the offer is given back and the claim let through. Otherwise read fresh. Only once its plan has ended and every invoice is void is the offer given back and the claim let through. A plan still ending (`incomplete`, or `canceled` with an invoice still open) is `checkout-pending`, and the link isn't spent. Completed or paid is `already-paid`, and raises `guest-team-expired-paid` |
+| `pay_opening` (the team create may still reach Stripe)                                                    | `checkout-pending`                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `paid_pending` or `pay_parked` (a team payment arrived)                                                   | `already-paid`, as above. Issue already sends no new link for these                                                                                                                                                                                                                                                                                                                                                              |
+| `pay_expired` with no session (a released attempt)                                                        | The claim starts a fresh individual attempt: attempt + 1, the team session cleared. Issue stores the individual offer there, including a discount quote, and the claim reads a leftover team pin from an older link as no order                                                                                                                                                                                                  |
+| `pay_fulfilled`                                                                                           | Issue sends no link (`fulfilled`), so confirming the address again sends a sign-in link. A link from before the order is refused, once                                                                                                                                                                                                                                                                                           |
+| A signed-in buyer's row                                                                                   | Left alone: `settleTeamMirror` settles it in their own checkout                                                                                                                                                                                                                                                                                                                                                                  |
+
+Recording a team expiry clears the row's email and ends it. Giving the offer
+back (`reopenGuestOffer`) happens in one transaction under the intent lock, and
+only when this link is still the identity's unspent link and no unlifted
+erasure suppression stands. A newer link, which replaced this one, is never
+touched. The row then lives as long as the link does, never less than it
+already has. When the row's email was cleared, the address comes from the team
+session's Stripe customer, and only if it hashes to this row's identity: builder
+made that customer with the buyer's own email. An address erased during the
+close never comes back; that link then reads as expired.
+
+Two clicks at once both ask builder to close the same session, which is
+idempotent. Only one claim spends the link, so at most one checkout opens. The
+other click reads the link as used.
+
+Nothing writes `pay_expired` on a team row while its session could still be
+paid. A close records it only after web's own read finds the plan ended and
+every invoice void, and the team page records only open sessions. No webhook
+records a team expiry, and Stripe expiring a session itself changes nothing
+here: the next click closes it. The only other writers are operator ones:
+the `no_session_created` review, which has no session, and a refund close,
+either the `refunded_and_cancelled` review or `pnpm signup:close-refunded`
+(`docs/runbooks/close-refunded-order.md`). A refund close keeps the session,
+which stays complete in Stripe. Both write an `egghead_PaymentResolution`
+audit row keyed by the attempt's payment pin. The click reads that row under
+the same identity lock and lets the link through without asking Stripe again,
+because the close already proved every payment was returned. An audit row for
+any other attempt doesn't count. So a `plan-ending` answer on a recorded close
+should end by itself within a day. If it doesn't, that's a bug: Support passes
+the account and the time of the team attempt to the engineers.
+
+Web logs `[signup] Cleared an abandoned team checkout` with `outcome` and
+`reopened`, or `[signup] Kept a team checkout attempt` with `reason` and, for a
+refused or failed close, only the error's fixed fields.
+
+For Support:
+
+- **A discounted link sent while a guest's team checkout is still open** never
+  reaches the click: the team attempt holds the row, so the discount isn't
+  stored with the link, and the page sends the buyer to pricing with
+  `error=offer-changed`. Every new discounted link does the same while that team
+  checkout stays open (this predates the settle). A full-price link works: its
+  click closes the team checkout, but at full price. Until that is fixed,
+  Support passes it to the engineers, who close the team attempt by hand. The
+  buyer's next discounted link then works, since issue stores the discount on
+  a closed team attempt.
+- **A guest team create that never answered** (`pay_opening`) answers
+  `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
+  Lockjaw resolves it as above.
+- **`alert=guest-team-expired-paid`** with `reference` is a bug. A signed-out
+  buyer's link found their team session complete or paid, on a row recorded as
+  closed with no refund close for that attempt. They were sent to the thanks
+  page, told they don't need to pay again, and nothing was sold. `reference`
+  matches the thanks page and any `paid-checkout-without-access` line for that
+  session. Pass it to the engineers.
+
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.

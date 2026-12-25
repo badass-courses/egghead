@@ -421,6 +421,14 @@ export async function openSignupCheckout(
 export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
   const sql = getMembershipSqlClient();
   return {
+    settleTeam: async (linkToken, now) => {
+      const services = getMembershipServices();
+      // Only live checkout can close a team session through builder.
+      if (!services?.configuration.live) return "proceed";
+      // Imported here: team checkout already imports this module's neighbours.
+      const { settleGuestTeamAttempt } = await import("../subscriptions/team-mirror-settle");
+      return settleGuestTeamAttempt(services, linkToken, now);
+    },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),

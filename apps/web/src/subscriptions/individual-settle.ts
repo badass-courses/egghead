@@ -138,7 +138,10 @@ function fingerprint(token: string) {
 
 /** Read the reservation under the organization lock, and remove it when `remove`
  * says so. Uses the writer's existing organization statements. */
-async function withReservation(organizationId: string, remove: (current: unknown) => boolean) {
+export async function withReservation(
+  organizationId: string,
+  remove: (current: unknown) => boolean,
+) {
   return getMembershipDatabase().transaction(async (tx) => {
     const [row] = await tx
       .select({ fields: organization.fields })
