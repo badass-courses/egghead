@@ -65,8 +65,12 @@ export async function withGithubCallbackDeadline<T>(operation: () => Promise<T>)
   }
 }
 
+const GITHUB_ORIGINS = new Set(["https://github.com", "https://api.github.com"]);
+
 /** `fetch` for GitHub only. The body is read here, so the limit covers it. */
 export async function githubFetch(...[input, init]: Parameters<typeof fetch>) {
+  const { origin } = new URL(input instanceof Request ? input.url : input);
+  if (!GITHUB_ORIGINS.has(origin)) throw new Error("Refusing a request that is not to GitHub");
   const limit = new AbortController();
   const timer = setTimeout(() => {
     console.error(GITHUB_SIGN_IN_TIMED_OUT);

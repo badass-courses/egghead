@@ -72,19 +72,16 @@ export const GITHUB_OAUTH_SCOPE = "read:user user:email";
 /** `/login` error code for a GitHub sign-in with no verified email. */
 export const GITHUB_EMAIL_UNVERIFIED_ERROR = "GithubEmailUnverified";
 
-function githubRequest(
-  url: string,
-  accessToken: string | undefined,
-  request: typeof fetch = fetch,
-) {
+function githubRequest(url: string, accessToken: string | undefined, limited = false) {
   if (!accessToken) throw new Error("GitHub sign-in returned no access token");
 
-  return request(url, {
+  const init = {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "User-Agent": "authjs",
     },
-  });
+  };
+  return limited ? githubFetch(url, init) : fetch(url, init);
 }
 
 /**
@@ -106,7 +103,7 @@ async function fetchGithubEmails(accessToken: string | undefined): Promise<GitHu
 /** As above, but GitHub being down is an error, never "no verified email". */
 async function requireGithubEmails(accessToken: string | undefined): Promise<GitHubEmail[]> {
   const url = `${GITHUB_API_BASE_URL}/user/emails`;
-  const response = await githubRequest(url, accessToken, githubFetch);
+  const response = await githubRequest(url, accessToken, true);
   if (!response.ok) throw new Error("GitHub email request failed");
   const emails: unknown = await response.json();
   if (!Array.isArray(emails)) throw new Error("GitHub returned an invalid email list");
@@ -154,7 +151,7 @@ export function createGithubProvider({
         const response = await githubRequest(
           `${GITHUB_API_BASE_URL}/user`,
           tokens.access_token,
-          loginOnly ? githubFetch : fetch,
+          loginOnly,
         );
         if (!response.ok) {
           throw new Error(`GitHub user request failed with status ${response.status}`);

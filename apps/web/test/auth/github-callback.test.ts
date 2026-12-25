@@ -348,6 +348,16 @@ it("beta and standard sign-in keep their checks and plain fetch", () => {
   expect(loginOnly?.[customFetch]).toBe(githubFetch);
 });
 
+it.each([
+  "https://example.test/user",
+  "http://api.github.com/user",
+  "https://api.github.com.example.test/user",
+  "https://api.github.com@example.test/user",
+])("the GitHub fetch refuses %s", async (url) => {
+  await expect(githubFetch(url)).rejects.toThrow("not to GitHub");
+  expect(github.calls).toEqual([]);
+});
+
 it.each(CALLS)("gives up on a %s request that never answers", async (call) => {
   await store.seedUser(EMAIL);
   const jar: Jar = new Map();
