@@ -1,6 +1,6 @@
 import { notFound, redirect } from 'next/navigation'
 import { courseBuilderAdapter } from '@/db'
-import { getEventOrEventSeries } from '@/lib/events-query'
+import { getEventOrEventSeries } from '@/lib/events-read'
 import { getServerAuthSession } from '@/server/auth'
 
 import { EditEventForm } from './_components/edit-event-form'

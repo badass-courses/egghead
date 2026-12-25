@@ -1,5 +1,5 @@
 import { fulfillTeamCheckout } from "../subscriptions/team-checkout-store";
-import { recordHeldTeamOrder } from "../subscriptions/team-hold";
+import { recordHeldTeamOrder, reportTeamHoldUnrecorded } from "../subscriptions/team-hold";
 import { getMembershipDatabase } from "../subscriptions/database";
 import { teamCheckoutReady } from "../subscriptions/team-checkout-readback";
 import { holdTeam } from "../subscriptions/team-fulfillment";
@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   checkoutFailureSession,
   reportSubscriptionSkip,
+  safeErrorSummary,
   SUBSCRIPTION_DATA_ERROR_CODES,
 } from "../subscriptions/alerts";
 import {
@@ -220,13 +221,19 @@ export async function handleCheckoutSessionCompleted(
       kind: "checkout",
     });
   // The alert comes first, so nothing about the record can cost us the hold.
+  // A record step that runs out of retries says so, and the run still ends held.
   const hold = async (reason: string) => {
     await reportFailure(reason, stripeCheckoutSession.subscription);
     const { recordTeamHold } = deps;
-    if (recordTeamHold && stripeCheckoutSession.metadata?.["egghead_team_evidence"])
+    if (!recordTeamHold || !stripeCheckoutSession.metadata?.["egghead_team_evidence"]) return;
+    try {
       await run("record held team order", async () => ({
         outcome: await recordTeamHold(stripeCheckoutSession.id),
       }));
+    } catch (error) {
+      const { name, type, code } = safeErrorSummary(error);
+      reportTeamHoldUnrecorded(stripeCheckoutSession.id, "failed", { name, type, code });
+    }
   };
   const { snapshot, skipped } = await loadSnapshotStep(run, loadBilling, detail);
   if (!snapshot) {

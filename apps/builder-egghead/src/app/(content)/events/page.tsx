@@ -1,6 +1,6 @@
 import { Metadata } from 'next'
 import Link from 'next/link'
-import { getActiveEvents, getAllEvents } from '@/lib/events-query'
+import { getActiveEvents, getAllEvents } from '@/lib/events-read'
 import { format } from 'date-fns'
 import { CalendarIcon, ClockIcon, UsersIcon } from 'lucide-react'
 

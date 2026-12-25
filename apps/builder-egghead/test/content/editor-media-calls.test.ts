@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ video: vi.fn(), videos: vi.fn(), images: vi.fn() }))
 vi.mock('server-only', () => ({}))
 vi.mock('@/server/auth', () => ({ getServerAuthSession: vi.fn() }))
-vi.mock('@/lib/image-resource-query', () => ({ getAllImageResources: mocks.images }))
-vi.mock('@/lib/video-resource-query', () => ({ getPaginatedVideoResources: mocks.videos }))
+vi.mock('@/lib/image-resource-read', () => ({ getAllImageResources: mocks.images }))
+vi.mock('@/lib/video-resource-read', () => ({ getPaginatedVideoResources: mocks.videos }))
 vi.mock('@/lib/video-resource-attachments', () => ({}))
 vi.mock('@/db', () => ({ db: {}, courseBuilderAdapter: { getVideoResource: mocks.video } }))
 
