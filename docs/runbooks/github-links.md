@@ -98,7 +98,8 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
    | `person.sharedUnlinked`       | Shared, and linked to nobody here.                                                                              |
    | `person.emailDiffers`         | The address isn't the same on both sites, or Rails has none.                                                    |
    | `person.hasToken`             | The link has a token.                                                                                           |
-   | `person.unexplained`          | It is linked to nobody, or to an erased, suppressed or new-site-only member.                                    |
+   | `person.suppressed`           | It is linked to a member whose address was erased once, and who may have come back. Nothing here changes it.    |
+   | `person.unexplained`          | It is linked to nobody, or to an erased or new-site-only member.                                                |
    | `person.anotherGithub`        | They would end up with two GitHub accounts.                                                                     |
    | `person.decisionRefused`      | The decisions file asks for something that isn't allowed.                                                       |
 
@@ -167,6 +168,85 @@ change is recorded just after it is made. The next run records that one as `alre
 
 **Don't run this job once Rails is no longer where members change their GitHub
 link.** It would put old links back.
+
+## Undo one change
+
+`plan.json` and the receipts hold what you need. The receipt has `userId` and
+`github`, and the plan also has `railsId` and `emailSha256`. Undo only a change whose
+line says `done`. After a crash, one of ours can be missing from its receipt and say
+`already` in the next one.
+
+### While GitHub sign-in is off
+
+**Put Rails right, then do steps 1 to 5 again.** Don't change the link by hand: the
+next run copies Rails and would change it back.
+
+- **A wrong link was added.** Remove GitHub from that Rails account. The member can,
+  in their settings there, or an admin can. The next run removes the link here.
+- **A link was wrongly removed.** The member connects GitHub again on the existing
+  site. The next run adds it.
+
+### Once GitHub sign-in is on
+
+The tool can't match links any more, so this is SQL. **It is tested on MySQL 8, and
+not yet on PlanetScale.** Try it on a PlanetScale branch before it is needed.
+
+Run it on the primary, with a login that can write, in one session of a MySQL client.
+Put the real values in place of the words in capitals. A second person checks them
+first. **Run one statement at a time.** Where it says `must change 1 row` and it
+doesn't, run `ROLLBACK` instead of the rest, and look again.
+
+#### Take out a link that shouldn't have been added
+
+This also signs the member out everywhere, because deleting a link ends no session.
+
+```sql
+START TRANSACTION;
+SELECT id FROM egghead_User WHERE id = 'USER_ID' FOR UPDATE;
+-- must change 1 row
+DELETE FROM egghead_Account
+WHERE provider = 'github' AND providerAccountId = 'GITHUB_ID' AND userId = 'USER_ID'
+  AND refresh_token IS NULL AND access_token IS NULL AND oauth_token IS NULL
+  AND oauth_token_secret IS NULL AND id_token IS NULL;
+DELETE FROM egghead_Session WHERE userId = 'USER_ID';
+COMMIT;
+```
+
+#### Put back a link that shouldn't have been removed
+
+1. **Check that the member can have it.** Write `request.json` for them and do the dry
+   run, as in steps 1 and 2 of
+   [Let one member use GitHub again](#let-one-member-use-github-again). It only reads.
+
+   | Answer                                 | What to do                                              |
+   | -------------------------------------- | ------------------------------------------------------- |
+   | `NO_NOTE`                              | They aren't erased, suppressed or banned. Go to step 2. |
+   | `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED` | An erasure applies. Stop.                               |
+   | `ACCOUNT_BANNED`                       | Stop.                                                   |
+   | It writes a plan                       | They turned GitHub off. Stop, and don't apply it.       |
+   | Anything else                          | It proves nothing. Stop.                                |
+
+2. **Put it back.** This adds nothing if their address or Rails account has changed,
+   they turned GitHub off, or they have another GitHub account. A duplicate key error
+   means someone else has this GitHub account: `ROLLBACK` and stop.
+
+   ```sql
+   START TRANSACTION;
+   SELECT id FROM egghead_User WHERE id = 'USER_ID' FOR UPDATE;
+   -- must change 1 row
+   INSERT INTO egghead_Account (userId, type, provider, providerAccountId)
+   SELECT u.id, 'oauth', 'github', 'GITHUB_ID' FROM egghead_User u
+   WHERE u.id = 'USER_ID' AND u.legacyRailsUserId = 'RAILS_ID'
+     AND SHA2(LOWER(TRIM(u.email)), 256) = 'EMAIL_SHA256'
+     AND NOT JSON_CONTAINS_PATH(COALESCE(u.fields, JSON_OBJECT()), 'one', '$.githubDisconnectedAt')
+     AND NOT EXISTS (
+       SELECT 1 FROM egghead_Account a WHERE a.userId = u.id AND a.provider = 'github'
+     );
+   COMMIT;
+   ```
+
+Either way, add a line to the private folder: what was undone, why, who checked it and
+when.
 
 ## Let one member use GitHub again
 
