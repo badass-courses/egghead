@@ -2,6 +2,7 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2";
 
 import { createLocalMysqlConnection, getEggheadMysqlPool } from "../db/local-docker";
 import type { LessonProgressSource } from "./lesson-progress-sources";
+import { progressTransaction } from "./progress-writer";
 
 type ResourceProgressRow = RowDataPacket & {
   userId: string;
@@ -48,7 +49,7 @@ function fieldsFromJson(value: unknown): Record<string, unknown> {
   return {};
 }
 
-function progressState(row: ResourceProgressRow | null): ResourceProgressState {
+function progressState(row: Partial<ResourceProgressRow> | undefined): ResourceProgressState {
   if (!row) {
     return {
       exists: false,
@@ -64,7 +65,7 @@ function progressState(row: ResourceProgressRow | null): ResourceProgressState {
 
   return {
     exists: true,
-    completed: row.completedAt !== null,
+    completed: Boolean(row.completedAt),
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
     source,
   };
@@ -117,7 +118,7 @@ export async function readResourceProgress(input: {
       [input.userId, input.resourceId],
     );
 
-    return progressState(rows[0] ?? null);
+    return progressState(rows[0]);
   } finally {
     await connection.end();
   }
@@ -190,38 +191,13 @@ export async function completeResourceForUser(input: {
   resourceId: string;
   source: string;
 }) {
-  const connection = await createLocalMysqlConnection();
-  const completedAt = new Date();
-
-  try {
-    const [result] = await connection.execute<ResultSetHeader>(
-      `
-        INSERT INTO egghead_ResourceProgress
-          (userId, resourceId, completedAt, fields, createdAt, updatedAt)
-        VALUES (?, ?, ?, CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
-        ON DUPLICATE KEY UPDATE
-          completedAt = COALESCE(completedAt, VALUES(completedAt)),
-          fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
-          updatedAt = CURRENT_TIMESTAMP(3)
-      `,
-      [
-        input.userId,
-        input.resourceId,
-        completedAt,
-        JSON.stringify({
-          source: input.source,
-          localOnly: true,
-        }),
-      ],
-    );
-
-    return {
-      affectedRows: result.affectedRows,
-      state: await readResourceProgress(input),
-    };
-  } finally {
-    await connection.end();
-  }
+  const { userId, resourceId } = input;
+  const fields = JSON.stringify({ source: input.source, localOnly: true });
+  return progressTransaction(async ({ read, write }) => {
+    const affectedRows = await write("complete", [userId, resourceId, fields]);
+    const [row] = await read("row", [userId, resourceId]);
+    return { affectedRows, state: progressState(row) };
+  });
 }
 
 export async function completeResourcesForUser(input: {
@@ -229,40 +205,17 @@ export async function completeResourcesForUser(input: {
   resourceIds: readonly string[];
   source: string;
 }) {
-  const resourceIds = [...new Set(input.resourceIds.filter(Boolean))];
+  // In one order, so two saves of the same lessons rarely wait on each other.
+  const resourceIds = [...new Set(input.resourceIds.filter(Boolean))].toSorted();
   if (resourceIds.length === 0) return { affectedRows: 0 };
 
-  const connection = await createLocalMysqlConnection();
-  const fields = JSON.stringify({
-    source: input.source,
-    localOnly: true,
-  });
-  const values = resourceIds
-    .map(
-      () =>
-        "(?, ?, CURRENT_TIMESTAMP(3), CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-    )
-    .join(", ");
-  const parameters = resourceIds.flatMap((resourceId) => [input.userId, resourceId, fields]);
-
-  try {
-    const [result] = await connection.execute<ResultSetHeader>(
-      `
-        INSERT INTO egghead_ResourceProgress
-          (userId, resourceId, completedAt, fields, createdAt, updatedAt)
-        VALUES ${values}
-        ON DUPLICATE KEY UPDATE
-          completedAt = COALESCE(completedAt, VALUES(completedAt)),
-          fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
-          updatedAt = CURRENT_TIMESTAMP(3)
-      `,
-      parameters,
+  const fields = JSON.stringify({ source: input.source, localOnly: true });
+  return progressTransaction(async ({ write }) => {
+    const changed = await Promise.all(
+      resourceIds.map((resourceId) => write("complete", [input.userId, resourceId, fields])),
     );
-
-    return { affectedRows: result.affectedRows };
-  } finally {
-    await connection.end();
-  }
+    return { affectedRows: changed.reduce((total, rows) => total + rows, 0) };
+  });
 }
 
 /**
@@ -275,35 +228,13 @@ export async function uncompleteResourceForUser(input: {
   resourceId: string;
   source: LessonProgressSource;
 }) {
-  const connection = await createLocalMysqlConnection();
-
-  try {
-    const [result] = await connection.execute<ResultSetHeader>(
-      `
-        UPDATE egghead_ResourceProgress
-        SET completedAt = NULL,
-            fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), CAST(? AS JSON)),
-            updatedAt = CURRENT_TIMESTAMP(3)
-        WHERE userId = ?
-          AND resourceId = ?
-      `,
-      [
-        JSON.stringify({
-          source: input.source,
-          localOnly: true,
-        }),
-        input.userId,
-        input.resourceId,
-      ],
-    );
-
-    return {
-      affectedRows: result.affectedRows,
-      state: await readResourceProgress(input),
-    };
-  } finally {
-    await connection.end();
-  }
+  const { userId, resourceId } = input;
+  const fields = JSON.stringify({ source: input.source, localOnly: true });
+  return progressTransaction(async ({ read, write }) => {
+    const affectedRows = await write("uncomplete", [fields, userId, resourceId]);
+    const [row] = await read("row", [userId, resourceId]);
+    return { affectedRows, state: progressState(row) };
+  });
 }
 
 export function anonymousProgressState(): AnonymousProgressState {
