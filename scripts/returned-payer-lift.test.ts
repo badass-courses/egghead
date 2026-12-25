@@ -616,8 +616,19 @@ void test("activity since a re-erasure never brings a kept account back", async 
   assert.equal(replanned.counts.planned, 0);
   assert.equal(replanned.held[0]?.reason, "re_erasure_newer_than_return");
   // At the very same moment, the erasure wins.
-  row.reErasedAt = "2026-11-01T00:00:00.000Z";
+  const [current] = f.snapshot.rows;
+  assert.ok(current);
+  current.reErasedAt = "2026-11-01T00:00:00.000Z";
   assert.equal(await onlyHold(f), "re_erasure_newer_than_return");
+});
+void test("a list top-up between plan and apply changes nothing, and one between proof and plan refuses", async () => {
+  const f = await keptLiftFixture();
+  const planned = await planReturnedLifts(f);
+  const [listed] = f.snapshot.rows;
+  assert.ok(listed);
+  f.snapshot.rows.push({ ...listed, hmac: "c".repeat(64) });
+  await assert.rejects(planReturnedLifts(f), /omits listed identity/);
+  assert.equal((await applyKept(f, planned)).liftedKept, 1);
 });
 void test("apply refuses a plan whose kind or move proof isn't what the fresh proof shows", async () => {
   const f = await keptLiftFixture();

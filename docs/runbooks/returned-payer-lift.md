@@ -141,6 +141,11 @@ The operator configures separate reader/writer username pins and an approved `RE
 
 Bootstrap and top-up add missing HMACs only. They never clear a lift, replace provenance or reset a sign-in allowance. The load receipt reports `liftedInReplay` as a count. A nonzero count is expected for returners and is not permission to re-arm them.
 
+**A top-up and a lift plan:**
+
+- **Between plan and apply,** the plan is still good if it is still fresh. Everyone in it is on the list already, apply reads only their rows, and a top-up never changes a row that is there.
+- **Between the candidates file and the plan,** new rows make the plan refuse, because the proof doesn't cover them. Export the candidates and collect the proof again.
+
 A new erasure produces the **same HMAC**. A full ledger capture and its capture time cannot distinguish it from an old request. There is no runtime Rails open-ask feed. Unconfirmed asks remain invisible; the operational lift check and explicit confirmed-erasure step below are required. The desk's external script is owned by Yolk/Lockjaw; this repo does not edit or install it.
 
 ## Before any new erasure: read-only lift check
