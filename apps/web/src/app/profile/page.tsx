@@ -182,24 +182,32 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
   const pastDueText = pastDueNotice(membershipBilling);
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
-  const membershipDescription = isEggheadFreeMode()
-    ? "The full egghead library is free to watch. Sign-in is optional."
-    : !hasLibraryMembership && staffAccount
-      ? staffAccount.description
-      : teammateMembership
-        ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.${hasRunningPlan ? " You also pay for a plan of your own." : ""}`
-        : hasLibraryMembership
-          ? "Your membership includes the full egghead library."
-          : // Not "subscribe": they have a plan, beside its notice and buttons.
-            membershipBilling?.pastDue
-            ? "Your membership has a payment problem."
-            : hasRunningPlan || billingUnavailable
-              ? hasIncludedCourses
-                ? "Your included courses and free resources remain available."
-                : "Free resources remain available."
-              : hasIncludedCourses
-                ? "Your included courses and free resources remain available. Subscribe for full library access."
-                : "Free resources remain available. Subscribe for full library access.";
+  const membershipDescription = isEggheadFreeMode() ? (
+    "The full egghead library is free to watch. Sign-in is optional."
+  ) : !hasLibraryMembership && staffAccount ? (
+    staffAccount.description
+  ) : teammateMembership ? (
+    `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.${hasRunningPlan ? " You also pay for a plan of your own." : ""}`
+  ) : hasLibraryMembership ? (
+    "Your membership includes the full egghead library." // Not "subscribe": they have a plan, beside its notice and buttons.
+  ) : membershipBilling?.pastDue ? (
+    "Your membership has a payment problem."
+  ) : hasRunningPlan ? (
+    <>
+      You pay for this plan, but your own account doesn’t have library access. If you need it, email{" "}
+      <SupportEmail />.
+    </>
+  ) : billingUnavailable ? (
+    hasIncludedCourses ? (
+      "Your included courses and free resources remain available."
+    ) : (
+      "Free resources remain available."
+    )
+  ) : hasIncludedCourses ? (
+    "Your included courses and free resources remain available. Subscribe for full library access."
+  ) : (
+    "Free resources remain available. Subscribe for full library access."
+  );
 
   return (
     <main>
@@ -388,8 +396,8 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               ) : null}
               {membershipBilling?.oldPlan ? (
                 <p className="mt-3 text-sm font-bold text-rust">
-                  You {membershipBilling.oldPlan === "running" ? "also" : "may also"} have a plan
-                  from the old site. Email <SupportEmail /> to change or cancel it.
+                  You {membershipBilling.oldPlan === "running" ? "also" : "may also"} pay for an
+                  older egghead plan. Email <SupportEmail /> to change or cancel it.
                 </p>
               ) : null}
             </div>
