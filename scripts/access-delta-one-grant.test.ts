@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import {
   COVER_MARGIN_MS,
   COVERED_BY_ACCOUNT_GRANT,
+  legacyGrantName,
   membershipGrants,
   parseRailsAccessExport,
   projectionIds,
@@ -46,7 +47,7 @@ const legacyRow = (legacy = LEGACY, person = PERSON) =>
 const seatRow = (plan = PLAN, seat = "8501") => ids.seatEntitlement(plan, seat);
 
 /** The legacy record's customer is this person's account, as Rails stores it. */
-const SAME_PLAN: Match = { railsAccountId: ACCOUNT, accountSubscriptionOnRecord: true };
+const SAME_PLAN: Match = { railsAccountIds: [ACCOUNT], accountSubscriptionOnRecord: true };
 
 const plan = (
   options: {
@@ -127,11 +128,21 @@ const EMPTY: CbSnapshot = {
 function run(
   lines: readonly Line[],
   snapshot: CbSnapshot = EMPTY,
-  options: { atMs?: number; people?: readonly string[]; pro?: readonly string[] } = {},
+  options: {
+    atMs?: number;
+    people?: readonly string[];
+    pro?: readonly string[];
+    give?: readonly string[];
+  } = {},
 ) {
   const atMs = options.atMs ?? NOW;
   const source = railsExport(lines, atMs, options.people, options.pro);
-  const analysis = analyze(source, snapshot, atMs);
+  const analysis = analyze(
+    source,
+    snapshot,
+    atMs,
+    options.give ? { giveLegacyGrants: new Set(options.give) } : {},
+  );
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
   assert.deepEqual(analysis.coveredWithoutAccountGrant, []);
@@ -176,6 +187,9 @@ function receipt(result: { source: Run["source"]; analysis: DeltaAnalysis }, inp
     previousBackingCounts: {},
   });
 }
+
+const names = (list: ReturnType<typeof receipt>["backingGrants"]["legacyNotGiven"]) =>
+  list.grants.map(legacyGrantName);
 
 /** The person keeps both grants and is listed for this reason. */
 function assertKept(result: Run, reason: string) {
@@ -227,10 +241,10 @@ void describe("one grant per plan", () => {
 
   void test("a team seat plus their own old plan keeps both", () => {
     const team = plan({ account: "7502" });
-    const own = { railsAccountId: null, accountSubscriptionOnRecord: false };
+    const own = { railsAccountIds: [], accountSubscriptionOnRecord: false };
     assertKept(run([team, legacy(own)], withBoth([team, legacy({})])), "different_customer");
     // Their own customer has an account in Rails that never had a subscription.
-    const bare = { railsAccountId: ACCOUNT, accountSubscriptionOnRecord: false };
+    const bare = { railsAccountIds: [ACCOUNT], accountSubscriptionOnRecord: false };
     assertKept(run([team, legacy(bare)], withBoth([team, legacy({})])), "different_customer");
   });
 
@@ -251,10 +265,12 @@ void describe("one grant per plan", () => {
       "different_subscription",
     );
     // An ended plan of the same account, not the running one.
-    assertKept(
-      run([plan(), legacy({ ...stored, railsAccountSubscriptionId: "9400" })], withBoth()),
-      "different_subscription",
-    );
+    const old = legacy({ ...stored, railsAccountSubscriptionId: "9400" });
+    assertKept(run([plan(), old], withBoth()), "account_plan_ended");
+    // It names one of two running plans, and that one isn't paid.
+    const both = [plan(), plan({ id: "9502", status: "unpaid" })];
+    const unpaid = legacy({ ...stored, railsAccountSubscriptionId: "9502" });
+    assertKept(run([...both, unpaid], withBoth([...both, legacy({})])), "account_plan_not_paid");
     const same = run([plan(), legacy({ ...stored, railsAccountSubscriptionId: PLAN })], withBoth());
     assert.deepEqual(covered(same), [LEGACY]);
   });
@@ -333,13 +349,7 @@ void describe("one grant per plan", () => {
       assert.deepEqual(next.plan.barePro.held, [], name);
       assert.deepEqual(
         review(next),
-        [
-          [
-            LEGACY,
-            name === "unpaid" ? "account_plan_not_paid" : "account_plan_ended",
-            "not_restored",
-          ],
-        ],
+        [[LEGACY, name === "unpaid" ? "account_plan_not_paid" : "account_plan_ended", "not_given"]],
         name,
       );
       assert.equal(next.analysis.after.summary.overGrantUsers, 0, name);
@@ -357,7 +367,7 @@ void describe("one grant per plan", () => {
     assert.equal(hasPro(next.after, NOW + 90 * DAY), false);
     assert.deepEqual(next.plan.barePro.active, []);
     assert.deepEqual(next.plan.heldLegacySubscriptions, []);
-    assert.deepEqual(review(next), [[LEGACY, "account_plan_ended", "not_restored"]]);
+    assert.deepEqual(review(next), [[LEGACY, "account_plan_ended", "not_given"]]);
   });
 
   void test("a second, stale subscription of theirs still holds its own row", () => {
@@ -375,7 +385,7 @@ void describe("one grant per plan", () => {
   });
 
   void test("a closed grant for a plan of its own is still given back", () => {
-    const own = { railsAccountId: null, accountSubscriptionOnRecord: false };
+    const own = { railsAccountIds: [], accountSubscriptionOnRecord: false };
     const closed = simulateApply(
       withBoth(),
       [{ kind: "entitlement_revoke", key: "test", entitlementId: legacyRow() }],
@@ -389,6 +399,201 @@ void describe("one grant per plan", () => {
     const alone = run([legacy(own)], closed);
     assert.ok(isLive(alone.after, legacyRow()));
     assert.deepEqual(review(alone), []);
+  });
+
+  void test("someone who never had the row does not get it once their account plan ends or isn't paid", () => {
+    const first = run([plan(), legacy()]);
+    assert.equal(
+      first.after.entitlements.some((row) => row.id === legacyRow()),
+      false,
+      "covered, so no row was ever made",
+    );
+    for (const [reason, lines] of [
+      ["account_plan_ended", [legacy()]],
+      ["account_plan_not_paid", [plan({ status: "unpaid", ends: at(60) }), legacy()]],
+      ["account_plan_not_paid", [plan({ ends: at(30) }), legacy()]],
+    ] as const) {
+      const next = run(lines, first.after, { atMs: NOW + 31 * DAY });
+      assert.equal(hasPro(next.after, NOW + 31 * DAY), false, reason);
+      assert.deepEqual(next.plan.barePro.active, [], reason);
+      assert.deepEqual(review(next), [[LEGACY, reason, "not_given"]]);
+      // The same on the very first import, when the plan had ended before it.
+      assert.equal(isLive(run(lines, EMPTY, { atMs: NOW + 31 * DAY }).after, legacyRow()), false);
+    }
+  });
+
+  void test("a grant closed as covered never comes back by itself, whatever the match says now", () => {
+    const closed = run([plan(), legacy()], withBoth()).after;
+    const team = plan({ id: "9700", account: "7700", seat: "8700" });
+    const adopted = {
+      ...closed,
+      handedOver: [{ organizationId: ids.org(ACCOUNT), sourceId: PLAN }],
+    };
+    const cases: readonly [string, readonly Line[], CbSnapshot?][] = [
+      // The customer was cleared on either side, or moved to an account without a plan.
+      ["no_stripe_customer", [legacy({ stripeCustomerIdPresent: false })]],
+      ["different_customer", [legacy({})]],
+      ["different_customer", [team, legacy({})]],
+      ["different_customer", [legacy({ railsAccountIds: [ACCOUNT] })]],
+      ["shared_customer", [plan(), legacy({ ...SAME_PLAN, railsAccountIds: [ACCOUNT, "7599"] })]],
+      ["several_running_plans", [plan(), plan({ id: "9502" }), legacy()]],
+      [
+        "different_subscription",
+        [plan(), legacy({ ...SAME_PLAN, stripeSubscriptionIdPresent: true })],
+      ],
+      ["no_seat", [plan({ member: false }), legacy()]],
+      ["handed_over", [plan(), legacy()], adopted],
+      ["account_plan_ended", [legacy()]],
+      ["account_plan_not_paid", [plan({ status: "unpaid" }), legacy()]],
+    ];
+    for (const [reason, lines, snapshot] of cases) {
+      const next = run(lines, snapshot ?? closed);
+      assert.equal(isLive(next.after, legacyRow()), false, reason);
+      assert.deepEqual(next.plan.barePro.active, [], reason);
+      assert.deepEqual(review(next), [[LEGACY, reason, "not_given"]]);
+    }
+  });
+
+  void test("a grant closed for another reason comes back, unless the account plan ended or isn't paid", () => {
+    const closed = simulateApply(
+      withBoth(),
+      [{ kind: "entitlement_revoke", key: "test", entitlementId: legacyRow() }],
+      at(-1),
+    );
+    const shared = { ...SAME_PLAN, railsAccountIds: [ACCOUNT, "7599"] };
+    const cases: readonly [string, string, readonly Line[]][] = [
+      ["shared_customer", "granted", [plan(), legacy(shared)]],
+      ["several_running_plans", "granted", [plan(), plan({ id: "9502" }), legacy()]],
+      ["no_seat", "granted", [plan({ member: false }), legacy()]],
+      ["account_plan_ended", "not_given", [legacy()]],
+      ["account_plan_ended", "not_given", [legacy(shared)]],
+      ["account_plan_not_paid", "not_given", [plan({ status: "unpaid" }), legacy()]],
+      ["account_plan_not_paid", "not_given", [plan({ status: "unpaid", member: false }), legacy()]],
+      [
+        "account_plan_not_paid",
+        "not_given",
+        [plan({ status: "unpaid" }), plan({ id: "9502", status: "unpaid" }), legacy()],
+      ],
+    ];
+    for (const [reason, row, lines] of cases) {
+      for (const before of [closed, EMPTY]) {
+        const next = run(lines, before);
+        assert.equal(isLive(next.after, legacyRow()), row === "granted", reason);
+        assert.deepEqual(review(next), [[LEGACY, reason, row]]);
+      }
+    }
+  });
+
+  void test("a customer two accounts share: a live grant stays, and the list says why", () => {
+    const shared = { ...SAME_PLAN, railsAccountIds: [ACCOUNT, "7599"] };
+    assertKept(run([plan(), legacy(shared)], withBoth()), "shared_customer");
+    const other = plan({ id: "9599", account: "7599", person: "302", seat: "8599" });
+    const people = [PERSON, "302"];
+    const before = withBoth([plan(), other, legacy({})], people);
+    assertKept(run([plan(), other, legacy(shared)], before, { people }), "shared_customer");
+  });
+
+  void test("a live bare Pro grant stays when the old grant beside it isn't given back", () => {
+    const own = { railsAccountIds: [], accountSubscriptionOnRecord: false };
+    const bareRow = projectionIds.entitlement(`rails_bare_pro_active:${PERSON}`);
+    for (const ends of [at(20), at(-60)]) {
+      const old = withBoth([legacy(own)]);
+      // Rails dropped the old subscription, or it went stale: the row closes, bare Pro opens.
+      const bare = run(ends === at(20) ? [] : [legacy(own, LEGACY, ends)], old).after;
+      assert.equal(isLive(bare, legacyRow()), false);
+      assert.ok(isLive(bare, bareRow));
+      // It is back in Rails, beside an account plan that ended.
+      const next = run([legacy(SAME_PLAN, LEGACY, ends)], bare);
+      assert.deepEqual(next.plan.ops, [], "nothing is removed");
+      assert.equal(hasPro(next.after, NOW + 400 * DAY), true);
+      assert.deepEqual(next.plan.legacyAccountReview, [
+        {
+          railsSourceId: LEGACY,
+          railsUserId: PERSON,
+          reason: "account_plan_ended",
+          row: "not_given",
+          liveBarePro: true,
+        },
+      ]);
+      // Without that live row, the same person doesn't get a new one.
+      const none = simulateApply(
+        bare,
+        [{ kind: "entitlement_revoke", key: "test", entitlementId: bareRow }],
+        at(-1),
+      );
+      const fresh = run([legacy(SAME_PLAN, LEGACY, ends)], none);
+      assert.equal(hasPro(fresh.after, NOW), false);
+      assert.equal(fresh.plan.legacyAccountReview[0]?.liveBarePro, false);
+    }
+  });
+
+  void test("grants that aren't given have one list, which somebody checks before the plan applies", () => {
+    const people = [PERSON, "302", "303"];
+    const lines = [
+      legacy(),
+      legacy(SAME_PLAN, "7802", at(20), "302"),
+      // Given and listed, so not on this list.
+      plan({ id: "9503", account: "7503", person: "303", seat: "8503", member: false }),
+      legacy({ ...SAME_PLAN, railsAccountIds: ["7503"] }, "7803", at(20), "303"),
+    ];
+    const result = run(lines, EMPTY, { people });
+    const block = receipt(result).backingGrants.legacyNotGiven;
+    assert.equal(block.count, 2);
+    assert.deepEqual(names(block), [`${LEGACY}:${PERSON}`, "7802:302"]);
+    assert.deepEqual(block.byReason, { account_plan_ended: 2 });
+    const asks = (from: Run, inputs: object) => receipt(from, inputs).gate.failures.join("\n");
+    assert.match(asks(result, {}), /2 old subscriptions are not given.*check each one in Stripe/);
+    assert.match(asks(result, { acceptLegacyNotGiven: "0".repeat(64) }), /2 old subscriptions/);
+    assert.match(asks(result, { allowLargeRevoke: true }), /2 old subscriptions/);
+    assert.doesNotMatch(
+      asks(result, { acceptLegacyNotGiven: block.sha256 }),
+      /old subscriptions are not given/,
+    );
+    // One of them pays through the old plan: naming them changes the list and its hash.
+    const named = run(lines, EMPTY, { people, give: ["7802:302"] });
+    assert.ok(isLive(named.after, legacyRow("7802", "302")));
+    assert.equal(isLive(named.after, legacyRow()), false);
+    const left = receipt(named).backingGrants.legacyNotGiven;
+    assert.deepEqual(names(left), [`${LEGACY}:${PERSON}`]);
+    assert.notEqual(left.sha256, block.sha256);
+    assert.match(asks(named, { acceptLegacyNotGiven: block.sha256 }), /1 old subscriptions/);
+  });
+
+  void test("a named grant is given, and later imports keep it without the name", () => {
+    const give = [`${LEGACY}:${PERSON}`];
+    const closed = run([plan(), legacy()], withBoth()).after;
+    // Closed as covered or never made, and with a period end the import would call stale.
+    for (const [before, ends] of [
+      [closed, at(20)],
+      [EMPTY, at(20)],
+      [closed, at(-60)],
+    ] as const) {
+      const lines = [legacy(SAME_PLAN, LEGACY, ends)];
+      const result = run(lines, before, { give });
+      assert.ok(isLive(result.after, legacyRow()));
+      assert.deepEqual(review(result), [[LEGACY, "account_plan_ended", "given_by_name"]]);
+      assert.deepEqual(result.plan.unusedLegacyGives, []);
+      // A resume, or the check after the apply: the row is live and the name still counts.
+      const again = run(lines, result.after, { give });
+      assert.deepEqual(again.plan.ops, []);
+      assert.deepEqual(again.plan.unusedLegacyGives, []);
+      const later = run(lines, result.after);
+      assert.equal(hasPro(later.after, NOW), true);
+    }
+  });
+
+  void test("a name that isn't on the list fails the gate", () => {
+    const failure = (result: Run) =>
+      receipt(result).gate.failures.filter((line) => line.startsWith("--give-legacy-grant"));
+    const give = [`${LEGACY}:${PERSON}`, "9999:301"];
+    const typo = run([legacy()], EMPTY, { give });
+    assert.deepEqual(typo.plan.unusedLegacyGives, ["9999:301"]);
+    assert.equal(failure(typo).length, 1);
+    // Covered: the account grant pays for it, so nobody can ask for the open one.
+    const covering = run([plan(), legacy()], withBoth(), { give: [`${LEGACY}:${PERSON}`] });
+    assert.deepEqual(covered(covering), [LEGACY]);
+    assert.equal(failure(covering).length, 1);
+    assert.deepEqual(failure(run([legacy()], EMPTY, { give: [`${LEGACY}:${PERSON}`] })), []);
   });
 
   void test("managed and gift grants are never touched, even beside a covered plan", () => {
@@ -421,7 +626,10 @@ void describe("one grant per plan", () => {
     const result = run(
       [
         ...plans,
-        ...old((person) => ({ railsAccountId: `75${person}`, accountSubscriptionOnRecord: true })),
+        ...old((person) => ({
+          railsAccountIds: [`75${person}`],
+          accountSubscriptionOnRecord: true,
+        })),
       ],
       before,
       { people: everyone, pro: people },
@@ -447,23 +655,40 @@ void describe("one grant per plan", () => {
 
   void test("the gate checks again that every covered person still holds a paid account grant", () => {
     const result = run([plan(), legacy()], withBoth());
-    const ops = result.plan.ops;
+    const listed = result.plan.coveredByAccountGrant;
     const without = (change: (row: CbSnapshot["entitlements"][number]) => object) => ({
       ...result.after,
       entitlements: result.after.entitlements.map((row) =>
         row.id === seatRow() ? Object.assign({}, row, change(row)) : row,
       ),
     });
-    assert.deepEqual(coveredWithoutAccountGrant(ops, result.after, NOW), []);
+    assert.equal(listed.length, 1);
+    assert.deepEqual(coveredWithoutAccountGrant(listed, result.after, NOW), []);
     for (const change of [
       { deletedAt: at(0) },
       { expiresAt: at(1) },
       { expiresAt: null },
       { userId: "someone-else" },
+      // A live grant, but from another plan or for something smaller.
+      { sourceId: "9777" },
+      { entitlementType: "egghead_playlist_access" },
+      { sourceType: "rails_gift" },
     ]) {
       const broken = without(() => change);
-      assert.deepEqual(coveredWithoutAccountGrant(ops, broken, NOW), [legacyRow()]);
+      assert.deepEqual(coveredWithoutAccountGrant(listed, broken, NOW), [legacyRow()]);
     }
+    // An identity pass closes nothing, so there is nothing to check.
+    const identity = analyze(result.source, withBoth(), NOW, { pass: "identity" });
+    assert.deepEqual(identity.coveredWithoutAccountGrant, []);
+    const lost = withBoth();
+    const unpaid = {
+      ...lost,
+      entitlements: lost.entitlements.filter((row) => row.id !== seatRow()),
+    };
+    assert.deepEqual(
+      analyze(result.source, unpaid, NOW, { pass: "identity" }).coveredWithoutAccountGrant,
+      [],
+    );
     const analysis = { ...result.analysis, coveredWithoutAccountGrant: [legacyRow()] };
     assert.match(
       receipt({ source: result.source, analysis }).gate.failures.join(),
@@ -488,6 +713,10 @@ void describe("one grant per plan", () => {
     const older = text.replace('"acceptCoveredByAccountGrant":"a",', "");
     assert.notEqual(older, text);
     assert.equal(parsePlan(older).gateInputs.acceptCoveredByAccountGrant, null);
+    const beforeNames = text.replace('"acceptLegacyNotGiven":null,"giveLegacyGrants":[],', "");
+    assert.notEqual(beforeNames, text);
+    assert.equal(parsePlan(beforeNames).gateInputs.acceptLegacyNotGiven, null);
+    assert.deepEqual(parsePlan(beforeNames).gateInputs.giveLegacyGrants, []);
   });
 
   void test("an export from before this rule is refused", () => {

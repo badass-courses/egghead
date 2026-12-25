@@ -73,8 +73,19 @@ permission for this CLI to take ownership back.
 
 The import closes a legacy subscription's open-ended grant when an account
 grant pays for the same plan ("One grant per plan" in `scripts/access-delta.md`).
-The bridge uses the same rule and never writes such a grant, whether its row is
-closed or was never made. One that is still live is left for the import.
+The bridge uses the same rule, with the same teams CourseBuilder owns. One that
+is still live is left for the import. It never gives back a grant that was closed
+as covered, or gives one whose account plan ended or isn't paid; only the import
+can, with a name somebody checked in Stripe.
+
+A covered grant without a live row is left out only if the account grant is live
+or in the same plan. If the bridge can't write the account grant, for example
+because the person has no team membership in CourseBuilder, it writes the old one
+(`account_grant_missing`), and the next import closes it. It doesn't when the
+grant writer or the exhausted list decides on that plan (`account_grant_held`).
+
+`legacyReview` in the output counts these people by reason. The receipt has the
+list, as `legacySubscriptions`. It holds member ids, so keep it private.
 
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
@@ -161,7 +172,8 @@ setup. Remote connections require verified TLS hostname identity. Loopback
 connections are accepted only for disposable `_test`/`_local` schemas.
 
 Required CB SELECT surfaces: User, Entitlement, OrganizationMembership,
-Organization, ErasureSuppression and GrantSubscriptionMap. Apply additionally
+Organization, Subscription (its handover markers), ErasureSuppression and
+GrantSubscriptionMap. Apply additionally
 needs Entitlement INSERT/UPDATE. Its code changes no other table; updates set
 only `expiresAt`/`updatedAt`. PlanetScale credentials may not enforce that narrow
 column scope, so custody approval and this code boundary both matter.
@@ -243,7 +255,8 @@ transaction. Unexplained under-grants, any live granting row on a suppressed
 person, and unsafe shared/stale reach send **counts only** to
 `egghead/rails-off-boss`. Exclusion and delegated-writer buckets explain
 intentional under-grants. A failed alarm transport is a failed run, not green.
-The private receipt adds only exhausted Stripe **last-six suffixes**; the private
+The private receipt adds only exhausted Stripe **last-six suffixes** and the
+`legacySubscriptions` list; the private
 held file contains the Support handoff. `unmatchedPaid` counts distinct unmatched
 Rails paid-through seat holders, excluding exhausted sources. Held records mark
 these subjects with `paidSubscription: true` so Support can prioritize them.

@@ -82,14 +82,19 @@ CREATE TABLE subscriptions (
   stripe_id text, stripe_subscription_id text
 );
 
-INSERT INTO users (id, email) SELECT n, 'member-' || n || '@example.test' FROM generate_series(1, 13) n;
+INSERT INTO users (id, email) SELECT n, 'member-' || n || '@example.test' FROM generate_series(1, 16) n;
 INSERT INTO roles (id, name) VALUES (1, 'pro');
-INSERT INTO users_roles SELECT n, 1 FROM generate_series(1, 13) n WHERE n <> 12;
+INSERT INTO users_roles SELECT n, 1 FROM generate_series(1, 16) n WHERE n <> 12;
 INSERT INTO accounts (id, stripe_customer_id) VALUES
   (71, 'cus_FixtureOne'), (72, 'cus_FixtureTwo'), (73, 'cus_FixtureThree'),
   (74, 'cus_not_in_fixture'), (75, NULL), (76, 'cus_FixtureSix'), (77, ''),
   -- One customer, two accounts, each with a running plan. Member 13 has a seat on the first.
-  (78, 'cus_FixtureShared'), (79, 'cus_FixtureShared');
+  (78, 'cus_FixtureShared'), (79, 'cus_FixtureShared'),
+  -- One account with two running plans. Member 14 has a seat.
+  (80, 'cus_FixtureDouble'),
+  -- Two spellings of one customer: a unique index lets both in. Member 15 has a seat on the first.
+  (82, 'cus_FixturePadded'), (83, 'cus_FixturePadded '),
+  (84, ' cus_FixtureSpaced ');
 INSERT INTO account_subscriptions (id, account_id, status, quantity, stripe_subscription_id) VALUES
   (91, 71, 'active', 1, 'sub_FixtureOne'),
   (92, 72, 'canceled', 1, 'sub_FixtureTwo'),
@@ -97,14 +102,22 @@ INSERT INTO account_subscriptions (id, account_id, status, quantity, stripe_subs
   (94, 76, 'active', 1, 'sub_FixtureSix'),
   (95, 76, 'canceled', 1, 'sub_FixtureSixOld'),
   (96, 78, 'active', 1, 'sub_FixtureShared'),
-  (97, 79, 'active', 1, 'sub_FixtureSharedToo');
+  (97, 79, 'active', 1, 'sub_FixtureSharedToo'),
+  (98, 80, 'active', 1, 'sub_FixtureDouble'),
+  (99, 80, 'active', 1, 'sub_FixtureDoubleToo'),
+  (100, 82, 'active', 1, 'sub_FixturePadded'),
+  (101, 83, 'canceled', 1, 'sub_FixturePaddedOld'),
+  (102, 84, 'active', 1, ' sub_FixtureSpaced ');
 UPDATE account_subscriptions
 SET current_period_start = EXTRACT(EPOCH FROM now() - interval '5 days')::integer,
     current_period_end = EXTRACT(EPOCH FROM now() + interval '25 days')::integer
-WHERE id IN (96, 97);
-INSERT INTO account_users (id, account_id, user_id) VALUES (81, 78, 13);
-INSERT INTO roles (id, name, resource_type, resource_id) VALUES (2, 'account_member', 'Account', 78);
-INSERT INTO users_roles VALUES (13, 2);
+WHERE id >= 96;
+INSERT INTO account_users (id, account_id, user_id) VALUES
+  (81, 78, 13), (82, 80, 14), (83, 82, 15), (84, 84, 16);
+INSERT INTO roles (id, name, resource_type, resource_id) VALUES
+  (2, 'account_member', 'Account', 78), (3, 'account_member', 'Account', 80),
+  (4, 'account_member', 'Account', 82), (5, 'account_member', 'Account', 84);
+INSERT INTO users_roles VALUES (13, 2), (14, 3), (15, 4), (16, 5);
 INSERT INTO subscriptions (id, user_id, "currentPeriodEnd", stripe_id, stripe_subscription_id) VALUES
   (1, 1, '2026-12-31', 'cus_FixtureOne', NULL),
   (2, 2, '2026-12-31', 'cus_FixtureTwo', ''),
@@ -118,7 +131,10 @@ INSERT INTO subscriptions (id, user_id, "currentPeriodEnd", stripe_id, stripe_su
   (8, 8, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureSix'),
   (9, 9, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureSixOld'),
   (10, 10, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureOne'),
-  (13, 13, '2026-12-31', 'cus_FixtureShared', NULL);
+  (13, 13, '2026-12-31', 'cus_FixtureShared', NULL),
+  (14, 14, '2026-12-31', 'cus_FixtureDouble', NULL),
+  (15, 15, '2026-12-31', 'cus_FixturePadded', 'sub_FixturePaddedOld'),
+  (16, 16, '2026-12-31', 'cus_FixtureSpaced ', 'sub_FixtureSpaced');
 -- Cancelled in Rails, and one for somebody without pro: neither is exported.
 INSERT INTO subscriptions (id, user_id, cancelled_on, stripe_id) VALUES
   (11, 11, '2026-01-01', 'cus_FixtureOne');
@@ -128,17 +144,20 @@ INSERT INTO gifts (id, user_id, claimed_at) VALUES (1, 11, now());
 
 const match = (
   customer: boolean,
-  account: string | null,
+  accounts: readonly string[],
   onRecord: boolean,
   storedId = false,
   plan: string | null = null,
 ) => ({
   stripeCustomerIdPresent: customer,
-  railsAccountId: account,
+  railsAccountIds: accounts,
   accountSubscriptionOnRecord: onRecord,
   stripeSubscriptionIdPresent: storedId,
   railsAccountSubscriptionId: plan,
 });
+
+const covered = (from: ReturnType<typeof splitLegacyByAccountGrant>) =>
+  from.covered.map(({ entry }) => [entry.railsUserId, entry.railsAccountSubscriptionId]);
 
 await test(
   "the export (real psql) matches each old subscription to its Stripe customer's account, and writes no Stripe id",
@@ -156,17 +175,20 @@ await test(
           .map((grant) => [grant.railsSourceId, grant.accountMatch]),
       ),
       new Map([
-        ["1", match(true, "71", true)],
-        ["2", match(true, "72", true)],
-        ["3", match(true, "73", false)],
-        ["4", match(false, null, false)],
-        ["5", match(false, null, false)],
-        ["6", match(false, null, false)],
-        ["7", match(true, null, false)],
-        ["8", match(true, "76", true, true, "94")],
-        ["9", match(true, "76", true, true, "95")],
-        ["10", match(true, "76", true, true)],
-        ["13", match(true, null, false)],
+        ["1", match(true, ["71"], true)],
+        ["2", match(true, ["72"], true)],
+        ["3", match(true, ["73"], false)],
+        ["4", match(false, [], false)],
+        ["5", match(false, [], false)],
+        ["6", match(false, [], false)],
+        ["7", match(true, [], false)],
+        ["8", match(true, ["76"], true, true, "94")],
+        ["9", match(true, ["76"], true, true, "95")],
+        ["10", match(true, ["76"], true, true)],
+        ["13", match(true, ["78", "79"], true)],
+        ["14", match(true, ["80"], true)],
+        ["15", match(true, ["82", "83"], true, true, "101")],
+        ["16", match(true, ["84"], true, true, "102")],
       ]),
     );
     assert.deepEqual(
@@ -184,22 +206,36 @@ await test(
       rowState: () => "live",
       handedOver: [],
     });
-    assert.deepEqual(split.covered, []);
-    assert.deepEqual(
-      split.review
-        .filter((entry) => entry.railsUserId === "13")
-        .map((entry) => [entry.railsSourceId, entry.reason, entry.row]),
-      [["13", "different_customer", "kept"]],
+    // Only the plain case is covered: spaces around either id don't hide the match.
+    assert.deepEqual(covered(split), [["16", "102"]]);
+    const listed = new Map(
+      split.review.map((entry) => [entry.railsSourceId, [entry.reason, entry.row]] as const),
     );
-    // With the other account gone, the same person is covered: only the sharing kept them.
-    psql(url, ["-q"], "DELETE FROM accounts WHERE id = 79;");
+    assert.deepEqual(listed.get("13"), ["shared_customer", "kept"]);
+    assert.deepEqual(listed.get("14"), ["several_running_plans", "kept"]);
+    // The plan this record names has ended, on the other spelling of the customer.
+    assert.deepEqual(listed.get("15"), ["account_plan_ended", "kept"]);
+    // With the other account or plan gone, the same people are covered: only those kept them.
+    psql(
+      url,
+      ["-q"],
+      "DELETE FROM accounts WHERE id IN (79, 83); DELETE FROM account_subscriptions WHERE id = 99; " +
+        "UPDATE subscriptions SET stripe_subscription_id = NULL WHERE id = 15;",
+    );
     const alone = parseRailsAccessExport(psql(url, ["-q", "-A", "-t", "-f", EXPORT]));
     assert.deepEqual(
-      splitLegacyByAccountGrant(alone, Date.parse(alone.manifest.exportedAt), {
-        rowState: () => "live",
-        handedOver: [],
-      }).covered.map(({ entry }) => entry.railsUserId),
-      ["13"],
+      covered(
+        splitLegacyByAccountGrant(alone, Date.parse(alone.manifest.exportedAt), {
+          rowState: () => "live",
+          handedOver: [],
+        }),
+      ),
+      [
+        ["13", "96"],
+        ["14", "98"],
+        ["15", "100"],
+        ["16", "102"],
+      ],
     );
   },
 );

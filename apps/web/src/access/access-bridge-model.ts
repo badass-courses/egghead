@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { HandedOverTeam } from "./handed-over";
+import type { LegacyAccountReview } from "./rails-access-delta";
 
 const text = z.string().min(1);
 export function indexBridgeRows<T>(items: readonly T[], key: (item: T) => string) {
@@ -75,6 +77,8 @@ export type BridgeSnapshot = {
   }[];
   /** Skip mappings even while the writer is off, so activation cannot overlap. */
   mappedSourceIds: string[];
+  /** Teams CourseBuilder owns, from the same markers the import reads. */
+  handedOver: HandedOverTeam[];
   writerEnabled: boolean;
 };
 export const pendingSchema = z.strictObject({
@@ -206,7 +210,24 @@ const planSchema = z.strictObject({
   ops: z.array(opSchema),
 });
 export type BridgePlan = z.infer<typeof planSchema>;
-export type BridgeDraft = BridgePlan & { held: BridgeHeld[]; would: BridgeWould[] };
+/**
+ * An old subscription's grant beside an account plan, for a person to look at.
+ * `account_grant_missing`: covered, but the dated grant is neither live nor in
+ * this plan, so the old one is given after all. `account_grant_held`: the same,
+ * but the grant writer or the exhausted list owns that plan, so it is not.
+ */
+export type BridgeLegacyReview = {
+  railsSourceId: string;
+  railsUserId: string;
+  userId: string;
+  reason: LegacyAccountReview["reason"] | "account_grant_missing" | "account_grant_held";
+  row: LegacyAccountReview["row"];
+};
+export type BridgeDraft = BridgePlan & {
+  held: BridgeHeld[];
+  would: BridgeWould[];
+  legacyReview: BridgeLegacyReview[];
+};
 
 export function bridgeHash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -236,7 +257,7 @@ export function sameGrant(a: BridgeGrant | null, b: BridgeGrant | null): boolean
     : sameBridgeExpiry(a.expiresAt, b.expiresAt) && sameGrantScope(a, b);
 }
 export function freezeBridgePlan(draft: BridgeDraft) {
-  const { held: _held, would: _would, ...data } = draft;
+  const { held: _held, would: _would, legacyReview: _legacyReview, ...data } = draft;
   const plan = planSchema.parse(data);
   const serialized = `${canonicalBridge(plan)}\n`;
   return { plan, text: serialized, hash: bridgeHash(serialized) };

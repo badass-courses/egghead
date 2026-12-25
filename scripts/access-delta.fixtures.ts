@@ -416,14 +416,14 @@ export function proHolder(railsUserId: string) {
 /** A legacy subscription whose Stripe customer has no Rails account. */
 function unmatchedAccount(): {
   stripeCustomerIdPresent: boolean;
-  railsAccountId: string | null;
+  railsAccountIds: string[];
   accountSubscriptionOnRecord: boolean;
   stripeSubscriptionIdPresent: boolean;
   railsAccountSubscriptionId: string | null;
 } {
   return {
     stripeCustomerIdPresent: true,
-    railsAccountId: null,
+    railsAccountIds: [],
     accountSubscriptionOnRecord: false,
     stripeSubscriptionIdPresent: false,
     railsAccountSubscriptionId: null,

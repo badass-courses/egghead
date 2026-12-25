@@ -120,6 +120,10 @@ const gateInputsSchema = z.object({
    * from before it existed read as null, so their rollback still works.
    */
   acceptCoveredByAccountGrant: z.string().nullable().default(null),
+  /** sha256 of the checked list of legacy grants the import does not give. Older plans: null. */
+  acceptLegacyNotGiven: z.string().nullable().default(null),
+  /** `--give-legacy-grant` names, sorted. Older plans: none. */
+  giveLegacyGrants: z.array(z.string()).default([]),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */

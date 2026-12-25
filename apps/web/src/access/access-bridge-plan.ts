@@ -2,6 +2,8 @@ import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasur
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import {
   buildExpectedProjection,
+  legacyEntitlementId,
+  legacyRowState,
   DELTA_OWNED_SOURCE_TYPES,
   partitionBackingGrants,
   railsProEligible,
@@ -31,6 +33,7 @@ import {
   type BridgeGrant,
   type BridgeHeld,
   type BridgeInputs,
+  type BridgeLegacyReview,
   type BridgeSnapshot,
   type BridgeUser,
 } from "./access-bridge-model";
@@ -189,32 +192,38 @@ function bridgeProjection(
   identities: ReadonlyMap<string, IdentityOutcome>,
   now: number,
   existing: ReadonlyMap<string, readonly BridgeGrant[]>,
+  handedOver: BridgeSnapshot["handedOver"],
 ) {
-  // The import closes a legacy grant when an account grant pays for the same
-  // plan. Never write it back; one that is still live is the import's to close.
-  const legacy = splitLegacyByAccountGrant(rails, now, {
-    rowState: (entitlementId) => {
-      const rows = existing.get(entitlementId) ?? [];
-      if (rows.length === 0) return "none";
-      return rows.some((row) => row.deletedAt === null) ? "live" : "closed";
-    },
-    handedOver: [],
-  });
-  const stillLive = legacy.covered.filter(({ entry }) =>
-    (existing.get(entry.entitlementId) ?? []).some((row) => row.deletedAt === null),
-  );
+  // The import's rule: one grant per plan. A covered grant that is still live is
+  // the import's to close. The others are written only if the plan finds no
+  // account grant for the person (`buildBridgePlan`).
+  const rowState = (entitlementId: string) => legacyRowState(existing.get(entitlementId) ?? []);
+  const legacy = splitLegacyByAccountGrant(rails, now, { rowState, handedOver });
   const backing = partitionBackingGrants(
-    [...legacy.rest, ...stillLive.map(({ grant }) => grant)],
+    [...legacy.rest, ...legacy.covered.map(({ grant }) => grant)],
     railsProEligible(rails),
     now,
   );
-  return buildExpectedProjection(
+  const projection = buildExpectedProjection(
     { ...rails, backingGrants: backing.live },
     identities,
     [],
     new Map(),
     now,
   );
+  return {
+    projection,
+    covered: new Map(
+      legacy.covered.flatMap(({ entry }) =>
+        rowState(entry.entitlementId) === "live" ? [] : [[entry.entitlementId, entry] as const],
+      ),
+    ),
+    // A stale one is not granted here, so there is nothing to look at.
+    review: legacy.review.filter(
+      (entry) =>
+        entry.row === "not_given" || projection.entitlements.has(legacyEntitlementId(entry)),
+    ),
+  };
 }
 export function directGrant(
   row: ExpectedEntitlement,
@@ -351,7 +360,13 @@ export async function analyzeBridge(
     held.push({ userId: null, railsUserId: source.railsUserId, email: source.email, reason });
   }
   const existing = indexBridgeRows(snapshot.entitlements, (row) => row.id);
-  const projection = bridgeProjection(rails, outcomes, inputs.now, existing);
+  const { projection, covered, review } = bridgeProjection(
+    rails,
+    outcomes,
+    inputs.now,
+    existing,
+    snapshot.handedOver,
+  );
   const exhaustedSources = new Set(
     inputs.exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId),
   );
@@ -372,9 +387,18 @@ export async function analyzeBridge(
   const exhaustedOutsideScope = [...exhaustedSources].filter(
     (source) => !candidateSources.has(source),
   ).length;
-  const desired = [...projection.entitlements.values()]
+  const wanted = [...projection.entitlements.values()]
     .filter((row) => row.userId !== null)
     .map((row) => directGrant(row, existing));
+  const desired = wanted.filter((row) => !covered.has(row.id));
+  const coveredLegacy = wanted.flatMap((grant) => {
+    const entry = covered.get(grant.id);
+    return entry === undefined ? [] : [{ grant, entry }];
+  });
+  const legacyReview = review.flatMap((entry): BridgeLegacyReview[] => {
+    const user = (byRails.get(entry.railsUserId) ?? []).find((row) => eligible.has(row.id));
+    return user === undefined ? [] : [{ ...entry, userId: user.id }];
+  });
   const payingSeats = new Set(
     desired
       .filter(
@@ -438,6 +462,8 @@ export async function analyzeBridge(
     eligible,
     excluded,
     desired,
+    coveredLegacy,
+    legacyReview,
     mappedExpiringWriterOff,
     exclusions,
     sharedUnsafe,
@@ -448,6 +474,9 @@ export async function analyzeBridge(
     paidRailsUsers,
   };
 }
+
+const accountGrantKey = (row: BridgeGrant) => JSON.stringify([row.userId, row.sourceId]);
+const isAccountGrant = (row: BridgeGrant) => row.sourceType === "rails_account_subscription";
 
 export async function buildBridgePlan(input: {
   rails: RailsAccessExport;
@@ -477,12 +506,12 @@ export async function buildBridgePlan(input: {
       reason: "ambiguous",
     });
   };
-  for (const expected of desired) {
+  const consider = (expected: BridgeGrant) => {
     const user = eligible.get(expected.userId ?? "");
     if (!user || !user.legacyRailsUserId) throw new Error("bridge subject invariant");
     if (bridgeWriterOwned(expected, snapshot)) {
       skipped.add(expected.id);
-      continue;
+      return;
     }
     if (
       expected.sourceType === "rails_account_subscription" &&
@@ -495,11 +524,11 @@ export async function buildBridgePlan(input: {
         email: user.email,
         reason: "excluded-exhausted",
       });
-      continue;
+      return;
     }
     if (!exactMembership(expected, membershipIndex)) {
       ambiguous(user);
-      continue;
+      return;
     }
     const matches = grantsById.get(expected.id) ?? [];
     const current = matches[0] ?? null;
@@ -509,11 +538,11 @@ export async function buildBridgePlan(input: {
       (current && (!sameIdentity(expected, current) || current.deletedAt !== null))
     ) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (current && !sameAccessScope(expected, current)) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (
       current &&
@@ -527,7 +556,7 @@ export async function buildBridgePlan(input: {
         before: current,
         proposedExpiresAt: expected.expiresAt,
       });
-      continue;
+      return;
     }
     if (current && current.expiresAt !== null && expected.expiresAt === null) {
       counts.would_become_open_ended++;
@@ -537,15 +566,15 @@ export async function buildBridgePlan(input: {
         email: user.email,
         reason: "would_become_open_ended",
       });
-      continue;
+      return;
     }
     if (current && analysis.sharedUnsafe(current)) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (current && sameBridgeExpiry(current.expiresAt, expected.expiresAt)) {
       counts.unchanged++;
-      continue;
+      return;
     }
     // Only finite-to-strictly-later finite updates. NULL is never replaced.
     const kind = current === null ? "add" : "extend";
@@ -556,6 +585,32 @@ export async function buildBridgePlan(input: {
       before: current,
       after: current ? { ...current, expiresAt: expected.expiresAt } : expected,
     });
+  };
+  for (const expected of desired) consider(expected);
+  // An old grant is left out only while the account grant for the same plan is
+  // live or in this plan. Otherwise the person would get neither.
+  const accountGrants = new Set([
+    ...snapshot.entitlements
+      .filter((row) => isAccountGrant(row) && bridgeLive(row, inputs.now))
+      .map(accountGrantKey),
+    ...ops.filter((op) => isAccountGrant(op.after)).map((op) => accountGrantKey(op.after)),
+  ]);
+  const legacyReview = [...analysis.legacyReview];
+  for (const { grant, entry } of analysis.coveredLegacy) {
+    const accountGrant = { ...grant, sourceId: entry.railsAccountSubscriptionId };
+    if (accountGrants.has(accountGrantKey(accountGrant))) continue;
+    // The grant writer or the exhausted list decides on that plan, not the bridge.
+    const decidedElsewhere =
+      snapshot.mappedSourceIds.includes(entry.railsAccountSubscriptionId) ||
+      analysis.exhaustedSources.has(entry.railsAccountSubscriptionId);
+    legacyReview.push({
+      railsSourceId: entry.railsSourceId,
+      railsUserId: entry.railsUserId,
+      userId: grant.userId ?? "",
+      reason: decidedElsewhere ? "account_grant_held" : "account_grant_missing",
+      row: decidedElsewhere ? "not_given" : "granted",
+    });
+    if (!decidedElsewhere) consider(grant);
   }
   for (const current of snapshot.entitlements) {
     if (
@@ -623,6 +678,7 @@ export async function buildBridgePlan(input: {
     ).size,
     ops,
     would,
+    legacyReview,
     held: held.map((row) =>
       Object.assign({}, row, {
         paidSubscription: row.railsUserId !== null && analysis.paidRailsUsers.has(row.railsUserId),
