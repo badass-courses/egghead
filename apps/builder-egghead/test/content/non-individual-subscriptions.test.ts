@@ -72,6 +72,23 @@ it("the portal still refuses another user's team plan", async () => {
 	expect(f.openPortal).not.toHaveBeenCalled()
 })
 
+it('a member with their own ended team plan beside the managed plan opens the portal', async () => {
+	const f = fixture()
+	const ended = { ...f.plan, id: 'sub_old_team', metadata: teamOrder, status: 'canceled' }
+	f.plans.mockResolvedValue({ has_more: false, data: [f.plan, ended] })
+	f.openPortal.mockResolvedValue(portalSession)
+	expect((await f.send(portal)).status).toBe(200)
+	// Another user's ended team plan on the same customer still refuses.
+	f.plans.mockResolvedValue({
+		has_more: false,
+		data: [f.plan, { ...ended, metadata: { ...teamOrder, userId: 'someone_else' } }],
+	})
+	expect((await f.send(portal)).status).toBe(503)
+	// And checkout still refuses an ended team plan.
+	f.plans.mockResolvedValueOnce({ has_more: false, data: [ended] })
+	expect((await f.send(sale)).status).toBe(503)
+	expect(f.openPortal).toHaveBeenCalledOnce()
+})
 it('an individual member with an old expired team attempt opens the portal', async () => {
 	const f = fixture()
 	f.plans.mockResolvedValue({

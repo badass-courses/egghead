@@ -216,11 +216,12 @@ export async function runPayment(
 			continue
 		}
 		// A previous subscription is outside the new-buyer pilot, even if
-		// it has ended. Only the portal tolerates this user's ended individual plan.
+		// it has ended. Only the portal tolerates this user's own ended plan,
+		// individual or native team.
 		if (
-			!sameOrder(row.metadata, input.userId) ||
 			input.action !== 'portal' ||
-			row.status !== 'canceled'
+			row.status !== 'canceled' ||
+			(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
 		)
 			refuse()
 	}
