@@ -2867,7 +2867,7 @@ type InviteFacts = {
   route?:
     | { kind: "cb_new" }
     | { kind: "existing_cb_account" }
-    | { kind: "rails"; reason: "suppressed" | "index_unavailable" };
+    | { kind: "rails"; reason: import("../../src/signup/signup-route").RailsRouteReason };
   seated?: boolean;
 };
 /** Ask for a link the way the invite page does, with real link storage. */
@@ -2880,6 +2880,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
   const { verifyTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
   const auth = () => getAuthMysqlPool("deferred-token");
   const mail: { kind: string; url: string; to: string }[] = [];
+  const notes: { kind: string; to: string }[] = [];
   const statesAskedFor: string[] = [];
   // Bound the way the invite page binds it: from the signed payload, so a
   // token for another team plans for that team (Astra r2 N1).
@@ -2902,12 +2903,16 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
       now: () => new Date(),
     }),
     async (plan, to) => {
+      if (!("url" in plan)) {
+        notes.push({ kind: plan.kind, to });
+        return;
+      }
       mail.push({ kind: plan.kind, url: plan.url, to });
       sent.push(plan.url);
     },
   );
   await flushAfter();
-  return { outcome, mail, invite, statesAskedFor };
+  return { outcome, mail, notes, invite, statesAskedFor };
 }
 
 it("team invite: a first-time invitee asks, clicks once and is signed in on the team", async () => {
@@ -3025,24 +3030,47 @@ it.each([
   ],
 ] as const)("team invite: %s is accepted and sends nothing", async (_, facts, email) => {
   openInvites();
-  const { outcome, mail } = await requestInvite(await inviteToken(email), email, facts);
+  const { outcome, mail, notes } = await requestInvite(await inviteToken(email), email, facts);
   expect(outcome).toBe("accepted");
   expect(mail).toEqual([]);
+  expect(notes).toEqual([]);
   expect(fixture.tokens.size).toBe(0);
   // Decided, not failed: no alert fires for an ordinary no-send.
   expect(inspect(logs)).not.toContain("alert=team-invite");
   assertPrivateLogs();
 });
 
-it("team invite: a Rails route other than a tombstone is held for Support with a fixed line", async () => {
-  openInvites();
-  const { mail } = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN, {
-    route: { kind: "rails", reason: "index_unavailable" },
-  });
-  expect(mail).toEqual([]);
-  expect(inspect(logs)).toContain("alert=team-invite-held");
-  assertPrivateLogs();
-});
+it.each([
+  ["live_rails_subscription", "team_invite_help"],
+  ["rails_id_already_linked", "team_invite_help"],
+  ["ambiguous_index", "team_invite_help"],
+  ["former_address", "team_invite_help"],
+  ["index_unavailable", "team_invite_unavailable"],
+  ["flag_off", "team_invite_unavailable"],
+] as const)(
+  "team invite: an invitee held for %s is told once, with no link, and Support gets a fixed line",
+  async (reason, kind) => {
+    openInvites();
+    const facts = { route: { kind: "rails", reason } } as const;
+    const first = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN, facts);
+    expect(first.outcome).toBe("accepted");
+    expect(first.notes).toEqual([{ kind, to: UNKNOWN }]);
+    expect(first.mail).toEqual([]);
+    // Nothing that opens anything: only the send window was stored.
+    expect(sendMarks()).toHaveLength(1);
+    expect(fixture.tokens.size).toBe(1);
+    // Asking again, for any team, can't fill the inbox.
+    const again = await requestInvite(
+      await inviteToken(UNKNOWN, "subscription-other"),
+      UNKNOWN,
+      facts,
+    );
+    expect(again.outcome).toBe("accepted");
+    expect([...again.notes, ...again.mail]).toEqual([]);
+    expect(inspect(logs)).toContain("alert=team-invite-held");
+    assertPrivateLogs();
+  },
+);
 
 it.each([
   ["a copy-link invite with no address", async () => ({ invite: await inviteToken() })],

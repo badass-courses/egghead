@@ -8,7 +8,11 @@ import { sendEmail } from "../coursebuilder/email-delivery";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getEnv } from "../env";
 import { existingUserId, issueSignInLink } from "../signup/signin-link";
-import { signupEmail, type TeamInviteEmailKind } from "../signup/signup-emails";
+import {
+  signupEmail,
+  type TeamInviteEmailKind,
+  type TeamInviteNoteKind,
+} from "../signup/signup-emails";
 import type { SignupRoute } from "../signup/signup-route";
 import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
 import { getMembershipSqlClient } from "./database";
@@ -31,7 +35,10 @@ export const TEAM_INVITE_EMAIL_FAILURE =
   "[team] Invitee sign-in email failed alert=team-invite-email-failed";
 export const TEAM_INVITE_HELD = "[team] Invitee sign-in held for Support alert=team-invite-held";
 
-export type TeamInviteSignInPlan = { readonly kind: TeamInviteEmailKind; readonly url: string };
+export type TeamInviteSignInPlan =
+  | { readonly kind: TeamInviteEmailKind; readonly url: string }
+  /** No link and no token: this invitee can't be seated. */
+  | { readonly kind: TeamInviteNoteKind };
 
 export type TeamInviteSignInDeps = {
   /** The invite's seat state, null when the team is gone or not CourseBuilder's. */
@@ -65,8 +72,10 @@ function signInUrl(origin: string, secret: string, inviteToken: string) {
  * seat, an accepted invite and a sent link look the same from outside.
  *
  * - The seat must still be open on a CourseBuilder-owned team.
- * - A Rails route sends nothing. A tombstone is silent; any other Rails
- *   reason logs a fixed line for Support.
+ * - A tombstone sends nothing and is silent. Any other Rails route logs a
+ *   fixed line for Support and gets a short note with Support's address: ask
+ *   for another address, or try again later when the cause is ours. The note
+ *   never says why, and it shares the address's send window.
  * - An existing account that already holds this seat gets nothing; any other
  *   gets an ordinary single-use sign-in link back to the invite.
  * - A first-time invitee gets a single-use link bound to this invite.
@@ -81,11 +90,14 @@ export async function planTeamInviteSignIn(
 ): Promise<TeamInviteSignInPlan | null> {
   if ((await deps.inviteState(input.invite.subscriptionId)) !== "open") return null;
   const route = await deps.route(input.invite.email);
-  if (route.kind === "rails") {
-    if (route.reason !== "suppressed") console.warn(TEAM_INVITE_HELD, { reason: route.reason });
-    return null;
-  }
   const now = deps.now();
+  if (route.kind === "rails") {
+    if (route.reason === "suppressed") return null;
+    console.warn(TEAM_INVITE_HELD, { reason: route.reason });
+    if (!(await deps.reserveSend(input.invite.email, now))) return null;
+    const ours = route.reason === "index_unavailable" || route.reason === "flag_off";
+    return { kind: ours ? "team_invite_unavailable" : "team_invite_help" };
+  }
   if (route.kind === "existing_cb_account") {
     const userId = await deps.existingUserId(input.invite.email);
     if (!userId || (await deps.holdsSeat(userId, input.invite.subscriptionId))) return null;
@@ -106,9 +118,7 @@ export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => P
 /** Postmark through the shared delivery path, which re-checks suppression. */
 export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  await sendEmail(signupEmail({ kind: plan.kind, to, from, url: plan.url }), {
-    apiKey: getEnv("POSTMARK_API_KEY"),
-  });
+  await sendEmail(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
 };
 
 /**
