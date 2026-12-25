@@ -65,6 +65,7 @@ void test("actual Ruby retains dangling own-login identities and the plan holds 
         list: null,
         email,
         email_hmac: hmac,
+        created_at: "2022-01-01T00:00:00Z",
         user_type: "User",
         user_id: 2,
       });
@@ -74,6 +75,7 @@ void test("actual Ruby retains dangling own-login identities and the plan holds 
           list: null,
           email,
           email_hmac: hmac,
+          created_at: "2022-01-01T00:00:00Z",
           user_type: "User",
           user_id: 999,
         });
@@ -83,6 +85,7 @@ void test("actual Ruby retains dangling own-login identities and the plan holds 
           list: null,
           email,
           email_hmac: hmac,
+          created_at: "2022-01-01T00:00:00Z",
           user_type: "Contact",
           user_id: 999,
         });
@@ -177,6 +180,7 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
       list: null,
       email: "user_2_abcdef12@example.com",
       email_hmac: hmac,
+      created_at: "2022-01-01T00:00:00Z",
       user_type: "User",
       user_id: 2,
     });
@@ -346,6 +350,7 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
       list: null,
       email: `user_${id}_abcdef12@example.com`,
       email_hmac: hmac,
+      created_at: "2022-01-01T00:00:00Z",
       user_type: "User",
       user_id: id,
     });
