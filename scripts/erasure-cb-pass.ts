@@ -5,7 +5,7 @@ import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
 import { basename } from "node:path";
 import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
 import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
-import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { erasedSubject, rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import {
@@ -76,6 +76,7 @@ import {
   queryRows,
   type Db,
   isReadBudgetError,
+  databaseTime,
 } from "./erasure-cb-store";
 import {
   discover,
@@ -515,6 +516,8 @@ export type CliDependencies = {
   connect?: typeof connect;
   repoDir?: string;
   readBudgetMs?: number;
+  /** Test seam: how long after an apply a scan counts as the later one. */
+  laterScanMs?: number;
   /** Test seam: how long to wait for a closed connection's transaction to end. */
   closedRollbackWaitMs?: number;
   beforeRead?: (
@@ -848,6 +851,7 @@ export async function runCli(
         reconnect,
         journal: append,
         readBudget: Math.min(10000, deps.readBudgetMs ?? 10000),
+        ...(deps.laterScanMs === undefined ? {} : { laterScanMs: deps.laterScanMs }),
         ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
       });
     }
@@ -1535,10 +1539,12 @@ export async function runCli(
     );
     const readbackPending = new Set<string>(),
       retrySubjects = new Set<string>();
-    // Every change sent in a transaction that didn't commit, or that we can't say
-    // committed, for the held readback.
+    // Every change sent in a transaction that didn't commit, for the held readback.
     const undone: Change[] = [];
-    const committedIds = new Set<string>();
+    /** Everyone deleted, and when. Null if the database couldn't say. */
+    const committedIds = new Map<string, string | null>();
+    /** COMMIT was sent for this person and we can't say how it ended. */
+    let unanswered: Candidate | undefined;
     const indexSubjects = new Map<string, LegacyIndexSubject>();
     const expectedNow = (id: string, before: Snapshot, committed: Change[]) =>
       heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed);
@@ -1547,12 +1553,22 @@ export async function runCli(
      * ended: a writer can add a row about someone after the last scan has passed
      * its table, so nobody is finished until a later scan finds nothing.
      */
+    let savedPlan: { readbackPlan: string; readbackSha256: string } | undefined;
     const saveReadback = async () => {
+      // Once is enough: what stopped the run after this can't have changed it.
+      if (savedPlan) return savedPlan;
+      const sealedPerson = ({ id, hmac, changes }: Candidate) => ({
+        id,
+        hmac,
+        changes,
+        legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
+      });
       const done = deletePlan.candidates.filter((candidate) => committedIds.has(candidate.id));
       const committed = done.flatMap((candidate) => candidate.changes);
       const bytes = sealPlan(
         readbackSchema.parse({
           kind: "readback-v3",
+          savedAt: new Date().toISOString(),
           journal: (await readFile(out, "utf8"))
             .trim()
             .split("\n")
@@ -1565,12 +1581,8 @@ export async function runCli(
           // The index key generation the sealed HMACs and markers were made under.
           legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
           supportFaults: faults,
-          deleted: done.map(({ id, hmac, changes }) => ({
-            id,
-            hmac,
-            changes,
-            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
-          })),
+          deleted: done.map(sealedPerson),
+          unanswered: unanswered ? sealedPerson(unanswered) : null,
           held: [...targetById]
             .filter(([id]) => !committedIds.has(id))
             .map(([id, before]) => ({
@@ -1584,7 +1596,11 @@ export async function runCli(
         key,
       );
       await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
-      return { readbackPlan: basename(`${out}.readback-sealed`), readbackSha256: sha(bytes) };
+      savedPlan = {
+        readbackPlan: basename(`${out}.readback-sealed`),
+        readbackSha256: sha(bytes),
+      };
+      return savedPlan;
     };
     try {
       let sentinelInserts = 0;
@@ -1722,10 +1738,13 @@ export async function runCli(
           if (deps.commit) await deps.commit(db, commitTimeout);
           else await db.query({ sql: "COMMIT", timeout: commitTimeout });
           state = "commit-acknowledged";
-          committedIds.add(candidate.id);
+          // Read after COMMIT, so anything made before it is dated no later than this.
+          const committedAt = await databaseTime(db).catch(() => null);
+          committedIds.set(candidate.id, committedAt);
           if (sentinelEffect === "created") sentinelInserts++;
           await journal({
             event: "user_committed",
+            committedAt,
             sentinelEffect,
             prefix: candidate.hmac.slice(0, 16),
             subject: keyed(candidate.id, key).slice(0, 16),
@@ -1735,6 +1754,7 @@ export async function runCli(
             lockingRoundTrips: transactionLockRoundTrips,
             mutationRoundTrips: batches.length,
           });
+          if (committedAt === null) await reconnect();
         } catch (error) {
           const code = errorCode(error);
           // Never after COMMIT was sent: a ROLLBACK can't change how that ended, and
@@ -1758,8 +1778,9 @@ export async function runCli(
             });
           }
           let rollbackAcknowledged = !rollbackNeeded;
-          if (state !== "commit-acknowledged") undone.push(...sent);
+          if (state === "open") undone.push(...sent);
           if (state === "commit-requested") {
+            unanswered = candidate;
             db.destroy();
           } else if (rollbackNeeded && timedOutHere(error)) {
             db.destroy();
@@ -1858,15 +1879,14 @@ export async function runCli(
       const rediscoveryStarted = monotonicNow();
       const finalColumns = await inventory(db);
       if (sha(await schemaSql(db, finalColumns)) !== schema) refuse("FINAL_SCHEMA_DRIFT");
-      const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
+      const deletedAt = new Map(
+        deletePlan.candidates.map(({ id, hmac }) => [hmac, committedIds.get(id) ?? null]),
+      );
       const remaining = await discover(db, finalColumns, key, {
-        requiredHashes: [...deletedHashes],
-        requiredSubjects: deletePlan.candidates.map((candidate) => ({
-          id: candidate.id,
-          hmac: candidate.hmac,
-        })),
+        requiredHashes: [...deletedAt.keys()],
+        requiredSubjects: deletePlan.candidates.map(erasedSubject),
       });
-      const finalFindings = rediscoveryFindings(remaining, deletedHashes);
+      const finalFindings = rediscoveryFindings(remaining, deletedAt);
       await journal({
         event: "rediscovery",
         scanMs: monotonicNow() - rediscoveryStarted,
