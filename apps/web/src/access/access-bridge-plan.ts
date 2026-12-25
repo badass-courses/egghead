@@ -240,6 +240,8 @@ export function directGrant(
     deletedAt: null,
   };
 }
+/** The team of a seat's grant. A new one keeps it in its metadata (`directGrant`). */
+const teamOf = (row: BridgeGrant) => row.organizationId ?? row.metadata["bridgeOrganizationId"];
 export function exactMembership(
   row: BridgeGrant,
   index: {
@@ -249,7 +251,7 @@ export function exactMembership(
   },
 ) {
   if (row.organizationMembershipId === null) return row.organizationId === null;
-  const organizationId = row.organizationId ?? row.metadata["bridgeOrganizationId"];
+  const organizationId = teamOf(row);
   if (typeof organizationId !== "string" || !index.organizationIds.has(organizationId))
     return false;
   const members = index.memberships.get(row.organizationMembershipId) ?? [];
@@ -469,6 +471,17 @@ export async function analyzeBridge(
 const accountGrantKey = (row: BridgeGrant) => JSON.stringify([row.userId, row.sourceId]);
 const isAccountGrant = (row: BridgeGrant) => row.sourceType === "rails_account_subscription";
 
+/**
+ * Every dated grant is one that can't be made yet. With no dated grant at all we
+ * don't know why, so the old one, which has no end, is not written in its place.
+ */
+export function noneCanBeMade(
+  dated: readonly BridgeGrant[],
+  cannotBeMade: (row: BridgeGrant) => boolean,
+) {
+  return dated.length > 0 && dated.every(cannotBeMade);
+}
+
 export async function buildBridgePlan(input: {
   rails: RailsAccessExport;
   snapshot: BridgeSnapshot;
@@ -587,6 +600,9 @@ export async function buildBridgePlan(input: {
     ...ops.filter((op) => isAccountGrant(op.after)).map((op) => accountGrantKey(op.after)),
   ]);
   const datedGrants = indexBridgeRows(desired.filter(isAccountGrant), accountGrantKey);
+  const teamMembers = new Set(
+    snapshot.memberships.map((row) => JSON.stringify([row.userId, row.organizationId])),
+  );
   const legacyReview = [...analysis.legacyReview];
   for (const { grant, entry } of analysis.coveredLegacy) {
     const key = accountGrantKey({ ...grant, sourceId: entry.railsAccountSubscriptionId });
@@ -594,9 +610,9 @@ export async function buildBridgePlan(input: {
     // The person's dated grants, as this plan looked at them above.
     const dated = datedGrants.get(key) ?? [];
     // Only a grant that can't be made yet is replaced by the old one: the person
-    // has no membership in CourseBuilder. Any other dated grant was held on
-    // purpose, by the grant writer, the exhausted list, or a row or membership
-    // that doesn't match.
+    // has no membership of that team in CourseBuilder, under any id. Any other
+    // dated grant was held on purpose, by the grant writer, the exhausted list,
+    // or a row or membership that doesn't match.
     const plan = {
       sourceType: "rails_account_subscription",
       sourceId: entry.railsAccountSubscriptionId,
@@ -604,9 +620,11 @@ export async function buildBridgePlan(input: {
     const missing =
       !bridgeWriterOwned(plan, snapshot) &&
       !analysis.exhaustedSources.has(plan.sourceId) &&
-      dated.every(
+      noneCanBeMade(
+        dated,
         (row) =>
           !membershipIndex.memberships.has(row.organizationMembershipId ?? "") &&
+          !teamMembers.has(JSON.stringify([row.userId, teamOf(row)])) &&
           (grantsById.get(row.id) ?? []).every(
             (current) => current.deletedAt === null && sameIdentity(row, current),
           ),
