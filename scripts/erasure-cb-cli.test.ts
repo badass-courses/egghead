@@ -4904,40 +4904,62 @@ void test("apply projection refuses before any write when remaining custody vali
       1,
     );
   }));
-void test("commit-requested response loss and rollback_failed require recount, never replay or clean_readback", async () => {
-  await sequence([false, true], async (rollbackFails) =>
+void test("a COMMIT without an answer is never followed by a ROLLBACK, and the saved readback says how it ended", async () => {
+  await sequence([true, false], async (landed) =>
     fixture(async (f) => {
       await f.dry();
-      const apply = await f.applyArgs(),
-        events: unknown[] = [];
+      const apply = await f.applyArgs();
+      let rollbacks = 0;
       await assert.rejects(
         runCli(apply.argv, f.env, {
           http: emptyHttp,
-          emit: (event) => events.push(event),
+          emit,
           commit: async (db) => {
-            await db.query("COMMIT");
+            if (landed) await db.query("COMMIT");
             throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
           },
-          rollback: async (db) => {
-            const stopped = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-            assert.ok(stopped.includes("commit-requested"));
-            if (rollbackFails) throw new ErasureError("ROLLBACK_TRANSPORT_FAILED");
-            await db.rollback();
+          rollback: () => {
+            rollbacks++;
+            return Promise.resolve();
           },
         }),
         /COMMIT_TRANSPORT_TIMEOUT/,
       );
+      assert.equal(rollbacks, 0);
       const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-      assert.ok(journal.includes("commit-requested"));
+      assert.ok(
+        journal.includes('"transactionState":"commit-requested","rollbackRequested":false'),
+      );
       assert.equal(journal.includes("clean_readback"), false);
       assert.equal(journal.includes("user_committed"), false);
-      assert.equal(
-        events.some((event) => JSON.stringify(event).includes("rollback_failed")),
-        rollbackFails,
+      const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const resumed = path.join(f.dir, "resume.jsonl");
+      const resume = runCli(
+        [
+          ...f.args.slice(0, 6),
+          "--readback-only",
+          sealed,
+          "--readback-sha",
+          sha(await readFile(sealed, "utf8")),
+          "--out",
+          resumed,
+        ],
+        f.env,
+        { http: emptyHttp, emit },
       );
+      // Their rows are gone and the pass sent that change, so it is named as the
+      // cause. If it never landed, they are simply still to do.
+      if (landed) await assert.rejects(resume, { code: "HELD_DATA_READBACK_DRIFT" });
+      else {
+        assert.equal(await resume, 2);
+        const read = await readFile(resumed, "utf8");
+        assert.ok(read.includes('"event":"readback_incomplete"'));
+        assert.ok(read.includes('"remainingDeleteUsers":1'));
+        assert.ok(!read.includes("held_data_changed"));
+      }
       assert.equal(
         (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
-        0,
+        landed ? 0 : 1,
       );
     }),
   );
@@ -5526,13 +5548,10 @@ void test("a malformed writer-pause reference refuses and a native deadlock erro
     await f.dry();
     const apply = await f.applyArgs();
     await assert.rejects(
-      runCli(
-        apply.argv.map((arg) =>
-          arg === "lockjaw-env-readback:synthetic-writer-off" ? "off" : arg,
-        ),
-        f.env,
-        { http: f.http, emit: f.emit },
-      ),
+      runCli([...apply.argv, "--grant-writer-paused", "off"], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
       /GRANT_WRITER_PAUSE_REFERENCE_INVALID/,
     );
     assert.equal(

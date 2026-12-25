@@ -80,7 +80,7 @@ export const readbackSchema = z.object({
   held: z.array(
     z.object({ id: z.string(), hmac: z.string(), anchorOnly: z.boolean(), expected: snapshot }),
   ),
-  /** Every change the pass sent in a transaction it then rolled back. */
+  /** Every change sent in a transaction that was rolled back, or whose end is unknown. */
   undone: z.array(change),
 });
 export type ReadbackPlan = z.infer<typeof readbackSchema>;
@@ -221,7 +221,6 @@ export async function finishReadback(input: {
   const erasedHashes = new Set(plan.deleted.map((candidate) => candidate.hmac));
   const findings = rediscoveryFindings(remaining, erasedHashes);
   await journal({ event: "rediscovery", ...findings });
-  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
   const pendingCodes = new Map<string, string>();
   let heldDataChanged = 0;
   await sequence(plan.held, async (held) => {
@@ -293,6 +292,9 @@ export async function finishReadback(input: {
     }),
   );
 
+  // Only now: what the scan found is about erased people, and the held ones
+  // had to be compared either way.
+  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
   if (pending.size || remainingDeleteUsers) {
     await journal({
       event: "readback_incomplete",

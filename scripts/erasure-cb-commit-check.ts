@@ -5,6 +5,8 @@
 // its reads all come from the moment its transaction started. This connection is
 // read-only and holds no transaction, so each of its reads sees what is
 // committed right then. It takes no locks and never waits on the pass's.
+// Tables are read one after another, so a row added to a table after its own
+// read here isn't seen. The final scan has to find that one.
 //
 // It can only hold a person. It never permits a delete the pass wouldn't make.
 import { ErasureError, errorCode, refuse } from "./erasure-cb-evidence";
@@ -57,6 +59,9 @@ export function createCommitCheck(open: () => Promise<Db>) {
   };
   const usable = async (connection: Db) => {
     try {
+      // One connection serves the whole run. Whatever the last person's reads
+      // left open ends here, so none of it can be shown for the next one.
+      await connection.query({ sql: "ROLLBACK", timeout: 5000 });
       await assertCommittedReads(connection);
       return true;
     } catch (error) {
