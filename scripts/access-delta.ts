@@ -111,6 +111,7 @@ import {
   type CliReceiptRun,
   type DeltaAnalysis,
   type DeltaPass,
+  MANAGED_TEAM_DATED,
 } from "./access-delta-run";
 
 function usage(message?: string): never {
@@ -120,7 +121,7 @@ function usage(message?: string): never {
       "[--identity-pass] [--apply|--resume] [--expect-plan <sha256>] [--confirm-database <db>] " +
       "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
-      "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-ended-managed <sha256>] " +
+      "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
@@ -322,7 +323,7 @@ async function main() {
       "accept-orphan-grants": { type: "string" },
       "accept-held-org-reach": { type: "string" },
       "accept-covered-by-account-grant": { type: "string" },
-      "accept-ended-managed": { type: "string" },
+      "accept-managed-ends": { type: "string" },
       "accept-legacy-not-given": { type: "string" },
       "give-legacy-grant": { type: "string", multiple: true },
       exhausted: { type: "string" },
@@ -403,7 +404,7 @@ async function main() {
     acceptOrphanGrants: values["accept-orphan-grants"] ?? null,
     acceptHeldOrgReach: values["accept-held-org-reach"] ?? null,
     acceptCoveredByAccountGrant: values["accept-covered-by-account-grant"] ?? null,
-    acceptEndedManaged: values["accept-ended-managed"] ?? null,
+    acceptManagedEnds: values["accept-managed-ends"] ?? null,
     acceptLegacyNotGiven: values["accept-legacy-not-given"] ?? null,
     giveLegacyGrants,
     exhaustedSha256: exhausted?.sha256 ?? null,
@@ -517,9 +518,10 @@ async function main() {
       analyzeOptions,
     );
     const resumedAfter = existingCursor?.lastKey ?? null;
+    const resumed = mode === "resume" ? parsePlan(await readFile(planPath, "utf8")) : null;
     const appliedOps =
-      mode === "resume" && resumedAfter !== null
-        ? parsePlan(await readFile(planPath, "utf8")).ops.filter((op) => op.key <= resumedAfter)
+      resumed !== null && resumedAfter !== null
+        ? resumed.ops.filter((op) => op.key <= resumedAfter)
         : [];
     const built = buildReceipt(railsExport, analysisForUsers(analysis, onlyUsers), {
       mode,
@@ -528,6 +530,7 @@ async function main() {
       gateInputs,
       previousBackingCounts: previousBacking?.counts ?? null,
       appliedOps,
+      reviewedOtherRemovals: resumed?.managedOtherRemovals ?? [],
     });
     const run: CliReceiptRun = {
       analysisClock: new Date(analysisNowMs).toISOString(),
@@ -577,6 +580,7 @@ async function main() {
           ),
           ...(onlyUsers ? { onlyUsers } : {}),
           runtime: safety.runtime,
+          managedOtherRemovals: built.backingGrants.managedEnds.otherRemovals.ops,
         }),
       );
       outcome = { planFile: planPath };
@@ -700,18 +704,23 @@ async function main() {
     );
     const {
       coveredByAccountGrant: covered,
-      endedManagedGrants: ended,
+      managedEnds: ends,
       legacyAccountReview: review,
       legacyNotGiven: withheld,
     } = built.backingGrants;
+    const onPaidTeams = ends.grants.filter(
+      (grant) => grant.reason === "paid" || grant.reason === "in_grace",
+    ).length;
     console.error(
       `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}), ${covered.noLiveGrant.count} covered without a live old grant, ${covered.withoutUser.count} covered without a CourseBuilder user; ` +
         `other access removals ${analysis.largeRevoke.revokes}, ${analysis.largeRevoke.datesMovedEarlier} of them earlier end dates; ${review.count} legacy subscriptions beside an account plan to look at, ` +
         `${withheld.count} of them not given until somebody checks Stripe (sha256 ${withheld.sha256})`,
     );
     console.error(
-      `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ended.count} (grants that end because the team cancelled or stopped paying; sha256 ${ended.sha256}); ` +
-        `${ended.otherRemovals.count} other removals for those people; ${built.heldManagedSubscriptions.count} more on such teams are held`,
+      `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ends.count - onPaidTeams} (first or earlier ends because the team cancelled or stopped paying), ` +
+        `${MANAGED_TEAM_DATED} ${onPaidTeams} (the same on teams that pay or are in the grace), sha256 ${ends.sha256}; ` +
+        `${ends.otherRemovals.count} other removals for people on ended teams; ${ends.alreadyEnded.count} have their end already; ` +
+        `${built.heldManagedSubscriptions.count} are kept as they are, without a date or without a row`,
     );
     if (pass === "full") {
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;

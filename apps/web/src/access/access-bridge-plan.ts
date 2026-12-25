@@ -461,6 +461,17 @@ export async function analyzeBridge(
 const accountGrantKey = (row: BridgeGrant) => JSON.stringify([row.userId, row.sourceId]);
 const isAccountGrant = (row: BridgeGrant) => row.sourceType === "rails_account_subscription";
 
+/**
+ * Every dated grant is one that can't be made yet. With no dated grant at all we
+ * don't know why, so the old one, which has no end, is not written in its place.
+ */
+export function noneCanBeMade(
+  dated: readonly BridgeGrant[],
+  cannotBeMade: (row: BridgeGrant) => boolean,
+) {
+  return dated.length > 0 && dated.every(cannotBeMade);
+}
+
 export async function buildBridgePlan(input: {
   rails: RailsAccessExport;
   snapshot: BridgeSnapshot;
@@ -586,8 +597,7 @@ export async function buildBridgePlan(input: {
   for (const { grant, entry } of analysis.coveredLegacy) {
     const key = accountGrantKey({ ...grant, sourceId: entry.railsAccountSubscriptionId });
     if (accountGrants.has(key)) continue;
-    // The person's dated grants, as this plan looked at them above. There is always
-    // one: a covered plan is paid and has their seat, so the projection dates it.
+    // The person's dated grants, as this plan looked at them above.
     const dated = datedGrants.get(key) ?? [];
     // Only a grant that can't be made yet is replaced by the old one: the person
     // has no membership of that team in CourseBuilder, under any id. Any other
@@ -600,7 +610,8 @@ export async function buildBridgePlan(input: {
     const missing =
       !bridgeWriterOwned(plan, snapshot) &&
       !analysis.exhaustedSources.has(plan.sourceId) &&
-      dated.every(
+      noneCanBeMade(
+        dated,
         (row) =>
           !membershipIndex.memberships.has(row.organizationMembershipId ?? "") &&
           !teamMembers.has(JSON.stringify([row.userId, teamOf(row)])) &&

@@ -17,6 +17,8 @@ import {
   BACKING_SOURCE_TYPES,
   COVER_MARGIN_MS,
   COVERED_BY_ACCOUNT_GRANT,
+  MANAGED_EARLIER_END,
+  MANAGED_FIRST_END,
   MANAGED_TEAM_NOT_PAID,
   DEFAULT_BARE_PRO_ACTIVE_DAYS,
   DEFAULT_LEGACY_STALE_DAYS,
@@ -49,6 +51,7 @@ import {
   planSha256,
   type ApplyCursor,
   type GateInputs,
+  type ManagedOtherRemoval,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import { selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
 import {
@@ -478,11 +481,11 @@ export function staleLegacyReconciliation(
  * another user or organization or brings its expiry forward, membership
  * revokes, seat-flag clears, and a `membership_update` that moves a seat. A
  * managed row taking exactly the end date the plan lists for it reaches nobody:
- * it has its own approval (`endedManagedGrants`).
+ * it has its own approval (`managedEnds`).
  */
-function removalReach(plan: Pick<DeltaPlan, "endedManagedGrants">, snapshot: CbSnapshot) {
+function removalReach(plan: Pick<DeltaPlan, "managedEnds">, snapshot: CbSnapshot) {
   const managedEnds = new Map(
-    plan.endedManagedGrants.map((ended) => [ended.entitlementId, ended.expiresAt]),
+    plan.managedEnds.map((ended) => [ended.entitlementId, ended.expiresAt]),
   );
   const railsIdByUser = new Map(
     snapshot.users.flatMap((user): [string, string][] =>
@@ -551,11 +554,7 @@ function removalReach(plan: Pick<DeltaPlan, "endedManagedGrants">, snapshot: CbS
 export function revokesOnHeldUsers(
   plan: Pick<
     DeltaPlan,
-    | "ops"
-    | "barePro"
-    | "heldLegacySubscriptions"
-    | "heldManagedSubscriptions"
-    | "endedManagedGrants"
+    "ops" | "barePro" | "heldLegacySubscriptions" | "heldManagedSubscriptions" | "managedEnds"
   >,
   snapshot: CbSnapshot,
 ) {
@@ -591,7 +590,7 @@ export function revokesOnHeldUsers(
  * grant isn't one: that person keeps the account grant.
  */
 export function managedOtherRemovals(
-  plan: Pick<DeltaPlan, "ops" | "endedManagedGrants" | "endedManagedUserIds">,
+  plan: Pick<DeltaPlan, "ops" | "managedEnds" | "endedManagedUserIds">,
   snapshot: CbSnapshot,
 ) {
   const reached = removalReach(plan, snapshot);
@@ -842,9 +841,12 @@ function coveredRemovalIds(ops: readonly DeltaOp[]): ReadonlySet<string> {
   );
 }
 
+/** The receipt's line for a first or an earlier end on a team that pays or is in the grace. */
+export const MANAGED_TEAM_DATED = "managed_team_dated";
 /** The receipt's line for other removals from people on an ended managed team. */
 export const MANAGED_TEAM_OTHER_REMOVAL = "managed_team_other_removal";
 
+const MANAGED_END_REASONS = [MANAGED_FIRST_END, MANAGED_EARLIER_END];
 function hasReason(op: DeltaOp, reasons: readonly string[]) {
   return "reasons" in op && op.reasons.some((reason) => reasons.includes(reason));
 }
@@ -1250,6 +1252,8 @@ export interface ReceiptContext {
   readonly gateInputs: GateInputs;
   /** On a resume: the reviewed plan's ops written before the stop. */
   readonly appliedOps?: readonly DeltaOp[];
+  /** On a resume: the reviewed plan's other removals, before and after the stop. */
+  readonly reviewedOtherRemovals?: readonly ManagedOtherRemoval[];
   /** Backed-`pro` counts from the previous run's receipt, for the growth alarm. */
   readonly previousBackingCounts: Partial<Record<string, number>> | null;
 }
@@ -1320,7 +1324,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptOrphanGrants: null,
       acceptHeldOrgReach: null,
       acceptCoveredByAccountGrant: null,
-      acceptEndedManaged: null,
+      acceptManagedEnds: null,
       acceptLegacyNotGiven: null,
       giveLegacyGrants: [],
       exhaustedSha256: null,
@@ -1404,22 +1408,36 @@ export function buildReceipt(
   byClass[COVERED_BY_ACCOUNT_GRANT] = 0;
   // Managed rows dated because their team stopped paying: those people can lose Pro.
   byClass[MANAGED_TEAM_NOT_PAID] = 0;
+  // Managed rows of paying teams that get a first or an earlier end.
+  byClass[MANAGED_TEAM_DATED] = 0;
   // Anything else the plan takes from the same people.
   byClass[MANAGED_TEAM_OTHER_REMOVAL] = 0;
-  const otherRemovals = managedOtherRemovals(plan, analysis.snapshot);
-  const otherRemovalKeys = new Set(otherRemovals.map((removal) => removal.key));
+  const remainingRemovals = managedOtherRemovals(plan, analysis.snapshot);
+  const otherRemovalKeys = new Set(remainingRemovals.map((removal) => removal.key));
+  // A resume shows the reviewed ones too, and one the review didn't have changes the hash.
+  const otherRemovals = [
+    ...new Map(
+      [...remainingRemovals, ...(context.reviewedOtherRemovals ?? [])].map((removal) => [
+        removal.key,
+        removal,
+      ]),
+    ).values(),
+  ].toSorted((a, b) => (a.key < b.key ? -1 : 1));
   // A resume shows the whole approved lists, with the rows written before the stop.
   const approvedOps = [...(context.appliedOps ?? []), ...plan.ops];
   const removed = coveredRemovalIds(approvedOps);
-  const dated = new Set(
-    approvedOps.flatMap((op) =>
-      hasReason(op, [MANAGED_TEAM_NOT_PAID]) && "entitlement" in op ? [op.entitlement.id] : [],
+  const dated = new Map(
+    approvedOps.flatMap((op): [string, "first" | "earlier"][] =>
+      "entitlement" in op && hasReason(op, MANAGED_END_REASONS)
+        ? [[op.entitlement.id, hasReason(op, [MANAGED_FIRST_END]) ? "first" : "earlier"]]
+        : [],
     ),
   );
   for (const op of plan.ops) {
-    const unpaid = hasReason(op, [MANAGED_TEAM_NOT_PAID]);
-    const name = unpaid
-      ? MANAGED_TEAM_NOT_PAID
+    const name = hasReason(op, MANAGED_END_REASONS)
+      ? hasReason(op, [MANAGED_TEAM_NOT_PAID])
+        ? MANAGED_TEAM_NOT_PAID
+        : MANAGED_TEAM_DATED
       : op.kind === "entitlement_revoke" && op.reason
         ? op.reason
         : otherRemovalKeys.has(op.key)
@@ -1461,14 +1479,35 @@ export function buildReceipt(
     withoutUser: { count: withoutUser.length, grants: withoutUser },
     withoutAccountGrant: analysis.coveredWithoutAccountGrant,
   };
-  const endedGrants = plan.endedManaged.filter((ended) => dated.has(ended.entitlementId));
-  const endedManaged = {
-    ...heldList(
-      endedGrants.map((ended) => `${ended.railsSourceId}:${ended.railsUserId}:${ended.expiresAt}`),
-    ),
-    grants: endedGrants,
+  const endOf = new Map(
+    analysis.snapshot.entitlements.map((row) => [
+      row.id,
+      row.expiresAt === null ? null : Date.parse(row.expiresAt),
+    ]),
+  );
+  const datedGrants = [...plan.endedManaged, ...plan.paidManaged].flatMap((grant) => {
+    const end = dated.get(grant.entitlementId);
+    return end === undefined ? [] : [Object.assign({}, grant, { end })];
+  });
+  const alreadyEnded = plan.endedManaged.filter(
+    (ended) =>
+      !dated.has(ended.entitlementId) &&
+      endOf.get(ended.entitlementId) === Date.parse(ended.expiresAt),
+  );
+  const managedEnds = {
+    count: datedGrants.length,
+    // One approval for the dates and for what else goes from people on ended teams.
+    sha256: heldList([
+      ...datedGrants.map(
+        (grant) => `${grant.railsSourceId}:${grant.railsUserId}:${grant.expiresAt}`,
+      ),
+      ...otherRemovals.map((removal) => `other:${removal.key}`),
+    ]).sha256,
+    grants: datedGrants,
+    /** On a team that no longer pays, with their end from an earlier run: nothing to approve. */
+    alreadyEnded: { count: alreadyEnded.length, grants: alreadyEnded },
     otherRemovals: { count: otherRemovals.length, ops: otherRemovals },
-    acceptedSha256: context.gateInputs.acceptEndedManaged,
+    acceptedSha256: context.gateInputs.acceptManagedEnds,
   };
   const accountReview = {
     count: plan.legacyAccountReview.length,
@@ -1519,11 +1558,10 @@ export function buildReceipt(
   const gate = context.gateInputs;
   const backing = backingCounts(railsExport, plan, Date.parse(railsExport.manifest.exportedAt));
   const growth = backingGrowth(backing.bySourceType, context.previousBackingCounts);
+  const managedKept = [...plan.heldManagedSubscriptions, ...plan.keptManagedSubscriptions];
   const heldManaged = {
-    ...heldList(
-      plan.heldManagedSubscriptions.map((held) => `${held.railsSourceId}:${held.railsUserId}`),
-    ),
-    subscriptions: plan.heldManagedSubscriptions,
+    ...heldList(managedKept.map((held) => `${held.railsSourceId}:${held.railsUserId}`)),
+    subscriptions: managedKept,
   };
   const heldLegacy = {
     ...heldList(plan.heldLegacySubscriptions.map((held) => held.railsSourceId)),
@@ -1689,13 +1727,16 @@ export function buildReceipt(
     }
     if (heldManaged.count > 0 && heldManaged.sha256 !== gate.acceptStaleManaged) {
       failures.push(
-        `${heldManaged.count} managed subscriptions held without current paid-through backing; pass --accept-stale-managed with heldManagedSubscriptions.sha256`,
+        `${heldManaged.count} managed subscriptions held or kept without current paid-through backing; pass --accept-stale-managed with heldManagedSubscriptions.sha256`,
       );
     }
-    if (endedManaged.count > 0 && endedManaged.sha256 !== endedManaged.acceptedSha256) {
+    if (
+      managedEnds.count + managedEnds.otherRemovals.count > 0 &&
+      managedEnds.sha256 !== managedEnds.acceptedSha256
+    ) {
       failures.push(
-        `${endedManaged.count} managed grants would end because their team cancelled or stopped paying (backingGrants.endedManagedGrants); ` +
-          "check those teams, then pass --accept-ended-managed with its sha256",
+        `${managedEnds.count} managed grants would get a first or an earlier end, and ${managedEnds.otherRemovals.count} other removals reach people whose team cancelled or stopped paying (backingGrants.managedEnds); ` +
+          "check each one, then pass --accept-managed-ends with its sha256",
       );
     }
     if (heldLegacy.count > 0 && heldLegacy.sha256 !== gate.acceptStaleLegacy) {
@@ -1821,7 +1862,7 @@ export function buildReceipt(
       growth,
       previous: context.previousBackingCounts,
       coveredByAccountGrant: covered,
-      endedManagedGrants: endedManaged,
+      managedEnds,
       legacyAccountReview: accountReview,
       legacyNotGiven,
     },
