@@ -87,15 +87,16 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 		readTriedTeamSession(raw, input, input.customerId, product) ?? refuse()
 	const read = async () =>
 		verify(await stripe.checkout.sessions.retrieve(input.sessionId, expand))
-	const finished = async (row: ReturnType<typeof verify>) => {
+	// `justClosed`: see assertSettled.
+	const finished = async (row: ReturnType<typeof verify>, justClosed: boolean) => {
 		if (row.status === 'open') refuse()
-		if (row.status === 'expired') await assertSettled(stripe, row, 'team')
+		if (row.status === 'expired') await assertSettled(stripe, row, 'team', justClosed)
 		return { status: row.status }
 	}
 	const session = await read()
-	if (session.status !== 'open') return finished(session)
+	if (session.status !== 'open') return finished(session, false)
 	// Paid, or closed by another click, since the session was read.
-	if (!canCloseSession(await readBilling(stripe, session, 'team'))) return finished(await read())
+	if (!canCloseSession(await readBilling(stripe, session, 'team'))) return finished(await read(), true)
 	// The buyer can finish while expire is in flight. Only a fresh, fully
 	// verified terminal session resolves an ambiguous Stripe response.
 	const raw = await stripe.checkout.sessions
@@ -103,7 +104,7 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 			idempotencyKey: 'egghead-team-expire:' + session.id,
 		})
 		.catch(() => null)
-	return finished(raw === null ? await read() : verify(raw))
+	return finished(raw === null ? await read() : verify(raw), true)
 }
 
 export async function teamPayment(
