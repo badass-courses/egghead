@@ -27,6 +27,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("../../src/subscriptions/database", () => ({
   getMembershipDatabase: deps.database,
+  getMembershipSqlClient: () => ({ query: async () => [[], []] }),
   getCourseBuilderAdapter: deps.database,
 }));
 vi.mock("../../src/db/adapter", () => ({

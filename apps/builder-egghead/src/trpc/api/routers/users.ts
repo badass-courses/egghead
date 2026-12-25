@@ -73,20 +73,19 @@ export const usersRouter = createTRPCRouter({
 				? activeRoles(assignments)
 				: assignments.map(({ role }) => role)
 			const isContributor = targetRoles.some((role) => role.name === 'contributor')
-			if (local && !isContributor) {
-				throw new TRPCError({ code: 'FORBIDDEN', message: 'Active contributor required' })
+			// Only a contributor's profile is stored, so anyone else is told no.
+			if (!isContributor) {
+				throw new TRPCError({ code: 'FORBIDDEN', message: 'Only contributors have a profile to save.' })
 			}
 
-			if (isContributor) {
-				try {
-					await updateContributorProfile(input)
-				} catch (error) {
-					if (error instanceof TRPCError) throw error
-					throw new TRPCError({
-						message: 'Failed to update contributor profile',
-						code: 'INTERNAL_SERVER_ERROR',
-					})
-				}
+			try {
+				await updateContributorProfile(input)
+			} catch (error) {
+				if (error instanceof TRPCError) throw error
+				throw new TRPCError({
+					message: 'Failed to update contributor profile',
+					code: 'INTERNAL_SERVER_ERROR',
+				})
 			}
 
 			return {

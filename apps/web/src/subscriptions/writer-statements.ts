@@ -159,8 +159,9 @@ const membershipStatements = new Set([
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
   // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
   "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
-  // A buyer whose payment is held is never sent a link to pay again.
-  "SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+  // A buyer whose payment arrived is never sent to pay again. The session is
+  // read too, so Stripe can say whether an open order was paid.
+  "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
 ]);
 
 export function statementTemplate(sql: string) {

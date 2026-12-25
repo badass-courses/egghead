@@ -113,6 +113,10 @@ The note is only read on the server. The profile page receives "connected", "not
 
 **The rule for every sign-in mode.** Code that offers GitHub sign-in to members must refuse a member with the note, by link and by address, and read the note again before it stores a session. Check that before leaving this mode or going back to older code. If the code does not do it, GitHub sign-in must be off first.
 
+### Display name
+
+The content login only reads, so the profile page saves a display name on the auth login (`saveMemberName`). That login must be able to update `egghead_User.name`. The name is read back before the commit; if it is not the one stored, nothing changes and the page says it could not be saved.
+
 ## Local proof
 
 `pnpm auth:wiring:contract` runs the actual assembled application route/provider/callback and own-form flow with synthetic identities. Only Next platform context, SQL transport and outgoing HTTP are replaced. It covers existing/unknown/suppressed identities, previously issued links, deletion races, replay, missing configuration, private SQL/provider errors, GitHub sign-in with and without its settings, standard off-mode and unchanged beta behavior. No live identities or mail services are used.
