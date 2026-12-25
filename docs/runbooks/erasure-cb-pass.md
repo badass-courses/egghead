@@ -149,7 +149,9 @@ ORDER BY latest.createdAt;
 
 With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
 
-**The run checks that the account had the address asked about.** The first change recorded for that account after `requestedAt` must have moved it off the `askedHmac` address. Otherwise it refuses with `NATIVE_REQUEST_ACCOUNT_UNPROVEN`: the account got there later, had already left, or never had it. **Don't change `askedHmac` or `requestedAt` to get past that.** Go back to Support. If the member still wants it, they make a fresh request from the address they have now, and it needs neither field.
+**A member who moved more than once since the request:** the query gives their newest recorded address, which is normally the one they have now. If the run still says `NATIVE_REQUEST_ACCOUNT_MISMATCH`, that record is out of date. Don't look for another hash to try. The member makes a fresh request from the address they have now, and it needs neither field.
+
+**The run checks that the account had the address asked about.** The first change recorded for that account after `requestedAt` must have moved it off the `askedHmac` address, and no other member may have moved off or onto that address at or after `requestedAt`. Otherwise it refuses with `NATIVE_REQUEST_ACCOUNT_UNPROVEN`: the account got there later, had already left, or never had it, or the request may be the other member's. Another member's move before the request doesn't count. **Don't change `askedHmac` or `requestedAt` to get past that.** Go back to Support. If the member still wants it, they make a fresh request from the address they have now, and it needs neither field.
 
 `userId` and `askedHmac` go together; one without the other refuses with `NATIVE_REQUEST_FILE_INVALID`.
 

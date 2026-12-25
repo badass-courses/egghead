@@ -356,9 +356,11 @@ const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
  *
  * That account must exist and be the only one with the address, and it must
  * have had the address first asked about when the request was made. Its first
- * move since then says so: that move must be off that address. Naming it
- * answers for its own changes only: another member's move to or from it after
- * the request still refuses. Without an id, two accounts on one address are
+ * move since then says so: that move must be off that address. No other member
+ * may have moved off or onto that address since the request either, because
+ * then it was theirs for part of that time. Naming the account answers for its
+ * own changes only: another member's move to or from the address it has now,
+ * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
  */
 export async function refuseWrongAccount(
@@ -382,7 +384,9 @@ export async function refuseWrongAccount(
     if (named.length) refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
     return;
   }
-  const hashes = requests.map((request) => request.hmac);
+  const hashes = requests.flatMap(({ hmac, askedHmac }) =>
+    askedHmac ? [hmac, askedHmac] : [hmac],
+  );
   // `newHmac` has no index. Only an operator adds rows, so a scan is cheap.
   const [raw] = await db.execute<RowDataPacket[]>(
     `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks(hashes)}) OR newHmac IN (${marks(hashes)})${named.length ? ` OR userId IN (${marks(named)})` : ""}`,
@@ -403,6 +407,18 @@ export async function refuseWrongAccount(
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
   for (const { requestedAt, userId, askedHmac } of requests) {
     if (userId === undefined) continue;
+    // Whoever else had the address asked about since then may be who asked.
+    // Undone changes count here too: that member did have it for a while.
+    if (
+      moves.some(
+        (move) =>
+          move.userId !== userId &&
+          askedHmac !== undefined &&
+          touches(move, askedHmac) &&
+          movedSince(move, requestedAt),
+      )
+    )
+      refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
     // Undone changes count here: the member really was away until the undo.
     const own = moves.filter((move) => move.userId === userId && movedSince(move, requestedAt));
     const first = Math.min(...own.map((move) => move.movedAt));

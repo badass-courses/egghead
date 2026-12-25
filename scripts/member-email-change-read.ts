@@ -211,23 +211,26 @@ export async function readDatabase(
     "SELECT r.name AS name FROM egghead_UserRole ur JOIN egghead_Role r ON r.id = ur.roleId WHERE ur.userId = ? AND ur.active = 1 AND ur.deletedAt IS NULL",
     [move.userId],
   );
+  // Shared locks: an erasure or another member's change that lands first is
+  // seen, and one that comes later waits for this commit.
+  const forShare = lock ? " FOR SHARE" : "";
   const suppressed = await select(
     db,
     anyRow,
-    "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac IN (?, ?) LIMIT 1",
+    `SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac IN (?, ?) LIMIT 1${forShare}`,
     [move.fromHmac, move.toHmac],
   );
   const record = await readRecord(db, id, move, lock);
   const unfinished = await select(
     db,
     anyRow,
-    "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE userId = ? AND id <> ? AND state IN ('stripe_pending', 'undo_pending') LIMIT 1",
+    `SELECT 1 AS present FROM egghead_MemberEmailChange WHERE userId = ? AND id <> ? AND state IN ('stripe_pending', 'undo_pending') LIMIT 1${forShare}`,
     [move.userId, id],
   );
   const anothers = await select(
     db,
     anyRow,
-    "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND userId <> ? AND state IN (?, ?) LIMIT 1",
+    `SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND userId <> ? AND state IN (${FORMER_ADDRESS_STATES.map(() => "?").join(", ")}) LIMIT 1${forShare}`,
     [move.toHmac, move.userId, ...FORMER_ADDRESS_STATES],
   );
   const accounts = await select(
@@ -268,9 +271,7 @@ export async function readDatabase(
     accounts: accounts.map((account) => ({
       provider: account.provider,
       // Keyed: provider ids are short numbers, so a plain hash could be reversed.
-      ref: createHmac("sha256", move.undo ? move.toHmac : move.fromHmac)
-        .update(account.providerAccountId)
-        .digest("hex"),
+      ref: createHmac("sha256", move.accountKey).update(account.providerAccountId).digest("hex"),
     })),
     mappedCustomers: customers.map((row) => row.identifier),
     counts: {
@@ -281,6 +282,17 @@ export async function readDatabase(
       ),
     },
   };
+}
+
+/** This Stripe customer is mapped to this member, by a read made now. */
+export async function isMembersCustomer(db: Connection, id: string, move: Move) {
+  const rows = await select(
+    db,
+    z.object({ userId: z.string() }),
+    "SELECT userId FROM egghead_MerchantCustomer WHERE identifier = ?",
+    [id],
+  );
+  return rows.length > 0 && rows.every((row) => row.userId === move.userId);
 }
 
 type Judged = { readonly fact: CustomerFact } | { readonly refusal: RefusalCode } | null;

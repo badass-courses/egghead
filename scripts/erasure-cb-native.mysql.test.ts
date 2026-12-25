@@ -763,6 +763,29 @@ void test("an account named on a request had the address asked about when it was
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('named', 'another')");
 });
 
+void test("a named account never answers for someone else who had the address since the request", async () => {
+  // Olga left a on the 2nd. Uma got it in a way nobody recorded, then left it
+  // for b on the 4th.
+  const [a, b] = [mail("a"), mail("b")];
+  await plantEmailChange("olga", a, mail("o"), "done", october(2));
+  await plantEmailChange("uma", a, b, "done", october(4));
+  const uma = (at: string) => checkOwner(b, { at, owner: "uma", userId: "uma", asked: a });
+  // Olga's request about a, made while it was hers.
+  await assert.rejects(uma("2026-10-01"), UNPROVEN);
+  await assert.rejects(uma("2026-10-02T00:00:00.000Z"), UNPROVEN);
+  // Uma's own, made once Olga had gone: Olga's earlier move doesn't count.
+  await uma("2026-10-02T00:00:00.001Z");
+  await uma("2026-10-03");
+  // Someone else had it for a while since then, even if that was undone.
+  await sequence(["done", "undone"], async (state) => {
+    await plantEmailChange("pat", mail("p"), a, state, october(5));
+    await assert.rejects(uma("2026-10-03"), UNPROVEN);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pat'");
+  });
+  await uma("2026-10-03");
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('olga', 'uma')");
+});
+
 void test("two members who swapped addresses are never taken for each other", async () => {
   const [a, b, spare] = ["a@example.invalid", "b@example.invalid", "spare@example.invalid"];
   await plantEmailChange("ann", a, spare, "done", october(2));

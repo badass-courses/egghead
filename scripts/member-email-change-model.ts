@@ -11,6 +11,7 @@ export type RefusalCode =
   /** The request, plan or receipt isn't the approved one, or isn't usable. */
   | "INPUT_INVALID"
   | "PLAN_MISMATCH"
+  | "PLAN_EXPIRED"
   | "LINKED_ACCOUNTS_UNCONFIRMED"
   | "WRONG_DATABASE"
   | "KEY_MISMATCH"
@@ -80,6 +81,8 @@ export type Move = {
   readonly to: string;
   readonly fromHmac: string;
   readonly toHmac: string;
+  /** Keys the linked-account hashes. Stored nowhere, unlike the two above. */
+  readonly accountKey: string;
   readonly undo: boolean;
 };
 
@@ -146,9 +149,12 @@ export type StripeFacts = {
 };
 
 export const PLAN_FORMAT = "egghead-member-email-change/v1";
+/** An approval is for the facts someone just read, so it doesn't keep. */
+export const PLAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const planSchema = z.strictObject({
   format: z.literal(PLAN_FORMAT),
   id: z.uuid(),
+  createdAt: z.iso.datetime(),
   undo: z.boolean(),
   userId: z.string(),
   fromHmac: hmac,
@@ -171,12 +177,18 @@ export function parsePlanText(text: string, expected: string | undefined): Chang
 }
 
 /** Written before anything changes. With it, an undo can put everything back. */
-export const receiptSchema = z.strictObject({
-  format: z.literal("egghead-member-email-change-receipt/v1"),
-  planSha256: hmac,
-  request: requestSchema,
-  plan: planSchema,
-});
+export const receiptSchema = z
+  .strictObject({
+    format: z.literal("egghead-member-email-change-receipt/v1"),
+    planSha256: hmac,
+    request: requestSchema,
+    plan: planSchema,
+  })
+  // An undo trusts this plan to say what the member had, so it must be intact.
+  .refine(
+    ({ planSha256, request, plan }) =>
+      planSha256 === bridgeHash(planText(plan)) && !plan.undo && plan.userId === request.userId,
+  );
 export type ChangeReceipt = z.infer<typeof receiptSchema>;
 
 /**
@@ -210,7 +222,12 @@ export function judgeMove(
     [database.rails === "unavailable", "RAILS_INDEX_UNAVAILABLE"],
     [database.rails === "first", "CHANGE_RAILS_FIRST"],
     [database.rails === "conflict", "RAILS_IDENTITY_CONFLICT"],
-    [database.otherChangeUnfinished, "ANOTHER_CHANGE_UNFINISHED"],
+    // A run of the change itself may still be writing to Stripe, and could put
+    // the new address back after an undo.
+    [
+      database.otherChangeUnfinished || (move.undo && database.record === "stripe_pending"),
+      "ANOTHER_CHANGE_UNFINISHED",
+    ],
     [move.undo && database.record === null, "CHANGE_NOT_RECORDED"],
     [move.undo && database.record === "undone", "CHANGE_ALREADY_UNDONE"],
     [receipt !== null && changedSince(receipt, database), "CHANGED_SINCE"],
@@ -237,7 +254,7 @@ function changedSince(receipt: ChangeReceipt, database: DatabaseFacts) {
 }
 
 export function draftPlan(
-  input: { readonly id: string; readonly target: string; readonly live: boolean },
+  input: Pick<ChangePlan, "id" | "createdAt" | "target" | "live">,
   move: Move,
   database: DatabaseFacts,
   stripe: StripeFacts,

@@ -31,6 +31,7 @@ import {
   draftPlan,
   EmailChangeRefused,
   judgeMove,
+  PLAN_MAX_AGE_MS,
   parsePlanText,
   planText,
   receiptSchema,
@@ -47,6 +48,7 @@ import {
 import {
   customerAt,
   endOldAccess,
+  isMembersCustomer,
   judgeCustomer,
   readDatabase,
   readRecord,
@@ -75,6 +77,7 @@ async function moveFor(deps: ChangeDeps, request: ChangeRequest, undo: boolean):
     to,
     fromHmac: await deps.hash(from),
     toHmac: await deps.hash(to),
+    accountKey: await deps.hash("linked-account-ref"),
     undo,
   };
 }
@@ -102,7 +105,12 @@ export async function planChange(
     database,
     customers,
     refusals: judgeMove(move, database, customers, input.receipt),
-    plan: draftPlan({ id, target, live }, move, database, customers),
+    plan: draftPlan(
+      { id, createdAt: new Date(Date.now()).toISOString(), target, live },
+      move,
+      database,
+      customers,
+    ),
   };
 }
 
@@ -117,6 +125,7 @@ async function moveAccount(
   receipt: ChangeReceipt | null,
 ) {
   const { db, target, live } = deps;
+  let recording = false;
   try {
     await db.beginTransaction();
     const database = await readDatabase(db, plan.id, move, true);
@@ -125,7 +134,8 @@ async function moveAccount(
       refuseChange("TRY_AGAIN");
     const refusals = judgeMove(move, database, customers, receipt);
     if (refusals.length) refuseChange(...refusals);
-    const now = draftPlan({ id: plan.id, target, live }, move, database, customers);
+    const { id, createdAt } = plan;
+    const now = draftPlan({ id, createdAt, target, live }, move, database, customers);
     if (planText(now) !== planText(plan)) refuseChange("PLAN_MISMATCH");
     // Unverified until the member signs in through the new address.
     await db.query("UPDATE egghead_User SET email = ?, emailVerified = NULL WHERE id = ?", [
@@ -133,6 +143,7 @@ async function moveAccount(
       move.userId,
     ]);
     const ended = await endOldAccess(db, move);
+    recording = true;
     if (move.undo) {
       await db.query("UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE id = ?", [
         plan.id,
@@ -151,15 +162,25 @@ async function moveAccount(
     return ended;
   } catch (error) {
     await db.rollback();
-    // The unique email key, a second run's record, a deadlock, a lock wait.
-    if (errno(error) === 1062) refuseChange("PLAN_MISMATCH");
+    // A duplicate record means another run of this plan got there first, so
+    // running again finishes it. A duplicate email means the address went.
+    if (errno(error) === 1062) refuseChange(recording ? "TRY_AGAIN" : "PLAN_MISMATCH");
+    // A deadlock or a lock wait.
     if (errno(error) === 1213 || errno(error) === 1205) refuseChange("TRY_AGAIN");
     throw error;
   }
 }
 
-/** Set and read back every customer this plan changes. Safe to repeat. */
-async function moveCustomers(deps: ChangeDeps, plan: ChangePlan, move: Move) {
+/** Set and read back every customer this plan changes. Safe to repeat. A
+ * resume can come much later, so each customer is proved again just before its
+ * write: still this member's, and this change still waiting on Stripe.
+ */
+async function moveCustomers(
+  deps: ChangeDeps,
+  plan: ChangePlan,
+  move: Move,
+  pending: "stripe_pending" | "undo_pending",
+) {
   const { db, stripe, live } = deps;
   return mapInOrder(
     plan.customers.filter((customer) => customer.action === "change"),
@@ -167,8 +188,12 @@ async function moveCustomers(deps: ChangeDeps, plan: ChangePlan, move: Move) {
       const judged = await judgeCustomer(stripe, db, move, { id, mapped: true, live });
       if (!judged || "refusal" in judged)
         return refuseChange(judged?.refusal ?? "STRIPE_CUSTOMER_UNCLEAR");
-      if (judged.fact.action !== "change") return refuseChange("STRIPE_CUSTOMER_UNCLEAR");
+      // Deleted in Stripe since: there is no address left to change.
+      if (judged.fact.at === "deleted") return false;
+      if (judged.fact.action !== "change" || !(await isMembersCustomer(db, id, move)))
+        return refuseChange("STRIPE_CUSTOMER_UNCLEAR");
       if (judged.fact.at === "to") return false;
+      if ((await readRecord(db, plan.id, move)) !== pending) return refuseChange("CHANGED_SINCE");
       await stripe.customers.update(id, { email: move.to });
       const after = await stripe.customers.retrieve(id);
       if (after.deleted || customerAt(after.email, move) !== "to") refuseChange("STRIPE_FAILED");
@@ -212,6 +237,8 @@ export async function applyChange(
     refuseChange("CHANGE_ALREADY_UNDONE");
   let ended = { links: 0, sessions: 0 };
   if (state !== pending) {
+    // Only the first write: a change that stopped partway must still finish.
+    if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseChange("PLAN_EXPIRED");
     // Stripe is read before the lock, so no row is held while it answers. The
     // transaction then compares everything with the approved plan.
     const { mappedCustomers } = await readDatabase(db, plan.id, move);
@@ -227,7 +254,7 @@ export async function applyChange(
   if (standing.user?.email !== "to" || standing.record !== pending) refuseChange("CHANGED_SINCE");
   let changed: boolean[];
   try {
-    changed = await moveCustomers(deps, plan, move);
+    changed = await moveCustomers(deps, plan, move, pending);
   } catch (error) {
     if (error instanceof EmailChangeRefused) throw error;
     // The account has moved and the record says Stripe is pending.
@@ -390,18 +417,22 @@ export async function connectFromEnvironment(options: {
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runMemberEmailChange(process.argv.slice(2), connectFromEnvironment)
-    .then((result) => {
-      console.log(JSON.stringify(result));
-      if ("refusals" in result && result.refusals.length) process.exitCode = 1;
-      return undefined;
-    })
-    .catch((error: unknown) => {
-      // Codes only: a driver or Stripe message can quote an address.
-      const codes = error instanceof EmailChangeRefused ? error.codes : ["UNEXPECTED_FAILURE"];
-      console.error(JSON.stringify({ event: "member_email_change_refused", codes }));
-      if (codes.includes("INPUT_INVALID")) console.error(HELP);
-      process.exitCode = 1;
-    });
+/** Run it and print the outcome. Returns the exit code. */
+export async function printMemberEmailChange(
+  ...input: Parameters<typeof runMemberEmailChange>
+): Promise<0 | 1> {
+  try {
+    const result = await runMemberEmailChange(...input);
+    console.log(JSON.stringify(result));
+    return "refusals" in result && result.refusals.length ? 1 : 0;
+  } catch (error) {
+    // Codes only: a driver or Stripe message can quote an address.
+    const codes = error instanceof EmailChangeRefused ? error.codes : ["UNEXPECTED_FAILURE"];
+    console.error(JSON.stringify({ event: "member_email_change_refused", codes }));
+    if (codes.includes("INPUT_INVALID")) console.error(HELP);
+    return 1;
+  }
 }
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+  process.exitCode = await printMemberEmailChange(process.argv.slice(2), connectFromEnvironment);

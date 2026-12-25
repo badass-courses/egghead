@@ -2774,7 +2774,7 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
         [{ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH"],
         [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "BACKUP_PROOF_EXPIRED"],
         [{ createdAt: new Date(Date.now() - 25 * 3600000).toISOString() }, "BACKUP_TOO_OLD"],
-        [{ createdAt: new Date(Date.now() + 1000).toISOString() }, "BACKUP_PROOF_EXPIRED"],
+        [{ createdAt: new Date(Date.now() + 3600000).toISOString() }, "BACKUP_PROOF_EXPIRED"],
         [
           { createdAt: new Date(Date.now() - 1).toISOString() },
           "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
