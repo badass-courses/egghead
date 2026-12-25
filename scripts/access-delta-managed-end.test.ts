@@ -11,6 +11,12 @@ import {
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
 import {
+  gateInputsDiff,
+  parsePlan,
+  serializePlan,
+} from "../apps/web/src/access/rails-access-delta-plan";
+import {
+  defaultGateInputs,
   managedOtherRemovals,
   MANAGED_TEAM_OTHER_REMOVAL,
   revokesOnHeldUsers,
@@ -173,6 +179,7 @@ void describe("managed team grants end after the paid-to day", () => {
       assert.equal(endOf(result.after), ends);
       assert.equal(hasPro(result.after, NOW), false);
       assert.ok(isLive(result.after, managedRow()), "dated, not closed");
+      assert.equal(result.plan.heldEntitlementIds.has(managedRow()), false, "nothing to excuse");
       // Rails still says pro and they signed in yesterday: no open bare-pro grant instead.
       assert.deepEqual(result.plan.barePro.active, []);
       assert.deepEqual(result.plan.barePro.held, []);
@@ -303,6 +310,36 @@ void describe("managed team grants end after the paid-to day", () => {
       assert.deepEqual(ended(result), []);
       assert.equal(result.plan.heldManagedSubscriptions.length, 1);
     }
+  });
+
+  void test("someone deleted in Rails loses the row like any other, instead of getting an end date", () => {
+    const result = run([team(day(12), "cancelled")], openRow(), { people: [], pro: [PERSON] });
+    assert.deepEqual(kinds(result), ["entitlement_revoke"]);
+    assert.deepEqual(ended(result), []);
+    assert.equal(hasPro(result.after, NOW), false);
+    assert.equal(result.plan.orphanRowsRevoked, 1);
+  });
+
+  void test("the plan file keeps the approval, and an older plan file still reads", () => {
+    const { plan } = run([team(day(-10), "cancelled")], openRow());
+    const gateInputs = defaultGateInputs({ acceptEndedManaged: "a" });
+    const text = serializePlan({
+      exportSha256: "e",
+      database: "d",
+      hostSha256: "h",
+      databaseUserSha256: "u",
+      pass: "full",
+      gateInputs,
+      generatedAt: at(0),
+      ops: plan.ops,
+    });
+    const read = parsePlan(text);
+    assert.deepEqual(read.ops, plan.ops);
+    assert.deepEqual(gateInputsDiff(read.gateInputs, gateInputs), []);
+    assert.deepEqual(gateInputsDiff(read.gateInputs, defaultGateInputs()), ["acceptEndedManaged"]);
+    const older = text.replace('"acceptEndedManaged":"a",', "");
+    assert.notEqual(older, text);
+    assert.equal(parsePlan(older).gateInputs.acceptEndedManaged, null);
   });
 
   void test("a bare-pro row from an earlier run is left alone", () => {

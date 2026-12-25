@@ -496,9 +496,7 @@ function removalReach(plan: Pick<DeltaPlan, "endedManagedGrants">, snapshot: CbS
         const shortened =
           next.expiresAt !== null &&
           (row.expiresAt === null || Date.parse(next.expiresAt) < Date.parse(row.expiresAt));
-        const listedEnd =
-          row.sourceType === BACKING_SOURCE_TYPES.managed_subscription &&
-          next.expiresAt === managedEnds.get(row.id);
+        const listedEnd = next.expiresAt === managedEnds.get(row.id);
         return moved || (shortened && !listedEnd) ? entitlementReach(row) : [];
       }
       case "membership_revoke":
