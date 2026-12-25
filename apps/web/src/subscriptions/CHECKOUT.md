@@ -77,8 +77,12 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
-A plan bought on the old site stays with Rails. Web proves the imported owner
-and sends `rails-portal`. Builder opens the same pages only while Rails owns the
+A plan bought on the old site stays with Rails. Web takes the member from the
+session, proves they are the imported owner, and sends `rails-portal`. It reads
+the plans from Stripe on every click, and chooses Manage or Cancel from that. Web
+is the only one that proves the owner: builder checks only that no Stripe tag
+names someone else. A customer with another member's plan on it, even an ended one,
+gets no page, because Stripe shows every plan, card and invoice on the customer. Builder opens the same pages only while Rails owns the
 Stripe customer and no handover is scheduled, and writes nothing to Stripe. Each
 event still goes to whoever owned the customer when it happened.
 
@@ -86,6 +90,8 @@ The Manage page for `https://egghead.io` must show past invoices, and the one
 for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
 apex Manage profile before the domain moves.** Until it reads back on, builder
 opens no Manage page there. The cancel-only profile keeps it off at both.
+A builder from before this rule refuses a profile that has it on. So if you roll
+builder back past it, turn invoice history off in the apex profile again.
 
 The guest owner's, adopted team owner's and old-site portals accept only an `active`,
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe

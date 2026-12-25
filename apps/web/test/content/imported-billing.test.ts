@@ -2,7 +2,7 @@ import { inspect } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
-import type { ImportedPortal, ReadRunningPlan } from "../../src/subscriptions/imported-portal";
+import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
 
 // Billing for a plan bought on the old site: which plan the profile shows, and
 // what the buttons ask builder for. Who owns the plan is proven on real MySQL
@@ -81,20 +81,24 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   });
   Object.assign(payments.stripe.customers, { retrieve: customers });
   Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
+  const listed = vi.fn((_: { customer: string; status: string; limit: number }) => ({
+    autoPagingToArray: async () => [{ id: "sub_old" }, { id: "sub_ended" }],
+  }));
+  Object.assign(payments.stripe.subscriptions, { list: listed });
   api.provider.mockReturnValue({ options: { paymentsAdapter: payments } });
   api.native.mockResolvedValue(
     plans.new ? { merchantSubscriptionId: "local", fields: { ownerId: "buyer" } } : null,
   );
   api.lookup.mockImplementation(
-    async (_db: unknown, read: ReadRunningPlan): Promise<ImportedPortal> => {
-      const found = await Promise.all(Object.keys(old).map((id) => read(id)));
+    async (_db: unknown, stripe: ReadStripe): Promise<ImportedPortal> => {
+      const found = await Promise.all(Object.keys(old).map((id) => stripe.runningPlan(id)));
       const running = found.filter((plan) => plan !== null);
       return running[0]
         ? { state: "open", customerId: running[0].customerId, plans: running }
         : { state: "none" };
     },
   );
-  return { customers, upcoming };
+  return { customers, upcoming, listed };
 }
 
 beforeEach(() => {
@@ -224,14 +228,57 @@ describe("what the buttons ask for", () => {
     });
   });
 
-  it.each([
-    ["an active plan", { sub_a: {} }],
-    ["a cancel already scheduled", { sub_a: { status: "past_due", cancel_at_period_end: true } }],
-    ["two past-due plans", { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } }],
-  ])("offers no cancel for %s", async (_, old: Record<string, Plan>) => {
-    member({ old });
+  // What Stripe says at the click decides, not what the page showed before it.
+  it("offers Cancel as soon as Stripe says a payment failed", async () => {
+    member({ old: { sub_old: {} } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: false });
+    member({ old: { sub_old: { status: "past_due" } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true });
+    await getMembershipBillingPortalUrl("buyer", "cancel");
+    expect(api.builder).toHaveBeenLastCalledWith({
+      action: "rails-portal",
+      userId: "buyer",
+      customerId: "cus_old",
+      subscriptionId: "sub_old",
+      flow: "cancel",
+    });
+  });
+
+  it.each<[string, Plan]>([
+    ["the payment went through", {}],
+    ["a cancel was scheduled", { status: "past_due", cancel_at_period_end: true }],
+  ])("a Cancel click opens Manage when %s since the page was shown", async (_, now) => {
+    member({ old: { sub_old: { status: "past_due" } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true });
+    member({ old: { sub_old: now } });
+    await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBe(
+      "https://billing.stripe.com/p/session/old",
+    );
+    // Without `flow`, which would end a paid-up plan at once.
+    expect(api.builder.mock.calls).toEqual([
+      [
+        {
+          action: "rails-portal",
+          userId: "buyer",
+          customerId: "cus_old",
+          subscriptionId: "sub_old",
+        },
+      ],
+    ]);
+  });
+
+  it("opens nothing on Cancel for two past-due plans", async () => {
+    member({ old: { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } } });
     expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
     expect(api.builder).not.toHaveBeenCalled();
+  });
+
+  it("gives the lookup every plan on the customer, ended ones too", async () => {
+    const { listed } = member({ old: { sub_old: {} } });
+    await getMembershipBillingPortalUrl("buyer");
+    const stripe: ReadStripe | undefined = api.lookup.mock.calls[0]?.[1];
+    expect(await stripe?.customerPlanIds("cus_old")).toEqual(["sub_old", "sub_ended"]);
+    expect(listed).toHaveBeenCalledWith({ customer: "cus_old", status: "all", limit: 100 });
   });
 
   it("sends a running new-site plan down its own path", async () => {

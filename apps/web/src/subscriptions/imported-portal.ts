@@ -33,6 +33,7 @@ export type ImportedRefusal =
   | RailsPortalRefusal
   | "other_member"
   | "several_customers"
+  | "shared_customer"
   | "new_site_plan";
 
 /** One plan as Stripe has it now. */
@@ -42,10 +43,12 @@ export type StripePlan<Plan = unknown> = {
   customer: unknown;
   plan: Plan;
 };
-/** Null when Stripe has no running plan with this id. */
-export type ReadRunningPlan<Plan = unknown> = (
-  subscriptionId: string,
-) => Promise<StripePlan<Plan> | null>;
+export type ReadStripe<Plan = unknown> = {
+  /** Null when Stripe has no running plan with this id. */
+  runningPlan: (subscriptionId: string) => Promise<StripePlan<Plan> | null>;
+  /** Every plan on this customer, ended ones too. */
+  customerPlanIds: (customerId: string) => Promise<string[]>;
+};
 
 export type ImportedPortal<Plan = unknown> =
   | { state: "none" }
@@ -196,18 +199,66 @@ async function hasNewSitePlan(db: RenewalSql, userId: string, imported: readonly
   return native.some((row) => row.identifier === null || !imported.includes(row.identifier));
 }
 
+/** Stripe's page shows every plan, card and invoice on the customer, so another
+ * member's ended plan on it is enough to keep it closed. A plan we have no record
+ * of names nobody and doesn't count; `old-site-billing-count.ts` lists those.
+ */
+async function hasOtherMember(
+  db: RenewalSql,
+  userId: string,
+  customerId: string,
+  planIds: readonly string[],
+) {
+  const stored = memberRows.parse(
+    await db.execute("SELECT userId FROM egghead_MerchantCustomer WHERE identifier = ?", [
+      customerId,
+    ]),
+  )[0];
+  if (stored.some((row) => row.userId !== userId)) return true;
+  if (planIds.length === 0) return false;
+  const sources = sourceRows
+    .parse(
+      await db.execute(
+        `SELECT sourceId FROM GrantSubscriptionMap
+       WHERE stripeSubscriptionId IN (${marks(planIds)})`,
+        [...planIds],
+      ),
+    )[0]
+    .map((row) => row.sourceId);
+  if (sources.length === 0) return false;
+  const grants = [IMPORTED_GRANT_SOURCE, ...sources];
+  const payers = memberRows.parse(
+    await db.execute(
+      `SELECT g.userId
+     FROM egghead_Entitlement g
+     WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)})
+       AND g.organizationId IS NULL AND g.userId IS NOT NULL
+     UNION
+     SELECT m.userId
+     FROM egghead_Entitlement g
+     JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
+     WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)})
+       AND JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole') = TRUE`,
+      [...grants, ...grants],
+    ),
+  )[0];
+  return payers.some((row) => row.userId !== userId);
+}
+
 /** What the billing button does for this member. The profile and the button both
  * ask this, and so does the count of who gets one. A failed read throws; it is
  * never "none".
  */
 export async function importedPortal<Plan>(
   db: RenewalSql,
-  readPlan: ReadRunningPlan<Plan>,
+  stripe: ReadStripe<Plan>,
   userId: string,
   now = Math.floor(Date.now() / 1000),
 ): Promise<ImportedPortal<Plan>> {
   const ids = await importedPlanIds(db, userId);
-  const plans = (await mapInOrder(ids, readPlan)).filter((plan) => plan !== null);
+  const plans = (await mapInOrder(ids, (id) => stripe.runningPlan(id))).filter(
+    (plan) => plan !== null,
+  );
   const [first] = plans;
   if (!first) return { state: "none" };
   const checked = await mapInOrder(plans, async (plan): Promise<ImportedPortal<Plan> | null> => {
@@ -231,6 +282,15 @@ export async function importedPortal<Plan>(
   if (refused) return refused;
   if (plans.some((plan) => plan.customerId !== first.customerId))
     return { state: "refused", reason: "several_customers", subscriptionId: null };
+  if (
+    await hasOtherMember(
+      db,
+      userId,
+      first.customerId,
+      await stripe.customerPlanIds(first.customerId),
+    )
+  )
+    return { state: "refused", reason: "shared_customer", subscriptionId: null };
   if (await hasNewSitePlan(db, userId, ids))
     return { state: "refused", reason: "new_site_plan", subscriptionId: null };
   return { state: "open", customerId: first.customerId, plans };

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readRunningPlans } from "./old-site-billing-count";
+import { readCustomerPlanIds, readRunningPlans } from "./old-site-billing-count";
 import { privateScratchRoot } from "./private-scratch";
 
 const plan = (id: string, status: string, change: Record<string, unknown> = {}) => ({
@@ -54,6 +54,24 @@ void test("reads each running status page by page, with the customer, using GET 
     found.map((entry) => entry.id),
     ["sub_1", "sub_2"],
   );
+});
+
+void test("reads every plan on one customer, ended ones too", async () => {
+  const asked: string[] = [];
+  const found = await readCustomerPlanIds("rk_synthetic", "cus_1", async (input) => {
+    const url = new URL(typeof input === "string" ? input : "invalid:");
+    asked.push(url.search);
+    return Response.json(
+      url.searchParams.has("starting_after")
+        ? { data: [plan("sub_2", "canceled")], has_more: false }
+        : { data: [plan("sub_1", "active")], has_more: true },
+    );
+  });
+  assert.deepEqual(found, ["sub_1", "sub_2"]);
+  assert.deepEqual(asked, [
+    "?customer=cus_1&status=all&limit=100",
+    "?customer=cus_1&status=all&limit=100&starting_after=sub_1",
+  ]);
 });
 
 void test("a refused read or an unknown shape stops the count without quoting Stripe", async () => {

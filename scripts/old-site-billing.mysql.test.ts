@@ -199,14 +199,34 @@ const asStripe = (plan: RunningPlan): StripePlan => ({
   customer: plan.customer,
   plan,
 });
-function button(userId: string, plans: RunningPlan[]) {
+/** Every plan on a customer: the running ones, and `ended` by customer. */
+const plansOn = (plans: RunningPlan[], ended: Record<string, string[]> = {}) => {
+  return async (customerId: string) => [
+    ...plans.filter((plan) => plan.customer.id === customerId).map((plan) => plan.id),
+    ...(ended[customerId] ?? []),
+  ];
+};
+function button(userId: string, plans: RunningPlan[], ended?: Record<string, string[]>) {
   const running = new Map(plans.map((plan) => [plan.id, asStripe(plan)]));
-  return importedPortal(db, async (id) => running.get(id) ?? null, userId, NOW);
+  return importedPortal(
+    db,
+    {
+      runningPlan: async (id) => running.get(id) ?? null,
+      customerPlanIds: plansOn(plans, ended),
+    },
+    userId,
+    NOW,
+  );
 }
-async function count(plans: RunningPlan[], blocked: string[] | null = null) {
+async function count(
+  plans: RunningPlan[],
+  blocked: string[] | null = null,
+  ended?: Record<string, string[]>,
+) {
   const result = await countOldSiteBilling({
     db,
     plans,
+    customerPlanIds: plansOn(plans, ended),
     now: NOW,
     blocked: blocked && (async (email) => blocked.includes(email)),
   });
@@ -353,6 +373,68 @@ void test("a running plan from the new site takes the button away", async () => 
   assert.equal((await button(owner.id, [running])).state, "open");
   await db.execute("UPDATE egghead_Subscription SET status = 'active' WHERE id = ?", [stored]);
   assert.equal((await count([running])).outcomes[plan], "new_site_plan");
+});
+
+const SHARED = { state: "refused", reason: "shared_customer", subscriptionId: null };
+
+void test("another member's plan on the customer, even an ended one, takes the button away", async () => {
+  const [owner, other] = [await person(), await person()];
+  const { plan } = await account([owner]);
+  const running = stripePlan(plan);
+  const customer = running.customer.id;
+  const direct = railsId();
+  await grant({ sourceId: direct, userId: other.id, deleted: true });
+  await db.execute(
+    "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+    [`sub_${direct}`, direct],
+  );
+  const theirs = [
+    (await account([other], { closed: true })).plan,
+    (await account([other], { team: false, closed: true })).plan,
+    `sub_${direct}`,
+  ];
+  await mapInOrder(theirs, async (ended) => {
+    assert.deepEqual(await button(owner.id, [running], { [customer]: [ended] }), SHARED, ended);
+  });
+  assert.equal(
+    (await count([running], null, { [customer]: theirs })).outcomes[plan],
+    "shared_customer",
+  );
+  // Both still running: neither may see the other's.
+  const second = await account([other]);
+  const both = [running, stripePlan(second.plan, { customer })];
+  assert.deepEqual(await button(owner.id, both), SHARED);
+  assert.deepEqual(await button(other.id, both), SHARED);
+});
+
+void test("the member's own ended plans keep the button, and an unknown one is listed for Rails", async () => {
+  const owner = await person();
+  const [live, ended] = [await account([owner]), await account([owner], { closed: true })];
+  const running = stripePlan(live.plan);
+  const others = { [running.customer.id]: [ended.plan, "sub_before_the_import"] };
+  assert.equal((await button(owner.id, [running], others)).state, "open");
+  const counted = await count([running], null, others);
+  assert.equal(counted.report.button.customersWithUnknownPlans, 1);
+  assert.deepEqual(counted.ids.unknownPlans, [
+    { customerId: running.customer.id, subscriptionId: "sub_before_the_import" },
+  ]);
+});
+
+void test("a customer the new site has on record for someone else takes the button away", async () => {
+  const [owner, other] = [await person(), await person()];
+  const { plan } = await account([owner]);
+  const running = stripePlan(plan);
+  const store = (who: Person, identifier: string) =>
+    db.execute(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier) VALUES (?, ?, 'ma', ?)",
+      [`customer_${++next}`, who.id, identifier],
+    );
+  await store(other, running.customer.id);
+  assert.deepEqual(await button(owner.id, [running]), SHARED);
+  const own = await account([owner]);
+  const mine = stripePlan(own.plan);
+  await store(owner, mine.customer.id);
+  assert.equal((await button(owner.id, [mine])).state, "open");
 });
 
 void test("a plan whose owner changed at a handover isn't the old owner's to open", async () => {
@@ -525,7 +607,13 @@ void test("a failed database read ends the count instead of becoming an answer",
         : db.execute(sql, values),
   };
   await assert.rejects(
-    countOldSiteBilling({ db: broken, plans: [stripePlan(plan)], now: NOW, blocked: null }),
+    countOldSiteBilling({
+      db: broken,
+      plans: [stripePlan(plan)],
+      customerPlanIds: async () => [plan],
+      now: NOW,
+      blocked: null,
+    }),
     /gone/,
   );
 });

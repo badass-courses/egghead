@@ -29,6 +29,7 @@ import {
   importedPortal,
   type ImportedPortal,
   type ImportedRefusal,
+  type ReadStripe,
   type StripePlan,
 } from "../apps/web/src/subscriptions/imported-portal";
 import type { RenewalSql } from "../apps/web/src/subscriptions/renewal/journal";
@@ -61,16 +62,17 @@ const runningPlan = z
   })
   .passthrough();
 export type RunningPlan = z.infer<typeof runningPlan>;
-const page = z.object({ data: z.array(runningPlan), has_more: z.boolean() });
 
-/** Every running plan on the Stripe account, with its customer, by status. */
-export async function readRunningPlans(
+/** Lists subscriptions, every page. */
+function stripePlans<Plan extends { id: string }>(
   key: string,
-  request: typeof fetch = fetch,
-): Promise<RunningPlan[]> {
+  request: typeof fetch,
+  row: z.ZodType<Plan>,
+) {
+  const page = z.object({ data: z.array(row), has_more: z.boolean() });
   const send = scopedStripeFetch(replayGetFetch(request), "projection");
-  async function pages(status: string, after?: string): Promise<RunningPlan[]> {
-    const params = new URLSearchParams({ status, limit: "100", "expand[]": "data.customer" });
+  return async function pages(query: Record<string, string>, after?: string): Promise<Plan[]> {
+    const params = new URLSearchParams({ ...query, limit: "100" });
     if (after) params.set("starting_after", after);
     const response = await send(`https://api.stripe.com/v1/subscriptions?${params}`, {
       method: "GET",
@@ -86,9 +88,29 @@ export async function readRunningPlans(
     const last = parsed.data.data.at(-1);
     if (!parsed.data.has_more) return parsed.data.data;
     if (!last || last.id === after) throw new Error("stripe_pages_stuck");
-    return [...parsed.data.data, ...(await pages(status, last.id))];
-  }
-  const found = await mapInOrder(RUNNING_PLAN_STATUSES, (status) => pages(status));
+    return [...parsed.data.data, ...(await pages(query, last.id))];
+  };
+}
+
+/** Every plan on one customer, ended ones too. */
+export async function readCustomerPlanIds(
+  key: string,
+  customer: string,
+  request: typeof fetch = fetch,
+): Promise<string[]> {
+  const pages = stripePlans(key, request, runningPlan.pick({ id: true }));
+  return (await pages({ customer, status: "all" })).map((plan) => plan.id);
+}
+
+/** Every running plan on the Stripe account, with its customer, by status. */
+export async function readRunningPlans(
+  key: string,
+  request: typeof fetch = fetch,
+): Promise<RunningPlan[]> {
+  const pages = stripePlans(key, request, runningPlan);
+  const found = await mapInOrder(RUNNING_PLAN_STATUSES, (status) =>
+    pages({ status, "expand[]": "data.customer" }),
+  );
   // A plan can change status between two lists.
   return [...new Map(found.flat().map((plan) => [plan.id, plan])).values()];
 }
@@ -155,6 +177,8 @@ async function hasOwnSeat(db: RenewalSql, userId: string, subscriptionId: string
 export async function countOldSiteBilling(input: {
   db: RenewalSql;
   plans: readonly RunningPlan[];
+  /** Every plan on a customer, ended ones too. */
+  customerPlanIds: (customerId: string) => Promise<string[]>;
   now: number;
   /** Null when no key was given, so nobody was checked. */
   blocked: ((email: string) => Promise<boolean>) | null;
@@ -177,10 +201,25 @@ export async function countOldSiteBilling(input: {
   );
   const portals = new Map<string, Promise<ImportedPortal>>();
   const emails = new Map<string, string>();
+  /** Plans on a button's customer that no map row knows: whose they were is not on
+   * record here, so somebody has to ask Rails. */
+  const unknownPlans: { customerId: string; subscriptionId: string }[] = [];
+  const stripe: ReadStripe = {
+    runningPlan: async (id) => running.get(id) ?? null,
+    customerPlanIds: async (customerId) => {
+      const ids = await input.customerPlanIds(customerId);
+      unknownPlans.push(
+        ...ids
+          .filter((id) => !mapped.has(id))
+          .map((subscriptionId) => ({ customerId, subscriptionId })),
+      );
+      return ids;
+    },
+  };
   function portalFor(userId: string) {
     const known = portals.get(userId);
     if (known) return known;
-    const portal = importedPortal(db, async (id) => running.get(id) ?? null, userId, now);
+    const portal = importedPortal(db, stripe, userId, now);
     portals.set(userId, portal);
     return portal;
   }
@@ -253,6 +292,8 @@ export async function countOldSiteBilling(input: {
         membersWithSeveralPlans: new Set(
           buttons.filter((plan) => plan.severalPlans).map((plan) => plan.userId),
         ).size,
+        /** They have a plan we have no record of. Rails says whose it was. */
+        customersWithUnknownPlans: new Set(unknownPlans.map((plan) => plan.customerId)).size,
         /** They can't sign in to press it. */
         membersOnBlockList: listed ? listed.filter(Boolean).length : "not checked: no key",
         renewals: renewals(buttons, now),
@@ -272,6 +313,7 @@ export async function countOldSiteBilling(input: {
     /** For the private file: ids, no addresses. */
     ids: {
       plans: counted,
+      unknownPlans,
       /** Running plans taken for another site's. Look for an egghead product here. */
       otherSiteProducts: [
         ...new Set(others.flatMap((plan) => plan.items.data.map((item) => item.price.product))),
@@ -321,6 +363,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
     const { report, ids } = await countOldSiteBilling({
       db,
       plans,
+      customerPlanIds: (customerId) => readCustomerPlanIds(key, customerId),
       now: Math.floor(Date.now() / 1000),
       blocked: blockKey
         ? createSuppressionCheck({
