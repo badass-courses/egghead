@@ -908,7 +908,7 @@ async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
         .set({
           deletedAt: now,
           updatedAt: now,
-          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', 'rails_access_delta', '$.revokedReason', ${op.kind === "entitlement_expire" ? "expired" : "not_granted_by_rails"})`,
+          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', 'rails_access_delta', '$.revokedReason', ${op.reason ?? (op.kind === "entitlement_expire" ? "expired" : "not_granted_by_rails")})`,
         })
         .where(
           and(

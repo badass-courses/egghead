@@ -119,6 +119,10 @@ jobs:
         run: pnpm progress:import:test
       - name: Team handover Rails read (psql)
         run: pnpm subscription:rails-pg-test
+      - name: Paid-access Rails export (psql)
+        env:
+          ACCESS_EXPORT_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm access:delta:pg-test
       - name: GitHub links Rails export (psql)
         env:
           GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test

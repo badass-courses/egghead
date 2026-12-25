@@ -51,6 +51,7 @@ import { parseArgs } from "node:util";
 import {
   BACKING_SOURCE_TYPES,
   BARE_PRO_ACTIVE_SOURCE_TYPE,
+  COVERED_BY_ACCOUNT_GRANT,
   DEFAULT_BARE_PRO_ACTIVE_DAYS,
   DEFAULT_LEGACY_STALE_DAYS,
   emailUniquenessKey,
@@ -115,7 +116,7 @@ function usage(message?: string): never {
       "[--identity-pass] [--apply|--resume] [--expect-plan <sha256>] [--confirm-database <db>] " +
       "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
-      "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] " +
+      "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -278,6 +279,7 @@ async function main() {
       "only-users": { type: "string" },
       "accept-orphan-grants": { type: "string" },
       "accept-held-org-reach": { type: "string" },
+      "accept-covered-by-account-grant": { type: "string" },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -341,6 +343,7 @@ async function main() {
     acceptStaleManaged: values["accept-stale-managed"] ?? null,
     acceptOrphanGrants: values["accept-orphan-grants"] ?? null,
     acceptHeldOrgReach: values["accept-held-org-reach"] ?? null,
+    acceptCoveredByAccountGrant: values["accept-covered-by-account-grant"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -603,6 +606,11 @@ async function main() {
         `before under=${analysis.before.summary.underGrantUsers} over=${analysis.before.summary.overGrantUsers}; ` +
         `after under=${gate.underGrantUsers} over=${gate.overGrantUsers}; gate ${built.gate.pass ? "pass" : "FAIL"}; ` +
         `plan ${built.changes.planSha256}; receipt ${receiptPath}`,
+    );
+    const { coveredByAccountGrant: covered, legacyAccountReview: review } = built.backingGrants;
+    console.error(
+      `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}); ` +
+        `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at`,
     );
     process.exitCode = exitCode;
   } finally {

@@ -126,7 +126,7 @@ function source(lines: readonly FixtureLine[]) {
       ...lines,
       {
         kind: "manifest",
-        format: "egghead-rails-access-export/v3",
+        format: "egghead-rails-access-export/v4",
         exportedAt: EXPORTED_AT,
         counts,
       },

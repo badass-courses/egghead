@@ -68,6 +68,8 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - there are held managed subscriptions (`heldManagedSubscriptions`): managed-only holders without a current paid-through legacy subscription. Accept the exact managed-subscription/user pairs with `--accept-stale-managed <heldManagedSubscriptions.sha256>`. Acceptance grants nothing, creates no user and keeps existing access. Another independent source can still grant a holder; those are not managed-only holds;
    - any op takes something from a held user (`revokesOnHeldUsers.ops`; must read 0). The receipt joins revokes, expiries, seat-flag clears, an `entitlement_update` that moves a row to another user or organization or brings its expiry forward, and a `membership_update` that moves a seat, to the Rails ids they reach: through the row's `railsUserId`, its linked user, or, for an organization row, every member whose seat flag grants. An op whose row is not in the snapshot counts in `missingTargets`, which must also read 0. Either count above 0 is a bug: do not apply;
    - there are orphan grants (`orphanGrants`): grant lines for a Rails user with no user line. Their rows are revoked (below), so look first: an export that dropped user lines would read as paying users deleted. Accept with `--accept-orphan-grants <orphanGrants.sha256>`;
+   - legacy grants would be closed because an account grant pays for the same plan (`backingGrants.coveredByAccountGrant`; see [One grant per plan](#one-grant-per-plan)). **Somebody checks that list against Stripe before it is approved**: the import can't ask Stripe. Then pass `--accept-covered-by-account-grant <coveredByAccountGrant.sha256>`. They have their own line in the summary and in `changes.byClass` (`covered_by_account_grant`), and `entitlement_revoke` counts only people who lost a grant for any other reason. `--allow-large-revoke` does not approve them, and they don't count toward its alarm;
+   - a legacy grant marked that way would leave its person without a live account grant (`withoutAccountGrant`). The receipt works this out again from the simulated rows. It must be empty; anything else is a bug: do not apply;
    - non-held users keep all access only through an organization row held for a held member's seat (`heldOrganizationReach`: over-granted after the simulated apply through that row). Rule on them, then pass `--accept-held-org-reach <heldOrganizationReach.sha256>`;
    - a first run has a granted source type without a matching `--accept-first-backing`;
    - a held seat flag (`heldSeatFlags`) has no ruling. A seat flag on an organization with CourseBuilder-native grants (a Stripe team) is held because clearing it also cuts the native grant. Rule on each by membership id with `--held-seat-flag <membershipId>=clear` (revoke the seat; the member loses the native grant too) or `=keep` (leave it; that member's over-grant is accepted). A held seat keeps its flag and the role it implies; every other change Rails made to the membership still applies. A ruling for a membership that is not held fails the gate;
@@ -113,7 +115,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
-   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
+   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
    - the export is older than `--max-export-age` (default `2h`; accepts `90m`, `2h`, `1d`) or dated in the future;
    - a fresh read of CourseBuilder no longer produces the same plan;
    - the gate fails.
@@ -163,7 +165,7 @@ Lifecycle: `reviewed -> prepared (undo proof saved inside the batch transaction)
 
 See [the no-sends proof](./access-delta-no-sends.md) for each checked trigger and its source. Before live apply, the desk must confirm the target's DB triggers as well; only the disposable branch was inspected here.
 
-## Export format (`egghead-rails-access-export/v3`)
+## Export format (`egghead-rails-access-export/v4`)
 
 One JSON object per line, ordered by kind then id:
 
@@ -173,10 +175,10 @@ One JSON object per line, ordered by kind then id:
 - `subscription`: an account subscription in an enabled status, with status, quantity, period start and end (UTC ISO; Rails stores epoch seconds), and every member with `hasMemberRole` (scoped `account_member`) and `hasOwnerRole`. Role-only members have a null `railsAccountUserId`.
 - `purchase`: a viewable sellable purchase (`expires_at` null or in the future, and not `access_revoked`), with its bulk flag and coupon country restriction. `refunded` purchases are viewable in Rails, so they are exported.
 - `pro_holder`: a user holding the global `pro` role, which is what Rails checks (`Ability#lesson_permissions` calls `is_pro?`; `UserStatusVerifier` syncs it from `Subscription::ProStatusChecker`), with `lastSignInOn`: `GREATEST(current_sign_in_at, last_sign_in_at)` as a date, null if never.
-- `backing_grant`: live legacy backing for users Rails grants as pro (`pro`, `basic` or a special role). `gift` is `Gift.active` (`claimed_at` within `COALESCE(duration_months, 12)` months; a NULL `claimed_at` or 0 months is never active), with that end as `expiresAt`. `managed_subscription` is membership of a managed subscription with `is_active`, joined to `subscriptions` through `subscription_id`. It grants only if that row has `cancelled_on IS NULL` and a `currentPeriodEnd` date on or after the export's UTC date. Otherwise the export carries `heldReason` (`no_subscription`, `cancelled`, `no_period_end`, `period_end_stale`) and the delta holds it. Managed-only holders never fall back to a recent-sign-in grant. `legacy_subscription` is `Subscription.active` (`cancelled_on IS NULL` and `willCancelAfterPeriod = false`; NULL is not false), with `currentPeriodEnd` as metadata only.
+- `backing_grant`: live legacy backing for users Rails grants as pro (`pro`, `basic` or a special role). `gift` is `Gift.active` (`claimed_at` within `COALESCE(duration_months, 12)` months; a NULL `claimed_at` or 0 months is never active), with that end as `expiresAt`. `managed_subscription` is membership of a managed subscription with `is_active`, joined to `subscriptions` through `subscription_id`. It grants only if that row has `cancelled_on IS NULL` and a `currentPeriodEnd` date on or after the export's UTC date. Otherwise the export carries `heldReason` (`no_subscription`, `cancelled`, `no_period_end`, `period_end_stale`) and the delta holds it. Managed-only holders never fall back to a recent-sign-in grant. `legacy_subscription` is `Subscription.active` (`cancelled_on IS NULL` and `willCancelAfterPeriod = false`; NULL is not false), with `currentPeriodEnd` as metadata only. It also carries `accountMatch`: the Rails account with the same Stripe customer, whether that account has an account subscription in any status, and whether a Stripe subscription id stored on the old record belongs to one of them. The match runs inside the export SQL, so no Stripe id is exported, and only real `cus_` ids match.
 - `manifest`: the last line, with per-kind counts from the same snapshot, and `backedWithoutPro`: live backing per source for users Rails does not grant as pro (counted, never exported).
 
-The parser refuses a file without the manifest, with lines after it, with counts that disagree, or with duplicate users. A truncated export therefore can never read as "these people lost access". A grant line for a Rails user with no `user` line is an orphan: held, listed in `orphanGrants`, and the gate fails until accepted.
+The parser refuses an older format, a `legacy_subscription` line without `accountMatch`, a file without the manifest, with lines after it, with counts that disagree, or with duplicate users. A truncated export therefore can never read as "these people lost access". A grant line for a Rails user with no `user` line is an orphan: held, listed in `orphanGrants`, and the gate fails until accepted.
 
 ## Delta rules
 
@@ -196,6 +198,36 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 - purchases: `egghead_membership_access` for `Resource::Membership`, otherwise `egghead_playlist_access`, with the purchase's expiry (anything past MySQL's 2038 limit means no expiry). Bulk playlist pools and purchases without a sellable grant nothing;
 - backed `pro`: one `egghead_all_access_subscription` row per live backing of a user Rails grants as pro, with source type `rails_gift` (expires with the gift; an end past 2038 means no expiry), `rails_managed_subscription` or `rails_legacy_subscription` (no expiry; the period end is metadata, and `legacySubscriptionsPastPeriodEnd` counts granted ones already past it). A legacy subscription past `--legacy-stale-days` is held instead. When the backing lapses or the user loses `pro`, the row expires or is revoked like any owned row. The runtime enforces every source's `expiresAt`, including gifts and account subscriptions;
 - bare `pro` (including a holder whose only backing is a stale legacy subscription) signed in within `--bare-pro-active-days`: one `egghead_all_access_subscription` row with source type `rails_bare_pro_active`, keyed on the Rails user id, no expiry, lenient law, with any stale subscription ids in `staleLegacySubscriptionIds`. The sign-in date stays in the plan and receipt, not the row: it would churn an update every run. The window decides only the first grant: a later run keeps the row while Rails keeps the user's `pro` role, and revokes it when the role goes.
+
+### One grant per plan
+
+Rails can hold one plan twice: an old legacy subscription and an account subscription. The account grant ends with the paid period. The legacy grant has no end date, so on its own it would keep Pro open after the member cancels. A legacy grant is **covered**, and not given, when all of these hold:
+
+- the old record and an account in Rails have the same Stripe customer;
+- that customer has exactly one running account subscription (`trialing`, `active`, `past_due` or `unpaid`);
+- the person has a member seat on it, and it gives access right now;
+- if the old record stores a Stripe subscription id (almost none do), it is that subscription's;
+- if the legacy row is live, the account grant lasts more than a day past the export.
+
+The row is then closed as an `entitlement_revoke` with the reason `covered_by_account_grant`, also stored as `revokedReason`. The person keeps Pro through the account grant and loses it when that ends. Rollback puts the row back exactly.
+
+Anything else stays, and `backingGrants.legacyAccountReview` lists the ones beside an account plan, with a reason:
+
+| Reason                   | Meaning                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| `no_stripe_customer`     | Either side has no Stripe customer.                                            |
+| `different_customer`     | A seat on somebody else's plan, for example a team, beside their own old plan. |
+| `different_subscription` | The old record stores another Stripe subscription id.                          |
+| `several_running_plans`  | Two or more running account subscriptions on that customer.                    |
+| `account_plan_ended`     | The customer's account subscription is no longer running.                      |
+| `account_plan_not_paid`  | It is running, but gives no access now.                                        |
+| `no_seat`                | The person has no member seat on it.                                           |
+| `handed_over`            | CourseBuilder owns that team.                                                  |
+| `ends_within_a_day`      | The account grant ends too soon to rely on.                                    |
+
+`ends_within_a_day` means a member renewing that afternoon can't lose access. A second run some days later is normal: it closes those rows once the plan has renewed.
+
+**A closed row is not given back** while its customer has an account subscription in Rails, even an ended one (`row: "not_restored"`). Otherwise a plan that Stripe gives up on would bring the grant with no end date back on the next import. That person isn't treated as bare `pro` either. A plan of its own, with no such account subscription, is restored as before.
 
 Change classes, applied in this order so a crash never removes access before granting it:
 
@@ -251,6 +283,8 @@ Apply and resume receipts add the cursor, the batch size, per-batch wall times a
 ```sh
 pnpm access:delta:test          # pure suite; the MySQL suite skips
 ACCESS_DELTA_MYSQL_URL=mysql://…@127.0.0.1:PORT/<name>_test pnpm access:delta:test
+# The export SQL through real psql, on a throwaway Postgres:
+ACCESS_EXPORT_TEST_PG_URL=postgresql://…@127.0.0.1:PORT/<name>_test pnpm access:delta:pg-test
 ```
 
 The MySQL suite drops and recreates four `egghead_` tables in a disposable loopback database whose name ends in `_test`. `scripts/access-delta-fixture-proof.ts` also runs it against the exact in-process leased fixture user, bound by `ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256`, after the round trip on the fixture's existing live-schema tables. No live/beta credential is accepted by that runner. It reads with a page size of 3 and a chunk size of 2, so keyset paging and chunked lookups really run. It also drives the CLI as a child process. `pnpm check` runs only the pure suite; the MySQL suite needs a fixture database, so CI does not run it.
@@ -282,6 +316,7 @@ The pure suite covers:
 - `basic` holders and membership purchasers off the bare list;
 - quarantine rows untouched for bare, backed and stale holders;
 - an orphan Rails user revoked (rows and seat) and counted;
+- one grant per plan (`scripts/access-delta-one-grant.test.ts`): each rule above, a second run, a renewal, past due and then given up, and the two approvals kept apart;
 - held means nothing revoked: a dormant bare holder keeps a June seat, its row and the organization row; a held member's seat-flag clear is held; a held stale-only holder's rows are kept with no user create; a held user's unlabelled row is found through the linked user; and the receipt join catches a plan that revokes them;
 - `rails_bare_pro_active` metadata without a sign-in date, and through MySQL: applied, re-read, a fresh plan of 0 ops, and the runtime granting it;
 - round 8: orphans gated by sha, held-organization reach counted and gated by sha, an id both held and orphaned refused, the join failing on a missing target and catching moves and earlier expiries, a held seat flag keeping its flag while other changes apply, an empty database user refused, and `--resume` refusing another database user;
@@ -316,6 +351,7 @@ The MySQL suite covers:
 - a dry run leaving all four tables' `CHECKSUM TABLE` unchanged;
 - the identity pass then the full pass through SQL;
 - the runtime denying an expired `rails_gift` row and granting a live one;
+- a covered legacy grant closed through the CLI on its own approval, access ending with the account grant, and a rollback that restores every column;
 - a quarantine row byte-identical through a backed apply and a bare apply;
 - the CLI refusing an apply whose gate inputs differ from the dry run's (an added flag, a missing acceptance), binding `--previous-receipt` by sha, writing a default `--out` under `$XDG_STATE_HOME` with mode 0700, refusing writes without `--out`, and rejecting malformed `--held-seat-flag` and `--accept-first-backing`;
 - the CLI refusing an `--out` inside the repo, tightening an existing folder to 0700, refusing `--resume` without the sha, on an export that aged, and on a drifted database, a refused apply recovered through a new `--out`, and the identity pass end to end.

@@ -71,6 +71,11 @@ due within seven days while the writer is off. This deliberately includes
 already-lapsed rows, not just future expiries. It is a cutover warning, not
 permission for this CLI to take ownership back.
 
+The import closes a legacy subscription's open-ended grant when an account
+grant pays for the same plan ("One grant per plan" in `scripts/access-delta.md`).
+The bridge uses the same rule and never writes such a grant, whether its row is
+closed or was never made. One that is still live is left for the import.
+
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
 invoice is open with no next payment attempt. It supplies verified Rails/Stripe
@@ -92,7 +97,7 @@ would-shorten and receipt filenames for each command, including a retry.
 
 Required inputs:
 
-- A complete v3 JSONL export from `scripts/sql/rails-access-export.sql`, with its
+- A complete v4 JSONL export from `scripts/sql/rails-access-export.sql`, with its
   final manifest and matching row counts. Embedded `exportedAt` must be no more
   than `--max-age-seconds` old, default 7200. Future or invalid clocks refuse.
 - A pending-deletion JSON envelope:

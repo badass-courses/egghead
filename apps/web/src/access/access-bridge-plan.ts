@@ -5,6 +5,7 @@ import {
   DELTA_OWNED_SOURCE_TYPES,
   partitionBackingGrants,
   railsProEligible,
+  splitLegacyByAccountGrant,
   subscriptionPaidThrough,
   membershipGrants,
   type IdentityOutcome,
@@ -187,8 +188,26 @@ function bridgeProjection(
   rails: RailsAccessExport,
   identities: ReadonlyMap<string, IdentityOutcome>,
   now: number,
+  existing: ReadonlyMap<string, readonly BridgeGrant[]>,
 ) {
-  const backing = partitionBackingGrants(rails.backingGrants, railsProEligible(rails), now);
+  // The import closes a legacy grant when an account grant pays for the same
+  // plan. Never write it back; one that is still live is the import's to close.
+  const legacy = splitLegacyByAccountGrant(rails, now, {
+    rowState: (entitlementId) => {
+      const rows = existing.get(entitlementId) ?? [];
+      if (rows.length === 0) return "none";
+      return rows.some((row) => row.deletedAt === null) ? "live" : "closed";
+    },
+    handedOver: [],
+  });
+  const stillLive = legacy.covered.filter(({ entry }) =>
+    (existing.get(entry.entitlementId) ?? []).some((row) => row.deletedAt === null),
+  );
+  const backing = partitionBackingGrants(
+    [...legacy.rest, ...stillLive.map(({ grant }) => grant)],
+    railsProEligible(rails),
+    now,
+  );
   return buildExpectedProjection(
     { ...rails, backingGrants: backing.live },
     identities,
@@ -331,7 +350,8 @@ export async function analyzeBridge(
     counts[reason]++;
     held.push({ userId: null, railsUserId: source.railsUserId, email: source.email, reason });
   }
-  const projection = bridgeProjection(rails, outcomes, inputs.now);
+  const existing = indexBridgeRows(snapshot.entitlements, (row) => row.id);
+  const projection = bridgeProjection(rails, outcomes, inputs.now, existing);
   const exhaustedSources = new Set(
     inputs.exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId),
   );
@@ -352,7 +372,6 @@ export async function analyzeBridge(
   const exhaustedOutsideScope = [...exhaustedSources].filter(
     (source) => !candidateSources.has(source),
   ).length;
-  const existing = indexBridgeRows(snapshot.entitlements, (row) => row.id);
   const desired = [...projection.entitlements.values()]
     .filter((row) => row.userId !== null)
     .map((row) => directGrant(row, existing));

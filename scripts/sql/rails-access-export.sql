@@ -1,4 +1,4 @@
--- Rails paid-access export for scripts/access-delta.ts (format egghead-rails-access-export/v3).
+-- Rails paid-access export for scripts/access-delta.ts (format egghead-rails-access-export/v4).
 --
 -- Read-only. Run against the Rails Postgres database (a read replica is fine):
 --
@@ -57,6 +57,11 @@
 --                             "willCancelAfterPeriod" = false (Subscription.active,
 --                             app/models/subscription.rb). currentPeriodEnd is
 --                             exported as metadata only (separate legacy backing law).
+--                             accountMatch says which Rails account has the same
+--                             Stripe customer. The match runs here, so no Stripe
+--                             id is exported. subscriptions.stripe_id is the
+--                             customer; stripe_subscription_id is almost always
+--                             empty. Only real cus_ ids match.
 --
 -- It never selects passwords, tokens, IP addresses, Stripe ids or billing info.
 
@@ -209,6 +214,25 @@ pro_eligible AS (
 backing AS (
   SELECT * FROM all_backing WHERE user_id IN (SELECT user_id FROM pro_eligible)
 ),
+legacy_account_match AS (
+  SELECT ls.id,
+         a.id AS account_id,
+         COALESCE(ls.stripe_id ~ '^cus_[A-Za-z0-9]+$', FALSE) AS stripe_customer_id_present,
+         EXISTS (SELECT 1 FROM account_subscriptions s WHERE s.account_id = a.id)
+           AS account_subscription_on_record,
+         NULLIF(BTRIM(ls.stripe_subscription_id), '') IS NOT NULL
+           AS stripe_subscription_id_present,
+         (SELECT s.id FROM account_subscriptions s
+           WHERE s.account_id = a.id
+             AND s.stripe_subscription_id = NULLIF(BTRIM(ls.stripe_subscription_id), ''))
+           AS account_subscription_id
+  FROM subscriptions ls
+  -- accounts.stripe_customer_id is unique, so one legacy subscription matches one account.
+  LEFT JOIN accounts a
+    ON a.stripe_customer_id = ls.stripe_id
+   AND ls.stripe_id ~ '^cus_[A-Za-z0-9]+$'
+  WHERE ls.id IN (SELECT source_id FROM backing WHERE source = 'legacy_subscription')
+),
 referenced_users AS (
   SELECT user_id FROM special_roles
   UNION SELECT user_id FROM basic_roles
@@ -318,14 +342,22 @@ backing_lines AS (
     'createdAt', b.created_at,
     'expiresAt', b.expires_at,
     'currentPeriodEnd', b.current_period_end,
-    'heldReason', b.held_reason
+    'heldReason', b.held_reason,
+    'accountMatch', CASE WHEN b.source = 'legacy_subscription' THEN json_build_object(
+      'stripeCustomerIdPresent', m.stripe_customer_id_present,
+      'railsAccountId', m.account_id::text,
+      'accountSubscriptionOnRecord', m.account_subscription_on_record,
+      'stripeSubscriptionIdPresent', m.stripe_subscription_id_present,
+      'railsAccountSubscriptionId', m.account_subscription_id::text
+    ) END
   )::text AS line
   FROM backing b
+  LEFT JOIN legacy_account_match m ON b.source = 'legacy_subscription' AND m.id = b.source_id
 ),
 manifest_line AS (
   SELECT 9 AS ord, 0::bigint AS sort_id, json_build_object(
     'kind', 'manifest',
-    'format', 'egghead-rails-access-export/v3',
+    'format', 'egghead-rails-access-export/v4',
     'exportedAt', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'counts', json_build_object(
       'user', (SELECT COUNT(*) FROM user_lines),

@@ -14,6 +14,8 @@ import {
   ACCESS_DELTA_LAW,
   computeDeltaPlan,
   BACKING_SOURCE_TYPES,
+  COVER_MARGIN_MS,
+  COVERED_BY_ACCOUNT_GRANT,
   DEFAULT_BARE_PRO_ACTIVE_DAYS,
   DEFAULT_LEGACY_STALE_DAYS,
   DELTA_OP_KINDS,
@@ -23,6 +25,7 @@ import {
   identityConflicts,
   resolveIdentities,
   simulateApply,
+  SUBSCRIPTION_SOURCE_TYPE,
   BARE_PRO_ACTIVE_SOURCE_TYPE,
   type BackingSourceType,
   type CbEntitlement,
@@ -150,8 +153,14 @@ export interface DeltaAnalysis {
   readonly after: ShadowResult;
   /** Ops a second pass would still want after simulating this plan. Must be 0. */
   readonly remainingAfterSimulation: number;
+  /**
+   * Covered removals whose person would not have a live account grant lasting
+   * past the margin after this plan. Read from the simulated rows, apart from
+   * the rule that chose them. Must be empty.
+   */
+  readonly coveredWithoutAccountGrant: readonly string[];
   readonly largeRevoke: {
-    /** Every op that removes or moves access. */
+    /** Every op that removes or moves access, except covered legacy grants. */
     readonly revokes: number;
     readonly entitlementRevokes: number;
     readonly membershipRevokes: number;
@@ -609,6 +618,38 @@ export function backingGrowth(
   });
 }
 
+/** Entitlement ids of covered removals that leave no live account grant for the same user. */
+export function coveredWithoutAccountGrant(
+  ops: readonly DeltaOp[],
+  after: CbSnapshot,
+  nowMs: number,
+): string[] {
+  const covered = new Set(
+    ops.flatMap((op) =>
+      op.kind === "entitlement_revoke" && op.reason === COVERED_BY_ACCOUNT_GRANT
+        ? [op.entitlementId]
+        : [],
+    ),
+  );
+  if (covered.size === 0) return [];
+  const paid = new Set(
+    after.entitlements
+      .filter(
+        (row) =>
+          row.deletedAt === null &&
+          row.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
+          row.expiresAt !== null &&
+          Date.parse(row.expiresAt) > nowMs + COVER_MARGIN_MS,
+      )
+      .map((row) => row.userId),
+  );
+  const userById = new Map(after.entitlements.map((row) => [row.id, row.userId]));
+  return [...covered].filter((id) => {
+    const userId = userById.get(id) ?? null;
+    return userId === null || !paid.has(userId);
+  });
+}
+
 function hasReason(op: DeltaOp, reasons: readonly string[]) {
   return "reasons" in op && op.reasons.some((reason) => reasons.includes(reason));
 }
@@ -670,7 +711,7 @@ export function analyze(
       .filter((row) => row.sourceType === "rails_account_subscription")
       .map((row) => row.id),
   );
-  const entitlementRevokes = count((op) => op.kind === "entitlement_revoke");
+  const entitlementRevokes = count((op) => op.kind === "entitlement_revoke" && !op.reason);
   const membershipRevokes = count((op) => op.kind === "membership_revoke");
   const entitlementMoves = count(
     (op) =>
@@ -704,6 +745,7 @@ export function analyze(
     before,
     after,
     remainingAfterSimulation,
+    coveredWithoutAccountGrant: coveredWithoutAccountGrant(plan.ops, simulated, nowMs),
     largeRevoke: {
       revokes,
       entitlementRevokes,
@@ -885,7 +927,11 @@ function sampleOp(op: DeltaOp): Record<string, unknown> {
         reasons: op.reasons,
       };
     default:
-      return { kind: op.kind, entitlementId: op.entitlementId };
+      return {
+        kind: op.kind,
+        entitlementId: op.entitlementId,
+        ...(op.reason === undefined ? {} : { reason: op.reason }),
+      };
   }
 }
 
@@ -1026,6 +1072,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptStaleManaged: null,
       acceptOrphanGrants: null,
       acceptHeldOrgReach: null,
+      acceptCoveredByAccountGrant: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1101,7 +1148,36 @@ export function buildReceipt(
   const { plan, before, after } = analysis;
   const byClass: Record<string, number> = {};
   for (const kind of DELTA_OP_KINDS) byClass[kind] = 0;
-  for (const op of plan.ops) byClass[op.kind] = (byClass[op.kind] ?? 0) + 1;
+  // Covered legacy grants on a line of their own: those people keep Pro.
+  byClass[COVERED_BY_ACCOUNT_GRANT] = 0;
+  const removed = new Set<string>();
+  for (const op of plan.ops) {
+    const name = op.kind === "entitlement_revoke" && op.reason ? op.reason : op.kind;
+    byClass[name] = (byClass[name] ?? 0) + 1;
+    if (name === COVERED_BY_ACCOUNT_GRANT && op.kind === "entitlement_revoke") {
+      removed.add(op.entitlementId);
+    }
+  }
+  const coveredGrants = plan.coveredByAccountGrant
+    .filter((entry) => removed.has(entry.entitlementId))
+    .toSorted((a, b) => byRailsId(a.railsSourceId, b.railsSourceId));
+  const covered = {
+    ...heldList(
+      coveredGrants.map(
+        (entry) =>
+          `${entry.railsSourceId}:${entry.railsUserId}:${entry.railsAccountSubscriptionId}`,
+      ),
+    ),
+    grants: coveredGrants,
+    acceptedSha256: context.gateInputs.acceptCoveredByAccountGrant,
+    withoutAccountGrant: analysis.coveredWithoutAccountGrant,
+  };
+  const accountReview = {
+    count: plan.legacyAccountReview.length,
+    byReason: countBy(plan.legacyAccountReview, (entry) => entry.reason),
+    byRow: countBy(plan.legacyAccountReview, (entry) => entry.row),
+    subscriptions: plan.legacyAccountReview,
+  };
   const reasons = countBy(
     plan.ops.flatMap((op) =>
       "reasons" in op ? op.reasons.map((reason) => `${op.kind}:${reason}`) : [],
@@ -1263,6 +1339,19 @@ export function buildReceipt(
           "ids in heldLegacySubscriptions); rule on them, then pass --accept-stale-legacy with heldLegacySubscriptions.sha256",
       );
     }
+    if (covered.withoutAccountGrant.length > 0) {
+      failures.push(
+        `${covered.withoutAccountGrant.length} legacy grants marked ${COVERED_BY_ACCOUNT_GRANT} leave no live account grant ` +
+          "(backingGrants.coveredByAccountGrant.withoutAccountGrant). This is a bug: do not apply",
+      );
+    }
+    if (covered.count > 0 && covered.sha256 !== covered.acceptedSha256) {
+      failures.push(
+        `${covered.count} legacy grants would be closed because the same person's account grant pays for the same plan ` +
+          "(backingGrants.coveredByAccountGrant); check that list against Stripe, " +
+          "then pass --accept-covered-by-account-grant with its sha256",
+      );
+    }
     for (const [sourceType, current] of Object.entries(backing.bySourceType)) {
       const acceptedCount = gate.acceptFirstBacking[sourceType];
       if (acceptedCount !== undefined && acceptedCount !== current) {
@@ -1336,7 +1425,13 @@ export function buildReceipt(
     identityConflicts: conflicts,
     gateInputs: gate,
     proCrossCheck: { ...pro, acceptedBareProSha256: gate.acceptBarePro },
-    backingGrants: { ...backing, growth, previous: context.previousBackingCounts },
+    backingGrants: {
+      ...backing,
+      growth,
+      previous: context.previousBackingCounts,
+      coveredByAccountGrant: covered,
+      legacyAccountReview: accountReview,
+    },
     subscriptionBoundaryLoss: analysis.subscriptionBoundaryLoss,
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,

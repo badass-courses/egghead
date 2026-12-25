@@ -27,7 +27,7 @@ import {
   bridgeTarget,
   type BridgeDb,
 } from "../apps/web/src/access/access-bridge-mysql";
-import { ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
+import { backingGrant, ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
 import { privateBridgePath, writeBridgePrivate } from "./access-bridge";
 import { privateScratchRoot } from "./private-scratch";
 
@@ -68,7 +68,7 @@ export async function bridgeFixture(now = BRIDGE_NOW) {
     },
     {
       kind: "manifest",
-      format: "egghead-rails-access-export/v3",
+      format: "egghead-rails-access-export/v4",
       exportedAt: capturedAt,
       counts: {
         user: 5,
@@ -856,4 +856,81 @@ await test("writer map identifiers are exact canonical decimal strings, never tr
   await assert.rejects(readMapped("09001"));
   await assert.rejects(readMapped("9001 "));
   await assert.rejects(readMapped("SUB_9001"));
+});
+
+/** Person 105's old subscription, on the same Stripe customer as their account's plan. */
+function withOldPlan(f: Awaited<ReturnType<typeof bridgeFixture>>, running = true) {
+  const old = backingGrant(
+    "legacy_subscription",
+    "7801",
+    "105",
+    { currentPeriodEnd: "2026-12-10" },
+    { railsAccountId: "7001", accountSubscriptionOnRecord: true },
+  );
+  const { kind: _kind, ...manifest } = f.rails.manifest;
+  const lines = [
+    ...f.rails.users,
+    ...f.rails.basicGrants,
+    ...(running ? f.rails.subscriptions : []),
+    { kind: "pro_holder", railsUserId: "105" },
+    old,
+    {
+      kind: "manifest",
+      ...manifest,
+      counts: {
+        ...manifest.counts,
+        subscription: running ? 1 : 0,
+        pro_holder: 1,
+        backing_grant: 1,
+      },
+    },
+  ];
+  return {
+    ...f,
+    rails: parseRailsAccessExport(lines.map((line) => JSON.stringify(line)).join("\n")),
+  };
+}
+const oldGrant = (deletedAt: string | null): BridgeSnapshot["entitlements"][number] => ({
+  id: ids.backingEntitlement("rails_legacy_subscription", "7801", "105"),
+  entitlementType: "egghead_all_access_subscription",
+  userId: ids.user("105"),
+  organizationId: null,
+  organizationMembershipId: null,
+  sourceType: "rails_legacy_subscription",
+  sourceId: "7801:105",
+  metadata: { railsUserId: "105" },
+  expiresAt: null,
+  deletedAt,
+});
+
+/** The bridge's plan and alarm writes no old grant and stays quiet. */
+async function assertNotWritten(running: boolean, row: ReturnType<typeof oldGrant> | null) {
+  const f = withOldPlan(await bridgeFixture(), running);
+  if (row) f.snapshot.entitlements.push(row);
+  const plan = await buildBridgePlan(f);
+  assert.equal(
+    plan.ops.some((op) => op.after.sourceType === "rails_legacy_subscription"),
+    false,
+  );
+  assert.equal(plan.counts.ambiguous, 0);
+  await runApply(plan, f);
+  assert.equal((await bridgeMismatch(f)).alarm, false);
+}
+
+await test("the bridge never writes an old grant the account grant covers, new or closed", async () => {
+  const closed = oldGrant("2026-11-01T00:00:00.000Z");
+  await assertNotWritten(true, null);
+  await assertNotWritten(true, closed);
+  // The account plan has ended since: the closed grant still stays closed.
+  await assertNotWritten(false, closed);
+});
+
+await test("the bridge leaves a covered grant that is still live for the import to close", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.entitlements.push(oldGrant(null));
+  const plan = await buildBridgePlan(f);
+  assert.equal(plan.counts.unchanged, 1);
+  assert.equal(plan.counts["would-shorten-or-end"], 0);
+  await runApply(plan, f);
+  assert.equal((await bridgeMismatch(f)).alarm, false);
 });

@@ -16,7 +16,7 @@ import { z } from "zod";
 import { accessGranted, strictPaidThroughRule } from "../subscriptions/ownership/access-rule";
 import type { HandedOverTeam } from "./handed-over";
 
-export const RAILS_ACCESS_EXPORT_FORMAT = "egghead-rails-access-export/v3";
+export const RAILS_ACCESS_EXPORT_FORMAT = "egghead-rails-access-export/v4";
 export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
 
 export const SUBSCRIPTION_SOURCE_TYPE = "rails_account_subscription";
@@ -163,6 +163,23 @@ const proHolderLine = z.object({
 });
 
 /**
+ * A legacy subscription's place in Rails accounts, matched on the Stripe
+ * customer inside the export SQL, so no Stripe id ever leaves Rails.
+ */
+const legacyAccountMatch = z.object({
+  /** The legacy record stores a real Stripe customer. */
+  stripeCustomerIdPresent: z.boolean(),
+  /** The Rails account with the same Stripe customer. */
+  railsAccountId: nullableText,
+  /** That account has an account subscription in Rails, whatever its status. */
+  accountSubscriptionOnRecord: z.boolean(),
+  /** The legacy record stores a Stripe subscription id (almost none do). */
+  stripeSubscriptionIdPresent: z.boolean(),
+  /** That account's subscription with the same Stripe subscription id, whatever its status. */
+  railsAccountSubscriptionId: nullableText,
+});
+
+/**
  * Live legacy backing for `pro`: an active gift (`Gift.active`), membership of
  * an active managed subscription, or an active legacy subscription
  * (`Subscription.active`). Each grants all access while it is live.
@@ -180,6 +197,8 @@ const backingGrantLine = z.object({
     .enum(["no_subscription", "cancelled", "no_period_end", "period_end_stale"])
     .nullable()
     .optional(),
+  /** Legacy subscriptions only. Absent in v3 evidence; the v4 parser requires it. */
+  accountMatch: legacyAccountMatch.nullable().optional(),
 });
 
 const manifestCounts = z.object({
@@ -315,6 +334,9 @@ export function parseRailsAccessExport(text: string): RailsAccessExport {
         proHolders.push(line);
         break;
       case "backing_grant":
+        if (line.source === "legacy_subscription" && !line.accountMatch) {
+          throw new RailsExportError(`line ${index + 1}: legacy_subscription without accountMatch`);
+        }
         backingGrants.push(line);
         break;
       case "manifest":
@@ -588,7 +610,11 @@ export type DeltaOp =
       readonly kind: "entitlement_revoke" | "entitlement_expire";
       readonly key: string;
       readonly entitlementId: string;
+      /** Set when the person's account grant already pays for the same plan. */
+      readonly reason?: typeof COVERED_BY_ACCOUNT_GRANT | undefined;
     };
+
+export const COVERED_BY_ACCOUNT_GRANT = "covered_by_account_grant";
 
 export type DeltaOpKind = DeltaOp["kind"];
 
@@ -895,8 +921,179 @@ function basicEntitlement(grant: RailsBasicGrant, userId: string): ExpectedEntit
   };
 }
 
-function backingKey(grant: RailsBackingGrant) {
+function backingKey(grant: Pick<RailsBackingGrant, "source" | "railsSourceId" | "railsUserId">) {
   return `${BACKING_SOURCE_TYPES[grant.source]}:${grant.railsSourceId}:${grant.railsUserId}`;
+}
+
+/** An account grant ending this soon after the export does not replace a live legacy grant. */
+export const COVER_MARGIN_MS = 86_400_000;
+
+/** Why a legacy subscription is not covered by the account grant beside it. */
+export type LegacyAccountReviewReason =
+  | "no_stripe_customer"
+  | "different_customer"
+  | "different_subscription"
+  | "account_plan_ended"
+  | "several_running_plans"
+  | "handed_over"
+  | "no_seat"
+  | "account_plan_not_paid"
+  | "ends_within_a_day";
+
+/** A legacy subscription the plan leaves alone, or does not give back, for a person to look at. */
+export interface LegacyAccountReview {
+  readonly railsSourceId: string;
+  readonly railsUserId: string;
+  readonly reason: LegacyAccountReviewReason;
+  readonly row: "kept" | "granted" | "not_restored";
+}
+
+/** A legacy subscription whose plan the person's account grant already pays for. */
+export interface CoveredLegacyGrant {
+  readonly entitlementId: string;
+  readonly railsSourceId: string;
+  readonly railsUserId: string;
+  readonly railsAccountSubscriptionId: string;
+  readonly accountGrantEndsAt: string;
+}
+
+/** CourseBuilder's side of the account-grant match. */
+export interface LegacyCoverContext {
+  readonly rowState: (entitlementId: string) => "live" | "closed" | "none";
+  /** Teams CourseBuilder owns: the import does not write their account grants. */
+  readonly handedOver: CbSnapshot["handedOver"];
+}
+
+/**
+ * One access grant per plan. Rails can hold the same plan twice: an old legacy
+ * subscription and an account subscription on the same Stripe customer. The
+ * legacy grant has no end date, so it would keep Pro open after a cancel.
+ *
+ * It is covered, and not granted, only when that customer has exactly one
+ * running account subscription, the person holds a seat on it, and that seat
+ * gives access now. A live legacy row also needs the account grant to last
+ * more than `COVER_MARGIN_MS`, so nobody loses access on the day it goes.
+ *
+ * Everything else is left alone, with one exception: a legacy row that is
+ * already closed is not restored while its customer has an account
+ * subscription in Rails, even an ended one. Otherwise a plan that ends later
+ * would bring the grant with no end date back.
+ */
+export function splitLegacyByAccountGrant(
+  railsExport: Pick<
+    RailsAccessExport,
+    | "backingGrants"
+    | "proHolders"
+    | "roleGrants"
+    | "basicGrants"
+    | "subscriptions"
+    | "orphanRailsUserIds"
+  >,
+  nowMs: number,
+  context: LegacyCoverContext,
+) {
+  const proEligible = railsProEligible(railsExport);
+  const orphans = new Set(railsExport.orphanRailsUserIds);
+  const adoptedOrganizations = new Set(context.handedOver.map((team) => team.organizationId));
+  const adoptedSources = new Set(context.handedOver.map((team) => team.sourceId));
+  const running = new Map<string, RailsSubscription[]>();
+  /** Seats by Rails user: whether any of their accounts stores a Stripe customer. */
+  const seatHasCustomer = new Map<string, boolean>();
+  for (const sub of railsExport.subscriptions) {
+    if (sub.railsAccountId !== null) {
+      running.set(sub.railsAccountId, [...(running.get(sub.railsAccountId) ?? []), sub]);
+    }
+    for (const member of sub.members) {
+      if (!member.hasMemberRole) continue;
+      const before = seatHasCustomer.get(member.railsUserId) ?? false;
+      seatHasCustomer.set(member.railsUserId, before || sub.stripeCustomerIdPresent);
+    }
+  }
+  const rest: RailsBackingGrant[] = [];
+  const covered: { readonly entry: CoveredLegacyGrant; readonly grant: RailsBackingGrant }[] = [];
+  const review: LegacyAccountReview[] = [];
+  for (const grant of railsExport.backingGrants) {
+    const match = grant.accountMatch;
+    if (
+      grant.source !== "legacy_subscription" ||
+      !match ||
+      !proEligible.has(grant.railsUserId) ||
+      orphans.has(grant.railsUserId)
+    ) {
+      rest.push(grant);
+      continue;
+    }
+    const entitlementId = projectionIds.entitlement(backingKey(grant));
+    const row = context.rowState(entitlementId);
+    const list = (reason: LegacyAccountReviewReason, outcome: LegacyAccountReview["row"]) =>
+      review.push({
+        railsSourceId: grant.railsSourceId,
+        railsUserId: grant.railsUserId,
+        reason,
+        row: outcome,
+      });
+    const present = row === "live" ? "kept" : "granted";
+    const ownPlan = match.stripeSubscriptionIdPresent && match.railsAccountSubscriptionId === null;
+    if (match.railsAccountId === null || !match.accountSubscriptionOnRecord || ownPlan) {
+      // A plan of its own. Worth a look only beside a seat on another plan.
+      const seatCustomer = seatHasCustomer.get(grant.railsUserId);
+      if (seatCustomer !== undefined) {
+        list(
+          ownPlan
+            ? "different_subscription"
+            : match.stripeCustomerIdPresent && seatCustomer
+              ? "different_customer"
+              : "no_stripe_customer",
+          present,
+        );
+      }
+      rest.push(grant);
+      continue;
+    }
+    const plans = running.get(match.railsAccountId) ?? [];
+    const plan = plans.length === 1 ? plans[0] : undefined;
+    const endsAt = plan === undefined ? null : railsTimestampToIso(plan.currentPeriodEnd);
+    const reason = ((): LegacyAccountReviewReason | null => {
+      if (plan === undefined) {
+        return plans.length === 0 ? "account_plan_ended" : "several_running_plans";
+      }
+      if (
+        match.stripeSubscriptionIdPresent &&
+        match.railsAccountSubscriptionId !== plan.railsAccountSubscriptionId
+      ) {
+        return "different_subscription";
+      }
+      if (
+        adoptedSources.has(plan.railsAccountSubscriptionId) ||
+        adoptedOrganizations.has(projectionIds.organization(plan.railsAccountId ?? ""))
+      ) {
+        return "handed_over";
+      }
+      const seated = plan.members.some(
+        (member) => member.hasMemberRole && member.railsUserId === grant.railsUserId,
+      );
+      if (!seated) return "no_seat";
+      if (!subscriptionPaidThrough(plan, nowMs)) return "account_plan_not_paid";
+      const lastsPastMargin = endsAt !== null && Date.parse(endsAt) > nowMs + COVER_MARGIN_MS;
+      return row === "live" && !lastsPastMargin ? "ends_within_a_day" : null;
+    })();
+    if (reason === null && plan !== undefined && endsAt !== null) {
+      covered.push({
+        grant,
+        entry: {
+          entitlementId,
+          railsSourceId: grant.railsSourceId,
+          railsUserId: grant.railsUserId,
+          railsAccountSubscriptionId: plan.railsAccountSubscriptionId,
+          accountGrantEndsAt: endsAt,
+        },
+      });
+      continue;
+    }
+    if (reason !== null) list(reason, row === "closed" ? "not_restored" : present);
+    if (row !== "closed") rest.push(grant);
+  }
+  return { rest, covered, review };
 }
 
 /** Days past its period end after which a legacy subscription is held, not granted. */
@@ -1539,6 +1736,10 @@ export interface DeltaPlan {
   /** Legacy subscriptions held as stale: granted nothing, existing rows kept. */
   readonly heldLegacySubscriptions: readonly HeldLegacySubscription[];
   readonly heldManagedSubscriptions: readonly HeldLegacySubscription[];
+  /** Legacy rows this plan closes because an account grant pays for the same plan. */
+  readonly coveredByAccountGrant: readonly CoveredLegacyGrant[];
+  /** Legacy subscriptions beside an account plan that stay, or are not given back. */
+  readonly legacyAccountReview: readonly LegacyAccountReview[];
   /** Every pro-eligible stale legacy subscription, before the one-list rule (for reconciliation). */
   readonly staleLegacyAll: readonly HeldLegacySubscription[];
   /** Existing rows kept for a held stale legacy subscription. */
@@ -1594,9 +1795,11 @@ export function deltaScope(
    * stays (dormancy after the flip is the new app's business).
    */
   existingBareProActive: ReadonlySet<string> = new Set(),
+  cover: LegacyCoverContext = { rowState: () => "none", handedOver: [] },
 ) {
+  const legacy = splitLegacyByAccountGrant(railsExport, nowMs, cover);
   const backing = partitionBackingGrants(
-    railsExport.backingGrants,
+    legacy.rest,
     railsProEligible(railsExport),
     nowMs,
     options.legacyStaleDays ?? DEFAULT_LEGACY_STALE_DAYS,
@@ -1607,12 +1810,21 @@ export function deltaScope(
       !grantedAnotherWay.has(held.railsUserId) &&
       !railsExport.orphanRailsUserIds.includes(held.railsUserId),
   );
+  // A legacy grant that is not given back must not return as bare `pro`, which
+  // has no end date either.
+  const notRestoredIds = new Set(
+    legacy.review.filter((entry) => entry.row === "not_restored").map((entry) => entry.railsUserId),
+  );
   // A pro holder whose only backing is a stale legacy subscription is bare `pro`
   // with dead billing: the same sign-in window decides.
   const split = splitBarePro(
     railsExport,
     backing.live,
-    new Set([...railsExport.orphanRailsUserIds, ...heldManaged.map((held) => held.railsUserId)]),
+    new Set([
+      ...railsExport.orphanRailsUserIds,
+      ...heldManaged.map((held) => held.railsUserId),
+      ...notRestoredIds,
+    ]),
     nowMs,
     options.bareProActiveDays ?? DEFAULT_BARE_PRO_ACTIVE_DAYS,
   );
@@ -1648,7 +1860,11 @@ export function deltaScope(
   // nothing else that grants and is outside the window.
   const staleOnlyIds = new Set(barePro.staleOnly.map((holder) => holder.railsUserId));
   const heldLegacy = backing.held.filter(
-    (held) => staleOnlyIds.has(held.railsUserId) && !grantedIds.has(held.railsUserId),
+    (held) =>
+      !grantedIds.has(held.railsUserId) &&
+      (staleOnlyIds.has(held.railsUserId) ||
+        // Another, stale legacy subscription of theirs still holds its row.
+        (notRestoredIds.has(held.railsUserId) && !grantedAnotherWay.has(held.railsUserId))),
   );
   const staleByGrantedUser = new Map<string, string[]>();
   for (const held of backing.held) {
@@ -1688,7 +1904,28 @@ export function deltaScope(
     ),
     backingGrants: backing.live,
   };
-  return { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport };
+  const liveLegacy = new Set(backing.live.map(backingKey));
+  return {
+    backing,
+    barePro,
+    heldLegacy,
+    heldManaged,
+    staleByGrantedUser,
+    projectedExport,
+    covered: legacy.covered,
+    // A stale one is on the stale list, or its person is granted another way.
+    legacyAccountReview: legacy.review.filter(
+      (entry) =>
+        entry.row === "not_restored" ||
+        liveLegacy.has(
+          backingKey({
+            source: "legacy_subscription",
+            railsSourceId: entry.railsSourceId,
+            railsUserId: entry.railsUserId,
+          }),
+        ),
+    ),
+  };
 }
 
 export interface DeltaPlanOptions {
@@ -1715,7 +1952,15 @@ export function computeDeltaPlan(
         : [];
     }),
   );
-  const scope = deltaScope(railsExport, nowMs, options, existingBareProActive);
+  const entitlementsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
+  const scope = deltaScope(railsExport, nowMs, options, existingBareProActive, {
+    rowState: (entitlementId) => {
+      const row = entitlementsById.get(entitlementId);
+      if (row === undefined) return "none";
+      return row.deletedAt === null ? "live" : "closed";
+    },
+    handedOver: snapshot.handedOver,
+  });
   const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
   const identities = resolveIdentities(projectedExport, snapshot);
   const expected = buildExpectedProjection(
@@ -1948,7 +2193,6 @@ export function computeDeltaPlan(
     });
   }
 
-  const entitlementsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
   for (const entitlement of expected.entitlements.values()) {
     const existing = entitlementsById.get(entitlement.id);
     const change = classifyEntitlement(entitlement, existing);
@@ -1970,6 +2214,8 @@ export function computeDeltaPlan(
     }
   }
 
+  const coveredById = new Map(scope.covered.map(({ entry }) => [entry.entitlementId, entry]));
+  const coveredByAccountGrant: CoveredLegacyGrant[] = [];
   let revokeHeldForIdentity = 0;
   let activeOwnedEntitlements = 0;
   for (const row of snapshot.entitlements) {
@@ -2013,7 +2259,18 @@ export function computeDeltaPlan(
     if (typeof railsUserId === "string" && orphanRailsUserIds.has(railsUserId)) {
       orphanRowsRevoked++;
     }
-    ops.push({ kind, key: opKey(kind, row.id), entitlementId: row.id });
+    const coveredRow = kind === "entitlement_revoke" ? coveredById.get(row.id) : undefined;
+    if (coveredRow === undefined) {
+      ops.push({ kind, key: opKey(kind, row.id), entitlementId: row.id });
+      continue;
+    }
+    coveredByAccountGrant.push(coveredRow);
+    ops.push({
+      kind,
+      key: opKey(kind, row.id),
+      entitlementId: row.id,
+      reason: COVERED_BY_ACCOUNT_GRANT,
+    });
   }
 
   // Only materialize identities needed by a grant or by surviving live access.
@@ -2110,6 +2367,8 @@ export function computeDeltaPlan(
     projectedExport,
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,
+    coveredByAccountGrant,
+    legacyAccountReview: scope.legacyAccountReview,
     staleLegacyAll: backing.held,
     revokeHeldForStaleLegacy,
     revokeHeldForHeldUser,
