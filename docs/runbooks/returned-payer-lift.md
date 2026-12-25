@@ -12,7 +12,21 @@ The named renewal notice is separate. Its fixed renewal template can deliver onl
 
 Apply `scripts/sql/returned-payer-lift.sql` only after checking the target's existing columns and obtaining DDL approval. It adds nullable `railsReturnedAt`, `railsReturnedUserId`, `reErasedAt` and the audit table. Do not rerun an ALTER already applied. Builds and CLIs never apply DDL. For a new suppression table, the existing base/self-service schema must exist first.
 
-Before applying **any lift**, the operator erase script from Dummy's migrate-egghead packet must be integrated and verified to call the read-only `lift-check`, stop on active/unreadable state, and require explicit approved re-arm before erasing. Until that dependency is deployed and checked, no lift is applied. This prevents a later confirmed erasure from leaving restored access active; merging this code is not proof the dependency is ready.
+## Once a lift is active: every later deletion
+
+A lift gives an address its access back. If that person is deleted later, the lift must end first, or their access stays. These rules hold **from the first lift on**. The tool can't enforce them, so agree who does each one before you apply a lift.
+
+**Before any deletion by hand, in Rails or here:**
+
+1. Run the [lift check](#before-any-new-erasure-read-only-lift-check) on exactly those people's hashes, at most 30 minutes before the deletion.
+2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it.
+3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete.
+
+**Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
+
+So **once a day, compare every lifted row with the deletions since its lift.** Look at the Rails account the lift names (`railsReturnedUserId`): was it deleted after `liftedAt`? A lift from a sign-in names no account, so compare its address with the addresses in the deletion events. Don't look for new opt-outs. The earlier opt-out is still active, so Rails doesn't write another one.
+
+Report a match the same day to whoever handles support and to whoever owns the lifts, and re-arm the address.
 
 ## Two kinds of lift
 
@@ -162,7 +176,7 @@ Bootstrap and top-up add missing HMACs only. They never clear a lift, replace pr
 - **Between plan and apply,** the plan is still good if it is still fresh. Everyone in it is on the list already, apply reads only their rows, and a top-up never changes a row that is there.
 - **Between the candidates file and the plan,** new rows make the plan refuse, because the proof doesn't cover them. Export the candidates and collect the proof again.
 
-A new erasure produces the **same HMAC**. A full ledger capture and its capture time cannot distinguish it from an old request. There is no runtime Rails open-ask feed. Unconfirmed asks remain invisible; the operational lift check and explicit confirmed-erasure step below are required. The desk's external script is owned by Yolk/Lockjaw; this repo does not edit or install it.
+A new erasure produces the **same HMAC**. A full ledger capture and its capture time cannot distinguish it from an old request. There is no runtime Rails open-ask feed, so an ask nobody has confirmed stays invisible here. That is why the [check before a deletion and the daily comparison](#once-a-lift-is-active-every-later-deletion) are required.
 
 ## Before any new erasure: read-only lift check
 
@@ -172,7 +186,7 @@ Use the HMACs of the newly confirmed subject, not the full historical ledger:
 pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
 ```
 
-The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. The desk must call this check from its external erase wrapper; the CB pass operator must run it before erase apply.
+The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. Run it before every deletion by hand, and before the CB pass applies an erasure.
 
 ## Explicit approved re-arm
 
@@ -201,4 +215,4 @@ Re-arm locks the scope, validates the current lift, clears lift/returned/self-si
 
 `reErasedAt` prevents a later new lift plan from reusing return proof older than that confirmed erasure. Merely clearing `liftedAt` would not provide this protection. Future CB-native erasure must use the same reviewed re-arm transaction, not a no-op suppression upsert.
 
-This repo supplies the read-only check, explicit re-arm and runbook guard. Until the desk's external erase wrapper calls them, a missed re-arm remains an operational residual. Neither a top-up nor a successful old lift certifies that no later ask exists.
+This repo supplies the read-only check and the explicit re-arm. It doesn't run either before a deletion made elsewhere, and it doesn't run the daily comparison. If one is missed, the lift stays active. Neither a top-up nor a successful old lift certifies that no later ask exists.
