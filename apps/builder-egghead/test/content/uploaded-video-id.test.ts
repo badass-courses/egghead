@@ -3,7 +3,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/db", () => ({ db: {}, courseBuilderAdapter: {} }));
-vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
+vi.mock("@/server/auth", () => ({
+  getServerAuthSession: async () => ({
+    session: { user: { id: "alice" } },
+    ability: { can: () => true },
+  }),
+}));
+vi.mock("@/server/video-parent-access", async (original) => ({
+  ...(await original<typeof import("../../src/server/video-parent-access")>()),
+  canUploadVideoUnder: async (_: unknown, parent: string) => parent === "post_a",
+}));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
 
 import { ourFileRouter } from "../../src/uploadthing/core";
@@ -39,5 +48,35 @@ describe("the id the browser waits for after an upload", () => {
   it("is null when the upload job could not be started", async () => {
     mocks.send.mockRejectedValueOnce(new Error("queue is down"));
     expect(await answerFor("intro.mp4")).toEqual({ videoResourceId: null });
+  });
+});
+
+describe("how many videos one upload may hold", () => {
+  const begin = (files: number, parentResourceId?: string) =>
+    Promise.resolve(
+      Reflect.apply(ourFileRouter.videoUploader.middleware, undefined, [
+        { input: { parentResourceId }, files: Array.from({ length: files }, () => ({})) },
+      ]),
+    );
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("is one for a post, a lesson or an event, and the page is told why", async () => {
+    await expect(begin(2, "post_a")).rejects.toMatchObject({
+      name: "UploadThingError",
+      message: "Upload one video at a time here.",
+    });
+    await expect(begin(1, "post_a")).resolves.toMatchObject({ parentResourceId: "post_a" });
+  });
+
+  it("is several for the library, which has no parent", async () => {
+    await expect(begin(3)).resolves.toMatchObject({ userId: "alice" });
+  });
+
+  it("refuses someone else's post before it counts", async () => {
+    await expect(begin(2, "post_b")).rejects.toThrow("Unauthorized");
   });
 });

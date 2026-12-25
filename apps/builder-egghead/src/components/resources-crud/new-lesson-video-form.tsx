@@ -13,11 +13,14 @@ export function NewLessonVideoForm({
 	const router = useRouter()
 
 	async function handleSetVideoResourceId(videoResourceId: string) {
+		onVideoUploadCompleted(videoResourceId)
 		try {
-			onVideoUploadCompleted(videoResourceId)
 			await pollVideoResource(videoResourceId).next()
-			router.refresh()
-		} catch (error) {}
+		} catch (error) {
+			// The editor keeps asking about the video itself.
+			console.error('Stopped waiting for the uploaded video:', error)
+		}
+		router.refresh()
 	}
 
 	return (

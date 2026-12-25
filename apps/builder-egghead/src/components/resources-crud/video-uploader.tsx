@@ -59,6 +59,12 @@ export function VideoUploader({
 						config={{
 							mode: 'auto',
 						}}
+						content={
+							// The server refuses more, because each one replaces the last.
+							parentResourceId
+								? { allowedContent: 'One video, up to 8GB' }
+								: undefined
+						}
 						onBeforeUploadBegin={(files) => {
 							setIsUploading(true)
 							setIsSent(false)
@@ -84,16 +90,18 @@ export function VideoUploader({
 						onClientUploadComplete={(response) => {
 							setIsUploading(false)
 							setIsSent(false)
-							// The server's answer. It can be missing, whatever the type says.
-							const answer = response[0]?.serverData
-							if (answer?.videoResourceId) {
-								setVideoResourceId(answer.videoResourceId)
-							} else if (answer) {
-								setUploadError(
-									'The file was sent, but processing could not start. Please upload it again.',
-								)
-							} else {
-								setAnswerIsLate(true)
+							setAnswerIsLate(false)
+							for (const { name, serverData } of response) {
+								// The server's answer. It can be missing, whatever the type says.
+								if (!serverData) {
+									setAnswerIsLate(true)
+								} else if (serverData.videoResourceId) {
+									setVideoResourceId(serverData.videoResourceId)
+								} else {
+									setUploadError(
+										`${name} was sent, but processing could not start. Please upload it again.`,
+									)
+								}
 							}
 						}}
 						className="[&_label]:text-primary hover:[&_label]:text-primary border-border"
@@ -101,6 +109,7 @@ export function VideoUploader({
 							console.error('Upload error:', error)
 							setIsUploading(false)
 							setIsSent(false)
+							setAnswerIsLate(false)
 
 							// A missing or malformed server token (the route's own refusal, or
 							// uploadthing's "Invalid token" / "Missing token").

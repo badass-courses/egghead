@@ -3,7 +3,7 @@ import { Suspense, use } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { PostPlayer } from '@/app/(content)/posts/_components/post-player'
-import { VideoIsSlow } from '@/components/content/video-is-slow'
+import { VideoIsStuck } from '@/components/content/video-is-stuck'
 import { NewLessonVideoForm } from '@/components/resources-crud/new-lesson-video-form'
 import { useEditorVideo } from '@/hooks/use-editor-video'
 import {
@@ -80,7 +80,7 @@ export const PostMetadataFormFields: React.FC<{
 		string | null | undefined
 	>(initialVideoResourceId)
 
-	const { videoResource, waitingFor, slow, reprocess } =
+	const { videoResource, waitingFor, slow, failed, reprocess } =
 		useEditorVideo(videoResourceId)
 	const transcriptPending = waitingFor === 'transcript' && !slow
 
@@ -141,8 +141,11 @@ export const PostMetadataFormFields: React.FC<{
 									) : (
 										<div className="bg-muted flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5">
 											video is {videoResource?.state ?? videoUploadStatus}
-											{waitingFor === 'video' && slow && (
-												<VideoIsSlow onReplace={() => setReplacingVideo(true)} />
+											{(failed || (waitingFor === 'video' && slow)) && (
+												<VideoIsStuck
+													state={videoResource?.state}
+													onReplace={() => setReplacingVideo(true)}
+												/>
 											)}
 										</div>
 									)}
@@ -358,7 +361,7 @@ export const PostMetadataFormFields: React.FC<{
 											size="icon"
 											type="button"
 											onClick={reprocess}
-											disabled={transcriptPending}
+											disabled={transcriptPending || failed}
 											title="Reprocess"
 										>
 											<RefreshCcw className="w-3" />
@@ -375,9 +378,9 @@ export const PostMetadataFormFields: React.FC<{
 						<TranscriptIsSlow transcript={videoResource.transcript} />
 					)}
 					<ReactMarkdown className="prose prose-sm dark:prose-invert before:from-background before:bg-linear-to-t relative mt-3 h-48 max-w-none overflow-hidden before:absolute before:bottom-0 before:left-0 before:z-10 before:h-24 before:w-full before:to-transparent before:content-[''] md:h-auto md:before:h-0">
-						{transcriptPending || !videoResource.transcript
+						{waitingFor && !slow
 							? 'Transcript Processing'
-							: videoResource.transcript}
+							: videoResource.transcript || 'No transcript'}
 					</ReactMarkdown>
 				</div>
 			)}

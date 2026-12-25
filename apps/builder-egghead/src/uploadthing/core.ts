@@ -5,6 +5,7 @@ import {
 	newUploadedVideoId,
 } from '@/server/video-parent-access'
 import { createUploadthing, type FileRouter } from 'uploadthing/next'
+import { UploadThingError } from 'uploadthing/server'
 import { z } from 'zod'
 
 import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
@@ -12,13 +13,17 @@ import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
 const f = createUploadthing()
 
 export const ourFileRouter = {
-	videoUploader: f({ video: { maxFileSize: '8GB', maxFileCount: 5 } })
+	videoUploader: f(
+		{ video: { maxFileSize: '8GB', maxFileCount: 5 } },
+		// The page waits for the id that onUploadComplete returns.
+		{ awaitServerData: true },
+	)
 		.input(
 			z.object({
 				parentResourceId: z.string().optional(),
 			}),
 		)
-		.middleware(async ({ req, input }) => {
+		.middleware(async ({ req, input, files }) => {
 			try {
 				const { session, ability } = await getServerAuthSession()
 
@@ -41,6 +46,14 @@ export const ourFileRouter = {
 					!(await canUploadVideoUnder(ability, input.parentResourceId))
 				) {
 					throw new Error('Unauthorized - cannot update the parent resource')
+				}
+
+				// A parent has one video, so several would replace each other.
+				if (input?.parentResourceId && files.length > 1) {
+					throw new UploadThingError({
+						code: 'TOO_MANY_FILES',
+						message: 'Upload one video at a time here.',
+					})
 				}
 
 				console.log('UploadThing middleware: User authorized', {

@@ -6,7 +6,7 @@ import Image from 'next/image'
 import { useRouter } from 'next/navigation'
 import { LessonPlayer } from '@/app/(content)/_components/lesson-player'
 import { SimplePostPlayer } from '@/app/(content)/posts/_components/post-player'
-import { VideoIsSlow } from '@/components/content/video-is-slow'
+import { VideoIsStuck } from '@/components/content/video-is-stuck'
 import { VideoUploader } from '@/components/resources-crud/video-uploader'
 import Spinner from '@/components/spinner'
 import { useEditorVideo } from '@/hooks/use-editor-video'
@@ -122,11 +122,18 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 		initialVideoResource?.id,
 	)
 
+	// The last upload, until the page's own data has caught up with it. An older
+	// refresh can arrive first, and must not bring the previous video back.
+	const uploadedId = React.useRef<string | null>(null)
+
 	React.useEffect(() => {
+		if (uploadedId.current && uploadedId.current !== initialVideoResource?.id)
+			return
+		uploadedId.current = null
 		setVideoResourceId(initialVideoResource?.id)
 	}, [initialVideoResource?.id])
 
-	const { videoResource, waitingFor, slow, reprocess } =
+	const { videoResource, waitingFor, slow, failed, reprocess } =
 		useEditorVideo(videoResourceId)
 
 	const [videoUploadStatus, setVideoUploadStatus] = React.useState<
@@ -149,6 +156,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	const handleUploaded = (videoResourceId: string) => {
 		setReplacingVideo(false)
 		setVideoUploadStatus('finalizing upload')
+		uploadedId.current = videoResourceId
 		setVideoResourceId(videoResourceId)
 		form.setValue('fields.videoResourceId', videoResourceId)
 	}
@@ -161,6 +169,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 					videoResourceId: videoResource.id,
 				})
 
+				uploadedId.current = null
 				setVideoResourceId(undefined)
 				form.setValue('fields.videoResourceId', undefined)
 			} catch (error) {
@@ -341,10 +350,13 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 								</div>
 							) : (
 								<div className="bg-muted/75 -mt-5 mb-[42px] flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5 text-sm">
-									<Spinner className="h-5 w-5" />
+									{!failed && <Spinner className="h-5 w-5" />}
 									<span>video is {videoResource?.state ?? videoUploadStatus}</span>
-									{waitingFor === 'video' && slow && (
-										<VideoIsSlow onReplace={() => setReplacingVideo(true)} />
+									{(failed || (waitingFor === 'video' && slow)) && (
+										<VideoIsStuck
+											state={videoResource?.state}
+											onReplace={() => setReplacingVideo(true)}
+										/>
 									)}
 								</div>
 							)}

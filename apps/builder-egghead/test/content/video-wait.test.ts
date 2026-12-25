@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SLOW_AFTER_MS, videoWait } from "@/utils/video-wait";
+import { SLOW_AFTER_MS, videoFailed, videoWait } from "@/utils/video-wait";
 
 const openedAt = Date.UTC(2026, 0, 2);
 const soon = openedAt + 60_000;
@@ -39,6 +39,12 @@ describe("what an editor is waiting for", () => {
     for (const now of [late, late * 2]) {
       expect(wait({ video, now })).toEqual({ waitingFor, slow: true, checkEvery: 30_000 });
     }
+  });
+
+  it("only a failed or deleted video needs replacing at once", () => {
+    const states = ["new", "processing", "preparing", "ready", "errored", "deleted"];
+    expect(states.filter((state) => videoFailed({ state }))).toEqual(["errored", "deleted"]);
+    expect(videoFailed(null)).toBe(false);
   });
 
   it("counts from the upload, so a reload doesn't start the wait again", () => {

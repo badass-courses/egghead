@@ -41,8 +41,7 @@ describe("isDuplicateVersion", () => {
   });
 
   it("leaves a value that isn't an error alone", () => {
-    expect(
-      isDuplicateVersion(planetscale(cut, "egghead_ContentResourceVersion.PRIMARY"), versionId),
-    ).toBe(false);
+    const message = planetscale(cut, "egghead_ContentResourceVersion.PRIMARY");
+    expect(isDuplicateVersion({ message }, versionId)).toBe(false);
   });
 });

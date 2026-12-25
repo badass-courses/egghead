@@ -16,6 +16,10 @@ export type Reprocess = {
 	transcript: string | null
 }
 
+/** Nothing more will come of this video. */
+export const videoFailed = (video: Video | null | undefined) =>
+	video?.state === 'errored' || video?.state === 'deleted'
+
 const startOfWait = (
 	{ videoResourceId, video, reprocess, openedAt }: VideoWaitOptions,
 	transcript: string | null,
@@ -26,7 +30,7 @@ const startOfWait = (
 
 	// The transcript is ordered with the video, so both waits start there.
 	const created = video.createdAt?.getTime() ?? openedAt
-	if (video.state === 'errored' || video.state === 'deleted') return null
+	if (videoFailed(video)) return null
 	if (video.state !== 'ready') return { for: 'video' as const, since: created }
 	if (
 		reprocess?.videoResourceId === videoResourceId &&

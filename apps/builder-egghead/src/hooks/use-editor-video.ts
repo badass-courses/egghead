@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { reprocessTranscript } from '@/app/(content)/posts/[slug]/edit/actions'
 import { api } from '@/trpc/react'
-import { videoWait, type Reprocess } from '@/utils/video-wait'
+import { videoFailed, videoWait, type Reprocess } from '@/utils/video-wait'
 
 import { useToast } from '@coursebuilder/ui'
 
@@ -15,7 +15,7 @@ export function useEditorVideo(videoResourceId: string | null | undefined) {
 	const [openedAt, setOpenedAt] = React.useState(() => Date.now())
 	React.useEffect(() => setOpenedAt(Date.now()), [videoResourceId])
 
-	const { data, dataUpdatedAt } = api.videoResources.get.useQuery(
+	const { data, dataUpdatedAt, errorUpdatedAt } = api.videoResources.get.useQuery(
 		{ videoResourceId },
 		{
 			enabled: Boolean(videoResourceId),
@@ -34,14 +34,16 @@ export function useEditorVideo(videoResourceId: string | null | undefined) {
 		video: data,
 		reprocess,
 		openedAt,
-		// Every answer moves this on, so the page notices when a wait gets long.
-		now: dataUpdatedAt,
+		// Every answer moves this on, and so does every failure to get one, so the
+		// page notices when a wait gets long.
+		now: Math.max(dataUpdatedAt, errorUpdatedAt),
 	})
 
 	return {
 		videoResource: data,
 		waitingFor,
 		slow,
+		failed: videoFailed(data),
 		reprocess: async () => {
 			if (!videoResourceId) return
 			setReprocess({
