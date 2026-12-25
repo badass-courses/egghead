@@ -111,6 +111,42 @@ Each step waits on the one before:
 
 Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
 
+**A request that could mean a former owner of its address** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. An operator has changed a member's email away from that address, and either nobody has it now or the change came after the request was made. The pass only finds people by the address they have now, and addresses are reassigned, so it won't guess. A request made after the change is the new owner's and carries on.
+
+Find every account that used to have the address, each with its newest recorded hash and when that was set:
+
+```sql
+SELECT latest.userId, latest.newHmac, latest.createdAt
+FROM egghead_MemberEmailChange latest
+WHERE latest.state NOT IN ('undo_pending', 'undone')
+  AND EXISTS (
+    SELECT 1 FROM egghead_MemberEmailChange former
+    WHERE former.userId = latest.userId
+      AND former.oldHmac = '<suppression HMAC of the address in the request>'
+      AND former.state NOT IN ('undo_pending', 'undone')
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM egghead_MemberEmailChange later
+    WHERE later.userId = latest.userId
+      AND later.createdAt > latest.createdAt
+      AND later.state NOT IN ('undo_pending', 'undone')
+  )
+ORDER BY latest.createdAt;
+```
+
+- **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
+- **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and the account's `userId` added as the last field of the request.
+
+With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
+
+**Never add the new owner's `userId` to someone else's request.** A `userId` answers only for that account's own changes, so the run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
+
+**What an erasure leaves of a former address:**
+
+- The pass deletes the member's own `egghead_MemberEmailChange` rows with the rest of the account, by `userId`.
+- Former addresses get no suppression row. Nothing recreates an account under one by itself: the Rails import uses the address Rails has now, and a paid sign-up needs its own saved sign-up row. Someone else may own the address by then, and suppressing it would lock them out.
+- Another member's row can still hold the same hash, if they had the address at a different time. That is intended: it is their record, and `egghead_ErasureSuppression` keeps the erased address's hash anyway.
+
 **A qualifying request is the erasure time.** Its `requestedAt` becomes the subject's erasure boundary for Stripe evidence and activity checks, and its authority source is `cb-native-request`. The person's own life before the request is not treated as a return:
 
 - their sessions, tokens and native signup rows are deleted;

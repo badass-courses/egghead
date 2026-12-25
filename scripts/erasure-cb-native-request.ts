@@ -31,7 +31,7 @@ import {
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
 import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
-import type { RailsFacts } from "./erasure-cb-model";
+import type { Column, RailsFacts } from "./erasure-cb-model";
 
 /** The suppression `source` a native request writes. Rails loads use `rails_mailkick`. */
 export const NATIVE_REQUEST_SOURCE = "cb_native_request";
@@ -52,6 +52,8 @@ export const nativeRequestSchema = z.strictObject({
   reviewer: z.string().trim().min(1).max(120),
   /** The desk's case reference; never an address, name or provider id. */
   supportReference: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  /** The exact account, when the address alone could mean someone else. */
+  userId: z.string().min(1).max(255).optional(),
 });
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 export const nativeRequestFileSchema = z.strictObject({
@@ -68,11 +70,13 @@ export function canonicalNativeRequests(file: NativeRequestFile): string {
     version: parsed.version,
     approval: parsed.approval,
     requests: parsed.requests
-      .map(({ hmac, requestedAt, reviewer, supportReference }) => ({
+      .map(({ hmac, requestedAt, reviewer, supportReference, userId }) => ({
         hmac,
         requestedAt,
         reviewer,
         supportReference,
+        // JSON leaves an absent one out, so a file without it keeps its bytes.
+        userId,
       }))
       .toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
   })}\n`;
@@ -290,6 +294,55 @@ export function applyNativeRequests(input: {
     });
   }
   return { rails, findings };
+}
+
+/**
+ * Refuses a request that could mean a member who has since left its address
+ * (egghead_MemberEmailChange). The pass finds people by the address they have
+ * now, and addresses are reassigned, so it must not guess:
+ * - nobody has the address now: the request could be from its former owner;
+ * - someone has it, but a member left it after the request was made: the
+ *   request is that member's, and the pass would erase the new owner.
+ * A request made after the change is the new owner's, and carries on. The desk
+ * reviews a refusal and files again under the member's current address with
+ * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
+ * and be the only one with the address. Naming it answers for its own changes
+ * only: another member leaving the address after the request still refuses, so
+ * naming the new owner on an old request can't erase them.
+ */
+export async function refuseWrongAccount(
+  db: Pick<Connection, "execute">,
+  columns: readonly Pick<Column, "table">[],
+  requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId">[],
+  accounts: ReadonlyMap<string, { readonly hmac: string }>,
+): Promise<void> {
+  const holders = (hmac: string) =>
+    [...accounts].filter(([, account]) => account.hmac === hmac).map(([id]) => id);
+  for (const { userId, hmac } of requests) {
+    if (userId === undefined) continue;
+    const [only, ...others] = holders(hmac);
+    if (only !== userId || others.length) refuse("NATIVE_REQUEST_ACCOUNT_MISMATCH");
+  }
+  const table = "egghead_MemberEmailChange";
+  if (!requests.length || !columns.some((column) => column.table === table)) return;
+  const [raw] = await db.execute<RowDataPacket[]>(
+    `SELECT userId, oldHmac, CAST(createdAt AS CHAR) AS leftAt FROM ${table} WHERE oldHmac IN (${requests.map(() => "?").join(", ")}) AND state NOT IN ('undo_pending', 'undone')`,
+    requests.map((request) => request.hmac),
+  );
+  const left = z
+    .array(z.object({ userId: z.string(), oldHmac: hmacSchema, leftAt: z.string() }))
+    .parse(raw);
+  const unclear = requests.some((request) =>
+    left.some(
+      (change) =>
+        change.oldHmac === request.hmac &&
+        change.userId !== request.userId &&
+        // DATETIME holds UTC. An unreadable date can't clear the request.
+        (holders(request.hmac).length === 0 ||
+          !(Date.parse(`${change.leftAt.replace(" ", "T")}Z`) <= Date.parse(request.requestedAt))),
+    ),
+  );
+  if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
 }
 
 const suppressionRows = z.array(

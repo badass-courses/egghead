@@ -89,6 +89,7 @@ export const {
 
 export { legacyFeedTokens } from "./legacy-feed-tokens";
 export { invites } from "./invites";
+export { memberEmailChanges } from "./member-email-changes";
 export { nativeSignupIntents, paymentResolutions } from "./native-signup-intents";
 
 export const users = eggheadCourseBuilderSchema.users;
