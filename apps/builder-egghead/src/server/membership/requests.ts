@@ -129,6 +129,14 @@ const payment = z.discriminatedUnion('action', [
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
 		flow: z.literal('cancel').optional(),
 	}),
+	z.strictObject({
+		action: z.literal('guest-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		signupIntentId: z.uuidv4(),
+		flow: z.literal('cancel').optional(),
+	}),
 ])
 const setup = z.strictObject({ action: z.literal('create-membership-portal') })
 export type Client = StripePaymentAdapter['stripe']
@@ -199,7 +207,10 @@ export async function handleMembershipRequest(
 		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
 		// Pausing new sales keeps every existing member's portal open.
-		const portal = operation.action === 'portal' || operation.action === 'adopted-portal'
+		const portal =
+			operation.action === 'portal' ||
+			operation.action === 'adopted-portal' ||
+			operation.action === 'guest-portal'
 		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (
 			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || portal) &&

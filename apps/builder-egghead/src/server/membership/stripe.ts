@@ -18,6 +18,7 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 
@@ -181,6 +182,9 @@ export async function runPayment(
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
+	// A signed-out buyer's customer carries the signup intent, not a user id.
+	if (input.action === 'guest-portal')
+		return guestPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
