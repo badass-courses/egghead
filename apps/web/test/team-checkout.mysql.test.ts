@@ -28,6 +28,7 @@ import { quoteTeam, type TeamQuoteV1 } from "@egghead/core/team-offer";
 import { handleMembershipRequest } from "../../builder-egghead/src/server/membership/requests";
 import { completedSubscriptionCheckout } from "../../../scripts/subscription-checkout-fixture";
 import { paidTeam } from "../../../scripts/team-checkout-fixture";
+import { closeAfterRefund } from "../../../scripts/refunded-order-fixture";
 import { proFixtureProduct, proFixturePrice } from "../../../scripts/subscription-pro-fixture";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { closeEggheadDatabase } from "../src/db/adapter";
@@ -1970,6 +1971,44 @@ for (const guest of [true, false]) {
     });
     expect(await checkout.seatHolders()).toHaveLength(1);
     if (!guest) expect(await checkout.marker()).toBeNull();
+  });
+
+  it(`a ${buyer}'s held order is closed after its refund, and a late delivery gives no access`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { checkout } = await heldOrder();
+    const { order, opened, email } = checkout;
+    const connection = await getEggheadMysqlPool().getConnection();
+    try {
+      const closed = await closeAfterRefund(connection, signupIdentityHmac, {
+        email,
+        metadata: order.session.metadata,
+        amount: order.session.amount_total,
+        sessionId: opened.id,
+      });
+      expect(closed).toMatchObject({ state: "closed", alreadyClosed: false });
+    } finally {
+      connection.release();
+    }
+    const ended = async () => {
+      expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
+      expect(await checkout.seatHolders()).toEqual([]);
+      if (!guest) expect(await checkout.marker()).toBeNull();
+    };
+    await ended();
+    const { result } = await runProduction(await redeliver(checkout));
+    expect(result).toMatchObject({ status: "skipped" });
+    await ended();
+    // Nor does fulfilment itself take it back.
+    const event = await redeliver(checkout);
+    const { run, owners } = worker(checkout, event);
+    await expect(run()).resolves.toMatchObject({ status: "skipped" });
+    expect(owners).toEqual([]);
+    await ended();
+    // The buyer can start over.
+    const next = await checkout.reserve(3);
+    expect(next.pin.id).not.toBe(checkout.attempt.pin.id);
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_opening" });
+    errors.mockRestore();
   });
 
   it(`two deliveries at once finish a ${buyer}'s held order with one seat and one announcement`, async () => {

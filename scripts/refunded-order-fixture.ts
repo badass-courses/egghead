@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+import type { Connection } from "mysql2/promise";
+import { applyClose, planClose } from "./close-refunded-order";
 
 type Metadata = Record<string, string>;
 export type FakeSession = {
@@ -218,3 +220,31 @@ export function refundedStripe() {
   return { stripe, state, refunded };
 }
 export type RefundedStripe = ReturnType<typeof refundedStripe>;
+
+/**
+ * Close an order that a real delivery held, as the script would after its
+ * refund. Its session's expiry is moved back first: nobody waits for it here.
+ */
+export async function closeAfterRefund(
+  db: Connection,
+  hash: (email: string) => Promise<string>,
+  order: { email: string; metadata: Metadata; amount: number; sessionId: string },
+) {
+  const { stripe, refunded } = refundedStripe();
+  refunded("closed", order);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET sessionExpiresAt = UTC_TIMESTAMP(3) - INTERVAL 1 HOUR WHERE identityHmac = ?",
+    [await hash(order.email)],
+  );
+  const deps = { db, stripe, target: "f".repeat(64), live: false, hash };
+  const request = {
+    version: 1 as const,
+    email: order.email,
+    supportReference: "case-1",
+    preparedBy: "first-person",
+  };
+  const { plan, refusals } = await planClose(deps, request);
+  assert.deepEqual(refusals, []);
+  assert.ok(plan);
+  return applyClose(deps, { plan, request, approvedBy: "second-person" });
+}
