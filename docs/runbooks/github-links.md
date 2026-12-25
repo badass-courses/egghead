@@ -217,14 +217,15 @@ COMMIT;
 1. **Check that the member can have it.** Write `request.json` for them and do the dry
    run, as in steps 1 and 2 of
    [Let one member use GitHub again](#let-one-member-use-github-again). It only reads.
+   **`NO_NOTE` is the answer that means go ahead,** though it is printed as a refusal.
 
-   | Answer                                 | What to do                                              |
-   | -------------------------------------- | ------------------------------------------------------- |
-   | `NO_NOTE`                              | They aren't erased, suppressed or banned. Go to step 2. |
-   | `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED` | An erasure applies. Stop.                               |
-   | `ACCOUNT_BANNED`                       | Stop.                                                   |
-   | It writes a plan                       | They turned GitHub off. Stop, and don't apply it.       |
-   | Anything else                          | It proves nothing. Stop.                                |
+   | Answer                                 | What to do                                                                                       |
+   | -------------------------------------- | ------------------------------------------------------------------------------------------------ |
+   | `NO_NOTE`                              | **Go ahead with step 2.** They aren't erased, suppressed or banned, and GitHub isn't turned off. |
+   | `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED` | An erasure applies. Stop.                                                                        |
+   | `ACCOUNT_BANNED`                       | Stop.                                                                                            |
+   | It writes a plan                       | They turned GitHub off. Stop, and don't apply it.                                                |
+   | Anything else                          | It proves nothing. Stop.                                                                         |
 
 2. **Put it back.** This adds nothing if their address or Rails account has changed,
    they turned GitHub off, or they have another GitHub account. A duplicate key error
