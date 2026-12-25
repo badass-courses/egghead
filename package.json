@@ -50,7 +50,7 @@
     "team:handover": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/team-handover-run.ts",
     "access:delta": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta.ts",
     "access:delta:rollback": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta-rollback.ts",
-    "access:delta:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta.test.ts scripts/access-delta-topup.test.ts scripts/access-paid-through.test.ts scripts/access-delta-one-grant.test.ts",
+    "access:delta:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta.test.ts scripts/access-delta-topup.test.ts scripts/access-paid-through.test.ts scripts/access-delta-one-grant.test.ts scripts/access-delta-managed-end.test.ts",
     "access:delta:pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta-export.pg.test.ts",
     "signup:index:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/legacy-identity-index.test.ts scripts/native-signup.test.ts scripts/native-signup-welcome.test.ts scripts/signup-alert-lines.test.ts",
     "signup:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/legacy-identity-index.mysql.test.ts scripts/native-signup.mysql.test.ts",
