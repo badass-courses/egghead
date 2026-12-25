@@ -1065,6 +1065,7 @@ describe("disconnecting GitHub", () => {
   });
   it.each([
     ["the note", Q.noteGithubDisconnected],
+    ["reading the links", Q.githubLinksByUser],
     ["a link", Q.deleteGithubLink],
     ["the other sessions", Q.deleteOtherSessions],
   ])("changes nothing when it fails at %s", async (_step, statement) => {
@@ -1093,6 +1094,24 @@ describe("disconnecting GitHub", () => {
     expect(await disconnect(jar)).toEqual({ status: "error" });
     expect([stored("member"), db.accounts.length]).toEqual([{}, 1]);
   });
+  it.each([
+    ["https", "secure"],
+    ["http", "plain"],
+  ])("on %s it keeps the session Auth.js read, whatever else is sent", async (protocol, kept) => {
+    vi.stubEnv("AUTH_URL", BASE.replace("https", protocol));
+    for (const sessionToken of ["secure", "plain"])
+      db.sessions.set(sessionToken, {
+        sessionToken,
+        userId: "member",
+        expires: "2099-01-01 00:00:00.000",
+      });
+    const sent: Jar = new Map([
+      [SESSION, "secure"],
+      ["authjs.session-token", "plain"],
+    ]);
+    expect(await disconnect(sent)).toEqual({ status: "disconnected" });
+    expect([...db.sessions.keys()]).toEqual([kept]);
+  });
   it("needs a signed-in member, and never acts for another", async () => {
     seedLink("member");
     expect(await disconnect(new Map())).toEqual({ status: "unauthorized" });
@@ -1105,7 +1124,7 @@ describe("disconnecting GitHub", () => {
           actorUserId,
           profileUserId: "member",
           emailSignInAvailable,
-          sessionToken: null,
+          sessionToken: "synthetic",
         }),
       );
     await expect(ask("other", true)).rejects.toThrow();
@@ -1195,6 +1214,18 @@ describe("the GitHub box on the profile page", () => {
       false,
       "GitHubConnectedDisconnectGitHub is your only way to sign in right now, so you can’t disconnect it yet.",
     ],
+    [
+      "connected",
+      false,
+      false,
+      "GitHubConnectedDisconnectSigning in with GitHub isn’t available right now.",
+    ],
+    [
+      "disconnected",
+      true,
+      false,
+      "GitHubDisconnectedGitHub is disconnected.Want to use GitHub again? Email support@egghead.io from your egghead email address and tell us your GitHub username.",
+    ],
   ] as const)(
     "%s (GitHub on: %s, email on: %s)",
     async (state, githubSignInOn, emailSignInAvailable, expected) => {
@@ -1205,7 +1236,7 @@ describe("the GitHub box on the profile page", () => {
         React.createElement(MemberGithubControl, { state, githubSignInOn, emailSignInAvailable }),
       );
       expect(html.replace(/<[^>]*>/g, "").replaceAll("&#x27;", "'")).toBe(expected);
-      expect(html.includes('disabled=""')).toBe(!emailSignInAvailable);
+      expect(html.includes('disabled=""')).toBe(!emailSignInAvailable && state !== "disconnected");
     },
   );
 });

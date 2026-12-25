@@ -1,7 +1,8 @@
 import type { AuthSqlConnection, AuthSqlPool } from "./auth-database";
 
 /** Run on one auth connection: committed when `operation` returns, rolled back
- * when it throws.
+ * when it throws. A connection that cannot roll back is closed, so nothing it
+ * left open reaches the pool, and the first error is the one thrown.
  */
 export async function authTransaction<T>(
   operation: (connection: AuthSqlConnection) => Promise<T>,
@@ -14,7 +15,7 @@ export async function authTransaction<T>(
     await connection.commit();
     return result;
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => connection.destroy());
     throw error;
   } finally {
     connection.release();

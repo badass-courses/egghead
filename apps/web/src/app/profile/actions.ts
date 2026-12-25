@@ -1,5 +1,6 @@
 "use server";
 
+import { createActionURL } from "@auth/core";
 import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
@@ -78,6 +79,16 @@ export async function updateProfileName(formData: FormData) {
   redirect("/profile?updated=name");
 }
 
+/** The session token `auth()` read for this request: Auth.js picks the cookie by
+ * the site's protocol.
+ */
+async function currentSessionToken() {
+  const sent = new Headers(await headers());
+  const protocol = sent.get("x-forwarded-proto") ?? "https";
+  const site = createActionURL("session", protocol, sent, process.env, {});
+  return sessionToken(sent, site.protocol === "https:");
+}
+
 export async function disconnectGithubAccount(): Promise<GithubDisconnectActionResult> {
   if (isReadOnlyBeta()) return { status: "unauthorized" };
   const currentUser = await getCurrentUser();
@@ -90,12 +101,10 @@ export async function disconnectGithubAccount(): Promise<GithubDisconnectActionR
       emailSignInAvailable: isEmailAuthConfigured() && Boolean(currentUser.email?.trim()),
     };
     if (isLoginOnlyCanary()) {
-      const sent = new Headers(await headers());
+      const token = await currentSessionToken();
+      if (!token) return { status: "unauthorized" };
       const result = await withLoginOnlyRequestPhase(async () =>
-        disconnectMemberGithub({
-          ...owner,
-          sessionToken: sessionToken(sent, true) ?? sessionToken(sent, false),
-        }),
+        disconnectMemberGithub({ ...owner, sessionToken: token }),
       );
       if (result.status === "disconnected") revalidatePath("/profile");
       return result;

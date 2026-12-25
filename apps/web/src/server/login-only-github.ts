@@ -19,8 +19,8 @@ async function readMember(connection: AuthSqlConnection, sql: string, userId: st
 /** Store a GitHub sign-in's session unless its member has disconnected GitHub.
  * Both this and a Disconnect lock the member's row first, so one waits for the
  * other: a Disconnect that finishes first is seen here, and one that finishes
- * second ends the session stored here. If the callback ends before the commit,
- * nothing is stored.
+ * second ends the session stored here. If the callback ends before the commit
+ * starts, nothing is stored.
  */
 export async function storeGithubSession(session: AdapterSession, callback: AbortSignal) {
   requireConstrainedAuth();
@@ -45,14 +45,15 @@ export async function storeGithubSession(session: AdapterSession, callback: Abor
 /** Turn GitHub sign-in off for the signed-in member: leave the note, delete
  * their stored links, and end every session but this browser's. A session does
  * not say how it began, so ending the others is the only way to be sure none
- * came from GitHub. All of it happens, or none.
+ * came from GitHub. All of it happens, or none. If the database's answer to the
+ * commit is lost, this fails although it was stored; asking again is safe.
  */
 export async function disconnectMemberGithub(input: {
   actorUserId: string | null;
   profileUserId: string;
   emailSignInAvailable: boolean;
   /** This browser's session, which stays. */
-  sessionToken: string | null;
+  sessionToken: string;
 }): Promise<{ status: "disconnected" } | { status: "last-sign-in-method" }> {
   requireConstrainedAuth();
   const userId = requireProfileOwner(input.actorUserId, input.profileUserId);
@@ -78,7 +79,7 @@ export async function disconnectMemberGithub(input: {
     );
     await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteOtherSessions, [
       userId,
-      input.sessionToken ?? "",
+      input.sessionToken,
     ]);
   }, getAuthMysqlPool("request"));
   return { status: "disconnected" };

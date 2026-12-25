@@ -33,14 +33,17 @@ function MemberGithubNote({
   if (state === "disconnected")
     return (
       <>
-        <p>GitHub is disconnected. You can sign in with an email link.</p>
+        <p>
+          GitHub is disconnected.
+          {emailSignInAvailable ? " You can sign in with an email link." : null}
+        </p>
         <p className="mt-1">
           Want to use GitHub again? Email {SUPPORT} from your egghead email address and tell us your
           GitHub username.
         </p>
       </>
     );
-  if (state === "not-connected" && !githubSignInOn)
+  if (!githubSignInOn && (state === "not-connected" || !emailSignInAvailable))
     return <p>Signing in with GitHub isn’t available right now.</p>;
   if (!emailSignInAvailable)
     return <p>GitHub is your only way to sign in right now, so you can’t disconnect it yet.</p>;
@@ -60,11 +63,11 @@ function MemberGithubNote({
   );
 }
 
+const FAILED = "GitHub could not be disconnected. Try again.";
 const PROBLEMS: Partial<Record<GithubDisconnectActionResult["status"], string>> = {
   "last-sign-in-method":
     "GitHub is your only way to sign in right now, so you can’t disconnect it yet.",
   unauthorized: "Your session expired. Sign in again before changing connected accounts.",
-  error: "GitHub could not be disconnected. Try again.",
 };
 
 /** The GitHub panel while only existing members sign in: there is nothing to
@@ -75,7 +78,8 @@ export function MemberGithubControl(props: MemberGithubControlProps) {
   const [isPending, startTransition] = useTransition();
   const [result, setResult] = useState<GithubDisconnectActionResult | null>(null);
   const state = result?.status === "disconnected" ? "disconnected" : props.state;
-  const problem = result ? PROBLEMS[result.status] : undefined;
+  const problem =
+    result && result.status !== "disconnected" ? (PROBLEMS[result.status] ?? FAILED) : undefined;
   const canDisconnect =
     state === "connected" || (state === "not-connected" && props.githubSignInOn);
 

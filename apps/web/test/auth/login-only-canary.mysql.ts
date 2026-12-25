@@ -744,6 +744,18 @@ it.each([
     user: { id: "physical-member" },
   });
 });
+/** Wait until one statement is held up by another transaction's lock. */
+async function oneLockWait() {
+  await vi.waitFor(
+    async () => {
+      const [rows] = await admin.query<Array<mysql.RowDataPacket & { waiting: number }>>(
+        "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits",
+      );
+      expect(Number(rows[0]?.waiting)).toBe(1);
+    },
+    { timeout: 5000 },
+  );
+}
 it("a GitHub sign-in waits for a Disconnect already under way, then is refused", async () => {
   // Hold the member's row as an unfinished Disconnect does, then let it finish.
   await admin.beginTransaction();
@@ -752,15 +764,7 @@ it("a GitHub sign-in waits for a Disconnect already under way, then is refused",
   );
   const answer = githubSignIn();
   try {
-    await vi.waitFor(
-      async () => {
-        const [rows] = await admin.query<Array<mysql.RowDataPacket & { waiting: number }>>(
-          "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits",
-        );
-        expect(Number(rows[0]?.waiting)).toBe(1);
-      },
-      { timeout: 5000 },
-    );
+    await oneLockWait();
   } finally {
     await admin.commit();
   }
@@ -770,6 +774,45 @@ it("a GitHub sign-in waits for a Disconnect already under way, then is refused",
   });
   expect(await count("Session")).toBe(0);
 });
+it("a Disconnect waits for a sign-in already under way, then ends its session", async () => {
+  // Hold the member's row and store a session, as an unfinished sign-in does.
+  await admin.beginTransaction();
+  await admin.query("SELECT id FROM egghead_User WHERE id='physical-member' FOR UPDATE");
+  await admin.execute(
+    "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','physical-member','2037-01-01'),('late','physical-member','2037-01-01')",
+  );
+  const answer = disconnectGithub("here");
+  try {
+    await oneLockWait();
+  } finally {
+    await admin.commit();
+  }
+  expect(await answer).toEqual({ status: "disconnected" });
+  const [sessions] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT sessionToken FROM egghead_Session",
+  );
+  expect(sessions).toEqual([{ sessionToken: "here" }]);
+});
+it.each(["SELECT", "DELETE"])(
+  "a Disconnect without %s on the links changes nothing",
+  async (privilege) => {
+    const table = "login_canary_test.egghead_Account";
+    await seedGithubLink("physical-member");
+    await admin.execute(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','physical-member','2037-01-01'),('elsewhere','physical-member','2037-01-01')",
+    );
+    await admin.query(`REVOKE ${privilege} ON ${table} FROM 'canary_auth'@'%'`);
+    try {
+      await expect(disconnectGithub("here")).rejects.toMatchObject({
+        code: expect.stringMatching(/ACCESS_DENIED/),
+      });
+    } finally {
+      await admin.query(`GRANT ${privilege} ON ${table} TO 'canary_auth'@'%'`);
+    }
+    expect(await githubBox()).toBe("connected");
+    expect([await count("Account"), await count("Session")]).toEqual([1, 2]);
+  },
+);
 it("the auth login still cannot write a link or another member column", async () => {
   const auth = await mysql.createConnection(process.env["AUTH_DATABASE_URL"] ?? "");
   try {

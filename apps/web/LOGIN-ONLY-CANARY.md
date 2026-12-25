@@ -97,13 +97,21 @@ The profile page's GitHub box has its own version in this mode (`MemberGithubCon
 2. Delete each of their stored GitHub links.
 3. End every session of theirs except this browser's. A session does not record how it began, so this is the only way to be sure none came from GitHub. The builder uses the same table, so an instructor is signed out there too.
 
-If any step fails, nothing changes and the page says so. Email links are not affected by the note. It is refused when email sign-in is not configured, because nothing would be left.
+If any step fails, nothing changes and the page says so. If only the database's answer to the commit is lost, the page also says it failed; pressing the button again is safe. Email links are not affected by the note. It is refused when email sign-in is not configured, because nothing would be left.
 
-The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected". Nothing in this mode removes the note: support does.
+The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected".
 
-Every writer of `egghead_User.fields` must keep keys it does not know. Set one key with `JSON_SET` or merge, never replace the column.
+**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error.
 
-The auth writer needs, beyond the email flow's grants: `SELECT` and `DELETE` on `egghead_Account`, and `UPDATE` on `egghead_User.fields`. It already needs `DELETE` on `egghead_Session`.
+**Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
+
+1. Check that the request came from the member's egghead address.
+2. With an approved admin login, run `UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.githubDisconnectedAt') WHERE id = ?`, and check that one row changed. Remove the key: any value left there, even `null`, still counts as disconnected.
+3. Tell the member that their egghead address must be verified on GitHub. Disconnecting deleted their link and this mode never stores one, so the address is how GitHub finds them. A username in an email does not prove whose GitHub account it is, so it is not enough to restore a link.
+
+**Grants.** Beyond the email flow's grants, the auth writer needs `SELECT` and `DELETE` on `egghead_Account`, and `UPDATE` on `egghead_User.fields`. It already needs `DELETE` on `egghead_Session`. Apply and check these before deploying Disconnect, because members with a link see the button even while GitHub sign-in is off. Until then it fails and changes nothing.
+
+**Leaving this mode.** Only this mode reads the note. Before another mode offers GitHub sign-in to members, it must refuse a member with the note, by link and by address, and read the note again before it stores a session. Before rolling back to code without the note, switch GitHub sign-in off.
 
 ## Local proof
 
