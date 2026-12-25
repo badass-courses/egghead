@@ -120,7 +120,9 @@ Run the existing feed-token dry run on the fresh file, review its match/revocati
 **Read two counts in the dry run before `--apply`:**
 
 - `suppressedByErasure`: members the suppression list keeps out. The sync revokes their token, which is right for someone erased.
-- `liftedButHeld`: members whose lift covers only one of their two addresses, the one in Rails or the one here. **If `activeTokens` is above 0, stop.** The sync would switch off a working feed for that many members. Lift the other address first. If it already ran, lift it and import again: the same feed URL then works again.
+- `liftedButHeld`: members with a lift that isn't enough for the import. Either it covers only one of their two addresses, the one in Rails or the one here, or it came from a sign-in, which names no Rails account. **If `activeTokens` is above 0, stop.** The sync would switch off a working feed for that many members. Run `pnpm returned:lift` for the address that is missing a lift, or that has one from a sign-in. If the sync already ran, do that and import again: the same feed URL then works again.
+
+A listed member can still have a working feed. An erasure deletes the token only when it deletes the account, and the pass holds some accounts back.
 
 Offline exporter verification: `ruby scripts/rails-export-feed-tokens.test.rb` uses synthetic users with no Rails/database and checks HMAC parity, private output, overwrite refusal, incomplete-file cleanup and missing-key refusal.
 
