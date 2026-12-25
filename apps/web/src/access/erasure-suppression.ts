@@ -64,18 +64,23 @@ const accountLiftRows = z.array(
   }),
 );
 const unixMs = (column: string) => `ROUND(UNIX_TIMESTAMP(${column}) * 1000) AS ${column}`;
-async function readAccountLifts(db: Pick<Connection, "execute">) {
+/** With `locked`, reads only those rows and holds them until the transaction ends. */
+async function readAccountLifts(db: Pick<Connection, "execute">, locked: readonly string[] = []) {
   const [rows] = await db.execute<RowDataPacket[]>(
     `SELECT hmac, ${unixMs("liftedAt")}, ${unixMs("railsReturnedAt")}, railsReturnedUserId, ${unixMs("reErasedAt")}
      FROM egghead_ErasureSuppression
-     WHERE liftedAt IS NOT NULL AND railsReturnedAt IS NOT NULL AND railsReturnedUserId IS NOT NULL`,
+     WHERE liftedAt IS NOT NULL AND railsReturnedAt IS NOT NULL AND railsReturnedUserId IS NOT NULL${
+       locked.length > 0 ? ` AND hmac IN (${locked.map(() => "?").join(", ")}) FOR SHARE` : ""
+     }`,
+    [...locked],
   );
   return new Map(accountLiftRows.parse(rows).map((row): [string, AccountLift] => [row.hmac, row]));
 }
 
 /** Reuse the import's guarded target connection, not a second runtime pool.
  * `check` and `contains` hold every listed address, lifted or not. `forAccount` also
- * lets an address through when a lift names the Rails account the row belongs to. */
+ * lets an address through when a lift names the Rails account the row belongs to.
+ * An import that writes calls `confirmLifts` first, inside its write transaction. */
 export function mysqlSuppressionLookup(
   db: Pick<Connection, "execute">,
   now: () => number = Date.now,
@@ -93,13 +98,19 @@ export function mysqlSuppressionLookup(
   };
   const check = createSuppressionCheck({ purpose: "import", key: importKey, contains });
   let lifts: ReturnType<typeof readAccountLifts> | undefined;
+  /** Every address a lift opened, with the account it was opened for. */
+  const opened = new Map<string, string>();
   const forAccount = (railsUserId: string) => {
+    let usedLift = false;
     const containsForAccount = async (hmac: string) => {
       if (!(await contains(hmac))) return false;
       if (!importKey()) return true;
       lifts ??= readAccountLifts(db);
       const lift = (await lifts).get(hmac);
-      return !lift || !liftedForAccount(lift, railsUserId, now());
+      if (!lift || !liftedForAccount(lift, railsUserId, now())) return true;
+      usedLift = true;
+      opened.set(hmac, railsUserId);
+      return false;
     };
     let own: SuppressionCheck | undefined;
     const checkForAccount: SuppressionCheck = async (email) => {
@@ -112,11 +123,24 @@ export function mysqlSuppressionLookup(
       });
       return own(email);
     };
-    return { check: checkForAccount, contains: containsForAccount };
+    return {
+      check: checkForAccount,
+      contains: containsForAccount,
+      /** Whether a lift has let one of this account's addresses through so far. */
+      usedLift: () => usedLift,
+    };
   };
-  return { check, contains, forAccount };
-}
-
-export function mysqlSuppressionCheck(db: Pick<Connection, "execute">) {
-  return mysqlSuppressionLookup(db).check;
+  /** A member erased again since the lifts were read must not be written back. Their
+   * erasure ends the lift before it deletes anything. The shared lock makes it wait for
+   * this transaction, so it then finds whatever was written. */
+  const confirmLifts = async () => {
+    if (opened.size === 0) return;
+    const current = await readAccountLifts(db, [...opened.keys()]);
+    for (const [hmac, railsUserId] of opened) {
+      const lift = current.get(hmac);
+      if (!lift || !liftedForAccount(lift, railsUserId, now()))
+        throw new Error("A lift ended during this import. This batch stopped; run it again.");
+    }
+  };
+  return { check, contains, forAccount, confirmLifts };
 }

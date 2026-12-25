@@ -95,6 +95,12 @@ Do not run these steps during implementation. An approved operator owns the live
 7. Require the committed loader receipt with matching digest and verified count. Reruns are idempotent. Lease the same existing key into both apps and import jobs. Privately verify Ruby/Node digest agreement with an invented known-answer address; do not print a key or real address, or send live mail as a probe.
 8. Before stopping Rails, repeat export and append-only load after intervening erasures. Rails-off waits on a fresh final sync, verified keys, and the deployed two-step self-sign-in behavior. Future erasures append the same normalized HMAC through an approved privacy workflow. Before erasing a newly confirmed subject, run `pnpm erasure:lift-check --hashes <private-subject-hashes-file>` with a reader lease; active lifts cause nonzero exit and require the [explicit approved re-arm](./returned-payer-lift.md#explicit-approved-re-arm). Its completed Axiom/custody receipt event must be strictly after the lift. Historical bootstrap/top-up never re-arms; capture time proves no new erasure. Re-erasure produces the same HMAC, so top-up alone cannot detect it. The desk's external erase wrapper must call the check/re-arm step. Unconfirmed asks and a missed operational re-arm remain residuals. This adds no public erasure endpoint.
 
+## Imports and erasures
+
+**Don't start a progress or feed import while an erasure runs, or the other way round.** An import reads the list once per batch, so it can write back someone whose address was added after that read.
+
+For a member with a lift, the import checks for itself: it reads the lift again in the write transaction and locks it. If the lift has ended, it stops with "A lift ended during this import". Run it again.
+
 ## Fresh feed-token export after this change
 
 **Old feed exports cannot be used for the next import.** The importer requires the current four-column source-HMAC header independently of row validation. Every nonempty data row must contain valid source-HMAC proof before any other validation can reject it. A missing or malformed HMAC on an invalid-token row refuses the whole sync before the target connection or absent-row revocation. Header-only legacy exports and headerless files are refused; an empty current-format export is separately refused as having no valid rows. They have token/email SHA256 but no Rails source email HMAC. A SHA256 cannot be converted back to the address or to the keyed suppression digest. Obtain a fresh export even if an old file otherwise parses successfully.
@@ -110,6 +116,11 @@ bin/rails runner /approved/path/rails-export-feed-tokens.rb /private/new-feed-ex
 The export runs in a repeatable-read, explicitly read-only Rails transaction. The output columns are `rails_user_id,token_sha256,email_sha256,email_hmac`. Only the Rails id and hashes leave Rails. The exclusive mode-600 file never overwrites a file; missing source emails or an export failure remove this attempt's partial file. Require the successful count-only completion receipt before using it. Transfer the completed file through the approved private channel, never attach it to a PR. The historical SQL export constant and old two/three-column CSVs are diagnostic references only, not valid input for a new sync.
 
 Run the existing feed-token dry run on the fresh file, review its match/revocation counts, and obtain the existing live-load approval before `--apply`. Source HMAC evidence uses the same unchanged key as the target suppression list. Suppressed rows are excluded from matches; existing full-sync absent-row revocation and its mass-revoke guard remain in force.
+
+**Read two counts in the dry run before `--apply`:**
+
+- `suppressedByErasure`: members the suppression list keeps out. The sync revokes their token, which is right for someone erased.
+- `liftedButHeld`: members whose lift covers only one of their two addresses, the one in Rails or the one here. **If `activeTokens` is above 0, stop.** The sync would switch off a working feed for that many members. Lift the other address first. If it already ran, lift it and import again: the same feed URL then works again.
 
 Offline exporter verification: `ruby scripts/rails-export-feed-tokens.test.rb` uses synthetic users with no Rails/database and checks HMAC parity, private output, overwrite refusal, incomplete-file cleanup and missing-key refusal.
 

@@ -652,6 +652,16 @@ void test("an approved kept account lifts, dated by the deletion and never by it
     ["already_lifted"],
   );
 });
+void test("someone who asks for no contact after the plan isn't lifted by it", async () => {
+  const f = await keptLiftFixture();
+  const planned = await planReturnedLifts(f);
+  assert.equal(planned.counts.planned, 1);
+  const [row] = f.snapshot.rows;
+  assert.ok(row);
+  row.source = "support_do_not_contact";
+  await assert.rejects(applyKept(f, planned), /lift target changed after plan/);
+  assert.equal(row.liftedAt, null);
+});
 void test("activity since a re-erasure never brings a kept account back", async () => {
   const f = await keptLiftFixture();
   const planned = await planReturnedLifts(f);

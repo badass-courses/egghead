@@ -17,13 +17,20 @@ import type { CbContentCatalog } from "../progress/import-catalog";
 const fixture = vi.hoisted(() => {
   const hashes: string[] = [];
   const lifts: Record<string, unknown>[] = [];
+  /** What the write transaction finds, when it isn't what the plan read. */
+  const liftsAtWrite: Record<string, unknown>[] | null = null;
+  const users: Record<string, unknown>[] = [];
   return {
     source: "rails-source@example.test",
     target: "cb-target@example.test",
     hashes,
     lifts,
+    liftsAtWrite: liftsAtWrite as Record<string, unknown>[] | null,
+    users,
     execute: vi.fn(),
     query: vi.fn(),
+    commit: vi.fn(),
+    rollback: vi.fn(),
     open: vi.fn(),
   };
 });
@@ -39,8 +46,8 @@ vi.mock("../db/local-docker", () => ({
       execute: fixture.execute,
       query: fixture.query,
       beginTransaction: vi.fn(),
-      commit: vi.fn(),
-      rollback: vi.fn(),
+      commit: fixture.commit,
+      rollback: fixture.rollback,
     };
   },
 }));
@@ -63,15 +70,19 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
   fixture.hashes = [];
   fixture.lifts = [];
+  fixture.liftsAtWrite = null;
+  fixture.users = [{ id: "cb-crossed", email: fixture.target, legacyRailsUserId: "1" }];
   fixture.open.mockReset();
+  fixture.commit.mockReset();
+  fixture.rollback.mockReset().mockResolvedValue(undefined);
   fixture.execute.mockReset();
   fixture.query.mockReset();
   fixture.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("FOR SHARE")) return [fixture.liftsAtWrite ?? fixture.lifts, []];
     if (sql.includes("railsReturnedUserId")) return [fixture.lifts, []];
     if (sql.includes("egghead_ErasureSuppression"))
       return [fixture.hashes.map((hash) => ({ hmac: hash })), []];
-    if (sql.includes("egghead_User"))
-      return [[{ id: "cb-crossed", email: fixture.target, legacyRailsUserId: "1" }], []];
+    if (sql.includes("egghead_User")) return [fixture.users, []];
     throw new Error("Unexpected read or write");
   });
   fixture.query.mockImplementation(() => {
@@ -95,8 +106,9 @@ for (const side of ["source", "target"] as const) {
       ],
       { apply: true, importId: "fixture" },
     );
-    expect(result.matched).toBe(0);
-    expect(result.affectedRows).toBe(0);
+    expect(result).toMatchObject({ matched: 0, held: 1, affectedRows: 0 });
+    // Nobody lifted them, so losing the token is right.
+    expect(result.liftedButHeldRailsIds).toEqual([]);
     expect(fixture.query).not.toHaveBeenCalled();
   });
   it(`progress batch blocks crossed-address ${side} before progress writes`, async () => {
@@ -145,18 +157,19 @@ describe("addresses lifted for one Rails account", () => {
     reErasedAt: null,
     ...row,
   });
-  const feed = async () => {
+  const feedBatch = async (railsIds = ["1"], apply = false) => {
     vi.spyOn(Date, "now").mockReturnValue(now.getTime());
-    const row = {
-      railsUserId: "1",
+    const rows = railsIds.map((railsUserId) => ({
+      railsUserId,
       tokenSha256: "a".repeat(64),
       emailSha256: null,
       emailHmac: hmac(fixture.source),
-    };
+    }));
     const connection = await createEggheadMysqlConnection();
-    return (await importBatch(connection, [row], { apply: false, importId: "fixture" })).matched;
+    return importBatch(connection, rows, { apply, importId: "fixture" });
   };
-  const progress = async () => {
+  const feed = async () => (await feedBatch()).matched;
+  const progress = async (railsIds = [1]) => {
     const receipt = emptyProgressImportReceipt({
       mode: "dry_run",
       runId: "fixture",
@@ -167,9 +180,13 @@ describe("addresses lifted for one Rails account", () => {
     });
     await importProgressBatch({
       db: await createEggheadMysqlConnection(),
-      users: [
-        { railsUserId: 1, email: fixture.source, lastActiveAt: now, lessons: [], series: [] },
-      ],
+      users: railsIds.map((railsUserId) => ({
+        railsUserId,
+        email: fixture.source,
+        lastActiveAt: now,
+        lessons: [],
+        series: [],
+      })),
       catalog,
       receipt,
       unmapped: new UnmappedContentTally(),
@@ -186,6 +203,52 @@ describe("addresses lifted for one Rails account", () => {
   it("both imports take the member whose Rails account the lift names", async () => {
     expect(await feed()).toBe(1);
     expect(await progress()).toBe(1);
+  });
+  it.each([
+    ["first", ["9", "1"]],
+    ["last", ["1", "9"]],
+  ])("the deleted account at the same address stays out, listed %s", async (_order, railsIds) => {
+    // Even if a member here still carries the deleted account's id.
+    fixture.users.push({ id: "cb-deleted", email: fixture.target, legacyRailsUserId: "9" });
+    expect(await feedBatch(railsIds)).toMatchObject({
+      matchedRailsIds: ["1"],
+      held: 1,
+      liftedButHeldRailsIds: [],
+    });
+    expect(await progress(railsIds.map(Number))).toBe(1);
+  });
+  it.each(["source", "target"] as const)(
+    "feed names a member whose lift covers only the %s address",
+    async (side) => {
+      fixture.lifts = [lift(fixture[side])];
+      expect(await feedBatch()).toMatchObject({
+        matched: 0,
+        held: 1,
+        liftedButHeldRailsIds: ["1"],
+      });
+    },
+  );
+  it("feed writes in one transaction, after reading the lifts again", async () => {
+    fixture.query.mockResolvedValue([{ affectedRows: 1 }]);
+    expect(await feedBatch(["1"], true)).toMatchObject({ matched: 1, affectedRows: 1 });
+    expect(fixture.commit).toHaveBeenCalledOnce();
+    expect(fixture.rollback).not.toHaveBeenCalled();
+  });
+  it.each<[string, () => Record<string, unknown>[]]>([
+    ["was cleared", () => [lift(fixture.source)]],
+    [
+      "was followed by an erasure",
+      () => [
+        lift(fixture.source),
+        lift(fixture.target, { reErasedAt: ms("2026-12-09T00:00:00Z") }),
+      ],
+    ],
+  ])("feed writes nothing when a lift %s after it was read", async (_case, atWrite) => {
+    fixture.liftsAtWrite = atWrite();
+    await expect(feedBatch(["1"], true)).rejects.toThrow("A lift ended during this import");
+    expect(fixture.query).not.toHaveBeenCalled();
+    expect(fixture.rollback).toHaveBeenCalledOnce();
+    expect(fixture.commit).not.toHaveBeenCalled();
   });
   it.each<[string, () => void]>([
     ["only the source address is lifted", () => void fixture.lifts.pop()],

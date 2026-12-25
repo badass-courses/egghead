@@ -814,6 +814,8 @@ export async function writePlannedRows(
   writes: readonly PlannedWrite[],
   receipt: ProgressImportReceipt,
   options: ProgressImportWriteOptions,
+  /** Runs first in each transaction, and throws to stop it. */
+  confirm: () => Promise<void> = async () => undefined,
 ) {
   await runInOrder(chunks(writes, receipt.maxRowsPerTransaction), async (group) => {
     if (options.insertsOnly && group.some((write) => write.action !== "insert")) {
@@ -832,6 +834,7 @@ export async function writePlannedRows(
     const started = performance.now();
     try {
       await db.beginTransaction();
+      await confirm();
       await writeInserts(
         db,
         group.filter((write) => write.action === "insert"),
@@ -1047,7 +1050,7 @@ export async function importProgressBatch(
     cbUserIds: [...new Set(writes.map((write) => write.cbUserId))],
     runId: receipt.runId,
   });
-  await writePlannedRows(db, writes, receipt, input);
+  await writePlannedRows(db, writes, receipt, input, lookup.confirmLifts);
 }
 
 /**
