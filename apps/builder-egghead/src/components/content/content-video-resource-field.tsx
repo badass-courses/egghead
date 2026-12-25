@@ -8,10 +8,9 @@ import { LessonPlayer } from '@/app/(content)/_components/lesson-player'
 import { NewLessonVideoForm } from '@/app/(content)/_components/new-lesson-video-form'
 import { SimplePostPlayer } from '@/app/(content)/posts/_components/post-player'
 import Spinner from '@/components/spinner'
-import { env } from '@/env.mjs'
 import { useTranscript } from '@/transcript-editor/use-transcript'
 import { api } from '@/trpc/react'
-import { pollVideoResource } from '@/utils/poll-video-resource'
+import { videoRefetchInterval } from '@/utils/video-refetch-interval'
 import type { MuxPlayerRefAttributes } from '@mux/mux-player-react'
 import { Shuffle, TrashIcon, Unlink } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
@@ -34,7 +33,6 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from '@coursebuilder/ui'
-import { useSocket } from '@coursebuilder/ui/hooks/use-socket'
 
 /**
  * Base interface that any content resource must implement
@@ -133,6 +131,8 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 		},
 		{
 			enabled: Boolean(videoResourceId),
+			refetchInterval: ({ state }) =>
+				videoRefetchInterval(videoResourceId, state.data),
 		},
 	)
 
@@ -144,12 +144,7 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	const [showDetachConfirmation, setShowDetachConfirmation] =
 		React.useState(false)
 
-	const {
-		transcript,
-		setTranscript,
-		setIsProcessing: setIsTranscriptProcessing,
-		TranscriptDialog,
-	} = useTranscript({
+	const { transcript, TranscriptDialog } = useTranscript({
 		videoResourceId: videoResource?.id,
 		initialTranscript: videoResource?.transcript,
 	})
@@ -159,58 +154,6 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 	const [thumbnailTime, setThumbnailTime] = React.useState(
 		form.watch('fields.thumbnailTime') || 0,
 	)
-
-	// Socket connection for video and transcript updates
-	useSocket({
-		room: videoResource?.id,
-		host: env.NEXT_PUBLIC_PARTY_KIT_URL,
-		onMessage: async (messageEvent) => {
-			try {
-				const data = JSON.parse(messageEvent.data)
-
-				switch (data.name) {
-					case 'video.asset.ready':
-					case 'videoResource.created':
-						if (data.body.id) {
-							refetch()
-						}
-						break
-					case 'transcript.ready':
-						setTranscript(data.body)
-						setIsTranscriptProcessing(false)
-						refetch()
-						break
-					case 'video.asset.attached':
-						console.log('video.asset.attached', data.body)
-						setVideoResourceId(data.body.videoResourceId)
-						refetch()
-						break
-					case 'video.asset.detached':
-						setVideoResourceId(undefined)
-						refetch()
-						break
-					default:
-						break
-				}
-			} catch (error) {
-				// nothing to do
-			}
-		},
-	})
-
-	// Effect to poll video resource until it's ready
-	React.useEffect(() => {
-		async function pollVideo() {
-			if (videoResource?.id) {
-				await pollVideoResource(videoResource.id).next()
-				refetch()
-			}
-		}
-
-		if (!['ready', 'errored'].includes(videoResource?.state || '')) {
-			pollVideo()
-		}
-	}, [videoResource?.state, videoResource?.id, refetch])
 
 	const { mutateAsync: detachFromPost } =
 		api.videoResources.detachFromPost.useMutation()

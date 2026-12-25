@@ -81,9 +81,9 @@ export function signInLinkUrl(
  * Off the request path: choose exactly one email for a confirmed start and
  * mint its token. The browser already has its neutral response. A parked paid
  * intent, which Support owns, gets a plain payment-received note with no link,
- * also when the address now belongs to Rails: nobody who paid is sent to pay
- * again. No URL ever carries the email or its HMAC. The Rails mail points at the
- * public classic pricing page: no token, identity or capability.
+ * also when the address now belongs to Rails: nobody whose payment is held is
+ * sent to pay again. No URL ever carries the email or its HMAC. The Rails mail
+ * points at the public classic pricing page: no token, identity or capability.
  */
 export async function planSignupStartEmail(
   input: {
