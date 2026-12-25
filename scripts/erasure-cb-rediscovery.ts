@@ -10,8 +10,9 @@ const SIGN_IN_TABLES = new Set([
   "egghead_Account",
   "egghead_ResourceProgress",
 ]);
-/** Sign-in links are dated to the second, and two clocks can differ a little. */
-const DOUBT_MS = 1000;
+/** The delete has the database's time, but the app dates many rows by its own
+ * clock, and that can be ahead. A row from the first minute could be older. */
+const DOUBT_MS = 60000;
 
 const rowOf = (hit: Hit) => JSON.stringify(hit.key);
 const rowsOf = (hits: Hit[]) => new Set(hits.map(rowOf));

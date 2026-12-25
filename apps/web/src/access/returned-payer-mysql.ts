@@ -58,13 +58,24 @@ export async function readLiftSnapshot(db: BridgeDb, hmacs?: string[], lock = fa
     );
   return { rows, users };
 }
+/** A kept account's audit row says which proof its lift stands on. Both columns
+ * hold 32 characters. */
+const keptAuthority = {
+  deletion_opt_out: "rails_kept_deletion_opt_out",
+  leftover_change_request: "rails_kept_change_request",
+  read_by_person: "rails_kept_read_by_person",
+} as const;
 async function audit(
   db: BridgeDb,
   input: {
     id: string;
     hmac: string;
-    action: "returned_on_rails" | "re_erasure";
-    authority: "rails_return_proof" | "axiom_completed_episode" | "custody_erase_receipt";
+    action: "returned_on_rails" | "kept_on_rails" | "re_erasure";
+    authority:
+      | "rails_return_proof"
+      | (typeof keptAuthority)[keyof typeof keptAuthority]
+      | "axiom_completed_episode"
+      | "custody_erase_receipt";
     at: string;
     planHash: string;
     proofHash: string;
@@ -121,8 +132,8 @@ export function returnedLiftMysqlStore(db: BridgeDb): LiftStore {
             await audit(db, {
               id: bridgeHash(`returned-lift:${input.planHash}:${after.hmac}`),
               hmac: after.hmac,
-              action: "returned_on_rails",
-              authority: "rails_return_proof",
+              action: input.moveProof ? "kept_on_rails" : "returned_on_rails",
+              authority: input.moveProof ? keptAuthority[input.moveProof] : "rails_return_proof",
               at: input.at,
               planHash: input.planHash,
               proofHash: input.proofHash,
