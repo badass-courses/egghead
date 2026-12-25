@@ -6,27 +6,30 @@ import type { Client } from './requests'
 /** Fixed lines. `payable`: a closed checkout may still take money, so someone
  * should look at it. `forbidden`: this app's Stripe key lacks read access to
  * Invoices, so no session with a tried card can be closed. `unchecked`: this
- * request closed a session but its first read after the close failed, so
- * nothing says whether money can still come in. It carries only the session's
- * support reference.
+ * request closed a session, or may have (its close failed and so did the read
+ * after), or found it just closed, and that read failed, so nothing says
+ * whether money can still come in. It carries only the session's support
+ * reference.
  */
 export const BILLING_ALERTS = {
 	signup: {
 		payable: '[signup] Expired signup checkout may still be payable alert=signup-expired-still-payable',
 		forbidden: '[signup] Stripe key cannot read invoices alert=signup-invoices-forbidden',
-		unchecked: '[signup] Closed a signup checkout, but could not check it alert=signup-closed-unchecked',
+		unchecked:
+			'[signup] Closed, or may have closed, a signup checkout, but could not check it alert=signup-closed-unchecked',
 	},
 	team: {
 		payable: '[team] Expired team checkout may still be payable alert=team-expired-still-payable',
 		forbidden: '[team] Stripe key cannot read invoices alert=team-invoices-forbidden',
-		unchecked: '[team] Closed a team checkout, but could not check it alert=team-closed-unchecked',
+		unchecked:
+			'[team] Closed, or may have closed, a team checkout, but could not check it alert=team-closed-unchecked',
 	},
 	individual: {
 		payable:
 			'[checkout] Expired individual checkout may still be payable alert=individual-expired-still-payable',
 		forbidden: '[checkout] Stripe key cannot read invoices alert=individual-invoices-forbidden',
 		unchecked:
-			'[checkout] Closed an individual checkout, but could not check it alert=individual-closed-unchecked',
+			'[checkout] Closed, or may have closed, an individual checkout, but could not check it alert=individual-closed-unchecked',
 	},
 } as const
 type Flow = keyof typeof BILLING_ALERTS
@@ -54,11 +57,24 @@ export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
  * a session part way to settled read again (`SETTLE_READS`). One found already
  * expired is checked once.
  */
+export function logUnchecked(flow: Flow, sessionId: string) {
+	console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(sessionId)}`)
+}
+
+/** After a close that threw, the session may have closed anyway: a failed read
+ * of it then raises `unchecked`.
+ */
+export const readAfterFailedClose = <T>(read: Promise<T>, flow: Flow, sessionId: string) =>
+	read.catch((error: unknown) => {
+		logUnchecked(flow, sessionId)
+		throw error
+	})
+
 export async function assertSettled(stripe: Client, session: Session, flow: Flow, justClosed: boolean) {
 	// The first read has the same 3 s as each re-read. After a close, a failure
 	// here is the one sign left that the session may still take money.
 	const billing = await withinReadLimit(readBilling(stripe, session, flow)).catch((error: unknown) => {
-		if (justClosed) console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(session.id)}`)
+		if (justClosed) logUnchecked(flow, session.id)
 		throw error
 	})
 	if (isSessionSettled(billing)) return

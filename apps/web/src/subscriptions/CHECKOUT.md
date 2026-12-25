@@ -754,11 +754,12 @@ same name.
   the read before it saw. A session found already expired is read once.
   Overlapping clicks can log the same subscription more than once.
 
-- **`signup-closed-unchecked`: act now.** Builder closed the session, but its
-  first read after the close failed or took more than 3 s, so nothing says
-  whether money can still come in. The line carries only `reference`, the
-  session's support reference (the first 12 characters of the SHA-256 of its
-  id), and never the buyer. Web logs only the failed request, never the session:
+- **`signup-closed-unchecked`: act now.** Builder closed the session, or may
+  have: its close failed and so did the read after it. Or it found the session
+  just closed by another click. Either way the read failed or took more than
+  3 s, so nothing says whether money can still come in. The line carries only
+  `reference`, the session's support reference (the first 12 characters of the
+  SHA-256 of its id), and never the buyer. Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
   - a signed-in individual checkout logs its kept-reservation line with

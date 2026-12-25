@@ -345,7 +345,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
           });
         }
         if (path === oldLookup + "/expire") {
-          expect(request.headers.get("idempotency-key")).toBe("egghead-expire-" + old.token);
+          // Builder sends no key of its own: Stripe would replay a stored failure.
+          expect(request.headers.get("idempotency-key") ?? "").not.toMatch(/^egghead-/);
           // Stripe replays a repeated close under the same key.
           if (old.status !== "expired") {
             expect(old.status).toBe("open");

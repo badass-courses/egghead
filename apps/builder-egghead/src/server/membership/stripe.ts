@@ -22,7 +22,7 @@ import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 import { canCloseSession } from '@egghead/core/session-billing'
-import { assertSettled, readBilling } from './session-billing'
+import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -163,13 +163,16 @@ async function expire(stripe: Client, input: Expire, env: Environment) {
 	// Paid, or closed by another click, since the session was read.
 	if (!canCloseSession(await readBilling(stripe, session, 'individual')))
 		return finished(await read(), true)
+	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
+	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
+	// close is refused by Stripe and read again below.
 	const closed = await stripe.checkout.sessions
-		.expire(session.id, {}, { idempotencyKey: 'egghead-expire-' + input.attempt })
+		.expire(session.id)
 		.catch(async (error: unknown) => {
 			// The buyer may pay between the read and the expire, and Stripe then
 			// refuses it. A finished session reports its status; anything else
 			// stays an error.
-			const again = await read()
+			const again = await readAfterFailedClose(read(), 'individual', session.id)
 			if (again.status === 'open') throw error
 			return again
 		})
