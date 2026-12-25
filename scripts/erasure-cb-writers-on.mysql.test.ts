@@ -13,6 +13,7 @@ import { z } from "zod";
 import { createMysqlSelfServiceStore } from "../apps/web/src/db/erasure-self-service";
 import * as schema from "../apps/web/src/db/schema";
 import { PROGRESS_WRITES } from "../apps/web/src/progress/progress-writer";
+import { ownSignIn } from "../apps/web/test/auth/email-link-click";
 import { heldChanges } from "./erasure-cb-held";
 import { ErasureError } from "./erasure-cb-evidence";
 import { keyed, sha, type Change, type Column, type Row } from "./erasure-cb-model";
@@ -602,6 +603,47 @@ void test("a sign-in that would lift the block waits for the pass, and finds the
     );
     assert.equal(await lifting, true);
     assert.equal(await usersNamed(f, "target"), 0);
+  }));
+
+void test("a person who asks for a link while the pass deletes them gets a new, empty account", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    const email = "erase@example.invalid";
+    const pool = mysql.createPool({ uri: f.raw, timezone: "Z", connectionLimit: 1 });
+    try {
+      const signIn = ownSignIn({ pool, email, key });
+      let asking: Promise<boolean> | undefined;
+      // The form waits for the pass. The link's row then holds the address
+      // again, so the last scan stops the run, after everyone was done.
+      await assert.rejects(
+        apply(f, argv, {
+          beforeMutations: async (candidate) => {
+            if (candidate.id !== "target") return;
+            asking = signIn.askForLink();
+            await untilLockWait(f);
+          },
+        }),
+        /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+      );
+      assert.equal(await asking, true);
+      assert.equal(await usersNamed(f, "target"), 0);
+      assert.equal(await usersNamed(f, "second"), 0);
+
+      const clicked = await signIn.clickLink();
+      assert.equal(clicked.status, 302);
+      assert.equal(clicked.headers.get("location"), "https://sign-in.example.test/profile");
+      assert.ok(clicked.headers.getSetCookie().some((value) => value.includes("session-token=")));
+      const theirs = (sql: string) => count(f, sql, [email]);
+      assert.equal(await theirs("SELECT COUNT(*) AS n FROM egghead_User WHERE email = ?"), 1);
+      const joined = (table: string) =>
+        theirs(
+          `SELECT COUNT(*) AS n FROM ${table} t JOIN egghead_User u ON u.id = t.userId WHERE u.email = ?`,
+        );
+      assert.equal(await joined("egghead_Session"), 1);
+      assert.equal(await joined("egghead_Purchase"), 0);
+    } finally {
+      await pool.end();
+    }
   }));
 
 void test("blocks added while the pass runs are left for the next run", async () =>
