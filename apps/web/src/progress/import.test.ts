@@ -16,6 +16,7 @@ import {
   resourceProgress,
   users as usersTable,
 } from "../db/schema";
+import { mysqlSuppressionLookup } from "../access/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { getPrivateLearningProgress } from "../profile/data";
 import { syncCourseProgressForUser } from "./course-progress";
@@ -715,6 +716,75 @@ describe.skipIf(!testDatabaseUrl)(
         expect(await snapshot(db)).toEqual(before);
       },
     );
+
+    it("imports a lifted member's history for the Rails account the lift names, and no other", async () => {
+      const email = "alpha@example.test";
+      // An older erasure, the return and the lift, all within one second.
+      const run = async (
+        railsReturnedUserId: string | null,
+        onBeforeWrite: () => Promise<void> = async () => undefined,
+      ) => {
+        await db.execute("DELETE FROM egghead_ErasureSuppression");
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, reErasedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02 00:00:00.300', '2025-12-02 00:00:00.200', '2025-12-02 00:00:00.100', ?)",
+          [await suppressionHmac(email, "synthetic-progress-fixture-key"), railsReturnedUserId],
+        );
+        const receipt = await runProgressImport({
+          db,
+          apply: true,
+          onBeforeWrite,
+          // The deleted account at the same address, then the member.
+          source: memoryRailsProgressSource(
+            [99, 101].map((railsUserId) => ({
+              railsUserId,
+              email,
+              lastActiveAt: RAILS_DAY(11),
+              lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: RAILS_DAY(11) }],
+              series: [],
+            })),
+          ),
+        });
+        return [receipt.users.suppressedByErasure, receipt.rows.toInsert + receipt.rows.toUpdate];
+      };
+      const before = await snapshot(db);
+      expect(await run("102")).toEqual([2, 0]);
+      expect(await run(null)).toEqual([2, 0]);
+      // Erased again after planning, just before the write.
+      const erased = run("101", async () => {
+        await db.execute("UPDATE egghead_ErasureSuppression SET liftedAt = NULL");
+      });
+      await expect(erased).rejects.toThrow("A lift ended during this import");
+      expect(await snapshot(db)).toEqual(before);
+      expect(await run("101")).toEqual([1, 1]);
+      expect(await snapshot(db)).not.toEqual(before);
+    });
+
+    it("an erasure waits for a write that relies on the lift", async () => {
+      const email = "alpha@example.test";
+      const hmac = await suppressionHmac(email, "synthetic-progress-fixture-key");
+      await db.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02', '2025-12-01', '101')",
+        [hmac],
+      );
+      const lookup = mysqlSuppressionLookup(db);
+      expect(await lookup.forAccount("101").check(email)).toBe(false);
+      const eraser = await openUtcConnection(assertLocalTestDatabase(testDatabaseUrl ?? ""));
+      const lockRow = () =>
+        eraser.execute(
+          "SELECT hmac FROM egghead_ErasureSuppression WHERE hmac = ? FOR UPDATE NOWAIT",
+          [hmac],
+        );
+      try {
+        await db.beginTransaction();
+        await lookup.confirmLifts();
+        await expect(lockRow()).rejects.toThrow(/NOWAIT/);
+        await db.rollback();
+        await expect(lockRow()).resolves.toBeDefined();
+      } finally {
+        await db.rollback();
+        await eraser.end();
+      }
+    });
 
     it.each([null, "", " \t\r\n", "\0\v\f"])(
       "holds normalized-empty Rails email %j despite a legacy-id match",

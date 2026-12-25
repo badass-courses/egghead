@@ -211,7 +211,7 @@ function exportText(lines: readonly string[], exportedAt = EXPORT_ANCHOR_ISO) {
   }
   const manifest = JSON.stringify({
     kind: "manifest",
-    format: "egghead-rails-access-export/v3",
+    format: "egghead-rails-access-export/v4",
     exportedAt,
     counts,
   });
@@ -330,6 +330,26 @@ async function planShaIn(out: string) {
 
 function opFor(ops: readonly DeltaOp[], kind: DeltaOp["kind"], id: string) {
   return ops.find((op) => op.kind === kind && op.key.endsWith(`:${id}`));
+}
+
+/** How many old grants a dry run doesn't give, and the list's sha. */
+const notGivenIn = async (out: string) => {
+  const receipt = await readFile(path.join(out, "receipt.json"), "utf8");
+  const found = /"legacyNotGiven":\{"count":(\d+),"sha256":"([0-9a-f]{64})"/.exec(
+    JSON.stringify(JSON.parse(receipt)),
+  );
+  assert.ok(found?.[1] && found[2]);
+  return { count: Number(found[1]), sha: found[2] };
+};
+
+/** The old grant of a person whose subscription is `78<person>`. */
+const oldGrantId = (person: string) =>
+  ids.backingEntitlement("rails_legacy_subscription", `78${person}`, person);
+
+/** An old subscription of member 103, as an export line. */
+function oldPlanLine(match: Parameters<typeof backingGrant>[4], id = "7801") {
+  const dates = { currentPeriodEnd: "2026-11-30" };
+  return JSON.stringify(backingGrant("legacy_subscription", id, "103", dates, match));
 }
 
 void describe("CLI fixture clock", () => {
@@ -2683,10 +2703,10 @@ void describe(
      * This runs the app's SQL and verdict exactly as readAccessEntitlementsForUser
      * and evaluateContentAccessForUser do; only the session clock differs.
      */
-    async function runtimeAccess(userId: string, legacyRailsPlaylistId = 555) {
+    async function runtimeAccess(userId: string, legacyRailsPlaylistId = 555, clockMs = NOW_MS) {
       const connection = await docker.createEggheadMysqlConnection();
       try {
-        await connection.query("SET TIMESTAMP = ?", [NOW_MS / 1000]);
+        await connection.query("SET TIMESTAMP = ?", [clockMs / 1000]);
         const [clock] = await connection.query(
           "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) AS ms",
         );
@@ -2695,8 +2715,8 @@ void describe(
           Array.isArray(clock)
             ? clock.map((row) => Number("ms" in row ? row["ms"] : Number.NaN))
             : [],
-          [NOW_MS],
-          "the database clock is pinned to NOW_ISO",
+          [clockMs],
+          "the database clock is pinned",
         );
         const [rows] = await connection.execute<AccessEntitlementRow[]>(
           evaluate.ACCESS_ENTITLEMENT_ROWS_SQL,
@@ -3843,11 +3863,13 @@ void describe(
     });
     void test("verified self sign-in lifts access while preserving the audit row and send/import suppression", async () => {
       const f = await selfServiceFixture();
-      const { mysqlSuppressionCheck, runtimeSuppressionCheck } =
+      const { mysqlSuppressionLookup, runtimeSuppressionCheck } =
         await import("../apps/web/src/access/erasure-suppression");
+      const heldByImports = () =>
+        mysqlSuppressionLookup(docker.getEggheadMysqlPool()).check(f.email);
       const { createErasureSelfService } =
         await import("../apps/web/src/coursebuilder/erasure-self-service");
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       const logs: object[] = [];
       const service = createErasureSelfService({
         store: f.repository,
@@ -3868,7 +3890,7 @@ void describe(
       assert.ok(rows[0]?.["liftedAt"]);
       assert.equal(logs.length, 1);
       assert.ok(!JSON.stringify(logs).includes(f.email) && !JSON.stringify(logs).includes(f.hmac));
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       assert.equal(await runtimeSuppressionCheck("access")(f.email), false);
       assert.equal(await runtimeSuppressionCheck("send")(f.email), true);
       assert.equal(await runtimeSuppressionCheck("import")(f.email), true);
@@ -3911,6 +3933,9 @@ void describe(
         underGrantUsers: 0,
         overGrantUsers: 0,
         missingIdentityUsers: 0,
+        coveredClosed: 0,
+        coveredChecked: 0,
+        coveredWithoutAccountGrant: [],
       });
 
       // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
@@ -4940,6 +4965,479 @@ void describe(
         assert.equal((await rollback([])).code, 1, "a second rollback cannot delete anything");
         const again = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
         assert.equal(again.code, 0, again.stderr);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the CLI closes the covered grant on its own approval, and rollback restores it exactly", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-covered-"));
+      const images = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const covered = ids.backingEntitlement("rails_legacy_subscription", "7801", "103");
+      const accept = FIXTURE_ACCEPT_ARGS.map((arg) =>
+        arg === "rails_legacy_subscription=1" ? "rails_legacy_subscription=2" : arg,
+      );
+      const runCli = (file: string, out: string, extra: readonly string[]) =>
+        cliRaw(["--export", file, "--out", out, ...extra]);
+      const write = ["--apply", "--confirm-database", database];
+      const july = await images();
+      try {
+        // As it is today: member 103 holds the account grant and the old one.
+        const clock = Date.now();
+        const first = await writeExportIn(
+          dir,
+          "first.jsonl",
+          [...novemberData(), oldPlanLine({})],
+          0,
+          () => clock,
+        );
+        const firstOut = path.join(dir, "first");
+        const dry = await runCli(first, firstOut, accept);
+        assert.equal(dry.code, 0, dry.stderr);
+        const applied = await runCli(first, firstOut, [
+          ...accept,
+          ...write,
+          "--expect-plan",
+          await planShaIn(firstOut),
+        ]);
+        assert.equal(applied.code, 0, applied.stderr);
+        const both = await images();
+
+        const second = await writeExportIn(
+          dir,
+          "second.jsonl",
+          [
+            ...novemberData(),
+            oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+          ],
+          0,
+          () => clock,
+        );
+        const out = path.join(dir, "second");
+        const reviewed = await cli(["--export", second, "--out", out]);
+        assert.equal(reviewed.code, 0, reviewed.stderr);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(reviewed.stderr, /covered_by_account_grant 1 \(these people keep Pro/);
+        assert.match(reviewed.stderr, /other access removals 0;/);
+        assert.deepEqual(await images(), both, "a dry run writes nothing");
+        const unapproved = await apply(second, out, [
+          "--expect-plan",
+          await planShaIn(out),
+          "--allow-large-revoke",
+        ]);
+        assert.equal(unapproved.code, 1);
+        assert.match(unapproved.stderr, /check that list against Stripe/);
+        const receipt: unknown = JSON.parse(await readFile(path.join(out, "receipt.json"), "utf8"));
+        const sha = /"coveredByAccountGrant":\{"count":1,"sha256":"([0-9a-f]{64})"/.exec(
+          JSON.stringify(receipt),
+        )?.[1];
+        assert.ok(sha);
+
+        const approval = ["--accept-covered-by-account-grant", sha];
+        const approved = path.join(dir, "approved");
+        const ready = await cli(["--export", second, "--out", approved, ...approval]);
+        assert.match(ready.stderr, /gate pass/);
+        const planSha = await planShaIn(approved);
+        const plan = parsePlan(await readFile(path.join(approved, "plan.json"), "utf8"));
+        assert.deepEqual(
+          plan.ops.map((op) => [op.kind, op.kind === "entitlement_revoke" ? op.reason : null]),
+          [["entitlement_revoke", "covered_by_account_grant"]],
+        );
+        const done = await apply(second, approved, ["--expect-plan", planSha, ...approval]);
+        assert.equal(done.code, 0, done.stderr);
+        const [row] = await query(
+          "SELECT deletedAt, metadata FROM egghead_Entitlement WHERE id = ?",
+          [covered],
+        );
+        assert.ok(row?.["deletedAt"]);
+        assert.match(JSON.stringify(row["metadata"]), /"revokedReason":"covered_by_account_grant"/);
+        assert.match(
+          JSON.stringify(
+            JSON.parse(await readFile(path.join(approved, "apply-receipt.json"), "utf8")),
+          ),
+          /"coveredClosed":1,"coveredChecked":1,"coveredWithoutAccountGrant":\[\]/,
+          "checked again on the rows after the run",
+        );
+
+        // A second run with the same facts changes nothing.
+        const closed = await images();
+        const again = path.join(dir, "again");
+        const repeat = await cli(["--export", second, "--out", again]);
+        assert.match(repeat.stderr, /: 0 changes;/);
+        assert.match(repeat.stderr, /covered_by_account_grant 0 /);
+        assert.deepEqual(await images(), closed);
+
+        const rolled = await cliRaw(
+          [
+            "--plan",
+            path.join(approved, "plan.json"),
+            "--applied",
+            path.join(approved, "cursor.json"),
+            "--expect-plan",
+            planSha,
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(rolled.code, 0, rolled.stderr);
+        assert.deepEqual(await images(), both, "every column as it was before the run");
+
+        // The first plan, saved as a file from before this rule: it knows none
+        // of the new inputs, and it still rolls back.
+        const saved: unknown = JSON.parse(await readFile(path.join(firstOut, "plan.json"), "utf8"));
+        assert.ok(typeof saved === "object" && saved !== null);
+        const inputs: unknown = Reflect.get(saved, "gateInputs");
+        assert.ok(typeof inputs === "object" && inputs !== null);
+        for (const key of [
+          "acceptCoveredByAccountGrant",
+          "acceptLegacyNotGiven",
+          "giveLegacyGrants",
+        ])
+          assert.ok(Reflect.deleteProperty(inputs, key));
+        const older = path.join(dir, "older-plan.json");
+        await writeFile(older, JSON.stringify(saved), { mode: 0o600 });
+        const undone = await cliRaw(
+          [
+            "--plan",
+            older,
+            "--applied",
+            path.join(firstOut, "cursor.json"),
+            "--expect-plan",
+            await planShaIn(firstOut),
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(undone.code, 0, undone.stderr);
+        assert.deepEqual(await images(), july, "back to before the first import");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the app gives Pro until the account grant ends, and not after", async () => {
+      await resetToJuly();
+      const load = async (match: Parameters<typeof backingGrant>[4]) => {
+        const source = exportWith([oldPlanLine(match)]);
+        const analysis = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+        await applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), { batchSize: 5 }, source);
+      };
+      await load({});
+      const user = ids.user("103");
+      const ends = Date.parse("2026-12-15T00:00:00.000Z");
+      assert.equal((await runtimeAccess(user, 555, ends)).granted, true, "the bug: never ends");
+      await load({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true });
+      assert.equal((await runtimeAccess(user)).granted, true);
+      assert.equal((await runtimeAccess(user, 555, ends - 1000)).granted, true);
+      assert.equal((await runtimeAccess(user, 555, ends)).granted, false);
+    });
+
+    void test("one grant per plan: the check after an apply reads the real rows", async () => {
+      await resetToJuly();
+      const both = exportWith([oldPlanLine({})]);
+      const first = await run.analyzeDatabase(db, both, NOW_MS, SMALL);
+      await applyAll(first.plan.ops, cursorFor(first.plan.ops), { batchSize: 50 }, both);
+      const source = exportWith([
+        oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+      ]);
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      const done = await applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 50 }, source);
+      assert.equal(done.verify.coveredClosed, 1);
+      assert.deepEqual(done.verify.coveredWithoutAccountGrant, []);
+      // Something closes their account grant after the plan was checked.
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+        [ids.user("103")],
+      );
+      const again = await applyAll(plan.ops, done.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(again.verify.coveredWithoutAccountGrant, [
+        ids.backingEntitlement("rails_legacy_subscription", "7801", "103"),
+      ]);
+    });
+
+    void test("one grant per plan: the check after an apply sees covered people who had no old grant to close", async () => {
+      await resetToJuly();
+      const row = ids.backingEntitlement("rails_legacy_subscription", "7801", "103");
+      const source = exportWith([
+        oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+      ]);
+      const removeAccountGrant = () =>
+        query(
+          "DELETE FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+          [ids.user("103")],
+        );
+      await removeAccountGrant();
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      // Stopped right before it writes their account grant: nothing to report yet.
+      const stopAt = plan.ops.findIndex(
+        (op) => op.kind === "entitlement_grant" && op.entitlement.userId === ids.user("103"),
+      );
+      assert.ok(stopAt > 0);
+      const stopped = await applyAll(
+        plan.ops,
+        cursorFor(plan.ops),
+        { batchSize: 1, maxBatches: stopAt },
+        source,
+      );
+      assert.equal(stopped.cursor.complete, false);
+      assert.deepEqual(stopped.verify.coveredWithoutAccountGrant, []);
+      const done = await applyAll(plan.ops, stopped.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(
+        [done.verify.coveredClosed, done.verify.coveredChecked, done.verify.remainingOps],
+        [0, 1, 0],
+      );
+      assert.deepEqual(done.verify.coveredWithoutAccountGrant, []);
+      await removeAccountGrant();
+      const again = await applyAll(plan.ops, done.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(again.verify.coveredWithoutAccountGrant, [row]);
+      // A run for chosen people answers for those people, and an identity pass for none.
+      const check = async (options: Partial<Parameters<typeof run.applyAndVerify>[4]>) => {
+        const checked = await run.applyAndVerify(db, source, plan.ops, done.cursor, {
+          batchSize: 50,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => {},
+          ...options,
+        });
+        return checked.verify.coveredWithoutAccountGrant;
+      };
+      assert.deepEqual(await check({ onlyUsers: ["103"] }), [row]);
+      assert.deepEqual(await check({ onlyUsers: ["121"] }), []);
+      assert.deepEqual(await check({ analyzeOptions: { pass: "identity" } }), []);
+    });
+
+    void test("one grant per plan: a resume checks the rows closed before the stop", async () => {
+      await resetToJuly();
+      const same = { railsAccountIds: ["7003"], accountSubscriptionOnRecord: true };
+      const both = exportWith([oldPlanLine({}), oldPlanLine({}, "7805")]);
+      const first = await run.analyzeDatabase(db, both, NOW_MS, SMALL);
+      await applyAll(first.plan.ops, cursorFor(first.plan.ops), { batchSize: 50 }, both);
+      const source = exportWith([oldPlanLine(same), oldPlanLine(same, "7805")]);
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      assert.equal(plan.ops.length, 2);
+      const stopped = await applyAll(
+        plan.ops,
+        cursorFor(plan.ops),
+        { batchSize: 1, maxBatches: 1 },
+        source,
+      );
+      assert.equal(stopped.cursor.complete, false);
+      assert.equal(stopped.verify.coveredClosed, 1);
+      assert.deepEqual(stopped.verify.coveredWithoutAccountGrant, []);
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+        [ids.user("103")],
+      );
+      const resumed = await applyAll(plan.ops, stopped.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(
+        resumed.verify.coveredWithoutAccountGrant.toSorted(),
+        ["7801", "7805"]
+          .map((id) => ids.backingEntitlement("rails_legacy_subscription", id, "103"))
+          .toSorted(),
+      );
+    });
+
+    void test("one grant per plan: the CLI resumes after a covered close and a named grant, and refuses if the account grant went away", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-resume-"));
+      try {
+        const clock = Date.now();
+        const person = [
+          railsUser("142"),
+          { ...proHolder("142"), lastSignInOn: "2026-11-18" },
+          backingGrant(
+            "legacy_subscription",
+            "78142",
+            "142",
+            { currentPeriodEnd: "2026-11-30" },
+            { railsAccountIds: ["79142"], accountSubscriptionOnRecord: true },
+          ),
+        ].map((line) => JSON.stringify(line));
+        const exportAs = (
+          name: string,
+          match: Parameters<typeof backingGrant>[4],
+          more: readonly string[],
+        ) =>
+          writeExportIn(
+            dir,
+            name,
+            [...novemberData(), oldPlanLine(match), oldPlanLine(match, "7805"), ...more],
+            0,
+            () => clock,
+          );
+        const accept = (count: number) =>
+          FIXTURE_ACCEPT_ARGS.map((arg) =>
+            arg === "rails_legacy_subscription=1" ? `rails_legacy_subscription=${count}` : arg,
+          );
+        const write = async (out: string) => [
+          "--expect-plan",
+          await planShaIn(out),
+          "--confirm-database",
+          database,
+          "--batch-size",
+          "1",
+        ];
+        const runCli = (file: string, out: string, extra: readonly string[]) =>
+          cliRaw(["--export", file, "--out", out, ...extra]);
+        // Member 103 holds the account grant and two old ones.
+        const load = await exportAs("load.jsonl", {}, []);
+        const loaded = path.join(dir, "loaded");
+        await runCli(load, loaded, accept(3));
+        const first = await runCli(load, loaded, [
+          "--apply",
+          ...accept(3),
+          ...(await write(loaded)),
+        ]);
+        assert.equal(first.code, 0, first.stderr);
+
+        // Now both old ones close, and 142's is given by name.
+        const file = await exportAs(
+          "both.jsonl",
+          { railsAccountIds: ["7003"], accountSubscriptionOnRecord: true },
+          person,
+        );
+        const named = ["--give-legacy-grant", "78142:142", ...accept(2)];
+        const seen = await runCli(file, path.join(dir, "look"), named);
+        const sha =
+          /covered_by_account_grant 2 \(these people keep Pro; sha256 ([0-9a-f]{64})/.exec(
+            seen.stderr,
+          )?.[1];
+        assert.ok(sha, seen.stderr);
+        const approval = [...named, "--accept-covered-by-account-grant", sha];
+        const out = path.join(dir, "approved");
+        assert.match((await runCli(file, out, approval)).stderr, /gate pass/);
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        assert.deepEqual(
+          plan.ops.slice(-2).map((op) => op.kind),
+          ["entitlement_revoke", "entitlement_revoke"],
+        );
+        const stopped = await runCli(file, out, [
+          "--apply",
+          ...approval,
+          ...(await write(out)),
+          "--max-batches",
+          String(plan.ops.length - 1),
+        ]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+
+        // The account grant is gone before the resume: it writes nothing and asks for a new dry run.
+        const setDeleted = (value: string) =>
+          query(
+            `UPDATE egghead_Entitlement SET deletedAt = ${value} WHERE sourceType = 'rails_account_subscription' AND userId = ?`,
+            [ids.user("103")],
+          );
+        const goOn = async () =>
+          runCli(file, out, ["--resume", ...approval, ...(await write(out))]);
+        await setDeleted("CURRENT_TIMESTAMP(3)");
+        const refused = await goOn();
+        assert.equal(refused.code, 1, refused.stderr);
+        assert.match(refused.stderr, /CourseBuilder changed since the reviewed dry run/);
+        assert.doesNotMatch(refused.stderr, /--give-legacy-grant/);
+        await setDeleted("NULL");
+        const resumed = await goOn();
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.match(
+          JSON.stringify(JSON.parse(await readFile(path.join(out, "resume-receipt.json"), "utf8"))),
+          /"coveredClosed":2,"coveredChecked":2,"coveredWithoutAccountGrant":\[\]/,
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the CLI gives no old grant until somebody checked Stripe, and then only the named one", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-not-given-"));
+      try {
+        // Two people whose account plan ended, with no old grant in CourseBuilder.
+        const people = ["141", "142"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          backingGrant(
+            "legacy_subscription",
+            `78${person}`,
+            person,
+            { currentPeriodEnd: "2026-11-30" },
+            { railsAccountIds: [`79${person}`], accountSubscriptionOnRecord: true },
+          ),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "ended.jsonl",
+          [...novemberData(), ...people.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const unread = path.join(dir, "unread");
+        const reviewed = await cli(["--export", file, "--out", unread]);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(reviewed.stderr, /2 of them not given until somebody checks Stripe/);
+        assert.equal((await notGivenIn(unread)).count, 2);
+        const refused = await apply(file, unread, ["--expect-plan", await planShaIn(unread)]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /check each one in Stripe/);
+
+        // 142 pays through the old plan.
+        const give = ["--give-legacy-grant", "78142:142"];
+        const accept = FIXTURE_ACCEPT_ARGS.map((arg) =>
+          arg === "rails_legacy_subscription=1" ? "rails_legacy_subscription=2" : arg,
+        );
+        const runCli = (out: string, extra: readonly string[]) =>
+          cliRaw(["--export", file, "--out", out, ...accept, ...extra]);
+        const named = path.join(dir, "named");
+        await runCli(named, give);
+        const { count, sha } = await notGivenIn(named);
+        assert.equal(count, 1);
+        const approval = [...give, "--accept-legacy-not-given", sha];
+        const out = path.join(dir, "approved");
+        const ready = await runCli(out, approval);
+        assert.match(ready.stderr, /gate pass/);
+        const write = [
+          "--expect-plan",
+          await planShaIn(out),
+          "--confirm-database",
+          database,
+          "--batch-size",
+          "1",
+        ];
+        const without = await runCli(out, ["--apply", ...write, "--accept-legacy-not-given", sha]);
+        assert.equal(without.code, 1);
+        assert.match(
+          without.stderr,
+          /gate inputs differ from the reviewed dry run \(.*giveLegacyGrants/,
+        );
+
+        // Stop once the named row is in: the resume still knows the name.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const at = plan.ops.findIndex((op) => op.key.endsWith(`:${oldGrantId("142")}`));
+        assert.ok(at >= 0 && at < plan.ops.length - 1);
+        const stopped = await runCli(out, [
+          "--apply",
+          ...write,
+          ...approval,
+          "--max-batches",
+          String(at + 1),
+        ]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const resumed = await runCli(out, ["--resume", ...write, ...approval]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        const live = await query(
+          "SELECT id FROM egghead_Entitlement WHERE id IN (?, ?) AND deletedAt IS NULL",
+          [oldGrantId("141"), oldGrantId("142")],
+        );
+        assert.deepEqual(
+          live.map((row) => row["id"]),
+          [oldGrantId("142")],
+        );
+        // The next import needs no name for a grant that is there.
+        const next = await cli(["--export", file, "--out", path.join(dir, "next")]);
+        assert.match(next.stderr, /: 0 changes;/);
+        assert.match(next.stderr, /1 of them not given/);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

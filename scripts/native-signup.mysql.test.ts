@@ -1209,6 +1209,10 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
       {
         settleTeam: async () => "proceed",
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
+        lostOffer: async (token, now) =>
+          typeof token === "string" && store.quotedLinkLostOffer(writer, token, now),
+        takeForReissue: (token, now) => store.takeLinkForReissue(writer, { linkToken: token, now }),
+        reissue: async () => "refused",
         route: async () => ({ kind: "cb_new" }),
         restart: async () => undefined,
         open: (claimed) =>

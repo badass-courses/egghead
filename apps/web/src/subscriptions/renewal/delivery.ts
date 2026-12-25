@@ -43,8 +43,10 @@ const tombstones = z.tuple([
   z.unknown(),
 ]);
 
-/** Throws when the query fails, or when a row isn't what the schema says. */
-async function suppressionRows(db: RenewalSql, hmac: string) {
+/** Throws when the address can't be hashed, the query fails, or a row isn't what the
+ * schema says. */
+async function suppressionRows(db: RenewalSql, email: string, key: string) {
+  const hmac = await suppressionHmac(email, key);
   return tombstones.parse(
     await db.execute(
       "SELECT liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
@@ -63,9 +65,14 @@ export function renewalSuppression(input: {
   ownerRailsUserId: string | null;
   subscriptionCreated: number;
   now: () => number;
-  /** Told when the address's row couldn't be read. The answer is still "suppressed". */
+  /** Told when there is no real answer: the address's row couldn't be read, or the plan
+   * starts later than our clock says it is. The answer is still "suppressed". */
   onUnreadable?: () => void;
 }) {
+  const unanswered = () => {
+    input.onUnreadable?.();
+    return true;
+  };
   return async (email: string): Promise<boolean> => {
     try {
       const now = input.now();
@@ -76,13 +83,9 @@ export function renewalSuppression(input: {
         !Number.isFinite(now) ||
         input.subscriptionCreated * 1000 > now
       )
-        return true;
-      const hmac = await suppressionHmac(email, input.key);
-      const rows = await suppressionRows(input.db, hmac).catch(() => null);
-      if (rows === null) {
-        input.onUnreadable?.();
-        return true;
-      }
+        return unanswered();
+      const rows = await suppressionRows(input.db, email, input.key).catch(() => null);
+      if (rows === null) return unanswered();
       if (rows.length === 0) return false;
       return rows.some((row) => {
         if (
@@ -112,7 +115,7 @@ export function renewalSuppression(input: {
         );
       });
     } catch {
-      return true;
+      return unanswered();
     }
   };
 }

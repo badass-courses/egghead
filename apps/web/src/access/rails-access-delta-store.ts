@@ -28,6 +28,7 @@ import {
   normalizeEmail,
   SUBSCRIPTION_SOURCE_TYPE,
   projectionIds,
+  revokedStamp,
   type CbEntitlement,
   type CbMembership,
   type CbSnapshot,
@@ -902,13 +903,14 @@ async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
       return;
     }
     case "entitlement_revoke":
-    case "entitlement_expire":
+    case "entitlement_expire": {
+      const stamp = revokedStamp(op);
       await writer
         .update(entitlements)
         .set({
           deletedAt: now,
           updatedAt: now,
-          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', 'rails_access_delta', '$.revokedReason', ${op.kind === "entitlement_expire" ? "expired" : "not_granted_by_rails"})`,
+          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', ${stamp.revokedBy}, '$.revokedReason', ${stamp.revokedReason})`,
         })
         .where(
           and(
@@ -918,6 +920,7 @@ async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
           ),
         );
       return;
+    }
   }
 }
 
