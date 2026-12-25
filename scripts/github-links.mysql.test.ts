@@ -512,6 +512,13 @@ void test("an unused link beside an active account goes to a person; a used one 
   assert.deepEqual((await plan()).people, []);
 });
 
+void test("a linked account used lately on the old site stays, though it never signed in here", async () => {
+  await shared({ recent: true }, { recent: true });
+  const planned = await plan();
+  assert.deepEqual(planned.people, []);
+  assert.deepEqual(planned.counts, { "keep.matchesShared": 1, "skip.linkedToAnother": 1 });
+});
+
 void test("a shared GitHub account linked to nobody goes to a person, if anyone could have it", async () => {
   await member(1);
   onRails(1, 100);

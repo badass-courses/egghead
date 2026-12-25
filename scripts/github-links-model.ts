@@ -293,7 +293,7 @@ export function planLinks(facts: Facts) {
     if (others.length === 0) return { kind: "keep", as: "matches" };
     if (!hasPro(has)) {
       if (others.some(hasPro)) return { kind: "person", why: "sharedProElsewhere" };
-      if (!holder.signedIn && others.some((row) => row.recent))
+      if (!holder.signedIn && !has.recent && others.some((row) => row.recent))
         return { kind: "person", why: "sharedLinkedUnused" };
     }
     return { kind: "keep", as: "matchesShared" };

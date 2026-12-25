@@ -69,29 +69,29 @@ Run it close to the switch. Everything has to happen within 24 hours of step 1.
 3. Read the counts. `remove` and `add` are what an apply would do. `forAPerson` is
    what it won't touch.
 
-   | Count                         | What it means                                                                     |
-   | ----------------------------- | --------------------------------------------------------------------------------- |
-   | `keep.matches`                | The same on both sites.                                                           |
-   | `keep.matchesShared`          | Several Rails accounts have this GitHub account. The link stays where it is.      |
-   | `keep.decided`                | A person said it stays.                                                           |
-   | `add.missing`                 | Rails has the link and the new site doesn't.                                      |
-   | `add.decided`                 | A person said who gets it.                                                        |
-   | `remove.goneFromRails`        | Their Rails account has no GitHub any more.                                       |
-   | `remove.changedOnRails`       | Their Rails account has a different GitHub. That one is added.                    |
-   | `remove.disconnected`         | They turned GitHub off here.                                                      |
-   | `remove.decided`              | A person gave it to another member.                                               |
-   | `skip.linkedToAnother`        | A member can't have it, because it stays linked to someone else.                  |
-   | `skip.disconnected`           | Rails has a link, but they turned GitHub off here.                                |
-   | `skip.erased`, `skip.banned`  | An erased, suppressed or banned member gets none.                                 |
-   | `skip.notHere`, `skip.shared` | Nobody on the new site could have it.                                             |
-   | `person.sharedProElsewhere`   | Shared. The linked account has no Pro, and another one does.                      |
-   | `person.sharedLinkedUnused`   | Shared. The linked account looks unused, and another was active in the last year. |
-   | `person.sharedUnlinked`       | Shared, and linked to nobody here.                                                |
-   | `person.emailDiffers`         | The address isn't the same on both sites.                                         |
-   | `person.hasToken`             | The link has a token.                                                             |
-   | `person.unexplained`          | It is linked to nobody, or to an erased, suppressed or new-site-only member.      |
-   | `person.anotherGithub`        | They would end up with two GitHub accounts.                                       |
-   | `person.decisionRefused`      | The decisions file asks for something that isn't allowed.                         |
+   | Count                         | What it means                                                                                                    |
+   | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+   | `keep.matches`                | The same on both sites.                                                                                          |
+   | `keep.matchesShared`          | Several Rails accounts have this GitHub account. The link stays where it is.                                     |
+   | `keep.decided`                | A person said it stays.                                                                                          |
+   | `add.missing`                 | Rails has the link and the new site doesn't.                                                                     |
+   | `add.decided`                 | A person said who gets it.                                                                                       |
+   | `remove.goneFromRails`        | Their Rails account has no GitHub any more.                                                                      |
+   | `remove.changedOnRails`       | Their Rails account has a different GitHub. That one is added.                                                   |
+   | `remove.disconnected`         | They turned GitHub off here.                                                                                     |
+   | `remove.decided`              | A person gave it to another member.                                                                              |
+   | `skip.linkedToAnother`        | A member can't have it, because it stays linked to someone else.                                                 |
+   | `skip.disconnected`           | Rails has a link, but they turned GitHub off here.                                                               |
+   | `skip.erased`, `skip.banned`  | An erased, suppressed or banned member gets none.                                                                |
+   | `skip.notHere`, `skip.shared` | Nobody on the new site could have it.                                                                            |
+   | `person.sharedProElsewhere`   | Shared. The linked account has no Pro, and another one does.                                                     |
+   | `person.sharedLinkedUnused`   | Shared. The linked account looks unused on either site, and another was active on the old site in the last year. |
+   | `person.sharedUnlinked`       | Shared, and linked to nobody here.                                                                               |
+   | `person.emailDiffers`         | The address isn't the same on both sites.                                                                        |
+   | `person.hasToken`             | The link has a token.                                                                                            |
+   | `person.unexplained`          | It is linked to nobody, or to an erased, suppressed or new-site-only member.                                     |
+   | `person.anotherGithub`        | They would end up with two GitHub accounts.                                                                      |
+   | `person.decisionRefused`      | The decisions file asks for something that isn't allowed.                                                        |
 
    **Stop if `remove` is more than a handful.** It should only be members who
    changed something on the existing site lately. A large number means the export or
