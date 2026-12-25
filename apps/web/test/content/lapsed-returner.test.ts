@@ -48,6 +48,7 @@ function readers(
       return options.suppressed ?? false;
     },
     cbUserExists: async () => options.account !== undefined,
+    isFormerAddress: async () => false,
     cbUserIdForEmail: async () => options.account ?? null,
     railsIdHeldByOtherCbUser: async () => false,
     legacyIndex: {

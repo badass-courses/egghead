@@ -89,6 +89,18 @@ export type MembershipRequest =
       subscriptionId: string;
       flow?: "cancel" | undefined;
     }
+  /** Someone who bought while signed out: the customer and plan carry the signup
+   * intent, not a user id. Web proves from its own records that this user owns
+   * the intent, customer and plan; the builder proves the Stripe facts and
+   * writes no metadata. */
+  | {
+      action: "guest-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      signupIntentId: string;
+      flow?: "cancel" | undefined;
+    }
   /** Native signup (CB signup slice 2): a guest with no CB user. The intent
    * id is the only reference; the email names the guest customer only.
    */
