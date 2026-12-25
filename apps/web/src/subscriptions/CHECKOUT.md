@@ -1257,9 +1257,10 @@ It reads our record, then Stripe, and closes the order only if all of this is tr
   invoice be paid.
 - **Every `paid` invoice from this order is refunded in full.** Its `succeeded`
   refunds add up to the amount paid. `pending` and `requires_action` ones don't
-  count yet, because they can still fail. Every paid invoice that isn't older than
-  our record counts as this order's, whatever it is stamped for. An older one from
-  something else doesn't need a refund, and the approver sees each of those.
+  count yet, because they can still fail. Every invoice paid since our record was made
+  counts as this order's, whatever checkout or older plan it is for. One paid before
+  that, for something else, doesn't need a refund, and the approver sees each of those.
+- **None of the buyer's sessions is still open,** for this order or any other.
 - **The time the session was due to expire is more than five minutes ago,** even for a
   `complete` one, so no other can appear.
 

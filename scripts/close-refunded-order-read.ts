@@ -189,7 +189,7 @@ export async function readBilling(
       .map((invoice) => ({
         id: invoice.id,
         status: invoice.status,
-        created: invoice.created,
+        paidAt: invoice.status_transitions.paid_at,
         subscription: idOf(invoice.subscription),
         amountPaid: invoice.amount_paid,
         currency: invoice.currency,

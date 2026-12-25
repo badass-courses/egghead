@@ -30,7 +30,7 @@ type FakeInvoice = {
   id: string;
   customer: string;
   status: string;
-  created: number;
+  status_transitions: { paid_at: number | null };
   subscription: string | null;
   amount_paid: number;
   currency: string;
@@ -220,7 +220,7 @@ export function refundedStripe() {
       id: `in_${n}`,
       customer,
       status: "paid",
-      created: at + 60,
+      status_transitions: { paid_at: at + 60 },
       subscription: plan.id,
       amount_paid: amount,
       currency: "usd",

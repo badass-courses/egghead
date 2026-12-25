@@ -11,12 +11,14 @@ export type CloseRefusal =
   | "PLAN_EXPIRED"
   | "WRONG_DATABASE"
   | "KEY_MISMATCH"
+  | "NOT_CONNECTED"
   | "APPROVAL_REQUIRED"
   | "SECOND_PERSON_REQUIRED"
   | "DELIVERIES_UNCONFIRMED"
   /** The record. */
   | "RECORD_NOT_FOUND"
   | "NOT_A_HELD_ORDER"
+  | "STILL_HELD"
   | "RESERVATION_CHANGED"
   /** Stripe. Any one of these keeps the order held. */
   | "STRIPE_READ_INCOMPLETE"
@@ -103,7 +105,8 @@ export type SubscriptionFact = {
 export type InvoiceFact = {
   readonly id: string;
   readonly status: string | null;
-  readonly created: number;
+  /** When the money was taken. One can be made long before it's collected. */
+  readonly paidAt: number | null;
   readonly subscription: string | null;
   readonly amountPaid: number;
   readonly currency: string;
@@ -142,38 +145,33 @@ const tookPayment = (session: SessionFact, invoice: InvoiceFact) =>
   session.invoice === invoice.id ||
   (session.subscription !== null && session.subscription === invoice.subscription);
 
+export const whenPaid = ({ paidAt }: InvoiceFact) =>
+  paidAt === null ? null : new Date(paidAt * 1000).toISOString();
 const asideReason = z.enum(["older_plan", "older_invoice"]);
 /**
  * Every paid invoice of this buyer, in two lists. `owed` must be refunded: this
- * order's, and every one that isn't older than our record, whatever checkout it
- * is stamped for. Only an older one is set aside, for the approver to look at.
+ * order's, and every one paid since our record was made, whatever checkout or
+ * older plan it is for. Only one paid before that is set aside, for the approver
+ * to look at.
  */
 export function sortPayments(record: HeldRecord, facts: BillingFacts) {
   const sessions = facts.sessions.filter((session) => isThisOrders(record, session.metadata));
   const plans = new Map(facts.subscriptions.map((plan) => [plan.id, plan]));
   const older = (invoice: InvoiceFact): z.infer<typeof asideReason> | null => {
+    if (invoice.paidAt === null || invoice.paidAt >= record.createdAt) return null;
     if (sessions.some((session) => tookPayment(session, invoice))) return null;
-    if (invoice.subscription === null)
-      return invoice.created < record.createdAt ? "older_invoice" : null;
+    if (invoice.subscription === null) return "older_invoice";
     const plan = plans.get(invoice.subscription);
-    if (!plan || isThisOrders(record, plan.metadata)) return null;
-    return plan.created < record.createdAt ? "older_plan" : null;
+    return !plan || isThisOrders(record, plan.metadata) ? null : "older_plan";
   };
   const owed: InvoiceFact[] = [];
   const setAside: ClosePlan["setAside"] = [];
   for (const invoice of facts.invoices) {
     if (invoice.status !== "paid" || invoice.amountPaid <= 0) continue;
     const reason = older(invoice);
-    const { id, amountPaid: amount, currency, created } = invoice;
+    const { id, amountPaid: amount, currency } = invoice;
     if (reason === null) owed.push(invoice);
-    else
-      setAside.push({
-        id,
-        amount,
-        currency,
-        created: new Date(created * 1000).toISOString(),
-        reason,
-      });
+    else setAside.push({ id, amount, currency, paidAt: whenPaid(invoice), reason });
   }
   return { owed, setAside: setAside.toSorted(byId) };
 }
@@ -203,14 +201,15 @@ export function judgeClose(
   const sessions = facts.sessions.filter((session) => isThisOrders(record, session.metadata));
   const recorded = sessions.find((session) => session.id === record.sessionId);
   if (record.sessionId !== null && !recorded) refusals.add("SESSION_NOT_THIS_ORDERS");
-  for (const session of sessions) {
-    if (session.status === "open") refusals.add("SESSION_OPEN");
-    else if (
+  // Any of this buyer's, whichever checkout it is for: they could still pay it.
+  if (facts.sessions.some((session) => session.status === "open")) refusals.add("SESSION_OPEN");
+  for (const session of sessions)
+    if (
+      session.status !== "open" &&
       session.status !== "expired" &&
       !(session.status === "complete" && session.paymentStatus === "paid")
     )
       refusals.add("SESSION_UNCLEAR");
-  }
   // Until then a create that is still under way could add a session.
   const sessionOver = record.sessionExpiresAt ?? recorded?.expiresAt;
   if (sessionOver === undefined || sessionOver + SESSION_MARGIN_SECONDS >= now)
@@ -226,6 +225,15 @@ export function judgeClose(
   // A finished session has a payment. Not seeing it means a list missed one.
   if (sessions.some((session) => session.status === "complete" && !paid.includes(session)))
     refusals.add("PAYMENT_UNCLEAR");
+  // Nor can one of their other sessions have taken money that no invoice shows,
+  // unless it closed before our record was made.
+  const unseen = facts.sessions.filter(
+    (session) =>
+      session.paymentStatus === "paid" &&
+      session.expiresAt >= record.createdAt &&
+      !facts.invoices.some((invoice) => tookPayment(session, invoice)),
+  );
+  if (unseen.length > 0) refusals.add("PAYMENT_UNCLEAR");
   for (const invoice of owed) {
     const payment = payments.find((row) => row.invoice === invoice.id);
     if (!payment || payment.charged !== invoice.amountPaid) {
@@ -264,13 +272,13 @@ export const planSchema = z.strictObject({
   record: recordSchema,
   sessions: z.array(status),
   subscriptions: z.array(status),
-  /** Paid invoices older than this order, for the approver to look at. */
+  /** Invoices paid before this order, for the approver to look at. */
   setAside: z.array(
     z.strictObject({
       id: z.string(),
       amount: z.number(),
       currency: z.string(),
-      created: z.string(),
+      paidAt: z.string().nullable(),
       reason: asideReason,
     }),
   ),

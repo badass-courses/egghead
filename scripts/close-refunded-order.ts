@@ -27,6 +27,7 @@ import { CHECKOUT_RESERVATION_FIELD } from "../apps/web/src/subscriptions/checko
 import { personalOrgId } from "../apps/web/src/subscriptions/team-attempt-store";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
 import {
+  closeAction,
   CloseRefused,
   draftClose,
   judgeClose,
@@ -38,6 +39,7 @@ import {
   returnedOf,
   sortPayments,
   staffCode,
+  whenPaid,
   type ClosePlan,
   type CloseRequest,
   type HeldRecord,
@@ -83,12 +85,12 @@ async function readOrder(deps: CloseDeps, request: CloseRequest, createdAt: stri
   const payments = await readPayments(deps.stripe, record, facts);
   const refusals = judgeClose(record, facts, payments, Math.floor(readAt.getTime() / 1000));
   const sorted = sortPayments(record, facts);
-  const owed = sorted.owed.map(({ id, amountPaid: amount, currency, created }) => ({
-    id,
-    amount,
-    currency,
-    created: new Date(created * 1000).toISOString(),
-    returned: returnedOf(payments.find((payment) => payment.invoice === id)),
+  const owed = sorted.owed.map((invoice) => ({
+    id: invoice.id,
+    amount: invoice.amountPaid,
+    currency: invoice.currency,
+    paidAt: whenPaid(invoice),
+    returned: returnedOf(payments.find((payment) => payment.invoice === invoice.id)),
   }));
   const read = { refusals, record, readAt, email, owed, setAside: sorted.setAside };
   if (refusals.length) return { ...read, plan: null };
@@ -114,17 +116,22 @@ export async function planClose(deps: CloseDeps, request: CloseRequest) {
 
 const auditRows = z.array(z.object({ resolvedAt: z.string() }));
 /** What the audit row names: a team order's own attempt, or an individual's order. */
-const auditId = ({ record }: ClosePlan) => record.attemptId ?? record.intentId;
+const auditId = (record: HeldRecord) => record.attemptId ?? record.intentId;
 /** When this order was already closed, or null. A run can stop after the commit
  * and before it prints. Only the audit row proves it: a record can also be gone
  * because the daily job or an erasure removed it. */
 async function alreadyClosed(db: Connection, plan: ClosePlan) {
   const [rows] = await db.query(
     "SELECT DATE_FORMAT(resolvedAt, '%Y-%m-%dT%H:%i:%s.%fZ') AS resolvedAt FROM egghead_PaymentResolution WHERE attemptId = ? AND outcome = 'refunded_and_cancelled' LIMIT 1",
-    [auditId(plan)],
+    [auditId(plan.record)],
   );
   const [row] = auditRows.parse(rows);
-  return row ? { closedAt: new Date(row.resolvedAt).toISOString() } : null;
+  if (!row) return null;
+  // Written by hand, or by a close that was never finished.
+  const now = await readRecord(db, plan.identityHmac);
+  if (now && auditId(now) === auditId(plan.record) && closeAction(now.state) !== null)
+    return refuseClose("STILL_HELD");
+  return { closedAt: new Date(row.resolvedAt).toISOString() };
 }
 
 const organizations = z.array(z.object({ fields: z.unknown() }));
@@ -167,7 +174,7 @@ async function closeRecord(
     if (JSON.stringify(now) !== JSON.stringify({ ...now, ...record })) refuseClose("PLAN_MISMATCH");
     await db.query(
       "INSERT INTO egghead_PaymentResolution (id, attemptId, outcome, reviewer, reason, resolvedAt) VALUES (?, ?, 'refunded_and_cancelled', ?, ?, ?)",
-      [randomUUID(), auditId(plan), approval.approvedBy, plan.supportReference, at],
+      [randomUUID(), auditId(record), approval.approvedBy, plan.supportReference, at],
     );
     let changed: ResultSetHeader;
     if (plan.action === "delete") {
@@ -273,24 +280,32 @@ const required = (value: string | undefined) => value || refuseClose("INPUT_INVA
 /** A missing, open or malformed private file: say so, never what it holds. */
 const usable = <T>(work: Promise<T>) => work.catch(() => refuseClose("INPUT_INVALID"));
 
+function readFlags(argv: string[]) {
+  try {
+    return parseArgs({
+      args: argv,
+      strict: true,
+      options: {
+        request: { type: "string" },
+        plan: { type: "string" },
+        "expect-plan": { type: "string" },
+        "approved-by": { type: "string" },
+        "deliveries-settled": { type: "boolean", default: false },
+        database: { type: "string" },
+        branch: { type: "string" },
+        apply: { type: "boolean", default: false },
+      },
+    }).values;
+  } catch {
+    return refuseClose("INPUT_INVALID");
+  }
+}
+
 export async function runCloseRefundedOrder(
   argv: string[],
   connect: (options: { database: string; branch: string; apply: boolean }) => Promise<CloseDeps>,
 ) {
-  const { values } = parseArgs({
-    args: argv,
-    strict: true,
-    options: {
-      request: { type: "string" },
-      plan: { type: "string" },
-      "expect-plan": { type: "string" },
-      "approved-by": { type: "string" },
-      "deliveries-settled": { type: "boolean", default: false },
-      database: { type: "string" },
-      branch: { type: "string" },
-      apply: { type: "boolean", default: false },
-    },
-  });
+  const values = readFlags(argv);
   const requestPath = required(values.request);
   const planPath = required(values.plan);
   const request = await usable(
@@ -307,10 +322,15 @@ export async function runCloseRefundedOrder(
     // Stripe's lists don't say whether a delivery is still being retried.
     if (!values["deliveries-settled"]) refuseClose("DELIVERIES_UNCONFIRMED");
   }
-  const deps = await connect({
+  const options = {
     database: required(values.database),
     branch: required(values.branch),
     apply: values.apply,
+  };
+  const deps = await connect(options).catch((error: unknown) => {
+    if (error instanceof CloseRefused) throw error;
+    // Nothing was read or written yet, so this outcome is never unknown.
+    return refuseClose("NOT_CONNECTED");
   });
   try {
     if (plan) return { mode: "apply", ...(await applyClose(deps, { plan, request, approvedBy })) };

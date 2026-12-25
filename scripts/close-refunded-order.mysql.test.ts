@@ -258,7 +258,7 @@ const outcome = z.looseObject({
         id: z.string(),
         amount: z.number(),
         currency: z.string(),
-        created: z.string(),
+        paidAt: z.string().nullable(),
         returned: z.number(),
       }),
     )
@@ -269,7 +269,7 @@ const outcome = z.looseObject({
         id: z.string(),
         amount: z.number(),
         currency: z.string(),
-        created: z.string(),
+        paidAt: z.string().nullable(),
         reason: z.string(),
       }),
     )
@@ -487,6 +487,30 @@ function secondPayment(held: Held, customer: string, paidFrom: string) {
   second.session.customer_details.email = paidFrom;
   second.refund.status = "failed";
 }
+/** A payment on a plan from long before the order. The plan has since ended. */
+function olderPlanPaid(held: Held, at: number | null) {
+  const created = secondsAgo(400 * 86_400);
+  held.state.plans.push({ ...held.plan, id: "sub_old", created, metadata: {} });
+  held.state.invoices.push({
+    ...held.invoice,
+    id: "in_renewed",
+    subscription: "sub_old",
+    status_transitions: { paid_at: at },
+    charge: "ch_renewed",
+  });
+  held.state.charges.push({ ...held.charge, id: "ch_renewed" });
+}
+/** A one-off payment, which Stripe can take without an invoice. */
+function otherPaidSession(held: Held, expiresAt: number) {
+  held.state.sessions.push({
+    ...held.session,
+    id: "cs_oneOff",
+    expires_at: expiresAt,
+    subscription: null,
+    invoice: null,
+    metadata: {},
+  });
+}
 const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
   ["no refund", (held) => void held.state.refunds.pop(), "REFUND_INCOMPLETE"],
   ["a partial refund", (held) => void (held.refund.amount -= 1), "REFUND_INCOMPLETE"],
@@ -579,6 +603,53 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
     "REFUND_INCOMPLETE",
   ],
   [
+    "a renewal of an older plan, paid since the order",
+    (held) => olderPlanPaid(held, secondsAgo(2 * 3600)),
+    "REFUND_INCOMPLETE",
+  ],
+  [
+    "a payment of an older plan with no date",
+    (held) => olderPlanPaid(held, null),
+    "REFUND_INCOMPLETE",
+  ],
+  [
+    "an open session from another checkout",
+    (held) =>
+      void held.state.sessions.push({
+        ...held.session,
+        id: "cs_other",
+        status: "open",
+        payment_status: "unpaid",
+        metadata: { egghead_checkout_id: randomUUID() },
+      }),
+    "SESSION_OPEN",
+  ],
+  [
+    "another checkout's payment with no invoice",
+    (held) => otherPaidSession(held, held.session.expires_at),
+    "PAYMENT_UNCLEAR",
+  ],
+  [
+    "a free order",
+    (held) => {
+      held.session.payment_status = "no_payment_required";
+      held.invoice.amount_paid = 0;
+    },
+    "SESSION_UNCLEAR",
+    "PAYMENT_UNCLEAR",
+    "NOTHING_REFUNDED",
+  ],
+  [
+    "a second payment in another currency that is a cent short",
+    (held) => {
+      const { email, metadata } = held;
+      const second = held.refunded(`${held.n}b`, { email, metadata, amount: 25_000 });
+      second.invoice.currency = second.refund.currency = "eur";
+      second.refund.amount -= 1;
+    },
+    "REFUND_INCOMPLETE",
+  ],
+  [
     // The customer's address was changed after it paid, and search lags behind.
     "a second payment only its session's address finds",
     (held) => {
@@ -633,7 +704,7 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
       held.state.invoices.push({
         ...held.invoice,
         id: "in_loose",
-        created: held.invoice.created - 90 * 86_400,
+        status_transitions: { paid_at: secondsAgo(90 * 86_400) },
         subscription: "sub_unseen",
         charge: "ch_loose",
       });
@@ -734,7 +805,8 @@ for (const state of ["session_open", "pay_open"]) {
       [{ id: invoice.id, returned: refund.amount }],
     );
     // Nor does an old one-off purchase, which has no plan either.
-    Object.assign(invoice, { subscription: null, created: secondsAgo(400 * 86_400) });
+    const old = { paid_at: secondsAgo(400 * 86_400) };
+    Object.assign(invoice, { subscription: null, status_transitions: old });
     const older = await close(held);
     assert.deepEqual(older.dry.refusals, ["NOTHING_REFUNDED"]);
     assert.deepEqual(older.dry.owed, []);
@@ -744,7 +816,7 @@ for (const state of ["session_open", "pay_open"]) {
       "UPDATE egghead_NativeSignupIntent SET sessionId = NULL WHERE identityHmac = ?",
       [held.identityHmac],
     );
-    Object.assign(invoice, { created: secondsAgo(3600) });
+    Object.assign(invoice, { status_transitions: { paid_at: secondsAgo(3600) } });
     held.state.sessions.length = 0;
     assert.deepEqual((await close(held)).dry.refusals, ["NOTHING_REFUNDED"]);
     await db.query("UPDATE egghead_NativeSignupIntent SET sessionId = ? WHERE identityHmac = ?", [
@@ -811,10 +883,12 @@ void test("an order whose session could still be opening waits", async () => {
 });
 
 const when = (seconds: number) => new Date(seconds * 1000).toISOString();
+const paid = (at: number) => ({ status_transitions: { paid_at: at }, charge: null });
 void test("older purchases don't need a refund, and the approver sees each one", async () => {
   const held = await heldOrder({ state: "parked" });
   const { state, plan, invoice } = held;
   const old = secondsAgo(400 * 86_400);
+  const renewed = secondsAgo(35 * 86_400);
   state.plans.push({
     ...plan,
     id: "sub_old",
@@ -822,15 +896,16 @@ void test("older purchases don't need a refund, and the approver sees each one",
     metadata: { egghead_checkout_id: randomUUID() },
   });
   state.invoices.push(
-    { ...invoice, id: "in_old", subscription: "sub_old", created: old, charge: null },
-    { ...invoice, id: "in_oldRenewal", subscription: "sub_old", charge: null },
-    { ...invoice, id: "in_oldLoose", subscription: null, created: old, charge: null },
+    { ...invoice, id: "in_old", subscription: "sub_old", ...paid(old) },
+    { ...invoice, id: "in_oldRenewal", subscription: "sub_old", ...paid(renewed) },
+    { ...invoice, id: "in_oldLoose", subscription: null, ...paid(old) },
   );
   // An expired session links to nothing. That mustn't tie it to every one-off.
   state.sessions.push({
     ...held.session,
     id: "cs_unused",
     status: "expired",
+    payment_status: "unpaid",
     subscription: null,
     invoice: null,
   });
@@ -838,22 +913,50 @@ void test("older purchases don't need a refund, and the approver sees each one",
   assert.deepEqual(dry.refusals, []);
   const { amount_paid: amount, currency } = invoice;
   const setAside = [
-    { id: "in_old", amount, currency, created: when(old), reason: "older_plan" },
-    { id: "in_oldLoose", amount, currency, created: when(old), reason: "older_invoice" },
-    {
-      id: "in_oldRenewal",
-      amount,
-      currency,
-      created: when(invoice.created),
-      reason: "older_plan",
-    },
+    { id: "in_old", amount, currency, paidAt: when(old), reason: "older_plan" },
+    { id: "in_oldLoose", amount, currency, paidAt: when(old), reason: "older_invoice" },
+    { id: "in_oldRenewal", amount, currency, paidAt: when(renewed), reason: "older_plan" },
   ];
   assert.deepEqual(dry.setAside, setAside);
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")).setAside, setAside);
+  const { paid_at: at } = invoice.status_transitions;
+  assert.ok(at);
   assert.deepEqual(dry.owed, [
-    { id: invoice.id, amount, currency, created: when(invoice.created), returned: amount },
+    { id: invoice.id, amount, currency, paidAt: when(at), returned: amount },
   ]);
   assert.equal((await apply()).state, "closed");
+});
+
+void test("a one-off payment from before the order doesn't hold it", async () => {
+  const held = await heldOrder({ state: "parked" });
+  otherPaidSession(held, secondsAgo(30 * 86_400));
+  assert.equal((await (await close(held)).apply()).state, "closed");
+});
+
+void test("a void invoice and an unused expired session leave nothing to pay", async () => {
+  const held = await heldOrder({ state: "parked" });
+  held.state.invoices.push({ ...held.invoice, id: "in_void", status: "void", amount_paid: 0 });
+  held.state.sessions.push({
+    ...held.session,
+    id: "cs_unused",
+    status: "expired",
+    payment_status: "unpaid",
+    subscription: null,
+    invoice: null,
+  });
+  assert.equal((await (await close(held)).apply()).state, "closed");
+});
+
+void test("payments in two currencies each close on their own refund", async () => {
+  const held = await heldOrder({ state: "parked" });
+  const { email, metadata } = held;
+  const second = held.refunded(`${held.n}b`, { email, metadata, amount: 25_000 });
+  second.invoice.currency = second.refund.currency = "eur";
+  const done = await (await close(held)).apply();
+  assert.deepEqual(
+    done.refunds?.map((row) => row.currency),
+    ["usd", "eur"],
+  );
 });
 
 void test("every page is read", async () => {
@@ -1058,6 +1161,20 @@ for (const state of ["parked", "paid_pending"])
     assert.deepEqual(await auditOf(held), []);
   });
 
+for (const state of ["parked", "paid_pending"])
+  void test(`an audit row never stands in for a record that still holds the order (${state})`, async () => {
+    const held = await heldOrder({ state });
+    const { apply } = await close(held);
+    // Someone wrote the row by hand and stopped there.
+    await db.query(
+      "INSERT INTO egghead_PaymentResolution (id, attemptId, outcome, reviewer, reason, resolvedAt) VALUES (UUID(), ?, 'refunded_and_cancelled', 'someone', 'case-0', UTC_TIMESTAMP(3))",
+      [state === "parked" ? held.intentId : held.pin.id],
+    );
+    await refuses(apply(), "STILL_HELD");
+    assert.equal((await intentOf(held))?.["state"], state);
+    assert.equal(await tokensOf(held), 1);
+  });
+
 void test("a connection that fails afterwards doesn't change the answer", async () => {
   const held = await heldOrder({ state: "parked" });
   const { apply } = await close(held);
@@ -1207,6 +1324,49 @@ void test("a Stripe outage changes nothing and is never quoted", async () => {
   printed.length = 0;
   assert.equal(await printCloseRefundedOrder(argv, script(held)), 0);
   assert.equal(printed.length, 1);
+  printed.forEach(namesNobody);
+});
+
+void test("a mistyped flag or a failed login says that nothing was started", async () => {
+  const held = await heldOrder({ state: "parked" });
+  const { argv, run } = await close(held);
+  await refuses(run([...argv, "--aply"]), "INPUT_INVALID");
+  await refuses(run([...argv, held.email]), "INPUT_INVALID");
+  const refusedLogin = () => Promise.reject(outage({ errno: 1045 }));
+  await refuses(run(argv, refusedLogin), "NOT_CONNECTED");
+  await stillHeld(held, "parked");
+});
+
+void test("neither step prints an address, a name or a customer id", async () => {
+  // These are what every run in this file is checked for.
+  for (const personal of [
+    "a@example.invalid",
+    "cus_1",
+    "cs_1",
+    "sub_1",
+    "buyer-1",
+    "ab".repeat(32),
+  ])
+    assert.throws(() => namesNobody(personal));
+  const held = await heldOrder({ state: "paid_pending", signedIn: true });
+  const old = { paid_at: secondsAgo(400 * 86_400) };
+  held.state.invoices.push({
+    ...held.invoice,
+    id: "in_old",
+    subscription: null,
+    status_transitions: old,
+  });
+  const { argv } = await close(held);
+  printed.length = 0;
+  const plan = join(await mkdtemp(join(root, "run-")), "plan.json");
+  const dry = without(swapped(argv, "--plan", plan), "--expect-plan", "--approved-by").filter(
+    (flag) => flag !== "--apply" && flag !== "--deliveries-settled",
+  );
+  assert.equal(await printCloseRefundedOrder(dry, script(held)), 0);
+  assert.equal(await printCloseRefundedOrder(argv, script(held)), 0);
+  assert.equal(printed.length, 2);
+  assert.match(printed[0] ?? "", /"setAside":\[\{"id":"in_old"/);
+  assert.match(printed[1] ?? "", /"state":"closed"/);
   printed.forEach(namesNobody);
 });
 
