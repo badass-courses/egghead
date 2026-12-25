@@ -334,7 +334,8 @@ void describe("former instructor addresses", () => {
         for (const from of [path, `${path}/`]) {
           assert.equal(firstMatch(redirects, from)?.destination, destination, from);
         }
-        assert.equal(firstMatch(redirects, destination), undefined, "one redirect at most");
+        const [pathname = ""] = destination.split("?");
+        assert.equal(firstMatch(redirects, pathname), undefined, "one redirect at most");
       }
       // The feeds answer at the old address.
       for (const feed of [`/i/${old}/rss.xml`, `/instructors/${old}/feed`]) {
