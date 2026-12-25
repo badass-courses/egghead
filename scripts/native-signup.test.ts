@@ -74,6 +74,10 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push(`reserve:${email === EMAIL}`);
       return true;
     },
+    allowLinkEmail: async (link, email) => {
+      calls.push(`limit:${link}:${email === EMAIL}`);
+      return true;
+    },
     issueCheckoutLink: async (input) => {
       calls.push(`checkout:${input.identityHmac === HMAC}`);
       return { kind: "issued", linkToken: LINK };
@@ -113,12 +117,18 @@ const REASONS: readonly RailsRouteReason[] = [
 void test("route table: exactly one email per route, and the email never names the reason", async () => {
   const fresh = await plan({ kind: "cb_new" });
   assert.equal(fresh.result?.kind, "continue_checkout");
-  assert.deepEqual(fresh.calls, ["route:true", "ready", "hmac", "checkout:true"]);
+  assert.deepEqual(fresh.calls, [
+    "route:true",
+    "ready",
+    "limit:checkout:true",
+    "hmac",
+    "checkout:true",
+  ]);
   const linked = await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") });
   assert.equal(linked.result?.kind, "continue_checkout");
   const existing = await plan({ kind: "existing_cb_account" });
   assert.equal(existing.result?.kind, "sign_in");
-  assert.deepEqual(existing.calls, ["route:true", "user", "signin:user-1"]);
+  assert.deepEqual(existing.calls, ["route:true", "user", "limit:signin:true", "signin:user-1"]);
   await mapInOrder(REASONS, async (reason) => {
     if (reason === "former_address") return;
     const rails = await plan({ kind: "rails", reason });
@@ -217,6 +227,36 @@ void test("the held-payment read: paid states only, and a failed read never says
     }),
     (error: unknown) => error instanceof Error && !error.message.includes(HMAC),
   );
+});
+
+void test("past the limit nothing is made or sent, so the last link emailed still works", async () => {
+  const cases: readonly (readonly [
+    SignupRoute,
+    Partial<SignupStartPlanDeps>,
+    "checkout" | "signin",
+  ])[] = [
+    [{ kind: "cb_new" }, {}, "checkout"],
+    [{ kind: "cb_link", railsUserId: parseRailsUserId("42") }, {}, "checkout"],
+    [{ kind: "existing_cb_account" }, {}, "signin"],
+    // Paid and fulfilled since the route read, so the link is a sign-in one.
+    [{ kind: "cb_new" }, { issueCheckoutLink: async () => ({ kind: "fulfilled" }) }, "signin"],
+  ];
+  await mapInOrder(cases, async ([route, overrides, limited]) => {
+    const asked: string[] = [];
+    const { result, calls } = await plan(route, {
+      ...overrides,
+      allowLinkEmail: async (link) => {
+        asked.push(link);
+        return link !== limited;
+      },
+    });
+    assert.equal(result, null, route.kind);
+    assert.equal(asked.at(-1), limited);
+    assert.equal(
+      calls.some((call) => call.startsWith("signin:") || call.startsWith("checkout:")),
+      false,
+    );
+  });
 });
 
 const urlOf = (result: SignupStartPlan | null) =>

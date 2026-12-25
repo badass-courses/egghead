@@ -1,6 +1,6 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { reserveSend } from "../coursebuilder/send-window";
+import { allowLinkEmail, reserveSend } from "../coursebuilder/send-window";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { isMissingTableError } from "../db/missing-table";
 import { isHeldPayment } from "../db/native-signup-intents";
@@ -87,6 +87,8 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
     classicSells: () => !isMembershipApex(),
     reserveSend: (emailNormalized, now) =>
       reserveSend(auth(), "signup-held-send", emailNormalized, now),
+    allowLinkEmail: (link, emailNormalized, now) =>
+      allowLinkEmail(auth(), link, emailNormalized, now),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),

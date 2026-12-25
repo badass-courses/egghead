@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
-import { reserveSend } from "../src/coursebuilder/send-window";
+import { allowLinkEmail, reserveSend } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
@@ -563,6 +563,90 @@ describe("invitee send window", () => {
       Array.from({ length: 8 }, () => reserveTeamInviteSend(auth(), email, later)),
     );
     expect(results.filter(Boolean)).toHaveLength(1);
+  });
+});
+
+const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+describe("checkout and sign-in link limit", () => {
+  const MINUTE = 60 * 1000;
+  const at = (start: Date, minutes: number) => new Date(start.getTime() + minutes * MINUTE);
+
+  it("three of each kind in 15 minutes, and each slot frees up on its own", async () => {
+    const email = `limit-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    // As production wires it.
+    const { allowLinkEmail: allow } = runtimeSignupStartDeps();
+    expect(await allow("checkout", email, start)).toBe(true);
+    expect(await allow("checkout", email.toUpperCase(), at(start, 5))).toBe(true);
+    expect(await allow("checkout", email, at(start, 5))).toBe(true);
+    expect(warned).not.toHaveBeenCalled();
+    expect(await allow("checkout", email.toUpperCase(), at(start, 6))).toBe(false);
+    expect(warned.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"link":"checkout"}'],
+    ]);
+    // The other kind, the other mails and another address have their own.
+    expect(await allow("signin", email, at(start, 6))).toBe(true);
+    expect(await reserveSend(auth(), "signup-held-send", email, at(start, 6))).toBe(true);
+    expect(await allow("checkout", `other-${email}`, at(start, 6))).toBe(true);
+    // Fifteen minutes, not less, and only the first slot is that old.
+    expect(await allow("checkout", email, at(start, 14.9))).toBe(false);
+    expect(await allow("checkout", email, at(start, 15.1))).toBe(true);
+    expect(await allow("checkout", email, at(start, 15.1))).toBe(false);
+    // Erasure finds every marker by the address's own hash, and none names it.
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const marks = await rows(
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE '%-link-send:%'",
+    );
+    expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toHaveLength(
+      4,
+    );
+    expect(JSON.stringify(marks)).not.toContain(email);
+    warned.mockRestore();
+  });
+
+  it("requests at the same moment share what is left: one for the last slot, three for an expired set", async () => {
+    const email = `limit-race-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const together = async (count: number, now: Date) =>
+      (
+        await Promise.all(
+          Array.from({ length: count }, () => allowLinkEmail(auth(), "signin", email, now)),
+        )
+      ).filter(Boolean).length;
+    expect(await together(2, start)).toBe(2);
+    expect(await together(2, start)).toBe(1);
+    expect(await together(8, at(start, 16))).toBe(3);
+    warned.mockRestore();
+  });
+
+  it("lets the email go when the markers can't be read or saved, and names nobody", async () => {
+    const email = `limit-lost-${RUN}@example.invalid`;
+    const now = new Date();
+    const base = auth();
+    const real = base.execute.bind(base);
+    const without = (broken: string) =>
+      new Proxy(base, {
+        get: (target, property) =>
+          property === "execute"
+            ? async (...args: Parameters<typeof real>) => {
+                const [statement] = args;
+                if ((typeof statement === "string" ? statement : statement.sql) === broken)
+                  throw Object.assign(new Error(`lost ${email}`), { code: "ECONNRESET" });
+                return real(...args);
+              }
+            : Reflect.get(target, property),
+      });
+    const warned = warnings();
+    const { tokenByIdentifier, createToken } = AUTH_QUERY_FINGERPRINTS;
+    expect(await allowLinkEmail(without(tokenByIdentifier), "signin", email, now)).toBe(true);
+    expect(await allowLinkEmail(without(createToken), "checkout", email, now)).toBe(true);
+    expect(warned.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-unavailable {"link":"signin"}'],
+      ['[egghead-subscriptions] warning=email-limit-unavailable {"link":"checkout"}'],
+    ]);
+    warned.mockRestore();
   });
 });
 

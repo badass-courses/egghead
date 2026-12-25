@@ -1,3 +1,4 @@
+import { allowLinkEmail } from "../coursebuilder/send-window";
 import { deferLoginOnlyToken } from "../coursebuilder/login-only-deferred-work";
 import { isSafeSignInEmail } from "@egghead/core/email-identity";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
@@ -119,6 +120,8 @@ export function createDeferredLoginOnlyStorage() {
     getUserByEmail: (email: string) => eligibleUser(email, reader),
     persist: async (token: Parameters<typeof createLoginOnlyToken>[0], userId: string) => {
       if (!(await eligibleUser(token.identifier, reader, userId))) return false;
+      // Only a member's address is ever counted. Past the limit no link is made.
+      if (!(await allowLinkEmail(client, "signin", token.identifier, new Date()))) return false;
       await createLoginOnlyToken(token, userId, client);
       return true;
     },

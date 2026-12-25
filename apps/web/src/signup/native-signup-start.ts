@@ -6,6 +6,7 @@ import {
   discountQuery,
   individualPricing,
 } from "../subscriptions/individual-pricing";
+import type { LimitedLink } from "../coursebuilder/send-window";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { RailsRouteReason, SignupRoute } from "./signup-route";
@@ -24,6 +25,12 @@ export type SignupStartPlanDeps = {
   readonly classicSells: () => boolean;
   /** One held-signup email per address in a short window. */
   readonly reserveSend: (emailNormalized: string, now: Date) => Promise<boolean>;
+  /** Three checkout links and three sign-in links per address in 15 minutes. */
+  readonly allowLinkEmail: (
+    link: LimitedLink,
+    emailNormalized: string,
+    now: Date,
+  ) => Promise<boolean>;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
     readonly quote?: SignupQuote;
@@ -107,8 +114,11 @@ export function signInLinkUrl(
  * address a member was moved off is the exception, because their membership is
  * here. Once this site is egghead.io, a held address with an account gets a
  * sign-in link, and any other gets a short note with Support's address. The note
- * never says which other address an account might use. A repeat within the
- * window sends nothing, so the form can't flood an inbox.
+ * never says which other address an account might use.
+ *
+ * Every link has a limit for its address, checked before the link is made, so
+ * the form can't flood an inbox. Past it nothing is sent, and the last link
+ * emailed still works.
  */
 export async function planSignupStartEmail(
   input: {
@@ -166,11 +176,16 @@ export async function planSignupStartEmail(
   };
   const signIn = async () => {
     const userId = await deps.existingUserId(input.emailNormalized);
-    return userId ? signInAs(userId) : held("account_moved");
+    if (!userId) return held("account_moved");
+    return (await deps.allowLinkEmail("signin", input.emailNormalized, now))
+      ? signInAs(userId)
+      : null;
   };
   if (route.kind === "rails") return held(route.reason);
   if (route.kind === "existing_cb_account") return signIn();
   if (!(await deps.intentStoreReady())) return held("intent_store_missing");
+  // Before it is made: a new link ends the last one, which must still work.
+  if (!(await deps.allowLinkEmail("checkout", input.emailNormalized, now))) return null;
   const issued = await deps.issueCheckoutLink({
     identityHmac: await deps.identityHmac(input.emailNormalized),
     ...(input.quote ? { quote: input.quote } : {}),

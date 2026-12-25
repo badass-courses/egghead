@@ -21,6 +21,7 @@ const fixture = vi.hoisted(() => ({
   account: true,
   markerFails: false,
   deliveryFails: false,
+  underLimit: true,
   issue: vi.fn(),
 }));
 
@@ -83,6 +84,10 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("marker");
       if (fixture.markerFails) throw new SendWindowError();
       return true;
+    },
+    allowLinkEmail: async () => {
+      fixture.events.push("limit");
+      return fixture.underLimit;
     },
     issueCheckoutLink: async (input) => {
       fixture.issue(input);
@@ -158,6 +163,7 @@ beforeEach(() => {
   fixture.account = true;
   fixture.markerFails = false;
   fixture.deliveryFails = false;
+  fixture.underLimit = true;
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -190,6 +196,22 @@ it("every route gets the same response, closed before any identity work or deliv
     return response;
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
+});
+
+it("past the limit the response is the same, and no link is made or sent", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  fixture.underLimit = false;
+  await mapInOrder(["cb_new", "existing_cb_account"] as const, async (kind) => {
+    fixture.route = { kind };
+    fixture.events.length = 0;
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    expect(fixture.events).toEqual(["after-scheduled", "response"]);
+    await drainAfter();
+    expect(fixture.events.at(-1)).toBe("limit");
+  });
+  expect(fixture.sent).toEqual([]);
+  expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
 });
 
 it("a held paid buyer gets the same response, and the payment-received note instead of a link", async () => {

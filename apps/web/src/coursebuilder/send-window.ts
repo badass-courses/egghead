@@ -2,11 +2,18 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
+import { reportSubscriptionWarning } from "../subscriptions/alerts";
 import { sendWindowIdentifier, type SendWindowPurpose } from "../signup/native-signup-identifiers";
 
 /** One email per address and purpose in this window. */
 export const SEND_WINDOW_MS = 5 * 60 * 1000;
 const SEND_TOKEN = "sent";
+
+/** Three of one kind of link per address in this window, so someone who changes
+ * their plan or loses an email can ask again. */
+export const LINK_WINDOW_MS = 15 * 60 * 1000;
+const LINK_TOKENS = ["sent-1", "sent-2", "sent-3"] as const;
+export type LimitedLink = "checkout" | "signin";
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
 /** The marker may not have been saved: a lost reply can hide one that was.
@@ -19,6 +26,7 @@ export class SendWindowError extends Error {
 }
 const markRows = z.array(
   z.object({
+    token: z.string(),
     // UTC, as the token reader decodes it (server/login-only-token.ts).
     expires: z
       .string()
@@ -30,25 +38,27 @@ const markRows = z.array(
 /**
  * A per-address limit for one kind of mail. Login-only has no per-address
  * bucket (only the global admission slots, queue and response floor), so a
- * repeated request could otherwise mail one inbox without limit. A marker row
+ * repeated request could otherwise mail one inbox without limit. Marker rows
  * in the token table, under the address's suppression HMAC (no address or
- * reversible hash), holds the window. The erasure pass finds it by the same HMAC.
- * Returns false when a live marker exists or a concurrent request took it first,
- * and throws when the save fails, so nothing is sent. The marker may be there
- * anyway, and the next request then waits out the window. Uses only the
- * reviewed token statements.
+ * reversible hash), hold the window, one row for each email it allows. The
+ * erasure pass finds them by the same HMAC.
+ * Returns false when every slot has a live marker or concurrent requests took
+ * the rest first, and throws when the save fails. The marker may be there
+ * anyway, and then it holds its slot until it expires. Uses only the reviewed
+ * token statements.
  *
- * Renewal is atomic per address: an expired marker is removed only by a
- * delete conditioned on `expires <= now`, so a concurrent request can never
- * delete the fresh marker another request just wrote, and the (identifier,
- * token) key lets exactly one insert win. An address's expired marker is
- * cleared on its next request, or when the person is erased.
+ * Renewal is atomic per slot: an expired marker is removed only by a delete
+ * conditioned on `expires <= now`, so a concurrent request can never delete the
+ * fresh marker another request just wrote, and the (identifier, token) key lets
+ * exactly one insert win. An address's expired marker is cleared when its slot
+ * is next used, or when the person is erased.
  */
-export async function reserveSend(
+async function takeSlot(
   client: Pick<AuthSqlPool, "execute">,
   purpose: SendWindowPurpose,
   email: string,
   now: Date,
+  window: { readonly slots: readonly string[]; readonly ms: number },
 ): Promise<boolean> {
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   // Delivery refuses without the key too, so nothing could be sent.
@@ -61,23 +71,66 @@ export async function reserveSend(
   // A marker that cannot be parsed goes to the conditional delete like an
   // expired one. The database compares its expiry: an expired row goes and
   // the send proceeds; an unexpired one stays, the insert below loses on the
-  // key, and this request refuses. That's safe: the address waits out at
-  // most one window, and no second mail goes out.
+  // key, and that slot is taken. That's safe: the address waits out at most
+  // one window, and never gets more mail than the slots allow.
   const marks = markRows.safeParse(rows);
-  if (marks.success && marks.data.some((mark) => mark.expires.getTime() > now.getTime()))
-    return false;
-  if (!marks.success || marks.data.length > 0)
-    await client.execute(AUTH_QUERY_FINGERPRINTS.deleteExpiredToken, [identifier, SEND_TOKEN, now]);
-  try {
-    await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
-      identifier,
-      SEND_TOKEN,
-      new Date(now.getTime() + SEND_WINDOW_MS),
-    ]);
-  } catch (error) {
-    // The key is (identifier, token): a concurrent request holds the window.
-    if (duplicateKey.safeParse(error).success) return false;
-    throw new SendWindowError();
-  }
-  return true;
+  const marked = (slot: string, live: boolean) =>
+    marks.success &&
+    marks.data.some(
+      (mark) => mark.token === slot && (!live || mark.expires.getTime() > now.getTime()),
+    );
+  const take = async ([slot, ...rest]: readonly string[]): Promise<boolean> => {
+    if (slot === undefined) return false;
+    if (!marks.success || marked(slot, false))
+      await client.execute(AUTH_QUERY_FINGERPRINTS.deleteExpiredToken, [identifier, slot, now]);
+    try {
+      await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+        identifier,
+        slot,
+        new Date(now.getTime() + window.ms),
+      ]);
+    } catch (error) {
+      // The key is (identifier, token): a concurrent request holds this slot.
+      if (duplicateKey.safeParse(error).success) return take(rest);
+      throw new SendWindowError();
+    }
+    return true;
+  };
+  return take(window.slots.filter((slot) => !marked(slot, true)));
+}
+
+/** One email per address and purpose in five minutes. Throws when the marker
+ * can't be read or saved, so nothing is sent. */
+export function reserveSend(
+  client: Pick<AuthSqlPool, "execute">,
+  purpose: "team-invite-send" | "signup-held-send",
+  email: string,
+  now: Date,
+): Promise<boolean> {
+  return takeSlot(client, purpose, email, now, { slots: [SEND_TOKEN], ms: SEND_WINDOW_MS });
+}
+
+/**
+ * May this address have one more checkout or sign-in link now? Ask before making
+ * the link: a new checkout link ends the one before it, so after a refusal the
+ * last one emailed still works. When the markers can't be read or saved the
+ * answer is yes, because someone who can't sign in or pay is worse than one
+ * email too many. Both outcomes are logged with the kind of link and nothing
+ * about the person.
+ */
+export async function allowLinkEmail(
+  client: Pick<AuthSqlPool, "execute">,
+  link: LimitedLink,
+  email: string,
+  now: Date,
+): Promise<boolean> {
+  const allowed = await takeSlot(client, `${link}-link-send`, email, now, {
+    slots: LINK_TOKENS,
+    ms: LINK_WINDOW_MS,
+  }).catch(() => null);
+  if (allowed) return true;
+  reportSubscriptionWarning(allowed === null ? "email-limit-unavailable" : "email-limit-reached", {
+    link,
+  });
+  return allowed === null;
 }
