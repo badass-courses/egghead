@@ -6,6 +6,7 @@ import {
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import { proHolder, railsUser } from "./access-delta.fixtures";
 import { analyze, buildReceipt, defaultGateInputs, type DeltaAnalysis } from "./access-delta-run";
 
@@ -58,6 +59,7 @@ export const EMPTY: CbSnapshot = {
   memberships: [],
   organizationIds: [],
   handedOver: [],
+  mappedSourceIds: [],
   movedOffExportEmail: [],
 };
 
@@ -70,16 +72,20 @@ export function run(
     people?: readonly string[];
     pro?: readonly string[];
     give?: readonly string[];
+    /** Plans Stripe gave up on. */
+    exhausted?: readonly string[];
+    rulings?: Readonly<Record<string, PlanRuling>>;
   } = {},
 ) {
   const atMs = options.atMs ?? NOW;
   const source = railsExport(lines, atMs, options.people, options.pro);
-  const analysis = analyze(
-    source,
-    snapshot,
-    atMs,
-    options.give ? { giveLegacyGrants: new Set(options.give) } : {},
-  );
+  const analysis = analyze(source, snapshot, atMs, {
+    ...(options.give ? { giveLegacyGrants: new Set(options.give) } : {}),
+    writerPlans: {
+      exhausted: new Set(options.exhausted),
+      rulings: new Map(Object.entries(options.rulings ?? {})),
+    },
+  });
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
   assert.deepEqual(analysis.coveredWithoutAccountGrant, []);

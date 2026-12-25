@@ -24,7 +24,7 @@ import {
   pendingSchema,
   openSchema,
   canariesSchema,
-  exhaustedSchema,
+  exhaustedPlanIds,
   sequenceBridge,
   sameBridgeExpiry,
   indexBridgeRows,
@@ -98,17 +98,7 @@ export function validateBridgeCustody(inputs: BridgeInputs, exportedAt: string) 
   if (!inputs.key) throw new Error("bridge suppression key missing");
   const pending = pendingSchema.parse(inputs.pending);
   const open = openSchema.parse(inputs.open);
-  const exhausted = exhaustedSchema.parse(inputs.exhausted);
-  assertBridgeFresh(exhausted.capturedAt, inputs.now, inputs.maxAgeMs);
-  if (Date.parse(exhausted.capturedAt) > Date.parse(exportedAt))
-    throw new Error("exhausted retry capture is later than Rails snapshot");
-  if (
-    new Set(exhausted.pairs.map((pair) => pair.stripeSubscriptionId)).size !==
-      exhausted.pairs.length ||
-    new Set(exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId)).size !==
-      exhausted.pairs.length
-  )
-    throw new Error("ambiguous exhausted retry binding");
+  exhaustedPlanIds(inputs.exhausted, exportedAt, inputs.now, inputs.maxAgeMs);
   assertBridgeFresh(pending.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
   assertBridgeFresh(open.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
 }

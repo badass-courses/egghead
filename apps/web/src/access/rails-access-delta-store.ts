@@ -368,6 +368,14 @@ async function readAll(
     .toSorted((a, b) =>
       a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
     );
+  const [mapRows] = await reader.execute(
+    sql`SELECT sourceId FROM GrantSubscriptionMap ORDER BY sourceId`,
+  );
+  const mappedSourceIds = (Array.isArray(mapRows) ? mapRows : []).map((row: unknown) => {
+    const sourceId = textOrNull(asRecord(row)["sourceId"]);
+    if (sourceId === null) throw new Error("GrantSubscriptionMap has a row without a sourceId");
+    return sourceId;
+  });
   const membershipRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({
@@ -448,6 +456,7 @@ async function readAll(
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
     handedOver,
+    mappedSourceIds,
     movedOffExportEmail,
   };
 }

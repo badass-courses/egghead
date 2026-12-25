@@ -15,6 +15,14 @@ import { z } from "zod";
 
 import { accessGranted, strictPaidThroughRule } from "../subscriptions/ownership/access-rule";
 import type { HandedOverTeam } from "./handed-over";
+import {
+  NO_WRITER_PLAN_OPTIONS,
+  writerDates,
+  writerPlans,
+  type PlanDifference,
+  type WriterPlanOptions,
+  type WriterPlans,
+} from "./writer-plans";
 
 export const RAILS_ACCESS_EXPORT_FORMAT = "egghead-rails-access-export/v4";
 export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
@@ -516,6 +524,8 @@ export interface CbSnapshot {
    * import withholds every op in their organizations and their sources.
    */
   readonly handedOver: readonly HandedOverTeam[];
+  /** Rails account subscriptions with a `GrantSubscriptionMap` row: the grant writer keeps their dates. */
+  readonly mappedSourceIds: readonly string[];
   /**
    * Users whose Rails email in this export is an address an operator moved them
    * off (`db/member-email-changes.ts`). The import never puts it back.
@@ -883,6 +893,8 @@ export interface ExpectedProjection {
   readonly memberships: Map<string, ExpectedMembership>;
   readonly organizations: Map<string, NewOrganization>;
   readonly policy: PolicyCounts;
+  /** Account rows not given because Rails shows no paid time left; the person still has the seat. */
+  readonly notPaidIds: ReadonlySet<string>;
 }
 
 function roleEntitlement(grant: RailsRoleGrant, userId: string): ExpectedEntitlement {
@@ -1032,6 +1044,11 @@ export interface LegacyCoverContext {
   readonly handedOver: CbSnapshot["handedOver"];
   /** `legacyGrantName`s a person checked in Stripe: these people pay through the old plan. */
   readonly give?: ReadonlySet<string>;
+  /**
+   * When this person's account grant ends, for a plan whose date isn't Rails' to
+   * give (`writer-plans.ts`). Null: they have no open grant. Undefined: ask Rails.
+   */
+  readonly accountPlanEnd?: (planId: string, railsUserId: string) => string | null | undefined;
 }
 
 /**
@@ -1100,7 +1117,15 @@ export function splitLegacyByAccountGrant(
     // Every running plan of that Stripe customer, on any account.
     const plans = match.railsAccountIds.flatMap((id) => running.get(id) ?? []);
     const plan = plans.length === 1 ? plans[0] : undefined;
-    const endsAt = plan === undefined ? null : railsTimestampToIso(plan.currentPeriodEnd);
+    const writerEnd = (sub: RailsSubscription) =>
+      context.accountPlanEnd?.(sub.railsAccountSubscriptionId, grant.railsUserId);
+    const givesAccessNow = (sub: RailsSubscription) => {
+      const end = writerEnd(sub);
+      return end === undefined ? subscriptionPaidThrough(sub, nowMs) : end !== null;
+    };
+    const planWriterEnd = plan === undefined ? null : writerEnd(plan);
+    const endsAt =
+      planWriterEnd === undefined ? railsTimestampToIso(plan?.currentPeriodEnd) : planWriterEnd;
     const seatCustomer = seatHasCustomer.get(grant.railsUserId);
     const onRecord = match.railsAccountIds.length > 0 && match.accountSubscriptionOnRecord;
     const reason = ((): LegacyAccountReviewReason | null => {
@@ -1118,7 +1143,7 @@ export function splitLegacyByAccountGrant(
               (sub) => sub.railsAccountSubscriptionId === match.railsAccountSubscriptionId,
             );
       if (named.length === 0) return "account_plan_ended";
-      if (!named.some((sub) => subscriptionPaidThrough(sub, nowMs))) return "account_plan_not_paid";
+      if (!named.some(givesAccessNow)) return "account_plan_not_paid";
       if (match.railsAccountIds.length > 1) return "shared_customer";
       if (plan === undefined) return "several_running_plans";
       // A stored id that is no account subscription of theirs is a plan of its own.
@@ -1472,6 +1497,7 @@ export function buildExpectedProjection(
       rails_bare_pro_active: 0,
     },
   };
+  const notPaidIds = new Set<string>();
   const put = (row: ExpectedEntitlement) => entitlements.set(row.id, row);
 
   for (const grant of railsExport.roleGrants) {
@@ -1517,7 +1543,8 @@ export function buildExpectedProjection(
         `Subscription ${sub.railsAccountSubscriptionId} paid boundary exceeds MySQL TIMESTAMP range; refusing an unbounded grant`,
       );
     }
-    if (paidThrough)
+    if (!paidThrough) notPaidIds.add(projectionIds.entitlement(orgKey));
+    else
       put({
         id: projectionIds.entitlement(orgKey),
         entitlementType: ALL_ACCESS_TYPE,
@@ -1571,8 +1598,11 @@ export function buildExpectedProjection(
         policy.membersWithoutMemberRole++;
         continue;
       }
-      if (!paidThrough) continue;
       const seatKey = `rails_account_subscription:${sub.railsAccountSubscriptionId}:membership:${membershipId}:${ALL_ACCESS_TYPE}`;
+      if (!paidThrough) {
+        notPaidIds.add(projectionIds.entitlement(seatKey));
+        continue;
+      }
       put({
         id: projectionIds.entitlement(seatKey),
         entitlementType: ALL_ACCESS_TYPE,
@@ -1696,7 +1726,7 @@ export function buildExpectedProjection(
     put(row);
   }
 
-  return { entitlements, memberships, organizations, policy };
+  return { entitlements, memberships, organizations, policy, notPaidIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -1919,9 +1949,42 @@ export interface DeltaPlan {
   readonly orphanRowsRevoked: number;
   /** Organization rows kept only because a held member's seat holds them (a subset of `heldEntitlementIds`). */
   readonly heldForMemberEntitlementIds: ReadonlySet<string>;
+  /** Plans whose date isn't Rails' to give: what the import left alone, and what it wants ruled on. */
+  readonly writerPlans: WriterPlanReport;
+  /** `projectedExport` without the seats this plan does not give: what the shadow compares. */
+  readonly shadowExport: RailsAccessExport;
   /** Entitlement and membership ids kept by a hold; their over-grants are the hold's. */
   readonly heldEntitlementIds: ReadonlySet<string>;
   readonly heldMembershipIds: ReadonlySet<string>;
+}
+
+function seatName(planId: string, railsUserId: unknown) {
+  return `${planId}:${String(railsUserId)}`;
+}
+
+/** A bare `pro` holder who gets no new grant, because of a plan the export doesn't have. */
+export interface BareProOnWriterPlan {
+  readonly railsUserId: string;
+  readonly railsAccountSubscriptionIds: readonly string[];
+}
+
+export interface WriterPlanReport {
+  /** Every grant left differently from what Rails says. */
+  readonly differences: readonly PlanDifference[];
+  /** Grants Rails would give that are not given. */
+  readonly notGiven: readonly ExpectedEntitlement[];
+  /** Open rows Rails no longer backs that stay. */
+  readonly keptOpenIds: ReadonlySet<string>;
+  /** Rows of a mapped plan this import does close: the seat is gone in Rails, or a person ruled. */
+  readonly closed: readonly {
+    readonly railsAccountSubscriptionId: string;
+    readonly entitlementId: string;
+    readonly railsUserId: string | null;
+  }[];
+  /** Rails says `pro`, but their plan is the grant writer's: no open-ended bare `pro` for them. */
+  readonly barePro: readonly BareProOnWriterPlan[];
+  /** `--mapped-plan` names that are neither mapped nor exhausted: they fail the gate. */
+  readonly unusedRulings: readonly string[];
 }
 
 /**
@@ -1963,6 +2026,8 @@ export function deltaScope(
    */
   existingBareProActive: ReadonlySet<string> = new Set(),
   cover: LegacyCoverContext = { rowState: () => "none", handedOver: [] },
+  /** People on a plan the export doesn't have and Rails can't date, with those plans. */
+  writerPlanPeople: ReadonlyMap<string, readonly string[]> = new Map(),
 ) {
   const give = options.giveLegacyGrants ?? new Set<string>();
   const legacy = splitLegacyByAccountGrant(railsExport, nowMs, { ...cover, give });
@@ -2005,13 +2070,25 @@ export function deltaScope(
   ]);
   // A pro holder whose only backing is a stale legacy subscription is bare `pro`
   // with dead billing: the same sign-in window decides.
-  const split = splitBarePro(
+  const windowed = splitBarePro(
     railsExport,
     backing.live,
     new Set([...orphanIds, ...heldManaged.map((held) => held.railsUserId), ...noBareProIds]),
     nowMs,
     options.bareProActiveDays ?? DEFAULT_BARE_PRO_ACTIVE_DAYS,
   );
+  // Nor may their own account plan come back as one after the writer ended it.
+  const bareProOnWriterPlan = windowed.active.flatMap((holder): BareProOnWriterPlan[] => {
+    const planIds = writerPlanPeople.get(holder.railsUserId);
+    return planIds === undefined || existingBareProActive.has(holder.railsUserId)
+      ? []
+      : [{ railsUserId: holder.railsUserId, railsAccountSubscriptionIds: planIds }];
+  });
+  const noNewBarePro = new Set(bareProOnWriterPlan.map((holder) => holder.railsUserId));
+  const split = {
+    ...windowed,
+    active: windowed.active.filter((holder) => !noNewBarePro.has(holder.railsUserId)),
+  };
   const staleUsers = new Set(backing.held.map((held) => held.railsUserId));
   const isStaleOnly = (holder: RailsProHolder) => staleUsers.has(holder.railsUserId);
   const activeIds = new Set(split.active.map((holder) => holder.railsUserId));
@@ -2093,6 +2170,7 @@ export function deltaScope(
   return {
     backing,
     barePro,
+    bareProOnWriterPlan,
     heldLegacy,
     heldManaged,
     endedManaged,
@@ -2127,6 +2205,61 @@ export interface DeltaPlanOptions {
   readonly bareProActiveDays?: number;
   /** Withheld legacy grants a person checked in Stripe, as `legacyGrantName`s. */
   readonly giveLegacyGrants?: ReadonlySet<string>;
+  /** Plans Stripe gave up on, and a person's rulings on single plans. */
+  readonly writerPlans?: WriterPlanOptions;
+}
+
+/**
+ * Rails ids of everybody with a grant, open or ended, on a plan that isn't
+ * Rails' to date and that the export doesn't have, with those plan ids.
+ */
+function peopleOnMissingPlans(
+  snapshot: CbSnapshot,
+  plans: WriterPlans,
+  exported: ReadonlyMap<string, RailsSubscription>,
+  decidedElsewhere: (row: CbEntitlement) => boolean,
+): ReadonlyMap<string, readonly string[]> {
+  const railsIdByUser = new Map(
+    snapshot.users.map((user) => [user.id, user.legacyRailsUserId] as const),
+  );
+  const seatsByOrganization = new Map<string | null, CbMembership[]>();
+  for (const membership of snapshot.memberships) {
+    if (!membershipGrants(membership)) continue;
+    const seats = seatsByOrganization.get(membership.organizationId);
+    if (seats) seats.push(membership);
+    else seatsByOrganization.set(membership.organizationId, [membership]);
+  }
+  const people = new Map<string, string[]>();
+  for (const row of snapshot.entitlements) {
+    if (
+      row.sourceType !== SUBSCRIPTION_SOURCE_TYPE ||
+      exported.has(row.sourceId) ||
+      // An exhausted plan counts even after its row is closed, so the next run agrees.
+      !(
+        plans.exhausted.has(row.sourceId) ||
+        (row.deletedAt === null && plans.writerWins(row.sourceId))
+      ) ||
+      decidedElsewhere(row)
+    )
+      continue;
+    const seats =
+      row.userId === null && row.organizationId !== null
+        ? (seatsByOrganization.get(row.organizationId) ?? [])
+        : [];
+    const ids = [
+      row.metadata["railsUserId"],
+      row.userId === null ? null : railsIdByUser.get(row.userId),
+      ...seats.flatMap((seat) => [
+        seat.fields["legacyRailsUserId"],
+        railsIdByUser.get(seat.userId),
+      ]),
+    ];
+    for (const id of new Set(ids)) {
+      if (typeof id !== "string") continue;
+      people.set(id, [...new Set([...(people.get(id) ?? []), row.sourceId])].toSorted());
+    }
+  }
+  return people;
 }
 
 export function computeDeltaPlan(
@@ -2146,27 +2279,95 @@ export function computeDeltaPlan(
     }),
   );
   const entitlementsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
-  const scope = deltaScope(railsExport, nowMs, options, existingBareProActive, {
-    rowState: (entitlementId) => {
-      const row = entitlementsById.get(entitlementId);
-      return legacyRowState(row === undefined ? [] : [row]);
+  // R5: CourseBuilder owns an adopted team. Checked before every hold, so an
+  // adopted team never asks for a seat-flag ruling either.
+  const adoptedOrganizations = new Set(snapshot.handedOver.map((team) => team.organizationId));
+  const adoptedSources = new Set(snapshot.handedOver.map((team) => team.sourceId));
+  const inAdoptedTeam = (
+    organizationId: string | null,
+    source?: { readonly sourceType: string; readonly sourceId: string },
+  ) =>
+    (organizationId !== null && adoptedOrganizations.has(organizationId)) ||
+    (source?.sourceType === SUBSCRIPTION_SOURCE_TYPE && adoptedSources.has(source.sourceId));
+  const orphanRailsUserIds = new Set(railsExport.orphanRailsUserIds);
+  const isOrphan = (railsUserId: unknown) =>
+    typeof railsUserId === "string" && orphanRailsUserIds.has(railsUserId);
+  const subscriptionsById = new Map(
+    railsExport.subscriptions.map((sub) => [sub.railsAccountSubscriptionId, sub]),
+  );
+  const plans = writerPlans(
+    snapshot.entitlements,
+    SUBSCRIPTION_SOURCE_TYPE,
+    snapshot.mappedSourceIds,
+    options.writerPlans ?? NO_WRITER_PLAN_OPTIONS,
+    nowMs,
+  );
+  const decidedElsewhere = (row: CbEntitlement | ExpectedEntitlement) =>
+    inAdoptedTeam(row.organizationId, row) || isOrphan(row.metadata["railsUserId"]);
+  const ownOpenEnd = (planId: string, railsUserId: string) =>
+    snapshot.entitlements.find(
+      (row) =>
+        row.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
+        row.sourceId === planId &&
+        row.userId !== null &&
+        row.metadata["railsUserId"] === railsUserId &&
+        plans.isOpen(row),
+    )?.expiresAt ?? null;
+  const scope = deltaScope(
+    railsExport,
+    nowMs,
+    options,
+    existingBareProActive,
+    {
+      rowState: (entitlementId) => {
+        const row = entitlementsById.get(entitlementId);
+        return legacyRowState(row === undefined ? [] : [row]);
+      },
+      handedOver: snapshot.handedOver,
+      accountPlanEnd: (planId, railsUserId) =>
+        plans.exhausted.has(planId)
+          ? ownOpenEnd(planId, railsUserId)
+          : plans.writerWins(planId)
+            ? plans.planEnd(planId)
+            : undefined,
     },
-    handedOver: snapshot.handedOver,
-  });
+    peopleOnMissingPlans(snapshot, plans, subscriptionsById, decidedElsewhere),
+  );
   const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
   const identities = resolveIdentities(projectedExport, snapshot);
-  const expected = buildExpectedProjection(
+  const railsProjection = buildExpectedProjection(
     projectedExport,
     identities,
     barePro.active,
     staleByGrantedUser,
     nowMs,
   );
+  const dates = writerDates({
+    entitlements: railsProjection.entitlements,
+    notPaidIds: railsProjection.notPaidIds,
+    subscriptions: subscriptionsById,
+    railsEnd: (planId) => railsTimestampToIso(subscriptionsById.get(planId)?.currentPeriodEnd),
+    rows: snapshot.entitlements,
+    sourceType: SUBSCRIPTION_SOURCE_TYPE,
+    plans,
+    decidedElsewhere,
+  });
+  const expected: ExpectedProjection = { ...railsProjection, entitlements: dates.entitlements };
+  const keptOpenIds = new Set([...dates.kept].flatMap(([id, how]) => (how === "open" ? [id] : [])));
+  // Their organization isn't in the export either, so nothing in it says the seats are gone.
+  const keptOrganizations = new Set(
+    [...keptOpenIds].flatMap((id) => {
+      const row = entitlementsById.get(id);
+      return row?.organizationId && !expected.organizations.has(row.organizationId)
+        ? [row.organizationId]
+        : [];
+    }),
+  );
+  const closedOnMappedPlan: WriterPlanReport["closed"][number][] = [];
   const ops: DeltaOp[] = [];
   const unresolvedRailsUserIds = new Set(
     [...identities].filter(([, outcome]) => outcome.kind === "unresolved").map(([id]) => id),
   );
-  const orphanRailsUserIds = new Set(railsExport.orphanRailsUserIds);
   const heldLegacyRowIds = new Set(
     heldLegacy.map((held) =>
       projectionIds.entitlement(
@@ -2240,16 +2441,6 @@ export function computeDeltaPlan(
     membershipFlagHeldForNativeOrganization++;
     return false;
   };
-  // R5: CourseBuilder owns an adopted team. Checked before every hold, so an
-  // adopted team never asks for a seat-flag ruling either.
-  const adoptedOrganizations = new Set(snapshot.handedOver.map((team) => team.organizationId));
-  const adoptedSources = new Set(snapshot.handedOver.map((team) => team.sourceId));
-  const inAdoptedTeam = (
-    organizationId: string | null,
-    source?: { readonly sourceType: string; readonly sourceId: string },
-  ) =>
-    (organizationId !== null && adoptedOrganizations.has(organizationId)) ||
-    (source?.sourceType === SUBSCRIPTION_SOURCE_TYPE && adoptedSources.has(source.sourceId));
   let handedOverEntitlementOps = 0;
   let handedOverMembershipOps = 0;
   let handedOverOrganizationOps = 0;
@@ -2368,6 +2559,13 @@ export function computeDeltaPlan(
     }
     if (
       membership.organizationId &&
+      keptOrganizations.has(membership.organizationId) &&
+      !isOrphan(railsUserId)
+    ) {
+      continue;
+    }
+    if (
+      membership.organizationId &&
       nativeOrganizations.has(membership.organizationId) &&
       !holdSeatFlag(membership)
     ) {
@@ -2440,6 +2638,11 @@ export function computeDeltaPlan(
       });
       continue;
     }
+    // The grant writer's to end. An ended row stays too: it can still be paid late.
+    if (dates.kept.has(row.id)) {
+      if (keptOpenIds.has(row.id)) heldEntitlementIds.add(row.id);
+      continue;
+    }
     if (heldLegacyRowIds.has(row.id)) {
       // Held, not revoked: a person rules on stale legacy subscriptions.
       revokeHeldForStaleLegacy++;
@@ -2471,6 +2674,13 @@ export function computeDeltaPlan(
         : "entitlement_revoke";
     if (typeof railsUserId === "string" && orphanRailsUserIds.has(railsUserId)) {
       orphanRowsRevoked++;
+    }
+    if (row.sourceType === SUBSCRIPTION_SOURCE_TYPE && plans.mapped.has(row.sourceId)) {
+      closedOnMappedPlan.push({
+        railsAccountSubscriptionId: row.sourceId,
+        entitlementId: row.id,
+        railsUserId: typeof railsUserId === "string" ? railsUserId : null,
+      });
     }
     const coveredRow = kind === "entitlement_revoke" ? coveredById.get(row.id) : undefined;
     if (coveredRow === undefined) {
@@ -2554,6 +2764,31 @@ export function computeDeltaPlan(
     sampleRailsAccountUserIds: skippedAccountUsers.toSorted().slice(0, 5),
   };
   const sorted = retained.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  // A seat that isn't given is no under-grant, unless the plan's open team grant reaches them.
+  const openTeamGrants = new Set(
+    snapshot.entitlements
+      .filter(
+        (row) =>
+          row.sourceType === SUBSCRIPTION_SOURCE_TYPE && row.userId === null && plans.isOpen(row),
+      )
+      .map((row) => row.sourceId),
+  );
+  const seatsNotGiven = new Set(
+    dates.notGiven
+      .filter((row) => row.userId !== null && !openTeamGrants.has(row.sourceId))
+      .map((row) => seatName(row.sourceId, row.metadata["railsUserId"])),
+  );
+  const shadowExport: RailsAccessExport = {
+    ...projectedExport,
+    subscriptions: projectedExport.subscriptions.map((sub) =>
+      Object.assign({}, sub, {
+        members: sub.members.filter(
+          (member) =>
+            !seatsNotGiven.has(seatName(sub.railsAccountSubscriptionId, member.railsUserId)),
+        ),
+      }),
+    ),
+  };
   return {
     ops: sorted,
     skippedGrantless: skipped,
@@ -2595,6 +2830,15 @@ export function computeDeltaPlan(
     heldEntitlementIds,
     heldMembershipIds,
     heldForMemberEntitlementIds,
+    shadowExport,
+    writerPlans: {
+      differences: dates.differences,
+      notGiven: dates.notGiven,
+      keptOpenIds,
+      closed: closedOnMappedPlan,
+      barePro: scope.bareProOnWriterPlan,
+      unusedRulings: plans.unusedRulings,
+    },
   };
 }
 
@@ -2736,6 +2980,7 @@ export function simulateApply(
     memberships: [...memberships.values()],
     entitlements: [...entitlements.values()],
     handedOver: snapshot.handedOver,
+    mappedSourceIds: snapshot.mappedSourceIds,
     movedOffExportEmail: snapshot.movedOffExportEmail,
   };
 }

@@ -126,6 +126,10 @@ const gateInputsSchema = z.object({
   acceptLegacyNotGiven: z.string().nullable().default(null),
   /** `--give-legacy-grant` names, sorted. Older plans: none. */
   giveLegacyGrants: z.array(z.string()).default([]),
+  /** sha256 of the exhausted-retry file's bytes. Null in an identity pass and in older plans. */
+  exhaustedSha256: z.string().nullable().default(null),
+  /** `--mapped-plan` rulings by Rails account subscription id. Older plans: none. */
+  mappedPlanRulings: z.record(z.string(), z.enum(["rails", "writer"])).default({}),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */

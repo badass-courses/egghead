@@ -81,6 +81,8 @@ import {
   DEFAULT_READ_OPTIONS,
   findCbUsersByEmail,
 } from "../apps/web/src/access/rails-access-delta-store";
+import { exhaustedPlanIds, exhaustedSchema } from "../apps/web/src/access/access-bridge-model";
+import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import { getEggheadDatabase } from "../apps/web/src/db/adapter";
 import {
   assertCommerceWritesAllowed,
@@ -120,6 +122,7 @@ function usage(message?: string): never {
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-ended-managed <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
+      "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -188,6 +191,32 @@ function seatFlagRulings(values: readonly string[]) {
     rulings.set(match[1], match[2]);
   }
   return rulings;
+}
+
+/** `id=rails|writer` pairs from repeated `--mapped-plan`. */
+function mappedPlanRulings(values: readonly string[]) {
+  const rulings = new Map<string, PlanRuling>();
+  for (const value of values) {
+    const match = /^([1-9]\d*)=(rails|writer)$/.exec(value);
+    if (!match?.[1] || (match[2] !== "rails" && match[2] !== "writer")) {
+      usage(`--mapped-plan ${value}: expected <railsAccountSubscriptionId>=rails or =writer`);
+    }
+    const before = rulings.get(match[1]);
+    if (before !== undefined && before !== match[2]) {
+      usage(`--mapped-plan names plan ${match[1]} twice, with different answers`);
+    }
+    rulings.set(match[1], match[2]);
+  }
+  return rulings;
+}
+
+/** The exhausted-retry file the bridge also reads, and the sha256 of its bytes. */
+async function readExhausted(file: string) {
+  const text = await readFile(file, "utf8");
+  return {
+    list: exhaustedSchema.parse(JSON.parse(text)),
+    sha256: createHash("sha256").update(text).digest("hex"),
+  };
 }
 
 /** `<legacySubscriptionId>:<railsUserId>` names from repeated `--give-legacy-grant`, sorted. */
@@ -296,6 +325,8 @@ async function main() {
       "accept-ended-managed": { type: "string" },
       "accept-legacy-not-given": { type: "string" },
       "give-legacy-grant": { type: "string", multiple: true },
+      exhausted: { type: "string" },
+      "mapped-plan": { type: "string", multiple: true },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -341,6 +372,17 @@ async function main() {
     [...rulings].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   );
   const giveLegacyGrants = legacyGives(values["give-legacy-grant"] ?? []);
+  if (pass === "full" && values.exhausted === undefined) {
+    usage(
+      "a full import needs --exhausted <exhausted-retry.json>, captured from Stripe just before the Rails export; " +
+        "without it, it could give access back after Stripe gave up on a renewal",
+    );
+  }
+  if (pass === "identity" && (values.exhausted !== undefined || values["mapped-plan"])) {
+    usage("--identity-pass writes no grants; drop --exhausted and --mapped-plan");
+  }
+  const exhausted = values.exhausted === undefined ? null : await readExhausted(values.exhausted);
+  const planRulings = mappedPlanRulings(values["mapped-plan"] ?? []);
   const previousBacking = await previousBackingCounts(values["previous-receipt"]);
   const legacyStaleDays = positiveInt(
     values["legacy-stale-days"],
@@ -364,6 +406,8 @@ async function main() {
     acceptEndedManaged: values["accept-ended-managed"] ?? null,
     acceptLegacyNotGiven: values["accept-legacy-not-given"] ?? null,
     giveLegacyGrants,
+    exhaustedSha256: exhausted?.sha256 ?? null,
+    mappedPlanRulings: Object.fromEntries(planRulings),
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -403,6 +447,16 @@ async function main() {
   };
 
   const railsExport = parseRailsAccessExport(await readFile(exportPath, "utf8"));
+  // By the export's clock here; an apply checks the list's age against the wall clock too.
+  const exhaustedPlans =
+    exhausted === null
+      ? new Set<string>()
+      : exhaustedPlanIds(
+          exhausted.list,
+          railsExport.manifest.exportedAt,
+          Date.parse(railsExport.manifest.exportedAt),
+          maxExportAgeMs,
+        );
   if (previousBacking) {
     const problems = previousReceiptProblems(
       previousBacking.json,
@@ -450,6 +504,7 @@ async function main() {
     legacyStaleDays,
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
+    writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
   };
   const db = getEggheadDatabase();
 
@@ -547,6 +602,7 @@ async function main() {
         exportedAtMs: analysisClockMs(railsExport, null),
         nowMs: Date.now(),
         maxExportAgeMs,
+        exhaustedCapturedAtMs: exhausted === null ? null : Date.parse(exhausted.list.capturedAt),
         freshPlanSha256: planSha256(selectedOps),
         ...(mode === "resume"
           ? {
@@ -650,13 +706,23 @@ async function main() {
     } = built.backingGrants;
     console.error(
       `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}), ${covered.noLiveGrant.count} covered without a live old grant, ${covered.withoutUser.count} covered without a CourseBuilder user; ` +
-        `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at, ` +
+        `other access removals ${analysis.largeRevoke.revokes}, ${analysis.largeRevoke.datesMovedEarlier} of them earlier end dates; ${review.count} legacy subscriptions beside an account plan to look at, ` +
         `${withheld.count} of them not given until somebody checks Stripe (sha256 ${withheld.sha256})`,
     );
     console.error(
       `access-delta: ${MANAGED_TEAM_NOT_PAID} ${ended.count} (grants that end because the team cancelled or stopped paying; sha256 ${ended.sha256}); ` +
         `${ended.otherRemovals.count} other removals for those people; ${built.heldManagedSubscriptions.count} more on such teams are held`,
     );
+    if (pass === "full") {
+      const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;
+      console.error(
+        `access-delta: writer_wins ${differences.count} grants on ${differences.plans} plans left as they are although Rails says something else; ` +
+          `${closed.count} grants of mapped plans closed; ${paidWithoutAccess.count} people Rails calls paid would have no access`,
+      );
+      console.error(
+        `access-delta: renewal_exhausted ${gaveUp.grants} grants on ${gaveUp.plans} plans Stripe gave up on (${exhaustedPlans.size} on the list): not given and not extended`,
+      );
+    }
     process.exitCode = exitCode;
   } finally {
     await getEggheadMysqlPool().end();
