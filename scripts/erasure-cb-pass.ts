@@ -31,6 +31,7 @@ import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
   readNativeRequests,
+  refuseWrongAccount,
 } from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -781,6 +782,9 @@ export async function runCli(
     const fullHmacs = new Set([...discovery.matches.values()].map((match) => match.hmac));
     const fullCandidateBytes =
       JSON.stringify({ version: 2, hmacs: [...fullHmacs].toSorted() }) + "\n";
+    // A request naming an address its member has since left has no candidate, or
+    // the wrong one. Say so before the generic refusals below.
+    await refuseWrongAccount(db, columns, nativeRequests?.file.requests ?? [], discovery.matches);
     const matches = selectSubjects(discovery.matches, subjects);
     const candidateBytes =
       JSON.stringify({

@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
   sent: [] as { to: string; subject: string; text: string }[],
   route: { kind: "cb_new" } as SignupRoute,
   ready: true,
+  held: false,
   issue: vi.fn(),
 }));
 
@@ -67,6 +68,7 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("hmac");
       return "a".repeat(64);
     },
+    hasHeldPayment: async () => fixture.held,
     issueCheckoutLink: async (input) => {
       fixture.issue(input);
       fixture.events.push("issue");
@@ -136,6 +138,7 @@ beforeEach(() => {
   fixture.events.length = 0;
   fixture.sent.length = 0;
   fixture.ready = true;
+  fixture.held = false;
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -168,6 +171,15 @@ it("every route gets the same response, closed before any identity work or deliv
     return response;
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
+});
+
+it("a held paid buyer gets the same response, and the payment-received note instead of a link", async () => {
+  fixture.route = { kind: "rails", reason: "live_rails_subscription" };
+  fixture.held = true;
+  expect(await submit()).toBe("redirect:/pricing/check-email");
+  await drainAfter();
+  expect(fixture.sent.map((email) => email.subject)).toEqual(["We received your egghead payment"]);
+  for (const email of fixture.sent) expect(email.text).not.toMatch(/https?:/);
 });
 
 it("the sales switch and the flag stop a start before any identity work", async () => {

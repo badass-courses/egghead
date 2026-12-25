@@ -2,7 +2,6 @@
 
 import * as React from 'react'
 import { onPromptSave } from '@/app/(content)/prompts/[slug]/edit/actions'
-import { env } from '@/env.mjs'
 import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { PromptSchema, type Prompt } from '@/lib/prompts'
 import { updatePrompt } from '@/lib/prompt-actions'
@@ -59,7 +58,9 @@ export function EditPromptForm({ prompt }: EditPromptFormProps) {
 				},
 			]}
 			sendResourceChatMessage={sendResourceChatMessage}
-			hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+			// Required by the package, but only its AI assistant uses it, and that
+			// needs the live-update service, which has shut down.
+			hostUrl=""
 			user={session?.user}
 			onSave={onPromptSave}
 		>

@@ -4,8 +4,8 @@ import { PostUploader } from '@/app/(content)/posts/_components/post-uploader'
 import { useFormContext } from 'react-hook-form'
 import type { Post } from '@/lib/posts'
 import { useResource } from '@/components/resource-form/resource-context'
-import { env } from '@/env.mjs'
 import { api } from '@/trpc/react'
+import { pollVideoResource } from '@/utils/poll-video-resource'
 import MuxPlayer from '@mux/mux-player-react'
 import { Edit, Loader2, MoreVertical, Play } from 'lucide-react'
 
@@ -23,7 +23,6 @@ import {
 	Skeleton,
 	useToast,
 } from '@coursebuilder/ui'
-import { useSocket } from '@coursebuilder/ui/hooks/use-socket'
 
 type VideoPreviewModalState = {
 	isOpen: boolean
@@ -60,28 +59,6 @@ export default function StandaloneVideoResourceUploaderAndViewer() {
 		return paginatedVideoResources?.pages.flatMap((page) => page.items) ?? []
 	}, [paginatedVideoResources])
 
-	useSocket({
-		room: videoResourceId,
-		host: env.NEXT_PUBLIC_PARTY_KIT_URL,
-		onMessage: async (messageEvent) => {
-			try {
-				const data = JSON.parse(messageEvent.data)
-
-				switch (data.name) {
-					case 'video.asset.ready':
-					case 'videoResource.created':
-						if (data.body.id) {
-							refetch()
-						}
-						break
-					default:
-						break
-				}
-			} catch (error) {
-				// nothing to do
-			}
-		},
-	})
 	const { resource } = useResource()
 	const form = useFormContext<Post>()
 	const { mutate: attachVideoResourceToPost } =
@@ -101,7 +78,14 @@ export default function StandaloneVideoResourceUploaderAndViewer() {
 			<div className="mb-3 px-3">
 				<PostUploader
 					parentResourceId={undefined}
-					setVideoResourceId={setVideoResourceId}
+					setVideoResourceId={async (id) => {
+						setVideoResourceId(id)
+						// The upload job creates the row a moment later.
+						await pollVideoResource(id)
+							.next()
+							.catch(() => null)
+						await refetch()
+					}}
 				/>
 			</div>
 			{videoResourceId && (
