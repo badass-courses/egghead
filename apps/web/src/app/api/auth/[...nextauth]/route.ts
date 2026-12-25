@@ -7,6 +7,7 @@ import {
   isGithubCallback,
   withGithubCallbackDeadline,
   withoutCurrentSession,
+  withReplacedSession,
   withUnfinishedGithubError,
 } from "../../../../coursebuilder/github-callback";
 import { githubCredentials } from "../../../../coursebuilder/github-provider";
@@ -82,11 +83,16 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
         if (!canary || !finish) return await handler(request);
         if (github)
           return await withGithubCallbackDeadline(async () => {
-            const callback = withoutCurrentSession(await readLoginOnlyRequest(request));
+            reason = "request-body";
+            const buffered = await readLoginOnlyRequest(request);
             reason = "auth-handler";
-            const response = await untilLoginOnlyAbort(handler(callback), request.signal);
+            const answer = handler(withoutCurrentSession(buffered));
+            const response = withReplacedSession(
+              buffered,
+              await untilLoginOnlyAbort(answer, request.signal),
+            );
             return githubCredentials() ? withUnfinishedGithubError(request, response) : response;
-          });
+          }, request.signal);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";

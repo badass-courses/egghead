@@ -20,6 +20,8 @@ const db = vi.hoisted(() => ({
   suppressed: new Set<string>(),
   sql: new Array<string>(),
   fails: false,
+  /** Runs while a statement is with the database, before it answers. */
+  during: async (_sql: string): Promise<void> => {},
   run: (_sql: string, _values: readonly unknown[]): Record<string, unknown>[] | number => {
     throw new Error("Unset database");
   },
@@ -35,6 +37,7 @@ vi.mock("mysql2/promise", () => ({
         db.sql.push(sql);
         if (db.fails) throw new Error("synthetic database failure private@example.test");
         const result = db.run(sql, values);
+        await db.during(authQueryFingerprint(sql));
         if (typeof result === "number") return [{ affectedRows: result }, []];
         if (typeof input === "string" || !input.rowsAsArray) return [result, []];
         const columns = sql.slice(7, sql.indexOf(" from ")).split(", ");
@@ -169,6 +172,7 @@ beforeEach(() => {
   db.suppressed.clear();
   db.sql.length = 0;
   db.fails = false;
+  db.during = async () => {};
   logs.length = 0;
   Object.assign(github, { id: GITHUB_ID, emails: verified(MEMBER), down: "" });
   seedUser("member", MEMBER);
@@ -221,7 +225,7 @@ afterEach(() => {
 });
 
 type Jar = Map<string, string>;
-async function request(jar: Jar, path: string, body?: URLSearchParams) {
+async function request(jar: Jar, path: string, body?: URLSearchParams, signal?: AbortSignal) {
   const { NextRequest } = await import("next/server");
   const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
   const input = new NextRequest(`${BASE}/api/auth/${path}`, {
@@ -231,6 +235,7 @@ async function request(jar: Jar, path: string, body?: URLSearchParams) {
       "content-type": "application/x-www-form-urlencoded",
     },
     ...(body ? { body } : {}),
+    ...(signal ? { signal } : {}),
   });
   const response = body ? await POST(input) : await GET(input);
   for (const header of response.headers.getSetCookie()) {
@@ -244,7 +249,11 @@ async function request(jar: Jar, path: string, body?: URLSearchParams) {
 }
 
 /** Sign in from the start, and report where the browser ends up. */
-async function signIn(jar: Jar = new Map(), answer: Record<string, string> = { code: CODE }) {
+async function signIn(
+  jar: Jar = new Map(),
+  answer: Record<string, string> = { code: CODE },
+  signal?: AbortSignal,
+) {
   const csrf: unknown = await (await request(jar, "csrf")).json();
   const csrfToken = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
   if (typeof csrfToken !== "string") throw new Error("Missing CSRF token");
@@ -259,6 +268,8 @@ async function signIn(jar: Jar = new Map(), answer: Record<string, string> = { c
   const response = await request(
     jar,
     `callback/github?${new URLSearchParams({ ...answer, ...(state ? { state } : {}) })}`,
+    undefined,
+    signal,
   );
   const sql = db.sql.slice(before);
   return { authorize, response, sql, location: response.headers.get("location") };
@@ -491,6 +502,30 @@ describe("a sign-in that cannot finish", () => {
     const { location } = await signIn(jar);
     expect(location).toBe(UNFINISHED);
     db.fails = false;
+    expect(await sessionUser(jar)).toBeNull();
+    expectPrivateLogs();
+  });
+  it.each([
+    ["during the last read", Q.userById, 0],
+    // The database already has this one: the row stays, and nobody holds its cookie.
+    ["while the session is stored", Q.createSession, 1],
+  ])("the browser leaves %s", async (_when, statement, sessions) => {
+    const jar: Jar = new Map();
+    const leave = new AbortController();
+    db.during = async (sql) => {
+      if (sql !== statement) return;
+      leave.abort();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    const { response, sql } = await signIn(jar, { code: CODE }, leave.signal);
+    expect(response.status).toBe(499);
+    const sent = db.sql.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // No statement follows the one that was already with the database.
+    expect(sql.at(-1)).toBe(statement);
+    expect(db.sql).toHaveLength(sent);
+    expect(db.sessions.size).toBe(sessions);
+    db.during = async () => {};
     expect(await sessionUser(jar)).toBeNull();
     expectPrivateLogs();
   });
