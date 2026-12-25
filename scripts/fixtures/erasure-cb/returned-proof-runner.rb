@@ -7,11 +7,13 @@ class User
   DELETED_USER_EMAIL_DOMAIN = 'example.com'.freeze
 end
 class ReturnedProofDb
-  def open_transactions = 0
+  def open_transactions = DATA_ROWS.fetch('openTransactions', 0)
   def transaction(isolation:)
     raise 'wrong_isolation' unless isolation == :repeatable_read
     TRACE << 'repeatable_read'
-    yield
+    result = yield
+    raise ActiveRecord::ConnectionNotEstablished, 'payer@example.invalid' if DATA_ROWS['fail'] == 'commit'
+    result
   ensure
     File.write(ENV.fetch('RETURNED_PROOF_TRACE'), JSON.generate(TRACE))
   end
@@ -25,11 +27,12 @@ class ReturnedProofDb
   end
   def select_all(sql)
     raise 'not_read_only' unless TRACE.include?('SET TRANSACTION READ ONLY')
-    raise 'synthetic_private_failure payer@example.invalid' if DATA_ROWS['fail']
     table = if sql.start_with?('SELECT id, email, created_at')
       'users'
     elsif sql.start_with?('SELECT id, user_id FROM contacts')
       'contacts'
+    elsif sql.start_with?('SELECT user_id, email, created_at FROM email_change_requests')
+      'requests'
     elsif sql.include?('FROM mailkick_opt_outs')
       'optouts'
     elsif sql.include?('FROM users_roles')
@@ -38,10 +41,14 @@ class ReturnedProofDb
       raise 'unexpected_sql'
     end
     TRACE << table
+    raise ActiveRecord::QueryCanceled, 'payer@example.invalid' if DATA_ROWS['timeout'] == table
+    raise 'synthetic_private_failure payer@example.invalid' if DATA_ROWS['fail'] == table
     DATA_ROWS.fetch(table)
   end
 end
 module ActiveRecord
+  class QueryCanceled < StandardError; end
+  class ConnectionNotEstablished < StandardError; end
   class Base
     def self.connection = (@connection ||= ReturnedProofDb.new)
     class << self
