@@ -148,6 +148,8 @@ const membershipStatements = new Set([
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
   // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
   "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
+  // A buyer whose payment is held is never sent a link to pay again.
+  "SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
 ]);
 
 export function statementTemplate(sql: string) {

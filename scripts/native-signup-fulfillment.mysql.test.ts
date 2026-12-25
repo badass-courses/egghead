@@ -58,7 +58,8 @@ await installProFixture(pool);
 
 const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
-const { signupIdentityHmac } = await import("../apps/web/src/signup/native-signup-runtime");
+const { hasHeldPayment, signupIdentityHmac } =
+  await import("../apps/web/src/signup/native-signup-runtime");
 const fulfilment = await import("../apps/web/src/signup/native-signup-fulfillment");
 const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
 const { signupGuestCustomerMetadata, hostedSignupCheckout } =
@@ -1463,9 +1464,12 @@ void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before 
 // commits before the start takes the intent lock.
 const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
 
-function racingStart(buyer: Guest, between: () => Promise<void>) {
+function racingStart(
+  buyer: Guest,
+  between: () => Promise<void>,
+  readers: SignupRouteReaders = liveRouteDeps().routeReaders,
+) {
   const minted: string[] = [];
-  const readers = liveRouteDeps().routeReaders;
   const plan = planSignupStartEmail(
     { emailNormalized: buyer.email, plan: null, origin: "https://egghead.example" },
     {
@@ -1477,6 +1481,7 @@ function racingStart(buyer: Guest, between: () => Promise<void>) {
       },
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
+      hasHeldPayment: (identityHmac) => hasHeldPayment(getMembershipSqlClient(), identityHmac),
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1588,6 +1593,33 @@ void test("M7: a fulfilled intent whose account moved to another address is kept
   assert.deepEqual(start.minted, []);
   assert.equal((await intentRow(buyer))?.["intentId"], buyer.intentId);
   assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
+});
+
+void test("a buyer whose paid signup was parked for Rails is told it arrived, never sent to pay again", async () => {
+  const buyer = await guest("held-rails");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+  const start = () =>
+    racingStart(buyer, async () => {}, live.routeReaders).plan.then((result) => result?.kind);
+  assert.equal(await start(), "rails_checkout");
+  await rejectsWith(fulfil(buyer, live), "signup-park-rails");
+  assert.equal(await start(), "payment_received");
+  // A team order paid but not delivered, or parked, is held too. A finished or
+  // unpaid one isn't.
+  const states = [
+    ["paid_pending", "payment_received"],
+    ["pay_parked", "payment_received"],
+    ["pay_expired", "rails_checkout"],
+    ["session_open", "rails_checkout"],
+  ] as const;
+  await mapInOrder(states, async ([held, kind]) => {
+    await pool.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      held,
+      buyer.identityHmac,
+    ]);
+    assert.equal(await start(), kind, held);
+  });
 });
 
 void test("legacy guest delivery cannot grant or park a versioned payment", async () => {

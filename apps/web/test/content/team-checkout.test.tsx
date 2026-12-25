@@ -448,6 +448,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     route: f.route,
     intentStoreReady: async () => true,
     identityHmac: async () => "synthetic",
+    hasHeldPayment: async () => false,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",
@@ -482,6 +483,9 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
   expect(await planSignupStartEmail(input, deps)).toEqual({
     kind: "team_support",
     url: origin + "/checkout/support",
+  });
+  expect(await planSignupStartEmail(input, { ...deps, hasHeldPayment: async () => true })).toEqual({
+    kind: "payment_received",
   });
 });
 it("uses a fixed welcome destination and keeps guest thanks anonymous during a pause", async () => {

@@ -73,7 +73,7 @@ after(async () => {
 });
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
-const { intentStoreReady, signupIdentityHmac } =
+const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
@@ -485,6 +485,8 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   try {
     // Same statement, on a schema without the table: not ready, never an error.
     assert.equal(await intentStoreReady(plain), false);
+    // Nobody has paid here yet, so a start still gets its Rails link.
+    assert.equal(await hasHeldPayment(plain, hmac(1)), false);
     // Sol r2 (data, unverified): MySQL 1146 through the retention path. The
     // runner skips and never sweeps; with its own defaults it sweeps the writer.
     const { runNativeSignupRetention } =
