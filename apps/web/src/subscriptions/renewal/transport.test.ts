@@ -21,7 +21,17 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 function setup() {
-  const execute = vi.fn(async () => [[{ liftedAt: new Date(100_000), reErasedAt: null }], []]);
+  const execute = vi.fn(async () => [
+    [
+      {
+        liftedAt: new Date(100_000),
+        railsReturnedAt: null,
+        railsReturnedUserId: null,
+        reErasedAt: null,
+      },
+    ],
+    [],
+  ]);
   const fetchEmail = vi.fn<typeof fetch>(async () =>
     Response.json({ ErrorCode: 0, MessageID: "synthetic-message" }),
   );

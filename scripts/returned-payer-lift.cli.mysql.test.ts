@@ -457,6 +457,16 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             match: /target drift/,
           },
           {
+            label: "empty-flag",
+            argv: [...planning, "--approved", "", "--approvals", ""],
+            match: /--approved is empty/,
+          },
+          ...["--open", "--pending", "--pending-reader"].map((flag) => ({
+            label: `unused${flag}`,
+            argv: [...base, flag, proofPath],
+            match: /didn't check for deletion requests/,
+          })),
+          {
             label: "relative-proof-reader",
             argv: [
               ...base,
@@ -862,6 +872,9 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "nonregular-proof",
           "unknown-command",
           "unknown-option",
+          "unused--open",
+          "unused--pending",
+          "unused--pending-reader",
           "apply-nonwrite-command",
           ...[
             "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
@@ -875,6 +888,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "missing-plan-output",
           "missing-held-output",
           "missing-candidates-output",
+          "empty-flag",
           "empty-lift-check",
           "target-drift",
           "relative-proof-reader",
@@ -932,6 +946,258 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    await db.end();
+  }
+});
+
+await test("actual operator CLI: a kept account needs its approved id, its case and both deletion files", async () => {
+  const keptSchema = schema.replace(/_test$/, "_kept_test");
+  const keptUrl = new URL(raw);
+  keptUrl.pathname = `/${keptSchema}`;
+  const db = await mysql.createConnection({
+    host: guarded.url.hostname,
+    port: Number(guarded.url.port),
+    user: "root",
+    password: decodeURIComponent(guarded.url.password),
+    timezone: "Z",
+    dateStrings: true,
+  });
+  try {
+    await db.execute(`CREATE DATABASE \`${keptSchema}\``);
+    await db.changeUser({ database: keptSchema });
+    await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
+    const ddl = await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8");
+    await db.execute(ddl.slice(ddl.indexOf("CREATE TABLE egghead_ErasureSuppressionAudit")));
+    const f = await fixture({ ...sourceCanaries, email: sourceCanaries.normalisedAddress });
+    const [deleted, live] = f.rows.users;
+    assert.ok(deleted && live);
+    live.created_at = "2024-01-01 00:00:00";
+    // Something touched the deleted row weeks later, so its opt-out dates nothing.
+    deleted.updated_at = "2026-11-17 00:00:00";
+    await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
+      sourceCanaries.cbAccount,
+      sourceCanaries.normalisedAddress,
+      JSON.stringify({ legacyRailsUserId: String(sourceCanaries.returnedId) }),
+    ]);
+    await db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'synthetic')",
+      [f.hash],
+    );
+    const captured = await capture(f.rows, f.hash);
+    const inputDir = join(captured.fixturePaths.data, "..");
+    const dir = join(inputDir, "kept-output");
+    await mkdir(dir, { mode: 0o700 });
+    const file = async (name: string, value: unknown, mode = 0o600) => {
+      const path = join(inputDir, name);
+      await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode });
+      return path;
+    };
+    const runner = fileURLToPath(
+      new URL("./fixtures/erasure-cb/returned-proof-runner.rb", import.meta.url),
+    );
+    const source = fileURLToPath(new URL("./rails-returned-payer-proof.rb", import.meta.url));
+    const proofReader = await file(
+      "kept-proof-reader.cjs",
+      `#!/usr/bin/env node\nconst {spawnSync}=require('node:child_process');\nconst r=spawnSync(${JSON.stringify(process.env["RUBY_BIN"] ?? "ruby")},${JSON.stringify([runner, source])},{env:process.env,encoding:'utf8'});process.stdout.write(r.stdout||'');process.stderr.write(r.stderr||'');process.exit(r.status??1);\n`,
+      0o700,
+    );
+    const pendingReader = (name: string, hmacs: string[]) =>
+      file(
+        name,
+        `#!/usr/bin/env node\nif(process.env.RETURNED_LIFT_DATABASE_URL){process.stderr.write('target capability leaked');process.exit(1)}\nprocess.stdout.write(JSON.stringify({format:'egghead-bridge-pending/v1',generatedAt:new Date().toISOString(),coverage:['queues','scheduled','retry','dead'],hmacs:${JSON.stringify(hmacs)}}));\n`,
+        0o700,
+      );
+    const approved = (name: string, userId: string, caseRef: string | null) =>
+      file(name, {
+        format: "egghead-returned-payer-approved/v1",
+        accounts: [{ userId, caseRef }],
+      });
+    const generatedAt = new Date().toISOString();
+    const pending = await file("pending.json", {
+      format: "egghead-bridge-pending/v1",
+      generatedAt,
+      coverage: ["queues", "scheduled", "retry", "dead"],
+      hmacs: [],
+    });
+    const openFile = (name: string, hmacs: string[] = []) =>
+      file(name, {
+        format: "egghead-bridge-open/v1",
+        generatedAt: new Date().toISOString(),
+        hmacs,
+      });
+    const open = await openFile("open.json");
+    const env = {
+      ...process.env,
+      RETURNED_LIFT_DATABASE_URL: keptUrl.toString(),
+      RETURNED_LIFT_READER_USERNAME: "root",
+      RETURNED_LIFT_WRITER_USERNAME: "root",
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-returned-proof-key",
+      ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-returned-proof-key",
+      RETURNED_PROOF_FIXTURE: captured.fixturePaths.data,
+      RETURNED_PROOF_TRACE: captured.fixturePaths.trace,
+      RETURNED_LIFT_CANDIDATES_FILE: captured.fixturePaths.candidates,
+    };
+    const run = async (args: string[]) => {
+      try {
+        const { stdout, stderr } = await promisify(execFile)(
+          "pnpm",
+          ["--silent", "returned:lift", ...args],
+          { env },
+        );
+        assertPrivateOutput(stdout);
+        return { stdout, stderr, code: 0 };
+      } catch (error) {
+        assert.ok(error instanceof Error);
+        const stderr = String(Reflect.get(error, "stderr"));
+        assertPrivateOutput(stderr);
+        return { stdout: "", stderr, code: Number(Reflect.get(error, "code")) };
+      }
+    };
+    const proof = await file("kept-proof.json", captured.stdout);
+    const plan = async (name: string, extra: string[]) => {
+      const path = join(dir, `${name}.json`);
+      const result = await run([
+        "--payers-only",
+        "--proof",
+        proof,
+        "--plan",
+        path,
+        "--held",
+        join(dir, `${name}-held.json`),
+        ...extra,
+      ]);
+      return { path, ...result };
+    };
+    const files = ["--pending", pending, "--open", open];
+    const list = async (name: string, path: string) =>
+      plan(name, [
+        ...files,
+        "--approved",
+        path,
+        "--approvals",
+        join(dir, `${name}-approvals.json`),
+      ]);
+    const json = async (name: string) =>
+      JSON.parse(await readFile(join(dir, name), "utf8")) as unknown;
+
+    const railsId = await list(
+      "rails-id",
+      await approved("rails-id.json", String(sourceCanaries.returnedId), "case-1"),
+    );
+    assert.equal(railsId.code, 1);
+    assert.match(railsId.stderr, /RETURNED_LIFT_REFUSED: The approved list has a Rails account id/);
+    const oneFile = await plan("one-file", ["--pending", pending]);
+    assert.match(oneFile.stderr, /--pending and --open go together/);
+    const oneList = await plan("one-list", ["--approved", pending]);
+    assert.match(oneList.stderr, /--approved and --approvals go together/);
+    // What an unset shell variable looks like. It must not plan without the files.
+    const unset = await plan("unset", ["--pending", "", "--open", ""]);
+    assert.equal(unset.code, 1);
+    assert.match(unset.stderr, /RETURNED_LIFT_REFUSED: --pending is empty/);
+
+    assert.equal(
+      (await list("no-case", await approved("no-case.json", sourceCanaries.cbAccount, null))).code,
+      0,
+    );
+    assert.deepEqual(await json("no-case-approvals.json"), [
+      {
+        userId: sourceCanaries.cbAccount,
+        caseRef: null,
+        outcome: "unused",
+        reason: "approval_needs_case_reference",
+      },
+    ]);
+    const ready = await list(
+      "ready",
+      await approved("ready-list.json", sourceCanaries.cbAccount, "case-1"),
+    );
+    const hash = bridgeHash(await readFile(ready.path, "utf8"));
+    const readyPlan = parseLiftPlan(await readFile(ready.path, "utf8"), hash);
+    assert.equal(readyPlan.payersOnly, true);
+    assert.deepEqual(readyPlan.ops[0]?.kept, {
+      moveProof: "read_by_person",
+      caseRef: "case-1",
+      readFor: "kept_move_undated",
+      addressUnconfirmed: true,
+      lastActiveAt: "2026-12-05T00:00:00.000Z",
+    });
+    const apply = (receipt: string, extra: string[], reader = proofReader) =>
+      run([
+        "--command",
+        "apply",
+        "--apply",
+        "--plan",
+        ready.path,
+        "--hash",
+        hash,
+        "--proof-reader",
+        reader,
+        "--receipt",
+        join(dir, receipt),
+        ...extra,
+      ]);
+    const state = () =>
+      bridgeRows(
+        db,
+        "SELECT liftedAt, liftedSource, railsReturnedAt FROM egghead_ErasureSuppression",
+      );
+    const untouched = [{ liftedAt: null, liftedSource: null, railsReturnedAt: null }];
+    const missing = await apply("missing.json", ["--open", open]);
+    assert.match(missing.stderr, /apply needs --pending-reader/);
+    const clear = await pendingReader("clear.cjs", []);
+    // The plan's own open file can't show who has asked since.
+    const same = await apply("same.json", ["--open", open, "--pending-reader", clear]);
+    assert.match(same.stderr, /Apply needs both deletion files captured after the plan/);
+    assert.deepEqual(await state(), untouched);
+    const askedOpen = await openFile("asked-open.json", [f.hash]);
+    const askedThere = await apply("there.json", ["--open", askedOpen, "--pending-reader", clear]);
+    assert.equal(askedThere.code, 1);
+    assert.deepEqual(await state(), untouched);
+    const openNow = await openFile("open-now.json");
+    const asked = await apply("asked.json", [
+      "--open",
+      openNow,
+      "--pending-reader",
+      await pendingReader("asked.cjs", [f.hash]),
+    ]);
+    assert.equal(asked.code, 1);
+    assert.deepEqual(await state(), untouched);
+    // What stopped the Rails script reaches the operator, and nothing else does.
+    await writeFile(captured.fixturePaths.data, JSON.stringify({ ...f.rows, fail: "users" }));
+    const stopped = await apply("stopped.json", ["--open", openNow, "--pending-reader", clear]);
+    assert.match(
+      stopped.stderr,
+      /RETURNED_LIFT_REFUSED: The Rails proof script stopped at step=load_users rows=0 code=unexpected\./,
+    );
+    assert.deepEqual(await state(), untouched);
+    const chatty = await file(
+      "chatty.cjs",
+      "#!/usr/bin/env node\nprocess.stderr.write('RETURNED_PAYER_PROOF_REFUSED step=load_users rows=0 code=unexpected near row 7\\n');process.exit(1);\n",
+      0o700,
+    );
+    const garbled = await apply(
+      "garbled.json",
+      ["--open", openNow, "--pending-reader", clear],
+      chatty,
+    );
+    assert.equal(garbled.code, 1);
+    assert.doesNotMatch(garbled.stderr, /RETURNED_LIFT_REFUSED|row 7/);
+    await writeFile(captured.fixturePaths.data, JSON.stringify(f.rows));
+    const lifted = await apply("lifted.json", ["--open", openNow, "--pending-reader", clear]);
+    assert.equal(lifted.code, 0, lifted.stderr);
+    assert.equal(Reflect.get(Object(await json("lifted.json")), "liftedKept"), 1);
+    const [row] = await state();
+    assert.equal(row?.["liftedSource"], "kept on Rails");
+    assert.equal(row?.["railsReturnedAt"], "2026-11-17 00:00:00");
+    assert.deepEqual(
+      await bridgeRows(db, "SELECT action, authorityKind FROM egghead_ErasureSuppressionAudit"),
+      [{ action: "kept_on_rails", authorityKind: "rails_kept_read_by_person" }],
+    );
+    // The check that runs before every erasure finds the lift and stops.
+    const hashes = await file("kept-hashes.txt", `${f.hash}\n`);
+    const check = await run(["--command", "lift-check", "--hashes", hashes]);
+    assert.equal(check.code, 2);
+  } finally {
     await db.end();
   }
 });

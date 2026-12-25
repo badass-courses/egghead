@@ -60,16 +60,15 @@ const leftOver = (rows: Journal) => rows.find((row) => row.event === "rediscover
 const peopleDone = (rows: Journal) => {
   const event = z
     .object({
-      done: z.array(z.string()),
+      done: z.array(z.object({ prefix: z.string(), subject: z.string() })),
       notDone: z.array(z.object({ subject: z.string(), why: z.array(z.string()) })),
     })
     .parse(rows.find((row) => row.event === "people_done"));
   return {
-    done: event.done.toSorted(),
+    done: event.done.map((person) => person.subject).toSorted(),
     notDone: Object.fromEntries(event.notDone.map((person) => [person.subject, person.why])),
   };
 };
-const prefixOf = async (email: string) => (await suppressionHmac(email, key)).slice(0, 16);
 /** The held people it noticed a change on, so it did compare them. */
 const compared = (rows: Journal) =>
   rows.filter((row) => row.event === "held_data_changed").map((row) => row.subject);
@@ -749,7 +748,7 @@ void test("a row about an erased person that lands after the pass's last look at
     assert.equal(left?.["ofErasedAccount"], 1);
     // New or not, it names the deleted account.
     assert.deepEqual(peopleDone(later.rows), {
-      done: [await prefixOf("second@example.invalid")],
+      done: [subject("second")],
       notDone: { [subject("target")]: ["rows_left"] },
     });
   }));
@@ -779,45 +778,52 @@ void test("a row added to a table between the second read and COMMIT is caught b
     ]);
   }));
 
-void test("a sign-in link asked for just before COMMIT is not taken for a new sign-in", async () =>
-  fixture(async (f) => {
-    const { argv } = await twoPeople(f);
-    let asked = false;
-    await assert.rejects(
-      apply(f, argv, {
-        commit: async (db) => {
-          // The second connection has read this table by now. The row has only the address.
-          if (!asked)
-            await f.db.execute(
-              "INSERT INTO egghead_VerificationToken (identifier,token,expires) VALUES ('erase@example.invalid','synthetic',DATE_ADD(NOW(),INTERVAL 1 DAY))",
-            );
-          asked = true;
-          await db.query("COMMIT");
+const LINK_DATES = {
+  "dated by the database": "CURRENT_TIMESTAMP(3)",
+  "dated by a server whose clock is ahead": "DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL 5 SECOND)",
+};
+for (const [how, createdAt] of Object.entries(LINK_DATES))
+  void test(`a sign-in link asked for just before COMMIT is not taken for a new sign-in, ${how}`, async () =>
+    fixture(async (f) => {
+      const { argv } = await twoPeople(f);
+      let asked = false;
+      await assert.rejects(
+        apply(f, argv, {
+          commit: async (db) => {
+            // The second connection has read this table by now. The row has only the address.
+            if (!asked)
+              await f.db.execute(
+                `INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES ('erase@example.invalid','synthetic',DATE_ADD(NOW(),INTERVAL 1 DAY),${createdAt})`,
+              );
+            asked = true;
+            await db.query("COMMIT");
+          },
+        }),
+        { code: "FINAL_SUPPRESSION_REDISCOVERY_FAILED" },
+      );
+      const left = [
+        {
+          prefix: f.hmac.slice(0, 16),
+          table: "egghead_VerificationToken",
+          rows: 1,
+          ofErasedAccount: 0,
+          notAfterDelete: 1,
         },
-      }),
-      { code: "FINAL_SUPPRESSION_REDISCOVERY_FAILED" },
-    );
-    const left = [
-      {
-        prefix: f.hmac.slice(0, 16),
-        table: "egghead_VerificationToken",
-        rows: 1,
-        ofErasedAccount: 0,
-        notAfterDelete: 1,
-      },
-    ];
-    assert.deepEqual(leftOver(await journal(f)), left);
-    const look = async () => {
-      const later = await readbackLater(f);
-      return { left: leftOver(later.rows), people: peopleDone(later.rows) };
-    };
-    const second = await prefixOf("second@example.invalid");
-    const notDone = { done: [second], notDone: { [subject("target")]: ["rows_left"] } };
-    assert.deepEqual(await look(), { left, people: notDone });
-    // One without a date says nothing either way.
-    await f.db.execute("UPDATE egghead_VerificationToken SET createdAt = NULL");
-    assert.deepEqual(await look(), { left, people: notDone });
-  }));
+      ];
+      assert.deepEqual(leftOver(await journal(f)), left);
+      const look = async () => {
+        const later = await readbackLater(f);
+        return { left: leftOver(later.rows), people: peopleDone(later.rows) };
+      };
+      const notDone = {
+        done: [subject("second")],
+        notDone: { [subject("target")]: ["rows_left"] },
+      };
+      assert.deepEqual(await look(), { left, people: notDone });
+      // One without a date says nothing either way.
+      await f.db.execute("UPDATE egghead_VerificationToken SET createdAt = NULL");
+      assert.deepEqual(await look(), { left, people: notDone });
+    }));
 
 void test("nobody is done while requests from before the delete can still be under way", async () =>
   fixture(async (f) => {
@@ -830,8 +836,51 @@ void test("nobody is done while requests from before the delete can still be und
       notDone: { [subject("target")]: ["too_soon"], [subject("second")]: ["too_soon"] },
     });
     assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
-      done: [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted(),
+      done: [subject("target"), subject("second")].toSorted(),
       notDone: {},
+    });
+  }));
+
+void test("a buyer whose purchase named their membership is done, and the purchase stays", async () =>
+  fixture(async (f) => {
+    await personalOrganization(f);
+    await f.db.query(
+      "UPDATE egghead_Purchase SET organizationId = 'personal', organizationMembershipId = 'seat' WHERE id = 'money'",
+    );
+    const { argv } = await twoPeople(f);
+    assert.equal(await apply(f, argv), 0);
+    assert.equal(
+      await count(
+        f,
+        "SELECT COUNT(*) AS n FROM egghead_Purchase WHERE id = 'money' AND userId IS NULL AND organizationId IS NULL AND organizationMembershipId IS NULL",
+      ),
+      1,
+    );
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, 0);
+    assert.deepEqual(peopleDone(later.rows), {
+      done: [subject("target"), subject("second")].toSorted(),
+      notDone: {},
+    });
+  }));
+
+void test("a held person's rows changing the way the pass would have doesn't keep the answer about the others", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+      }),
+      2,
+    );
+    await f.db.query("UPDATE egghead_Purchase SET userId = NULL WHERE id = 'money'");
+    const later = await readbackLater(f);
+    assert.equal(later.outcome, "HELD_DATA_READBACK_DRIFT");
+    assert.deepEqual(peopleDone(later.rows), {
+      done: [subject("second")],
+      notDone: { [subject("target")]: ["not_deleted"] },
     });
   }));
 
@@ -885,6 +934,10 @@ void test("a COMMIT the database answers with an error stops the run too", async
       }),
     );
     assert.equal(await holdOf(f, "target"), undefined, "never held as if it were rolled back");
+    assert.deepEqual(peopleDone((await readbackLater(f, { laterScanMs: 600000 })).rows).notDone, {
+      [subject("target")]: ["too_soon", "not_deleted"],
+      [subject("second")]: ["not_deleted"],
+    });
     const later = await readbackLater(f);
     assert.equal(later.outcome, 2);
     assert.equal(later.rows.find((row) => row.event === "unanswered_commit")?.["deleted"], false);
@@ -910,14 +963,14 @@ void test("a COMMIT without an answer doesn't keep the others from being shown d
     );
     const later = await readbackLater(f);
     assert.equal(later.outcome, 0);
-    const both = [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted();
+    const both = [subject("target"), subject("second")].toSorted();
     assert.deepEqual(peopleDone(later.rows), { done: both, notDone: {} });
     // When theirs landed isn't known, so nothing found later can be called new.
     await f.db.execute(
       "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES ('second@example.invalid','synthetic',DATE_ADD(NOW(),INTERVAL 1 DAY),DATE_ADD(NOW(),INTERVAL 1 HOUR))",
     );
     assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
-      done: [f.hmac.slice(0, 16)],
+      done: [subject("target")],
       notDone: { [subject("second")]: ["rows_left"] },
     });
   }));
@@ -1029,13 +1082,18 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         notAfterDelete: 0,
       });
       const stopped = await journal(f);
-      // This link was made in the second of the delete itself, or soon after.
-      // Which of the two depends on the machine, so that isn't compared here.
+      // The link is less than a minute newer than the delete, so it can't be called new.
       assert.deepEqual(
         z
-          .array(z.object({ table: z.string(), ofErasedAccount: z.number() }))
+          .array(
+            z.object({
+              table: z.string(),
+              ofErasedAccount: z.number(),
+              notAfterDelete: z.number(),
+            }),
+          )
           .parse(leftOver(stopped)),
-        [{ table: "egghead_VerificationToken", ofErasedAccount: 0 }],
+        [{ table: "egghead_VerificationToken", ofErasedAccount: 0, notAfterDelete: 1 }],
       );
       assert.deepEqual(compared(stopped), [subject("third")]);
 
@@ -1051,13 +1109,13 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         );
       assert.equal(await joined("egghead_Session"), 1);
       assert.equal(await joined("egghead_Purchase"), 0);
-      // In a real run a minute has passed since the delete.
+      // As if they had asked a few minutes after the delete.
       await f.db.execute(
-        "UPDATE egghead_VerificationToken SET createdAt = DATE_ADD(createdAt, INTERVAL 1 MINUTE) WHERE identifier = ?",
+        "UPDATE egghead_VerificationToken SET createdAt = DATE_ADD(createdAt, INTERVAL 5 MINUTE) WHERE identifier = ?",
         [email],
       );
       await f.db.execute(
-        "UPDATE egghead_User SET createdAt = DATE_ADD(createdAt, INTERVAL 1 MINUTE) WHERE email = ?",
+        "UPDATE egghead_User SET createdAt = DATE_ADD(createdAt, INTERVAL 5 MINUTE) WHERE email = ?",
         [email],
       );
       // The later scan names every row the sign-in made, and nothing else.
@@ -1070,7 +1128,7 @@ void test("a person who asks for a link while the pass deletes them gets a new, 
         signedIn("egghead_VerificationToken"),
       ]);
       assert.deepEqual(compared(later.rows), [subject("third")]);
-      const done = [f.hmac.slice(0, 16), await prefixOf("second@example.invalid")].toSorted();
+      const done = [subject("target"), subject("second")].toSorted();
       assert.deepEqual(peopleDone(later.rows), {
         done,
         notDone: { [subject("third")]: ["not_deleted"] },
