@@ -8,7 +8,9 @@ import {
   withGithubCallbackDeadline,
   withoutCurrentSession,
   withReplacedSession,
+  withUnfinishedGithubError,
 } from "../../../../coursebuilder/github-callback";
+import { githubCredentials } from "../../../../coursebuilder/github-provider";
 import {
   admitGithubCallback,
   admitLoginOnlyRequest,
@@ -85,8 +87,12 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
             const buffered = await readLoginOnlyRequest(request);
             reason = "auth-handler";
             const answer = handler(withoutCurrentSession(buffered));
-            return withReplacedSession(buffered, await untilLoginOnlyAbort(answer, request.signal));
-          }, request.signal);
+            const response = withReplacedSession(
+              buffered,
+              await untilLoginOnlyAbort(answer, request.signal),
+            );
+            return githubCredentials() ? withUnfinishedGithubError(request, response) : response;
+          }, request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";

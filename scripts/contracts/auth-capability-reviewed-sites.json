@@ -69,8 +69,8 @@
   {
     "capability": "apps/web/src/server/beta-auth-storage.ts",
     "file": "apps/web/src/coursebuilder/auth-config.ts",
-    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            githubMembersOnly: true,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
+    "reason": "Existing uses unchanged. Existing-member mode also sets githubMembersOnly, which can only refuse: a GitHub sign-in that the member lookup did not decide is turned away. Any AST change or duplicate requires renewed review.",
     "bindings": [],
     "references": [
       {
@@ -108,8 +108,8 @@
   {
     "capability": "apps/web/src/coursebuilder/email-provider.ts",
     "file": "apps/web/src/coursebuilder/auth-config.ts",
-    "statement": "function getAuthProviders(): NextAuthConfig[\"providers\"] {\n    if (!isAuthEnabled())\n        return [];\n    const githubClientId = getEnv(\"GITHUB_CLIENT_ID\");\n    const githubClientSecret = getEnv(\"GITHUB_CLIENT_SECRET\");\n    const postmarkApiKey = getEnv(\"POSTMARK_API_KEY\");\n    const postmarkFromEmail = getEnv(\"POSTMARK_FROM_EMAIL\");\n    const providers: NextAuthConfig[\"providers\"] = [];\n    if (!isLoginOnlyCanary() && githubClientId && githubClientSecret) {\n        providers.push(createGithubProvider({\n            clientId: githubClientId,\n            clientSecret: githubClientSecret,\n            ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),\n        }));\n    }\n    if (isEmailAuthConfigured()) {\n        providers.push(createPostmarkEmailProvider({\n            apiKey: postmarkApiKey,\n            from: postmarkFromEmail ?? LOCAL_EMAIL_FROM,\n        }));\n    }\n    return providers;\n}",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "function getAuthProviders(): NextAuthConfig[\"providers\"] {\n    if (!isAuthEnabled())\n        return [];\n    const github = githubCredentials();\n    const postmarkApiKey = getEnv(\"POSTMARK_API_KEY\");\n    const postmarkFromEmail = getEnv(\"POSTMARK_FROM_EMAIL\");\n    const providers: NextAuthConfig[\"providers\"] = [];\n    if (github) {\n        providers.push(createGithubProvider({\n            ...github,\n            ...(loginOnlyStorage ? { findMember: loginOnlyStorage.findGithubMember } : {}),\n            ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),\n        }));\n    }\n    if (isEmailAuthConfigured()) {\n        providers.push(createPostmarkEmailProvider({\n            apiKey: postmarkApiKey,\n            from: postmarkFromEmail ?? LOCAL_EMAIL_FROM,\n        }));\n    }\n    return providers;\n}",
+    "reason": "Existing uses unchanged. In existing-member mode the GitHub provider now receives only the constrained storage's member lookup (findGithubMember). Any AST change or duplicate requires renewed review.",
     "bindings": [
       {
         "name": "getAuthProviders",
@@ -128,14 +128,53 @@
         "export": "getEnv"
       },
       {
-        "local": "isLoginOnlyCanary",
-        "module": "./login-only-canary",
-        "export": "isLoginOnlyCanary"
+        "local": "isBetaAuthEnabled",
+        "module": "./auth-capability",
+        "export": "isBetaAuthEnabled"
+      },
+      {
+        "local": "normalizeBetaAuthEmail",
+        "module": "./beta-auth-email-identity",
+        "export": "normalizeBetaAuthEmail"
+      },
+      {
+        "local": "createPostmarkEmailProvider",
+        "module": "./email-provider",
+        "export": "createPostmarkEmailProvider"
       },
       {
         "local": "createGithubProvider",
         "module": "./github-provider",
         "export": "createGithubProvider"
+      },
+      {
+        "local": "githubCredentials",
+        "module": "./github-provider",
+        "export": "githubCredentials"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/server/beta-auth-storage.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "function getAuthProviders(): NextAuthConfig[\"providers\"] {\n    if (!isAuthEnabled())\n        return [];\n    const github = githubCredentials();\n    const postmarkApiKey = getEnv(\"POSTMARK_API_KEY\");\n    const postmarkFromEmail = getEnv(\"POSTMARK_FROM_EMAIL\");\n    const providers: NextAuthConfig[\"providers\"] = [];\n    if (github) {\n        providers.push(createGithubProvider({\n            ...github,\n            ...(loginOnlyStorage ? { findMember: loginOnlyStorage.findGithubMember } : {}),\n            ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),\n        }));\n    }\n    if (isEmailAuthConfigured()) {\n        providers.push(createPostmarkEmailProvider({\n            apiKey: postmarkApiKey,\n            from: postmarkFromEmail ?? LOCAL_EMAIL_FROM,\n        }));\n    }\n    return providers;\n}",
+    "reason": "Existing-member GitHub sign-in: the provider receives only the constrained storage's member lookup, which returns one member's own address or null. No other storage operation is forwarded. Any AST change or duplicate requires renewed review.",
+    "bindings": [
+      {
+        "name": "getAuthProviders",
+        "usage": "auth-factory"
+      }
+    ],
+    "references": [
+      {
+        "local": "isAuthEnabled",
+        "module": "./auth-capability",
+        "export": "isAuthEnabled"
+      },
+      {
+        "local": "getEnv",
+        "module": "../env",
+        "export": "getEnv"
       },
       {
         "local": "isBetaAuthEnabled",
@@ -151,14 +190,24 @@
         "local": "createPostmarkEmailProvider",
         "module": "./email-provider",
         "export": "createPostmarkEmailProvider"
+      },
+      {
+        "local": "createGithubProvider",
+        "module": "./github-provider",
+        "export": "createGithubProvider"
+      },
+      {
+        "local": "githubCredentials",
+        "module": "./github-provider",
+        "export": "githubCredentials"
       }
     ]
   },
   {
     "capability": "apps/web/src/coursebuilder/auth-config-factory.ts",
     "file": "apps/web/src/coursebuilder/auth-config.ts",
-    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            githubMembersOnly: true,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
+    "reason": "Existing uses unchanged. Existing-member mode also sets githubMembersOnly, which can only refuse: a GitHub sign-in that the member lookup did not decide is turned away. Any AST change or duplicate requires renewed review.",
     "bindings": [
       {
         "name": "resolvedAuthConfig",
