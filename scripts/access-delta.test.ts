@@ -4252,7 +4252,7 @@ void describe(
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
       assert.ok(key);
       // 101 was moved off this address, and the export still has it.
-      const renamed = exportWithEmail("101", "Renamed101@example.test");
+      const renamed = exportWithEmail("101", " Renamed101@Example.TEST ");
       const planned = async () => {
         const analysis = await run.analyzeDatabase(db, renamed, NOW_MS, SMALL);
         return {
@@ -4293,6 +4293,9 @@ void describe(
         await state("undone");
         assert.deepEqual(await planned(), free);
         // Rows it can't read are never "no changes".
+        await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN oldHmac TO unreadable");
+        await assert.rejects(planned(), { errno: 1054 });
+        await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN unreadable TO oldHmac");
         Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
         await assert.rejects(planned(), /recorded email changes unreadable/);
       } finally {

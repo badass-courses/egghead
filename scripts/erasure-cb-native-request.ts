@@ -297,19 +297,22 @@ export function applyNativeRequests(input: {
 }
 
 /**
- * Refuses a request that could mean a member who has since left its address
+ * Refuses a request that could mean someone other than who has its address now
  * (egghead_MemberEmailChange). The pass finds people by the address they have
  * now, and addresses are reassigned, so it must not guess:
  * - nobody has the address now: the request could be from its former owner;
- * - someone has it, but a member left it after the request was made: the
- *   request is that member's, and the pass would erase the new owner.
- * A request made after the change is the new owner's, and carries on. The desk
+ * - someone has it, but another member left it after the request was made: the
+ *   request is that member's, and the pass would erase the new owner;
+ * - someone has it, but was moved onto it after the request was made: they
+ *   can't be who asked, whoever that was.
+ * A request made after those changes is the new owner's, and carries on. The desk
  * reviews a refusal and files again under the member's current address with
  * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
  * and be the only one with the address. Naming it answers for its own changes
- * only: another member leaving the address after the request still refuses, so
- * naming the new owner on an old request can't erase them. Without an id, two
- * accounts on one address are never erased together: resolveHolds holds both
+ * only: another member leaving the address after the request still refuses. It
+ * does vouch for the account's own move onto the address, which for the member
+ * who asked always came later than their request. Without an id, two accounts on
+ * one address are never erased together: resolveHolds holds both
  * (SHARED_TOMBSTONE_HMAC).
  */
 export async function refuseWrongAccount(
@@ -327,23 +330,34 @@ export async function refuseWrongAccount(
   }
   const table = "egghead_MemberEmailChange";
   if (!requests.length || !columns.some((column) => column.table === table)) return;
+  const hashes = requests.map((request) => request.hmac);
+  const marks = hashes.map(() => "?").join(", ");
+  // An undone change says nothing by itself: its `moved_back` row has the time.
   const [raw] = await db.execute<RowDataPacket[]>(
-    `SELECT userId, oldHmac, CAST(createdAt AS CHAR) AS leftAt FROM ${table} WHERE oldHmac IN (${requests.map(() => "?").join(", ")}) AND state NOT IN ('undo_pending', 'undone')`,
-    requests.map((request) => request.hmac),
+    `SELECT userId, oldHmac, newHmac, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE (oldHmac IN (${marks}) OR newHmac IN (${marks})) AND state NOT IN ('undo_pending', 'undone')`,
+    [...hashes, ...hashes],
   );
-  const left = z
-    .array(z.object({ userId: z.string(), oldHmac: hmacSchema, leftAt: z.string() }))
+  const moves = z
+    .array(
+      z.object({
+        userId: z.string(),
+        oldHmac: hmacSchema,
+        newHmac: hmacSchema,
+        movedAt: z.string(),
+      }),
+    )
     .parse(raw);
-  const unclear = requests.some((request) =>
-    left.some(
-      (change) =>
-        change.oldHmac === request.hmac &&
-        change.userId !== request.userId &&
-        // DATETIME holds UTC. An unreadable date can't clear the request.
-        (holders(request.hmac).length === 0 ||
-          !(Date.parse(`${change.leftAt.replace(" ", "T")}Z`) <= Date.parse(request.requestedAt))),
-    ),
-  );
+  const unclear = requests.some(({ hmac, requestedAt, userId }) => {
+    const now = holders(hmac);
+    return moves.some((move) => {
+      if (move.userId === userId) return false;
+      // DATETIME holds UTC. An unreadable date can't clear the request.
+      const since = !(Date.parse(`${move.movedAt.replace(" ", "T")}Z`) <= Date.parse(requestedAt));
+      const left = move.oldHmac === hmac && (since || now.length === 0);
+      const arrived = move.newHmac === hmac && since && now.includes(move.userId);
+      return left || arrived;
+    });
+  });
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
 }
 

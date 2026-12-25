@@ -111,7 +111,13 @@ Each step waits on the one before:
 
 Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
 
-**A request that could mean a former owner of its address** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. An operator has changed a member's email away from that address, and either nobody has it now or the change came after the request was made. The pass only finds people by the address they have now, and addresses are reassigned, so it won't guess. A request made after the change is the new owner's and carries on.
+**A request that could mean someone other than who has its address now** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. The pass only finds people by the address they have now, and addresses are reassigned, so it won't guess. It refuses when an operator:
+
+- moved a member off the address, and nobody has it now;
+- moved a member off the address after the request was made;
+- moved whoever has it now onto the address after the request was made. They can't be who asked.
+
+A request made after those changes is the new owner's and carries on.
 
 Find every account that used to have the address, each with its newest recorded hash and when that was set:
 
@@ -134,12 +140,13 @@ WHERE latest.state NOT IN ('undo_pending', 'undone')
 ORDER BY latest.createdAt;
 ```
 
+- **No row: stop.** No member has left this address, so there is nobody to name. Whoever has it now came after the request, or came back to it after an undo. Support must find out who asked, and file a fresh request with its own date if that person still wants it.
 - **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
 - **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and the account's `userId` added as the last field of the request.
 
 With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
 
-**Never add the new owner's `userId` to someone else's request.** A `userId` answers only for that account's own changes, so the run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
+**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. It vouches for that account's own move onto the address, so the run can't tell the new owner from the member who asked. The run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
 **A refiled request can refuse again.** If another member left the asking member's _new_ address after the original `requestedAt`, the run refuses for good, however often it is filed. Don't run the query again on the new address. Go back to Support for a fresh request from the member, and file that with its own date.
 

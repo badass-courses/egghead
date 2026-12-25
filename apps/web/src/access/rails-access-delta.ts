@@ -790,6 +790,8 @@ export function resolveIdentities(
       );
       continue;
     }
+    // Intended even at an address a recorded change moved a member off: this is
+    // someone Rails signed up there since, and they must get what they paid for.
     const row = newUserRow(user);
     outcomes.set(user.railsUserId, { kind: "created", userId: row.id, user: row });
   }
