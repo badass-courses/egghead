@@ -458,6 +458,11 @@ async function main() {
       analyzeOptions,
     );
     const selectedPlanOps = selectUserOps(analysis.plan.ops, analysis.snapshot, onlyUsers);
+    const resumedAfter = existingCursor?.lastKey ?? null;
+    const appliedOps =
+      mode === "resume" && resumedAfter !== null
+        ? parsePlan(await readFile(planPath, "utf8")).ops.filter((op) => op.key <= resumedAfter)
+        : [];
     const built = buildReceipt(
       railsExport,
       { ...analysis, plan: { ...analysis.plan, ops: selectedPlanOps } },
@@ -467,6 +472,7 @@ async function main() {
         target,
         gateInputs,
         previousBackingCounts: previousBacking?.counts ?? null,
+        appliedOps,
       },
     );
     const run: CliReceiptRun = {
@@ -619,7 +625,7 @@ async function main() {
       const uncovered = result.verify.coveredWithoutAccountGrant.length;
       if (uncovered > 0) {
         console.error(
-          `access-delta: ${uncovered} old grants were closed but their account grant is not there ` +
+          `access-delta: ${uncovered} old grants are closed or left out, but the account grant in their place is not there ` +
             "(apply.verify.coveredWithoutAccountGrant); roll this plan back or fix those people now",
         );
         exitCode = 2;
@@ -643,7 +649,7 @@ async function main() {
       legacyNotGiven: withheld,
     } = built.backingGrants;
     console.error(
-      `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}); ` +
+      `access-delta: ${COVERED_BY_ACCOUNT_GRANT} ${covered.count} (these people keep Pro; sha256 ${covered.sha256}), and ${covered.noLiveGrant.count} covered without a live old grant; ` +
         `other access removals ${analysis.largeRevoke.revokes}; ${review.count} legacy subscriptions beside an account plan to look at, ` +
         `${withheld.count} of them not given until somebody checks Stripe (sha256 ${withheld.sha256})`,
     );

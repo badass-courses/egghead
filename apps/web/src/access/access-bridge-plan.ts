@@ -595,22 +595,41 @@ export async function buildBridgePlan(input: {
       .map(accountGrantKey),
     ...ops.filter((op) => isAccountGrant(op.after)).map((op) => accountGrantKey(op.after)),
   ]);
+  const datedGrants = indexBridgeRows(desired.filter(isAccountGrant), accountGrantKey);
   const legacyReview = [...analysis.legacyReview];
   for (const { grant, entry } of analysis.coveredLegacy) {
-    const accountGrant = { ...grant, sourceId: entry.railsAccountSubscriptionId };
-    if (accountGrants.has(accountGrantKey(accountGrant))) continue;
-    // The grant writer or the exhausted list decides on that plan, not the bridge.
-    const decidedElsewhere =
-      snapshot.mappedSourceIds.includes(entry.railsAccountSubscriptionId) ||
-      analysis.exhaustedSources.has(entry.railsAccountSubscriptionId);
+    const key = accountGrantKey({ ...grant, sourceId: entry.railsAccountSubscriptionId });
+    if (accountGrants.has(key)) continue;
+    // The person's dated grants, as this plan looked at them above.
+    const dated = datedGrants.get(key) ?? [];
+    // Only a grant that can't be made yet is replaced by the old one: the person
+    // has no membership in CourseBuilder. Any other dated grant was held on
+    // purpose, by the grant writer, the exhausted list, or a row or membership
+    // that doesn't match.
+    const plan = {
+      sourceType: "rails_account_subscription",
+      sourceId: entry.railsAccountSubscriptionId,
+    };
+    const missing =
+      !bridgeWriterOwned(plan, snapshot) &&
+      !analysis.exhaustedSources.has(plan.sourceId) &&
+      dated.every(
+        (row) =>
+          !membershipIndex.memberships.has(row.organizationMembershipId ?? "") &&
+          (grantsById.get(row.id) ?? []).every(
+            (current) => current.deletedAt === null && sameIdentity(row, current),
+          ),
+      );
+    if (missing) consider(grant);
     legacyReview.push({
       railsSourceId: entry.railsSourceId,
       railsUserId: entry.railsUserId,
       userId: grant.userId ?? "",
-      reason: decidedElsewhere ? "account_grant_held" : "account_grant_missing",
-      row: decidedElsewhere ? "not_given" : "granted",
+      reason: missing ? "account_grant_missing" : "account_grant_held",
+      row: ops.some((op) => op.after.id === grant.id) ? "granted" : "not_given",
+      railsAccountSubscriptionIds: [entry.railsAccountSubscriptionId],
+      alsoCheck: [],
     });
-    if (!decidedElsewhere) consider(grant);
   }
   for (const current of snapshot.entitlements) {
     if (

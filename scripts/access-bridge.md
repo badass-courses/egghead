@@ -78,11 +78,15 @@ is still live is left for the import. It never gives back a grant that was close
 as covered, or gives one whose account plan ended or isn't paid; only the import
 can, with a name somebody checked in Stripe.
 
-A covered grant without a live row is left out only if the account grant is live
-or in the same plan. If the bridge can't write the account grant, for example
-because the person has no team membership in CourseBuilder, it writes the old one
-(`account_grant_missing`), and the next import closes it. It doesn't when the
-grant writer or the exhausted list decides on that plan (`account_grant_held`).
+A covered grant without a live row is left out if the account grant is live or in
+the same plan. Otherwise there are two cases:
+
+- `account_grant_missing`: the account grant can't be made yet, because the person
+  has no team membership in CourseBuilder. The bridge writes the old grant, and the
+  next import closes it. If it can't write that either, the entry says `not_given`.
+- `account_grant_held`: the account grant is held on purpose, so the old one isn't
+  written in its place. The grant writer or the exhausted list decides on that plan,
+  or a row or membership doesn't match and somebody has to look (`ambiguous`).
 
 `legacyReview` in the output counts these people by reason. The receipt has the
 list, as `legacySubscriptions`. It holds member ids, so keep it private.

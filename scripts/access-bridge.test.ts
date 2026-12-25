@@ -1037,6 +1037,76 @@ await test("the bridge gives no old grant in place of a plan the writer or the e
   await assertHeldElsewhere("exhausted");
 });
 
+const forPerson = (op: BridgePlan["ops"][number]) => op.after.userId === ids.user("105");
+
+await test("the bridge gives no old grant when the account grant is held for a person to look at", async () => {
+  const seat = (await buildBridgePlan(withOldPlan(await bridgeFixture()))).ops.find(
+    (op) => op.after.sourceType === "rails_account_subscription",
+  )?.after;
+  assert.ok(seat);
+  type Snapshot = Awaited<ReturnType<typeof bridgeFixture>>["snapshot"];
+  const changes: readonly [string, (snapshot: Snapshot) => void][] = [
+    [
+      "the membership is somebody else's",
+      (snapshot) => {
+        for (const row of snapshot.memberships) row.userId = "someone-else";
+      },
+    ],
+    [
+      "CourseBuilder doesn't have the team",
+      (snapshot) => {
+        snapshot.organizationIds = [];
+      },
+    ],
+    [
+      "the account grant was closed",
+      (snapshot) => {
+        snapshot.entitlements.push({ ...seat, deletedAt: "2026-11-01T00:00:00.000Z" });
+      },
+    ],
+    [
+      "it was closed, and the membership is gone",
+      (snapshot) => {
+        snapshot.memberships = [];
+        snapshot.entitlements.push({ ...seat, deletedAt: "2026-11-01T00:00:00.000Z" });
+      },
+    ],
+    [
+      "its row belongs to somebody else, and the membership is gone",
+      (snapshot) => {
+        snapshot.memberships = [];
+        snapshot.entitlements.push({ ...seat, userId: "someone-else" });
+      },
+    ],
+  ];
+  await Promise.all(
+    changes.map(async ([name, change]) => {
+      const f = withOldPlan(await bridgeFixture());
+      change(f.snapshot);
+      const plan = await buildBridgePlan(f);
+      assert.deepEqual(plan.ops.filter(forPerson), [], name);
+      assert.ok(plan.counts.ambiguous > 0, name);
+      assert.deepEqual(
+        legacyList(plan),
+        [["7801", ids.user("105"), "account_grant_held", "not_given"]],
+        name,
+      );
+    }),
+  );
+});
+
+await test("the bridge says an old grant is given only when it is in the plan", async () => {
+  const f = withOldPlan(await bridgeFixture());
+  f.snapshot.memberships = [];
+  // Closed for another reason: the bridge never opens a closed row again.
+  f.snapshot.entitlements.push(oldGrant("2026-11-01T00:00:00.000Z", "expired"));
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(plan.ops.filter(forPerson), []);
+  assert.deepEqual(legacyList(plan), [
+    ["7801", ids.user("105"), "account_grant_missing", "not_given"],
+  ]);
+});
+
 await test("a team CourseBuilder owns: the bridge keeps to the import's answer for the old grant", async () => {
   const f = withOldPlan(await bridgeFixture());
   const source = f.rails.subscriptions[0]?.railsAccountSubscriptionId;
