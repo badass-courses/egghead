@@ -19,6 +19,8 @@ const PUBLIC_ACTIONS = new Set([
 	// No data access: logs or redirects only.
 	'app/(content)/posts/[slug]/edit/actions.ts#onPostPublish',
 	'app/(content)/prompts/[slug]/edit/actions.ts#onPromptSave',
+	// Runs before anyone is signed in; it reads the caller's own cookie.
+	'app/(user)/login/actions.ts#getCsrf',
 ])
 
 const files: string[] = []
@@ -123,6 +125,43 @@ const bodyOf = (t: string, name: string) => {
 const GUARD = /requireCanManageResource\(|requireContentEditor\(|requireAdmin\(|getServerAuthSession\(/
 const DATA = /\b(db|trx|courseBuilderAdapter)\.|eggheadPgQuery\(|inngest\.send\(|fetch\(|revalidate(Path|Tag)\(/
 
+const unguardedOf = (keys: Iterable<string>) =>
+	[...keys].filter((key) => {
+		if (PUBLIC_ACTIONS.has(key)) return false
+		const [rel, name] = key.split('#') as [string, string]
+		const body = bodyOf(text.get(join(root, rel)) ?? '', name)
+		const guard = body.search(GUARD)
+		const data = body.search(DATA)
+		return guard === -1 || (data !== -1 && data < guard)
+	})
+
+// Reads with no check of their own belong in a 'server-only' file, whose
+// callers do the checking, never beside the actions.
+describe("every export of a 'use server' file checks its caller", () => {
+	const exported = files
+		.filter((file) => isServer(text.get(file) ?? ''))
+		.flatMap((file) =>
+			Object.entries(exportsOf(file))
+				.filter(([, def]) => def === file)
+				.map(([name]) => `${relative(root, file)}#${name}`),
+		)
+
+	it('finds the actions (inventory sanity)', () => {
+		expect(exported).toEqual(
+			expect.arrayContaining([
+				'lib/events-query.ts#updateEvent',
+				'lib/image-resource-query.ts#createImageResource',
+				'lib/products-query.ts#updateProduct',
+				'lib/video-resource-query.ts#getVideoResource',
+			]),
+		)
+	})
+
+	it('before its first data call, unless listed as public', () => {
+		expect(unguardedOf(exported)).toEqual([])
+	})
+})
+
 describe('client-referenced server actions check their caller', () => {
 	it('finds the known actions (inventory sanity)', () => {
 		expect(clientReferenced.size).toBeGreaterThan(10)
@@ -131,15 +170,6 @@ describe('client-referenced server actions check their caller', () => {
 	})
 
 	it('every one guards before its first data call, unless listed as public', () => {
-		const unguarded: string[] = []
-		for (const key of clientReferenced) {
-			if (PUBLIC_ACTIONS.has(key)) continue
-			const [rel, name] = key.split('#') as [string, string]
-			const body = bodyOf(text.get(join(root, rel)) ?? '', name)
-			const guard = body.search(GUARD)
-			const data = body.search(DATA)
-			if (guard === -1 || (data !== -1 && data < guard)) unguarded.push(key)
-		}
-		expect(unguarded).toEqual([])
+		expect(unguardedOf(clientReferenced)).toEqual([])
 	})
 })

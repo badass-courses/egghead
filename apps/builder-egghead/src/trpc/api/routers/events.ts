@@ -13,7 +13,7 @@ import {
 	getAllReminderEmails,
 	getEventReminderEmail,
 	getEventReminderEmails,
-} from '@/lib/events-query'
+} from '@/lib/events-read'
 import { getServerAuthSession } from '@/server/auth'
 import {
 	canUpdateEveryEventUsingEmail,
