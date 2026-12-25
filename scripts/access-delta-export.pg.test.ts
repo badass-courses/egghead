@@ -13,7 +13,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseRailsAccessExport } from "../apps/web/src/access/rails-access-delta";
+import {
+  parseRailsAccessExport,
+  splitLegacyByAccountGrant,
+} from "../apps/web/src/access/rails-access-delta";
 
 const SCHEMA = "access_export";
 const EXPORT = fileURLToPath(new URL("sql/rails-access-export.sql", import.meta.url));
@@ -49,7 +52,8 @@ CREATE TABLE users (
 CREATE TABLE roles (id serial PRIMARY KEY, name text, resource_type text, resource_id bigint);
 CREATE TABLE users_roles (user_id integer, role_id integer);
 CREATE TABLE accounts (
-  id bigserial PRIMARY KEY, name text, slug text, guid text, stripe_customer_id text UNIQUE
+  -- Unique in Rails. Not here, so the export's own check for a shared customer runs.
+  id bigserial PRIMARY KEY, name text, slug text, guid text, stripe_customer_id text
 );
 CREATE TABLE account_subscriptions (
   id bigserial PRIMARY KEY, account_id bigint, status text, quantity integer,
@@ -78,18 +82,29 @@ CREATE TABLE subscriptions (
   stripe_id text, stripe_subscription_id text
 );
 
-INSERT INTO users (id, email) SELECT n, 'member-' || n || '@example.test' FROM generate_series(1, 12) n;
+INSERT INTO users (id, email) SELECT n, 'member-' || n || '@example.test' FROM generate_series(1, 13) n;
 INSERT INTO roles (id, name) VALUES (1, 'pro');
-INSERT INTO users_roles SELECT n, 1 FROM generate_series(1, 11) n;
+INSERT INTO users_roles SELECT n, 1 FROM generate_series(1, 13) n WHERE n <> 12;
 INSERT INTO accounts (id, stripe_customer_id) VALUES
   (71, 'cus_FixtureOne'), (72, 'cus_FixtureTwo'), (73, 'cus_FixtureThree'),
-  (74, 'cus_not_in_fixture'), (75, NULL), (76, 'cus_FixtureSix'), (77, '');
+  (74, 'cus_not_in_fixture'), (75, NULL), (76, 'cus_FixtureSix'), (77, ''),
+  -- One customer, two accounts, each with a running plan. Member 13 has a seat on the first.
+  (78, 'cus_FixtureShared'), (79, 'cus_FixtureShared');
 INSERT INTO account_subscriptions (id, account_id, status, quantity, stripe_subscription_id) VALUES
   (91, 71, 'active', 1, 'sub_FixtureOne'),
   (92, 72, 'canceled', 1, 'sub_FixtureTwo'),
   (93, 74, 'active', 1, 'sub_FixtureFour'),
   (94, 76, 'active', 1, 'sub_FixtureSix'),
-  (95, 76, 'canceled', 1, 'sub_FixtureSixOld');
+  (95, 76, 'canceled', 1, 'sub_FixtureSixOld'),
+  (96, 78, 'active', 1, 'sub_FixtureShared'),
+  (97, 79, 'active', 1, 'sub_FixtureSharedToo');
+UPDATE account_subscriptions
+SET current_period_start = EXTRACT(EPOCH FROM now() - interval '5 days')::integer,
+    current_period_end = EXTRACT(EPOCH FROM now() + interval '25 days')::integer
+WHERE id IN (96, 97);
+INSERT INTO account_users (id, account_id, user_id) VALUES (81, 78, 13);
+INSERT INTO roles (id, name, resource_type, resource_id) VALUES (2, 'account_member', 'Account', 78);
+INSERT INTO users_roles VALUES (13, 2);
 INSERT INTO subscriptions (id, user_id, "currentPeriodEnd", stripe_id, stripe_subscription_id) VALUES
   (1, 1, '2026-12-31', 'cus_FixtureOne', NULL),
   (2, 2, '2026-12-31', 'cus_FixtureTwo', ''),
@@ -102,7 +117,8 @@ INSERT INTO subscriptions (id, user_id, "currentPeriodEnd", stripe_id, stripe_su
   -- A stored subscription id: the running plan's, the ended one's, another account's.
   (8, 8, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureSix'),
   (9, 9, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureSixOld'),
-  (10, 10, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureOne');
+  (10, 10, '2026-12-31', 'cus_FixtureSix', 'sub_FixtureOne'),
+  (13, 13, '2026-12-31', 'cus_FixtureShared', NULL);
 -- Cancelled in Rails, and one for somebody without pro: neither is exported.
 INSERT INTO subscriptions (id, user_id, cancelled_on, stripe_id) VALUES
   (11, 11, '2026-01-01', 'cus_FixtureOne');
@@ -150,6 +166,7 @@ await test(
         ["8", match(true, "76", true, true, "94")],
         ["9", match(true, "76", true, true, "95")],
         ["10", match(true, "76", true, true)],
+        ["13", match(true, null, false)],
       ]),
     );
     assert.deepEqual(
@@ -159,5 +176,30 @@ await test(
       [["11", null]],
     );
     assert.equal(parsed.manifest.backedWithoutPro?.legacy_subscription, 1);
+
+    // The second running plan is under another account of the same customer, so
+    // counting only this account's plans would cover the old grant. It stays,
+    // and the person is listed.
+    const split = splitLegacyByAccountGrant(parsed, Date.parse(parsed.manifest.exportedAt), {
+      rowState: () => "live",
+      handedOver: [],
+    });
+    assert.deepEqual(split.covered, []);
+    assert.deepEqual(
+      split.review
+        .filter((entry) => entry.railsUserId === "13")
+        .map((entry) => [entry.railsSourceId, entry.reason, entry.row]),
+      [["13", "different_customer", "kept"]],
+    );
+    // With the other account gone, the same person is covered: only the sharing kept them.
+    psql(url, ["-q"], "DELETE FROM accounts WHERE id = 79;");
+    const alone = parseRailsAccessExport(psql(url, ["-q", "-A", "-t", "-f", EXPORT]));
+    assert.deepEqual(
+      splitLegacyByAccountGrant(alone, Date.parse(alone.manifest.exportedAt), {
+        rowState: () => "live",
+        handedOver: [],
+      }).covered.map(({ entry }) => entry.railsUserId),
+      ["13"],
+    );
   },
 );
