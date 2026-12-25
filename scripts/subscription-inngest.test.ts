@@ -919,6 +919,63 @@ await mapInOrder(
     }),
 );
 
+// A held team order is recorded after its alert, whatever held it. An
+// individual one has its own park, and a delivery that isn't ours records nothing.
+await mapInOrder(
+  [
+    { name: "a held team order", team: true, code: "checkout-buyer-unverified", at: "createRows" },
+    { name: "an unread team plan", team: true, code: "unsupported-stripe-shape", at: "billing" },
+    { name: "a foreign plan", team: true, code: "not-egghead", at: "billing", skip: true },
+    {
+      name: "a held individual order",
+      team: false,
+      code: "checkout-buyer-unverified",
+      at: "createRows",
+      skip: true,
+    },
+  ] as const,
+  (held) =>
+    test(`${held.name} ${"skip" in held ? "records no" : "records its"} team hold`, async () => {
+      const fixture = checkoutHarness({});
+      const recorded: string[] = [];
+      fixture.deps.recordTeamHold = async (sessionId) => {
+        recorded.push(sessionId);
+        return "held";
+      };
+      const fail = async () => {
+        throw new SubscriptionDataError(held.code, "hold fixture");
+      };
+      if (held.at === "createRows") fixture.deps.createRows = fail;
+      else fixture.deps.loadSnapshot = fail;
+      const { object } = completedCheckout.data;
+      const event = {
+        ...completedCheckout,
+        data: {
+          object: held.team
+            ? { ...object, metadata: { ...object.metadata, egghead_team_evidence: "invalid" } }
+            : object,
+        },
+      };
+      const alerts = mock.method(console, "error", () => {});
+      try {
+        assert.deepEqual(await handleCheckoutSessionCompleted(event, fixture.run, fixture.deps), {
+          status: "skipped",
+          reason: held.code,
+        });
+      } finally {
+        alerts.mock.restore();
+      }
+      const last = fixture.steps.slice(-2);
+      if ("skip" in held) {
+        assert.deepEqual(recorded, []);
+        assert.ok(!last.includes("record held team order"));
+      } else {
+        assert.deepEqual(recorded, ["cs_synthetic"]);
+        assert.deepEqual(last, ["record checkout access hold", "record held team order"]);
+      }
+    }),
+);
+
 await test("a checkout failure with rows, or with no subscription, writes no held receipt", async () => {
   const fixture = checkoutHarness({});
   const claimed: unknown[] = [];
