@@ -4,6 +4,7 @@ import { isSessionSettled, readSessionBilling } from "@egghead/core/session-bill
 import { z } from "zod";
 import {
   guestTeamAttemptForLink,
+  refundClosedAttempt,
   reopenGuestOffer,
   type GuestTeamAttempt,
 } from "../signup/native-signup-intent-store";
@@ -140,7 +141,8 @@ const closeFailure = (error: unknown) =>
  *   a closed session's plan is still ending, or anything failed. A retry of the
  *   same link works, even after the expiry webhook has recorded the close;
  * - `paid`: a team payment arrived, before or during the close. No checkout.
- *   On a row already recorded as closed, that raises `guest-team-expired-paid`.
+ *   On a row already recorded as closed, that raises `guest-team-expired-paid`,
+ *   unless the refund tool closed this exact attempt: that goes through.
  * Two clicks at once both ask builder to close the same session, which is
  * idempotent. Only one claim spends the link, so at most one checkout opens.
  */
@@ -156,7 +158,16 @@ export async function settleGuestTeamAttempt(
     if (found.kind === "held") return guestLeft("paid", "team-payment-held");
     if (found.kind === "opening") return guestLeft("pending", "team-create-in-flight");
     // The same intent, attempt and session as the link read found, or wait.
-    const row = await db.transaction((tx) => lockIdentity(tx, found.identityHmac));
+    const { row, refunded } = await db.transaction(async (tx) => {
+      const locked = await lockIdentity(tx, found.identityHmac);
+      return {
+        row: locked,
+        refunded:
+          locked !== undefined &&
+          found.kind === "expired" &&
+          (await refundClosedAttempt(tx, locked)),
+      };
+    });
     if (
       !row ||
       row.userId !== null ||
@@ -167,12 +178,15 @@ export async function settleGuestTeamAttempt(
     )
       return guestLeft("pending", "changed");
     if (found.kind === "expired") {
+      // Closed by the refund tool, which proved every payment was returned. Its
+      // session stays complete, so Stripe isn't asked again.
+      if (refunded) return giveOfferBack(services, found, linkToken, now, "refund-closed");
       // Closed already, by an earlier click or the team page, each only once
       // the session had settled: only a settled session lets the link through.
       const billing = await expiredSessionBilling(services, found.sessionId);
       if (billing === "paid") {
-        // Recorded as closed, yet paid: an operator's refund review, or a bug.
-        // Either way the buyer is told they don't need to pay; a person looks.
+        // Recorded as closed, yet paid, with no refund close for this attempt:
+        // a bug. The buyer is told they don't need to pay; a person looks.
         reportSubscriptionAlert(GUEST_TEAM_EXPIRED_PAID, {
           reference: checkoutSupportReference(found.sessionId),
         });
@@ -235,7 +249,7 @@ async function giveOfferBack(
   found: GuestTeamAttempt,
   linkToken: unknown,
   now: Date,
-  outcome: "closed" | "already-closed",
+  outcome: "closed" | "already-closed" | "refund-closed",
 ) {
   const email = found.email ?? (await teamCustomerEmail(services, found));
   const reopened =

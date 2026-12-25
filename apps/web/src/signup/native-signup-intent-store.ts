@@ -4,9 +4,14 @@ import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
 import { erasureSuppression } from "../db/erasure-suppression";
-import { isHeldPayment, nativeSignupIntents } from "../db/native-signup-intents";
+import {
+  isHeldPayment,
+  nativeSignupIntents,
+  paymentResolutions,
+} from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
+import { readPaymentPin } from "../subscriptions/team-attempt";
 import {
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -179,6 +184,13 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
         .for("update");
       if (account) return { kind: "fulfilled" } as const;
     }
+    // The refund tool closed this guest's team attempt: its session, complete
+    // in Stripe and refunded, is no longer this intent's. Read while the
+    // attempt's pin is still here, since the offer below replaces it.
+    const refundClosed =
+      intent?.state === "pay_expired" &&
+      intent.userId === null &&
+      (await refundClosedAttempt(tx, intent));
     // A fulfilled intent whose account was later removed starts over.
     const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
     // A reissue replaces only the unclicked offer. Never rewrite a pinned
@@ -225,6 +237,7 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
                 (intent.state === "pay_expired" && intent.userId === null)
                   ? { attemptOrder }
                   : {}),
+                ...(refundClosed ? { sessionId: null, sessionExpiresAt: null } : {}),
                 expiresAt,
                 updatedAt: now,
               },
@@ -251,6 +264,42 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
 }
 
 const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
+
+/**
+ * Whether the refund tool (`pnpm signup:close-refunded`) closed this exact team
+ * attempt. It keys its audit row by the attempt's payment pin, as an operator's
+ * refund review does, and only after proving every payment was returned. A row
+ * whose order isn't a pin, or an audit for any other attempt, never counts. Call
+ * it under the identity lock that read `row`.
+ */
+export async function refundClosedAttempt(
+  tx: Transaction,
+  row: { readonly attemptOrder: string | null },
+) {
+  const attemptId = pinIdOf(row.attemptOrder);
+  if (attemptId === null) return false;
+  const [audit] = await tx
+    .select({ id: paymentResolutions.id })
+    .from(paymentResolutions)
+    .where(
+      and(
+        eq(paymentResolutions.attemptId, attemptId),
+        eq(paymentResolutions.outcome, "refunded_and_cancelled"),
+      ),
+    )
+    .limit(1);
+  return audit !== undefined;
+}
+
+function pinIdOf(attemptOrder: string | null) {
+  if (attemptOrder === null) return null;
+  try {
+    return readPaymentPin(attemptOrder).id;
+  } catch {
+    // Older individual orders keep other terms here.
+    return null;
+  }
+}
 
 /** Call under the identity lock after checking the intent id. */
 export async function burnSignupLink(

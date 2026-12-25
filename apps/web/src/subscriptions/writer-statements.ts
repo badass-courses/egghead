@@ -14,6 +14,8 @@ const membershipStatements = new Set([
   "select `egghead_OrganizationMembership`.`userId`, `egghead_OrganizationMembership`.`invitedById`, `egghead_OrganizationMembership`.`fields`, `egghead_Role`.`name`, `egghead_Role`.`active`, `egghead_Role`.`deletedAt`, `egghead_OrganizationMembershipRole`.`active`, `egghead_OrganizationMembershipRole`.`deletedAt` from `egghead_OrganizationMembership` inner join `egghead_OrganizationMembershipRole` on (`egghead_OrganizationMembershipRole`.`organizationMembershipId` = `egghead_OrganizationMembership`.`id` and `egghead_OrganizationMembershipRole`.`organizationId` = ?) inner join `egghead_Role` on (`egghead_Role`.`id` = `egghead_OrganizationMembershipRole`.`roleId` and `egghead_Role`.`organizationId` = ? and `egghead_Role`.`name` = ?) where `egghead_OrganizationMembership`.`organizationId` = ? limit ? for update",
   "select `organizationId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`userId` = ? limit ? for update",
   "update `egghead_NativeSignupIntent` set `sessionExpiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // The guest settle: did the refund tool close this exact attempt?
+  "select `id` from `egghead_PaymentResolution` where (`egghead_PaymentResolution`.`attemptId` = ? and `egghead_PaymentResolution`.`outcome` = ?) limit ?",
   // Versioned buyer lock. Every update follows the identity primary-key lock.
   "insert into `egghead_PaymentResolution` (`id`, `attemptId`, `outcome`, `reviewer`, `reason`, `resolvedAt`) values (?, ?, ?, ?, ?, ?)",
   "select `intentId`, `state`, `userId`, `email`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
@@ -86,6 +88,8 @@ const membershipStatements = new Set([
   "select `attemptOrder` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` in (?) and (`egghead_NativeSignupIntent`.`state` <> ? or `egghead_NativeSignupIntent`.`userId` is null) and `egghead_NativeSignupIntent`.`expiresAt` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attemptOrder` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Issue, after the refund tool closed this guest's team attempt.
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // M7: the start reads the bound account with the intent.
   "select `intentId`, `attemptOrder`, `state`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",

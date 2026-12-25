@@ -2411,6 +2411,20 @@ describe("a signed-out buyer's team checkout before an individual link", () => {
       [checkout.identityHmac],
     );
     checkout.pay();
+    // Audit rows that aren't a refund close of this exact attempt.
+    const others = [
+      [checkout.attempt.pin.id, "resume_fulfillment"],
+      [checkout.attempt.intentId, "refunded_and_cancelled"],
+      [randomUUID(), "refunded_and_cancelled"],
+    ];
+    await Promise.all(
+      others.map(([attemptId, outcome]) =>
+        getEggheadMysqlPool().query(
+          "INSERT INTO egghead_PaymentResolution (id, attemptId, outcome, reviewer, reason, resolvedAt) VALUES (?, ?, ?, 'test', 'test', UTC_TIMESTAMP(3))",
+          [randomUUID(), attemptId, outcome],
+        ),
+      ),
+    );
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       expect(await settleGuest(link)).toBe("paid");
@@ -2657,6 +2671,69 @@ for (const guest of [true, false]) {
     expect((await startEmail(checkout, route)).kind).not.toBe("payment_received");
     errors.mockRestore();
   });
+
+  if (guest)
+    for (const plan of ["an individual plan", "a team plan"] as const) {
+      /** After the refund close, the buyer's next order, for either plan. A
+       * link issued before the close is read at the click; a new one finds
+       * the refunded session already forgotten by issue. */
+      const buysAgain = async (checkout: Checkout, before?: string) => {
+        if (plan === "a team plan") {
+          const next = await checkout.reserve(3);
+          expect(next.pin.id).not.toBe(checkout.attempt.pin.id);
+          expect(await checkout.intentRow()).toMatchObject({ state: "pay_opening" });
+          return;
+        }
+        const link = before ?? (await checkout.individualLink());
+        if (!before)
+          expect(await checkout.intentRow()).toMatchObject({
+            state: "pay_expired",
+            sessionId: null,
+          });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          expect(await settleGuest(link)).toBe("proceed");
+          if (before)
+            expect(warn).toHaveBeenCalledWith(GUEST_TEAM_ATTEMPT_SETTLED, {
+              outcome: "refund-closed",
+              reopened: true,
+            });
+          else expect(warn).not.toHaveBeenCalled();
+          expect(alertLines(errors, GUEST_TEAM_EXPIRED_PAID)).toEqual([]);
+          expectNoSecrets(warn, checkout, linkSecrets(link));
+        } finally {
+          warn.mockRestore();
+          errors.mockRestore();
+        }
+        expect(await claimLink(checkout, link)).toMatchObject({
+          attempt: 2,
+          step: { kind: "open" },
+        });
+      };
+      it(`a guest's held team order, refunded and closed by the tool, can buy ${plan}`, async () => {
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const { checkout } = await heldOrder();
+        errors.mockRestore();
+        // Held: issue sends no link until the close.
+        await closeOrder(checkout);
+        await buysAgain(checkout);
+      });
+      it(`a guest whose team session expired but was paid, refunded and closed by the tool, can buy ${plan}`, async () => {
+        const checkout = await start("annual", 5, true);
+        // The session expired unpaid, but its invoice was paid afterwards.
+        checkout.decline({ subscription: "canceled", invoices: ["paid"] });
+        checkout.lapse({ subscription: "canceled", invoices: ["paid"] });
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        const before = await checkout.individualLink();
+        expect(await settleGuest(before)).toBe("paid");
+        expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+        await closeOrder(checkout);
+        expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
+        // The link from before the close, which the tool leaves usable.
+        await buysAgain(checkout, before);
+      });
+    }
 
   it(`two deliveries at once finish a ${buyer}'s held order with one seat and one announcement`, async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
