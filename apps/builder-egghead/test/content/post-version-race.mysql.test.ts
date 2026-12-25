@@ -91,6 +91,9 @@ function meet(count: number, matches: (sql: string, inTransaction: boolean) => b
 }
 const isInsert = (sql: string) => sql.startsWith("insert into") && sql.includes(versions);
 
+const reasons = (results: PromiseSettledResult<unknown>[]) =>
+  results.flatMap((result) => (result.status === "rejected" ? [String(result.reason)] : []));
+
 describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
   let getPost: typeof import("@/lib/posts/read").getPost;
   let createNewPostVersion: typeof import("@/lib/posts-version-query").createNewPostVersion;
@@ -174,8 +177,7 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     const results = await Promise.allSettled(edits.map((edit) => createNewPostVersion(edit)));
     expect(arrived()).toBe(2);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
-    const failed = results.find((result) => result.status === "rejected");
-    expect(String(failed?.reason)).toContain("uq_resource_version_number");
+    expect(reasons(results).join()).toContain("uq_resource_version_number");
   });
 
   it("still fails on any other database error", async () => {
@@ -198,7 +200,6 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     ]);
     expect(arrived()).toBe(2);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
-    const failed = results.find((result) => result.status === "rejected");
-    expect(String(failed?.reason)).toContain("Duplicate entry");
+    expect(reasons(results).join()).toContain("Duplicate entry");
   });
 });
