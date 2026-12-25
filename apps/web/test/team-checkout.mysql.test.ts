@@ -97,7 +97,7 @@ import { hasCheckoutReceipt } from "../src/subscriptions/checkout-receipts";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
-import { SubscriptionDataError } from "../src/subscriptions/alerts";
+import { FixedMessageError, SubscriptionDataError } from "../src/subscriptions/alerts";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
 const fixture = vi.hoisted(() => ({
@@ -2188,6 +2188,7 @@ for (const form of ["the same team form", "a team form with more seats", "the in
     const creates = checkout.creates();
     checkout.pay();
     fixture.route.mockResolvedValue({ kind: "cb_new" });
+    const { length: asked } = checkout.calls;
     if (form === "the individual form")
       expect(
         await continueSignupCheckout(
@@ -2204,15 +2205,21 @@ for (const form of ["the same team form", "a team form with more seats", "the in
           runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
         ),
       ).toEqual({ kind: "link_invalid" });
-    else
-      expect(
-        await openTeamCheckout({
+    else {
+      // Their paid session is found and can't be closed. The form's own action
+      // sends that to Support (test/content/team-checkout.test.tsx).
+      await expect(
+        openTeamCheckout({
           buyer: { linkToken },
           quote: checkout.quoteFor(form === "the same team form" ? 5 : 9),
           requestOrigin: MEMBERSHIP_ORIGIN,
-          // The form's action sends a failure to Support as well.
-        }).catch(() => support),
-      ).toBe(support);
+        }),
+      ).rejects.toThrow(new FixedMessageError("Membership payments are unavailable"));
+      // Everything asked of Stripe was a read, ending with that session.
+      const asks = checkout.calls.slice(asked);
+      expect(asks.filter((call) => !call.startsWith("GET "))).toEqual([]);
+      expect(asks.at(-1)).toBe(`GET /v1/checkout/sessions/${checkout.opened.id}`);
+    }
     expect(checkout.creates()).toBe(creates);
     expect(await checkout.intentRow()).toMatchObject({
       state: "pay_open",
@@ -2220,7 +2227,7 @@ for (const form of ["the same team form", "a team form with more seats", "the in
     });
   });
 
-it("a refunded buyer can buy again once their order is released, and not before", async () => {
+it("a refunded buyer can buy again once their open order is released, and not before", async () => {
   const checkout = await start("annual", 5, true);
   checkout.pay();
   // A refund leaves the session complete and paid, and our record as it was.

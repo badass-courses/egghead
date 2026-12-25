@@ -47,9 +47,17 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
  * driver or Stripe error can carry the identity or the session, so only its
  * name, type and code are logged. */
 const checkFailed = () => new Error("Native signup payment check failed");
+const NOT_CONFIGURED = { name: "NotConfigured", type: "not-configured" };
+/** Trying again can't get past these until a person fixes our setup. */
+const SETUP_FAULTS = new Set<string | null>([
+  "StripeAuthenticationError",
+  "StripePermissionError",
+  NOT_CONFIGURED.type,
+]);
 function reportUnreadable(source: "database" | "stripe", error: unknown, reference?: string) {
   const { name, type, code } = safeErrorSummary(error);
-  reportSubscriptionWarning("earlier-payment-unreadable", { source, reference, name, type, code });
+  const report = SETUP_FAULTS.has(type) ? reportSubscriptionAlert : reportSubscriptionWarning;
+  report("earlier-payment-unreadable", { source, reference, name, type, code });
 }
 
 const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string().nullable() }));
@@ -73,10 +81,22 @@ export async function hasHeldPayment(
       (error: unknown) => ({ error }),
     );
   if ("rows" in read) {
-    const [row] = intentPayments.parse(read.rows);
+    const rows = intentPayments.safeParse(read.rows);
+    if (!rows.success) {
+      reportUnreadable("database", rows.error);
+      throw checkFailed();
+    }
+    const [row] = rows.data;
     if (!row) return false;
     if (isHeldPayment(row.state)) return true;
-    return isOpenPayment(row.state) && row.sessionId !== null ? sessionPaid(row.sessionId) : false;
+    // Nobody is sent to pay until their session is on record, so an order still
+    // being opened hasn't been paid.
+    if (!isOpenPayment(row.state)) return false;
+    if (row.sessionId !== null) return sessionPaid(row.sessionId);
+    // An order opens in the same write that records its session, so this can't
+    // happen, and nobody can say whether it was paid.
+    reportSubscriptionAlert("earlier-payment-no-session", { state: row.state });
+    throw checkFailed();
   }
   // No table yet, so nobody has paid here.
   if (isMissingTableError(read.error)) return false;
@@ -96,10 +116,11 @@ const PAID = new Set(["paid", "no_payment_required"]);
  */
 async function membershipSessionPaid(sessionId: string): Promise<boolean> {
   const reference = checkoutSupportReference(sessionId);
-  const services = getMembershipServices();
   const read = await (async () => {
-    if (!services) return { error: new Error("Membership payments are unavailable") };
+    const services = getMembershipServices();
+    if (!services) return { error: NOT_CONFIGURED };
     return {
+      live: services.configuration.live,
       session: await services.payments.stripe.checkout.sessions.retrieve(
         sessionId,
         {},
@@ -113,8 +134,8 @@ async function membershipSessionPaid(sessionId: string): Promise<boolean> {
     else reportUnreadable("stripe", read.error, reference);
     throw checkFailed();
   }
-  const { session } = read;
-  if (session.id !== sessionId || session.livemode !== services?.configuration.live) {
+  const { session, live } = read;
+  if (session.id !== sessionId || session.livemode !== live) {
     reportSubscriptionAlert("earlier-payment-missing", { reference });
     throw checkFailed();
   }

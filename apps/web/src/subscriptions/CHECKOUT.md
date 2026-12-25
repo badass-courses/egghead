@@ -985,13 +985,22 @@ the other alerts.
 - **`warning=earlier-payment-unreadable`**: Stripe or the database didn't answer.
   `source` says which one, with the error's name, type and code. Nothing to do for
   one line: the buyer can try again. If they keep coming, fix the cause.
+- **`alert=earlier-payment-unreadable`**: our own Stripe setup is wrong, so every
+  buyer with an open order is refused until it's fixed. `type` says why: the key
+  is bad (`StripeAuthenticationError`), it lacks a permission
+  (`StripePermissionError`), or payments aren't set up (`not-configured`).
+- **`alert=earlier-payment-no-session`**: an order is open with no session on
+  record, which shouldn't happen. That buyer is stuck too. Send Piston the time
+  and the `state`: the order is the one in that state with no session.
 - **`alert=earlier-payment-missing`**: Stripe has no such session, or it's in the
   other mode. Trying again never helps, so **this buyer is stuck until a person
   acts**. Check that the Stripe key is for the right account and mode. If it is,
   send Piston the `reference`.
 - **`alert=earlier-payment-unpaid`**: the checkout is complete and Stripe doesn't
   show a payment. Membership checkouts only take cards, so this shouldn't happen.
-  Read the session in Stripe and wait for its payment to settle.
+  Read the session in Stripe and wait for its payment to settle. If the line says
+  `"status":null`, Stripe gave no status, so go by what the session says there,
+  whatever `payment` is.
   - If it's paid by now, the delivery finishes the order as usual.
   - If the payment has failed for good, cancel the subscription, check that every
     invoice on it is `void`, then send Piston the `reference` to release the order.

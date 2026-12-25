@@ -14,6 +14,7 @@ import {
   deferSignupStart,
 } from "../apps/web/src/signup/native-signup-defer";
 import { hasHeldPayment } from "../apps/web/src/signup/native-signup-runtime";
+import { checkoutSupportReference } from "../apps/web/src/subscriptions/alerts";
 import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
@@ -207,7 +208,13 @@ void test("a buyer who has paid gets no sign-in or checkout link, and none is mi
   });
 });
 
-void test("the held-payment read: paid states, or an open order Stripe calls complete", async () => {
+/** What was logged since the last look. */
+function said({ mock }: { mock: { calls: { arguments: unknown[] }[]; resetCalls: () => void } }) {
+  const lines = mock.calls.map((call) => call.arguments);
+  mock.resetCalls();
+  return lines;
+}
+void test("the held-payment read: paid states, or an open order Stripe calls complete", async (context) => {
   const over = (
     result: () => Promise<[unknown, unknown]>,
     complete: (sessionId: string) => Promise<boolean> = async () => assert.fail("asked Stripe"),
@@ -219,8 +226,47 @@ void test("the held-payment read: paid states, or an open order Stripe calls com
       )
     ).flat();
   const held = ["parked", "paid_pending", "pay_parked"];
-  // No session yet, so nobody could have paid: only the recorded states count.
-  assert.deepEqual(await states(null), held);
+  const failed = new Error("Native signup payment check failed");
+  const errors = context.mock.method(console, "error", () => {});
+  const warnings = context.mock.method(console, "warn", () => {});
+  // Without a session only the recorded states count, and an open order, which
+  // always has one, can't be told either way.
+  const open = new Set<string>(["session_open", "pay_open"]);
+  await mapInOrder(NATIVE_SIGNUP_INTENT_STATES, async (state) => {
+    const read = over(async () => [[{ state, sessionId: null }], []]);
+    if (!open.has(state)) return assert.equal(await read, held.includes(state), state);
+    await assert.rejects(read, failed);
+    return assert.deepEqual(said(errors), [
+      [`[egghead-subscriptions] alert=earlier-payment-no-session {"state":"${state}"}`],
+    ]);
+  });
+  // A row we don't recognise still says so, without what was in it.
+  await assert.rejects(
+    over(async () => [[{ state: null, sessionId: HMAC }], []]),
+    failed,
+  );
+  assert.deepEqual(said(warnings), [
+    [
+      '[egghead-subscriptions] warning=earlier-payment-unreadable {"source":"database","name":"ZodError","type":null,"code":null}',
+    ],
+  ]);
+  // Payments aren't set up here, so the real Stripe read can't start.
+  await assert.rejects(
+    hasHeldPayment({ query: async () => [[{ state: "pay_open", sessionId: "cs_x" }], []] }, HMAC),
+    failed,
+  );
+  assert.deepEqual(said(errors), [
+    [
+      `[egghead-subscriptions] alert=earlier-payment-unreadable ${JSON.stringify({
+        source: "stripe",
+        reference: checkoutSupportReference("cs_x"),
+        name: "NotConfigured",
+        type: "not-configured",
+        code: null,
+      })}`,
+    ],
+  ]);
+  assert.deepEqual(said(warnings), []);
   const asked: string[] = [];
   const answer = (complete: boolean) => async (sessionId: string) => {
     asked.push(sessionId);

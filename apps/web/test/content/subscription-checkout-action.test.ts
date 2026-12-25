@@ -276,11 +276,65 @@ it.each(["session_open", "pay_open"])(
       code: null,
     };
     expect(warnings.mock.calls).toEqual([[line("warning=earlier-payment-unreadable", detail)]]);
+    // A busy Stripe passes. A key that's wrong or lacks a permission doesn't.
+    await mapInOrder(
+      [
+        ["StripeRateLimitError", "warning"],
+        ["StripeConnectionError", "warning"],
+        ["StripeAuthenticationError", "alert"],
+        ["StripePermissionError", "alert"],
+      ] as const,
+      async ([fault, kind]) => {
+        warnings.mockClear();
+        await failing(Object.assign(new Error("no answer for cs_earlier"), { type: fault }));
+        const said = line(`${kind}=earlier-payment-unreadable`, { ...detail, type: fault });
+        expect([warnings.mock.calls, errors.mock.calls]).toEqual(
+          kind === "alert" ? [[], [[said]]] : [[[said]], []],
+        );
+      },
+    );
     nothingSold();
     // Never paid: they can buy.
     await mapInOrder(["open", "expired"], async (status) =>
       expect(await read({ ...earlier, status })).toMatchObject({ status: "ready" }),
     );
+  },
+);
+it.each([0, 1, 2, 3])(
+  "sells nothing when the earlier order is delivered after %i of the reads",
+  async (after) => {
+    let reads = 0;
+    const delivered = () => reads++ >= after;
+    fixture.intent.mockImplementationOnce(async () => [
+      { state: delivered() ? "pay_fulfilled" : "pay_open", sessionId: "cs_earlier" },
+    ]);
+    fixture.readSession.mockResolvedValueOnce({
+      id: "cs_earlier",
+      livemode: false,
+      status: "complete",
+      payment_status: "paid",
+    });
+    // The delivery gives access as it closes the order.
+    fixture.current.mockImplementationOnce(async () => {
+      reads++;
+      return null;
+    });
+    fixture.imported.mockImplementationOnce(async () => delivered());
+    expect(await createMembershipCheckout(input)).toEqual({
+      status: "refused",
+      reason: after === 0 ? "already-covered" : "contact-support",
+    });
+    nothingSold();
+    // A refusal leaves the later answers unused.
+    for (const read of [fixture.readSession, fixture.current, fixture.imported]) read.mockReset();
+  },
+);
+it.each(["opening", "pay_opening"])(
+  "an earlier order that is still %s hasn't reached Stripe's page, so it doesn't stop a sale",
+  async (state) => {
+    fixture.intent.mockResolvedValueOnce([{ state, sessionId: null }]);
+    expect(await createMembershipCheckout(input)).toMatchObject({ status: "ready" });
+    expect(fixture.readSession).not.toHaveBeenCalled();
   },
 );
 it("sells nothing while the earlier order can't be read", async () => {
