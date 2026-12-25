@@ -5,6 +5,11 @@
 # name, so it runs on every pull request and never on a path filter: a workflow
 # skipped by a path filter reports nothing, and the rule would wait forever.
 #
+# Only a pull request into main gets a check with that name. One into another
+# branch is compared with that branch, so its result doesn't count for main. If its
+# base changes to main later, the rule waits until a push, or closing and
+# reopening it, starts a new run.
+#
 # A new test workflow gets three lines here: its paths, its job, and its result.
 # Vercel's builds report by themselves, so the rule names them directly.
 name: merge-ready
@@ -120,6 +125,7 @@ jobs:
   # Without always() it would be skipped after a failure, and GitHub counts a
   # skipped check as passed.
   merge-ready:
+    name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
     if: always()
     needs: [changes, db-tests, builder-schema, inngest-sync]
     runs-on: ubuntu-24.04
