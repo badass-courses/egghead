@@ -20,6 +20,7 @@ import {
 import { runtimeSignupCheckoutDeps } from "../../../signup/native-signup-checkout-runtime";
 import { SIGNUP_CHECK_EMAIL_PATH } from "../../../signup/native-signup-defer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
+import { startSignupQuote } from "../../../signup/signup-discount";
 
 const SIGNUP_CHECKOUT_FAILURE =
   "[signup] Native signup checkout failed alert=signup-checkout-failed";
@@ -50,6 +51,8 @@ export async function continueNativeSignupCheckout(formData: FormData) {
     outcome = await continueSignupCheckout(
       {
         linkToken: formData.get("t"),
+        // Only a link that lost its offer reads this (reissueLostOffer).
+        offer: startSignupQuote(formData, plan, requestHeaders),
         selection: {
           priceId,
           quotedCents: formData.get("quotedCents"),
