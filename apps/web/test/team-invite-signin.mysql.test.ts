@@ -501,6 +501,12 @@ describe("invitee send window", () => {
       ["[team] Invitee send limit could not be saved alert=team-invite-window-failed"],
     ]);
     logged.mockRestore();
+    // Without the key no marker could be found again, so nothing may be sent.
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    await expect(reserveSend(auth(), "signup-held-send", email, now)).rejects.toThrow(
+      /^Send window: store failed$/,
+    );
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "a".repeat(64));
     // Nothing was saved, so the next request can send.
     expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(true);
   });
