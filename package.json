@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "turbo dev --filter=@egghead/web",
+    "member:email-change": "tsx --tsconfig apps/web/tsconfig.json scripts/member-email-change.ts",
+    "member:email-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/member-email-change.mysql.test.ts",
     "returned:lift": "tsx --tsconfig apps/web/tsconfig.json scripts/returned-payer-lift.ts",
     "returned:lift:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/returned-payer-lift.test.ts scripts/returned-payer-proof.test.ts scripts/confirmed-erasure.test.ts",
     "erasure:lift-check": "tsx --tsconfig apps/web/tsconfig.json scripts/returned-payer-lift.ts --command lift-check",

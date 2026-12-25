@@ -1117,6 +1117,17 @@ export function mergePlans(
   });
 }
 
+/** This person's email changes that stopped partway. The pass deletes the rows,
+ * and a Stripe customer can still have the other address. */
+const unfinishedEmailChanges = (candidate: Candidate) =>
+  candidate.group === "delete"
+    ? candidate.changes.filter(
+        ({ table, before }) =>
+          table === "egghead_MemberEmailChange" &&
+          (before["state"] === "stripe_pending" || before["state"] === "undo_pending"),
+      ).length
+    : 0;
+
 export function publicReceipt(input: {
   plan: Awaited<ReturnType<typeof buildPlan>>;
   key: string;
@@ -1214,6 +1225,7 @@ export function publicReceipt(input: {
     legacyIndexMarkers: plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
+    unfinishedEmailChanges: plan.candidates.reduce((sum, c) => sum + unfinishedEmailChanges(c), 0),
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
     tables,
@@ -1225,6 +1237,7 @@ export function publicReceipt(input: {
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
+      unfinishedEmailChanges: unfinishedEmailChanges(c),
       tables: Object.fromEntries(
         c.group === "delete"
           ? [...new Set(c.changes.map((change) => change.table))].toSorted().map((table) => [
