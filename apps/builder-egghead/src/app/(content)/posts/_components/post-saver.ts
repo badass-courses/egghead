@@ -40,7 +40,7 @@ export function postSaver({
 		if (!saved)
 			return stop(
 				'The save may not have finished',
-				'Open this post in another tab and check its text and status before you save here again. If it did save, reload this page first.',
+				"Open this post in another tab and check its text and status before you save here again. If it did save, copy anything you've typed since, then reload this page.",
 			)
 		if ('refused' in saved)
 			return stop(

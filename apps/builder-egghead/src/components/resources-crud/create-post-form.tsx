@@ -91,7 +91,7 @@ export function CreatePostForm({
 									it is about clearly.
 								</FormDescription>
 								<FormControl>
-									<Input {...field} />
+									<Input {...field} readOnly={isSubmitting} />
 								</FormControl>
 								<FormMessage />
 							</FormItem>

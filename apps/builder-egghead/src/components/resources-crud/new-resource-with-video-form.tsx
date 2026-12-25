@@ -110,22 +110,21 @@ export function NewResourceWithVideoForm({
 	const onSubmit = async (values: FormValues) => {
 		setIsSubmitting(true)
 		setProblem(null)
-		setProblem(
-			await submitCreate({
-				form,
-				create: async () => {
-					if (values.videoResourceId) {
-						await pollVideoResource(values.videoResourceId).next()
-					}
-					return createResource(values as any)
-				},
-				handOver: async (resource) => {
-					setVideoResourceId('')
-					form.setValue('videoResourceId', '')
-					await onResourceCreated(resource, values.title)
-				},
-			}),
-		)
+		const problem = await submitCreate({
+			form,
+			create: async () => {
+				if (values.videoResourceId) {
+					await pollVideoResource(values.videoResourceId).next()
+				}
+				return createResource(values as any)
+			},
+			handOver: (resource) => onResourceCreated(resource, values.title),
+		})
+		if (problem !== 'create') {
+			setVideoResourceId('')
+			form.setValue('videoResourceId', '')
+		}
+		setProblem(problem)
 		setIsSubmitting(false)
 	}
 
@@ -166,7 +165,7 @@ export function NewResourceWithVideoForm({
 								about clearly.
 							</FormDescription>
 							<FormControl>
-								<Input {...field} />
+								<Input {...field} readOnly={isSubmitting} />
 							</FormControl>
 							<FormMessage />
 						</FormItem>

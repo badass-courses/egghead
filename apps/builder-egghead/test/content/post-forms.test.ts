@@ -46,6 +46,30 @@ describe("creating a post", () => {
     expect(form.getValues()).toEqual({ title: "", videoResourceId: "" });
   });
 
+  it("stays submitting, title and all, until a slow hand-over is done", async () => {
+    const form = filled();
+    let submitting: boolean | undefined;
+    form.subscribe({
+      formState: {},
+      callback: ({ isSubmitting }) => {
+        submitting = isSubmitting;
+      },
+    });
+    const handOver = Promise.withResolvers<void>();
+    const create = vi.fn(async () => ({ id: "post_1" }));
+    const submitted = form.handleSubmit(async () => {
+      await submitCreate({ form, create, handOver: () => handOver.promise });
+    })();
+    await vi.waitFor(() => expect(create).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(submitting).toBe(true);
+    expect(form.getValues()).toEqual(entered);
+    handOver.resolve();
+    await submitted;
+    expect(submitting).toBe(false);
+    expect(form.getValues()).toEqual({ title: "", videoResourceId: "" });
+  });
+
   it("reports nothing when both steps worked", async () => {
     const handOver = vi.fn(async () => {});
     const create = async () => ({ id: "post_1" });
