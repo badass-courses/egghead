@@ -22,7 +22,7 @@ import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 import { canCloseSession } from '@egghead/core/session-billing'
-import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
+import { assertSettled, CLOSE_REQUEST, readAfterFailedClose, readBilling } from './session-billing'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -167,7 +167,7 @@ async function expire(stripe: Client, input: Expire, env: Environment) {
 	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
 	// close is refused by Stripe and read again below.
 	const closed = await stripe.checkout.sessions
-		.expire(session.id)
+		.expire(session.id, {}, CLOSE_REQUEST)
 		.catch(async (error: unknown) => {
 			// The buyer may pay between the read and the expire, and Stripe then
 			// refuses it. A finished session reports its status; anything else

@@ -16,7 +16,7 @@ import {
 	readTriedTeamSession,
 } from '@egghead/core/team-session'
 import type { Client, Environment } from './requests'
-import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
+import { assertSettled, CLOSE_REQUEST, readAfterFailedClose, readBilling } from './session-billing'
 import { signupCustomer } from './signup'
 
 function refuse(): never {
@@ -102,7 +102,7 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
 	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
 	// close is refused by Stripe and read again here.
-	const closed = await stripe.checkout.sessions.expire(session.id, expand).then(
+	const closed = await stripe.checkout.sessions.expire(session.id, expand, CLOSE_REQUEST).then(
 		(row) => ({ row }),
 		(error: unknown) => ({ error })
 	)

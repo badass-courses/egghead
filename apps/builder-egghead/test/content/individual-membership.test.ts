@@ -12,6 +12,8 @@ import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
 import {
 	BILLING_ALERTS,
+	CLOSE_REQUEST,
+	CLOSE_TIMEOUT_MS,
 	SETTLE_GAP_MS,
 	SETTLE_LIMIT_MS,
 	SETTLE_READ_TIMEOUT_MS,
@@ -329,8 +331,9 @@ it('individual expire: a declined session is closed, then read back, and a secon
 	const f = declinedIndividual()
 	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
 	expect(await f.send()).toEqual({ status: 'expired' })
-	// No idempotency key: Stripe would replay a stored failure for it.
-	expect(f.close.mock.calls).toEqual([['cs_live_synthetic']])
+	// No idempotency key: Stripe would replay a stored failure for it. 5 s and
+	// no retry (CLOSE_REQUEST).
+	expect(f.close.mock.calls).toEqual([['cs_live_synthetic', {}, CLOSE_REQUEST]])
 	// Before the close and again after it, always from Stripe.
 	expect(f.readPlan.mock.calls).toEqual([['sub_declined'], ['sub_declined']])
 	// The reply was lost: a second close finds it closed, and checks it again.
@@ -419,6 +422,30 @@ it('individual expire: a first read after the close that never answers is given 
 	} finally {
 		vi.useRealTimers()
 	}
+})
+it('individual expire: a close that lands but times out is read again and settled, with no alert', async () => {
+	const f = declinedIndividual()
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	f.close.mockImplementationOnce(async () => {
+		f.state.onExpire()
+		throw Object.assign(new Error('Request aborted due to timeout being reached'), {
+			type: 'StripeConnectionError',
+		})
+	})
+	expect(await f.send()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledTimes(1)
+	expect(log).not.toHaveBeenCalled()
+})
+it('individual expire: a close that times out before it lands leaves the session open and the click failed', async () => {
+	const f = declinedIndividual()
+	vi.spyOn(console, 'error').mockImplementation(() => {})
+	f.close.mockRejectedValueOnce(
+		Object.assign(new Error('Request aborted due to timeout being reached'), { type: 'StripeConnectionError' })
+	)
+	expect(await f.send()).toBe(503)
+	expect(f.state.session).toBe('open')
+	// The next click closes it.
+	expect(await f.send()).toEqual({ status: 'expired' })
 })
 it('individual expire: a close that fails, then a read that fails, raises the unchecked alert', async () => {
 	const f = declinedIndividual()
@@ -710,7 +737,7 @@ it('native signup expire (Sol r2 pay): only an open unpaid signup session of thi
 	})
 	f.close.mockResolvedValueOnce({ ...session, status: 'expired' })
 	expect(await (await f.send(request, signupLive)).json()).toEqual({ status: 'expired' })
-	expect(f.close.mock.calls).toEqual([['cs_live_guest']])
+	expect(f.close.mock.calls).toEqual([['cs_live_guest', {}, CLOSE_REQUEST]])
 })
 it('native signup expire (Sol r4 pay p2): a payment that lands before the expire reports complete, not an error', async () => {
 	const f = signupFixture()
@@ -796,7 +823,7 @@ it('native signup expire: a close that fails, then a read that fails, raises the
 it('native signup expire: a session is closed after a declined card or with a bank prompt waiting, then read back', async () => {
 	const f = declinedSession()
 	expect(await f.send()).toEqual({ status: 'expired' })
-	expect(f.close.mock.calls).toEqual([['cs_live_guest']])
+	expect(f.close.mock.calls).toEqual([['cs_live_guest', {}, CLOSE_REQUEST]])
 	// Before the close and again after it, always from Stripe.
 	expect(f.readPlan.mock.calls).toEqual([['sub_declined'], ['sub_declined']])
 	const all = { subscription: 'sub_declined', limit: 100 }
@@ -1771,8 +1798,9 @@ for (const signedIn of [true, false]) {
 		// The next click reaches Stripe again and closes it.
 		expect(await f.cleanup()).toEqual({ status: 'expired' })
 		expect(f.close).toHaveBeenCalledTimes(2)
-		// No key of ours, so Stripe has no stored failure to replay.
-		for (const call of f.close.mock.calls) expect(call[2]).toBeUndefined()
+		// No key of ours, so Stripe has no stored failure to replay: only the
+		// close's time limit and no retry.
+		for (const call of f.close.mock.calls) expect(call[2]).toEqual(CLOSE_REQUEST)
 	})
 	it(`team ${flow}: a failed first read after the close raises one alert, with only the session's reference`, async () => {
 		const f = declinedTeam(signedIn)
@@ -1932,5 +1960,56 @@ it.each([true, false])('team checkout: a buyer who left a 35-minute session days
 	] as const) {
 		f.lookup.mockResolvedValue({ ...f.session, created, expires_at: created + length, status: 'expired', url: null })
 		expect((await f.send(f.cleanup, teamLive)).status, `${length} long`).toBe(released ? 200 : 503)
+	}
+})
+
+/** Stripe's own client, as the adapter builds it, with a network that never
+ * answers. Proves CLOSE_REQUEST bounds a real close: one attempt, given up at
+ * 5 s. The client's defaults would wait 80 s and then try again.
+ */
+it('a close that never answers is given up at 5 s, with no retry, by the real Stripe client', async () => {
+	const stripeSdk: {
+		new (
+			key: string,
+			config: { readonly httpClient: object }
+		): { checkout: { sessions: { expire: (id: string, params: object, options: object) => Promise<unknown> } } }
+		createFetchHttpClient: (
+			fetch: (url: string, init: { readonly signal?: AbortSignal }) => Promise<Response>
+		) => object
+	} = createRequire(adapter)('stripe')
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+	try {
+		let attempts = 0
+		const never = (_url: string, init: { readonly signal?: AbortSignal }) => {
+			attempts += 1
+			return new Promise<Response>((_, reject) => {
+				init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+			})
+		}
+		const client = new stripeSdk('sk_test_synthetic', { httpClient: stripeSdk.createFetchHttpClient(never) })
+		let outcome = 'waiting'
+		// Lets the abort reach the caller without moving the clock. Never waits on
+		// the close itself, so a close that isn't given up fails an assertion.
+		const answered = (left: number): Promise<void> =>
+			outcome !== 'waiting' || left === 0
+				? Promise.resolve()
+				: new Promise<void>((resolve) => setImmediate(resolve)).then(() => answered(left - 1))
+		void client.checkout.sessions
+			.expire('cs_test_synthetic', {}, CLOSE_REQUEST)
+			.then(() => (outcome = 'answered'), (error: unknown) => (outcome = error instanceof Error && 'type' in error ? String(error.type) : 'other'))
+		// The client reads its user agent first; start the clock at the request.
+		const asked = (): Promise<void> =>
+			attempts > 0 ? Promise.resolve() : new Promise<void>((resolve) => setImmediate(resolve)).then(asked)
+		await asked()
+		await vi.advanceTimersByTimeAsync(CLOSE_TIMEOUT_MS - 1)
+		expect(outcome).toBe('waiting')
+		await vi.advanceTimersByTimeAsync(1)
+		await answered(50)
+		expect(outcome).toBe('StripeConnectionError')
+		// Long after: still the one attempt.
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(attempts).toBe(1)
+	} finally {
+		vi.useRealTimers()
 	}
 })

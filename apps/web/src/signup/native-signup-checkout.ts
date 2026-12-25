@@ -139,7 +139,11 @@ export async function continueSignupCheckout(
  * 1. that offer must still hold exactly as shown (plan, amount, country,
  *    coupon), or it is `offer-changed` and the team checkout is left alone;
  * 2. the team attempt is settled as for any link: `pending` and `paid` as there;
- * 3. one click spends the link (a second click at once gets `checkout-pending`);
+ * 3. one click spends the link (a second click at once gets `checkout-pending`).
+ *    A link nobody spent that still can't be taken, because the row has no
+ *    address to send to (cleared at the close, or erased), gets
+ *    `checkout-retry`: waiting would never help, and a new start from pricing
+ *    asks for the address again;
  * 4. the new link, with the offer stored, is sent now. `check_email` only once
  *    it went; otherwise `checkout-retry`. The row is then an ordinary closed
  *    team attempt, so a new start from pricing stores the offer and works.
@@ -160,7 +164,10 @@ async function reissueLostOffer(
   if (team === "pending") return { kind: "refused", reason: "checkout-pending" };
   if (team === "paid") return { kind: "refused", reason: "already-paid" };
   const emailNormalized = await deps.takeForReissue(input.linkToken, deps.now());
-  if (!emailNormalized) return { kind: "refused", reason: "checkout-pending" };
+  if (!emailNormalized)
+    return (await deps.lostOffer(input.linkToken, deps.now()))
+      ? { kind: "refused", reason: "checkout-retry" }
+      : { kind: "refused", reason: "checkout-pending" };
   const sent = await deps
     .reissue({ emailNormalized, plan, quote: offer })
     .catch(() => "refused" as const);

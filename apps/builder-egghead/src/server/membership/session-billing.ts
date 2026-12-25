@@ -156,6 +156,18 @@ export const SETTLE_GAP_MS = 500
 export const SETTLE_LIMIT_MS = 2000
 export const SETTLE_READ_TIMEOUT_MS = 3000
 
+/** Stripe's client gives each request 80 s and one retry, and a retry may wait
+ * as long as Stripe's Retry-After asks, up to 60 s. A close that hung that long
+ * would outlive the 30 s route, which is killed before the read after it, so
+ * nothing would alert. Each close gets 5 s and no retry: test-mode closes took
+ * up to 2.4 s. The client still retries once when the connection drops, so a
+ * close takes at most 2 x 5 s plus a 0.5 s pause. A close that times out is read
+ * again like any failed close (readAfterFailedClose); one that landed reads
+ * `expired` and is settled. No idempotency key: see the callers.
+ */
+export const CLOSE_TIMEOUT_MS = 5000
+export const CLOSE_REQUEST = { timeout: CLOSE_TIMEOUT_MS, maxNetworkRetries: 0 }
+
 /** Still on the way to settled: the plan is `incomplete` or has ended, and
  * every invoice is `open` or `void`. A paid, draft or uncollectible invoice, or
  * any other plan state, is refused at once.

@@ -13,7 +13,7 @@ import {
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import type { Client, Environment } from './requests'
-import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
+import { assertSettled, CLOSE_REQUEST, readAfterFailedClose, readBilling } from './session-billing'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
@@ -148,7 +148,7 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
 	// for 24 hours. A repeated close is refused by Stripe and read again below.
 	const closed = await stripe.checkout.sessions
-		.expire(session.id)
+		.expire(session.id, {}, CLOSE_REQUEST)
 		.catch(async (error: unknown) => {
 			// Sol r4 pay p2: the buyer may pay between the retrieve and the expire,
 			// and Stripe then refuses the expire. A finished session reports its
