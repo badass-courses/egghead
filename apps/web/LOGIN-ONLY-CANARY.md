@@ -106,7 +106,7 @@ The note is only read on the server. The profile page receives "connected", "not
 **Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
 
 1. Write to the egghead address on file and wait for the member's reply from it. A sender's address can be forged, so the request alone is not enough.
-2. With an approved admin login, run `UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.githubDisconnectedAt') WHERE id = ?`, and check that one row changed. Remove the key: any value left there, even `null`, still counts as disconnected.
+2. Clear the note with `pnpm github:links --clear-note`, as in [the runbook](../../docs/runbooks/github-links.md#let-one-member-use-github-again). A second person approves it. It removes the key: any value left there, even `null`, still counts as disconnected.
 3. Tell the member that their egghead address must be verified on GitHub. Disconnecting deleted their link and this mode never stores one, so the address is how GitHub finds them. A username in an email does not prove whose GitHub account it is, so it is not enough to restore a link.
 
 **What the auth login must be able to do.** Beyond the email flow: read and delete rows in `egghead_Account`, and update `egghead_User.fields`. It already deletes rows in `egghead_Session`. With a login that cannot do one of these, Disconnect fails, changes nothing and says so; the physical MySQL suite proves that for the link table.
