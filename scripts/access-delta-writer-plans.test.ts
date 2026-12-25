@@ -218,6 +218,15 @@ void describe("a missing grant on a mapped plan", () => {
     assert.equal(endOf(result.after, teamRow), at(50), "an open grant keeps its own end");
   });
 
+  void test("a closed grant lends no date, however late its own", () => {
+    const beside = edit(written(at(100)), (row) =>
+      row.id === teamRow ? { deletedAt: at(-5), expiresAt: at(900) } : {},
+    );
+    assert.equal(endOf(run([plan("active", at(30))], beside, quiet).after, teamRow), at(100));
+    const all = edit(written(at(100)), (row) => (ofPlan(row) ? { deletedAt: at(-5) } : {}));
+    assert.deepEqual(endsOf(run([plan("active", at(30))], all, quiet).after), []);
+  });
+
   void test("an open grant without an end keeps none, and lends no date to a missing one", () => {
     const before = edit(written(at(10)), (row) =>
       row.id === teamRow ? { expiresAt: null } : ofPlan(row) ? null : {},
@@ -300,6 +309,8 @@ void describe("a mapped plan the export doesn't have", () => {
     const result = run([elsewhere], written(at(200), { mapped: false }), { people, pro: [] });
     assert.equal(hasPro(result.after, NOW), false);
     assert.equal(alarm(result).entitlementRevokes, 2);
+    const ended = run([elsewhere], written(at(-3), { mapped: false }), { people, pro: [] });
+    assert.deepEqual(endsOf(ended.after), []);
   });
 
   void test("a leftover `pro` role doesn't bring an ended plan back as a grant without an end", () => {
@@ -338,6 +349,7 @@ void describe("a mapped plan the export doesn't have", () => {
     };
     const result = run([elsewhere], before, { people });
     assert.equal(hasPro(result.after, NOW + 400 * DAY), true);
+    assert.deepEqual(result.plan.writerPlans.barePro, []);
   });
 });
 
@@ -480,14 +492,18 @@ void describe("rulings, the alarm and the saved plan", () => {
     assert.deepEqual(outcomes(result), []);
   });
 
-  void test("somebody deleted in Rails loses a mapped seat as before", () => {
-    const before = written(at(366));
-    const source = railsExport([plan("active", at(30))], NOW, [], []);
-    assert.deepEqual(source.orphanRailsUserIds, [PERSON]);
-    const { plan: next } = analyze(source, before, NOW);
-    assert.ok(
-      next.ops.some((op) => op.kind === "entitlement_revoke" && op.entitlementId === seatRow()),
-    );
+  void test("somebody deleted in Rails loses a mapped seat as before, with or without the plan", () => {
+    const seatElsewhere = subscription("9601", "7601", "active", 1, at(40), [
+      member("8601", PERSON, { member: true, owner: true }),
+    ]);
+    for (const line of [plan("active", at(30)), seatElsewhere]) {
+      const source = railsExport([line], NOW, [], []);
+      assert.deepEqual(source.orphanRailsUserIds, [PERSON]);
+      const { ops } = analyze(source, written(at(366)), NOW).plan;
+      assert.ok(
+        ops.some((op) => op.kind === "entitlement_revoke" && op.entitlementId === seatRow()),
+      );
+    }
   });
 
   void test("a managed team's first end date is shown apart and doesn't trip the alarm", () => {
