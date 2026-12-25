@@ -213,6 +213,7 @@ export function ResourceResourcesList({
 							createPost={createPost}
 							restrictToPostType="lesson"
 							onCancel={() => formDispatch({ type: 'cancel' })}
+							createdNote="It may not have been added to this course, so check the course in another tab. If it isn't there, use “add existing lesson”."
 						/>
 					</div>
 				)}

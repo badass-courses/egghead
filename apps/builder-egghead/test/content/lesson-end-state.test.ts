@@ -30,7 +30,10 @@ vi.mock("@/lib/egghead", async () => ({
   writeLegacyTaggingsToEgghead: vi.fn(),
 }));
 vi.mock("@/db", () => ({
-  db: { delete: () => ({ where: vi.fn() }) },
+  db: {
+    transaction: async (work: (tx: object) => Promise<void>) =>
+      work({ delete: () => ({ where: vi.fn() }) }),
+  },
   courseBuilderAdapter: { updateContentResourceFields: vi.fn(), getVideoResource: vi.fn() },
 }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
@@ -119,6 +122,16 @@ describe.each([
     given(before, null);
     await end();
     expect(state()).toBe("retired");
+  });
+
+  it.each([
+    ["approved", null, "cancelled"],
+    ["published", "2026-01-01", "retired"],
+  ])("can safely run again on a lesson that was %s", async (before, date, after) => {
+    given(before, date);
+    await end();
+    await end();
+    expect(state()).toBe(after);
   });
 
   it("keeps a cancelled lesson cancelled, even if it has a date", async () => {
