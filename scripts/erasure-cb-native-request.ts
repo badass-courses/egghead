@@ -41,10 +41,13 @@ export const NATIVE_REQUEST_AUTHORITY = "cb-native-request";
 export const NATIVE_REQUEST_INELIGIBLE = "NATIVE_REQUEST_INELIGIBLE";
 
 const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
-export const nativeRequestSchema = z.strictObject({
+const nativeRequestSchema = z.strictObject({
   /** The address's suppression HMAC, never the address. */
   hmac: hmacSchema,
-  /** The person's own request. Date-only means midnight UTC; at most milliseconds. */
+  /** When the person's own message arrived, copied from its received header and
+   * converted to UTC. Never estimated, and never when it was filed. A date alone
+   * means midnight UTC, so it must be the UTC date. Too late a time can erase
+   * the address's new owner. At most milliseconds. */
   requestedAt: z.union([
     z.iso.date(),
     z.iso.datetime().refine((value) => !/\.\d{4,}Z$/.test(value)),
@@ -54,6 +57,9 @@ export const nativeRequestSchema = z.strictObject({
   supportReference: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   /** The exact account, when the address alone could mean someone else. */
   userId: z.string().min(1).max(255).optional(),
+  /** With `userId` only: the HMAC of the address the person first asked about.
+   * The run checks that the account had it when they asked. */
+  askedHmac: hmacSchema.optional(),
 });
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 export const nativeRequestFileSchema = z.strictObject({
@@ -70,13 +76,14 @@ export function canonicalNativeRequests(file: NativeRequestFile): string {
     version: parsed.version,
     approval: parsed.approval,
     requests: parsed.requests
-      .map(({ hmac, requestedAt, reviewer, supportReference, userId }) => ({
+      .map(({ hmac, requestedAt, reviewer, supportReference, userId, askedHmac }) => ({
         hmac,
         requestedAt,
         reviewer,
         supportReference,
-        // JSON leaves an absent one out, so a file without it keeps its bytes.
+        // JSON leaves absent ones out, so a file without them keeps its bytes.
         userId,
+        askedHmac,
       }))
       .toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
   })}\n`;
@@ -97,7 +104,18 @@ export function decodeNativeRequestBytes(bytes: Uint8Array): string {
   }
 }
 
-/** Strict and canonical: duplicate keys, reordering or reformatting all refuse. */
+/** A time of day with its seconds. Exact midnight is far more often a bare date
+ * that something filled in than a message that arrived then. */
+const isExactTime = (requestedAt: string) =>
+  /T\d{2}:\d{2}:\d{2}/.test(requestedAt) && Date.parse(requestedAt) % 86_400_000 !== 0;
+
+/** Strict and canonical: duplicate keys, reordering or reformatting all refuse.
+ *
+ * A request that names its account needs the time of day. Its proof is which
+ * move came first after the request, and a bare date means midnight: a member
+ * moved off an address that morning would look like they asked about it, when
+ * the person who took the address next asked that afternoon.
+ */
 export function parseNativeRequests(bytes: string): NativeRequestFile {
   let file: NativeRequestFile;
   try {
@@ -107,6 +125,11 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   }
   if (new Set(file.requests.map((request) => request.hmac)).size !== file.requests.length)
     refuse("NATIVE_REQUEST_FILE_INVALID");
+  // An account and the address it is claimed from only mean something together.
+  if (file.requests.some(({ userId, askedHmac }) => (userId === undefined) !== !askedHmac))
+    refuse("NATIVE_REQUEST_FILE_INVALID");
+  if (file.requests.some((request) => request.userId && !isExactTime(request.requestedAt)))
+    refuse("NATIVE_REQUEST_TIME_REQUIRED");
   if (canonicalNativeRequests(file) !== bytes) refuse("NATIVE_REQUEST_FILE_NONCANONICAL");
   return file;
 }
@@ -310,19 +333,36 @@ type RecordedMove = z.infer<typeof recordedMoves>[number];
 
 const UNDONE: ReadonlySet<string> = new Set(["undo_pending", "undone"]);
 
+const marks = (values: readonly string[]) => values.map(() => "?").join(", ");
+
+/** At the same moment, or at an unreadable one, counts as since. */
+const movedSince = (move: RecordedMove, requestedAt: string) =>
+  !(move.movedAt < Date.parse(requestedAt));
+
 const touches = (move: RecordedMove, hmac: string) =>
   move.oldHmac === hmac || move.newHmac === hmac;
 
-/** The undo of this change is on record: the same member, the other way, later. */
-const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
-  moves.some(
+/** The undo of this change is on record: the same member, the other way, later.
+ * Someone can make one change twice and undo both, so each undone change needs
+ * a move back of its own: from this one on, there must be as many as undos. */
+function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
+  const own = moves.filter((move) => move.userId === undone.userId);
+  const back = own.filter(
     (move) =>
       move.state === "moved_back" &&
-      move.userId === undone.userId &&
       move.oldHmac === undone.newHmac &&
       move.newHmac === undone.oldHmac &&
       move.movedAt >= undone.movedAt,
   );
+  const undos = own.filter(
+    (move) =>
+      UNDONE.has(move.state) &&
+      move.oldHmac === undone.oldHmac &&
+      move.newHmac === undone.newHmac &&
+      !(move.movedAt < undone.movedAt),
+  );
+  return back.length >= undos.length;
+}
 
 /**
  * Refuses a request that could mean someone other than who has its address now
@@ -334,21 +374,31 @@ const cameBack = (undone: RecordedMove, moves: readonly RecordedMove[]) =>
  * - anyone was moved onto it after the request was made: whoever has it now
  *   got it then or later, so they can't be who asked. The one moved need not
  *   have it still, because emails also change in ways nobody records;
- * - an undone change to or from it has no `moved_back` row: the record is
- *   incomplete, and nothing says when the member came back.
+ * - an undone change to or from it, or to or from the address first asked
+ *   about, has no `moved_back` row: the record is incomplete, and nothing says
+ *   when the member came back.
  * A change at the moment of the request counts as after it. A request made
  * after those changes is the new owner's, and carries on. The desk
  * reviews a refusal and files again under the member's current address with
- * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
- * and be the only one with the address. Naming it answers for its own changes
- * only: another member leaving the address after the request still refuses. It
- * does vouch for the account's own move onto the address, which for the member
- * who asked always came later than their request.
+ * their account id (docs/runbooks/erasure-cb-pass.md).
+ *
+ * That account must exist and be the only one with the address, and it must
+ * have had the address first asked about when the request was made. Its first
+ * move since then says so: that move must be off that address. No other member
+ * may have moved off or onto that address since the request either, because
+ * then it was theirs for part of that time. Naming the account answers for its
+ * own changes only: another member's move to or from the address it has now,
+ * after the request, still refuses. Without an id, two accounts on one address are
+ * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
+ *
+ * It knows only the changes operators recorded, so it doesn't replace Support's
+ * check. They also confirm, some other way, that the account is the person's who
+ * asked.
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,
   columns: readonly Pick<Column, "table">[],
-  requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId">[],
+  requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId" | "askedHmac">[],
   accounts: ReadonlyMap<string, { readonly hmac: string }>,
 ): Promise<void> {
   const holders = (hmac: string) =>
@@ -359,28 +409,58 @@ export async function refuseWrongAccount(
     if (only !== userId || others.length) refuse("NATIVE_REQUEST_ACCOUNT_MISMATCH");
   }
   const table = "egghead_MemberEmailChange";
-  if (!requests.length || !columns.some((column) => column.table === table)) return;
-  const hashes = requests.map((request) => request.hmac);
-  const marks = hashes.map(() => "?").join(", ");
+  const named = requests.flatMap((request) => request.userId ?? []);
+  if (!requests.length) return;
+  // Before the reviewed DDL there are no recorded moves, so nothing to prove one.
+  if (!columns.some((column) => column.table === table)) {
+    if (named.length) refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    return;
+  }
+  const hashes = requests.flatMap(({ hmac, askedHmac }) =>
+    askedHmac ? [hmac, askedHmac] : [hmac],
+  );
   // `newHmac` has no index. Only an operator adds rows, so a scan is cheap.
   const [raw] = await db.execute<RowDataPacket[]>(
-    `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks}) OR newHmac IN (${marks})`,
-    [...hashes, ...hashes],
+    `SELECT userId, oldHmac, newHmac, state, CAST(createdAt AS CHAR) AS movedAt FROM ${table} WHERE oldHmac IN (${marks(hashes)}) OR newHmac IN (${marks(hashes)})${named.length ? ` OR userId IN (${marks(named)})` : ""}`,
+    [...hashes, ...hashes, ...named],
   );
   const moves = recordedMoves.parse(raw);
   const undone = moves.filter((move) => UNDONE.has(move.state));
-  const unclear = requests.some(({ hmac, requestedAt, userId }) => {
-    if (undone.some((move) => touches(move, hmac) && !cameBack(move, moves))) return true;
+  const incomplete = undone.filter((move) => !cameBack(move, moves));
+  const unclear = requests.some(({ hmac, requestedAt, userId, askedHmac }) => {
+    if (incomplete.some((move) => touches(move, hmac) || touches(move, askedHmac ?? hmac)))
+      return true;
     const nobody = holders(hmac).length === 0;
     return moves.some((move) => {
       // An undone change says nothing by itself: its `moved_back` row has the time.
       if (move.userId === userId || UNDONE.has(move.state)) return false;
-      // An unreadable date can't clear the request.
-      const since = !(move.movedAt < Date.parse(requestedAt));
+      const since = movedSince(move, requestedAt);
       return (move.oldHmac === hmac && (since || nobody)) || (move.newHmac === hmac && since);
     });
   });
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
+  for (const { requestedAt, userId, askedHmac } of requests) {
+    if (userId === undefined) continue;
+    // Whoever else had the address asked about since then may be who asked.
+    // Undone changes count here too: that member did have it for a while.
+    if (
+      moves.some(
+        (move) =>
+          move.userId !== userId &&
+          askedHmac !== undefined &&
+          touches(move, askedHmac) &&
+          movedSince(move, requestedAt),
+      )
+    )
+      refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    // Undone changes count here: the member really was away until the undo.
+    const own = moves.filter((move) => move.userId === userId && movedSince(move, requestedAt));
+    const first = Math.min(...own.map((move) => move.movedAt));
+    // Nothing since, a tie or an unreadable date proves nothing.
+    const had = own.filter((move) => move.movedAt === first).map((move) => move.oldHmac);
+    if (!(first > Date.parse(requestedAt)) || had.length !== 1 || had[0] !== askedHmac)
+      refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+  }
 }
 
 const suppressionRows = z.array(

@@ -118,6 +118,7 @@ export function createAuthConfig({
       /**
        * The browser and `auth()` both read this answer. Auth.js passes in whole
        * stored rows, so name each value the site uses; the rest stays here.
+       * Always return `user`: without it, `auth()` falls back to the whole row.
        */
       session: ({ session, user }) => ({
         user: {

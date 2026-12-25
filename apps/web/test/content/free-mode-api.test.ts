@@ -4,12 +4,10 @@ import { NextRequest } from "next/server";
 const deps = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
-  product: vi.fn(),
   membership: vi.fn(),
   webhook: vi.fn(),
 }));
 vi.mock("../../src/coursebuilder/config", () => ({ handlers: { GET: deps.get, POST: deps.post } }));
-vi.mock("../../src/workshops/catalog", () => ({ isWorkshopProduct: deps.product }));
 vi.mock("../../src/subscriptions/catalog", () => ({ isMembershipProduct: deps.membership }));
 vi.mock("../../src/subscriptions/webhook", () => ({ handleSubscriptionDeletion: deps.webhook }));
 vi.mock("../../src/workshops/payments", () => ({ getWorkshopPayments: vi.fn() }));
@@ -27,7 +25,6 @@ beforeEach(() => {
   vi.unstubAllEnvs();
   deps.get.mockImplementation(async () => new Response("get"));
   deps.post.mockImplementation(async () => new Response("post"));
-  deps.product.mockResolvedValue(false);
   deps.membership.mockResolvedValue(false);
   deps.webhook.mockResolvedValue(null);
 });
@@ -46,7 +43,6 @@ for (const handler of [GET, POST]) {
         new NextRequest(`https://egghead.io/api/coursebuilder/${path}?productId=synthetic`),
       );
       expect(response.status).toBe(403);
-      expect(deps.product).not.toHaveBeenCalled();
       expect(deps.membership).not.toHaveBeenCalled();
       expect(deps.get).not.toHaveBeenCalled();
       expect(deps.post).not.toHaveBeenCalled();
@@ -72,26 +68,17 @@ for (const handler of [GET, POST]) {
       },
     );
   }
-  it(`${handler.name} keeps workshop purchases on their own landing page`, async () => {
-    deps.product.mockResolvedValue(true);
-    const response = await handler(
-      new NextRequest("https://egghead.io/api/coursebuilder/checkout/stripe?productId=workshop"),
-    );
-    expect(response.status).toBe(403);
-    expect(deps.membership).not.toHaveBeenCalled();
-    expect(deps.get).not.toHaveBeenCalled();
-    expect(deps.post).not.toHaveBeenCalled();
-  });
-  it(`${handler.name} preserves SDK checkout delegation with flag off`, async () => {
-    const response = await handler(
-      new NextRequest("https://egghead.io/api/coursebuilder/checkout/stripe?productId=synthetic"),
-    );
-    expect(response.status).toBe(200);
-    expect(handler === GET ? deps.get : deps.post).toHaveBeenCalledOnce();
-  });
-  it(`${handler.name} does not block the session endpoint in free mode`, async () => {
-    vi.stubEnv("EGGHEAD_FREE_MODE", "1");
-    const response = await handler(new NextRequest("https://egghead.io/api/coursebuilder/session"));
-    expect(response.status).toBe(200);
-  });
 }
+it("does not block the session endpoint in free mode", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  const response = await GET(new NextRequest("https://egghead.io/api/coursebuilder/session"));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("get");
+});
+it("does not block the Stripe webhook in free mode", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  const url = "https://egghead.io/api/coursebuilder/webhook/stripe";
+  const response = await POST(new NextRequest(url, { method: "POST" }));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("post");
+});

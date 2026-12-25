@@ -10,13 +10,19 @@ import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 
 import { normalizeRequestCountry } from "../../access/evaluate";
-import { isEmailAuthConfigured, isGithubConnectAvailable } from "../../coursebuilder/auth-config";
+import {
+  isEmailAuthConfigured,
+  isGithubAuthConfigured,
+  isGithubConnectAvailable,
+} from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
 import { getPrivateAccountProfile } from "../../profile/data";
 import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
 import { getEnv } from "../../env";
 import { getMembershipBillingSummary } from "../../subscriptions/billing";
+import { pastDueNotice } from "../../subscriptions/past-due-notice";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
 import { productionWriterRequested } from "../../subscriptions/production";
@@ -27,6 +33,7 @@ import {
   completionFilterFromSearchParam,
 } from "./completion-filter-controls";
 import { GithubAccountControl } from "./github-account-control";
+import { MemberGithubControl } from "./member-github-control";
 import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
@@ -161,6 +168,13 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
       : await getMembershipBillingSummary(currentUser.id);
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
+  // Manage Membership and cancel. A past-due member can lose library access
+  // while Stripe still retries the card, and is exactly who needs them.
+  const showsBillingControls =
+    !teammateMembership && (hasLibraryMembership || Boolean(membershipBilling?.pastDue));
+  // A past-due plan always shows both buttons the notice names (above). A
+  // teammate's billing is null, so they never see it.
+  const pastDueText = pastDueNotice(membershipBilling);
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
   const membershipDescription = isEggheadFreeMode()
@@ -171,9 +185,12 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
         ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.`
         : hasLibraryMembership
           ? "Your membership includes the full egghead library."
-          : hasIncludedCourses
-            ? "Your included courses and free resources remain available. Subscribe for full library access."
-            : "Free resources remain available. Subscribe for full library access.";
+          : // Not "subscribe": they have a plan, beside its notice and buttons.
+            membershipBilling?.pastDue
+            ? "Your membership has a payment problem."
+            : hasIncludedCourses
+              ? "Your included courses and free resources remain available. Subscribe for full library access."
+              : "Free resources remain available. Subscribe for full library access.";
 
   return (
     <main>
@@ -337,17 +354,12 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.
                 </p>
               ) : null}
-              {!teammateMembership &&
-              membershipBilling?.pastDue &&
-              !membershipBilling.cancelAtPeriodEnd ? (
-                <p className="mt-3 text-sm font-bold text-rust">
-                  Your last payment did not go through. Update your card under Manage Membership, or
-                  cancel below.
-                </p>
+              {pastDueText ? (
+                <p className="mt-3 text-sm font-bold text-rust">{pastDueText}</p>
               ) : null}
             </div>
 
-            {hasLibraryMembership && !teammateMembership ? (
+            {showsBillingControls ? (
               <div className="grid w-full justify-items-stretch gap-3 md:w-auto md:min-w-48">
                 {teamSubscription ? (
                   <Link
@@ -600,11 +612,19 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 <h2 className="text-2xl font-black tracking-tight" id="accounts-heading">
                   Connected accounts
                 </h2>
-                <GithubAccountControl
-                  connected={profile.githubConnection.connected}
-                  connectionAvailable={isGithubConnectAvailable()}
-                  disconnectAllowed={profile.githubConnection.disconnectAllowed}
-                />
+                {isLoginOnlyCanary() ? (
+                  <MemberGithubControl
+                    emailSignInAvailable={profile.emailSignInAvailable}
+                    githubSignInOn={isGithubAuthConfigured()}
+                    state={profile.memberGithub}
+                  />
+                ) : (
+                  <GithubAccountControl
+                    connected={profile.githubConnection.connected}
+                    connectionAvailable={isGithubConnectAvailable()}
+                    disconnectAllowed={profile.githubConnection.disconnectAllowed}
+                  />
+                )}
                 <p className="mt-3 text-xs text-muted-foreground">
                   Connection details are private and never appear on your public profile.
                 </p>

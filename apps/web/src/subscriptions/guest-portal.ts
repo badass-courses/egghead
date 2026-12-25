@@ -49,7 +49,7 @@ export async function guestOwnerPortal(
     !(await activeUser(db, input.userId))
   )
     return null;
-  const stamp = z.uuid().safeParse(input.planMetadata["signup_intent_id"]);
+  const stamp = z.uuidv4().safeParse(input.planMetadata["signup_intent_id"]);
   if (!stamp.success) return null;
   return open({
     action: "guest-portal",
