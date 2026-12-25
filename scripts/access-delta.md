@@ -235,7 +235,7 @@ Anything else stays, and `backingGrants.legacyAccountReview` lists the ones besi
 A managed team's members get their grant from the team's legacy subscription. Rails stores its paid-to date without a time, and that whole day counts, in UTC. The grant ends:
 
 - **30 days after that day** if the team hasn't cancelled (`MANAGED_GRACE_DAYS`). Only an import or `access:bridge` moves the end forward when the team pays, and both are run by hand. Rails doesn't cut a late team off either, so a renewal nobody has imported yet must not cost paying members their access. **Run one of them at least once a month**;
-- **with that day** if the team cancelled.
+- **with that day** if the team cancelled. Only a full import can bring the end forward: `access:bridge` never shortens anything. So after a team cancels, its members keep up to 30 extra days until the next full import.
 
 `currentPeriodEnd` in the row's metadata is always the paid-to day itself. A later `expiresAt` is grace, not a payment.
 
