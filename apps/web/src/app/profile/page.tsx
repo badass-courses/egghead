@@ -349,7 +349,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs font-extrabold text-muted-foreground">Cost</dt>
+                    <dt className="text-xs font-extrabold text-muted-foreground">
+                      {runningBilling?.costIsNextInvoice ? "Next invoice" : "Cost"}
+                    </dt>
                     <dd className="mt-1 font-extrabold">
                       {runningBilling?.cost ?? "Not available"}
                     </dd>

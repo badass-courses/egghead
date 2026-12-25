@@ -14,7 +14,7 @@ export function pastDueNotice(
 ): string | null {
   if (!billing?.pastDue || billing.cancelAtPeriodEnd) return null;
   if (billing.supportCancels)
-    return "The last payment on more than one of your plans did not go through. Update your card under Manage Membership, or email support@egghead.io to cancel.";
+    return "You have more than one plan, and at least one payment did not go through. Update your card under Manage Membership, or email support@egghead.io to cancel.";
   const consequence = billing.team
     ? "Canceling ends the team membership right away, for everyone on it."
     : "Canceling ends this membership right away.";

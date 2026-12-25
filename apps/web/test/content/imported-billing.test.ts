@@ -139,6 +139,7 @@ describe("what the profile shows", () => {
     expect(await getMemberBilling("buyer")).toEqual({
       billingInterval: "Yearly",
       cost: "$150.00",
+      costIsNextInvoice: true,
       renewsAt: new Date(RENEWS * 1000),
       cancelAtPeriodEnd: false,
       running: true,
@@ -164,7 +165,9 @@ describe("what the profile shows", () => {
 
   it("puts a running new-site plan first, and says when the old site has one too", async () => {
     member({ new: {} });
-    expect(await getMemberBilling("buyer")).not.toHaveProperty("oldPlan");
+    const alone = await getMemberBilling("buyer");
+    expect(alone).not.toHaveProperty("oldPlan");
+    expect(alone).not.toHaveProperty("costIsNextInvoice");
     member({ new: {}, old: { sub_old: {} } });
     expect(await getMemberBilling("buyer")).toMatchObject({
       cost: "$250.00",
@@ -215,6 +218,9 @@ describe("what the profile shows", () => {
       team: false,
     });
     expect(upcoming).not.toHaveBeenCalled();
+    // One set to end already leaves nothing to cancel by hand.
+    member({ old: { sub_a: { status: "past_due", cancel_at_period_end: true }, sub_b: {} } });
+    expect(await getMemberBilling("buyer")).not.toHaveProperty("supportCancels");
   });
 
   it("treats an ended old-site plan as no plan, without reading its customer", async () => {
@@ -317,17 +323,28 @@ describe("what the buttons ask for", () => {
     });
   });
 
-  it("cancels the one past-due plan, even beside another", async () => {
-    member({ old: { sub_a: {}, sub_b: { status: "past_due" } } });
-    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true });
-    await getMembershipBillingPortalUrl("buyer", "cancel");
-    expect(api.builder).toHaveBeenCalledWith({
-      action: "rails-portal",
-      userId: "buyer",
-      customerId: "cus_old",
-      subscriptionId: "sub_b",
-      flow: "cancel",
-    });
+  it.each<[string, Record<string, Plan>]>([
+    ["both", { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } }],
+    ["the first", { sub_a: { status: "past_due" }, sub_b: {} }],
+    ["the second", { sub_a: {}, sub_b: { status: "past_due" } }],
+  ])("leaves canceling to Support when %s of two plans is past due", async (_, old) => {
+    member({ old });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true, supportCancels: true });
+    // Ending one would look like leaving, and the other would still charge them.
+    expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
+    expect(api.builder).not.toHaveBeenCalled();
+    // The card can still be changed.
+    await getMembershipBillingPortalUrl("buyer");
+    expect(api.builder.mock.calls).toEqual([
+      [
+        {
+          action: "rails-portal",
+          userId: "buyer",
+          customerId: "cus_old",
+          subscriptionId: "sub_a",
+        },
+      ],
+    ]);
   });
 
   // What Stripe says at the click decides, not what the page showed before it.
@@ -367,13 +384,6 @@ describe("what the buttons ask for", () => {
         },
       ],
     ]);
-  });
-
-  it("leaves canceling two past-due plans to Support, and says both failed", async () => {
-    member({ old: { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } } });
-    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true, supportCancels: true });
-    expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
-    expect(api.builder).not.toHaveBeenCalled();
   });
 
   it("gives the lookup every plan on the customer, with the member it names", async () => {

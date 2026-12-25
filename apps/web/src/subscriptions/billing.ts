@@ -47,7 +47,11 @@ export type MemberBilling = Pick<
 > & {
   billingInterval: string | null;
   renewsAt: Date | null;
-  /** Several plans are past due, and one Cancel button can't name them. */
+  /** `cost` is the next invoice's total, which can have tax or a one-time item in
+   * it. It isn't the plan's price. */
+  costIsNextInvoice?: boolean;
+  /** One of several plans is past due. Cancel would end only that one, and the
+   * member would still pay for the other. */
   supportCancels?: boolean;
   /** Beside a running plan from here: one the old site bills, or may bill. */
   oldPlan?: "running" | "unknown" | undefined;
@@ -287,16 +291,16 @@ async function importedBilling(
   const [plan, ...others] = membership.plans;
   if (!plan) return null;
   if (others.length > 0) {
-    const pastDue = cancelable(membership.plans);
+    const pastDue = cancelable(membership.plans).length > 0;
     return {
       billingInterval: null,
       cost: null,
       renewsAt: null,
       cancelAtPeriodEnd: false,
       running: true,
-      pastDue: pastDue.length > 0,
-      team: pastDue.some(hasSeveralSeats),
-      ...(pastDue.length > 1 ? { supportCancels: true } : {}),
+      pastDue,
+      team: membership.plans.some(hasSeveralSeats),
+      ...(pastDue ? { supportCancels: true } : {}),
     };
   }
   const recurring = plan.items.data[0]?.price.recurring;
@@ -308,6 +312,7 @@ async function importedBilling(
     ),
     // A plan set to end has no next invoice.
     cost: plan.cancel_at_period_end ? null : await nextInvoiceCost(membership, plan.id),
+    costIsNextInvoice: true,
     renewsAt: periodEnd === null ? null : new Date(periodEnd * 1000),
     cancelAtPeriodEnd: plan.cancel_at_period_end,
     running: true,

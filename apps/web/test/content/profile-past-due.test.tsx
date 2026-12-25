@@ -204,10 +204,12 @@ it("a plan that ended lends its dates to nobody's library access", async () => {
   expect(button(html, "Manage Membership")).toBe(true);
 });
 
-it("two past-due plans leave canceling to Support", async () => {
+it("a past-due plan beside another leaves canceling to Support", async () => {
   deps.billing.mockResolvedValue({ ...billing(false), supportCancels: true });
   const html = await render();
-  expect(html).toContain("more than one of your plans did not go through");
+  expect(html).toContain(
+    "You have more than one plan, and at least one payment did not go through.",
+  );
   expect(html).toContain("email support@egghead.io to cancel");
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(false);
@@ -225,6 +227,16 @@ it.each([
     expect(button(html, "Manage Membership")).toBe(true);
   },
 );
+
+it("says when the amount is the next invoice's, not the plan's price", async () => {
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false });
+  const plan = await render();
+  expect(plan).toContain("Cost</dt>");
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false, costIsNextInvoice: true });
+  const old = await render();
+  expect(old).toContain("Next invoice</dt>");
+  expect(old).not.toContain("Cost</dt>");
+});
 
 it("several plans on one customer show the buttons without a single price or date", async () => {
   deps.billing.mockResolvedValue({
