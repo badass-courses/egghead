@@ -639,6 +639,8 @@ void test("a plan the new site bills is counted by name, and only our own record
     // An old plan the import missed, on a customer that carries the marker.
     stripePlan("sub_never_stored", { customerFacts }),
     stripePlan("sub_import_row_only", { customerFacts }),
+    stripePlan("sub_row_ended", { customerFacts }),
+    stripePlan("sub_row_elsewhere", { customerFacts }),
   ];
   await storedPlan({
     owner,
@@ -679,14 +681,29 @@ void test("a plan the new site bills is counted by name, and only our own record
     JSON.stringify({ source: SOURCE }),
     importRow,
   ]);
+  // An old row of ours that says the plan ended, or names another customer.
+  await storedPlan({
+    owner,
+    plan: "sub_row_ended",
+    customer: plans[5]?.customer.id ?? "",
+    status: "canceled",
+  });
+  await storedPlan({
+    owner,
+    plan: "sub_row_elsewhere",
+    customer: "cus_another",
+    status: "active",
+  });
   const counted = await count(plans);
   assert.deepEqual(counted.outcomes, {
     [unrecorded.plan]: "adoption_not_recorded",
     sub_never_stored: "new_site_not_recorded",
     sub_import_row_only: "new_site_not_recorded",
+    sub_row_ended: "new_site_not_recorded",
+    sub_row_elsewhere: "new_site_not_recorded",
   });
-  const { importedButNotRunning: _, ...running } = counted.report.running;
-  assert.deepEqual(running, { onStripe: 5, newSite: 2, newSiteImported: 1, oldSite: 3 });
+  const { importedButNotRunning: _, ownersNotPaying: __, ...running } = counted.report.running;
+  assert.deepEqual(running, { onStripe: 7, newSite: 2, newSiteImported: 1, oldSite: 5 });
   assert.deepEqual(
     counted.ids.newSitePlans.map((row) => [row.subscriptionId, row.imported, row.recorded]),
     [
@@ -695,8 +712,57 @@ void test("a plan the new site bills is counted by name, and only our own record
       [unrecorded.plan, true, false],
       ["sub_never_stored", false, false],
       ["sub_import_row_only", false, false],
+      ["sub_row_ended", false, false],
+      ["sub_row_elsewhere", false, false],
     ],
   );
+});
+
+void test("an owner of a team whose plan somebody else pays for is named", async () => {
+  const [payer, first, second, former, now] = [
+    await person(),
+    await person(),
+    await person(),
+    await person(),
+    await person(),
+  ];
+  const fine = await account([payer]);
+  // Two owners, so nobody is known to pay.
+  const both = await account([first, second]);
+  // A team that moved here: its old owner still has the role in the old records.
+  const moved = await account([former], { closed: true });
+  const plans = [fine, both, moved].map((made) =>
+    stripePlan(made.plan, made === moved ? { customerFacts: flip(NOW - DAY) } : {}),
+  );
+  await storedPlan({
+    owner: now,
+    plan: moved.plan,
+    customer: plans[2]?.customer.id ?? "",
+    status: "active",
+    handover: {
+      state: "adopted",
+      source: SOURCE,
+      sourceId: moved.sourceId,
+      organizationId: moved.organizationId,
+      adoptedAt: NOW - DAY,
+      releasedAt: null,
+      closedGrants: [{ id: "grant_team", userId: null }],
+      clearedMemberships: [],
+    },
+  });
+  const { report, ids } = await count(plans);
+  assert.equal(report.running.ownersNotPaying, 3);
+  assert.deepEqual(
+    ids.ownersNotPaying.toSorted((a, b) => a.userId.localeCompare(b.userId)),
+    [
+      { subscriptionId: both.plan, userId: first.id },
+      { subscriptionId: both.plan, userId: second.id },
+      { subscriptionId: moved.plan, userId: former.id },
+    ].toSorted((a, b) => a.userId.localeCompare(b.userId)),
+  );
+  // What they'd be told is what the lookup says.
+  assert.equal((await button(former.id, plans)).state, "refused");
+  assert.equal((await count([stripePlan(fine.plan)])).report.running.ownersNotPaying, 0);
 });
 
 void test("an import that gives access for a plan Stripe doesn't have running is named", async () => {
