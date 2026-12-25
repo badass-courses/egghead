@@ -95,7 +95,12 @@ it("requires the exact order, line, amount and stamps even for expiry", () => {
     { paymentStatus: "no_payment_required" as const },
   ])
     expect(observedState(pin, { ...proof, ...change })).toBeNull();
-  expect(observedState(pin, { ...proof, status: "complete" })).toBe("paid_pending");
+  expect(observedState(pin, { ...proof, status: "complete", paymentStatus: "paid" })).toBe(
+    "paid_pending",
+  );
+  // A finished session that nobody has paid for is not a payment.
+  for (const paymentStatus of ["unpaid", "no_payment_required"] as const)
+    expect(observedState(pin, { ...proof, status: "complete", paymentStatus })).toBeNull();
 });
 
 it("leaves even a legacy signed-in reader pending until the mirror is removed", () => {

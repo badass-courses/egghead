@@ -115,11 +115,15 @@ export const authOptions: Omit<NextAuthConfig, 'providers'> & { providers: Retur
 
 			const role: Role = dbUser?.role || 'user'
 
+			// The browser reads this answer. Auth.js passes in whole stored rows,
+			// so name each value the pages use, as the staff sign-in does.
 			return {
-				...session,
+				expires: session.expires,
 				user: {
-					...session.user,
 					id: user.id,
+					email: user.email,
+					name: user.name,
+					image: user.image,
 					role,
 					// Inactive or deleted assignments and roles grant nothing (sec-044).
 					roles: activeRoles(userRoles),

@@ -5,6 +5,7 @@ import { getCurrentLearningStreakDays } from '@/lib/current-learning-streak'
 import { getServerAuthSession } from '@/server/auth'
 
 import EditProfileForm from '../_components/edit-profile-form'
+import { profileFormUser } from '../_components/form-user'
 import { LearningStreakBadge } from '../_components/learning-streak-badge'
 
 type Props = {
@@ -19,13 +20,14 @@ export default async function ProfilePage(props: Props) {
 		redirect('/')
 	}
 
-	const fullUser = await db.query.users.findFirst({
+	const author = await db.query.users.findFirst({
+		columns: { id: true, name: true },
 		where: (users, { eq }) => eq(users.id, params.id),
 		with: {
-			profiles: true,
+			profiles: { columns: { type: true, fields: true } },
 		},
 	})
-	if (!fullUser) notFound()
+	if (!author) notFound()
 
 	const currentStreakDays = await getCurrentLearningStreakDays(params.id)
 
@@ -35,7 +37,7 @@ export default async function ProfilePage(props: Props) {
 				<div className="mb-6">
 					<LearningStreakBadge days={currentStreakDays} />
 				</div>
-				<EditProfileForm user={fullUser} />
+				<EditProfileForm user={profileFormUser(author)} />
 			</main>
 		</Layout>
 	)
