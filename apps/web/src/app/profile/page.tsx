@@ -185,9 +185,12 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
         ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.`
         : hasLibraryMembership
           ? "Your membership includes the full egghead library."
-          : hasIncludedCourses
-            ? "Your included courses and free resources remain available. Subscribe for full library access."
-            : "Free resources remain available. Subscribe for full library access.";
+          : // Not "subscribe": they have a plan, beside its notice and buttons.
+            membershipBilling?.pastDue
+            ? "Your membership has a payment problem."
+            : hasIncludedCourses
+              ? "Your included courses and free resources remain available. Subscribe for full library access."
+              : "Free resources remain available. Subscribe for full library access.";
 
   return (
     <main>

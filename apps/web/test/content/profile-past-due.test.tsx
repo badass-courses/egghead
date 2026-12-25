@@ -47,6 +47,12 @@ vi.mock("../../src/app/profile/actions", () => ({
 import ProfilePage from "../../src/app/profile/page";
 
 const INDIVIDUAL = "Canceling ends this membership right away.";
+const PAYMENT_PROBLEM = "Your membership has a payment problem.";
+// The button element itself: the notice also says "under Manage Membership".
+const button = (html: string, label: string) =>
+  new RegExp(`<button[^>]*>${label}</button>`).test(html);
+// The pricing link someone without a plan sees.
+const subscribe = (html: string) => />Subscribe</.test(html);
 const TEAM = "Canceling ends the team membership right away, for everyone on it.";
 
 function profile(libraryWide: boolean): PrivateAccountProfile {
@@ -57,6 +63,8 @@ function profile(libraryWide: boolean): PrivateAccountProfile {
     memberSince: null,
     publicProfilePath: "/u/owner",
     githubConnection: { connected: false, disconnectAllowed: false, blockedReason: null },
+    memberGithub: "not-connected",
+    emailSignInAvailable: false,
     learningAccess: { libraryWide, courseSpecific: [], legacyProQuarantined: false },
     learning: { lessonCount: 0, courseCount: 0, recentlyCompleted: [] },
   };
@@ -126,21 +134,38 @@ it("a team plan past due, with no other team owned, reads the team sentence", as
   expect(html).not.toContain(INDIVIDUAL);
 });
 
-it("a past-due member who has lost library access still gets the buttons the notice names", async () => {
+it("a past-due member who has lost library access gets the buttons the notice names, and no subscribe", async () => {
   deps.profile.mockResolvedValue(profile(false));
   deps.billing.mockResolvedValue(billing(false));
   const html = await render();
   expect(html).toContain(INDIVIDUAL);
-  expect(html).toContain("Manage Membership");
-  expect(html).toContain("Cancel Membership");
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(button(html, "Cancel Membership")).toBe(true);
+  expect(html).toContain(PAYMENT_PROBLEM);
+  expect(html).not.toContain("Subscribe for full library access.");
+  expect(subscribe(html)).toBe(false);
+});
+
+it("a past-due member without access whose cancel is already scheduled can manage but not cancel", async () => {
+  deps.profile.mockResolvedValue(profile(false));
+  deps.billing.mockResolvedValue({ ...billing(false), cancelAtPeriodEnd: true });
+  const html = await render();
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(button(html, "Cancel Membership")).toBe(false);
+  expect(html).not.toContain(INDIVIDUAL);
+  expect(html).toContain(PAYMENT_PROBLEM);
+  expect(subscribe(html)).toBe(false);
 });
 
 it("a member without library access and a plan in good standing gets no billing buttons", async () => {
   deps.profile.mockResolvedValue(profile(false));
   deps.billing.mockResolvedValue({ ...billing(false), pastDue: false });
   const html = await render();
-  expect(html).not.toContain("Manage Membership");
-  expect(html).not.toContain("Cancel Membership");
+  expect(button(html, "Manage Membership")).toBe(false);
+  expect(button(html, "Cancel Membership")).toBe(false);
+  expect(html).not.toContain(PAYMENT_PROBLEM);
+  expect(html).toContain("Subscribe for full library access.");
+  expect(subscribe(html)).toBe(true);
 });
 
 it("a teammate sees no notice and no billing buttons", async () => {

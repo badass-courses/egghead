@@ -10,7 +10,7 @@ import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
 import { membershipPortal, type PortalFlow } from "./pilot";
-import { handoverState, isTeamSubscription } from "./team-contracts";
+import { handoverState, isHandedBack, isTeamSubscription } from "./team-contracts";
 import { productionWriterRequested } from "./production";
 import { verifiedVolumePrice } from "./volume-price";
 import { proSeatCents } from "./public-offer";
@@ -161,7 +161,8 @@ export async function getMembershipBillingSummary(
 ): Promise<MembershipBillingSummary | null> {
   try {
     const membership = await getStripeMembershipForUser(userId);
-    if (!membership) return null;
+    // A team handed back to Rails is billed there: its buttons here would refuse.
+    if (!membership || isHandedBack(membership.fields)) return null;
 
     const subscriptionItem = membership.stripeSubscription.items.data[0];
     const price = subscriptionItem?.price;

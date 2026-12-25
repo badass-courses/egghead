@@ -299,18 +299,17 @@ it.each([
     { ownerId: "buyer", membershipKind: "individual", seats: 1 },
     false,
   ],
-  [
-    "a team handed back to Rails",
-    {},
-    {
-      ...adoptedFields,
-      handover: { ...adoptedFields.handover, state: "released", releasedAt: 2 },
-      membershipKind: "team",
-      seats: 3,
-    },
-    false,
-  ],
 ])("marks %s's billing summary team %s", async (_, plan, fields, team) => {
   member({ ...summaryPlan, ...plan }, fields);
   expect(await getMembershipBillingSummary("buyer")).toMatchObject({ pastDue: true, team });
+});
+
+// The billing lookup still returns a released row: its customer stays this
+// owner's. Rails bills it, so the page shows no notice and no buttons for it.
+it.each([
+  ["handed back to Rails", { ...adoptedFields.handover, state: "released", releasedAt: 2 }],
+  ["with a handover record that doesn't decode", { state: "released" }],
+])("gives a team %s no billing summary", async (_, handover) => {
+  member(summaryPlan, { ...adoptedFields, handover, membershipKind: "team", seats: 3 });
+  expect(await getMembershipBillingSummary("buyer")).toBeNull();
 });
