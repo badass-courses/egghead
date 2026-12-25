@@ -70,8 +70,6 @@ describe("H1: an empty STRIPE_WEBHOOK_SECRET never reaches Stripe", () => {
     STRIPE_SECRET_TOKEN: "synthetic",
     STRIPE_WEBHOOK_SECRET: "whsec_synthetic",
     NEXT_PUBLIC_APP_NAME: "builder",
-    NEXT_PUBLIC_PARTYKIT_ROOM_NAME: "room",
-    NEXT_PUBLIC_PARTY_KIT_URL: "https://party.test",
     NEXT_PUBLIC_URL: "https://builder.test",
     NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME: "cloud",
     NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET: "preset",

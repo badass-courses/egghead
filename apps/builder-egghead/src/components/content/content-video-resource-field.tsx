@@ -12,6 +12,7 @@ import Spinner from '@/components/spinner'
 import { useEditorVideo } from '@/hooks/use-editor-video'
 import { TranscriptDialog } from '@/transcript-editor/transcript-dialog'
 import { api } from '@/trpc/react'
+import { nextVideo } from '@/utils/next-video'
 import type { MuxPlayerRefAttributes } from '@mux/mux-player-react'
 import { Shuffle, TrashIcon, Unlink } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
@@ -67,8 +68,7 @@ interface ContentVideoResourceFieldProps<T extends ContentResourceBase> {
 	videoResource?: VideoResource | null
 
 	/**
-	 * The last upload, until the page's own data has caught up with it. An older
-	 * refresh can arrive first, and must not bring the previous video back. The
+	 * The last upload, until the page's own data has caught up with it. The
 	 * caller keeps it somewhere a refresh doesn't reset.
 	 */
 	uploadedVideoId: React.RefObject<string | null>
@@ -127,15 +127,19 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 }: ContentVideoResourceFieldProps<T>) => {
 	const router = useRouter()
 	const [videoResourceId, setVideoResourceId] = React.useState(
-		() => uploadedVideoId.current ?? initialVideoResource?.id,
+		() => nextVideo(uploadedVideoId.current, initialVideoResource?.id).id,
 	)
 
+	const { setValue } = form
 	React.useEffect(() => {
 		const uploaded = uploadedVideoId.current
-		if (uploaded && uploaded !== initialVideoResource?.id) return
-		uploadedVideoId.current = null
-		setVideoResourceId(initialVideoResource?.id)
-	}, [initialVideoResource?.id, uploadedVideoId])
+		const next = nextVideo(uploaded, initialVideoResource?.id)
+		uploadedVideoId.current = next.uploaded
+		setVideoResourceId(next.id)
+		// A refresh rebuilds the form from the saved field, which only a Save
+		// updates. That is so even once the upload is attached.
+		if (uploaded) setValue('fields.videoResourceId', uploaded)
+	}, [initialVideoResource?.id, uploadedVideoId, setValue])
 
 	const { videoResource, waitingFor, slow, failed, reprocess } =
 		useEditorVideo(videoResourceId)
@@ -246,7 +250,6 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 												isProcessing={waitingFor === 'transcript'}
 												slow={slow}
 												onReprocess={reprocess}
-												videoResourceId={videoResource.id}
 											/>
 										)}
 										{thumbnailEnabled && (

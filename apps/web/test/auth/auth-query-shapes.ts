@@ -106,6 +106,8 @@ export function compileAuthQueryShapes() {
       .where(eq(schema.users.id, id))
       .for("update")
       .toSQL().sql,
+    renameUser: db.update(schema.users).set({ name: id }).where(eq(schema.users.id, id)).toSQL()
+      .sql,
     noteGithubDisconnected: db
       .update(schema.users)
       .set({
