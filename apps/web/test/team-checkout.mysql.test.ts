@@ -10,7 +10,7 @@ import {
   retrieveTeamCheckoutSession,
 } from "../src/coursebuilder/stripe-provider";
 import { getMembershipBillingSummary } from "../src/subscriptions/billing";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { checkoutSubscriptionId } from "../src/subscriptions/checkout-row";
 import * as runtime from "../src/runtime";
@@ -30,6 +30,7 @@ import { completedSubscriptionCheckout } from "../../../scripts/subscription-che
 import { paidTeam } from "../../../scripts/team-checkout-fixture";
 import { proFixtureProduct, proFixturePrice } from "../../../scripts/subscription-pro-fixture";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
+import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { signupIdentityHmac } from "../src/signup/native-signup-runtime";
 import {
@@ -70,7 +71,13 @@ import { normalizeStripeBillingSnapshot } from "../src/subscriptions/stripe-bill
 import { getOwnedTeamSubscription } from "../src/subscriptions/team";
 import { paymentKeys, paymentMirror } from "../src/subscriptions/team-attempt";
 import { checkoutSupportReference } from "../src/subscriptions/alerts";
-import { TEAM_ATTEMPT_LEFT, TEAM_ATTEMPT_SETTLED } from "../src/subscriptions/team-mirror-settle";
+import {
+  GUEST_TEAM_ATTEMPT_LEFT,
+  GUEST_TEAM_ATTEMPT_SETTLED,
+  settleGuestTeamAttempt,
+  TEAM_ATTEMPT_LEFT,
+  TEAM_ATTEMPT_SETTLED,
+} from "../src/subscriptions/team-mirror-settle";
 import {
   INDIVIDUAL_RESERVATION_CLEARED,
   INDIVIDUAL_RESERVATION_KEPT,
@@ -908,7 +915,18 @@ async function start(
   }
   const creates = () => calls.filter((call) => call === "POST /v1/checkout/sessions").length;
   const closes = () => calls.filter((call) => call.endsWith("/expire")).length;
+  /** The signed-out buyer asks for an individual checkout: the start's link. */
+  async function individualLink() {
+    const link = await issueSignupCheckoutLink(db, {
+      identityHmac,
+      emailNormalized: email,
+      now: new Date(),
+    });
+    assert.equal(link.kind, "issued");
+    return link.kind === "issued" ? link.linkToken : "";
+  }
   return {
+    individualLink,
     click,
     buyIndividual,
     inFlightIndividual,
@@ -2013,6 +2031,128 @@ for (const customer of ["saved", "new"] as const) {
     expect(checkout.closes()).toBe(0);
   });
 }
+// A signed-out buyer's team checkout, left open or declined, is settled before
+// their individual link is claimed. Before, every individual link read
+// "This link has expired" while that team attempt stood.
+/** That link's click, up to the claim: settle the team attempt first. */
+async function settleGuest(linkToken: string) {
+  const services = getMembershipServices();
+  assert.ok(services);
+  return settleGuestTeamAttempt(services, linkToken, new Date());
+}
+const claimLink = (checkout: Checkout, linkToken: string) =>
+  claimSignupCheckoutLink(checkout.db, { linkToken, now: new Date() });
+describe("a signed-out buyer's team checkout before an individual link", () => {
+  it("closes an abandoned team checkout, then the link opens a fresh attempt", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await settleGuest(link)).toBe("proceed");
+      expect(warn).toHaveBeenCalledWith(GUEST_TEAM_ATTEMPT_SETTLED, { outcome: "closed" });
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const secret of [checkout.email, checkout.identityHmac])
+        expect(logged.includes(secret)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.closes()).toBe(1);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    const claimed = await claimLink(checkout, link);
+    expect(claimed).toMatchObject({ attempt: 2, step: { kind: "open" } });
+    expect(await checkout.intentRow()).toMatchObject({ state: "opening", sessionId: null });
+  });
+  it("closes a declined team checkout, then the link opens a fresh attempt", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.decline();
+    const link = await checkout.individualLink();
+    expect(await settleGuest(link)).toBe("proceed");
+    expect(checkout.closes()).toBe(1);
+    expect(await claimLink(checkout, link)).toMatchObject({ attempt: 2 });
+  });
+  it("waits while the declined team plan is still ending, and the same link works after", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.decline();
+    checkout.endLater(99);
+    const link = await checkout.individualLink();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await settleGuest(link)).toBe("pending");
+      expect(warn).toHaveBeenCalledWith(
+        GUEST_TEAM_ATTEMPT_LEFT,
+        expect.objectContaining({ reason: "close-refused" }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+    checkout.endLater(0);
+    expect(await settleGuest(link)).toBe("proceed");
+    // The retry reads the closed session once; it never closes it again.
+    expect(checkout.closes()).toBe(1);
+    expect(await claimLink(checkout, link)).toMatchObject({ attempt: 2 });
+  });
+  it("never opens a second checkout for a team session paid during the close", async () => {
+    const checkout = await start("annual", 5, true);
+    // Paid while the session still reads open: builder will not close it.
+    checkout.decline({ subscription: "active", invoices: ["paid"] });
+    const link = await checkout.individualLink();
+    expect(await settleGuest(link)).toBe("paid");
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+    // The link is not spent, and the claim still refuses the open team attempt.
+    expect(await claimLink(checkout, link)).toBeNull();
+  });
+  it("never opens a second checkout for a team session already paid", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.pay();
+    const link = await checkout.individualLink();
+    expect(await settleGuest(link)).toBe("paid");
+    expect(checkout.closes()).toBe(0);
+    expect(await claimLink(checkout, link)).toBeNull();
+  });
+  it("waits while a team create may still be in flight", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    // No session recorded yet: the create may still reach Stripe.
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'pay_opening', sessionId = NULL WHERE identityHmac = ?",
+      [checkout.identityHmac],
+    );
+    expect(await settleGuest(link)).toBe("pending");
+    expect(checkout.closes()).toBe(0);
+    expect(await claimLink(checkout, link)).toBeNull();
+  });
+  it("never opens a checkout for a team payment that arrived and is held", async () => {
+    await mapInOrder(["paid_pending", "pay_parked"], async (state) => {
+      const checkout = await start("annual", 5, true);
+      const link = await checkout.individualLink();
+      await getEggheadMysqlPool().query(
+        "UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?",
+        [state, checkout.identityHmac],
+      );
+      expect(await settleGuest(link)).toBe("paid");
+      expect(checkout.closes()).toBe(0);
+      expect(await claimLink(checkout, link)).toBeNull();
+    });
+  });
+  it("two clicks at once open at most one checkout", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    const results = await Promise.all([settleGuest(link), settleGuest(link)]);
+    expect(results).toContain("proceed");
+    expect(results.every((result) => result === "proceed" || result === "pending")).toBe(true);
+    const claims = await Promise.all([claimLink(checkout, link), claimLink(checkout, link)]);
+    expect(claims.filter((claimed) => claimed !== null)).toHaveLength(1);
+  });
+  it("a link from someone who only typed the address settles nothing", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    const [intentId] = link.split(".");
+    expect(await settleGuest(`${intentId}.${"A".repeat(43)}`)).toBe("proceed");
+    expect(checkout.closes()).toBe(0);
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+  });
+});
 for (const state of ["unpaid", "parked", "failed"] as const) {
   it("sends no guest welcome for " + state + " checkout", async () => {
     await fulfill(await start("annual", 5, true), state);

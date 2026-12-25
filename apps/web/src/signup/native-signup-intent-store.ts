@@ -411,7 +411,13 @@ export async function guestTeamAttemptForLink(
   | { readonly kind: "none" }
   | { readonly kind: "opening" }
   | { readonly kind: "held" }
-  | { readonly kind: "open"; readonly identityHmac: string; readonly email: string }
+  | {
+      readonly kind: "open";
+      readonly identityHmac: string;
+      readonly intentId: string;
+      readonly email: string;
+      readonly expiresAt: Date;
+    }
 > {
   const parsed = parseSignupLinkToken(input.linkToken);
   if (!parsed) return { kind: "none" };
@@ -434,9 +440,50 @@ export async function guestTeamAttemptForLink(
     if (intent.state === "pay_opening") return { kind: "opening" } as const;
     if (isHeldPayment(intent.state)) return { kind: "held" } as const;
     if (intent.state === "pay_open" && intent.sessionId)
-      return { kind: "open", identityHmac: intent.identityHmac, email: intent.email } as const;
+      return {
+        kind: "open",
+        identityHmac: intent.identityHmac,
+        intentId: parsed.intentId,
+        email: intent.email,
+        expiresAt: intent.expiresAt,
+      } as const;
     return { kind: "none" } as const;
   });
+}
+
+/**
+ * Recording a team expiry clears the row's email and ends its link, so a stale
+ * team link can't be reused. When the link holder's own click closed that team
+ * attempt, give the offer they are holding back: the same intent and attempt,
+ * still `pay_expired`, guest and emailless. False if anything moved on.
+ */
+export async function reopenGuestOffer(
+  database: Database,
+  input: {
+    readonly identityHmac: string;
+    readonly intentId: string;
+    readonly attempt: number;
+    readonly email: string;
+    readonly expiresAt: Date;
+    readonly now: Date;
+  },
+) {
+  const result = affected.parse(
+    await database
+      .update(nativeSignupIntents)
+      .set({ email: input.email, expiresAt: input.expiresAt, updatedAt: input.now })
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, input.identityHmac),
+          eq(nativeSignupIntents.intentId, input.intentId),
+          eq(nativeSignupIntents.attempt, input.attempt),
+          eq(nativeSignupIntents.state, "pay_expired"),
+          isNull(nativeSignupIntents.userId),
+          isNull(nativeSignupIntents.email),
+        ),
+      ),
+  );
+  return result[0].affectedRows === 1;
 }
 
 // Only locates the buyer lock. reservePaymentAttempt rechecks this address

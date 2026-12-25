@@ -2,7 +2,7 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { readSessionBilling } from "@egghead/core/session-billing";
 import { z } from "zod";
-import { guestTeamAttemptForLink } from "../signup/native-signup-intent-store";
+import { guestTeamAttemptForLink, reopenGuestOffer } from "../signup/native-signup-intent-store";
 import { signupIdentityHmac } from "../signup/native-signup-runtime";
 import { safeErrorSummary } from "./alerts";
 import type { getMembershipServices } from "./catalog";
@@ -101,13 +101,16 @@ async function afterRefusedClose(services: Services, sessionId: string) {
     : ("pending" as const);
 }
 
-/** The team session shows a paid invoice. False when it can't be read. */
+/** The team session completed, or shows a paid invoice. False when it can't be read. */
 async function sessionShowsPaid(services: Services, sessionId: string) {
   const { stripe } = services.payments;
   return stripe.checkout.sessions
     .retrieve(sessionId)
-    .then((session) => readSessionBilling(stripe, session))
-    .then((billing) => billing?.invoices.includes("paid") === true)
+    .then(
+      async (session) =>
+        session.status === "complete" ||
+        (await readSessionBilling(stripe, session))?.invoices.includes("paid") === true,
+    )
     .catch(() => false);
 }
 
@@ -161,6 +164,15 @@ export async function settleGuestTeamAttempt(
       return "refused" as const;
     });
     if (state === "pay_expired") {
+      // A false here means another click moved on first: its claim decides.
+      await reopenGuestOffer(db, {
+        identityHmac: found.identityHmac,
+        intentId: found.intentId,
+        attempt: row.attempt,
+        email: found.email,
+        expiresAt: found.expiresAt,
+        now,
+      });
       console.warn(GUEST_TEAM_ATTEMPT_SETTLED, { outcome: "closed" });
       return "proceed";
     }

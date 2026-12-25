@@ -427,10 +427,14 @@ function checkoutDeps(
     kind: "opened",
     session: { id: "cs_test_1", url: "https://checkout.example/cs_test_1", expiresAt: new Date(0) },
   },
+  team: "proceed" | "pending" | "paid" = "proceed",
 ) {
   const calls: string[] = [];
   const deps: SignupCheckoutDeps = {
-    settleTeam: async () => "proceed",
+    settleTeam: async (token) => {
+      calls.push(`team:${token === LINK}`);
+      return team;
+    },
     claim: async (token) => {
       calls.push(`claim:${token === LINK}`);
       return claimed;
@@ -457,7 +461,7 @@ void test("checkout click: a native route opens its one session and redirects to
     kind: "redirect",
     url: "https://checkout.example/cs_test_1",
   });
-  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
+  assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
 });
 
 void test("checkout click: an unusable link touches nothing else", async () => {
@@ -465,7 +469,25 @@ void test("checkout click: an unusable link touches nothing else", async () => {
   assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
     kind: "link_invalid",
   });
-  assert.deepEqual(calls, ["claim:false"]);
+  assert.deepEqual(calls, ["team:false", "claim:false"]);
+});
+
+void test("checkout click: a team checkout that can't be settled yet waits, and the link is not spent", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "pending");
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "refused",
+    reason: "checkout-pending",
+  });
+  assert.deepEqual(calls, ["team:true"]);
+});
+
+void test("checkout click: a paid team order never opens a second checkout", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "paid");
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "refused",
+    reason: "billing-elsewhere",
+  });
+  assert.deepEqual(calls, ["team:true"]);
 });
 
 void test("checkout click: a changed route gets the start email for that route, never a payment page", async () => {
@@ -483,7 +505,7 @@ void test("checkout click: a changed route gets the start email for that route, 
       await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps),
       { kind: "check_email" },
     );
-    assert.deepEqual(calls, ["claim:true", "route:true", "restart:true:monthly"]);
+    assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "restart:true:monthly"]);
   });
   const linked = checkoutDeps({ kind: "cb_link", railsUserId });
   assert.equal(
@@ -501,7 +523,7 @@ void test("checkout click: a refusal records nothing", async () => {
     kind: "refused",
     reason: "already-paid",
   });
-  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
+  assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
 });
 
 void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {

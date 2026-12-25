@@ -858,6 +858,42 @@ Web logs `[individual] Cleared an abandoned team checkout` with `outcome`, or
 `[individual] Kept a team checkout attempt` with `reason` (`close-refused` for a
 refused close, with only the error's fixed fields), and nothing else.
 
+A signed-out buyer's team attempt sits on the same identity row as their
+individual signup. Before, issue still sent an individual link for a
+`pay_open` or `pay_expired` row, but the claim refused it, so every link read
+"This link has expired" until the row was cleared, about seven days after
+expiry for `pay_expired` and never for `pay_open`. Now the click settles that
+team attempt before the claim, through `settleGuestTeamAttempt`. Only the
+holder of a valid, unused link gets that far (`guestTeamAttemptForLink`, which
+reads the link under the intent lock and never spends it). An address typed
+into a form closes nothing.
+
+| The row, at the click                                           | Result                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_open` with a session                                       | Closed through builder as a team seat change would, then `pay_expired`. The link the buyer holds is given back (`reopenGuestOffer`: recording a team expiry clears the row's email and link), and the claim starts a fresh individual attempt |
+| That close refused, for a plan still ending or any other reason | `checkout-pending`. The link isn't spent, so the same link works on a retry                                                                                                                                                                   |
+| That session completed, or shows a paid invoice                 | `billing-elsewhere`. No second checkout                                                                                                                                                                                                       |
+| `pay_opening` (the team create may still reach Stripe)          | `checkout-pending`                                                                                                                                                                                                                            |
+| `paid_pending` or `pay_parked` (a team payment arrived)         | `billing-elsewhere`. Issue already sends no new link for these                                                                                                                                                                                |
+| `pay_expired`                                                   | The claim starts a fresh individual attempt: attempt + 1, the team session cleared. Issue stores the individual offer there, including a discount quote, and the claim reads a leftover team pin from an older link as no order               |
+| A signed-in buyer's row                                         | Left alone: `settleTeamMirror` settles it in their own checkout                                                                                                                                                                               |
+
+Two clicks at once both ask builder to close the same session, which is
+idempotent. Only one claim spends the link, so at most one checkout opens. The
+other click reads the link as used.
+
+Web logs `[signup] Cleared an abandoned team checkout` with `outcome`, or
+`[signup] Kept a team checkout attempt` with `reason` and, for a refused
+close, only the error's fixed fields.
+
+Not covered yet:
+
+- A discounted link sent while the team attempt was still `pay_open` loses its
+  quote, because that row still holds the team pin. After the close the claim
+  refuses it, and the buyer confirms their email once more; the new link works.
+- A guest whose team order was fulfilled (`pay_fulfilled`) still gets a link
+  the claim refuses. Their address normally routes to sign-in first.
+
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
 can replay its pinned parameters and original keys for less than 23 hours.

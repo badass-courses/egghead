@@ -696,6 +696,124 @@ void test("claim: a parked or fulfilled intent never opens a session", async () 
   assert.equal((await tokens(parked)).length, 1);
 });
 
+// A team attempt on the same identity row, as the team store leaves it: its
+// own attempt number, session and pin. The pin is not an individual order.
+const TEAM_PIN = JSON.stringify({ paymentVersion: 1, id: "team-pin", order: { kind: "team" } });
+async function asTeam(identityHmac: string, state: string, userId: string | null = null) {
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = ?, attempt = 3, attemptOrder = ?, sessionId = 'cs_live_team', sessionExpiresAt = ?, userId = ? WHERE identityHmac = ?",
+    [state, TEAM_PIN, new Date(NOW.getTime() + 3600_000), userId, identityHmac],
+  );
+}
+const SIGNUP_QUOTE = {
+  selection: "coupon:NEW",
+  key: "c".repeat(64),
+  interval: "monthly",
+  total: 2000,
+} as const;
+
+void test("claim: a guest's closed team attempt starts a fresh individual attempt, even from an older link", async () => {
+  const id = hmac(7101);
+  // Sent before the team attempt closed: the row still holds the team pin.
+  const link = issued(await issue(id));
+  await asTeam(id, "pay_expired");
+  const claimed = await claim(link);
+  assert.equal(claimed?.attempt, 4);
+  assert.deepEqual(claimed?.step, { kind: "open" });
+  assert.deepEqual(await tokens(id), []);
+  assert.deepEqual(await attemptOf(id), {
+    ...(await attemptOf(id)),
+    state: "opening",
+    attempt: 4,
+    sessionId: null,
+  });
+  assert.equal(await orderOf(id), null);
+  assert.equal(await claim(link), null);
+});
+
+void test("issue: a guest's closed team attempt takes a discounted offer, and the claim keeps it", async () => {
+  const id = hmac(7102);
+  issued(await issue(id));
+  await asTeam(id, "pay_expired");
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+      now: NOW,
+      quote: SIGNUP_QUOTE,
+    }),
+  );
+  assert.equal((await attemptOf(id))?.state, "pay_expired");
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), SIGNUP_QUOTE);
+  const claimed = await claim(link);
+  assert.deepEqual(claimed?.quote, SIGNUP_QUOTE);
+  assert.equal(claimed?.attempt, 4);
+});
+
+void test("claim: open, opening, held or signed-in team attempts never open an individual checkout", async () => {
+  const cases: Array<[number, string, string | null]> = [
+    [7103, "pay_open", null],
+    [7104, "pay_opening", null],
+    [7105, "paid_pending", null],
+    [7106, "pay_parked", null],
+    [7107, "pay_expired", "signed-in-owner"],
+  ];
+  await mapInOrder(cases, async ([n, state, userId]) => {
+    const id = hmac(n);
+    const link = issued(await issue(id));
+    await asTeam(id, state, userId);
+    assert.equal(await claim(link), null, state);
+    assert.equal((await tokens(id)).length, 1, state);
+    assert.equal((await attemptOf(id))?.state, state);
+  });
+  // The team pin of a signed-in buyer's row is never replaced by a guest offer.
+  const signed = hmac(7107);
+  issued(await issue(signed));
+  assert.equal(await orderOf(signed), TEAM_PIN);
+});
+
+void test("guest team attempt for a link: only a valid, unused link finds it, and nothing is spent", async () => {
+  const find = (linkToken: unknown, at = NOW) =>
+    store.guestTeamAttemptForLink(writer, { linkToken, now: at });
+  const cases: Array<[number, string, string]> = [
+    [7111, "pay_open", "open"],
+    [7112, "pay_opening", "opening"],
+    [7113, "paid_pending", "held"],
+    [7114, "pay_parked", "held"],
+    [7115, "pay_expired", "none"],
+    [7116, "started", "none"],
+  ];
+  await mapInOrder(cases, async ([n, state, kind]) => {
+    const id = hmac(n);
+    const link = issued(await issue(id));
+    if (state !== "started") await asTeam(id, state);
+    const found = await find(link);
+    assert.equal(found.kind, kind, state);
+    if (found.kind === "open") {
+      assert.equal(found.identityHmac, id);
+      assert.equal(found.email, `buyer-${id.slice(-4)}@example.invalid`);
+    }
+    assert.equal((await tokens(id)).length, 1, state);
+  });
+  const id = hmac(7117);
+  const link = issued(await issue(id));
+  await asTeam(id, "pay_open");
+  const [intentId] = link.split(".");
+  // Typing the address proves nothing: a forged, expired or spent link finds nothing.
+  assert.equal((await find(`${intentId}.${"A".repeat(43)}`)).kind, "none");
+  assert.equal((await find("not-a-link")).kind, "none");
+  assert.equal((await find(link, new Date(NOW.getTime() + 2 * DAY))).kind, "none");
+  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
+    signupCheckoutIdentifier(id),
+  ]);
+  assert.equal((await find(link)).kind, "none");
+  // A signed-in buyer's team attempt is settled by the signed-in flow, never here.
+  const signed = hmac(7118);
+  const signedLink = issued(await issue(signed));
+  await asTeam(signed, "pay_open", "signed-in-owner");
+  assert.equal((await find(signedLink)).kind, "none");
+});
+
 const MONTHLY = { priceId: "egghead-pro-monthly", stripePriceId: "price_monthly", country: "US" };
 async function orderOf(identityHmac: string) {
   const [rows] = await db.query(
