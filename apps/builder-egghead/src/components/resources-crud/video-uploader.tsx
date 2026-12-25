@@ -48,7 +48,7 @@ export function VideoUploader({
 						</div>
 					)}
 					{answerIsLate && (
-						<p className="mb-2 text-sm">
+						<p className="px-5 py-3 text-sm">
 							This is taking longer than usual. Your file was sent, so reload
 							this page in a few minutes before you upload it again.
 						</p>
