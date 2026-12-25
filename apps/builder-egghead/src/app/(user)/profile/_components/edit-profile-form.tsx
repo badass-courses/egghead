@@ -66,6 +66,9 @@ const EditProfileForm: React.FC<{
 					form.setValue('bio', data.bio as string)
 					toast({ title: 'Profile updated successfully!' })
 				},
+				onError: () => {
+					toast({ title: 'Your profile was not saved. Try again.', variant: 'destructive' })
+				},
 			},
 		)
 	}

@@ -474,6 +474,19 @@ describe('Builder profiles', () => {
 		expect(h.insert).not.toHaveBeenCalled()
 	})
 
+	it.each(['true', undefined])(
+		'never reports a save for someone who is not a contributor (local profiles: %s)',
+		async (local) => {
+			vi.stubEnv('EGGHEAD_BUILDER_LOCAL_PROFILES', local)
+			h.user.mockResolvedValue({ ...author, roles: [] })
+			const admin = await caller('admin', 'admin')
+			for (const who of [await caller(), admin])
+				await expect(who.updateProfile(profile)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+			expect(h.update).not.toHaveBeenCalled()
+			expect(h.insert).not.toHaveBeenCalled()
+		},
+	)
+
 	it('pauses each writer independently while keeping reads available', async () => {
 		enableLocalTags()
 		h.list.mockResolvedValue(frozen)
