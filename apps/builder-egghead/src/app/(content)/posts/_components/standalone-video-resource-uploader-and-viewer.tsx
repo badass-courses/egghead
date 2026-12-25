@@ -1,6 +1,6 @@
 import * as React from 'react'
 import Link from 'next/link'
-import { PostUploader } from '@/app/(content)/posts/_components/post-uploader'
+import { VideoUploader } from '@/components/resources-crud/video-uploader'
 import { useFormContext } from 'react-hook-form'
 import type { Post } from '@/lib/posts'
 import { useResource } from '@/components/resource-form/resource-context'
@@ -76,7 +76,7 @@ export default function StandaloneVideoResourceUploaderAndViewer() {
 	return (
 		<ScrollArea className="h-(--pane-layout-height)">
 			<div className="mb-3 px-3">
-				<PostUploader
+				<VideoUploader
 					parentResourceId={undefined}
 					setVideoResourceId={async (id) => {
 						setVideoResourceId(id)
