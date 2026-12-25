@@ -64,12 +64,30 @@ function closeFields(error: unknown) {
 
 /** After a close that threw, the session may have closed anyway: a read of it
  * that fails, or takes more than 3 s, raises `unchecked` with the close's error.
+ * So does a read that still finds it `open` after a close that may yet land: one
+ * we gave up on, or one whose connection failed. Stripe can finish it after the
+ * read, and nothing else in this click would look again.
  */
-export const readAfterFailedClose = <T>(read: Promise<T>, flow: Flow, sessionId: string, closeError: unknown) =>
-	withinReadLimit(read).catch((error: unknown) => {
-		logUnchecked(flow, sessionId, closeError)
-		throw error
-	})
+export const readAfterFailedClose = <T extends { readonly status: string | null }>(
+	read: Promise<T>,
+	flow: Flow,
+	sessionId: string,
+	closeError: unknown
+) =>
+	withinReadLimit(read).then(
+		(session) => {
+			if (session.status === 'open' && mayStillLand(closeError)) logUnchecked(flow, sessionId, closeError)
+			return session
+		},
+		(error: unknown) => {
+			logUnchecked(flow, sessionId, closeError)
+			throw error
+		}
+	)
+
+const mayStillLand = (error: unknown) =>
+	error instanceof CloseLimitError ||
+	(error instanceof Error && 'type' in error && error.type === 'StripeConnectionError')
 
 /** An `expired` session counts only once nothing of it can be paid: its
  * subscription has ended and every invoice is void. Anything else is refused,
@@ -118,13 +136,16 @@ async function readAgain(
  * stuck read would be killed with no alert. Each settle read gets 3 s. Uses the
  * global timer, not `pause`.
  */
-async function withinReadLimit<T>(read: Promise<T>): Promise<T> {
+const withinReadLimit = <T>(read: Promise<T>) =>
+	withinLimit(read, SETTLE_READ_TIMEOUT_MS, () => new Error('Stripe read took too long'))
+
+async function withinLimit<T>(work: Promise<T>, ms: number, late: () => Error): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const limit = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error('Stripe read took too long')), SETTLE_READ_TIMEOUT_MS)
+		timer = setTimeout(() => reject(late()), ms)
 	})
 	try {
-		return await Promise.race([read, limit])
+		return await Promise.race([work, limit])
 	} finally {
 		clearTimeout(timer)
 	}
@@ -159,14 +180,42 @@ export const SETTLE_READ_TIMEOUT_MS = 3000
 /** Stripe's client gives each request 80 s and one retry, and a retry may wait
  * as long as Stripe's Retry-After asks, up to 60 s. A close that hung that long
  * would outlive the 30 s route, which is killed before the read after it, so
- * nothing would alert. Each close gets 5 s and no retry: test-mode closes took
- * up to 2.4 s. The client still retries once when the connection drops, so a
- * close takes at most 2 x 5 s plus a 0.5 s pause. A close that times out is read
- * again like any failed close (readAfterFailedClose); one that landed reads
- * `expired` and is settled. No idempotency key: see the callers.
+ * nothing would alert. Test-mode closes took up to 2.4 s.
+ *
+ * - `CLOSE_REQUEST` asks the client for 5 s and no retry. Node's client counts
+ *   that 5 s as idle time once connected, and retries once when a connection
+ *   drops, so it is about 5 s, not a promise.
+ * - `closeWithinLimit` gives up on the close after 5 s whatever the client does.
+ *   Stripe may still finish it, so it is read again like any failed close, and
+ *   `unchecked` is raised if it still reads `open` (readAfterFailedClose).
+ * - `assertTimeToClose`: no close starts more than 6 s after the reads before
+ *   it began, however slow they were. After it starts: 5 s for the close, 3 s
+ *   for the read after a failed one, then the settle reads (3 s, then up to
+ *   5.5 s more). So a close is always checked, or alerted, inside the route.
+ *
+ * No idempotency key: see the callers.
  */
 export const CLOSE_TIMEOUT_MS = 5000
 export const CLOSE_REQUEST = { timeout: CLOSE_TIMEOUT_MS, maxNetworkRetries: 0 }
+export const CLOSE_START_LIMIT_MS = 6000
+
+/** Our own limit on a close, kept apart from Stripe's errors. Its `type` is
+ * what the unchecked alert's `closeType` shows. */
+class CloseLimitError extends Error {
+	readonly type = 'CloseLimit'
+	constructor() {
+		super('Stripe close took too long')
+	}
+}
+
+export const closeWithinLimit = <T>(close: Promise<T>) =>
+	withinLimit(close, CLOSE_TIMEOUT_MS, () => new CloseLimitError())
+
+/** Refuse to start a close when too little of the route is left to check it.
+ * Nothing is closed yet, so the click just fails and the next one tries again. */
+export function assertTimeToClose(startedAt: number) {
+	if (performance.now() - startedAt > CLOSE_START_LIMIT_MS) throw new Error('No time left to close the checkout')
+}
 
 /** Still on the way to settled: the plan is `incomplete` or has ended, and
  * every invoice is `open` or `void`. A paid, draft or uncollectible invoice, or

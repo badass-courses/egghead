@@ -141,7 +141,7 @@ export async function continueSignupCheckout(
  * 2. the team attempt is settled as for any link: `pending` and `paid` as there;
  * 3. one click spends the link (a second click at once gets `checkout-pending`).
  *    A link nobody spent that still can't be taken, because the row has no
- *    address to send to (cleared at the close, or erased), gets
+ *    address to send to (cleared when the team session expired), gets
  *    `checkout-retry`: waiting would never help, and a new start from pricing
  *    asks for the address again;
  * 4. the new link, with the offer stored, is sent now. `check_email` only once

@@ -13,7 +13,14 @@ import {
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import type { Client, Environment } from './requests'
-import { assertSettled, CLOSE_REQUEST, readAfterFailedClose, readBilling } from './session-billing'
+import {
+	assertSettled,
+	assertTimeToClose,
+	CLOSE_REQUEST,
+	closeWithinLimit,
+	readAfterFailedClose,
+	readBilling,
+} from './session-billing'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
@@ -128,6 +135,7 @@ async function finished(stripe: Client, session: Session, justClosed: boolean) {
  * close as well: if they can't be read, nothing is closed.
  */
 export async function runSignupExpire(stripe: Client, input: SignupExpire) {
+	const started = performance.now()
 	const session = await stripe.checkout.sessions.retrieve(input.sessionId)
 	if (
 		session.id !== input.sessionId ||
@@ -147,9 +155,8 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 		return finished(stripe, await readAgain(stripe, session.id), true)
 	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
 	// for 24 hours. A repeated close is refused by Stripe and read again below.
-	const closed = await stripe.checkout.sessions
-		.expire(session.id, {}, CLOSE_REQUEST)
-		.catch(async (error: unknown) => {
+	assertTimeToClose(started)
+	const closed = await closeWithinLimit(stripe.checkout.sessions.expire(session.id, {}, CLOSE_REQUEST)).catch(async (error: unknown) => {
 			// Sol r4 pay p2: the buyer may pay between the retrieve and the expire,
 			// and Stripe then refuses the expire. A finished session reports its
 			// status, so web shows already paid; anything else stays an error.
