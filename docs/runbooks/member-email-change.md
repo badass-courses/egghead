@@ -166,7 +166,8 @@ customer ids and hashes of the addresses and the request. Always delete the
   - **A refused undo** has the original change's `id`, so there is always a row.
     Delete the undo's folder only if that row says `done`. If it says
     `undo_pending`, keep both folders and finish the undo. If it says `undone`,
-    it finished.
+    run the undo's own apply once more first, as in
+    ["If it stops partway"](#if-it-stops-partway).
 
 - **The member is erased:** delete every folder for that member as soon as the
   pass reports a clean readback, refused attempts and undos included. If its
@@ -228,7 +229,8 @@ row, as in ["What to keep, and when to delete it"](#what-to-keep-and-when-to-del
 
 - `undo_pending`: run the undo's own apply again, with its own plan.
 - `done`: do a new undo dry run, in a new folder.
-- `undone`: it finished.
+- `undone`: run the undo's own apply once more. If it says `alreadyDone`, it
+  finished. If it refuses, a person checks the account and Stripe.
 
 For any other refusal from a change's apply:
 
@@ -407,7 +409,7 @@ stops partway" before you treat the change as not made.
 | `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                     |
 | `PLAN_MISMATCH`                                                                                            | The plan file or `--expect-plan` is wrong, or something changed since the dry run. Follow "If it stops partway".                                                                                                    |
 | `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run, or since it finished. Run the same command once more, and follow "If it stops partway". |
-| `CHANGE_PENDING`                                                                                           | It comes with another code. The account has already moved, and the change isn't finished. The other code says what to do. A refusal without it proves nothing: check the change's row.                              |
+| `CHANGE_PENDING`                                                                                           | It comes with another code, which says what to do. The account has moved, and the change wasn't finished when this run last checked. A refusal without it proves nothing. Either way, the change's row decides.     |
 | `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                        |
 
 ## Before the first real member
