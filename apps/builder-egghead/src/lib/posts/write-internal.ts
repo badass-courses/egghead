@@ -3,9 +3,11 @@ import 'server-only'
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import {
+	contentContributions,
 	contentResource,
 	contentResourceResource,
 	contentResourceTag as contentResourceTagTable,
+	contentResourceVersion,
 	tag,
 } from '@/db/schema'
 import {
@@ -469,11 +471,18 @@ export async function deletePostFromDatabase(id: string) {
 		await endEggheadLesson(post.fields.eggheadLessonId)
 	}
 
-	await db
-		.delete(contentResourceResource)
-		.where(eq(contentResourceResource.resourceOfId, id))
-
-	await db.delete(contentResource).where(eq(contentResource.id, id))
+	await db.transaction(async (tx) => {
+		await tx
+			.delete(contentResourceResource)
+			.where(eq(contentResourceResource.resourceOfId, id))
+		await tx
+			.delete(contentContributions)
+			.where(eq(contentContributions.contentId, id))
+		await tx
+			.delete(contentResourceVersion)
+			.where(eq(contentResourceVersion.resourceId, id))
+		await tx.delete(contentResource).where(eq(contentResource.id, id))
+	})
 
 	return true
 }

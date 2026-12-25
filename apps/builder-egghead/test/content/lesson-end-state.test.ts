@@ -30,7 +30,10 @@ vi.mock("@/lib/egghead", async () => ({
   writeLegacyTaggingsToEgghead: vi.fn(),
 }));
 vi.mock("@/db", () => ({
-  db: { delete: () => ({ where: vi.fn() }) },
+  db: {
+    transaction: async (work: (tx: object) => Promise<void>) =>
+      work({ delete: () => ({ where: vi.fn() }) }),
+  },
   courseBuilderAdapter: { updateContentResourceFields: vi.fn(), getVideoResource: vi.fn() },
 }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
