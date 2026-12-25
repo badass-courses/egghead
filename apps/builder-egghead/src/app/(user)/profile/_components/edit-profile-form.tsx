@@ -66,8 +66,11 @@ const EditProfileForm: React.FC<{
 					form.setValue('bio', data.bio as string)
 					toast({ title: 'Profile updated successfully!' })
 				},
-				onError: () => {
-					toast({ title: 'Your profile was not saved. Try again.', variant: 'destructive' })
+				onError: ({ data, message }) => {
+					// Trying again cannot help someone who is not allowed to save.
+					const title =
+						data?.code === 'FORBIDDEN' ? message : 'Your profile was not saved. Try again.'
+					toast({ title, variant: 'destructive' })
 				},
 			},
 		)

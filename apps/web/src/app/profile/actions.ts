@@ -10,6 +10,7 @@ import { getCurrentUser } from "../../coursebuilder/current-user";
 import { sessionToken } from "../../coursebuilder/github-callback";
 import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
 import { withLoginOnlyRequestPhase } from "../../coursebuilder/login-only-deferred-work";
+import { knownErrorCode } from "../../db/known-error-code";
 import { profileNameSchema } from "../../profile/contracts";
 import { updatePrivateProfileName } from "../../profile/data";
 import { disconnectPrivateGithubAccount } from "../../profile/github-disconnect";
@@ -65,8 +66,8 @@ async function saveName(input: { actorUserId: string; profileUserId: string; nam
     if (!isLoginOnlyCanary()) return (await updatePrivateProfileName(input)).updated;
     await withLoginOnlyRequestPhase(async () => saveMemberName(input));
     return true;
-  } catch {
-    console.error("[profile] Display name was not saved");
+  } catch (error) {
+    console.error("[profile] Display name was not saved", knownErrorCode(error));
     return false;
   }
 }

@@ -481,7 +481,10 @@ describe('Builder profiles', () => {
 			h.user.mockResolvedValue({ ...author, roles: [] })
 			const admin = await caller('admin', 'admin')
 			for (const who of [await caller(), admin])
-				await expect(who.updateProfile(profile)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+				await expect(who.updateProfile(profile)).rejects.toMatchObject({
+					code: 'FORBIDDEN',
+					message: 'Only contributors have a profile to save.',
+				})
 			expect(h.update).not.toHaveBeenCalled()
 			expect(h.insert).not.toHaveBeenCalled()
 		},

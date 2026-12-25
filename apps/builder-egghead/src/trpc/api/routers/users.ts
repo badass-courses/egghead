@@ -75,7 +75,7 @@ export const usersRouter = createTRPCRouter({
 			const isContributor = targetRoles.some((role) => role.name === 'contributor')
 			// Only a contributor's profile is stored, so anyone else is told no.
 			if (!isContributor) {
-				throw new TRPCError({ code: 'FORBIDDEN', message: 'Active contributor required' })
+				throw new TRPCError({ code: 'FORBIDDEN', message: 'Only contributors have a profile to save.' })
 			}
 
 			try {

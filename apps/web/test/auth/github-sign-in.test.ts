@@ -1053,21 +1053,24 @@ describe("saving a display name", () => {
     expect(logs).toEqual([]);
   });
   it.each([
-    ["the database refuses", Q.renameUser, "throw"],
-    ["the read back fails", Q.userById, "throw"],
+    ["the login may not write", Q.renameUser, "ER_COLUMNACCESS_DENIED_ERROR"],
+    ["the read back fails", Q.userById, `ER_FOR_${MEMBER}`],
     ["another name was stored", Q.renameUser, "Changed"],
     ["the member is gone", Q.renameUser, "delete"],
   ])("says so and changes nothing when %s", async (_how, statement, effect) => {
     const jar = await signedIn();
     db.during = async (sql) => {
       if (sql !== statement) return;
-      if (effect === "throw") throw new Error(`failed for ${MEMBER}`);
+      if (effect.startsWith("ER_"))
+        throw Object.assign(new Error(`failed for ${MEMBER}`), { code: effect });
       if (effect === "delete") db.users.delete("member");
       else Object.assign(db.users.get("member") ?? {}, { name: effect });
     };
     expect(await rename(jar, "After")).toBe(NOT_SAVED);
     expect(nameOf("member")).toBe("Before");
-    expect(logs).toEqual([["[profile] Display name was not saved"]]);
+    // A known code, or "other": never the message, nor a code it does not know.
+    const code = effect === "ER_COLUMNACCESS_DENIED_ERROR" ? effect : "other";
+    expect(logs).toEqual([["[profile] Display name was not saved", code]]);
   });
   it("writes nothing for a refused name or a signed-out browser", async () => {
     const jar = await signedIn();
