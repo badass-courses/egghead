@@ -189,6 +189,30 @@ describe("a failed save", () => {
     expect(calls).toEqual(["begin", "write a", "rollback", "release"]);
   });
 
+  it("sends no write still waiting when the code throws", async () => {
+    const calls = database(() => [{ affectedRows: 1 }]);
+    const { progressTransaction } = await load();
+    let waiting: Promise<unknown>[] = [];
+    await expect(
+      progressTransaction(async ({ write }) => {
+        waiting = ["a", "b"].map((lesson) => write("complete", ["u", lesson, "{}"]));
+        throw new Error("changed its mind");
+      }),
+    ).rejects.toThrow("changed its mind");
+    await expect(waiting[1]).rejects.toThrow("The progress transaction has ended");
+    expect(calls).toEqual(["begin", "write a", "rollback", "release"]);
+  });
+
+  it("sends no write made after the commit", async () => {
+    const calls = database(() => [{ affectedRows: 1 }]);
+    const { progressTransaction } = await load();
+    const write = await progressTransaction(async (transaction) => transaction.write);
+    await expect(write("complete", ["u", "late", "{}"])).rejects.toThrow(
+      "The progress transaction has ended",
+    );
+    expect(calls).toEqual(["begin", "commit", "release"]);
+  });
+
   it.each([1, 2])("runs again once after a deadlock (deadlocks: %s)", async (deadlocks) => {
     const calls = database((step, nth) => {
       if (step === "write a" && nth <= deadlocks) throw deadlock;
@@ -366,6 +390,13 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
 
   it("runs again when MySQL ends one of two saves that wait on each other", async () => {
     const code = await load();
+    const deadlocks = async () => {
+      const [rows] = await admin.query<RowDataPacket[]>(
+        "SELECT count FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'",
+      );
+      return Number(rows[0]?.["count"]);
+    };
+    const before = await deadlocks();
     const other = await limited.getConnection();
     try {
       // MySQL ends the lighter transaction, so the other one has more rows.
@@ -389,10 +420,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       other.destroy();
     }
     expect((await stored()).map((row) => row["resourceId"])).toEqual(["a", "b", "c"]);
-    const [ended] = await admin.query<RowDataPacket[]>(
-      "SELECT count FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'",
-    );
-    expect(Number(ended[0]?.["count"])).toBeGreaterThan(0);
+    expect(await deadlocks()).toBe(before + 1);
   });
 
   it("gives up on a save that is stuck, keeps none of it and stays usable", async () => {
