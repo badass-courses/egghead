@@ -376,12 +376,10 @@ checks for a payment already made before it opens another.
 
 A sign-in link belongs to the CourseBuilder user it was minted for, not the
 mailbox it went to. It works once within 24 hours, and the click re-reads
-that user, so an erased or suppressed user is refused. If Support changes a
-user's address while a link is outstanding, the link still signs that same
-user in, under the new address. When the change is because the old mailbox
-is not the user's, first have an engineer delete that user's outstanding
-links (`egghead_VerificationToken` rows whose identifier starts with
-`signup-link:` and whose token is the user id), then change the address.
+that user, so an erased or suppressed user is refused. An outstanding link
+therefore survives a bare change of the user's address. Change an address only
+with `pnpm member:email-change` (`docs/runbooks/member-email-change.md`),
+which also ends every session and unused link.
 
 ### Before turning it on
 
@@ -455,8 +453,9 @@ hold codes are:
   found inside the fulfilment transaction also parks here (reason
   `suppressed`). Reason `former_address` means an operator moved a member off
   this address (`egghead_MemberEmailChange`), so ask which account they meant
-  to pay for. Cancel the new subscription and refund it, or move the buyer by
-  hand with approval.
+  to pay for. If the same change stops the Rails access import, follow "On
+  import day" in `docs/runbooks/member-email-change.md`. Cancel the new
+  subscription and refund it, or move the buyer by hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Cancel the new
   subscription and refund it.
