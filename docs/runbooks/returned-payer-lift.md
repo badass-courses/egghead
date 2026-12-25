@@ -26,18 +26,21 @@ A lift gives an address its access back. If that person is deleted later, the li
 
 **Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
 
-So **compare every lifted row with Rails: once right after every apply, before an import or anything else uses the lift, and then once a day.**
+So **compare every lifted row with Rails: once right after every apply, before an import or anything else uses the lift, and then once a day.** The daily access bridge is the only import on a schedule. Don't apply a lift shortly before it runs.
 
-- **A lift that names a Rails account** (`railsReturnedUserId`) matches if either of these is true:
-  - The account is deleted now. Rails has replaced its address with one made from the account's own id.
-  - There is a deletion event for the account since `railsReturnedAt`.
-- **A lift from a sign-in** names no account. It matches if its address is in a deletion event since `liftedAt`.
+For each row, look up these Rails accounts:
 
-For a named account, don't ask only what happened after `liftedAt`. Someone can delete their account after the fresh proof and before the lift is written. That deletion is older than the lift, so the question would never find it.
+- the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
+- the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
 
-Don't look for new opt-outs either. The earlier opt-out is still active, so Rails doesn't write another one.
+**It's a match if either account is deleted, or its deletion has ever started:**
 
-Report a match the same day to whoever handles support and to whoever owns the lifts, and re-arm the address. If the deletion is older than the lift, re-arm refuses its completion event. Use a [custodian's receipt](#explicit-approved-re-arm) instead.
+- Rails has replaced its address with `user_<its own id>_…`, or
+- there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
+
+Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another.
+
+Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
 
 ## Two kinds of lift
 
@@ -205,8 +208,8 @@ The command opens a read-only connection, reads suppression state only and repor
 
 Only two authority adapters are accepted:
 
-- Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start.
-- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. When the comparison finds a deletion older than the lift, the authority event is the custodian's own recorded confirmation that the account is deleted, and `confirmedAt` is the time of that confirmation. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
+- Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start. It finds the subject by the address on the start event. Rails no longer writes one there, so newer deletions need the custodian's receipt.
+- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. For a match in the comparison, the authority event is the custodian's own recorded confirmation that this erasure was requested and still stands. `confirmedAt` is the time of that confirmation, which must be after `liftedAt`. Issue it only for the account that matched, never for the earlier deletion the person came back from. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
 
 With the reader capability, pin the authority bytes and generate the private scope plan:
 
