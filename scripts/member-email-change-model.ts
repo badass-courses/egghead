@@ -48,6 +48,8 @@ export type RefusalCode =
   | "CHANGE_NOT_RECORDED"
   | "CHANGE_ALREADY_UNDONE"
   | "CHANGED_SINCE"
+  /** With another code: the account has moved, and the change isn't finished. */
+  | "CHANGE_PENDING"
   | "TRY_AGAIN";
 
 export class EmailChangeRefused extends Error {

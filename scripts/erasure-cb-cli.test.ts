@@ -2160,9 +2160,11 @@ const receiptData = async (file: string) =>
       expectedDeleteCount: z.number(),
       blockerCounts: z.record(z.string(), z.number()),
       paidChargesAfterErasure: z.number(),
+      unfinishedEmailChanges: z.number(),
       groups: z.record(z.string(), z.number()),
       targets: z.array(
         z.object({
+          unfinishedEmailChanges: z.number(),
           subject: z.string(),
           group: z.string(),
           liveSubscriptions: z.number(),
@@ -6423,6 +6425,13 @@ for (const state of ["stripe_pending", "undo_pending"])
       const { http, read } = billing("canceled");
       assert.equal(await runCli([...f.args, "--out", f.out], f.env, { http, emit: f.emit }), 0);
       assert.ok(read.includes("/v1/subscriptions"));
+      // The row goes, so the receipt says whose other address is left in Stripe.
+      const receipt = await receiptData(f.out);
+      assert.equal(receipt.unfinishedEmailChanges, 1);
+      assert.deepEqual(
+        receipt.targets.map((target) => target.unfinishedEmailChanges),
+        [1],
+      );
       const apply = await f.applyArgs();
       assert.equal(await runCli(apply.argv, f.env, { http, emit: f.emit }), 0);
       assert.deepEqual(

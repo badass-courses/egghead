@@ -78,11 +78,14 @@ used, and that a live Stripe key only ever meets the production database.
    }
    ```
 
-2. Dry run. It writes only `plan.json`.
+2. Dry run. The script writes only `plan.json`. The rest saves what you need to
+   run this again if you lose the terminal.
 
    ```sh
+   printf 'database: %s\nbranch: %s\n' "$DATABASE" "$BRANCH" > "$PRIVATE/target.txt"
    pnpm member:email-change --request "$PRIVATE/request.json" \
-     --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH"
+     --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH" \
+     | tee "$PRIVATE/dry-run.txt"
    ```
 
 3. Read the result.
@@ -147,22 +150,35 @@ delete the **whole folder**, never one file, and cross it off the list.
   or `undone`, then deletes it. Until an undo says `undone`, keep its folder and
   the original one.
 - **A refused attempt:** delete it once it's certain that nothing was recorded. A
-  dry run never records anything. For an apply, this must return no row for the
-  `id` in its `plan.json`:
+  dry run never records anything. For an apply, look for the `id` in its
+  `plan.json`:
 
   ```sql
+  SELECT id FROM egghead_User WHERE id = 'the account id';
   SELECT id, state, createdAt FROM egghead_MemberEmailChange
   WHERE userId = 'the account id';
   ```
 
+  - **The first query must find the account,** on the database and branch in
+    `target.txt`. If it doesn't, an empty second result proves nothing.
+  - **A refused change:** delete its folder only if no row has that `id`.
+  - **A refused undo** has the original change's `id`, so there is always a row.
+    Delete the undo's folder only if that row says `done`. If it says
+    `undo_pending`, keep both folders and finish the undo. If it says `undone`,
+    it finished.
+
 - **The member is erased:** delete every folder for that member as soon as the
-  pass reports a clean readback, refused attempts and undos included. Find them in
-  the list by account id, because one member can have several cases. Then run
-  this. It must print nothing:
+  pass reports a clean readback, refused attempts and undos included. If its
+  receipt counted `unfinishedEmailChanges` for them, do
+  [that step](erasure-cb-pass.md) first. Find the folders in the list by account
+  id, because one member can have several cases. Look through it by case too: a
+  request refused for a wrong account id has the member's addresses under another
+  id. Then run this. It must print nothing:
 
   ```sh
   USER_ID="the account id"
-  grep -rlF -- "${USER_ID:?}" "${CUSTODY:?}"/member-email-change-*
+  find "${CUSTODY:?}" -path '*/member-email-change-*' -type f \
+    -exec grep -lF -- "${USER_ID:?}" {} +
   ```
 
 ## If it stops partway
@@ -182,17 +198,25 @@ keeps happening, a person has to look.
 **`CHANGED_SINCE`: run the same command once more, and only once.** Two runs at the
 same time can stop one of them with nothing wrong.
 
-- `alreadyDone` means the other run finished it. There is nothing to repair.
+- `alreadyDone` means the other run finished it, and the member still has this
+  change's address. There is nothing to repair.
 - `CHANGE_ALREADY_UNDONE` means it was undone since. Stop. The slow run may have
   put the new address back in Stripe, so a person checks each of the member's
   customers there by hand.
-- Anything else: stop. A person has to look.
+- Anything else, `CHANGED_SINCE` again included: stop. A person has to look. A
+  later change may have moved the member on, and Stripe may have the wrong address.
 
 **`CHANGE_ALREADY_UNDONE`: stop.** Somebody undid this change, probably on purpose.
 Never make it again, in this folder or a new one, unless Support asks for it as a
 new request.
 
-`ADDRESS_SUPPRESSED`: stop. See the end of the next section.
+`ADDRESS_SUPPRESSED`: stop. See the end of the next section. With
+`CHANGE_PENDING`, the account has already moved.
+
+**If the code says the command, its files or its credentials are wrong, fix that and
+run the same command again.** That's `INPUT_INVALID`, `LINKED_ACCOUNTS_UNCONFIRMED`,
+`APPROVAL_REQUIRED`, `WRONG_DATABASE` and `KEY_MISMATCH`. For `PLAN_MISMATCH`, check
+the files and `--expect-plan` against `dry-run.txt` first.
 
 For any other refusal from an apply:
 
@@ -203,14 +227,24 @@ For any other refusal from an apply:
    ```sh
    OLD_PRIVATE="$PRIVATE"
    OLD_PLAN_SHA="$PLAN_SHA"
+   OLD_LINKED="$LINKED"
+   ```
+
+   This is the old apply, for the steps below:
+
+   ```sh
+   EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED=true pnpm member:email-change \
+     --request "$OLD_PRIVATE/request.json" --plan "$OLD_PRIVATE/plan.json" \
+     --database "$DATABASE" --branch "$BRANCH" --apply \
+     --expect-plan "$OLD_PLAN_SHA" --confirm-linked-accounts "$OLD_LINKED" \
+     --receipt "$OLD_PRIVATE/receipt.json"
    ```
 
 2. Do a new dry run in a new folder.
 3. If that says `ANOTHER_CHANGE_UNFINISHED` or `ACCOUNT_EMAIL_MISMATCH`, the first
-   change was probably recorded. Run the old apply again, with the files in
-   `$OLD_PRIVATE` and `$OLD_PLAN_SHA`. It finishes the change, or says it's
-   already done. If it refuses, a person has to look. Don't start another change
-   on top of it.
+   change was probably recorded. Run the old apply again. It finishes the change,
+   or says it's already done. If it refuses, a person has to look. Don't start
+   another change on top of it.
 4. If the new dry run passes, run the old apply once more before you trust it. A
    change can have finished without printing so.
    - `done`: you are finished.
@@ -218,7 +252,11 @@ For any other refusal from an apply:
      above. The new dry run can pass because the change was undone, and applying it
      would repeat a mistake somebody has already put right.
    - `STRIPE_FAILED`, `TRY_AGAIN` or `UNEXPECTED_FAILURE`: keep to the old folder.
-   - Any other refusal: go on in the new folder.
+   - Any other refusal: run the queries in
+     ["What to keep, and when to delete it"](#what-to-keep-and-when-to-delete-it).
+     Go on in the new folder only if the account is found and no row has the `id` in
+     `$OLD_PRIVATE/plan.json`. If there is a row, in any state, stop. A person has
+     to look.
 
 ### A pending change that keeps refusing
 
@@ -242,7 +280,8 @@ Stop, and leave it to [the erasure runbook](erasure-cb-pass.md). The pass doesn'
 need the change to finish. It erases the account from either pending state and
 deletes the change's row with it. It finds the member's Stripe customers by their
 saved ids, so one that still has the other address is checked too. It never writes
-to Stripe, so that customer keeps the address it has.
+to Stripe, so that customer keeps the address it has. The erasure runbook says who
+deals with that.
 
 ## Undo
 
@@ -266,8 +305,11 @@ Dry run:
 
 ```sh
 RECEIPT="/full/path/to/the/original/folder/receipt.json"
+printf 'database: %s\nbranch: %s\nreceipt: %s\n' \
+  "$DATABASE" "$BRANCH" "$RECEIPT" > "$PRIVATE/target.txt"
 pnpm member:email-change --undo "$RECEIPT" \
-  --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH"
+  --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH" \
+  | tee "$PRIVATE/dry-run.txt"
 ```
 
 Then apply that plan, starting within 24 hours. Both values come from the undo's
@@ -323,29 +365,30 @@ Then take a fresh export and run the import again. Don't edit or delete the
 **An apply that refuses may already have saved an earlier step.** Follow "If it
 stops partway" before you treat the change as not made.
 
-| Code                                                                                                       | What to do                                                                                                                                                                                                      |
-| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again.                                                                                            |
-| `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed.                                                             |
-| `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first.                                                                                                                                                |
-| `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                                                                                           |
-| `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides.                                                                                                               |
-| `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire.                                                                                                                                                 |
-| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop. The erasure pass can finish even if this change stopped partway.                                                                                                                      |
-| `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                                                                               |
-| `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support.                                                                                                                                                                    |
-| `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look.                                                                                                        |
-| `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                                                                              |
-| `ANOTHER_CHANGE_UNFINISHED`                                                                                | An earlier change, or the one you want to undo, is waiting on Stripe. Finish it from its own folder first.                                                                                                      |
-| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | On an undo: there is nothing to undo, or it is undone already. Check that this is the right receipt. On an apply, somebody undid this change. Stop, and don't make it again.                                    |
-| `OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT`                                                                      | Rails already moved the member, and someone else has the old address now. Ending its access could hurt them. A person has to look.                                                                              |
-| `STRIPE_FAILED`                                                                                            | Our database has changed and Stripe may not have. Run the same command again soon.                                                                                                                              |
-| `TRY_AGAIN`                                                                                                | Another run, a checkout or a sign-up had the same rows. Another run may have recorded the change. Wait a minute, then run the same command again. If it keeps happening, look for another run before you retry. |
-| `UNEXPECTED_FAILURE`                                                                                       | The outcome is unknown. Keep the folder and run the same command again. If it repeats, a person has to look.                                                                                                    |
-| `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                 |
-| `PLAN_MISMATCH`                                                                                            | Something changed since the dry run. Follow "If it stops partway".                                                                                                                                              |
-| `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run. Run the same command once more, and follow "If it stops partway".                   |
-| `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                    |
+| Code                                                                                                       | What to do                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again.                                                                                                |
+| `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed.                                                                 |
+| `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first.                                                                                                                                                    |
+| `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                                                                                               |
+| `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides.                                                                                                                   |
+| `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire.                                                                                                                                                     |
+| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop. The erasure pass can finish even if this change stopped partway.                                                                                                                          |
+| `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                                                                                   |
+| `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support.                                                                                                                                                                        |
+| `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look.                                                                                                            |
+| `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                                                                                  |
+| `ANOTHER_CHANGE_UNFINISHED`                                                                                | An earlier change, or the one you want to undo, is waiting on Stripe. Finish it from its own folder first.                                                                                                          |
+| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | On an undo: there is nothing to undo, or it is undone already. Check that this is the right receipt. On an apply, somebody undid this change. Stop, and don't make it again.                                        |
+| `OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT`                                                                      | Rails already moved the member, and someone else has the old address now. Ending its access could hurt them. A person has to look.                                                                                  |
+| `STRIPE_FAILED`                                                                                            | Our database has changed and Stripe may not have. Run the same command again soon.                                                                                                                                  |
+| `TRY_AGAIN`                                                                                                | Another run, a checkout or a sign-up had the same rows. Another run may have recorded the change. Wait a minute, then run the same command again. If it keeps happening, look for another run before you retry.     |
+| `UNEXPECTED_FAILURE`                                                                                       | The outcome is unknown. Keep the folder and run the same command again. If it repeats, a person has to look.                                                                                                        |
+| `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                     |
+| `PLAN_MISMATCH`                                                                                            | The plan file or `--expect-plan` is wrong, or something changed since the dry run. Follow "If it stops partway".                                                                                                    |
+| `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run, or since it finished. Run the same command once more, and follow "If it stops partway". |
+| `CHANGE_PENDING`                                                                                           | It comes with another code. The account has already moved, and the change isn't finished. The other code says what to do.                                                                                           |
+| `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                        |
 
 ## Before the first real member
 

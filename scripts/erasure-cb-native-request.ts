@@ -44,9 +44,10 @@ const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const nativeRequestSchema = z.strictObject({
   /** The address's suppression HMAC, never the address. */
   hmac: hmacSchema,
-  /** When the person's own message arrived, converted to UTC and never
-   * estimated: a local time written as UTC can put it before a move it came
-   * after. Date-only means midnight UTC; at most milliseconds. */
+  /** When the person's own message arrived, copied from its received header and
+   * converted to UTC. Never estimated, and never when it was filed. A date alone
+   * means midnight UTC, so it must be the UTC date. Too late a time can erase
+   * the address's new owner. At most milliseconds. */
   requestedAt: z.union([
     z.iso.date(),
     z.iso.datetime().refine((value) => !/\.\d{4,}Z$/.test(value)),
@@ -390,10 +391,8 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
  *
- * This proves only what operators recorded. An account could reach the address
- * after the request by a change nobody recorded, then be moved off it here, and
- * pass. So Support also confirms, some other way, that the account is the
- * person's who asked.
+ * This doesn't replace Support's check. They also confirm, some other way, that
+ * the account is the person's who asked.
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,

@@ -1292,7 +1292,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
   await mapInOrder(["newEmail", "oldEmail"] as const, async (address) => {
     const { who, run } = await stopped();
     await suppress(who[address]);
-    await refuses(run.apply(), "ADDRESS_SUPPRESSED");
+    await refuses(run.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
     assert.equal((await account(who)).state, "stripe_pending", address);
   });
   const { who, run } = await stopped();
@@ -1309,7 +1309,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
   await refuses(lost.apply(), "STRIPE_FAILED");
   fake.state.failure = null;
   await suppress(written.newEmail);
-  await refuses(lost.apply(), "ADDRESS_SUPPRESSED");
+  await refuses(lost.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
   assert.equal((await account(written)).state, "stripe_pending");
 
   // An undo that stopped partway.
@@ -1322,7 +1322,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
   await refuses(undo.apply(), "STRIPE_FAILED");
   fake.state.failure = null;
   await suppress(back.oldEmail);
-  await refuses(undo.apply(), "ADDRESS_SUPPRESSED");
+  await refuses(undo.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
   assert.equal(fake.customers.get(id)?.email, back.newEmail);
   assert.equal((await account(back)).state, "undo_pending");
 });
@@ -1340,9 +1340,58 @@ void test("an erasure that begins between two Stripe writes stops the second", a
       return written;
     },
   });
-  await refuses(run.apply(), "ADDRESS_SUPPRESSED");
+  await refuses(run.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
   assert.deepEqual(fake.state.updates, ids.slice(0, 1));
   assert.equal((await account(who)).state, "stripe_pending");
+});
+
+void test("an erasure that begins during the last Stripe write is never called done", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const id = await pays(fake, who);
+  const run = await change(fake, who);
+  const update = fake.stripe.customers.update.bind(fake.stripe.customers);
+  Object.assign(fake.stripe.customers, {
+    update: async (customer: string, input: { email: string }) => {
+      await suppress(who.newEmail);
+      return update(customer, input);
+    },
+  });
+  await refuses(run.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
+  assert.deepEqual(fake.state.updates, [id]);
+  assert.equal((await account(who)).state, "stripe_pending");
+});
+
+void test("a finished change isn't called done once a later one moved the member on", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const id = await pays(fake, who);
+  const first = await change(fake, who);
+  await first.apply();
+  assert.equal((await first.apply())["alreadyDone"], true);
+  const third = `third-${who.userId}@example.invalid`;
+  const onward = await change(fake, who, {
+    request: await requestFile(who, { oldEmail: who.newEmail, newEmail: third }),
+  });
+  await onward.apply();
+  // A slow write from the first change lands last.
+  const customer = fake.customers.get(id);
+  assert.ok(customer);
+  customer.email = who.newEmail;
+  await refuses(first.apply(), "CHANGED_SINCE");
+  assert.equal((await onward.apply())["alreadyDone"], true);
+  // The same for a finished undo, once the change is made again.
+  customer.email = third;
+  const undo = await change(fake, who, { undo: onward.receipt });
+  await undo.apply();
+  assert.equal((await undo.apply())["alreadyDone"], true);
+  assert.equal((await first.apply())["alreadyDone"], true);
+  await (
+    await change(fake, who, {
+      request: await requestFile(who, { oldEmail: who.newEmail, newEmail: third }),
+    })
+  ).apply();
+  await refuses(undo.apply(), "CHANGED_SINCE");
 });
 
 void test("a dry run lets go of the database before it asks Stripe anything", async () => {

@@ -208,7 +208,8 @@ async function moveCustomers(
         return refuseChange("STRIPE_CUSTOMER_UNCLEAR");
       if (judged.fact.at === "to") return false;
       if ((await readRecord(db, plan.id, move)) !== pending) return refuseChange("CHANGED_SINCE");
-      if (await readSuppressed(db, move)) return refuseChange("ADDRESS_SUPPRESSED");
+      if (await readSuppressed(db, move))
+        return refuseChange("ADDRESS_SUPPRESSED", "CHANGE_PENDING");
       await stripe.customers.update(id, { email: move.to });
       const after = await stripe.customers.retrieve(id);
       if (after.deleted || customerAt(after.email, move) !== "to") refuseChange("STRIPE_FAILED");
@@ -252,7 +253,12 @@ export async function applyChange(
     : (["stripe_pending", "done"] as const);
   const state = await readRecord(db, plan.id, move);
   const summary = { undo, id: plan.id };
-  if (state === settled) return { ...summary, state, alreadyDone: true };
+  if (state === settled) {
+    // Finished, but a later change can have moved the member on. Then a slow
+    // write from this one may have reached Stripe last, so don't call it done.
+    if ((await readDatabase(db, plan.id, move)).user?.email !== "to") refuseChange("CHANGED_SINCE");
+    return { ...summary, state, alreadyDone: true };
+  }
   if (!undo && (state === "undo_pending" || state === "undone"))
     refuseChange("CHANGE_ALREADY_UNDONE");
   let ended = { links: 0, sessions: 0 };
@@ -273,7 +279,7 @@ export async function applyChange(
   const standing = await readDatabase(db, plan.id, move);
   if (standing.user?.email !== "to" || standing.record !== pending) refuseChange("CHANGED_SINCE");
   // An erasure that has begun: the pass deletes the account, so write no more.
-  if (standing.suppressed) refuseChange("ADDRESS_SUPPRESSED");
+  if (standing.suppressed) refuseChange("ADDRESS_SUPPRESSED", "CHANGE_PENDING");
   let changed: boolean[];
   try {
     changed = await moveCustomers(deps, plan, move, pending);
@@ -282,6 +288,8 @@ export async function applyChange(
     // The account has moved and the record says Stripe is pending.
     return refuseChange("STRIPE_FAILED");
   }
+  // The last write can have crossed an erasure that began meanwhile.
+  if (await readSuppressed(db, move)) refuseChange("ADDRESS_SUPPRESSED", "CHANGE_PENDING");
   // A link clicked while the change was being saved can have opened a session.
   const swept = await endOldAccess(db, move);
   await db.query("UPDATE egghead_MemberEmailChange SET state = ? WHERE id = ? AND state = ?", [

@@ -926,6 +926,18 @@ void test("a change made twice and undone twice needs both moves back on record"
   await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'twice'");
 });
 
+void test("two different changes, each undone, each count their own move back", async () => {
+  const [home, typo, other] = [mail("home"), mail("typo"), mail("other")];
+  const check = () => checkOwner(home, { at: "2026-10-09", owner: "pair" });
+  await plantEmailChange("pair", home, typo, "undone", october(2));
+  await plantEmailChange("pair", typo, home, "moved_back", october(3));
+  await plantEmailChange("pair", home, other, "undone", october(4));
+  await assert.rejects(check(), FORMER);
+  await plantEmailChange("pair", other, home, "moved_back", october(5));
+  await check();
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'pair'");
+});
+
 void test("an undo counts from when it happened, for both addresses", async () => {
   const [home, typo] = ["home@example.invalid", "typo@example.invalid"];
   // `back` was moved off home on the 2nd and back onto it on the 6th.
