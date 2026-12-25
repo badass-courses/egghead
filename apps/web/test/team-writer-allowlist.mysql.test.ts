@@ -30,6 +30,7 @@ import { getOwnedTeamSubscription } from "../src/subscriptions/team";
 import { paymentKeys } from "../src/subscriptions/team-attempt";
 import {
   advancePaymentAttempt,
+  holdPaidTeamOrder,
   pinTeamExpiry,
   reservePaymentAttempt,
 } from "../src/subscriptions/team-attempt-store";
@@ -213,7 +214,7 @@ describe("Constrained membership writer allowlist proof for production team writ
       currency: quote.currency,
     };
 
-    // 2. Advance: pay_open -> paid_pending -> pay_parked -> manual review resume_fulfillment
+    // 2. Advance: pay_open -> held (paid_pending) -> pay_parked -> manual review resume_fulfillment
     expect(
       await advancePaymentAttempt(
         db,
@@ -225,17 +226,9 @@ describe("Constrained membership writer allowlist proof for production team writ
         now,
       ),
     ).toBe("pay_open");
-    expect(
-      await advancePaymentAttempt(
-        db,
-        attempt,
-        {
-          kind: "readback",
-          session: { ...baseObservation, status: "complete", paymentStatus: "paid" },
-        },
-        now,
-      ),
-    ).toBe("paid_pending");
+    expect(await holdPaidTeamOrder(db, { identityHmac, sessionId: order.session.id, now })).toBe(
+      "held",
+    );
     expect(
       await advancePaymentAttempt(
         db,
@@ -616,16 +609,12 @@ describe("Constrained membership writer allowlist proof for production team writ
       ),
     ).toBe("pay_open");
     expect(
-      await advancePaymentAttempt(
-        db,
-        guestAttempt,
-        {
-          kind: "readback",
-          session: { ...guestObservation, status: "complete", paymentStatus: "paid" },
-        },
+      await holdPaidTeamOrder(db, {
+        identityHmac: guestHmac,
+        sessionId: guestOrder.session.id,
         now,
-      ),
-    ).toBe("paid_pending");
+      }),
+    ).toBe("held");
     expect(
       await advancePaymentAttempt(
         db,
@@ -879,24 +868,13 @@ describe("Constrained membership writer allowlist proof for production team writ
         now,
       ),
     ).toBe("pay_open");
-    expect(
-      await advancePaymentAttempt(
-        db,
-        attempt,
-        {
-          kind: "readback",
-          session: { ...observation, status: "complete", paymentStatus: "paid" },
-        },
-        now,
-      ),
-    ).toBe("paid_pending");
 
     const [beforeIncident] = await queryRows(
       "SELECT state, sessionId, attempt, attemptOrder FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
       [identityHmac],
     );
     expect(beforeIncident).toEqual({
-      state: "paid_pending",
+      state: "pay_open",
       sessionId: order.session.id,
       attempt: attempt.attempt,
       attemptOrder: attempt.pin.raw,

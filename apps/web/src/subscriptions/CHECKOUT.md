@@ -550,9 +550,10 @@ expired session, which nothing parks, a delivery that never ran or failed, a row
 that arrived late, or a renewal on an old hold. Each names the subscription,
 about 4 to 10 minutes after its event.
 
-**First, is it held?** Only a park marks the intent `parked`, so an unverified
-buyer, a mismatched offer or an identity collision is held while the intent
-still looks open.
+**First, is it held?** A held team order's intent says `paid_pending`. For an
+individual, only a park marks the intent `parked`, so an unverified buyer, a
+mismatched offer or an identity collision is held while the intent still looks
+open.
 
 - **A `receipt=held-checkout` line or a `held` receipt settles it:** it's held.
   The `held` receipt's reason is the hold code.
@@ -898,6 +899,36 @@ Opening, open, paid-pending and parked attempts keep their lock. Erasure
 still removes identity rows and clears personal organization fields.
 The retention schedule below describes legacy guest intents.
 
+### A held team payment
+
+When the checkout function holds a paid team order, for any hold code, it raises
+the same alert and receipts as any other hold. Then a last step marks the order
+`paid_pending`:
+
+- **It reads the session from Stripe again** and needs it `complete` and `paid`.
+  A `complete` session that nobody has paid for never counts.
+- **The buyer's record must name that session.** Only an order still in `pay_open`
+  changes. One that a delivery has already finished stays finished.
+- **From then on the buyer can't pay again.** A sign-up tells them their payment
+  arrived, with no link, and a signed-in buyer's organization keeps its
+  reservation.
+- **A later delivery still finishes it.** Fix the cause, then rerun the run, or
+  resend `checkout.session.completed` more than 24 hours after its first delivery.
+  Inngest ignores an earlier resend. Nothing needs changing by hand.
+
+`alert=team-hold-unrecorded` means that last step didn't happen, and the order
+still says `pay_open`. The hold and its own alert stand. `reference` matches the
+one on the `paid-checkout-without-access` line:
+
+| `reason`    | What it means                                             | What to do                                                                 |
+| ----------- | --------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `failed`    | Stripe or the database didn't answer                      | Rerun or resend, as above. The next hold records it, or the order finishes |
+| `unpaid`    | Stripe no longer shows the session as complete and paid   | Read the session in Stripe before anything else                            |
+| `unmatched` | The buyer's record names another session, or there's none | Find which session was paid, and tell Piston                               |
+
+After a refund, tell Piston before you tell the buyer they can buy again: the
+order stays `paid_pending` until it's closed.
+
 ### Paid team delivery and production team writes
 
 Production team mutations, seat assignments/removals, seat-reduction prep,
@@ -961,14 +992,14 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
   (`checkout-holds` / Stripe readback). Once confirmed, the billing operator
   (**Lockjaw**) restores `EGGHEAD_TEAM_WRITES_ENABLED=1` on `egghead-web`
   production and runs the matching recovery path:
-  - **Unparked in-flight paid order (`pay_open` or `paid_pending`, failed on
-    `"Team changes are closed"`):** Lockjaw replays the failed Inngest
+  - **Paid order in `pay_open` or `paid_pending`, failed on
+    `"Team changes are closed"`:** Lockjaw replays the failed Inngest
     `egghead-web-stripe-subscription-checkout-session-completed`
     (`checkout.session.completed`) run. `fulfillTeamCheckout()` completes under
     the preserved buyer lock, reconciles the subscription, grants the owner
     seat, and sends the announcement/welcome idempotently.
-  - **Parked paid order (`pay_parked`) or lost create (`pay_opening` past 23
-    hours):** Lockjaw executes the audited manual resolution via
+  - **Parked paid order (`pay_parked`, which a held delivery never sets) or lost
+    create (`pay_opening` past 23 hours):** Lockjaw executes the audited manual resolution via
     `advancePaymentAttempt(db, attempt, { kind: "review", proof }, now)`
     (`apps/web/src/subscriptions/team-attempt-store.ts`, validated by
     `reviewedPaymentState()` in `apps/web/src/subscriptions/team-attempt.ts`),

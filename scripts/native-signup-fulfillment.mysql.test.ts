@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { z } from "zod";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 
@@ -1468,7 +1468,7 @@ void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before 
 const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
 
 function racingStart(
-  buyer: Guest,
+  buyer: Pick<Guest, "email">,
   between: () => Promise<void>,
   readers: SignupRouteReaders = liveRouteDeps().routeReaders,
   team?: { interval: "annual"; quantity: number },
@@ -1614,11 +1614,11 @@ void test("a buyer whose paid signup was parked for Rails is told it arrived, ne
   assert.equal(await start(), "rails_checkout");
   await rejectsWith(fulfil(buyer, live), "signup-park-rails");
   assert.equal(await start(), "payment_received");
-  // A team order paid but not delivered, or parked, is held too. A finished or
-  // unpaid one isn't.
+  // A parked team order is held too, though nothing in production parks one
+  // yet. A finished or unpaid one isn't.
   const states = [
-    ["paid_pending", "payment_received"],
     ["pay_parked", "payment_received"],
+    ["pay_open", "rails_checkout"],
     ["pay_expired", "rails_checkout"],
     ["session_open", "rails_checkout"],
   ] as const;
@@ -1652,14 +1652,6 @@ void test("a held payment wins over a former address, for an individual and a te
   await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
   assert.equal((await state(buyer))?.["state"], "parked");
   assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
-  // A paid team order is held in its own states.
-  await mapInOrder(["paid_pending", "pay_parked"], async (held) => {
-    await pool.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
-      held,
-      buyer.identityHmac,
-    ]);
-    assert.deepEqual(await starts(), ["payment_received", "payment_received"], held);
-  });
 });
 
 void test("legacy guest delivery cannot grant or park a versioned payment", async () => {
@@ -1676,6 +1668,7 @@ void test("legacy guest delivery cannot grant or park a versioned payment", asyn
 const { paidTeam, testQuote } = await import("./team-checkout-fixture");
 const { fulfillTeamCheckout } = await import("../apps/web/src/subscriptions/team-checkout-store");
 const { teamCheckoutReady } = await import("../apps/web/src/subscriptions/team-checkout-readback");
+const { recordHeldTeamOrder } = await import("../apps/web/src/subscriptions/team-hold");
 const { ensurePersonalOrganization } =
   await import("../apps/web/src/subscriptions/personal-organization");
 const { reservePaymentAttempt, advancePaymentAttempt } =
@@ -1742,8 +1735,8 @@ async function teamFixture(
     attemptId: attempt.pin.id,
     orderKey: attempt.pin.orderKey,
     sessionId: order.session.id,
-    status: "complete" as const,
-    paymentStatus: "paid" as const,
+    status: "open" as const,
+    paymentStatus: "unpaid" as const,
     quantity,
     totalCents: quote.totalCents,
     pinnedPrice: quote.pinnedPrice,
@@ -1752,7 +1745,7 @@ async function teamFixture(
   };
   assert.equal(
     await advancePaymentAttempt(writer, attempt, { kind: "readback", session }, now),
-    "paid_pending",
+    "pay_open",
   );
   const fulfill = () => fulfillTeamCheckout(order.signed, order.snapshot, order.expanded, deps());
   return {
@@ -1979,7 +1972,7 @@ void test("a failure on the last team write rolls back identity, organization, m
   }
   assert.deepEqual(await usersFor(order.email), []);
   assert.deepEqual(await counts(), before);
-  assert.equal((await state(order))?.["state"], "paid_pending");
+  assert.equal((await state(order))?.["state"], "pay_open");
   await order.fulfill();
 });
 
@@ -2097,8 +2090,64 @@ void test("a second organization with an imported owner role blocks activation e
     ],
   );
   await rejectsWith(order.fulfill(), "checkout-billing-overlap");
-  assert.equal((await state(order))?.["state"], "paid_pending");
+  assert.equal((await state(order))?.["state"], "pay_open");
 });
+
+for (const signedIn of [true, false])
+  void test(`a ${signedIn ? "signed-in" : "guest"} team payment held at delivery is told it arrived, on either form`, async () => {
+    const order = await teamFixture(signedIn);
+    const railsUserId = parseRailsUserId(railsId());
+    assert.ok(railsUserId);
+    // Every address here now belongs to the existing site.
+    const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+    const readers = { ...live.routeReaders, cbUserExists: async () => false };
+    const starts = async () => [
+      (await racingStart(order, async () => {}, readers).plan)?.kind,
+      (await racingStart(order, async () => {}, readers, { interval: "annual", quantity: 5 }).plan)
+        ?.kind,
+    ];
+    assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+    const errors = mock.method(console, "error", () => {});
+    try {
+      const result = await handleCheckoutSessionCompleted(
+        { ...order.event, data: { object: order.signed } },
+        async (_name, work) => work(),
+        {
+          writesAllowed: () => true,
+          routeEvent: async () => ({
+            stamp: {
+              eventId: order.event.id,
+              owner: "cb",
+              basis: "customer_timeline",
+              markerGeneration: 1,
+              decidedAt: 1,
+            },
+            eventCreated: order.event.created,
+            stripeCustomerId: order.customer.id,
+          }),
+          loadSnapshot: async () => order.snapshot,
+          createRows: (session, observed) =>
+            fulfillTeamCheckout(session, observed, order.expanded, {
+              ...live,
+              routeReaders: readers,
+            }),
+          recordTeamHold: (sessionId) =>
+            recordHeldTeamOrder(sessionId, {
+              db: writer,
+              readSession: async () => order.expanded,
+              now: () => new Date(),
+            }),
+          announce: async () => assert.fail("a held order is never announced"),
+          reconcile: async () => assert.fail("a held order has no plan to reconcile"),
+        },
+      );
+      assert.equal(result.status, "skipped");
+    } finally {
+      errors.mock.restore();
+    }
+    assert.equal((await state(order))?.["state"], "paid_pending");
+    assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+  });
 
 // Run the real catalog, token, pin, session readback and reconciliation against
 // MySQL. The Stripe adapter below has only local synthetic responses.

@@ -77,6 +77,7 @@ import {
 } from "../src/subscriptions/individual-settle";
 import {
   advancePaymentAttempt,
+  holdPaidTeamOrder,
   personalOrgId,
   pinTeamExpiry,
   releaseUnpinnedAttempt,
@@ -88,6 +89,8 @@ import {
   TEAM_ATTEMPT_RELEASED,
 } from "../src/subscriptions/team-checkout";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
+import { recordHeldTeamOrder } from "../src/subscriptions/team-hold";
+import { hasCheckoutReceipt } from "../src/subscriptions/checkout-receipts";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
@@ -353,6 +356,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         return Response.json({
           data: [
             ...(tried ? [triedPlan()] : []),
+            ...(status === "complete" ? [subscription] : []),
             ...elsewhere,
             ...(old?.plan ? [{ ...subscription, id: old.id + "Plan", status: old.plan }] : []),
           ],
@@ -606,15 +610,22 @@ async function start(
     ],
   };
   fixture.product.mockResolvedValue(catalogue);
+  let afterBuilder: (() => Promise<unknown>) | null = null;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     expect(url).toBe("https://builder.egghead.io" + MEMBER_PATH);
-    return handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
+    const reply = await askBuilder(url, init);
+    const next = afterBuilder;
+    afterBuilder = null;
+    await next?.();
+    return reply;
+  });
+  const askBuilder = (url: string, init: RequestInit) =>
+    handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
       ...env,
       VERCEL_ENV: "production",
       VERCEL_PROJECT_ID: "prj_OtARiXifs2peRMefbLqjN0PxguRg",
       STRIPE_SECRET_TOKEN: "sk_live_synthetic",
     });
-  });
   if (actor && customer === "new") {
     const services = getMembershipServices();
     assert.ok(services);
@@ -863,6 +874,17 @@ async function start(
     );
     return z.array(z.object({ marker: z.unknown() })).parse(rows)[0]?.marker ?? null;
   }
+  /** Runs once, after the builder answers and before web reads the session. */
+  function onceBuilderAnswers(work: () => Promise<unknown>) {
+    afterBuilder = work;
+  }
+  /** Everyone holding a seat on this order's plan. */
+  async function seatHolders() {
+    const [rows] = await pool.query("SELECT userId FROM egghead_Entitlement WHERE sourceId = ?", [
+      checkoutSubscriptionId(order.subscription.id),
+    ]);
+    return z.array(z.object({ userId: z.string() })).parse(rows);
+  }
   const creates = () => calls.filter((call) => call === "POST /v1/checkout/sessions").length;
   const closes = () => calls.filter((call) => call.endsWith("/expire")).length;
   return {
@@ -877,6 +899,8 @@ async function start(
     breakBuilderCatalogue,
     ageAttempt,
     intentRow,
+    onceBuilderAnswers,
+    seatHolders,
     marker,
     identityHmac,
     email,
@@ -944,19 +968,12 @@ async function deliver({ order, stripe, pay }: Checkout, unpaid: boolean) {
 }
 
 async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" | "failed") {
-  const { order, db, paymentsAdapter, actor, opened, attempt } = checkout;
+  const { order, db, actor, opened, attempt, identityHmac } = checkout;
   if (state === "parked") {
+    // Nothing in production parks a team order yet, so the state is made here.
     expect(
-      await advancePaymentAttempt(
-        db,
-        attempt,
-        {
-          kind: "readback",
-          session: { ...opened.observation, status: "complete", paymentStatus: "paid" },
-        },
-        new Date(),
-      ),
-    ).toBe("paid_pending");
+      await holdPaidTeamOrder(db, { identityHmac, sessionId: opened.id, now: new Date() }),
+    ).toBe("held");
     expect(
       await advancePaymentAttempt(
         db,
@@ -967,6 +984,68 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
     ).toBe("pay_parked");
   }
   const event = await deliver(checkout, state === "unpaid");
+  const { run, owners, welcomes } = worker(checkout, event, state === "failed");
+  const result = await run();
+  if (state !== "paid") {
+    expect(result).toMatchObject({
+      status: "skipped",
+      reason: state === "unpaid" ? "unpaid-or-other-mode" : "checkout-buyer-unverified",
+    });
+    expect(owners).toEqual([]);
+    expect(welcomes).toEqual([]);
+    return;
+  }
+  expect(result.status).toBe("active");
+  await run();
+  expect(owners).toHaveLength(1);
+  const [owner] = owners;
+  assert.ok(owner);
+  if (actor) expect(owner).toBe(actor.userId);
+  expect(welcomes.map((mail) => mail.userId)).toEqual(actor ? [] : [owner]);
+  const [mail] = welcomes;
+  if (mail) {
+    expect(mail.recipientMatches).toBe(true);
+    const link = new URL(/https:\S+/.exec(mail.text)?.[0] ?? "");
+    expect(link.origin).toBe(MEMBERSHIP_ORIGIN);
+    expect(link.pathname).toBe("/signin/link");
+    expect(link.searchParams.get("next")).toBe("/team");
+    const secret = link.searchParams.get("t");
+    assert.ok(secret);
+    const consume = () => ConsumedSignupLink.consume(secret, new Date());
+    const first = await consume();
+    expect(first?.userId).toBe(owner);
+    expect(await consume()).toBeNull();
+  }
+  const roster = await getOwnedTeamSubscription(owner);
+  expect(roster).toMatchObject({
+    ownerId: owner,
+    ownerHasSeat: true,
+    usedSeats: 1,
+    availableSeats: order.quote.quantity - 1,
+    totalSeats: order.quote.quantity,
+  });
+  expect(roster?.members[0]?.email === order.customer.email).toBe(true);
+  assert.ok(roster);
+  expect(await teamCheckoutReady(owner, roster.id, order.subscription.id)).toBe(true);
+  expect((await getBillingSubscriptionForUser(owner))?.id).toBe(roster.id);
+  expect((await getMembershipBillingSummary(owner))?.invoicePdfUrl).toBe(
+    "https://invoice.example.invalid/" + order.invoice.id,
+  );
+  const invoiceReads = () =>
+    checkout.calls.filter((call) => call.startsWith("GET /v1/invoices/")).length;
+  const before = invoiceReads();
+  const unrelated = randomUUID();
+  expect(await getMembershipBillingSummary(unrelated)).toBeNull();
+  expect(invoiceReads()).toBe(before);
+  expect(await getBillingSubscriptionForUser(unrelated)).toBeNull();
+  expect(await getOwnedTeamSubscription(unrelated)).toBeNull();
+  expect(await hasCheckoutSeat(unrelated, roster.id, order.subscription.id)).toBe(false);
+  expect(await teamCheckoutReady(unrelated, roster.id, order.subscription.id)).toBe(false);
+}
+/** The checkout worker for one delivery, with current account lookups. Every
+ * run of one worker shares its announcements and welcomes. */
+function worker(checkout: Checkout, event: unknown, voidInvoice = false) {
+  const { order, db, paymentsAdapter, actor } = checkout;
   const store = createSubscriptionStore(db, Date.now, async () => true);
   const owners: string[] = [];
   const welcomes: { userId: string; text: string; recipientMatches: boolean }[] = [];
@@ -1004,7 +1083,7 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
         return fulfillTeamCheckout(
           session,
           snapshot,
-          { ...expanded, invoice: state === "failed" ? { ...invoice, status: "void" } : invoice },
+          { ...expanded, invoice: voidInvoice ? { ...invoice, status: "void" } : invoice },
           {
             db,
             live: true,
@@ -1067,62 +1146,7 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
         }),
       ),
     });
-  const result = await run();
-  if (state !== "paid") {
-    expect(result).toMatchObject({
-      status: "skipped",
-      reason: state === "unpaid" ? "unpaid-or-other-mode" : "checkout-buyer-unverified",
-    });
-    expect(owners).toEqual([]);
-    expect(welcomes).toEqual([]);
-    return;
-  }
-  expect(result.status).toBe("active");
-  await run();
-  expect(owners).toHaveLength(1);
-  const [owner] = owners;
-  assert.ok(owner);
-  if (actor) expect(owner).toBe(actor.userId);
-  expect(welcomes.map((mail) => mail.userId)).toEqual(actor ? [] : [owner]);
-  const [mail] = welcomes;
-  if (mail) {
-    expect(mail.recipientMatches).toBe(true);
-    const link = new URL(/https:\S+/.exec(mail.text)?.[0] ?? "");
-    expect(link.origin).toBe(MEMBERSHIP_ORIGIN);
-    expect(link.pathname).toBe("/signin/link");
-    expect(link.searchParams.get("next")).toBe("/team");
-    const secret = link.searchParams.get("t");
-    assert.ok(secret);
-    const consume = () => ConsumedSignupLink.consume(secret, new Date());
-    const first = await consume();
-    expect(first?.userId).toBe(owner);
-    expect(await consume()).toBeNull();
-  }
-  const roster = await getOwnedTeamSubscription(owner);
-  expect(roster).toMatchObject({
-    ownerId: owner,
-    ownerHasSeat: true,
-    usedSeats: 1,
-    availableSeats: order.quote.quantity - 1,
-    totalSeats: order.quote.quantity,
-  });
-  expect(roster?.members[0]?.email === order.customer.email).toBe(true);
-  assert.ok(roster);
-  expect(await teamCheckoutReady(owner, roster.id, order.subscription.id)).toBe(true);
-  expect((await getBillingSubscriptionForUser(owner))?.id).toBe(roster.id);
-  expect((await getMembershipBillingSummary(owner))?.invoicePdfUrl).toBe(
-    "https://invoice.example.invalid/" + order.invoice.id,
-  );
-  const invoiceReads = () =>
-    checkout.calls.filter((call) => call.startsWith("GET /v1/invoices/")).length;
-  const before = invoiceReads();
-  const unrelated = randomUUID();
-  expect(await getMembershipBillingSummary(unrelated)).toBeNull();
-  expect(invoiceReads()).toBe(before);
-  expect(await getBillingSubscriptionForUser(unrelated)).toBeNull();
-  expect(await getOwnedTeamSubscription(unrelated)).toBeNull();
-  expect(await hasCheckoutSeat(unrelated, roster.id, order.subscription.id)).toBe(false);
-  expect(await teamCheckoutReady(unrelated, roster.id, order.subscription.id)).toBe(false);
+  return { run, owners, welcomes };
 }
 
 for (const interval of ["monthly", "quarterly", "annual"] as const) {
@@ -1852,6 +1876,228 @@ for (const customer of ["saved", "new"] as const) {
 for (const state of ["unpaid", "parked", "failed"] as const) {
   it("sends no guest welcome for " + state + " checkout", async () => {
     await fulfill(await start("annual", 5, true), state);
+  });
+}
+
+/** Stripe sends the order's event again: a second signed delivery. */
+async function redeliver(checkout: Checkout) {
+  fixture.send.mockClear();
+  return deliver(checkout, false);
+}
+/** The production worker, wired as Inngest runs it. This database has no
+ * account lookup table, so it can't place a guest and holds the order. */
+async function runProduction(event: unknown) {
+  const names: string[] = [];
+  const steps: Parameters<typeof runCheckoutCreation>[1] = {
+    run: async (name, work, ...args) => {
+      names.push(typeof name === "string" ? name : name.id);
+      return JSON.parse(JSON.stringify(await work(...args)));
+    },
+    sendEvent: async () => {
+      throw new Error("Unexpected announcement");
+    },
+    waitForEvent: async () => {
+      throw new Error("Unexpected wait");
+    },
+  };
+  return { result: await runCheckoutCreation(event, steps, randomUUID()), names };
+}
+async function verifyEmail(userId: string, verified: boolean) {
+  await getEggheadMysqlPool().query(
+    "UPDATE egghead_User SET emailVerified = IF(?, UTC_TIMESTAMP(3), NULL) WHERE id = ?",
+    [verified, userId],
+  );
+}
+const alertLines = (errors: { mock: { calls: unknown[][] } }, code: string) =>
+  errors.mock.calls.filter(([line]) => String(line).includes(`alert=${code} `)).map(String);
+
+for (const guest of [true, false]) {
+  const buyer = guest ? "guest" : "signed-in buyer";
+  /** A real signed delivery, held by the production worker. */
+  const heldOrder = async () => {
+    const checkout = await start("annual", 5, guest);
+    // A signed-in order is held while its owner's address isn't verified.
+    if (!guest) await verifyEmail(checkout.userId, false);
+    const event = await deliver(checkout, false);
+    const { result, names } = await runProduction(event);
+    expect(result).toEqual({
+      status: "skipped",
+      reason: guest ? "signup-park-rails" : "checkout-buyer-unverified",
+    });
+    if (!guest) await verifyEmail(checkout.userId, true);
+    return { checkout, event, names };
+  };
+
+  it(`a held team payment from a ${buyer} is recorded after its alert, and a second delivery finishes it once`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { checkout, names } = await heldOrder();
+    const { order, opened, attempt, email, identityHmac } = checkout;
+    expect(names.indexOf("record held team order")).toBe(
+      names.indexOf("record checkout access hold") + 1,
+    );
+    expect(alertLines(errors, "paid-checkout-without-access")).toHaveLength(1);
+    expect(alertLines(errors, "team-hold-unrecorded")).toEqual([]);
+    expect(await hasCheckoutReceipt("held", order.subscription.id)).toBe(true);
+    expect(await checkout.intentRow()).toMatchObject({
+      state: "paid_pending",
+      sessionId: opened.id,
+      email: null,
+    });
+    expect(await checkout.seatHolders()).toEqual([]);
+    // Nobody is sent to pay again: no new link, no second session.
+    expect(
+      await issueSignupCheckoutLink(checkout.db, {
+        identityHmac,
+        emailNormalized: email,
+        now: new Date(),
+      }),
+    ).toEqual({ kind: "parked" });
+    if (!guest) {
+      expect(await checkout.marker()).toEqual(paymentMirror(attempt.pin.id));
+      expect(await checkout.click()).toBe(support);
+      expect(await checkout.click(9)).toBe(support);
+      expect(await checkout.marker()).toEqual(paymentMirror(attempt.pin.id));
+    }
+    expect(checkout.creates()).toBe(1);
+    expect(await checkout.intentRow()).toMatchObject({ state: "paid_pending" });
+    // The cause is fixed, and Stripe sends the event again.
+    errors.mockRestore();
+    fixture.send.mockClear();
+    await fulfill(checkout, "paid");
+    expect(await checkout.intentRow()).toMatchObject({
+      state: "pay_fulfilled",
+      sessionId: opened.id,
+    });
+    expect(await checkout.seatHolders()).toHaveLength(1);
+    if (!guest) expect(await checkout.marker()).toBeNull();
+  });
+
+  it(`two deliveries at once finish a ${buyer}'s held order with one seat and one announcement`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { checkout } = await heldOrder();
+    errors.mockRestore();
+    const event = await redeliver(checkout);
+    const { run, owners } = worker(checkout, event);
+    await Promise.allSettled([run(), run()]);
+    // Inngest retries whichever lost the announcement claim.
+    await run();
+    expect(owners).toHaveLength(1);
+    expect(await checkout.seatHolders()).toHaveLength(1);
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
+  });
+
+  it(`a ${buyer}'s order held by one delivery and finished by another ends finished`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const checkout = await start("annual", 5, guest);
+    const event = await deliver(checkout, false);
+    const { run, owners } = worker(checkout, event);
+    const record = () =>
+      recordHeldTeamOrder(checkout.opened.id, {
+        db: checkout.db,
+        readSession: (id) => checkout.paymentsAdapter.getTeamCheckoutSession(id),
+        now: () => new Date(),
+      });
+    const [, recorded] = await Promise.all([run(), record()]);
+    expect(["held", "finished"]).toContain(recorded);
+    // The slower order: a hold recorded only after access was given.
+    expect(await record()).toBe("finished");
+    expect(alertLines(errors, "team-hold-unrecorded")).toEqual([]);
+    expect(owners).toHaveLength(1);
+    expect(await checkout.seatHolders()).toHaveLength(1);
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
+    if (!guest) expect(await checkout.marker()).toBeNull();
+    errors.mockRestore();
+  });
+
+  it(`a ${buyer} who returns to checkout while the payment is being held gets no payment page`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const checkout = await start("annual", 5, guest);
+    checkout.onceBuilderAnswers(async () => {
+      if (!guest) await verifyEmail(checkout.userId, false);
+      await runProduction(await deliver(checkout, false));
+      if (!guest) await verifyEmail(checkout.userId, true);
+    });
+    await expect(checkout.click()).rejects.toThrow();
+    expect(await checkout.intentRow()).toMatchObject({ state: "paid_pending" });
+    // An answer Stripe gave just before the payment can't reopen it.
+    expect(
+      await advancePaymentAttempt(
+        checkout.db,
+        checkout.attempt,
+        { kind: "readback", session: checkout.opened.observation },
+        new Date(),
+      ),
+    ).toBeNull();
+    // The refused click gives nothing back, and doesn't warn about it.
+    expect(await releaseUnpinnedAttempt(checkout.db, checkout.attempt)).toBe("pinned");
+    expect(warnings.mock.calls.filter(([line]) => line === TEAM_ATTEMPT_KEPT)).toEqual([]);
+    expect(checkout.creates()).toBe(1);
+    warnings.mockRestore();
+    errors.mockRestore();
+    fixture.send.mockClear();
+    await fulfill(checkout, "paid");
+    expect(await checkout.seatHolders()).toHaveLength(1);
+  });
+
+  it(`a ${buyer}'s hold that can't be recorded keeps its alert, and the next delivery records it`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const checkout = await start("annual", 5, guest);
+    if (!guest) await verifyEmail(checkout.userId, false);
+    const pool = getEggheadMysqlPool();
+    const trigger = "fail_hold_" + randomBytes(6).toString("hex");
+    await pool.query(
+      `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_NativeSignupIntent FOR EACH ROW BEGIN IF NEW.state='paid_pending' AND OLD.identityHmac='${checkout.identityHmac}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected hold failure'; END IF; END`,
+    );
+    const reason = guest ? "signup-park-rails" : "checkout-buyer-unverified";
+    try {
+      const { result } = await runProduction(await deliver(checkout, false));
+      expect(result).toEqual({ status: "skipped", reason });
+    } finally {
+      await pool.query(`DROP TRIGGER ${trigger}`);
+    }
+    expect(alertLines(errors, "paid-checkout-without-access")).toHaveLength(1);
+    const [line, extra] = alertLines(errors, "team-hold-unrecorded");
+    expect(extra).toBeUndefined();
+    expect(line).toContain(checkoutSupportReference(checkout.opened.id));
+    expect(line).toContain('"reason":"failed"');
+    expect(line).not.toContain(checkout.email);
+    expect(line).not.toContain(checkout.userId);
+    expect(await hasCheckoutReceipt("held", checkout.order.subscription.id)).toBe(true);
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+    const { result } = await runProduction(await redeliver(checkout));
+    expect(result).toEqual({ status: "skipped", reason });
+    expect(await checkout.intentRow()).toMatchObject({ state: "paid_pending" });
+    errors.mockRestore();
+  });
+
+  it(`only a paid session on the ${buyer}'s own record counts as held`, async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Last, because each start sets a new identity key.
+    const other = await start("annual", 5, guest);
+    const checkout = await start("annual", 5, guest);
+    checkout.pay();
+    const read = await checkout.paymentsAdapter.getTeamCheckoutSession(checkout.opened.id);
+    const record = (session: unknown, id = checkout.opened.id) =>
+      recordHeldTeamOrder(id, {
+        db: checkout.db,
+        readSession: async () => session,
+        now: () => new Date(),
+      });
+    expect(await record({ ...read, payment_status: "unpaid" })).toBe("unpaid");
+    expect(await record({ ...read, payment_status: "no_payment_required" })).toBe("unpaid");
+    expect(await record({ ...read, status: "open" })).toBe("unpaid");
+    expect(await record(read, other.opened.id)).toBe("unpaid");
+    // Another session that names this buyer is not the one on their record.
+    const stray = checkout.opened.id + "x";
+    expect(await record({ ...read, id: stray }, stray)).toBe("unmatched");
+    expect(alertLines(errors, "team-hold-unrecorded")).toHaveLength(5);
+    expect(await checkout.intentRow()).toMatchObject({ state: "pay_open" });
+    expect(await record(read)).toBe("held");
+    expect(await record(read)).toBe("held");
+    expect(await checkout.intentRow()).toMatchObject({ state: "paid_pending" });
+    expect(await other.intentRow()).toMatchObject({ state: "pay_open" });
+    errors.mockRestore();
   });
 }
 
