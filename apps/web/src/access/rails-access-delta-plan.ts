@@ -120,6 +120,8 @@ const gateInputsSchema = z.object({
    * from before it existed read as null, so their rollback still works.
    */
   acceptCoveredByAccountGrant: z.string().nullable().default(null),
+  /** sha256 of the accepted list of managed rows that end with their team's paid-to date. */
+  acceptEndedManaged: z.string().nullable().default(null),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */

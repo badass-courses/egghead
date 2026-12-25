@@ -6,7 +6,6 @@ import { describe, test } from "node:test";
 import {
   COVER_MARGIN_MS,
   COVERED_BY_ACCOUNT_GRANT,
-  membershipGrants,
   parseRailsAccessExport,
   projectionIds,
   RailsExportError,
@@ -14,30 +13,24 @@ import {
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
 import { parsePlan, serializePlan } from "../apps/web/src/access/rails-access-delta-plan";
+import { coveredWithoutAccountGrant, defaultGateInputs } from "./access-delta-run";
 import {
-  backingGrant,
-  ids,
-  member,
-  proHolder,
-  railsUser,
-  subscription,
-} from "./access-delta.fixtures";
-import {
-  analyze,
-  buildReceipt,
-  coveredWithoutAccountGrant,
-  defaultGateInputs,
-  type DeltaAnalysis,
-} from "./access-delta-run";
+  at,
+  DAY,
+  EMPTY,
+  hasPro,
+  isLive,
+  NOW,
+  PERSON,
+  receipt,
+  run,
+  type Line,
+  type Run,
+} from "./access-delta-scenario.fixtures";
+import { backingGrant, ids, member, subscription } from "./access-delta.fixtures";
 
-const NOW = Date.parse("2026-11-19T11:00:00.000Z");
-const DAY = 86_400_000;
-const at = (days: number) => new Date(NOW + days * DAY).toISOString();
-
-type Line = { kind: string; [key: string]: unknown };
 type Match = Parameters<typeof backingGrant>[4];
 
-const PERSON = "301";
 const LEGACY = "7801";
 const ACCOUNT = "7501";
 const PLAN = "9501";
@@ -77,105 +70,14 @@ const plan = (
 });
 const legacy = (match: Match = SAME_PLAN, id = LEGACY, ends = at(20), person = PERSON): Line =>
   backingGrant("legacy_subscription", id, person, { currentPeriodEnd: ends.slice(0, 10) }, match);
-/** Rails says pro, signed in yesterday: the bare-pro window would grant them. */
-const activePro = (person = PERSON): Line => ({
-  ...proHolder(person),
-  lastSignInOn: at(-1).slice(0, 10),
-});
-
-function railsExport(
-  lines: readonly Line[],
-  atMs = NOW,
-  people: readonly string[] = [PERSON],
-  pro = people,
-) {
-  const all = [
-    ...people.map((id): Line => railsUser(id)),
-    ...lines,
-    ...pro.map((id) => activePro(id)),
-  ];
-  const counts: Record<string, number> = {
-    user: 0,
-    role_grant: 0,
-    basic_grant: 0,
-    subscription: 0,
-    purchase: 0,
-    pro_holder: 0,
-    backing_grant: 0,
-  };
-  for (const line of all) counts[line.kind] = (counts[line.kind] ?? 0) + 1;
-  const manifest = {
-    kind: "manifest",
-    format: "egghead-rails-access-export/v4",
-    exportedAt: new Date(atMs).toISOString(),
-    counts,
-  };
-  return parseRailsAccessExport([...all, manifest].map((line) => JSON.stringify(line)).join("\n"));
-}
-
-const EMPTY: CbSnapshot = {
-  users: [],
-  exportEmailKeys: {},
-  entitlements: [],
-  memberships: [],
-  organizationIds: [],
-  handedOver: [],
-  movedOffExportEmail: [],
-};
-
-/** One import: the plan, and CourseBuilder after it. */
-function run(
-  lines: readonly Line[],
-  snapshot: CbSnapshot = EMPTY,
-  options: { atMs?: number; people?: readonly string[]; pro?: readonly string[] } = {},
-) {
-  const atMs = options.atMs ?? NOW;
-  const source = railsExport(lines, atMs, options.people, options.pro);
-  const analysis = analyze(source, snapshot, atMs);
-  assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
-  assert.equal(analysis.after.summary.underGrantUsers, 0);
-  assert.deepEqual(analysis.coveredWithoutAccountGrant, []);
-  const after = simulateApply(snapshot, analysis.plan.ops, new Date(atMs).toISOString());
-  return { source, analysis, plan: analysis.plan, after };
-}
-type Run = ReturnType<typeof run>;
-
 /** Before this rule: the legacy record isn't matched, so the person holds both grants. */
 const withBoth = (lines: readonly Line[] = [plan(), legacy({})], people?: readonly string[]) =>
   run(lines, EMPTY, people ? { people } : {}).after;
 
-const isLive = (snapshot: CbSnapshot, id: string) =>
-  snapshot.entitlements.some((row) => row.id === id && row.deletedAt === null);
-/** Does CourseBuilder give this person Pro at that moment? */
-function hasPro(snapshot: CbSnapshot, atMs: number, person = PERSON) {
-  const userId = snapshot.users.find((user) => user.legacyRailsUserId === person)?.id;
-  assert.ok(userId);
-  const teams = new Set(
-    snapshot.memberships
-      .filter((row) => row.userId === userId && membershipGrants(row))
-      .map((row) => row.organizationId),
-  );
-  return snapshot.entitlements.some(
-    (row) =>
-      row.deletedAt === null &&
-      (row.userId === userId || (row.organizationId !== null && teams.has(row.organizationId))) &&
-      (row.expiresAt === null || Date.parse(row.expiresAt) > atMs),
-  );
-}
 const review = (result: Run) =>
   result.plan.legacyAccountReview.map((entry) => [entry.railsSourceId, entry.reason, entry.row]);
 const covered = (result: Run) =>
   result.plan.coveredByAccountGrant.map((entry) => entry.railsSourceId);
-
-function receipt(result: { source: Run["source"]; analysis: DeltaAnalysis }, inputs = {}) {
-  return buildReceipt(result.source, result.analysis, {
-    mode: "dry-run",
-    generatedAt: new Date(NOW).toISOString(),
-    target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "fixture_test" },
-    gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
-    previousBackingCounts: {},
-  });
-}
 
 /** The person keeps both grants and is listed for this reason. */
 function assertKept(result: Run, reason: string) {
@@ -184,6 +86,23 @@ function assertKept(result: Run, reason: string) {
   assert.ok(isLive(result.after, legacyRow()));
   assert.deepEqual(review(result), [[LEGACY, reason, "kept"]]);
 }
+
+/** An export's last line, for one backing line in this format. */
+const manifestFor = (format: string) =>
+  JSON.stringify({
+    kind: "manifest",
+    format,
+    exportedAt: at(0),
+    counts: {
+      user: 0,
+      role_grant: 0,
+      basic_grant: 0,
+      subscription: 0,
+      purchase: 0,
+      pro_holder: 0,
+      backing_grant: 1,
+    },
+  });
 
 void describe("one grant per plan", () => {
   void test("same plan on both sides: the grant with no end date goes, and a cancel ends Pro at the period end", () => {
@@ -492,29 +411,14 @@ void describe("one grant per plan", () => {
 
   void test("an export from before this rule is refused", () => {
     const old = JSON.stringify({ ...legacy(), accountMatch: undefined });
-    const manifest = (format: string) =>
-      JSON.stringify({
-        kind: "manifest",
-        format,
-        exportedAt: at(0),
-        counts: {
-          user: 0,
-          role_grant: 0,
-          basic_grant: 0,
-          subscription: 0,
-          purchase: 0,
-          pro_holder: 0,
-          backing_grant: 1,
-        },
-      });
     assert.throws(
-      () => parseRailsAccessExport(`${old}\n${manifest("egghead-rails-access-export/v4")}`),
+      () => parseRailsAccessExport(`${old}\n${manifestFor("egghead-rails-access-export/v4")}`),
       new RailsExportError("line 1: legacy_subscription without accountMatch"),
     );
     assert.throws(
       () =>
         parseRailsAccessExport(
-          `${JSON.stringify(legacy())}\n${manifest("egghead-rails-access-export/v3")}`,
+          `${JSON.stringify(legacy())}\n${manifestFor("egghead-rails-access-export/v3")}`,
         ),
       RailsExportError,
     );

@@ -16,6 +16,7 @@ import {
   BACKING_SOURCE_TYPES,
   COVER_MARGIN_MS,
   COVERED_BY_ACCOUNT_GRANT,
+  MANAGED_TEAM_NOT_PAID,
   DEFAULT_BARE_PRO_ACTIVE_DAYS,
   DEFAULT_LEGACY_STALE_DAYS,
   DELTA_OP_KINDS,
@@ -453,15 +454,27 @@ export function staleLegacyReconciliation(
  * `entitlement_update` that moves a row to another user or organization or
  * brings its expiry forward, membership revokes, seat-flag clears, and a
  * `membership_update` that moves a seat. Counted against held users (held
- * bare `pro` and held stale-only holders). An op whose row is not in the
+ * bare `pro` and held stale-only holders). One change is not counted: a
+ * managed row taking exactly the end date the plan lists for it, which has its
+ * own approval (`endedManagedGrants`). An op whose row is not in the
  * snapshot counts as `missingTargets`: it reaches someone we cannot name.
  * The gate fails unless `ops` and `missingTargets` are 0. Written apart from
  * the plan's own hold so a regression there shows here.
  */
 export function revokesOnHeldUsers(
-  plan: Pick<DeltaPlan, "ops" | "barePro" | "heldLegacySubscriptions" | "heldManagedSubscriptions">,
+  plan: Pick<
+    DeltaPlan,
+    | "ops"
+    | "barePro"
+    | "heldLegacySubscriptions"
+    | "heldManagedSubscriptions"
+    | "endedManagedGrants"
+  >,
   snapshot: CbSnapshot,
 ) {
+  const managedEnds = new Map(
+    plan.endedManagedGrants.map((ended) => [ended.entitlementId, ended.expiresAt]),
+  );
   const held = new Set([
     ...plan.barePro.held.map((holder) => holder.railsUserId),
     ...plan.heldLegacySubscriptions.map((entry) => entry.railsUserId),
@@ -503,7 +516,10 @@ export function revokesOnHeldUsers(
         const shortened =
           next.expiresAt !== null &&
           (row.expiresAt === null || Date.parse(next.expiresAt) < Date.parse(row.expiresAt));
-        return moved || shortened ? entitlementReach(row) : [];
+        const listedEnd =
+          row.sourceType === BACKING_SOURCE_TYPES.managed_subscription &&
+          next.expiresAt === managedEnds.get(row.id);
+        return moved || (shortened && !listedEnd) ? entitlementReach(row) : [];
       }
       case "membership_revoke":
       case "membership_update": {
@@ -1073,6 +1089,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptOrphanGrants: null,
       acceptHeldOrgReach: null,
       acceptCoveredByAccountGrant: null,
+      acceptEndedManaged: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1150,10 +1167,19 @@ export function buildReceipt(
   for (const kind of DELTA_OP_KINDS) byClass[kind] = 0;
   // Covered legacy grants on a line of their own: those people keep Pro.
   byClass[COVERED_BY_ACCOUNT_GRANT] = 0;
+  // Managed rows dated because their team stopped paying: those people can lose Pro.
+  byClass[MANAGED_TEAM_NOT_PAID] = 0;
   const removed = new Set<string>();
+  const dated = new Set<string>();
   for (const op of plan.ops) {
-    const name = op.kind === "entitlement_revoke" && op.reason ? op.reason : op.kind;
+    const unpaid = hasReason(op, [MANAGED_TEAM_NOT_PAID]);
+    const name = unpaid
+      ? MANAGED_TEAM_NOT_PAID
+      : op.kind === "entitlement_revoke" && op.reason
+        ? op.reason
+        : op.kind;
     byClass[name] = (byClass[name] ?? 0) + 1;
+    if (unpaid && "entitlement" in op) dated.add(op.entitlement.id);
     if (name === COVERED_BY_ACCOUNT_GRANT && op.kind === "entitlement_revoke") {
       removed.add(op.entitlementId);
     }
@@ -1171,6 +1197,14 @@ export function buildReceipt(
     grants: coveredGrants,
     acceptedSha256: context.gateInputs.acceptCoveredByAccountGrant,
     withoutAccountGrant: analysis.coveredWithoutAccountGrant,
+  };
+  const endedGrants = plan.endedManagedGrants.filter((ended) => dated.has(ended.entitlementId));
+  const endedManaged = {
+    ...heldList(
+      endedGrants.map((ended) => `${ended.railsSourceId}:${ended.railsUserId}:${ended.expiresAt}`),
+    ),
+    grants: endedGrants,
+    acceptedSha256: context.gateInputs.acceptEndedManaged,
   };
   const accountReview = {
     count: plan.legacyAccountReview.length,
@@ -1332,6 +1366,12 @@ export function buildReceipt(
         `${heldManaged.count} managed subscriptions held without current paid-through backing; pass --accept-stale-managed with heldManagedSubscriptions.sha256`,
       );
     }
+    if (endedManaged.count > 0 && endedManaged.sha256 !== endedManaged.acceptedSha256) {
+      failures.push(
+        `${endedManaged.count} managed grants would end with their team's last paid-to date (backingGrants.endedManagedGrants); ` +
+          "check that those teams really stopped paying, then pass --accept-ended-managed with its sha256",
+      );
+    }
     if (heldLegacy.count > 0 && heldLegacy.sha256 !== gate.acceptStaleLegacy) {
       failures.push(
         `${heldLegacy.count} legacy subscriptions held as stale (period end over ${gate.legacyStaleDays} days past, or none, ` +
@@ -1430,6 +1470,7 @@ export function buildReceipt(
       growth,
       previous: context.previousBackingCounts,
       coveredByAccountGrant: covered,
+      endedManagedGrants: endedManaged,
       legacyAccountReview: accountReview,
     },
     subscriptionBoundaryLoss: analysis.subscriptionBoundaryLoss,

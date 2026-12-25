@@ -934,3 +934,59 @@ await test("the bridge leaves a covered grant that is still live for the import 
   await runApply(plan, f);
   assert.equal((await bridgeMismatch(f)).alarm, false);
 });
+
+/** Person 105 in a managed team that Rails shows as paid to this date. */
+function withManagedTeam(f: Awaited<ReturnType<typeof bridgeFixture>>, paidTo: string) {
+  const { kind: _kind, ...manifest } = f.rails.manifest;
+  const lines = [
+    ...f.rails.users,
+    ...f.rails.basicGrants,
+    ...f.rails.subscriptions,
+    { kind: "pro_holder", railsUserId: "105" },
+    backingGrant("managed_subscription", "7702", "105", { currentPeriodEnd: paidTo }),
+    {
+      kind: "manifest",
+      ...manifest,
+      counts: { ...manifest.counts, pro_holder: 1, backing_grant: 1 },
+    },
+  ];
+  return {
+    ...f,
+    rails: parseRailsAccessExport(lines.map((line) => JSON.stringify(line)).join("\n")),
+  };
+}
+const managedGrant = (expiresAt: string | null): BridgeSnapshot["entitlements"][number] => ({
+  ...oldGrant(null),
+  id: ids.backingEntitlement("rails_managed_subscription", "7702", "105"),
+  sourceType: "rails_managed_subscription",
+  sourceId: "7702:105",
+  expiresAt,
+});
+const managedOps = (plan: Awaited<ReturnType<typeof buildBridgePlan>>) =>
+  plan.ops
+    .filter((op) => op.after.sourceType === "rails_managed_subscription")
+    .map((op) => [op.kind, op.after.expiresAt]);
+
+await test("the bridge ends a managed grant with the team's paid-to day, and never opens one", async () => {
+  const added = await buildBridgePlan(withManagedTeam(await bridgeFixture(), "2026-12-10"));
+  assert.deepEqual(managedOps(added), [["add", "2026-12-11T00:00:00.000Z"]]);
+
+  // An open row from before this rule is the import's to date. No alarm meanwhile.
+  const open = withManagedTeam(await bridgeFixture(), "2026-12-10");
+  open.snapshot.entitlements.push(managedGrant(null));
+  const waiting = await buildBridgePlan(open);
+  assert.deepEqual(managedOps(waiting), []);
+  assert.equal(waiting.counts["would-shorten-or-end"], 1);
+  await runApply(waiting, open);
+  assert.equal((await bridgeMismatch(open)).alarm, false);
+
+  // The team pays: a dated row moves later, even one whose date has passed.
+  const extended = async (from: string) => {
+    const paid = withManagedTeam(await bridgeFixture(), "2026-12-10");
+    paid.snapshot.entitlements.push(managedGrant(from));
+    return managedOps(await buildBridgePlan(paid));
+  };
+  const later = [["extend", "2026-12-11T00:00:00.000Z"]];
+  assert.deepEqual(await extended("2026-11-01T00:00:00.000Z"), later);
+  assert.deepEqual(await extended("2026-12-01T00:00:00.000Z"), later);
+});

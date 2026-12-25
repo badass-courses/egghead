@@ -1167,7 +1167,12 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       ids.backingEntitlement("rails_managed_subscription", "7702", "121"),
     );
     assert.ok(managed && managed.kind === "entitlement_grant");
-    assert.equal(managed.entitlement.expiresAt, null);
+    assert.equal(
+      managed.entitlement.expiresAt,
+      "2026-12-02T00:00:00.000Z",
+      "paid to December 1: that whole day counts, in UTC",
+    );
+    assert.equal(managed.entitlement.metadata["accessLaw"], "managed_paid_through_day_v1");
     const legacy = opFor(
       ops,
       "entitlement_grant",
@@ -1768,6 +1773,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       {
         ops: unheld.plan.ops,
         heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+        endedManagedGrants: result.plan.endedManagedGrants,
         barePro: result.plan.barePro,
         heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
       },
@@ -1830,6 +1836,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
         {
           ops: [revoke],
           heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+          endedManagedGrants: result.plan.endedManagedGrants,
           barePro: result.plan.barePro,
           heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
         },
@@ -2033,6 +2040,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
     const result = analyze(held, julySnapshot(), NOW_MS);
     const scope = {
       heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+      endedManagedGrants: result.plan.endedManagedGrants,
       barePro: result.plan.barePro,
       heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
     };
@@ -5076,6 +5084,117 @@ void describe(
       assert.equal((await runtimeAccess(user)).granted, true);
       assert.equal((await runtimeAccess(user, 555, ends - 1000)).granted, true);
       assert.equal((await runtimeAccess(user, 555, ends)).granted, false);
+    });
+
+    void test("managed end: a team that stops paying ends on its own approval, rollback restores it, and paying brings it back", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-managed-"));
+      const images = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const id = ids.backingEntitlement("rails_managed_subscription", "7702", "121");
+      const user = ids.user("121");
+      const write = ["--apply", "--confirm-database", database];
+      const clock = Date.now();
+      const day = (days: number) => new Date(clock + days * 86_400_000).toISOString().slice(0, 10);
+      const midnight = (days: number) => Date.parse(`${day(days)}T00:00:00.000Z`);
+      /** November's export with team 7702 paid to that day. Its other dates move with the clock. */
+      const exportTeam = async (name: string, paidTo: string, heldReason: string | null) => {
+        const file = path.join(dir, name);
+        const lines = novemberData().map((line) => {
+          const value: unknown = JSON.parse(line);
+          return line.includes('"managed_subscription"') && line.includes('"7702"')
+            ? JSON.stringify(
+                Object.assign({}, value, { currentPeriodEnd: "2026-11-19", heldReason }),
+              )
+            : line;
+        });
+        const text = shiftFixtureDates(lines, clock).map((line) =>
+          line.includes('"managed_subscription"') && line.includes('"7702"')
+            ? line.replace(/"currentPeriodEnd":"[^"]+"/, `"currentPeriodEnd":"${paidTo}"`)
+            : line,
+        );
+        await writeFile(file, exportText(text, new Date(clock).toISOString()));
+        return file;
+      };
+      const endOf = async () => {
+        const [row] = await query(
+          "SELECT CAST(UNIX_TIMESTAMP(expiresAt) * 1000 AS SIGNED) AS ends, deletedAt FROM egghead_Entitlement WHERE id = ?",
+          [id],
+        );
+        assert.equal(row?.["deletedAt"], null);
+        return row["ends"] === null ? null : Number(row["ends"]);
+      };
+      const load = async (name: string, file: string, accept: readonly string[]) => {
+        const out = path.join(dir, name);
+        const dry = await cliRaw(["--export", file, "--out", out, ...accept]);
+        assert.match(dry.stderr, /gate pass/);
+        const sha = await planShaIn(out);
+        const done = await cliRaw([
+          "--export",
+          file,
+          "--out",
+          out,
+          "--expect-plan",
+          sha,
+          ...accept,
+          ...write,
+        ]);
+        assert.equal(done.code, 0, done.stderr);
+        return { out, sha, stderr: dry.stderr };
+      };
+      try {
+        const paid = await exportTeam("paid.jsonl", day(20), null);
+        await load("first", paid, FIXTURE_ACCEPT_ARGS);
+        assert.equal(await endOf(), midnight(21));
+        // As it is in CourseBuilder today: no end date.
+        await query("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE id = ?", [id]);
+        assert.equal((await runtimeAccess(user, 555, midnight(400))).granted, true);
+        const open = await images();
+
+        const stopped = await exportTeam("stopped.jsonl", day(-10), "cancelled");
+        const out = path.join(dir, "stopped");
+        const reviewed = await cli(["--export", stopped, "--out", out]);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(
+          reviewed.stderr,
+          /managed_team_not_paid 1 .*; 0 more on unpaid teams are held/,
+        );
+        assert.deepEqual(await images(), open, "a dry run writes nothing");
+        const unapproved = await apply(stopped, out, ["--expect-plan", await planShaIn(out)]);
+        assert.equal(unapproved.code, 1);
+        assert.match(unapproved.stderr, /--accept-ended-managed/);
+        const sha = /managed_team_not_paid 1 .*sha256 ([0-9a-f]{64})/.exec(reviewed.stderr)?.[1];
+        assert.ok(sha);
+        const accept = [...FIXTURE_ACCEPT_ARGS, "--accept-ended-managed", sha];
+        const ended = await load("ended", stopped, accept);
+        assert.equal(await endOf(), midnight(-9));
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
+
+        const rolled = await cliRaw(
+          [
+            "--plan",
+            path.join(ended.out, "plan.json"),
+            "--applied",
+            path.join(ended.out, "cursor.json"),
+            "--expect-plan",
+            ended.sha,
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(rolled.code, 0, rolled.stderr);
+        assert.deepEqual(await images(), open, "every column as it was before the run");
+
+        await load("again", stopped, accept);
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
+        await load("back", await exportTeam("back.jsonl", day(25), null), FIXTURE_ACCEPT_ARGS);
+        assert.equal(await endOf(), midnight(26));
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, true);
+        assert.equal((await runtimeAccess(user, 555, midnight(26) - 1000)).granted, true);
+        assert.equal((await runtimeAccess(user, 555, midnight(26))).granted, false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("#9: the store pairs ß and ss the way the email column's collation does", async () => {

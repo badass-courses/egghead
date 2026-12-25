@@ -76,6 +76,11 @@ grant pays for the same plan ("One grant per plan" in `scripts/access-delta.md`)
 The bridge uses the same rule and never writes such a grant, whether its row is
 closed or was never made. One that is still live is left for the import.
 
+A managed team's grant ends with the team's paid-to day. The bridge adds it with
+that end and moves a dated one forward when the team pays. An open-ended one
+from before that rule is counted as `would-shorten-or-end` until the import
+dates it.
+
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
 invoice is open with no next payment attempt. It supplies verified Rails/Stripe

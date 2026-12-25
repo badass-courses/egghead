@@ -22,6 +22,7 @@ export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
 export const SUBSCRIPTION_SOURCE_TYPE = "rails_account_subscription";
 const SUBSCRIPTION_ACCESS_LAW = strictPaidThroughRule.name;
 const GIFT_ACCESS_LAW = "gift_expires_at_v1";
+const MANAGED_ACCESS_LAW = "managed_paid_through_day_v1";
 const ROLE_SOURCE_TYPE = "rails_user_role";
 const PURCHASE_SOURCE_TYPE = "rails_sellable_purchase";
 const BASIC_SOURCE_TYPE = "rails_legacy_basic_role";
@@ -615,6 +616,8 @@ export type DeltaOp =
     };
 
 export const COVERED_BY_ACCOUNT_GRANT = "covered_by_account_grant";
+/** A managed grant dated because Rails no longer shows its team as paid. */
+export const MANAGED_TEAM_NOT_PAID = "managed_team_not_paid";
 
 export type DeltaOpKind = DeltaOp["kind"];
 
@@ -1107,6 +1110,23 @@ export interface HeldLegacySubscription {
   readonly reason: "period_end_stale" | "no_period_end" | "no_subscription" | "cancelled";
 }
 
+/** An existing managed grant that takes its unpaid team's last paid-to date as its end. */
+export interface EndedManagedGrant extends HeldLegacySubscription {
+  readonly entitlementId: string;
+  readonly expiresAt: string;
+}
+
+/**
+ * Rails stores a managed team's paid-to date without a time, and that whole
+ * day counts as paid, in UTC. Null when there is no usable date.
+ */
+export function managedAccessEnd(currentPeriodEnd: string | null): string | null {
+  const iso = railsTimestampToIso(currentPeriodEnd);
+  if (iso === null) return null;
+  const startOfDay = Date.parse(`${iso.slice(0, 10)}T00:00:00.000Z`);
+  return mysqlExpiryOrNull(new Date(startOfDay + 86_400_000).toISOString());
+}
+
 /**
  * Rails users whose lessons Rails unlocks as pro today: the global `pro` role,
  * or a role `Ability#lesson_permissions` treats the same (`is_basic?`,
@@ -1249,7 +1269,26 @@ export function splitBarePro(
   };
 }
 
-function backingEntitlement(grant: RailsBackingGrant, userId: string): ExpectedEntitlement {
+const BACKING_ACCESS_LAW = {
+  // Gift promises and legacy backing keep their separate approved laws.
+  gift: GIFT_ACCESS_LAW,
+  managed_subscription: MANAGED_ACCESS_LAW,
+  legacy_subscription: "lenient_status_v1",
+} as const;
+
+/** Gifts end on their own clock, managed teams after their paid-to day, legacy subscriptions never. */
+function backingEnd(grant: Pick<RailsBackingGrant, "source" | "expiresAt" | "currentPeriodEnd">) {
+  if (grant.source === "gift") return mysqlExpiryOrNull(railsTimestampToIso(grant.expiresAt));
+  return grant.source === "managed_subscription" ? managedAccessEnd(grant.currentPeriodEnd) : null;
+}
+
+function backingEntitlement(
+  grant: Pick<
+    RailsBackingGrant,
+    "source" | "railsSourceId" | "railsUserId" | "expiresAt" | "currentPeriodEnd"
+  >,
+  userId: string,
+): ExpectedEntitlement {
   const sourceType = BACKING_SOURCE_TYPES[grant.source];
   const key = backingKey(grant);
   return {
@@ -1266,14 +1305,11 @@ function backingEntitlement(grant: RailsBackingGrant, userId: string): ExpectedE
       railsSourceId: grant.railsSourceId,
       railsUserId: grant.railsUserId,
       accessReason: "backed_legacy_pro",
-      // Gift promises and legacy backing keep their separate approved laws.
-      accessLaw: grant.source === "gift" ? GIFT_ACCESS_LAW : "lenient_status_v1",
+      accessLaw: BACKING_ACCESS_LAW[grant.source],
       // Legacy subscriptions: the period end is metadata.
       currentPeriodEnd: railsTimestampToIso(grant.currentPeriodEnd) ?? undefined,
     }),
-    // Gifts end on their own clock; managed and legacy subscriptions while live.
-    expiresAt:
-      grant.source === "gift" ? mysqlExpiryOrNull(railsTimestampToIso(grant.expiresAt)) : null,
+    expiresAt: backingEnd(grant),
     createdAt: null,
   };
 }
@@ -1735,7 +1771,10 @@ export interface DeltaPlan {
   readonly projectedExport: RailsAccessExport;
   /** Legacy subscriptions held as stale: granted nothing, existing rows kept. */
   readonly heldLegacySubscriptions: readonly HeldLegacySubscription[];
+  /** Unpaid managed teams with no paid-to date, or no live row to put it on: granted nothing. */
   readonly heldManagedSubscriptions: readonly HeldLegacySubscription[];
+  /** Managed rows this plan dates because Rails no longer shows their team as paid. */
+  readonly endedManagedGrants: readonly EndedManagedGrant[];
   /** Legacy rows this plan closes because an account grant pays for the same plan. */
   readonly coveredByAccountGrant: readonly CoveredLegacyGrant[];
   /** Legacy subscriptions beside an account plan that stay, or are not given back. */
@@ -1805,26 +1844,42 @@ export function deltaScope(
     options.legacyStaleDays ?? DEFAULT_LEGACY_STALE_DAYS,
   );
   const grantedAnotherWay = exportProEquivalent(railsExport, backing.live);
+  const orphanIds = new Set(railsExport.orphanRailsUserIds);
+  // Rails can leave a team switched on after it stops paying. A member's live
+  // row then ends with the last day the team paid for, and nothing about that
+  // person is held.
+  const endedManaged = backing.heldManaged.flatMap((held): EndedManagedGrant[] => {
+    const expiresAt = managedAccessEnd(held.currentPeriodEnd);
+    const entitlementId = projectionIds.entitlement(
+      backingKey({ source: "managed_subscription", ...held }),
+    );
+    return expiresAt === null ||
+      orphanIds.has(held.railsUserId) ||
+      cover.rowState(entitlementId) !== "live"
+      ? []
+      : [{ ...held, entitlementId, expiresAt }];
+  });
+  const endedManagedIds = new Set(endedManaged.map((ended) => ended.railsUserId));
   const heldManaged = backing.heldManaged.filter(
     (held) =>
+      !endedManagedIds.has(held.railsUserId) &&
       !grantedAnotherWay.has(held.railsUserId) &&
-      !railsExport.orphanRailsUserIds.includes(held.railsUserId),
+      !orphanIds.has(held.railsUserId),
   );
-  // A legacy grant that is not given back must not return as bare `pro`, which
-  // has no end date either.
-  const notRestoredIds = new Set(
-    legacy.review.filter((entry) => entry.row === "not_restored").map((entry) => entry.railsUserId),
-  );
+  // A legacy grant that is not given back, or a managed grant that ends, must
+  // not return as bare `pro`, which has no end date.
+  const noBareProIds = new Set([
+    ...legacy.review
+      .filter((entry) => entry.row === "not_restored")
+      .map((entry) => entry.railsUserId),
+    ...endedManagedIds,
+  ]);
   // A pro holder whose only backing is a stale legacy subscription is bare `pro`
   // with dead billing: the same sign-in window decides.
   const split = splitBarePro(
     railsExport,
     backing.live,
-    new Set([
-      ...railsExport.orphanRailsUserIds,
-      ...heldManaged.map((held) => held.railsUserId),
-      ...notRestoredIds,
-    ]),
+    new Set([...orphanIds, ...heldManaged.map((held) => held.railsUserId), ...noBareProIds]),
     nowMs,
     options.bareProActiveDays ?? DEFAULT_BARE_PRO_ACTIVE_DAYS,
   );
@@ -1864,7 +1919,7 @@ export function deltaScope(
       !grantedIds.has(held.railsUserId) &&
       (staleOnlyIds.has(held.railsUserId) ||
         // Another, stale legacy subscription of theirs still holds its row.
-        (notRestoredIds.has(held.railsUserId) && !grantedAnotherWay.has(held.railsUserId))),
+        (noBareProIds.has(held.railsUserId) && !grantedAnotherWay.has(held.railsUserId))),
   );
   const staleByGrantedUser = new Map<string, string[]>();
   for (const held of backing.held) {
@@ -1910,6 +1965,7 @@ export function deltaScope(
     barePro,
     heldLegacy,
     heldManaged,
+    endedManaged,
     staleByGrantedUser,
     projectedExport,
     covered: legacy.covered,
@@ -2214,6 +2270,8 @@ export function computeDeltaPlan(
     }
   }
 
+  const endedManagedById = new Map(scope.endedManaged.map((ended) => [ended.entitlementId, ended]));
+  const endedManagedGrants: EndedManagedGrant[] = [];
   const coveredById = new Map(scope.covered.map(({ entry }) => [entry.entitlementId, entry]));
   const coveredByAccountGrant: CoveredLegacyGrant[] = [];
   let revokeHeldForIdentity = 0;
@@ -2227,6 +2285,25 @@ export function computeDeltaPlan(
     }
     activeOwnedEntitlements++;
     if (expected.entitlements.has(row.id)) continue;
+    const ended = endedManagedById.get(row.id);
+    if (ended !== undefined && row.userId !== null) {
+      const entitlement = backingEntitlement(
+        { ...ended, source: "managed_subscription", expiresAt: null },
+        row.userId,
+      );
+      const change = classifyEntitlement(entitlement, row);
+      // Paid to a later day: Rails' side has no grant for them, so this row is accepted by name.
+      if (Date.parse(ended.expiresAt) > nowMs) heldEntitlementIds.add(row.id);
+      if (change === null) continue;
+      endedManagedGrants.push(ended);
+      ops.push({
+        kind: change.kind,
+        key: opKey(change.kind, row.id),
+        entitlement,
+        reasons: [MANAGED_TEAM_NOT_PAID, ...change.reasons],
+      });
+      continue;
+    }
     if (heldLegacyRowIds.has(row.id)) {
       // Held, not revoked: a person rules on stale legacy subscriptions.
       revokeHeldForStaleLegacy++;
@@ -2367,6 +2444,7 @@ export function computeDeltaPlan(
     projectedExport,
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,
+    endedManagedGrants,
     coveredByAccountGrant,
     legacyAccountReview: scope.legacyAccountReview,
     staleLegacyAll: backing.held,
