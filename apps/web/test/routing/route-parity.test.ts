@@ -50,6 +50,7 @@ import {
   type RouteInventoryRow,
 } from "../../src/routing/route-inventory";
 import { getPathMatch } from "next/dist/shared/lib/router/utils/path-match";
+import { currentInstructorSlug } from "../../src/routing/former-instructor-slugs";
 import { decodeSlugParam } from "../../src/routing/slug-param";
 import { headingAnchor } from "../../src/static-pages/heading-anchor";
 import {
@@ -311,6 +312,56 @@ void describe("search redirects carry params CourseBuilder search reads", () => 
   });
 });
 
+void describe("former instructor addresses", () => {
+  const HIROKO = "hiroko-nishimura";
+  const MATIAS = "matias-hernandez";
+  const former = [
+    ["hiro", HIROKO],
+    ["hiro-nishimura", HIROKO],
+    ["matias-francisco-hernandez-arellano", MATIAS],
+    // Search ignores the hyphens in a name, so this one needs no rule.
+    ["kentcdodds", "kentcdodds"],
+  ] as const;
+
+  for (const [old, now] of former) {
+    void test(old, () => {
+      for (const [path, destination] of [
+        [`/instructors/${old}`, `/q?instructor=${now}`],
+        [`/instructors/${old}/edit`, `/q?instructor=${now}`],
+        [`/q/resources-by-${old}`, `/q?instructor=${now}`],
+        [`/q/react-resources-by-${old}`, `/q?q=react&instructor=${now}`],
+      ] as const) {
+        for (const from of [path, `${path}/`]) {
+          assert.equal(firstMatch(redirects, from)?.destination, destination, from);
+        }
+        assert.equal(firstMatch(redirects, destination), undefined, "one redirect at most");
+      }
+      // The feeds answer at the old address.
+      for (const feed of [`/i/${old}/rss.xml`, `/instructors/${old}/feed`]) {
+        assert.equal(firstMatch(redirects, feed), undefined, feed);
+      }
+    });
+  }
+
+  void test("kentcdodds still spells the name", () => {
+    assert.equal(instructorMatchKey("kentcdodds"), instructorMatchKey("Kent C. Dodds"));
+  });
+
+  void test("any other instructor keeps the address given", () => {
+    for (const slug of ["constructor", "hiro-n", "someone-hiro", "ada-lovelace"]) {
+      assert.equal(
+        firstMatch(redirects, `/instructors/${slug}`)?.destination,
+        `/q?instructor=${slug}`,
+      );
+      assert.equal(
+        firstMatch(redirects, `/q/resources-by-${slug}`)?.destination,
+        `/q?instructor=${slug}`,
+      );
+      assert.equal(currentInstructorSlug(slug), slug);
+    }
+  });
+});
+
 void describe("retire rows answer 410 for every method, without the reason", () => {
   for (const row of ROUTE_INVENTORY) {
     const { disposition } = row;
@@ -402,11 +453,22 @@ void describe("rule table", () => {
       "temporary" in rule && rule.temporary ? [rule.id] : [],
     );
     assert.deepEqual(temporary.toSorted(), [
+      "former-instructor-hiroko-nishimura",
+      "former-instructor-matias-hernandez",
       "instructor",
       "instructor-rails-subpage",
       "instructors",
       "learn-topic",
       "learn-topic-page",
+      "old-article-angularjs-cheat-sheets",
+      "old-article-angularjs-directive",
+      "old-article-callbags-rxjs",
+      "old-article-coding-screencast",
+      "old-article-mastering-react",
+      "old-article-new-to-angularjs",
+      "old-article-react-flux",
+      "old-article-redux-sagas",
+      "old-article-what-is-state",
       "workshop-fallback",
     ]);
     for (const rule of redirects) {
