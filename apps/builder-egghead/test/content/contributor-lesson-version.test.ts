@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   index: vi.fn(),
   profile: vi.fn(),
   send: vi.fn(),
+  version: vi.fn(),
+  stored: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }));
@@ -35,7 +37,7 @@ vi.mock("@/server/video-parent-access", () => ({
 }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
 vi.mock("@/lib/posts/read", () => ({ getPost: async (id: string) => mocks.posts.get(id) }));
-vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
+vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: mocks.version }));
 vi.mock("@/lib/typesense/post", () => ({
   refreshPostInTypeSense: vi.fn(),
   upsertPostToTypeSense: mocks.index,
@@ -58,6 +60,7 @@ vi.mock("@/db", () => ({
     getVideoResource: vi.fn(),
     updateContentResourceFields: async ({ id, fields }: Pick<Post, "id" | "fields">) => {
       mocks.posts.set(id, { ...PostSchema.parse(mocks.posts.get(id)), fields });
+      mocks.stored(id);
     },
   },
 }));
@@ -146,6 +149,8 @@ beforeEach(() => {
   mocks.posts.clear();
   mocks.send.mockReset();
   mocks.index.mockReset();
+  mocks.version.mockReset();
+  mocks.stored.mockReset();
   mocks.profile.mockReset();
   mocks.profile.mockImplementation(async (id: string) => ({ id: railsId(id), instructor: { id: 5 } }));
   legacy = new sqlite.DatabaseSync(":memory:");
@@ -222,12 +227,12 @@ describe("when the person saving can't be looked up on the old site", () => {
   };
 
   it.each([
-    [new Error("token-expired"), 401, /sign in again/i],
-    [new Error("no-token"), 401, /sign in again/i],
-    [new EggheadApiError("refused", 401), 401, /sign in again/i],
-    [new EggheadApiError("down", 502), 503, /did not answer/],
-    [new TypeError("fetch failed"), 503, /did not answer/],
-  ])("%s stops an edit before anything is saved, and says why", async (error, status, message) => {
+    [new Error("token-expired"), 401, /sign in again/i, "egghead_sign_in_expired"],
+    [new Error("no-token"), 401, /sign in again/i, "egghead_sign_in_expired"],
+    [new EggheadApiError("refused", 401), 401, /sign in again/i, "egghead_sign_in_expired"],
+    [new EggheadApiError("down", 502), 503, /did not answer/, undefined],
+    [new TypeError("fetch failed"), 503, /did not answer/, undefined],
+  ])("%s stops an edit before anything is saved, and says why", async (error, status, message, code) => {
     const id = existingLesson();
     mocks.profile.mockRejectedValue(error);
 
@@ -240,7 +245,7 @@ describe("when the person saving can't be looked up on the old site", () => {
     ways.api.signIn("writer");
     const response = await PUT(request("PUT", { id, fields: changes("Second title") }));
     expect(response.status).toBe(status);
-    expect(await response.json()).toEqual({ error: expect.stringMatching(message) });
+    expect(await response.json()).toEqual({ error: expect.stringMatching(message), code });
     untouched(id);
   });
 
@@ -249,8 +254,20 @@ describe("when the person saving can't be looked up on the old site", () => {
     ways.api.signIn("writer");
     const response = await POST(request("POST", { title: "First title", postType: "lesson" }));
     expect(response.status).toBe(401);
-    expect(await response.json()).toEqual({ error: expect.stringMatching(/sign in again/i) });
+    expect(await response.json()).toEqual({
+      error: expect.stringMatching(/sign in again/i),
+      code: "egghead_sign_in_expired",
+    });
     expect(lessons()).toEqual([]);
+    expect(mocks.posts.size).toBe(0);
+  });
+
+  it("stops a create by someone with no instructor profile", async () => {
+    mocks.profile.mockResolvedValue({ id: 77 });
+    ways.api.signIn("writer");
+    const response = await POST(request("POST", { title: "First title", postType: "lesson" }));
+    expect(response.status).toBe(401);
+    expect(await response.json()).toHaveProperty("code", "egghead_instructor_missing");
     expect(mocks.posts.size).toBe(0);
   });
 
@@ -278,6 +295,38 @@ describe("a step that fails after the save", () => {
       "Second title",
     );
     expect(mocks.index).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't stop it either when the builder's own version is the one that fails", async () => {
+    const id = existingLesson();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.version.mockRejectedValue(new Error("no version"));
+    ways.browser.signIn("writer");
+    expect(await savePost({ id, fields: changes("Second title") })).toHaveProperty(
+      "post.fields.title",
+      "Second title",
+    );
+    expect(log).toHaveBeenCalledWith(`Post ${id} saved without a new version`, expect.any(Error));
+    expect(mocks.index).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
+
+  it("logs a version that came due without anyone looked up", async () => {
+    const id = existingLesson();
+    const post = PostSchema.parse(mocks.posts.get(id));
+    mocks.posts.set(id, { ...post, currentVersionId: `version~${generateContentHash(post)}` });
+    // Someone else's save lands right after ours, before we read the post back.
+    mocks.stored.mockImplementation(() => {
+      const mine = PostSchema.parse(mocks.posts.get(id));
+      mocks.posts.set(id, { ...mine, fields: { ...mine.fields, title: "Theirs" } });
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    ways.browser.signIn("writer");
+    const fields = { ...changes("First title"), visibility: "unlisted" as const };
+    expect(await savePost({ id, fields })).toHaveProperty("post.fields.title", "Theirs");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("nobody was looked up"));
+    expect(versions()).toHaveLength(1);
+    log.mockRestore();
   });
 
   it("doesn't turn a created post into an error", async () => {

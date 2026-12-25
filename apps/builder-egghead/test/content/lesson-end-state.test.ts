@@ -124,6 +124,16 @@ describe.each([
     expect(state()).toBe("retired");
   });
 
+  it.each([
+    ["approved", null, "cancelled"],
+    ["published", "2026-01-01", "retired"],
+  ])("can safely run again on a lesson that was %s", async (before, date, after) => {
+    given(before, date);
+    await end();
+    await end();
+    expect(state()).toBe(after);
+  });
+
   it("keeps a cancelled lesson cancelled, even if it has a date", async () => {
     given("cancelled", "2026-01-01");
     await end();

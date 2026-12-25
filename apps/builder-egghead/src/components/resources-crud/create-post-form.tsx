@@ -20,6 +20,7 @@ import {
 } from '@coursebuilder/ui'
 
 import { CreateFailed } from './create-failed'
+import { submitCreate, type CreateProblem } from './submit-create'
 
 export function CreatePostForm({
 	resourceType,
@@ -27,12 +28,15 @@ export function CreatePostForm({
 	createPost,
 	restrictToPostType,
 	onCancel,
+	createdNote,
 }: {
 	resourceType: string
 	onCreate: (resource: ContentResource) => Promise<void>
 	createPost: (values: NewPost) => Promise<ContentResource | null>
 	restrictToPostType?: string
 	onCancel?: () => void
+	/** What to tell the author if the post was created but `onCreate` failed. */
+	createdNote?: string
 }) {
 	const form = useForm<{ fields: { title: string; postType: z.infer<typeof PostTypeSchema> } }>({
 		resolver: zodResolver(
@@ -51,18 +55,22 @@ export function CreatePostForm({
 		},
 	})
 
-	const [failed, setFailed] = React.useState(false)
+	const [problem, setProblem] = React.useState<CreateProblem | null>(null)
 	const internalOnSubmit = async (values: {
 		fields: { title: string; postType: z.infer<typeof PostTypeSchema> }
 	}) => {
-		setFailed(false)
-		const resource = await createPost({
-			title: values.fields.title,
-			postType: PostTypeSchema.parse(values.fields.postType),
-		}).catch(() => null)
-		if (!resource) return setFailed(true)
-		form.reset()
-		await onCreate(resource)
+		setProblem(null)
+		setProblem(
+			await submitCreate({
+				form,
+				create: () =>
+					createPost({
+						title: values.fields.title,
+						postType: PostTypeSchema.parse(values.fields.postType),
+					}),
+				handOver: onCreate,
+			}),
+		)
 	}
 
 	return (
@@ -110,7 +118,7 @@ export function CreatePostForm({
 						/>
 					)}
 				</div>
-				{failed && <CreateFailed />}
+				{problem && <CreateFailed problem={problem} created={createdNote} />}
 				<div className="mt-4 flex gap-2">
 					{onCancel && (
 						<Button type="button" variant="outline" onClick={onCancel}>

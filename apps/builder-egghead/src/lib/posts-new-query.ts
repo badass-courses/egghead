@@ -40,9 +40,14 @@ export const usesCourseBuilderPosts = () =>
 	process.env.BUILDER_CB_POSTS === 'true'
 
 export class PostWriteRefusal extends Error {
+	/**
+	 * @param code - Tells an API client that a 401 is about the person's
+	 * egghead.io account, not the client's own token
+	 */
 	constructor(
 		message: string,
 		readonly status: 401 | 403 | 503,
+		readonly code?: 'egghead_sign_in_expired' | 'egghead_instructor_missing',
 	) {
 		super(message)
 	}
@@ -73,6 +78,7 @@ export async function requireEggheadProfile(userId: string) {
 			? new PostWriteRefusal(
 					'Your egghead sign-in has expired, so nothing was saved. Sign in again, then retry.',
 					401,
+					'egghead_sign_in_expired',
 				)
 			: new PostWriteRefusal(
 					'egghead.io did not answer, so nothing was saved. Try again in a minute.',
@@ -129,6 +135,7 @@ export async function writeNewPostToDatabase(
 		throw new PostWriteRefusal(
 			'Unauthorized: egghead instructor profile not found',
 			401,
+			'egghead_instructor_missing',
 		)
 	}
 	return createLegacyPost({

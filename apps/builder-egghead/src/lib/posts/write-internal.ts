@@ -177,6 +177,9 @@ export async function writePostUpdateToDatabase(input: {
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
 	const local = usesCourseBuilderPosts()
 	const { eggheadLessonId } = currentPost.fields
+	// Set whenever this save needs a version, because the fields hashed below are
+	// the ones stored. The hashes can only differ if someone else's save landed
+	// in between, and that save adds its own version.
 	let eggheadUserId: number | undefined
 	if (!local) {
 		const nextHash = generateContentHash({
@@ -223,6 +226,10 @@ export async function writePostUpdateToDatabase(input: {
 					eggheadUserId,
 					versionNote: 'Post metadata updated',
 				})
+			} else if (eggheadLessonId) {
+				console.error(
+					`Post ${updatedPost.id} got no egghead.io version: nobody was looked up`,
+				)
 			}
 		}
 	} catch (error) {

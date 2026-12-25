@@ -29,6 +29,7 @@ import {
 import { cn } from '@coursebuilder/ui/utils/cn'
 
 import { CreateFailed } from './create-failed'
+import { submitCreate, type CreateProblem } from './submit-create'
 import { VideoUploadFormItem } from './video-upload-form-item'
 
 const NewResourceWithVideoSchema = z.object({
@@ -104,31 +105,28 @@ export function NewResourceWithVideoForm({
 	}
 
 	const [isSubmitting, setIsSubmitting] = React.useState(false)
-	const [failed, setFailed] = React.useState(false)
+	const [problem, setProblem] = React.useState<CreateProblem | null>(null)
 
 	const onSubmit = async (values: FormValues) => {
-		try {
-			setIsSubmitting(true)
-			setFailed(false)
-			if (values.videoResourceId) {
-				await pollVideoResource(values.videoResourceId).next()
-			}
-			const resource = await createResource(values as any)
-			if (!resource) {
-				setFailed(true)
-				return
-			}
-
-			onResourceCreated(resource, form.watch('title'))
-		} catch (error) {
-			console.error('Error creating resource:', error)
-			setFailed(true)
-		} finally {
-			form.reset()
-			setVideoResourceId(videoResourceId)
-			form.setValue('videoResourceId', '')
-			setIsSubmitting(false)
-		}
+		setIsSubmitting(true)
+		setProblem(null)
+		setProblem(
+			await submitCreate({
+				form,
+				create: async () => {
+					if (values.videoResourceId) {
+						await pollVideoResource(values.videoResourceId).next()
+					}
+					return createResource(values as any)
+				},
+				handOver: async (resource) => {
+					setVideoResourceId('')
+					form.setValue('videoResourceId', '')
+					await onResourceCreated(resource, values.title)
+				},
+			}),
+		)
+		setIsSubmitting(false)
 	}
 
 	async function handleSetVideoResourceId(videoResourceId: string) {
@@ -240,7 +238,7 @@ export function NewResourceWithVideoForm({
 						{children}
 					</VideoUploadFormItem>
 				)}
-				{failed && <CreateFailed />}
+				{problem && <CreateFailed problem={problem} />}
 				<Button
 					type="submit"
 					variant="default"

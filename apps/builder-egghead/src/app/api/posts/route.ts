@@ -18,6 +18,9 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
+const refusal = ({ message, code, status }: PostWriteRefusal) =>
+  NextResponse.json({ error: message, code }, { status, headers: corsHeaders });
+
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders });
 }
@@ -82,7 +85,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(newPost, { status: 201, headers: corsHeaders });
   } catch (error) {
     if (error instanceof PostWriteRefusal) {
-      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders });
+      return refusal(error);
     }
     return NextResponse.json(
       { error: "Failed to create post" },
@@ -133,7 +136,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json(updatedPost, { headers: corsHeaders });
   } catch (error) {
     if (error instanceof PostWriteRefusal) {
-      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders });
+      return refusal(error);
     }
     console.error("Failed to update post", error);
     return NextResponse.json(
