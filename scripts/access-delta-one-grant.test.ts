@@ -403,6 +403,9 @@ void describe("one grant per plan", () => {
     const people = [PERSON, "302"];
     const before = withBoth([plan(), other, legacy({})], people);
     assertKept(run([plan(), other, legacy(shared)], before, { people }), "shared_customer");
+    // Only the second account has a running plan. It counts as much as the first's.
+    const second = { ...SAME_PLAN, railsAccountIds: ["7400", ACCOUNT] };
+    assertKept(run([plan(), legacy(second)], withBoth()), "shared_customer");
   });
 
   void test("a live bare Pro grant stays when the old grant beside it isn't given back", () => {
