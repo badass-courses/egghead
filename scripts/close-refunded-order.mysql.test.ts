@@ -579,9 +579,12 @@ const KEEPS: readonly [string, (held: Held) => void, ...CloseRefusal[]][] = [
     "REFUND_INCOMPLETE",
   ],
   [
-    // The address was changed on this customer after it paid.
-    "a second payment under a customer with another address",
-    (held) => secondPayment(held, "elsewhere", held.email),
+    // The customer's address was changed after it paid, and search lags behind.
+    "a second payment only its session's address finds",
+    (held) => {
+      secondPayment(held, "elsewhere", held.email);
+      Object.assign(held.state.plans.at(-1) ?? {}, { metadata: {} });
+    },
     "REFUND_INCOMPLETE",
   ],
   [
@@ -882,6 +885,11 @@ void test("every page is read", async () => {
 void test("a signed-in buyer's saved customer counts, whatever address Stripe has on it", async () => {
   const held = await heldOrder({ state: "paid_pending", signedIn: true });
   held.state.customers.length = 0;
+  // Nor whether the account still has the order's address.
+  await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    `moved-${held.n}@example.invalid`,
+    held.userId,
+  ]);
   await db.query(
     "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'second', 'cus_saved', 1)",
     [`second-${held.n}`, held.userId],
