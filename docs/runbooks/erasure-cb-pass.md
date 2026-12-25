@@ -111,6 +111,52 @@ Each step waits on the one before:
 
 Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
 
+**A request that could mean someone other than who has its address now** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. The pass only finds people by the address they have now, and addresses are reassigned, so it won't guess. It refuses when an operator:
+
+- moved a member off the address, and nobody has it now;
+- moved a member off the address after the request was made;
+- moved anyone onto the address after the request was made. Whoever has it now got it then or later, so they can't be who asked.
+
+A change at the very moment of the request counts as after it. A request made after those changes is the new owner's and carries on.
+
+It also refuses when a change to or from the address was undone and the undo has no `moved_back` row of its own. The record is incomplete, so filing again won't help: page Piston.
+
+Find every account that used to have the address, each with its newest recorded hash and when that was set:
+
+```sql
+SELECT latest.userId, latest.newHmac, latest.createdAt
+FROM egghead_MemberEmailChange latest
+WHERE latest.state NOT IN ('undo_pending', 'undone')
+  AND EXISTS (
+    SELECT 1 FROM egghead_MemberEmailChange former
+    WHERE former.userId = latest.userId
+      AND former.oldHmac = '<suppression HMAC of the address in the request>'
+      AND former.state NOT IN ('undo_pending', 'undone')
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM egghead_MemberEmailChange later
+    WHERE later.userId = latest.userId
+      AND later.createdAt > latest.createdAt
+      AND later.state NOT IN ('undo_pending', 'undone')
+  )
+ORDER BY latest.createdAt;
+```
+
+- **No row: stop.** No member has left this address, so there is nobody to name. Whoever has it now came after the request, or came back to it after an undo. That includes a member who asked before a move that was later undone: the request may well be theirs, but the run can't tell. Support must find out who asked, and file a fresh request with its own date if that person still wants it.
+- **A row whose `newHmac` is the request's own hash, with `createdAt` at or after `requestedAt`: stop,** as for no row. That member came back to the address after the request was made.
+- **More than one row: stop.** Usually two members had the same address at different times, and Support must work out who is asking before anyone files again. Never pick the newest. Two rows for one account mean two changes recorded at the same moment, so a person has to find its current address.
+- **One row:** confirm with Support that the request comes from that member. Then file it again with the same `requestedAt`, `newHmac` as its `hmac`, and the account's `userId` added as the last field of the request.
+
+With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUEST_ACCOUNT_MISMATCH` unless that account exists and is the only one with that address now. So a recorded hash that is out of date, because the account is gone or its email changed some other way, stops here and can't reach someone else. If it refuses, go back to Support.
+
+**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. It vouches for that account's own move onto the address, so the run can't tell the new owner from the member who asked. The run still refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
+
+**What an erasure leaves of a former address:**
+
+- The pass deletes the member's own `egghead_MemberEmailChange` rows with the rest of the account, by `userId`.
+- Former addresses get no suppression row. Nothing recreates an account under one by itself: the Rails import uses the address Rails has now, and a paid sign-up needs its own saved sign-up row. Someone else may own the address by then, and suppressing it would lock them out.
+- Another member's row can still hold the same hash, if they had the address at a different time. That is intended: it is their record, and `egghead_ErasureSuppression` keeps the erased address's hash anyway.
+
 **A qualifying request is the erasure time.** Its `requestedAt` becomes the subject's erasure boundary for Stripe evidence and activity checks, and its authority source is `cb-native-request`. The person's own life before the request is not treated as a return:
 
 - their sessions, tokens and native signup rows are deleted;

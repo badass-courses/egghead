@@ -2,6 +2,7 @@
 
 import * as React from 'react'
 import { useRouter } from 'next/navigation'
+import { postEditPath } from '@/lib/posts/edit-path'
 
 import { EditPostForm } from './edit-post-form'
 
@@ -13,7 +14,6 @@ export function EditPostClient({
 	instructorLoader,
 	latestLessonsLoader,
 	isAdmin,
-	courseSlug,
 	courseContext,
 }: {
 	post: any
@@ -23,15 +23,11 @@ export function EditPostClient({
 	instructorLoader: any
 	latestLessonsLoader: any
 	isAdmin: boolean
-	courseSlug: string
 	courseContext?: any
 }) {
 	const router = useRouter()
-	const handleResourceEdit = ({ item }: { itemId: string; item: any }) => {
-		const lessonSlug = item.fields?.slug
-		if (lessonSlug) {
-			router.push(`/posts/${courseSlug}/edit?resource=${lessonSlug}`)
-		}
+	const handleResourceEdit = ({ itemId }: { itemId: string }) => {
+		router.push(postEditPath((courseContext ?? post).id, itemId))
 	}
 	return (
 		<EditPostForm

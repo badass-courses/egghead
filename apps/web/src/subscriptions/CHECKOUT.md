@@ -57,10 +57,25 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
-The portal cancel flow and the adopted team owner's portal add request fields
-(`flow`, `adopted-portal`). Deploy builder before web: builder's strict request
-schema answers an unknown field with 400, which web shows as the billing
-unavailable notice. Pausing sales never closes either portal.
+The portal cancel flow, the adopted team owner's portal and the guest owner's
+portal add request fields (`flow`, `adopted-portal`, `guest-portal`). Deploy
+builder before web: builder's strict request schema answers an unknown field
+with 400, which web shows as the billing unavailable notice. Pausing sales never
+closes a portal.
+
+Someone who bought while signed out, individual or team, has a Stripe customer
+and plan stamped with the signup intent, never a user id, and nothing re-tags
+them. The regular portal needs `userId` on both, so web sends a plan stamped
+`signup: native` with no `userId` to `guest-portal`. Web proves the owner from
+our subscription and customer rows (the renewal resolver), then sends the
+intent id stamped on the plan; builder proves the customer and every plan carry
+that one intent. Web never reads the signup intent row: retention deletes
+fulfilled rows a week after they expire. It never writes Stripe metadata.
+
+A guest buyer whose plan has fully ended can't buy again yet, like any past
+member: signed out they are sent to sign in, and signed in the checkout refuses
+the ended plan. Send them to support until the PR that lets past members buy
+again lands.
 
 The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
 cancel. It opens on a separate cancel-only portal profile pinned by
@@ -432,7 +447,9 @@ hold codes are:
 - `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
   subscription appeared), or the address was erasure-suppressed. Suppression
   found inside the fulfilment transaction also parks here (reason
-  `suppressed`). Cancel the new subscription and refund it, or move the buyer by
+  `suppressed`). Reason `former_address` means an operator moved a member off
+  this address (`egghead_MemberEmailChange`), so ask which account they meant
+  to pay for. Cancel the new subscription and refund it, or move the buyer by
   hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Cancel the new
