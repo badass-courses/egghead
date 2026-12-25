@@ -297,6 +297,7 @@ const failures: {
       ],
     }),
   },
+  { step: "commit_read", rows: 0, code: "connection_lost", data: () => ({ fail: "commit" }) },
 ];
 for (const failure of failures)
   void test(`the collector names its step and stops: ${failure.step}, ${failure.code}`, async () => {

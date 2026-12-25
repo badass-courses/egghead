@@ -11,7 +11,9 @@ class ReturnedProofDb
   def transaction(isolation:)
     raise 'wrong_isolation' unless isolation == :repeatable_read
     TRACE << 'repeatable_read'
-    yield
+    result = yield
+    raise ActiveRecord::ConnectionNotEstablished, 'payer@example.invalid' if DATA_ROWS['fail'] == 'commit'
+    result
   ensure
     File.write(ENV.fetch('RETURNED_PROOF_TRACE'), JSON.generate(TRACE))
   end
@@ -46,6 +48,7 @@ class ReturnedProofDb
 end
 module ActiveRecord
   class QueryCanceled < StandardError; end
+  class ConnectionNotEstablished < StandardError; end
   class Base
     def self.connection = (@connection ||= ReturnedProofDb.new)
     class << self

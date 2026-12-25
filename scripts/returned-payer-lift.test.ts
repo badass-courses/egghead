@@ -615,6 +615,26 @@ void test("activity since a re-erasure never brings a kept account back", async 
   const replanned = await planReturnedLifts({ ...f, approved: approvedList("case-1") });
   assert.equal(replanned.counts.planned, 0);
   assert.equal(replanned.held[0]?.reason, "re_erasure_newer_than_return");
+  // At the very same moment, the erasure wins.
+  row.reErasedAt = "2026-11-01T00:00:00.000Z";
+  assert.equal(await onlyHold(f), "re_erasure_newer_than_return");
+});
+void test("apply refuses a plan whose kind or move proof isn't what the fresh proof shows", async () => {
+  const f = await keptLiftFixture();
+  const { plan } = await planReturnedLifts(f);
+  const op = plan.ops[0];
+  assert.ok(op?.kept);
+  const claims = [
+    { ...op, kept: { ...op.kept, moveProof: "leftover_change_request" as const } },
+    { ...op, kind: "proven_return" as const, kept: null },
+  ];
+  await Promise.all(
+    claims.map(async (claim) => {
+      const forged = freezeLiftPlan({ ...plan, ops: [claim] });
+      await assert.rejects(applyKept(f, { ...(await planReturnedLifts(f)), ...forged }), /proof/);
+    }),
+  );
+  assert.equal(f.snapshot.rows[0]?.liftedAt, null);
 });
 async function onlyHold(input: Parameters<typeof planReturnedLifts>[0]) {
   const planned = await planReturnedLifts(input);
@@ -637,7 +657,7 @@ void test("a kept account needs a person's approval and both deletion files", as
   assert.deepEqual(asked, ["open_deletion_request", "open_deletion_request"]);
   await Promise.all(
     [
-      deletionFiles("2026-12-09T23:55:00.999Z"),
+      { ...deletionRequests, pending: deletionFiles("2026-12-09T23:55:00.999Z").pending },
       { ...deletionRequests, open: deletionFiles("2026-12-09T23:55:00.999Z").open },
       deletionFiles("2026-12-10T00:00:02.000Z"),
     ].map((stale) =>

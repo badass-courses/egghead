@@ -505,7 +505,7 @@ export async function applyReturnedLifts(input: {
             : null;
       if (
         !classified ||
-        classified.kind !== op.kind ||
+        // This settles the kind too: only a kept account has a move proof.
         moveProof !== (op.kept?.moveProof ?? null) ||
         classified.returnedUserId !== op.railsUserId ||
         classified.erasedUserId !== op.erasedUserId ||

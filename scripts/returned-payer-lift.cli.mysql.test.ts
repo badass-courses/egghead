@@ -1092,13 +1092,15 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
       await approved("ready-list.json", sourceCanaries.cbAccount, "case-1"),
     );
     const hash = bridgeHash(await readFile(ready.path, "utf8"));
-    assert.deepEqual(parseLiftPlan(await readFile(ready.path, "utf8"), hash).ops[0]?.kept, {
+    const readyPlan = parseLiftPlan(await readFile(ready.path, "utf8"), hash);
+    assert.equal(readyPlan.payersOnly, true);
+    assert.deepEqual(readyPlan.ops[0]?.kept, {
       moveProof: "read_by_person",
       caseRef: "case-1",
       addressUnconfirmed: true,
       lastActiveAt: "2026-12-05T00:00:00.000Z",
     });
-    const apply = (receipt: string, extra: string[]) =>
+    const apply = (receipt: string, extra: string[], reader = proofReader) =>
       run([
         "--command",
         "apply",
@@ -1108,7 +1110,7 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
         "--hash",
         hash,
         "--proof-reader",
-        proofReader,
+        reader,
         "--receipt",
         join(dir, receipt),
         ...extra,
@@ -1138,6 +1140,18 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
       /RETURNED_LIFT_REFUSED: The Rails proof script stopped at step=load_users rows=0 code=unexpected\./,
     );
     assert.deepEqual(await state(), untouched);
+    const chatty = await file(
+      "chatty.cjs",
+      "#!/usr/bin/env node\nprocess.stderr.write('RETURNED_PAYER_PROOF_REFUSED step=load_users rows=0 code=unexpected near row 7\\n');process.exit(1);\n",
+      0o700,
+    );
+    const garbled = await apply(
+      "garbled.json",
+      ["--open", open, "--pending-reader", clear],
+      chatty,
+    );
+    assert.equal(garbled.code, 1);
+    assert.doesNotMatch(garbled.stderr, /RETURNED_LIFT_REFUSED|row 7/);
     await writeFile(captured.fixturePaths.data, JSON.stringify(f.rows));
     const lifted = await apply("lifted.json", ["--open", open, "--pending-reader", clear]);
     assert.equal(lifted.code, 0, lifted.stderr);
