@@ -231,8 +231,8 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
                 intentId,
                 email: input.emailNormalized,
                 state: intent.state,
-                // A guest's closed team attempt takes the individual offer too;
-                // nothing reads that expired team pin again.
+                // A guest's closed team attempt takes the individual offer too.
+                // refundClosedAttempt read that team pin above, for the last time.
                 ...(OPEN_STATES.some((state) => state === intent.state) ||
                 (intent.state === "pay_expired" && intent.userId === null)
                   ? { attemptOrder }
