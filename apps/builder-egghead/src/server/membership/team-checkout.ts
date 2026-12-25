@@ -16,7 +16,7 @@ import {
 	readTriedTeamSession,
 } from '@egghead/core/team-session'
 import type { Client, Environment } from './requests'
-import { assertSettled, readBilling } from './session-billing'
+import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
 import { signupCustomer } from './signup'
 
 function refuse(): never {
@@ -104,7 +104,7 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 			idempotencyKey: 'egghead-team-expire:' + session.id,
 		})
 		.catch(() => null)
-	return finished(raw === null ? await read() : verify(raw), true)
+	return finished(raw === null ? await readAfterFailedClose(read(), 'team', session.id) : verify(raw), true)
 }
 
 export async function teamPayment(

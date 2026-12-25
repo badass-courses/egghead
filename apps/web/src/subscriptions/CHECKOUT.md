@@ -695,7 +695,8 @@ Otherwise the click closes that session and opens a new one with a full 35
 minutes. If the buyer had it open in another tab, that tab stops working. If
 the close fails, no second session is made: the click alerts
 `signup-checkout-failed`, and the buyer sees the general checkout error and needs
-a new link.
+a new link. That alert can also follow a close whose first check failed: look for
+`signup-closed-unchecked` (below) in builder's logs at the same time.
 
 Once a card has been tried on a session, it is never closed for being short,
 because a payment may still be in progress. A declined card leaves a
@@ -709,33 +710,19 @@ both back before it reports the session closed, and web then opens a new one. If
 the buyer paid meanwhile, the click reports already paid. Otherwise builder
 refuses, and the buyer sees the general checkout error.
 
-Two of those refusals alert, in the builder project's logs:
+Three of those refusals alert, in the builder project's logs. Each has a signup,
+a team and an individual line: `signup-`, `team-` or `individual-` before the
+same name.
 
 - `signup-invoices-forbidden`: builder's Stripe key can't read invoices. Give it
   read access to Invoices. Until then no session with a tried card can be closed
   for a plan or price change.
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
-  able to pay it. Stripe normally ends the plan and voids the invoice inside the
-  close. When builder has just closed the session, or another click closed it
-  between builder's reads, and the plan is `incomplete` or ended with every
-  invoice `open` or `void`, builder reads again up to three more times, 500 ms
-  apart. It starts no new read after 2 s, and gives each re-read 3 s. Only then
-  does it alert, so a short delay at Stripe doesn't. Anything else alerts at
-  once. If one of those re-reads fails or takes too long, it alerts with what
-  the read before it saw. A session found already expired is read once.
-  Overlapping clicks can log the same subscription more than once.
+  able to pay it. The next click opens a new checkout without this check, so the
+  buyer could pay twice.
 
-  If the very first read after a close fails, there is no `payable` line: the
-  close is refused, with the `invoices-forbidden` line or none. Web logs only
-  `Membership payment request unavailable` with the action and a request id
-  (and, for a team, `[team] Kept a refused checkout attempt`), never the
-  session. Find the session on the buyer's `NativeSignupIntent` row (its
-  `sessionId`), or as the newest Checkout Session on their Stripe customer, and
-  check its subscription by hand as below.
-
-  The next click opens a new checkout without this check, so the buyer could pay
-  twice. Look up the line's `stripeSubscriptionId` in Stripe and read that
+  Look up the line's `stripeSubscriptionId` in Stripe and read that
   subscription's invoices fresh. The buyer's other invoices are not part of
   this. If some are open and some paid, do both steps:
   - **`open` or `uncollectible`:** ask Lockjaw to void it. If the void fails
@@ -756,6 +743,32 @@ Two of those refusals alert, in the builder project's logs:
     took the alert sets a timer and checks again about 23 hours after it was
     created. If it is still `incomplete` then, or in any other status, ask Piston or
     Yolk.
+
+  How builder decides: Stripe normally ends the plan and voids the invoice inside
+  the close. When builder has just closed the session, or another click closed it
+  between builder's reads, and the plan is `incomplete` or ended with every
+  invoice `open` or `void`, builder reads again up to three more times, 500 ms
+  apart. It starts no new read after 2 s, and gives each read 3 s. Only then
+  does it alert, so a short delay at Stripe doesn't. Anything else alerts at
+  once. If one of those re-reads fails or takes too long, it alerts with what
+  the read before it saw. A session found already expired is read once.
+  Overlapping clicks can log the same subscription more than once.
+
+- **`signup-closed-unchecked`: act now.** Builder closed the session, or may
+  have: its close failed and so did the read after it. Or it found the session
+  just closed by another click. Either way the read failed or took more than
+  3 s, so nothing says whether money can still come in. The line carries only
+  `reference`, the session's support reference (the first 12 characters of the
+  SHA-256 of its id), and never the buyer. Web logs only the failed request, never the session:
+  - a signup click alerts `signup-checkout-failed`;
+  - a team click logs `[team] Kept a refused checkout attempt`;
+  - a signed-in individual checkout logs its kept-reservation line with
+    `reason: "close-error"`.
+
+  Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
+  their organization's checkout reservation, or as the newest Checkout Session on
+  their Stripe customer, and check that its reference matches. Then read its
+  subscription and invoices fresh, and follow the `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -1002,9 +1015,9 @@ An expired session where a card was tried counts as expired only once its
 subscription has ended and every invoice is `void`. Builder and web each check
 that in Stripe. Until then the buyer gets the Support page, and the attempt
 recovers by itself once Stripe ends the subscription. Builder has a team version
-of both signup alerts: `team-expired-still-payable` (act now) and
-`team-invoices-forbidden`. The steps are the same as for the signup ones, with two
-differences:
+of each signup alert: `team-expired-still-payable` and `team-closed-unchecked`
+(both act now), and `team-invoices-forbidden`. The steps are the same as for the
+signup ones, with two differences:
 
 - **Voiding stops a double payment, but doesn't let the buyer continue.** They
   wait until the subscription has ended too, about 23 hours after it was created.

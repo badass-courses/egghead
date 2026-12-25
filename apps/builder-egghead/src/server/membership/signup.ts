@@ -13,7 +13,7 @@ import {
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import type { Client, Environment } from './requests'
-import { assertSettled, readBilling } from './session-billing'
+import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
@@ -145,13 +145,15 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 	// Paid, or closed by another click, since the session was read.
 	if (!canCloseSession(await readBilling(stripe, session, 'signup')))
 		return finished(stripe, await readAgain(stripe, session.id), true)
+	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
+	// for 24 hours. A repeated close is refused by Stripe and read again below.
 	const closed = await stripe.checkout.sessions
-		.expire(session.id, {}, { idempotencyKey: `egghead-signup-expire:${session.id}` })
+		.expire(session.id)
 		.catch(async (error: unknown) => {
 			// Sol r4 pay p2: the buyer may pay between the retrieve and the expire,
 			// and Stripe then refuses the expire. A finished session reports its
 			// status, so web shows already paid; anything else stays an error.
-			const again = await readAgain(stripe, session.id)
+			const again = await readAfterFailedClose(readAgain(stripe, session.id), 'signup', session.id)
 			if (again.status === 'open') throw error
 			return again
 		})

@@ -97,6 +97,7 @@ export function hostedMembershipCheckout({
   returnTo,
   discount,
   lapsedReturner,
+  expiresAt,
 }: {
   userId: string;
   organizationId: string;
@@ -113,6 +114,8 @@ export function hostedMembershipCheckout({
   discount?: { coupon: string; snapshot: string };
   /** The start cleared an ended-only Rails history through routing. */
   lapsedReturner?: boolean | undefined;
+  /** Unix seconds; omitted, Stripe keeps a session open for 24 hours. */
+  expiresAt?: number | undefined;
 }) {
   const suffix = returnQuery(returnTo);
   const metadata = {
@@ -131,6 +134,7 @@ export function hostedMembershipCheckout({
     ...(discount ? { egghead_discount: discount.snapshot } : {}),
   };
   return {
+    ...(expiresAt ? { expires_at: expiresAt } : {}),
     mode: "subscription" as const,
     payment_method_types: ["card"] satisfies ["card"],
     line_items: [{ price: stripePriceId, quantity }],
