@@ -2785,6 +2785,45 @@ async function verifyEmail(userId: string, verified: boolean) {
     [verified, userId],
   );
 }
+/** What scripts/team-administrator-change.ts writes here, for a teammate who
+ * already has a seat. Its own suite proves the script. */
+async function makeTeamAdministrator(stripeSubscriptionId: string, from: string) {
+  const pool = getEggheadMysqlPool();
+  const id = checkoutSubscriptionId(stripeSubscriptionId);
+  const userId = "next-" + randomUUID();
+  const email = userId + "@example.invalid";
+  await pool.query(
+    "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+    [userId, email],
+  );
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id,organizationId,invitedById,userId,fields) SELECT ?,organizationId,?,?,JSON_OBJECT() FROM egghead_Subscription WHERE id = ?",
+    ["om-" + userId, from, userId, id],
+  );
+  await pool.query(
+    `UPDATE egghead_Subscription SET fields = JSON_ARRAY_APPEND(
+       JSON_SET(fields, '$.ownerId', ?, '$.membershipState.ownerId', ?),
+       '$.membershipState.assignments', JSON_OBJECT('userId', ?, 'assignedAt', ?)) WHERE id = ?`,
+    [userId, userId, userId, Date.now(), id],
+  );
+  await pool.query(
+    `UPDATE egghead_MerchantCustomer SET userId = ? WHERE id =
+       (SELECT merchantCustomerId FROM egghead_MerchantSubscription WHERE identifier = ?)`,
+    [userId, stripeSubscriptionId],
+  );
+  return { userId, email };
+}
+async function teamRecords(stripeSubscriptionId: string) {
+  const [rows] = await getEggheadMysqlPool().query(
+    `SELECT s.*, mc.userId AS payer, mc.identifier AS customer FROM egghead_Subscription s
+     JOIN egghead_MerchantSubscription ms ON ms.id = s.merchantSubscriptionId
+     JOIN egghead_MerchantCustomer mc ON mc.id = ms.merchantCustomerId WHERE s.id = ?`,
+    [checkoutSubscriptionId(stripeSubscriptionId)],
+  );
+  const [row] = z.array(z.record(z.string(), z.unknown())).parse(rows);
+  assert.ok(row);
+  return row;
+}
 const alertLines = (errors: { mock: { calls: unknown[][] } }, code: string) =>
   errors.mock.calls.filter(([line]) => String(line).includes(`alert=${code} `)).map(String);
 
@@ -3014,6 +3053,48 @@ for (const guest of [true, false]) {
     expect(await checkout.seatHolders()).toHaveLength(1);
     expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
     if (!guest) expect(await checkout.marker()).toBeNull();
+    errors.mockRestore();
+  });
+
+  it(`a ${buyer}'s order sent again after the team got a new administrator changes nothing`, async () => {
+    const checkout = await start("annual", 5, guest);
+    const { order, opened, db } = checkout;
+    const event = await deliver(checkout, false);
+    const first = worker(checkout, event);
+    expect((await first.run()).status).toBe("active");
+    const [owner] = first.owners;
+    assert.ok(owner);
+    const next = await makeTeamAdministrator(order.subscription.id, owner);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const team = () => teamRecords(order.subscription.id);
+    const before = await team();
+    const again = async () => {
+      const { run, owners, welcomes } = worker(checkout, event);
+      expect(await run()).toMatchObject({ status: "skipped" });
+      expect(owners).toEqual([]);
+      expect(welcomes).toEqual([]);
+      expect(await team()).toEqual(before);
+      // The order was finished, and a refused repeat doesn't mark it held.
+      expect(
+        await recordHeldTeamOrder(opened.id, {
+          db: () => db,
+          readSession: (id) => checkout.paymentsAdapter.getTeamCheckoutSession(id),
+          now: () => new Date(),
+        }),
+      ).toBe("finished");
+      expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
+      expect((await getOwnedTeamSubscription(next.userId))?.usedSeats).toBe(2);
+      expect(await getOwnedTeamSubscription(owner)).toBeNull();
+      expect(await getBillingSubscriptionForUser(owner)).toBeNull();
+    };
+    // Our records have moved and Stripe hasn't, then both have.
+    await again();
+    order.customer.email = next.email;
+    if (!guest) {
+      Object.assign(order.customer.metadata, { userId: next.userId });
+      Object.assign(order.subscription.metadata, { userId: next.userId });
+    }
+    await again();
     errors.mockRestore();
   });
 

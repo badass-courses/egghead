@@ -400,6 +400,11 @@ therefore survives a bare change of the user's address. Change an address only
 with `pnpm member:email-change` (`docs/runbooks/member-email-change.md`),
 which also ends every session and unused link.
 
+Change who runs a team only with `pnpm team:administrator-change`
+(`docs/runbooks/team-administrator-change.md`). It moves our records and Stripe
+together. The original checkout's event is refused if it is sent again after
+that, which changes nothing but raises `paid-checkout-without-access`.
+
 ### Before turning it on
 
 1. Apply `apps/web/src/signup/migrations/0002-native-signup-intent.sql`
