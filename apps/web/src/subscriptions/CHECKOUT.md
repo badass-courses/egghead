@@ -351,7 +351,13 @@ wording, says not to pay again, and shows the Support reference.
 
 An address whose paid intent is parked with Support gets no link: a plain
 "we received your payment, Support is setting up your access" note naming
-support@egghead.io.
+support@egghead.io. So does a team order recorded as paid but not delivered yet.
+Both are checked before any link to the existing site or to Support. If that
+check can't be read, nothing is sent and `[signup] Native signup start failed`
+is logged. It reads our own record, not Stripe, so it can't see a payment that
+hasn't reached us, or one held without a park (see "What a held signup raises").
+An address with an account here still gets its sign-in link: signed-in checkout
+checks for a payment already made before it opens another.
 
 A sign-in link belongs to the CourseBuilder user it was minted for, not the
 mailbox it went to. It works once within 24 hours, and the click re-reads

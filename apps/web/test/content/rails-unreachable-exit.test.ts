@@ -565,6 +565,7 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       route: () => resolveSignupRoute(input, data),
       intentStoreReady: async () => true,
       identityHmac: async () => "fixture",
+      hasHeldPayment: async () => false,
       issueCheckoutLink,
       existingUserId: async () => null,
       issueSignInLink: vi.fn(),

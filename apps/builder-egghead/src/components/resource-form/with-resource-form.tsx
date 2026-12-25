@@ -1,5 +1,4 @@
 import * as React from 'react'
-import { env } from '@/env.mjs'
 import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { ResourceType as ResourceTypeFromTypes } from '@/lib/resource-types'
 import { ResourceCreationConfig } from '@/lib/resources'
@@ -179,11 +178,6 @@ export interface ResourceFormProps<
 	resource: T
 	form?: UseFormReturn<T>
 }
-/**
- * Default tools available in the resource editor
- * These tools are automatically included in every resource form
- */
-const defaultTools: BaseTool[] = [{ id: 'assistant' }]
 
 /**
  * Higher-order component that provides common resource form functionality.
@@ -195,7 +189,6 @@ const defaultTools: BaseTool[] = [{ id: 'assistant' }]
  * - Mobile/desktop responsive form rendering
  * - Standardized tool panel integration
  * - List editor integration
- * - Resource chat capabilities
  * - Image upload support
  *
  * @template T - Resource type extending ContentResource with BaseResourceFields
@@ -241,10 +234,7 @@ export function withResourceForm<
 		const ResourceFormComponent = EditResourcesForm
 
 		// Revert back to original processing of custom tools without resource injection
-		const tools = [
-			...defaultTools,
-			...(config.customTools ?? []),
-		] as ResourceTool[]
+		const tools = (config.customTools ?? []) as ResourceTool[]
 
 		// Extract available resource types and default resource type based on config format
 		let availableResourceTypes: string[] = ['article']
@@ -334,7 +324,9 @@ export function withResourceForm<
 						},
 					]}
 					sendResourceChatMessage={sendResourceChatMessage}
-					hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+					// Required by the package, but only its AI assistant uses it, and that
+					// needs the live-update service, which has shut down.
+					hostUrl=""
 					user={session?.user}
 					tools={tools}
 					theme={forcedTheme || theme}
