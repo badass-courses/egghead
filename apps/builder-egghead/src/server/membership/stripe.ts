@@ -172,7 +172,7 @@ async function expire(stripe: Client, input: Expire, env: Environment) {
 			// The buyer may pay between the read and the expire, and Stripe then
 			// refuses it. A finished session reports its status; anything else
 			// stays an error.
-			const again = await readAfterFailedClose(read(), 'individual', session.id)
+			const again = await readAfterFailedClose(read(), 'individual', session.id, error)
 			if (again.status === 'open') throw error
 			return again
 		})
