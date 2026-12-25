@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { useForm, type UseFormReturn } from "react-hook-form";
+import { useForm, type FieldValues, type UseFormReturn } from "react-hook-form";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // There is no DOM here, and a server render runs no effects. So the field's own
@@ -42,7 +42,7 @@ const savedAfterMount = async (
 ) => {
   let form: UseFormReturn | undefined;
   const Editor = () => {
-    const editorForm = useForm({ defaultValues: { fields: { videoResourceId: saved } } });
+    const editorForm = useForm<FieldValues>({ defaultValues: { fields: { videoResourceId: saved } } });
     form = editorForm;
     return createElement(ContentVideoResourceField, {
       resource: { id: "event_1", fields: {} },
