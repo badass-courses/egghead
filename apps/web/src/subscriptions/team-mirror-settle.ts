@@ -2,6 +2,7 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { readSessionBilling } from "@egghead/core/session-billing";
 import { z } from "zod";
+import { guestTeamAttemptForLink } from "../signup/native-signup-intent-store";
 import { signupIdentityHmac } from "../signup/native-signup-runtime";
 import { safeErrorSummary } from "./alerts";
 import type { getMembershipServices } from "./catalog";
@@ -95,13 +96,88 @@ export async function settleTeamMirror(
 /** A paid team order is the billing check's to refuse (`billing-elsewhere`).
  * Anything else, a plan still ending or a session that can't be read, waits. */
 async function afterRefusedClose(services: Services, sessionId: string) {
+  return (await sessionShowsPaid(services, sessionId))
+    ? ("proceed" as const)
+    : ("pending" as const);
+}
+
+/** The team session shows a paid invoice. False when it can't be read. */
+async function sessionShowsPaid(services: Services, sessionId: string) {
   const { stripe } = services.payments;
-  const paid = await stripe.checkout.sessions
+  return stripe.checkout.sessions
     .retrieve(sessionId)
     .then((session) => readSessionBilling(stripe, session))
     .then((billing) => billing?.invoices.includes("paid") === true)
     .catch(() => false);
-  return paid ? ("proceed" as const) : ("pending" as const);
+}
+
+/**
+ * Before a signed-out individual click claims its link, settle that buyer's own
+ * team attempt, as settleTeamMirror does for a signed-in buyer. Only the holder
+ * of a valid, unused link gets past `guestTeamAttemptForLink`, and nothing here
+ * spends the link:
+ * - `proceed`: nothing to settle, or the team session is now closed and
+ *   settled (`pay_expired`). The claim then starts a fresh individual attempt;
+ * - `pending`: a team create may still be in flight, or builder refused the
+ *   close (a plan still ending, or any error). A retry of the same link works;
+ * - `paid`: a team payment arrived, before or during the close. No checkout.
+ * Two clicks at once both ask builder to close the same session, which is
+ * idempotent. Only one claim spends the link, so at most one checkout opens.
+ */
+export async function settleGuestTeamAttempt(
+  services: Services,
+  linkToken: unknown,
+  now: Date,
+): Promise<"proceed" | "pending" | "paid"> {
+  const db = getMembershipDatabase();
+  const found = await guestTeamAttemptForLink(db, { linkToken, now });
+  if (found.kind === "none") return "proceed";
+  if (found.kind === "held") return guestLeft("paid", "team-payment-held");
+  if (found.kind === "opening") return guestLeft("pending", "team-create-in-flight");
+  try {
+    const row = await db.transaction((tx) => lockIdentity(tx, found.identityHmac));
+    if (!row || row.userId !== null || row.state !== "pay_open" || !row.sessionId)
+      return guestLeft("pending", "changed");
+    if (!row.attemptOrder) return guestLeft("pending", "no-pin");
+    const attempt: PaymentAttempt = {
+      identityHmac: found.identityHmac,
+      intentId: row.intentId,
+      userId: null,
+      attempt: row.attempt,
+      pin: readPaymentPin(row.attemptOrder),
+      startedAt: row.attemptStartedAt,
+    };
+    const state = await closeTeamAttempt(
+      services,
+      attempt,
+      row.sessionId,
+      { email: found.email },
+      null,
+    ).catch((error: unknown) => {
+      console.warn(GUEST_TEAM_ATTEMPT_LEFT, {
+        reason: "close-refused",
+        error: safeErrorSummary(error),
+      });
+      return "refused" as const;
+    });
+    if (state === "pay_expired") {
+      console.warn(GUEST_TEAM_ATTEMPT_SETTLED, { outcome: "closed" });
+      return "proceed";
+    }
+    if (await sessionShowsPaid(services, row.sessionId)) return guestLeft("paid", "paid");
+    return state === "refused" ? "pending" : guestLeft("pending", "still-open");
+  } catch (error) {
+    console.warn(GUEST_TEAM_ATTEMPT_LEFT, { reason: "error", error: safeErrorSummary(error) });
+    return "pending";
+  }
+}
+
+export const GUEST_TEAM_ATTEMPT_SETTLED = "[signup] Cleared an abandoned team checkout";
+export const GUEST_TEAM_ATTEMPT_LEFT = "[signup] Kept a team checkout attempt";
+
+function guestLeft<T extends "pending" | "paid">(result: T, reason: string) {
+  console.warn(GUEST_TEAM_ATTEMPT_LEFT, { reason });
+  return result;
 }
 
 function settled(outcome: string) {

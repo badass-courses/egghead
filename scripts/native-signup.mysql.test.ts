@@ -946,6 +946,7 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
         },
       },
       {
+        settleTeam: async () => "proceed",
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
         route: async () => ({ kind: "cb_new" }),
         restart: async () => undefined,

@@ -430,6 +430,7 @@ function checkoutDeps(
 ) {
   const calls: string[] = [];
   const deps: SignupCheckoutDeps = {
+    settleTeam: async () => "proceed",
     claim: async (token) => {
       calls.push(`claim:${token === LINK}`);
       return claimed;

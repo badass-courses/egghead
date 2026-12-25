@@ -19,6 +19,8 @@ type Database = ReturnType<typeof getMembershipDatabase>;
 export const SIGNUP_CHECKOUT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 const OPEN_STATES = ["started", "opening", "session_open"] as const;
+/** A guest's closed team attempt: its next individual link starts afresh. */
+const OFFER_STATES = [...OPEN_STATES, "pay_expired"] as const;
 const HMAC = /^[0-9a-f]{64}$/;
 const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43,44})$/;
 
@@ -217,7 +219,12 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
                 intentId,
                 email: input.emailNormalized,
                 state: intent.state,
-                ...(OPEN_STATES.some((state) => state === intent.state) ? { attemptOrder } : {}),
+                // A guest's closed team attempt takes the individual offer too;
+                // nothing reads that expired team pin again.
+                ...(OPEN_STATES.some((state) => state === intent.state) ||
+                (intent.state === "pay_expired" && intent.userId === null)
+                  ? { attemptOrder }
+                  : {}),
                 expiresAt,
                 updatedAt: now,
               },
@@ -291,6 +298,16 @@ export function readSignupOrder(value: string | null) {
   return { order: checkoutOrder.parse(raw), quote: null, linkHash: null };
 }
 
+/** Like readSignupOrder, but a closed team attempt's leftover pin (from a link
+ * sent before issue stored the individual offer there) reads as no order. */
+function readOfferOrder(value: string | null) {
+  try {
+    return readSignupOrder(value);
+  } catch {
+    return { order: null, quote: null, linkHash: null };
+  }
+}
+
 function encodeSignupOrder(
   pending: { quote: SignupQuote; linkHash: string } | null,
   order: SignupCheckoutOrder | null,
@@ -315,13 +332,14 @@ export async function reviewSignupQuote(database: Database, token: string, now: 
     .where(
       and(
         eq(nativeSignupIntents.intentId, link.intentId),
-        inArray(nativeSignupIntents.state, [...OPEN_STATES]),
+        inArray(nativeSignupIntents.state, [...OFFER_STATES]),
+        isNull(nativeSignupIntents.userId),
         gt(nativeSignupIntents.expiresAt, now),
       ),
     )
     .limit(1);
   if (!intent) return null;
-  const pending = readSignupOrder(intent.attemptOrder);
+  const pending = readOfferOrder(intent.attemptOrder);
   return pending.linkHash === link.secretHash ? pending.quote : null;
 }
 
@@ -370,11 +388,55 @@ async function lockSignupLinkIntent(tx: Transaction, intentId: string) {
       sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
       expiresAt: nativeSignupIntents.expiresAt,
       attemptOrder: nativeSignupIntents.attemptOrder,
+      userId: nativeSignupIntents.userId,
     })
     .from(nativeSignupIntents)
     .where(eq(nativeSignupIntents.intentId, intentId))
     .for("update");
   return intent;
+}
+
+/**
+ * The guest team attempt behind a valid, unused individual link, read under
+ * the intent lock without spending the link. Only the link's holder may close
+ * that team checkout: the address typed into a form proves nothing. `none` for
+ * an invalid link (the claim then refuses it) or a row with no team attempt to
+ * settle; `held` for a team payment that arrived and awaits fulfilment or
+ * review.
+ */
+export async function guestTeamAttemptForLink(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+): Promise<
+  | { readonly kind: "none" }
+  | { readonly kind: "opening" }
+  | { readonly kind: "held" }
+  | { readonly kind: "open"; readonly identityHmac: string; readonly email: string }
+> {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return { kind: "none" };
+  return database.transaction(async (tx) => {
+    const intent = await lockSignupLinkIntent(tx, parsed.intentId);
+    if (!intent?.email || intent.userId !== null || intent.expiresAt <= input.now)
+      return { kind: "none" } as const;
+    const [link] = await tx
+      .select({ token: verificationTokens.token })
+      .from(verificationTokens)
+      .where(
+        and(
+          eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
+          eq(verificationTokens.token, parsed.secretHash),
+          gt(verificationTokens.expires, input.now),
+        ),
+      )
+      .limit(1);
+    if (!link) return { kind: "none" } as const;
+    if (intent.state === "pay_opening") return { kind: "opening" } as const;
+    if (isHeldPayment(intent.state)) return { kind: "held" } as const;
+    if (intent.state === "pay_open" && intent.sessionId)
+      return { kind: "open", identityHmac: intent.identityHmac, email: intent.email } as const;
+    return { kind: "none" } as const;
+  });
 }
 
 // Only locates the buyer lock. reservePaymentAttempt rechecks this address
@@ -412,13 +474,15 @@ export async function claimSignupCheckoutLink(
       const intent = await lockSignupLinkIntent(tx, parsed.intentId);
       if (
         !intent?.email ||
-        (intent.state !== "started" &&
-          intent.state !== "opening" &&
-          intent.state !== "session_open") ||
+        !OFFER_STATES.some((state) => state === intent.state) ||
+        (intent.state === "pay_expired" && intent.userId !== null) ||
         intent.expiresAt.getTime() <= now.getTime()
       )
         return null;
-      const { quote, linkHash, order } = readSignupOrder(intent.attemptOrder);
+      const { quote, linkHash, order } =
+        intent.state === "pay_expired"
+          ? readOfferOrder(intent.attemptOrder)
+          : readSignupOrder(intent.attemptOrder);
       if (
         quote
           ? linkHash !== parsed.secretHash
@@ -426,7 +490,7 @@ export async function claimSignupCheckoutLink(
       )
         return null;
       if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
-      if (quote && intent.state !== "started")
+      if (quote && intent.state !== "started" && intent.state !== "pay_expired")
         await tx
           .update(nativeSignupIntents)
           .set({ attemptOrder: order ? JSON.stringify(order) : null, updatedAt: now })
@@ -456,6 +520,9 @@ export async function claimSignupCheckoutLink(
               : {}),
           },
         } as const;
+      // From `started`, or a guest's closed team attempt: the next attempt
+      // number keys new Stripe calls, and the team session is no longer this
+      // intent's.
       const attempt = intent.attempt + 1;
       await tx
         .update(nativeSignupIntents)
@@ -464,6 +531,8 @@ export async function claimSignupCheckoutLink(
           attempt,
           attemptStartedAt: now,
           attemptOrder: null,
+          sessionId: null,
+          sessionExpiresAt: null,
           updatedAt: now,
         })
         .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));

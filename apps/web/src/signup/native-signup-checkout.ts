@@ -52,6 +52,10 @@ export type SignupCheckoutOpen =
   | { readonly kind: "refused"; readonly reason: SignupCheckoutRefusal };
 
 export type SignupCheckoutDeps = {
+  /** Settle this link's own team attempt before the claim, without spending
+   * the link: `pending` while it can't be settled yet, `paid` once a team
+   * payment arrived (settleGuestTeamAttempt). */
+  readonly settleTeam: (linkToken: unknown, now: Date) => Promise<"proceed" | "pending" | "paid">;
   readonly claim: (linkToken: unknown, now: Date) => Promise<ClaimedSignupCheckout | null>;
   /** Slice 1's route, read fresh at the click: an identity can change since start. */
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
@@ -89,6 +93,11 @@ export async function continueSignupCheckout(
   input: { readonly linkToken: unknown; readonly selection: SignupCheckoutSelection },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
+  // A team checkout this buyer left open would refuse the link for good.
+  const team = await deps.settleTeam(input.linkToken, deps.now());
+  if (team === "pending") return { kind: "refused", reason: "checkout-pending" };
+  // The team order's own payment: never a second checkout.
+  if (team === "paid") return { kind: "refused", reason: "billing-elsewhere" };
   const claimed = await deps.claim(input.linkToken, deps.now());
   if (!claimed) return { kind: "link_invalid" };
   const route = await deps.route(claimed.emailNormalized);
