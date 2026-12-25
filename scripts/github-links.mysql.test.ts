@@ -1568,7 +1568,8 @@ void test("a cleared note lets the next links run copy the link again", async ()
 // --- Undoing one change ------------------------------------------------------
 
 /** The runbook's own SQL, so its steps and these tests can't drift apart: the
- * statements that make the change, then the check that comes after them. */
+ * statements that make the change, the check that comes after them, and what
+ * to do once that returns no rows. */
 async function runbookSql(heading: string, values: Record<string, string>) {
   const runbook = await file("../docs/runbooks/github-links.md");
   const section = must(must(runbook.split(`#### ${heading}\n`)[1]).split(/^#{2,4} /m)[0]);
@@ -1590,11 +1591,12 @@ async function runbookSql(heading: string, values: Record<string, string>) {
         .filter((statement) => statement.sql);
     });
   assert.equal(blocks.length, 2);
-  return { change: must(blocks[0]), check: must(must(blocks[1])[0]).sql };
+  const [check, ...finish] = must(blocks[1]);
+  return { change: must(blocks[0]), check: must(check).sql, finish };
 }
 /** Does what the runbook says, `ROLLBACK` included. Returns who has the link after it. */
 async function followRunbook(heading: string, values: Record<string, string>) {
-  const { change, check } = await runbookSql(heading, values);
+  const { change, check, finish } = await runbookSql(heading, values);
   try {
     await mapInOrder(change, async ({ sql, changesOne }) => {
       const [result] = await db.query(sql);
@@ -1604,7 +1606,9 @@ async function followRunbook(heading: string, values: Record<string, string>) {
     await db.query("ROLLBACK");
     throw error;
   }
-  return (await readRows(check)).map((row) => row["userId"]);
+  const holders = (await readRows(check)).map((row) => row["userId"]);
+  if (holders.length === 0) await mapInOrder(finish, ({ sql }) => db.query(sql));
+  return holders;
 }
 const written = z.object({ affectedRows: z.number() });
 const signedIn = async () =>
@@ -1717,6 +1721,67 @@ void test("the check after a take-out shows a link that a lost connection left b
   await mapInOrder(change.slice(taken), ({ sql }) => db.query(sql));
   assert.deepEqual(await signedIn(), []);
   assert.deepEqual(await readRows(check), [{ userId: "member-1" }]);
+});
+
+void test("a sign-in that had already begun doesn't outlast the take-out", async () => {
+  await link(101, await member(1));
+  await signIn("member-1");
+  const values = { USER_ID: "member-1", GITHUB_ID: "github-101" };
+  const { change, check, finish } = await runbookSql(TAKE_OUT, values);
+  assert.equal(must(change.at(-1)).sql, "COMMIT");
+  const signingIn = await mysql.createConnection({ uri: schemaUrl.href });
+  try {
+    await mapInOrder(change.slice(0, -1), ({ sql }) => db.query(sql));
+    // It found the link before, and stores its session under the same lock.
+    await signingIn.query("START TRANSACTION");
+    const waiting = signingIn.query("SELECT id FROM egghead_User WHERE id = 'member-1' FOR UPDATE");
+    await db.query("COMMIT");
+    await waiting;
+    await signingIn.query(
+      "INSERT INTO egghead_Session (sessionToken, userId, expires) VALUES ('session-member-1', 'member-1', UTC_TIMESTAMP())",
+    );
+    await signingIn.query("COMMIT");
+  } finally {
+    await signingIn.end();
+  }
+  assert.deepEqual(await readRows(check), []);
+  assert.deepEqual(await signedIn(), ["member-1"]);
+  await mapInOrder(finish, ({ sql }) => db.query(sql));
+  assert.deepEqual(await signedIn(), []);
+});
+
+void test("the runbook takes a wrongly moved link from the member who got it", async () => {
+  await link(100, await member(1));
+  onRails(1, 100);
+  onRails(2, 100);
+  const moved = await plan({ github: 100, to: await member(2) });
+  const { receipt } = await moved.apply();
+  const { action, outcome: result, userId, github } = must(receipt[1]);
+  assert.deepEqual([action, result, userId], ["move", "done", "member-2"]);
+  await signIn("member-1");
+  await signIn("member-2");
+  const values = { USER_ID: String(userId), GITHUB_ID: String(github) };
+  assert.deepEqual(await followRunbook(TAKE_OUT, values), []);
+  assert.deepEqual(await links(), {});
+  assert.deepEqual(await signedIn(), ["member-1"]);
+});
+
+void test("a plan or a receipt that is already there is never written over", async () => {
+  await member(1, { fields: NOTED });
+  const stored = await fields("member-1");
+  const request = await noteRequest("member-1");
+  const drafted = await draft(request);
+  const plannedText = await readFile(drafted.path, "utf8");
+  await refuses(
+    run([...request, "--made-by", "The Maker", "--plan", drafted.path]),
+    "INPUT_INVALID",
+  );
+  assert.equal(await readFile(drafted.path, "utf8"), plannedText);
+  const { argv, receipt } = await applyArgs(drafted);
+  await writeFile(receipt, "an earlier receipt", { mode: 0o600 });
+  await refuses(run(argv), "INPUT_INVALID");
+  assert.equal(await readFile(receipt, "utf8"), "an earlier receipt");
+  assert.deepEqual(await fields("member-1"), stored, "and nothing changes");
 });
 
 void test("the runbook puts back the same link, unless the member has changed", async () => {

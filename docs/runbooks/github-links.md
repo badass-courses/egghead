@@ -180,10 +180,13 @@ link.** It would put old links back.
 `plan.json` and the receipts hold what you need. The receipt has `userId` and
 `github`, and the plan also has `railsId` and `emailSha256`. Undo only a change whose
 line says `done`. After a crash, one of ours can be missing from its receipt and say
-`already` in the next one.
+`already` in the next one. If it does, stop and ask Piston and Lockjaw.
 
-**A move isn't covered here.** The plan has the values of the member who got the link,
-not of the one who had it. Stop, and ask Piston and Lockjaw.
+**A wrong move is only half covered.** Its entry has the values of the member who got
+the link, not of the one who had it. While GitHub sign-in is off, stop and ask Piston
+and Lockjaw. Once it is on,
+[take the link out](#take-out-a-link-that-shouldnt-have-been-added) for the member who
+got it, then ask about the one who had it.
 
 ### While GitHub sign-in is off
 
@@ -210,15 +213,16 @@ not yet on PlanetScale.** Try it on a PlanetScale branch before it is needed.
 1. Put the real values in place of the words in capitals, in every statement. **Do this
    before you start: PlanetScale ends a transaction after 20 seconds.**
 2. **A second person checks them.** They must all come from one entry in `plan.json`,
-   under `additions` to take a link out or `removals` to put one back. That link's line
-   in the receipt must say `done`.
+   under `additions` or `moves` to take a link out, or `removals` to put one back. That
+   link's line in the receipt must say `done`.
 3. Connect to the primary with `mysql --skip-reconnect` and a login that can write.
    Without that flag, the client connects again by itself and carries on as if nothing
    happened.
 4. Run one statement at a time. Where it says `must change 1 row` and it doesn't, run
    `ROLLBACK` instead of the rest.
 5. **After any error, stop, open a new session and run the check first.** If it doesn't
-   show the change, start again from the first statement. After an error, `COMMIT` can
+   show the change, start again from the first statement, except after a duplicate key
+   error. For a put-back, do its step 1 again before that. After an error, `COMMIT` can
    say OK and change nothing.
 6. After `COMMIT`, run the check under it. **Only the check shows that it worked.**
 
@@ -238,16 +242,21 @@ DELETE FROM egghead_Session WHERE userId = 'USER_ID';
 COMMIT;
 ```
 
-This must return no rows:
+The check must return no rows. Then **wait 30 seconds and end their sessions once
+more.** A GitHub sign-in that had already begun can still finish after the `COMMIT`,
+within 10 seconds.
 
 ```sql
 SELECT userId FROM egghead_Account
 WHERE provider = 'github' AND providerAccountId = 'GITHUB_ID';
+-- 30 seconds later, if that returned no rows
+DELETE FROM egghead_Session WHERE userId = 'USER_ID';
 ```
 
-**If the first `DELETE` changed 0 rows, stop, run the check, and tell Piston and
-Lockjaw.** The member's sessions are still live. If the check returns a row, so is the
-link, and we don't know what changed it: signing in never writes a link or a token.
+**If the first `DELETE` changed 0 rows, run `ROLLBACK`, then only the `SELECT` of the
+check, and tell Piston and Lockjaw.** The member's sessions are still live. If the
+check returns a row, so is the link, and we don't know what changed it: signing in
+never writes a link or a token.
 
 #### Put back a link that shouldn't have been removed
 
@@ -312,13 +321,16 @@ to the address on file and wait for the member's reply from it.
 
    ```sh
    pnpm github:links --clear-note "$PRIVATE/request.json" --made-by "Your name" \
-     --plan "$PRIVATE/plan.json" --database "$DATABASE" --branch "$BRANCH" \
-     | tee "$PRIVATE/dry-run.txt"
+     --plan "$PRIVATE/clear-note-plan.json" --database "$DATABASE" --branch "$BRANCH" \
+     | tee "$PRIVATE/clear-note-dry-run.txt"
    ```
 
-3. **A second person** compares `userId` in `plan.json` with what Support asked for,
-   and approves it. Apply it with the command in step 5 above, using this plan. It
-   says `"clearNote":"done"`.
+   The tool never writes over a plan or a receipt. It refuses with `INPUT_INVALID`.
+
+3. **A second person** compares `userId` in `clear-note-plan.json` with what Support
+   asked for, and approves it. Apply it with the command in step 5 above, using this
+   plan and `--receipt "$PRIVATE/clear-note-receipt.jsonl"`. It says
+   `"clearNote":"done"`.
 
 4. Tell the member that their egghead address must be verified on GitHub. This gives
    back no link, so the address is how GitHub finds them.
