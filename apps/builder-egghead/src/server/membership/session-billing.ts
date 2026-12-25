@@ -39,7 +39,7 @@ export async function assertSettled(stripe: Client, session: Session, flow: Flow
 	const billing = await readBilling(stripe, session, flow)
 	if (isSessionSettled(billing)) return
 	if (!justClosed || !isSettling(billing)) payable(flow, billing)
-	return readAgain(stripe, session, flow, billing, SETTLE_READS - 1, Date.now())
+	return readAgain(stripe, session, flow, billing, SETTLE_READS - 1, performance.now())
 }
 
 async function readAgain(
@@ -52,15 +52,31 @@ async function readAgain(
 ): Promise<void> {
 	await pause(SETTLE_GAP_MS)
 	// No new read once the limit has passed, however slow Stripe was.
-	if (Date.now() - since >= SETTLE_LIMIT_MS) payable(flow, last)
-	// A read that fails now still reports what the last one saw.
-	const billing = await readBilling(stripe, session, flow).catch((error: unknown) => {
+	if (performance.now() - since >= SETTLE_LIMIT_MS) payable(flow, last)
+	// A read that fails or hangs now still reports what the last one saw.
+	const billing = await withinReadLimit(readBilling(stripe, session, flow)).catch((error: unknown) => {
 		logPayable(flow, last)
 		throw error
 	})
 	if (isSessionSettled(billing)) return
 	if (left <= 1 || !isSettling(billing)) payable(flow, billing)
 	return readAgain(stripe, session, flow, billing, left - 1, since)
+}
+
+/** Stripe's own client timeout is 80 s, longer than the function may run, so a
+ * stuck re-read would be killed with no alert. Each re-read gets 3 s. Uses the
+ * global timer, not `pause`.
+ */
+async function withinReadLimit<T>(read: Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const limit = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error('Stripe read took too long')), SETTLE_READ_TIMEOUT_MS)
+	})
+	try {
+		return await Promise.race([read, limit])
+	} finally {
+		clearTimeout(timer)
+	}
 }
 
 /** The one sign that an old invoice may still be payable. Logged once per
@@ -78,13 +94,15 @@ function payable(flow: Flow, billing: SessionBilling | null): never {
  * the expire call: 20 of 20 test-mode closes, individual and team, read settled
  * on the first read. Stripe doesn't promise that, so a session just closed that
  * is only part way there is read again: up to three more times, 500 ms apart,
- * and no new read once 2 s have passed since the first. That is 1.5 s of pauses
- * plus up to 6 Stripe calls. Web gives the whole builder call 15 s, and the
- * membership route allows 30 (`maxDuration`).
+ * and no new read once 2 s have passed since the first. Each re-read may take
+ * at most 3 s. That is 1.5 s of pauses plus up to 6 Stripe calls, and no more
+ * than about 2 s + 3 s past the first unsettled read. Web gives the whole
+ * builder call 15 s, and the membership route allows 30 (`maxDuration`).
  */
 export const SETTLE_READS = 4
 export const SETTLE_GAP_MS = 500
 export const SETTLE_LIMIT_MS = 2000
+export const SETTLE_READ_TIMEOUT_MS = 3000
 
 /** Still on the way to settled: the plan is `incomplete` or has ended, and
  * every invoice is `open` or `void`. A paid, draft or uncollectible invoice, or

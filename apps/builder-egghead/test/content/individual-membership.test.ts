@@ -10,7 +10,13 @@ import {
 import { BUILDER_HOST, MEMBER_PATH, SETUP_PATH, openMembershipReply } from '@egghead/core/membership-request'
 import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
-import { BILLING_ALERTS, SETTLE_GAP_MS, SETTLE_LIMIT_MS, SETTLE_READS } from '../../src/server/membership/session-billing'
+import {
+	BILLING_ALERTS,
+	SETTLE_GAP_MS,
+	SETTLE_LIMIT_MS,
+	SETTLE_READ_TIMEOUT_MS,
+	SETTLE_READS,
+} from '../../src/server/membership/session-billing'
 import { decideAccess } from '../../src/server/access-policy'
 
 import {
@@ -696,20 +702,58 @@ it('native signup expire: a read that fails during the wait refuses at once, and
 	const detail = { stripeSubscriptionId: 'sub_declined', subscription: 'incomplete', invoices: ['open'] }
 	expect(log.mock.calls).toEqual([[`${BILLING_ALERTS.signup.payable} ${JSON.stringify(detail)}`]])
 })
+it('the settle limits: no new read after 2 s, and 3 s for each re-read', () => {
+	expect(SETTLE_LIMIT_MS).toBe(2000)
+	expect(SETTLE_READ_TIMEOUT_MS).toBe(3000)
+})
 it('native signup expire: no new read starts once the time limit has passed, however slow Stripe is', async () => {
-	vi.useFakeTimers({ toFake: ['Date'] })
 	const f = declinedSession()
 	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
 	f.state.onExpire = () => Object.assign(f.state, untouched)
-	// Each wait, with its slow read, takes just over half the limit.
-	pause.mockImplementation(async () => {
-		vi.setSystemTime(Date.now() + SETTLE_LIMIT_MS / 2 + 100)
+	// Every Stripe read is slow: each one moves the clock past the limit.
+	let clock = 0
+	vi.spyOn(performance, 'now').mockImplementation(() => clock)
+	f.readPlan.mockImplementation(async () => {
+		clock += SETTLE_LIMIT_MS + 100
+		return { id: 'sub_declined', livemode: true, customer: guest.id, status: f.state.subscription }
 	})
 	expect(await f.send()).toBe(503)
 	expect(pause).toHaveBeenCalledTimes(2)
-	// The read before the close, the first after it, and one more: not a fourth.
+	// The read before the close, the first after it, and one more: the next
+	// would start past the limit.
 	expect(f.readPlan).toHaveBeenCalledTimes(3)
 	const detail = { stripeSubscriptionId: 'sub_declined', subscription: 'incomplete', invoices: ['open'] }
+	expect(log.mock.calls).toEqual([[`${BILLING_ALERTS.signup.payable} ${JSON.stringify(detail)}`]])
+})
+it('native signup expire: a re-read that never answers is given up after its limit, with one alert', async () => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+	const f = declinedSession()
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	f.state.onExpire = () => Object.assign(f.state, untouched)
+	pause.mockImplementationOnce(async () => {
+		f.readPlan.mockReturnValueOnce(new Promise(() => {}))
+	})
+	const reply = f.send()
+	await vi.advanceTimersByTimeAsync(SETTLE_READ_TIMEOUT_MS)
+	expect(await reply).toBe(503)
+	expect(pause).toHaveBeenCalledTimes(1)
+	const detail = { stripeSubscriptionId: 'sub_declined', subscription: 'incomplete', invoices: ['open'] }
+	expect(log.mock.calls).toEqual([[`${BILLING_ALERTS.signup.payable} ${JSON.stringify(detail)}`]])
+})
+it('native signup expire: a failed re-read alerts with the re-read before it, not the first', async () => {
+	const f = declinedSession()
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	f.state.onExpire = () => Object.assign(f.state, untouched)
+	pause
+		.mockImplementationOnce(async () => {
+			f.state.invoices = ['void']
+		})
+		.mockImplementationOnce(async () => {
+			f.readPlan.mockRejectedValueOnce(new Error('Stripe is unavailable'))
+		})
+	expect(await f.send()).toBe(503)
+	expect(pause).toHaveBeenCalledTimes(2)
+	const detail = { stripeSubscriptionId: 'sub_declined', subscription: 'incomplete', invoices: ['void'] }
 	expect(log.mock.calls).toEqual([[`${BILLING_ALERTS.signup.payable} ${JSON.stringify(detail)}`]])
 })
 it('native signup expire: a session another click closed between our reads is waited on as well', async () => {

@@ -697,14 +697,22 @@ Two of those refusals alert, in the builder project's logs:
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
   able to pay it. Stripe normally ends the plan and voids the invoice inside the
-  close. When builder has just closed the session, and the plan is `incomplete`
-  or ended with every invoice `open` or `void`, it reads again up to three more
-  times, 500 ms apart, with no new read after 2 s. Only then does it alert, so a
-  short delay at Stripe doesn't. Anything else alerts at once. If one of those
-  reads fails, it alerts with what the last read saw. A session found already
-  expired is read once. The next click opens a new checkout without this check, so they
-  could pay twice. Look up the line's `stripeSubscriptionId` in Stripe and read
-  that subscription's invoices fresh. The buyer's other invoices are not part of
+  close. When builder has just closed the session, or another click closed it
+  between builder's reads, and the plan is `incomplete` or ended with every
+  invoice `open` or `void`, builder reads again up to three more times, 500 ms
+  apart. It starts no new read after 2 s, and gives each read 3 s. Only then does
+  it alert, so a short delay at Stripe doesn't. Anything else alerts at once. If
+  one of those re-reads fails or takes too long, it alerts with what the read
+  before it saw. A session found already expired is read once. Overlapping
+  clicks can log the same subscription more than once.
+
+  If the very first read after a close fails, there is no `payable` line: the
+  close is refused, with the `invoices-forbidden` line or none. Check that
+  session's subscription by hand as below.
+
+  The next click opens a new checkout without this check, so the buyer could pay
+  twice. Look up the line's `stripeSubscriptionId` in Stripe and read that
+  subscription's invoices fresh. The buyer's other invoices are not part of
   this. If some are open and some paid, do both steps:
   - **`open` or `uncollectible`:** ask Lockjaw to void it. If the void fails
     because it is now `paid`, do the next step.
