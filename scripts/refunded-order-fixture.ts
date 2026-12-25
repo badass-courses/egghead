@@ -1,0 +1,220 @@
+// A Stripe that holds one refunded order, for the tests of close-refunded-order.
+// Every part can be changed, and it answers reads only: a write would throw.
+import assert from "node:assert/strict";
+import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+
+type Metadata = Record<string, string>;
+export type FakeSession = {
+  id: string;
+  customer: string;
+  status: string;
+  payment_status: string;
+  expires_at: number;
+  metadata: Metadata;
+  subscription: string | null;
+  invoice: string | null;
+};
+type FakePlan = {
+  id: string;
+  customer: string;
+  status: string;
+  created: number;
+  ended_at: number | null;
+  metadata: Metadata;
+};
+type FakeInvoice = {
+  id: string;
+  customer: string;
+  status: string;
+  created: number;
+  subscription: string | null;
+  amount_paid: number;
+  charge: string | null;
+};
+type FakeCharge = { id: string; amount_captured: number; disputed: boolean };
+type FakeRefund = { id: string; charge: string; status: string; amount: number; currency: string };
+
+export const secondsAgo = (seconds: number) => Math.floor(Date.now() / 1000) - seconds;
+
+export function refundedStripe() {
+  const state = {
+    customers: [] as { id: string; email: string }[],
+    sessions: [] as FakeSession[],
+    plans: [] as FakePlan[],
+    invoices: [] as FakeInvoice[],
+    charges: [] as FakeCharge[],
+    disputes: [] as { id: string; charge: string }[],
+    refunds: [] as FakeRefund[],
+    pageSize: 100,
+    /** Runs before each read, by Stripe's own name for it. */
+    before: async (_read: string): Promise<void> => {},
+    reads: [] as string[],
+  };
+  const read = async <T>(name: string, answer: () => T) => {
+    state.reads.push(name);
+    await state.before(name);
+    return structuredClone(answer());
+  };
+  const page = <T extends { id: string }>(
+    rows: readonly T[],
+    { limit, starting_after }: { limit: number; starting_after?: string },
+  ) => {
+    const from = starting_after ? rows.findIndex((row) => row.id === starting_after) + 1 : 0;
+    const size = Math.min(limit, state.pageSize);
+    return { data: rows.slice(from, from + size), has_more: rows.length > from + size };
+  };
+  type Page = { limit: number; starting_after?: string };
+  const { stripe } = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  Object.assign(stripe.customers, {
+    list: ({ email, limit }: { email: string; limit: number }) =>
+      read("customers.list", () =>
+        page(
+          state.customers.filter((row) => row.email === email),
+          { limit },
+        ),
+      ),
+    search: ({ query, limit }: { query: string; limit: number }) =>
+      read("customers.search", () =>
+        page(
+          state.customers.filter(
+            (row) => `email:${JSON.stringify(row.email.toLowerCase())}` === query,
+          ),
+          { limit },
+        ),
+      ),
+    retrieve: (id: string) => read("customers.retrieve", () => ({ id, balance: 0 })),
+  });
+  Object.assign(stripe.checkout.sessions, {
+    retrieve: (id: string) =>
+      read("sessions.retrieve", () => {
+        const found = state.sessions.find((row) => row.id === id);
+        assert.ok(found, "no such session");
+        return found;
+      }),
+    list: ({ customer, ...input }: Page & { customer: string }) =>
+      read("sessions.list", () =>
+        page(
+          state.sessions.filter((row) => row.customer === customer),
+          input,
+        ),
+      ),
+  });
+  Object.assign(stripe.subscriptions, {
+    list: ({ customer, status, ...input }: Page & { customer: string; status: string }) =>
+      read("subscriptions.list", () => {
+        // Stripe leaves canceled plans out of anything narrower.
+        assert.equal(status, "all");
+        return page(
+          state.plans
+            .filter((row) => row.customer === customer)
+            .map((row) =>
+              Object.assign(row, {
+                items: {
+                  has_more: false,
+                  data: [
+                    { price: { id: "price_x", product: EGGHEAD_STRIPE_CATALOGUE.products[0] } },
+                  ],
+                },
+              }),
+            ),
+          input,
+        );
+      }),
+  });
+  Object.assign(stripe.invoices, {
+    list: ({ customer, status, ...input }: Page & { customer: string; status?: string }) =>
+      read("invoices.list", () =>
+        page(
+          state.invoices.filter(
+            (row) => row.customer === customer && (!status || row.status === status),
+          ),
+          input,
+        ),
+      ),
+  });
+  Object.assign(stripe.charges, {
+    retrieve: (id: string) =>
+      read("charges.retrieve", () => {
+        const found = state.charges.find((row) => row.id === id);
+        assert.ok(found, "no such charge");
+        return found;
+      }),
+  });
+  Object.assign(stripe.disputes, {
+    list: ({ charge, ...input }: Page & { charge: string }) =>
+      read("disputes.list", () =>
+        page(
+          state.disputes.filter((row) => row.charge === charge),
+          input,
+        ),
+      ),
+  });
+  Object.assign(stripe.refunds, {
+    list: ({ charge, ...input }: Page & { charge: string }) =>
+      read("refunds.list", () =>
+        page(
+          state.refunds.filter((row) => row.charge === charge),
+          input,
+        ),
+      ),
+  });
+
+  /** One paid session with its plan canceled and its payment sent back. */
+  const refunded = (
+    n: string,
+    order: { email: string; metadata: Metadata; amount: number; sessionId?: string; at?: number },
+  ) => {
+    const { email, metadata, amount } = order;
+    const at = order.at ?? secondsAgo(4 * 3600);
+    const customer = `cus_${n}`;
+    const session: FakeSession = {
+      id: order.sessionId ?? `cs_${n}`,
+      customer,
+      status: "complete",
+      payment_status: "paid",
+      expires_at: at + 35 * 60,
+      metadata,
+      subscription: `sub_${n}`,
+      invoice: `in_${n}`,
+    };
+    const plan: FakePlan = {
+      id: `sub_${n}`,
+      customer,
+      status: "canceled",
+      created: at + 60,
+      ended_at: secondsAgo(3600),
+      metadata,
+    };
+    const invoice: FakeInvoice = {
+      id: `in_${n}`,
+      customer,
+      status: "paid",
+      created: at + 60,
+      subscription: plan.id,
+      amount_paid: amount,
+      charge: `ch_${n}`,
+    };
+    const charge: FakeCharge = { id: `ch_${n}`, amount_captured: amount, disputed: false };
+    const refund: FakeRefund = {
+      id: `re_${n}`,
+      charge: charge.id,
+      status: "succeeded",
+      amount,
+      currency: "usd",
+    };
+    if (!state.customers.some((row) => row.id === customer))
+      state.customers.push({ id: customer, email });
+    state.sessions.push(session);
+    state.plans.push(plan);
+    state.invoices.push(invoice);
+    state.charges.push(charge);
+    state.refunds.push(refund);
+    return { customer, session, plan, invoice, charge, refund };
+  };
+  return { stripe, state, refunded };
+}
+export type RefundedStripe = ReturnType<typeof refundedStripe>;
