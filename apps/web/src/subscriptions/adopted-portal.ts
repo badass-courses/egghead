@@ -40,6 +40,17 @@ function bannedFields(raw: unknown) {
   );
 }
 
+/** Exactly one user row, not banned, with readable fields. */
+export async function activeUser(db: RenewalSql, userId: string) {
+  const users = userRows.parse(
+    await db.execute("SELECT role, fields FROM egghead_User WHERE id = ?", [userId]),
+  )[0];
+  const user = users[0];
+  return (
+    users.length === 1 && user !== undefined && user.role !== "banned" && !bannedFields(user.fields)
+  );
+}
+
 /**
  * The portal for the owner of a Rails team CourseBuilder adopted (team seats S5).
  * The adopted customer carries no CourseBuilder membership tag, so the regular
@@ -55,13 +66,7 @@ export async function adoptedOwnerPortal(
 ): Promise<string | null> {
   if (handoverState(input.fields) !== "adopted") return null;
   const owner = await renewalRecipient(db, input.subscriptionId, input.customerId);
-  if (owner?.userId !== input.userId) return null;
-  const users = userRows.parse(
-    await db.execute("SELECT role, fields FROM egghead_User WHERE id = ?", [input.userId]),
-  )[0];
-  const user = users[0];
-  if (users.length !== 1 || !user || user.role === "banned" || bannedFields(user.fields))
-    return null;
+  if (owner?.userId !== input.userId || !(await activeUser(db, input.userId))) return null;
   return open({
     action: "adopted-portal",
     userId: input.userId,

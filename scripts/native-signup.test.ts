@@ -13,6 +13,8 @@ import {
   acceptSignupStart,
   deferSignupStart,
 } from "../apps/web/src/signup/native-signup-defer";
+import { hasHeldPayment } from "../apps/web/src/signup/native-signup-runtime";
+import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
 import { existingUserId, signInLinkNext } from "../apps/web/src/signup/signin-link";
@@ -62,6 +64,10 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push("hmac");
       return HMAC;
     },
+    hasHeldPayment: async (identityHmac) => {
+      calls.push(`held:${identityHmac === HMAC}`);
+      return false;
+    },
     issueCheckoutLink: async (input) => {
       calls.push(`checkout:${input.identityHmac === HMAC}`);
       return { kind: "issued", linkToken: LINK };
@@ -109,9 +115,67 @@ void test("route table: exactly one email per route, and the email never names t
   await mapInOrder(REASONS, async (reason) => {
     const rails = await plan({ kind: "rails", reason });
     assert.deepEqual(rails.result, { kind: "rails_checkout", url: classicPricing("annual") });
-    // A Rails route mints nothing.
-    assert.deepEqual(rails.calls, ["route:true"]);
+    // A Rails route mints nothing. It only checks for a held payment first.
+    assert.deepEqual(rails.calls, ["route:true", "hmac", "held:true"]);
   });
+});
+
+void test("a held paid order comes before every fallback, for individuals and teams", async () => {
+  const fallbacks: readonly (readonly [SignupRoute, Partial<SignupStartPlanDeps>])[] = [
+    ...REASONS.map((reason) => [{ kind: "rails", reason }, {}] as const),
+    [{ kind: "cb_new" }, { intentStoreReady: async () => false }],
+    [{ kind: "existing_cb_account" }, { existingUserId: async () => null }],
+    [
+      { kind: "cb_new" },
+      { existingUserId: async () => null, issueCheckoutLink: async () => ({ kind: "fulfilled" }) },
+    ],
+  ];
+  const starts = [
+    { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN },
+    {
+      emailNormalized: EMAIL,
+      plan: "annual",
+      team: { interval: "annual", quantity: 5 },
+      origin: ORIGIN,
+    },
+  ] as const;
+  await mapInOrder(starts, (input) =>
+    mapInOrder(fallbacks, async ([route, overrides]) => {
+      const label = `${"team" in input ? "team" : "individual"} ${JSON.stringify(route)}`;
+      const send = (held: () => Promise<boolean>) =>
+        planSignupStartEmail(input, fakeDeps(route, { ...overrides, hasHeldPayment: held }).deps);
+      assert.deepEqual(await send(async () => true), { kind: "payment_received" }, label);
+      assert.equal(
+        (await send(async () => false)).kind,
+        "team" in input ? "team_support" : "rails_checkout",
+        label,
+      );
+      // Unreadable is not "hasn't paid": the start fails and nothing is sent.
+      await assert.rejects(
+        send(async () => {
+          throw new Error("read failed");
+        }),
+        /read failed/,
+        label,
+      );
+    }),
+  );
+});
+
+void test("the held-payment read: paid states only, and a failed read never says unpaid", async () => {
+  const over = (result: () => Promise<[unknown, unknown]>) =>
+    hasHeldPayment({ query: result }, HMAC);
+  const held = await mapInOrder(NATIVE_SIGNUP_INTENT_STATES, async (state) =>
+    (await over(async () => [[{ state }], []])) ? [state] : [],
+  );
+  assert.deepEqual(held.flat(), ["parked", "paid_pending", "pay_parked"]);
+  assert.equal(await over(async () => [[], []]), false);
+  await assert.rejects(
+    over(async () => {
+      throw Object.assign(new Error(`lost ${HMAC}`), { errno: 2013 });
+    }),
+    (error: unknown) => error instanceof Error && !error.message.includes(HMAC),
+  );
 });
 
 const urlOf = (result: SignupStartPlan) => ("url" in result ? result.url : undefined);

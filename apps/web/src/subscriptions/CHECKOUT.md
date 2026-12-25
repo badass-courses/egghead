@@ -57,10 +57,25 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
-The portal cancel flow and the adopted team owner's portal add request fields
-(`flow`, `adopted-portal`). Deploy builder before web: builder's strict request
-schema answers an unknown field with 400, which web shows as the billing
-unavailable notice. Pausing sales never closes either portal.
+The portal cancel flow, the adopted team owner's portal and the guest owner's
+portal add request fields (`flow`, `adopted-portal`, `guest-portal`). Deploy
+builder before web: builder's strict request schema answers an unknown field
+with 400, which web shows as the billing unavailable notice. Pausing sales never
+closes a portal.
+
+Someone who bought while signed out, individual or team, has a Stripe customer
+and plan stamped with the signup intent, never a user id, and nothing re-tags
+them. The regular portal needs `userId` on both, so web sends a plan stamped
+`signup: native` with no `userId` to `guest-portal`. Web proves the owner from
+our subscription and customer rows (the renewal resolver), then sends the
+intent id stamped on the plan; builder proves the customer and every plan carry
+that one intent. Web never reads the signup intent row: retention deletes
+fulfilled rows a week after they expire. It never writes Stripe metadata.
+
+A guest buyer whose plan has fully ended can't buy again yet, like any past
+member: signed out they are sent to sign in, and signed in the checkout refuses
+the ended plan. Send them to support until the PR that lets past members buy
+again lands.
 
 The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
 cancel. It opens on a separate cancel-only portal profile pinned by
@@ -351,7 +366,13 @@ wording, says not to pay again, and shows the Support reference.
 
 An address whose paid intent is parked with Support gets no link: a plain
 "we received your payment, Support is setting up your access" note naming
-support@egghead.io.
+support@egghead.io. So does a team order recorded as paid but not delivered yet.
+Both are checked before any link to the existing site or to Support. If that
+check can't be read, nothing is sent and `[signup] Native signup start failed`
+is logged. It reads our own record, not Stripe, so it can't see a payment that
+hasn't reached us, or one held without a park (see "What a held signup raises").
+An address with an account here still gets its sign-in link: signed-in checkout
+checks for a payment already made before it opens another.
 
 A sign-in link belongs to the CourseBuilder user it was minted for, not the
 mailbox it went to. It works once within 24 hours, and the click re-reads
