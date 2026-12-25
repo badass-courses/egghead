@@ -7,6 +7,8 @@
 -- EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY, as in egghead_ErasureSuppression.
 -- STATES: stripe_pending (database changed, Stripe not yet confirmed), done,
 -- undo_pending and undone (the same two steps in reverse).
+-- TIME: createdAt is UTC. Writers must store UTC whatever their connection's
+-- time zone, because the erasure pass compares it with the time of a request.
 -- RETENTION: kept while the account exists.
 -- ERASURE: the CB erasure pass deletes a member's rows by userId.
 -- COLLATION: userId spells out egghead_User.id's character set and collation.

@@ -304,32 +304,41 @@ export function applyNativeRequests(input: {
  * - someone has it, but a member left it after the request was made: the
  *   request is that member's, and the pass would erase the new owner.
  * A request made after the change is the new owner's, and carries on. The desk
- * reviews a refusal and files again with the account's id, which must exist and
- * have this address now (docs/runbooks/erasure-cb-pass.md).
+ * reviews a refusal and files again under the member's current address with
+ * their account id (docs/runbooks/erasure-cb-pass.md). That account must exist
+ * and be the only one with the address. Naming it answers for its own changes
+ * only: another member leaving the address after the request still refuses, so
+ * naming the new owner on an old request can't erase them.
  */
 export async function refuseWrongAccount(
   db: Pick<Connection, "execute">,
   columns: readonly Pick<Column, "table">[],
-  filed: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId">[],
+  requests: readonly Pick<NativeRequest, "hmac" | "requestedAt" | "userId">[],
   accounts: ReadonlyMap<string, { readonly hmac: string }>,
 ): Promise<void> {
-  if (filed.some(({ userId, hmac }) => userId !== undefined && accounts.get(userId)?.hmac !== hmac))
-    refuse("NATIVE_REQUEST_ACCOUNT_MISMATCH");
-  const requests = filed.filter((request) => request.userId === undefined);
-  const discovered = new Set([...accounts.values()].map((account) => account.hmac));
+  const holders = (hmac: string) =>
+    [...accounts].filter(([, account]) => account.hmac === hmac).map(([id]) => id);
+  for (const { userId, hmac } of requests) {
+    if (userId === undefined) continue;
+    const [only, ...others] = holders(hmac);
+    if (only !== userId || others.length) refuse("NATIVE_REQUEST_ACCOUNT_MISMATCH");
+  }
   const table = "egghead_MemberEmailChange";
   if (!requests.length || !columns.some((column) => column.table === table)) return;
   const [raw] = await db.execute<RowDataPacket[]>(
-    `SELECT oldHmac, CAST(createdAt AS CHAR) AS leftAt FROM ${table} WHERE oldHmac IN (${requests.map(() => "?").join(", ")}) AND state NOT IN ('undo_pending', 'undone')`,
+    `SELECT userId, oldHmac, CAST(createdAt AS CHAR) AS leftAt FROM ${table} WHERE oldHmac IN (${requests.map(() => "?").join(", ")}) AND state NOT IN ('undo_pending', 'undone')`,
     requests.map((request) => request.hmac),
   );
-  const left = z.array(z.object({ oldHmac: hmacSchema, leftAt: z.string() })).parse(raw);
+  const left = z
+    .array(z.object({ userId: z.string(), oldHmac: hmacSchema, leftAt: z.string() }))
+    .parse(raw);
   const unclear = requests.some((request) =>
     left.some(
       (change) =>
         change.oldHmac === request.hmac &&
+        change.userId !== request.userId &&
         // DATETIME holds UTC. An unreadable date can't clear the request.
-        (!discovered.has(request.hmac) ||
+        (holders(request.hmac).length === 0 ||
           !(Date.parse(`${change.leftAt.replace(" ", "T")}Z`) <= Date.parse(request.requestedAt))),
     ),
   );

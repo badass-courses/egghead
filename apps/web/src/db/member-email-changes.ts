@@ -30,7 +30,8 @@ export const FORMER_ADDRESS_STATES = [
  * collations are pinned by that SQL file only; Drizzle can't state them here.
  *
  * `oldHmac` and `newHmac` are erasure suppression HMACs of the normalised
- * addresses.
+ * addresses. Writers must store `createdAt` in UTC whatever their connection's
+ * time zone: the erasure pass compares it with the time of a request.
  */
 export const memberEmailChanges = mysqlTable(
   "MemberEmailChange",
