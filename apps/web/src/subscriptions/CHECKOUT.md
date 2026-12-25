@@ -57,10 +57,17 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
-The portal cancel flow and the adopted team owner's portal add request fields
-(`flow`, `adopted-portal`). Deploy builder before web: builder's strict request
-schema answers an unknown field with 400, which web shows as the billing
-unavailable notice. Pausing sales never closes either portal.
+The portal cancel flow, the adopted team owner's portal and the guest owner's
+portal add request fields (`flow`, `adopted-portal`, `guest-portal`). Deploy
+builder before web: builder's strict request schema answers an unknown field
+with 400, which web shows as the billing unavailable notice. Pausing sales never
+closes a portal.
+
+Someone who bought while signed out, individual or team, has a Stripe customer
+and plan stamped with the signup intent, never a user id, and nothing re-tags
+them. The regular portal needs `userId` on both, so web sends a plan stamped
+`signup: native` with no `userId` to `guest-portal`. It never writes Stripe
+metadata.
 
 The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
 cancel. It opens on a separate cancel-only portal profile pinned by

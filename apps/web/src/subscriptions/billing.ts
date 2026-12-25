@@ -5,6 +5,7 @@ import { getMembershipStripeProvider, getSiteUrl } from "../coursebuilder/stripe
 import { getEggheadDatabase } from "../db/adapter";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { adoptedOwnerPortal } from "./adopted-portal";
+import { guestOwnerPortal, isGuestPlan } from "./guest-portal";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
@@ -226,6 +227,12 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
       if (handoverState(membership.fields) === "adopted")
         return await adoptedOwnerPortal(
           { userId, customerId, subscriptionId, fields: membership.fields, flow },
+          getEggheadMysqlPool(),
+        );
+      // Bought while signed out: the customer and plan carry the signup intent.
+      if (isGuestPlan(membership.stripeSubscription.metadata))
+        return await guestOwnerPortal(
+          { userId, customerId, subscriptionId, ...(flow ? { flow } : {}) },
           getEggheadMysqlPool(),
         );
       return flow
