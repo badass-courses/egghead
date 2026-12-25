@@ -5,14 +5,6 @@ import { contentResource } from '@/db/schema'
 import { IMAGE_RESOURCE_CREATED_EVENT } from '@/inngest/events/image-resource-created'
 import { inngest } from '@/inngest/inngest.server'
 import { getServerAuthSession } from '@/server/auth'
-import { sql } from 'drizzle-orm'
-import { z } from 'zod'
-
-const ImageResourceSchema = z.object({
-	id: z.string(),
-	url: z.string(),
-	alt: z.string().optional().nullable(),
-})
 
 export async function createImageResource(input: {
 	asset_id: string
@@ -50,24 +42,5 @@ export async function createImageResource(input: {
 			resourceId: input.asset_id,
 		},
 		user,
-	})
-}
-
-export async function getAllImageResources() {
-	const query = sql`
-      SELECT    
-        id as id,
-        JSON_EXTRACT (${contentResource.fields}, "$.url") AS url,
-        JSON_EXTRACT (${contentResource.fields}, "$.alt") AS alt
-      FROM
-        ${contentResource}
-      WHERE
-        type = 'imageResource'
-      ORDER BY
-        createdAt DESC
-    `
-	return db.execute(query).then((result) => {
-		const parsed = z.array(ImageResourceSchema).safeParse(result.rows)
-		return parsed.success ? parsed.data : []
 	})
 }

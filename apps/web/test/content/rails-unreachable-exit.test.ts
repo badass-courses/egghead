@@ -200,6 +200,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 }));
 vi.mock("../../src/signup/native-signup-runtime", () => ({
   nativeSignupStartAvailable: () => true,
+  buyerHasHeldPayment: async () => false,
   signupIdentityHmac: async () => "fixture",
   runtimeSignupStartDeps: ports.signup,
 }));

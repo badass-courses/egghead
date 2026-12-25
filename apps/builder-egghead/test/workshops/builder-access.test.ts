@@ -27,6 +27,8 @@ describe("builder access gate (sec-20261121-008)", () => {
       expect(decideAccess("/", who)).toBe("login");
       expect(decideAccess("/posts/some-lesson/edit", who)).toBe("login");
       expect(decideAccess("/admin/instructors/invite", who)).toBe("login");
+      expect(decideAccess("/events", who)).toBe("login");
+      expect(decideAccess("/admin/events", who)).toBe("login");
       expect(decideAccess("/api/trpc/tags.createTag", who)).toBe("deny");
       expect(decideAccess("/api/trpc/users.updateProfile", who)).toBe("deny");
       expect(decideAccess("/api/uploads/signed-url", who)).toBe("deny");
