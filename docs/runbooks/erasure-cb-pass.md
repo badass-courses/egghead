@@ -159,7 +159,8 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 **A qualifying request is the erasure time.** Its `requestedAt` becomes the subject's erasure boundary for Stripe evidence and activity checks, and its authority source is `cb-native-request`. The person's own life before the request is not treated as a return:
 
-- their sessions, tokens and native signup rows are deleted;
+- their sessions, tokens and native signup rows are deleted, with the markers that limit email to their address;
+- one of those markers is never activity, because anyone can start one by typing the address;
 - a future expiry is not activity;
 - their earlier purchases and charges stay as de-linked money rows under the policy below.
 

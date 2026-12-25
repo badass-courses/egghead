@@ -25,7 +25,8 @@ import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
   isSignupLinkRowFor,
-  signupCheckoutIdentifier,
+  identityTokenIdentifiers,
+  isSendWindowRow,
 } from "../apps/web/src/signup/native-signup-identifiers";
 import {
   boundRailsId,
@@ -564,23 +565,23 @@ export async function buildPlan(input: {
       candidate.blockers.push(NATIVE_REQUEST_INELIGIBLE);
     // Native signup: the intent row and the checkout token are keyed by this
     // subject's suppression HMAC, or the intent is linked by userId under
-    // another HMAC, whose checkout token goes too (Sol r1 data-3). A sign-in
-    // link row holds the user id as its token.
+    // another HMAC, whose checkout token goes too (Sol r1 data-3). Send-window
+    // markers go with either. A sign-in link row holds the user id as its token.
     const intents = (snapshot[NATIVE_SIGNUP_INTENT_TABLE] ?? []).filter(
       (r) => owns(r) || r["identityHmac"] === hmac,
     );
     selected.set(NATIVE_SIGNUP_INTENT_TABLE, intents);
-    const checkoutIdentifiers = new Set(
+    const tokenIdentifiers = new Set(
       [hmac, ...intents.map((r) => r["identityHmac"])]
         .filter((value) => typeof value === "string")
-        .map(signupCheckoutIdentifier),
+        .flatMap(identityTokenIdentifiers),
     );
     selected.set("egghead_VerificationToken", [
       ...(selected.get("egghead_VerificationToken") ?? []),
       ...rows(snapshot, "VerificationToken").filter(
         (r) =>
           !owns(r) &&
-          ((typeof r["identifier"] === "string" && checkoutIdentifiers.has(r["identifier"])) ||
+          ((typeof r["identifier"] === "string" && tokenIdentifiers.has(r["identifier"])) ||
             isSignupLinkRowFor(r, id)),
       ),
     ]);
@@ -618,6 +619,8 @@ export async function buildPlan(input: {
       "Account",
     ]) {
       for (const row of selected.get(`egghead_${table}`) ?? []) {
+        // Someone else typing the address must not hold an erasure.
+        if (table === "VerificationToken" && isSendWindowRow(row)) continue;
         for (const name of [
           "createdAt",
           "updatedAt",

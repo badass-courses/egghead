@@ -45,7 +45,7 @@ import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
   SIGNUP_LINK_TOKEN_NAMESPACE,
-  signupCheckoutIdentifier,
+  identityTokenIdentifiers,
 } from "../apps/web/src/signup/native-signup-identifiers";
 
 export type Hit = {
@@ -545,7 +545,8 @@ export async function targeted(input: {
   // Sign-in link rows (token = user id) arrive through discovery's user-reference hits.
   await read(NATIVE_SIGNUP_INTENT_TABLE, "identityHmac", [match.hmac]);
   // An intent linked by userId (read with the policy tables above) can carry
-  // another HMAC; its checkout token is keyed by that HMAC (Sol r1 data-3).
+  // another HMAC; its checkout token is keyed by that HMAC (Sol r1 data-3), and
+  // so is any send-window marker.
   const intentHmacs = (data[NATIVE_SIGNUP_INTENT_TABLE] ?? [])
     .filter((row) => row["identityHmac"] === match.hmac || row["userId"] === id)
     .map((row) => row["identityHmac"])
@@ -553,7 +554,7 @@ export async function targeted(input: {
   await read(
     "egghead_VerificationToken",
     "identifier",
-    [match.hmac, ...intentHmacs].map(signupCheckoutIdentifier),
+    [match.hmac, ...intentHmacs].flatMap(identityTokenIdentifiers),
   );
   const get = (table: string, column = "id") =>
     (data[`egghead_${table}`] ?? []).map((r) => r[column] ?? null);

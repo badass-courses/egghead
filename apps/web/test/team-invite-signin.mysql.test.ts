@@ -12,7 +12,8 @@ import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
-import { runtimeSignupStartDeps } from "../src/signup/native-signup-runtime";
+import { identityTokenIdentifiers } from "../src/signup/native-signup-identifiers";
+import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import type { SubscriptionState } from "../src/subscriptions/lifecycle";
@@ -58,6 +59,7 @@ beforeAll(async () => {
   vi.stubEnv("EGGHEAD_RUNTIME", "local");
   vi.stubEnv("AUTH_SECRET", "synthetic-auth-secret-for-local-mysql-only-0123456789");
   vi.stubEnv("STRIPE_SECRET_TOKEN", "sk_test_synthetic");
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "a".repeat(64));
   localOnly();
   await pool().query(
     "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('invite-account', 'stripe', 'invite-stripe', 1)",
@@ -455,6 +457,12 @@ describe("invitee send window", () => {
     );
     expect(marks.length).toBeGreaterThanOrEqual(3);
     expect(JSON.stringify(marks)).not.toContain(email);
+    // Erasure looks for exactly these, by the address's own hash.
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const found = marks.filter(({ identifier }) => mine.some((one) => one === identifier));
+    expect(found).toHaveLength(2);
+    // The hash folds case, as erasure does.
+    expect(await reserveSend(auth(), "signup-held-send", email.toUpperCase(), later)).toBe(false);
   });
 
   it("two held sign-ups at once, as production wires them: exactly one sends", async () => {
