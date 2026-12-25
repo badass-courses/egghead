@@ -47,9 +47,10 @@ export async function settleTeamMirror(
   requestOrigin: string | null,
 ): Promise<"proceed" | "pending"> {
   const organizationId = personalOrgId(user.id);
-  const held = mirror.safeParse((await withReservation(organizationId, () => false)).value);
-  if (!held.success) return "proceed";
   try {
+    // Inside the try: an unreadable reservation leaves the checks below to answer.
+    const held = mirror.safeParse((await withReservation(organizationId, () => false)).value);
+    if (!held.success) return "proceed";
     const identityHmac = await signupIdentityHmac(normalizeSuppressionEmail(user.email));
     const row = await getMembershipDatabase().transaction((tx) => lockIdentity(tx, identityHmac));
     if (!row || row.userId !== user.id || !row.attemptOrder) return left("not-this-buyer");
