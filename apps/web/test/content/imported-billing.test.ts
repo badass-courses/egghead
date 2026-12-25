@@ -36,7 +36,13 @@ vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: api.
 vi.mock("../../src/subscriptions/imported-portal", () => ({ importedPortal: api.lookup }));
 
 const RENEWS = 1_900_000_000;
-type Plan = { status?: string; cancel_at_period_end?: boolean; quantity?: number };
+type Plan = {
+  status?: string;
+  cancel_at_period_end?: boolean;
+  quantity?: number;
+  /** What our own row says about a plan from here. */
+  stored?: { status?: string; fields?: object };
+};
 function stripePlan(id: string, change: Plan = {}) {
   return {
     id,
@@ -68,8 +74,10 @@ function stripePlan(id: string, change: Plan = {}) {
 function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   const old = plans.old ?? {};
   const customers = vi.fn(async (id: string) => ({ id }));
+  // Credit on the account has paid for part of it.
   const upcoming = vi.fn(async (_: { subscription: string }) => ({
-    amount_due: 15_000,
+    amount_due: 4_000,
+    total: 15_000,
     currency: "usd",
   }));
   const payments = new StripePaymentAdapter({
@@ -82,12 +90,22 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   Object.assign(payments.stripe.customers, { retrieve: customers });
   Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
   const listed = vi.fn((_: { customer: string; status: string; limit: number }) => ({
-    autoPagingToArray: async () => [{ id: "sub_old" }, { id: "sub_ended" }],
+    autoPagingToArray: async () => [
+      { id: "sub_old", metadata: {} },
+      { id: "sub_ended", metadata: { userId: "someone" } },
+    ],
   }));
   Object.assign(payments.stripe.subscriptions, { list: listed });
   api.provider.mockReturnValue({ options: { paymentsAdapter: payments } });
   api.native.mockResolvedValue(
-    plans.new ? { merchantSubscriptionId: "local", fields: { ownerId: "buyer" } } : null,
+    plans.new
+      ? {
+          merchantSubscriptionId: "local",
+          status: "active",
+          fields: { ownerId: "buyer" },
+          ...plans.new.stored,
+        }
+      : null,
   );
   api.lookup.mockImplementation(
     async (_db: unknown, stripe: ReadStripe): Promise<ImportedPortal> => {
@@ -139,10 +157,33 @@ describe("what the profile shows", () => {
     expect(ending.upcoming).not.toHaveBeenCalled();
   });
 
-  it("puts a running new-site plan first and doesn't look further", async () => {
+  it("puts a running new-site plan first, and says when the old site has one too", async () => {
+    member({ new: {} });
+    expect(await getMemberBilling("buyer")).not.toHaveProperty("oldPlan");
     member({ new: {}, old: { sub_old: {} } });
-    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", running: true });
-    expect(api.lookup).not.toHaveBeenCalled();
+    expect(await getMemberBilling("buyer")).toMatchObject({
+      cost: "$250.00",
+      running: true,
+      oldPlan: "running",
+    });
+    // The lookup refuses a member with a plan on each site.
+    api.lookup.mockResolvedValue({
+      state: "refused",
+      reason: "new_site_plan",
+      subscriptionId: null,
+    });
+    expect(await getMemberBilling("buyer")).toMatchObject({ oldPlan: "running" });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    api.lookup.mockRejectedValue(new Error("gone"));
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", oldPlan: "unknown" });
+    expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("doesn't take a team that moved over for a second plan", async () => {
+    // Its import record stays, so the lookup is given the same plan again.
+    const { customers } = member({ new: {}, old: { sub_new: {} } });
+    expect(await getMemberBilling("buyer")).not.toHaveProperty("oldPlan");
+    expect(customers).not.toHaveBeenCalled();
   });
 
   it("puts a running old-site plan before one that ended here", async () => {
@@ -184,19 +225,75 @@ describe("what the profile shows", () => {
       reason: "several_customers",
       subscriptionId: null,
     });
-    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
     expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
     expect(api.builder).not.toHaveBeenCalled();
+    // Nor does it show, or open, a plan that ended here.
+    member({ new: { status: "canceled" } });
+    api.lookup.mockResolvedValue({
+      state: "refused",
+      reason: "several_customers",
+      subscriptionId: null,
+    });
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    expect(api.regular).not.toHaveBeenCalled();
   });
 
   it("logs a failed read without the member or the message", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     member({ old: { sub_old: {} } });
     api.lookup.mockRejectedValue(new Error("buyer@example.invalid"));
-    expect(await getMemberBilling("buyer")).toBeNull();
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
     expect(log).toHaveBeenCalledOnce();
     expect(inspect(log.mock.calls)).not.toMatch(/buyer|example/);
     expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    // A plan that ended here doesn't stand in for it.
+    member({ new: { status: "canceled" } });
+    api.lookup.mockRejectedValue(new Error("gone"));
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    expect(api.regular).not.toHaveBeenCalled();
+  });
+
+  it("never reads a failure on a new-site plan as no plan", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    member({ new: {} });
+    api.native.mockRejectedValue(new Error("gone"));
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    // Our row says it runs, and Stripe can't be asked.
+    member({ new: {} });
+    api.provider.mockReturnValue(null);
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    // Our row says it ended: that is no plan.
+    member({ new: { stored: { status: "canceled" } } });
+    api.provider.mockReturnValue(null);
+    expect(await getMemberBilling("buyer")).toBeNull();
+  });
+
+  it("leaves a team handed back to Rails to Support, on the page and at the click", async () => {
+    const handover = {
+      state: "released",
+      source: "rails_account_subscription",
+      sourceId: "17",
+      organizationId: "team",
+      adoptedAt: 1,
+      releasedAt: 2,
+      closedGrants: [{ id: "grant", userId: null }],
+      clearedMemberships: [],
+    };
+    const released = { stored: { fields: { ownerId: "buyer", handover } } };
+    member({ new: released });
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    // Once the import has it, both use the import.
+    member({ new: released, old: { sub_new: {} } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", running: true });
+    await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBe(
+      "https://billing.stripe.com/p/session/old",
+    );
+    expect(api.regular).not.toHaveBeenCalled();
   });
 });
 
@@ -267,17 +364,21 @@ describe("what the buttons ask for", () => {
     ]);
   });
 
-  it("opens nothing on Cancel for two past-due plans", async () => {
+  it("leaves canceling two past-due plans to Support, and says both failed", async () => {
     member({ old: { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true, supportCancels: true });
     expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
     expect(api.builder).not.toHaveBeenCalled();
   });
 
-  it("gives the lookup every plan on the customer, ended ones too", async () => {
+  it("gives the lookup every plan on the customer, with the member it names", async () => {
     const { listed } = member({ old: { sub_old: {} } });
     await getMembershipBillingPortalUrl("buyer");
     const stripe: ReadStripe | undefined = api.lookup.mock.calls[0]?.[1];
-    expect(await stripe?.customerPlanIds("cus_old")).toEqual(["sub_old", "sub_ended"]);
+    expect(await stripe?.customerPlans("cus_old")).toEqual([
+      { id: "sub_old", userId: null },
+      { id: "sub_ended", userId: "someone" },
+    ]);
     expect(listed).toHaveBeenCalledWith({ customer: "cus_old", status: "all", limit: 100 });
   });
 

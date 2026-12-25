@@ -59,19 +59,28 @@ changes ownership at checkout.
   to their Stripe plans, and each running plan must name that same member as its one owner. An
   ended or closed grant still counts, because a member whose payment failed needs billing most.
   Several plans open together on one Stripe customer. Live plans on several customers, any plan
-  that fails a check, a running new-site plan beside an old one, or a banned or erased owner get
-  the Support text instead. So does a Stripe customer with another member's plan on it, even an
-  ended one. A teammate never gets a button.
+  that fails a check, or a banned or erased owner get "We couldn't load your billing" and
+  Support's address. So does a Stripe customer with another member's plan on it, even an ended
+  one, by our records or by the member the plan names in Stripe. A teammate never gets a button
+  for the team's plan. A plan of their own shows below the team, with its buttons.
+- A failed read, or a plan the lookup refuses, never shows as "no plan", and never opens the page
+  of a plan that ended.
+- A running plan on each site: the new-site plan keeps its buttons, and the profile says to email
+  Support about the other one. If that read failed, it says there may be one.
+- A team handed back to Rails opens only through the import. Until the import names it, the
+  profile and the button leave it to Support.
 - Both buttons repeat the lookup and read Stripe again. Cancel ends the one past-due plan. If the
-  payment went through since the page was shown, it opens Manage instead.
+  payment went through since the page was shown, it opens Manage instead. With several past-due
+  plans there is no Cancel button, and the notice says to email Support to cancel.
 - The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
-  An old-site plan shows its next invoice's amount, because many carry a lifelong discount. With
+  An old-site plan shows its next invoice's total, because many carry a lifelong discount. With
   no next invoice, or several plans, the price reads "Not available". The plan and its buttons
   show for anyone who pays for a running plan, with or without library access.
 - The Manage page shows past invoices at `https://egghead.io` and not at the pilot address. Web
   and builder both refuse the other setting. The cancel-only page never shows them.
 - `scripts/old-site-billing-count.ts` is a read-only count of who gets the button and why the
-  others don't. It asks the same lookup as the button.
+  others don't. It asks the same lookup as the button. Every running plan on Stripe ends up in
+  one of its numbers. An answer it can't read stops it.
 - Someone who bought while signed out opens billing through the builder's `guest-portal`
   action, for an individual or a team plan, in both the normal and the cancel flow. Web
   requires the renewal resolver to name this user as the plan's one native owner, an active

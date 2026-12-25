@@ -11,6 +11,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
   importedPortal,
+  type CustomerPlan,
   type StripePlan,
 } from "../apps/web/src/subscriptions/imported-portal";
 import { renewalRecipient } from "../apps/web/src/subscriptions/renewal/recipient";
@@ -201,9 +202,11 @@ const asStripe = (plan: RunningPlan): StripePlan => ({
 });
 /** Every plan on a customer: the running ones, and `ended` by customer. */
 const plansOn = (plans: RunningPlan[], ended: Record<string, string[]> = {}) => {
-  return async (customerId: string) => [
-    ...plans.filter((plan) => plan.customer.id === customerId).map((plan) => plan.id),
-    ...(ended[customerId] ?? []),
+  return async (customerId: string): Promise<CustomerPlan[]> => [
+    ...plans
+      .filter((plan) => plan.customer.id === customerId)
+      .map((plan) => ({ id: plan.id, userId: plan.metadata["userId"] ?? null })),
+    ...(ended[customerId] ?? []).map((id) => ({ id, userId: null })),
   ];
 };
 function button(userId: string, plans: RunningPlan[], ended?: Record<string, string[]>) {
@@ -212,7 +215,7 @@ function button(userId: string, plans: RunningPlan[], ended?: Record<string, str
     db,
     {
       runningPlan: async (id) => running.get(id) ?? null,
-      customerPlanIds: plansOn(plans, ended),
+      customerPlans: plansOn(plans, ended),
     },
     userId,
     NOW,
@@ -226,7 +229,7 @@ async function count(
   const result = await countOldSiteBilling({
     db,
     plans,
-    customerPlanIds: plansOn(plans, ended),
+    customerPlans: plansOn(plans, ended),
     now: NOW,
     blocked: blocked && (async (email) => blocked.includes(email)),
   });
@@ -411,13 +414,87 @@ void test("the member's own ended plans keep the button, and an unknown one is l
   const owner = await person();
   const [live, ended] = [await account([owner]), await account([owner], { closed: true })];
   const running = stripePlan(live.plan);
-  const others = { [running.customer.id]: [ended.plan, "sub_before_the_import"] };
+  // In the map, but nothing says who paid.
+  const nameless = await account([], { closed: true });
+  const others = {
+    [running.customer.id]: [ended.plan, "sub_before_the_import", nameless.plan],
+  };
   assert.equal((await button(owner.id, [running], others)).state, "open");
   const counted = await count([running], null, others);
   assert.equal(counted.report.button.customersWithUnknownPlans, 1);
   assert.deepEqual(counted.ids.unknownPlans, [
     { customerId: running.customer.id, subscriptionId: "sub_before_the_import" },
+    { customerId: running.customer.id, subscriptionId: nameless.plan },
   ]);
+});
+
+void test("a plan that names another member in Stripe takes the button away, mapped or not", async () => {
+  const owner = await person();
+  const { plan } = await account([owner]);
+  const running = stripePlan(plan);
+  const open = (userId: string | null) =>
+    importedPortal(
+      db,
+      {
+        runningPlan: async (id) => (id === plan ? asStripe(running) : null),
+        customerPlans: async () => [
+          { id: plan, userId: null },
+          { id: "sub_nobody_mapped", userId },
+        ],
+      },
+      owner.id,
+      NOW,
+    );
+  assert.deepEqual(await open("someone_else"), SHARED);
+  assert.equal((await open(owner.id)).state, "open");
+  assert.equal((await open(null)).state, "open");
+});
+
+void test("the count says who else could be missed", async () => {
+  const [plain, teammate, seatless] = [await person(), await person(), await person()];
+  const plans = [
+    await account([plain]),
+    await account([teammate]),
+    await account([seatless], { seat: false }),
+  ].map((made, n) =>
+    stripePlan(made.plan, {
+      customerFacts: {
+        // Capitals and spaces make no other address.
+        email: n === 0 ? ` ${plain.id.toUpperCase()}@example.invalid` : "accounts@example.invalid",
+      },
+    }),
+  );
+  const boss = await person();
+  const stored = await storedPlan({
+    owner: boss,
+    plan: `sub_boss_${boss.id}`,
+    customer: `cus_boss_${boss.id}`,
+    status: "active",
+  });
+  const onTeam = (fields: object) =>
+    db.execute("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+      JSON.stringify(fields),
+      stored,
+    ]);
+  await db.execute(
+    `INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId)
+     VALUES (?, ?, ?, 'stripe_subscription', ?)`,
+    [`seat_${++next}`, ACCESS, teammate.id, stored],
+  );
+  const facts = async () => {
+    const { button: found } = (await count(plans)).report;
+    return [
+      found.members,
+      found.membersOnAnothersTeam,
+      found.membersWithAnotherStripeAddress,
+      found.andWithoutLibraryAccess,
+    ];
+  };
+  const team = { ownerId: boss.id, membershipKind: "team", seats: 5 };
+  await onTeam(team);
+  assert.deepEqual(await facts(), [3, 1, 2, 1]);
+  await onTeam({ ...team, ownerId: teammate.id });
+  assert.deepEqual(await facts(), [3, 0, 2, 1]);
 });
 
 void test("a customer the new site has on record for someone else takes the button away", async () => {
@@ -520,11 +597,49 @@ void test("each Stripe problem has its own reason", async () => {
     counted.outcomes,
     Object.fromEntries(cases.map((entry) => [entry.plan.id, entry.reason])),
   );
-  // A customer the new site bills already isn't an old-site plan at all.
-  const { plan } = await account([await person()]);
-  const handed = await count([stripePlan(plan, { customerFacts: flip(NOW - DAY) })]);
-  assert.deepEqual(handed.outcomes, {});
-  assert.equal(handed.report.running.newSite, 1);
+});
+
+void test("a plan the new site bills is counted by name, and only our own record clears an imported one", async () => {
+  const owner = await person();
+  const [moved, unrecorded] = [await account([owner], { closed: true }), await account([owner])];
+  const customerFacts = flip(NOW - DAY);
+  const plans = [
+    stripePlan(moved.plan, { customerFacts }),
+    stripePlan("sub_bought_here", { customerFacts }),
+    stripePlan(unrecorded.plan, { customerFacts }),
+  ];
+  await storedPlan({
+    owner,
+    plan: moved.plan,
+    customer: plans[0]?.customer.id ?? "",
+    status: "active",
+    handover: {
+      state: "adopted",
+      source: SOURCE,
+      sourceId: moved.sourceId,
+      organizationId: moved.organizationId,
+      adoptedAt: NOW - DAY,
+      releasedAt: null,
+      closedGrants: [{ id: "grant_team", userId: null }],
+      clearedMemberships: [],
+    },
+  });
+  const counted = await count(plans);
+  assert.deepEqual(counted.outcomes, { [unrecorded.plan]: "adoption_not_recorded" });
+  assert.deepEqual(counted.report.running, {
+    onStripe: 3,
+    newSite: 2,
+    newSiteImported: 1,
+    oldSite: 1,
+  });
+  assert.deepEqual(
+    counted.ids.newSitePlans.map((row) => [row.subscriptionId, row.imported, row.recorded]),
+    [
+      [moved.plan, true, true],
+      ["sub_bought_here", false, true],
+      [unrecorded.plan, true, false],
+    ],
+  );
 });
 
 void test("one refused plan takes the member's other plan with it, under its own name", async () => {
@@ -538,15 +653,13 @@ void test("one refused plan takes the member's other plan with it, under its own
   assert.equal(counted.outcomes[fine.plan], "other_plan_refused");
 });
 
-void test("other sites' plans stay out, but a mapped plan outside the catalogue is reported", async () => {
+void test("a plan outside the catalogue is reported, mapped or not", async () => {
   const { plan } = await account([await person()]);
   const counted = await count([
     stripePlan("sub_elsewhere", { product: "prod_elsewhere" }),
     stripePlan(plan, { product: "prod_unlisted" }),
   ]);
-  assert.deepEqual(counted.outcomes, { [plan]: "not_in_catalogue" });
-  assert.equal(counted.report.running.otherSites, 1);
-  assert.deepEqual(counted.ids.otherSiteProducts, ["prod_elsewhere"]);
+  assert.deepEqual(counted.outcomes, { sub_elsewhere: "plan_unknown", [plan]: "not_in_catalogue" });
 });
 
 void test("renewals: earliest date, 7 and 30 days, and nothing for a plan set to end", async () => {
@@ -555,16 +668,22 @@ void test("renewals: earliest date, 7 and 30 days, and nothing for a plan set to
     return stripePlan(plan, { renewsIn });
   });
   const ending = await account([await person()], { mapped: false });
+  // Set to end only after its next renewal, and one Stripe gives no date for.
+  const late = await account([await person()], { mapped: false });
+  const undated = await account([await person()], { mapped: false });
   const { report } = await count([
     ...made,
+    { ...stripePlan(late.plan, { renewsIn: 40 }), cancel_at: NOW + 50 * DAY },
+    { ...stripePlan(undated.plan), current_period_end: null },
     stripePlan(ending.plan, { renewsIn: 1, ending: true, status: "past_due" }),
   ]);
   assert.deepEqual(report.noButton.reasons, {
     no_map_row: {
-      plans: 6,
+      plans: 8,
       earliestRenewal: "2026-12-28",
       renewingWithin7Days: 2,
       renewingWithin30Days: 4,
+      renewalDateUnknown: 1,
       pastDue: 1,
       setToEnd: 1,
     },
@@ -610,7 +729,7 @@ void test("a failed database read ends the count instead of becoming an answer",
     countOldSiteBilling({
       db: broken,
       plans: [stripePlan(plan)],
-      customerPlanIds: async () => [plan],
+      customerPlans: async () => [{ id: plan, userId: null }],
       now: NOW,
       blocked: null,
     }),

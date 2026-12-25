@@ -8,7 +8,13 @@ import { knownErrorCode } from "../db/known-error-code";
 import { stripeSubscriptionGrantsAccess } from "./access";
 import { adoptedOwnerPortal } from "./adopted-portal";
 import { guestOwnerPortal, isGuestPlan } from "./guest-portal";
-import { getImportedMembership, importedPortalUrl, planToCancel } from "./imported-billing";
+import {
+  cancelable,
+  getImportedMembership,
+  importedPortalUrl,
+  type ImportedMembership,
+} from "./imported-billing";
+import { FixedMessageError } from "./alerts";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
@@ -38,7 +44,14 @@ export type MembershipBillingSummary = {
 export type MemberBilling = Pick<
   MembershipBillingSummary,
   "cost" | "cancelAtPeriodEnd" | "running" | "pastDue" | "team"
-> & { billingInterval: string | null; renewsAt: Date | null };
+> & {
+  billingInterval: string | null;
+  renewsAt: Date | null;
+  /** Several plans are past due, and one Cancel button can't name them. */
+  supportCancels?: boolean;
+  /** Beside a running plan from here: one the old site bills, or may bill. */
+  oldPlan?: "running" | "unknown" | undefined;
+};
 
 const STRIPE_TWO_DECIMAL_ZERO_DECIMAL_CURRENCIES: Record<string, true> = {
   ISK: true,
@@ -111,6 +124,15 @@ export function membershipIntervalLabel(interval: string | null, intervalCount: 
   return `Every ${count} ${unit}`;
 }
 
+/** A plan that ended is as good as none. One that runs has to be shown, so
+ * failing to prove it is a failed read. */
+function unreadable(status: string): null {
+  if (stripeSubscriptionGrantsAccess(status))
+    throw new FixedMessageError("A running membership could not be read");
+  return null;
+}
+
+/** Null when this member has no plan here. Throws when it can't be read. */
 async function getStripeMembershipForUser(userId: string) {
   const currentSubscription = await getBillingSubscriptionForUser(userId);
   if (!currentSubscription) return null;
@@ -126,7 +148,7 @@ async function getStripeMembershipForUser(userId: string) {
     !storedMerchantSubscription?.identifier ||
     !(paymentsAdapter instanceof StripePaymentAdapter)
   ) {
-    return null;
+    return unreadable(currentSubscription.status);
   }
 
   const ownedMerchantCustomer = await db.query.merchantCustomer.findFirst({
@@ -135,7 +157,7 @@ async function getStripeMembershipForUser(userId: string) {
       eq(merchantCustomer.userId, userId),
     ),
   });
-  if (!ownedMerchantCustomer) return null;
+  if (!ownedMerchantCustomer) return unreadable(currentSubscription.status);
 
   const stripeSubscription = await paymentsAdapter.getSubscription(
     storedMerchantSubscription.identifier,
@@ -146,7 +168,7 @@ async function getStripeMembershipForUser(userId: string) {
     stripeSubscription.id !== storedMerchantSubscription.identifier ||
     (typeof customer === "string" ? customer : customer.id) !== ownedMerchantCustomer.identifier
   )
-    return null;
+    return unreadable(stripeSubscription.status);
   return { paymentsAdapter, stripeSubscription, fields: currentSubscription.fields };
 }
 
@@ -168,67 +190,87 @@ async function getLatestInvoicePdfUrl(
   }
 }
 
+type StripeMembership = NonNullable<Awaited<ReturnType<typeof getStripeMembershipForUser>>>;
+
+/** A running team handed back to Rails: its buttons here would refuse. */
+function isBilledByRails(membership: StripeMembership | null) {
+  return (
+    membership !== null &&
+    isHandedBack(membership.fields) &&
+    stripeSubscriptionGrantsAccess(membership.stripeSubscription.status)
+  );
+}
+
+/** Null when nobody could read it, too; `getMemberBilling` tells them apart. */
 export async function getMembershipBillingSummary(
   userId: string,
 ): Promise<MembershipBillingSummary | null> {
   try {
     const membership = await getStripeMembershipForUser(userId);
-    // A team handed back to Rails is billed there: its buttons here would refuse.
-    if (!membership || isHandedBack(membership.fields)) return null;
-
-    const subscriptionItem = membership.stripeSubscription.items.data[0];
-    const price = subscriptionItem?.price;
-    const periodEnd = getStripeSubscriptionCurrentPeriodEnd(membership.stripeSubscription);
-    if (!periodEnd || !Number.isFinite(periodEnd)) return null;
-    const invoicePdfUrl = await getLatestInvoicePdfUrl(
-      membership.paymentsAdapter,
-      membership.stripeSubscription.latest_invoice,
-    );
-
-    let seatCents = price?.unit_amount ?? null;
-    if (price?.billing_scheme === "tiered" && subscriptionItem?.quantity) {
-      try {
-        const expanded = await membership.paymentsAdapter.stripe.prices.retrieve(price.id, {
-          expand: ["tiers"],
-        });
-        const { cadence, stripePrice } = verifiedVolumePrice(expanded);
-        if (stripePrice.id === price.id && stripePrice.currency === price.currency)
-          seatCents = proSeatCents(cadence, subscriptionItem.quantity);
-      } catch {
-        // Leave cost unknown without hiding the paid invoice or renewal date.
-        seatCents = null;
-      }
-    }
-    return {
-      billingInterval: membershipIntervalLabel(
-        price?.recurring?.interval ?? null,
-        price?.recurring?.interval_count ?? null,
-      ),
-      cost: formatMembershipCost(
-        seatCents,
-        price?.currency ?? null,
-        subscriptionItem?.quantity ?? null,
-      ),
-      renewsAt: new Date(periodEnd * 1000),
-      cancelAtPeriodEnd: membership.stripeSubscription.cancel_at_period_end,
-      running: stripeSubscriptionGrantsAccess(membership.stripeSubscription.status),
-      pastDue: membership.stripeSubscription.status === "past_due",
-      team: isTeamSubscription(membership.fields),
-      invoicePdfUrl,
-    };
+    return membership ? await membershipSummary(membership) : null;
   } catch {
     return null;
   }
 }
 
-/** Many old plans carry a discount for life, so the list price would be wrong. */
+async function membershipSummary(
+  membership: StripeMembership,
+): Promise<MembershipBillingSummary | null> {
+  if (isHandedBack(membership.fields)) return null;
+  const subscriptionItem = membership.stripeSubscription.items.data[0];
+  const price = subscriptionItem?.price;
+  const periodEnd = getStripeSubscriptionCurrentPeriodEnd(membership.stripeSubscription);
+  if (!periodEnd || !Number.isFinite(periodEnd))
+    return unreadable(membership.stripeSubscription.status);
+  const invoicePdfUrl = await getLatestInvoicePdfUrl(
+    membership.paymentsAdapter,
+    membership.stripeSubscription.latest_invoice,
+  );
+
+  let seatCents = price?.unit_amount ?? null;
+  if (price?.billing_scheme === "tiered" && subscriptionItem?.quantity) {
+    try {
+      const expanded = await membership.paymentsAdapter.stripe.prices.retrieve(price.id, {
+        expand: ["tiers"],
+      });
+      const { cadence, stripePrice } = verifiedVolumePrice(expanded);
+      if (stripePrice.id === price.id && stripePrice.currency === price.currency)
+        seatCents = proSeatCents(cadence, subscriptionItem.quantity);
+    } catch {
+      // Leave cost unknown without hiding the paid invoice or renewal date.
+      seatCents = null;
+    }
+  }
+  return {
+    billingInterval: membershipIntervalLabel(
+      price?.recurring?.interval ?? null,
+      price?.recurring?.interval_count ?? null,
+    ),
+    cost: formatMembershipCost(
+      seatCents,
+      price?.currency ?? null,
+      subscriptionItem?.quantity ?? null,
+    ),
+    renewsAt: new Date(periodEnd * 1000),
+    cancelAtPeriodEnd: membership.stripeSubscription.cancel_at_period_end,
+    running: stripeSubscriptionGrantsAccess(membership.stripeSubscription.status),
+    pastDue: membership.stripeSubscription.status === "past_due",
+    team: isTeamSubscription(membership.fields),
+    invoicePdfUrl,
+  };
+}
+
+/** Many old plans carry a discount for life, so the list price would be wrong.
+ * `total` is after discounts and before any credit on the account, which would
+ * make the plan look cheaper than it is.
+ */
 async function nextInvoiceCost(
-  { payments }: NonNullable<Awaited<ReturnType<typeof getImportedMembership>>>,
+  { payments }: Extract<ImportedMembership, { state: "open" }>,
   subscriptionId: string,
 ) {
   try {
     const next = await payments.stripe.invoices.retrieveUpcoming({ subscription: subscriptionId });
-    return formatMembershipCost(next.amount_due, next.currency, 1);
+    return formatMembershipCost(next.total, next.currency, 1);
   } catch {
     // Unknown, without hiding the renewal date.
     return null;
@@ -239,21 +281,22 @@ function hasSeveralSeats(plan: { items: { data: { quantity?: number | null | und
   return (plan.items.data[0]?.quantity ?? 1) > 1;
 }
 
-async function importedBilling(userId: string): Promise<MemberBilling | null> {
-  const membership = await getImportedMembership(userId);
-  if (!membership) return null;
+async function importedBilling(
+  membership: Extract<ImportedMembership, { state: "open" }>,
+): Promise<MemberBilling | null> {
   const [plan, ...others] = membership.plans;
   if (!plan) return null;
   if (others.length > 0) {
-    const cancelable = planToCancel(membership.plans);
+    const pastDue = cancelable(membership.plans);
     return {
       billingInterval: null,
       cost: null,
       renewsAt: null,
       cancelAtPeriodEnd: false,
       running: true,
-      pastDue: cancelable !== null,
-      team: cancelable !== null && hasSeveralSeats(cancelable),
+      pastDue: pastDue.length > 0,
+      team: pastDue.some(hasSeveralSeats),
+      ...(pastDue.length > 1 ? { supportCancels: true } : {}),
     };
   }
   const recurring = plan.items.data[0]?.price.recurring;
@@ -273,17 +316,41 @@ async function importedBilling(userId: string): Promise<MemberBilling | null> {
   };
 }
 
-/** The member's running plan from the new site, else from the old one, which
- * Rails still bills; else the plan that ended here, if any. */
-export async function getMemberBilling(userId: string): Promise<MemberBilling | null> {
-  const native = await getMembershipBillingSummary(userId);
-  if (native?.running) return native;
+/** A plan from the old site beside a running one from here. Its buttons stay with
+ * Support, because one Manage button can't open both.
+ */
+async function oldPlanBeside(userId: string, newPlan: string): Promise<MemberBilling["oldPlan"]> {
   try {
-    return (await importedBilling(userId)) ?? native;
+    const old = await getImportedMembership(userId, newPlan);
+    return old.state === "none" ? undefined : "running";
   } catch (error) {
-    // The page offers Support. A failed read is never "no plan".
     console.error("[billing] Old-site plan was not read", knownErrorCode(error));
+    return "unknown";
+  }
+}
+
+/** The member's running plan from the new site, else from the old one, which
+ * Rails still bills; else the plan that ended here, if any. Null means there is no
+ * plan. `unavailable` means there is one, or may be, and only Support can say: the
+ * read failed, or the lookup refused it.
+ */
+export async function getMemberBilling(
+  userId: string,
+): Promise<MemberBilling | "unavailable" | null> {
+  try {
+    const membership = await getStripeMembershipForUser(userId);
+    const native = membership ? await membershipSummary(membership) : null;
+    if (membership && native?.running) {
+      const oldPlan = await oldPlanBeside(userId, membership.stripeSubscription.id);
+      return oldPlan ? { ...native, oldPlan } : native;
+    }
+    const imported = await getImportedMembership(userId);
+    if (imported.state === "open") return await importedBilling(imported);
+    if (imported.state === "refused" || isBilledByRails(membership)) return "unavailable";
     return native;
+  } catch (error) {
+    console.error("[billing] Membership was not read", knownErrorCode(error));
+    return "unavailable";
   }
 }
 
@@ -292,9 +359,12 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
   try {
     const membership = await getStripeMembershipForUser(userId);
     // The same order as getMemberBilling: a running new-site plan, then an old one.
-    if (!stripeSubscriptionGrantsAccess(membership?.stripeSubscription.status ?? "")) {
-      const imported = await importedPortalUrl(userId, flow);
-      if (imported) return imported;
+    // An old plan that can't be opened never leads to the page of one that ended.
+    const running = stripeSubscriptionGrantsAccess(membership?.stripeSubscription.status ?? "");
+    if (!running || isBilledByRails(membership)) {
+      const imported = await getImportedMembership(userId);
+      if (imported.state === "open") return await importedPortalUrl(userId, imported, flow);
+      if (imported.state === "refused" || isBilledByRails(membership)) return null;
     }
     if (!membership) return null;
 

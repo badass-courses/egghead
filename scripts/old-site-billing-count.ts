@@ -19,7 +19,15 @@ import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
 import { customerOwner, RUNNING_PLAN_STATUSES } from "@egghead/core/rails-portal";
 import mysql from "mysql2/promise";
 import { z } from "zod";
-import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../apps/web/src/subscriptions/access";
+import {
+  ACCESS_ENTITLEMENT_ROWS_SQL,
+  entitlementGrantsAccess,
+} from "../apps/web/src/access/evaluate";
+import {
+  CURRENT_SUBSCRIPTION_STATUSES,
+  EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
+  STRIPE_SUBSCRIPTION_SOURCE,
+} from "../apps/web/src/subscriptions/access";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { IMPORTED_GRANT_SOURCE } from "../apps/web/src/subscriptions/grants/policy";
 import { snapshotMysqlOptions } from "../apps/web/src/subscriptions/grants/read-snapshot";
@@ -27,6 +35,8 @@ import { replayGetFetch } from "../apps/web/src/subscriptions/grants/replay-fetc
 import {
   importedPlanOwner,
   importedPortal,
+  planPayers,
+  type CustomerPlan,
   type ImportedPortal,
   type ImportedRefusal,
   type ReadStripe,
@@ -35,11 +45,17 @@ import {
 import type { RenewalSql } from "../apps/web/src/subscriptions/renewal/journal";
 import { scopedStripeFetch } from "../apps/web/src/subscriptions/shadow/stripe-reader";
 import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
+import { handoverState, isTeamSubscription } from "../apps/web/src/subscriptions/team-contracts";
 import { privateBridgePath, writeBridgePrivate } from "./access-bridge-private";
 
 const DAY = 86_400;
 const LANES = 6;
 
+/** What a listing needs before its running plans are read in full. */
+const anyPlan = z.looseObject({ id: z.string(), status: z.string() });
+const customerPlan = z
+  .object({ id: z.string(), metadata: z.record(z.string(), z.string()) })
+  .transform(({ id, metadata }): CustomerPlan => ({ id, userId: metadata["userId"] ?? null }));
 const runningPlan = z
   .object({
     id: z.string().regex(/^sub_[A-Za-z0-9_]+$/),
@@ -63,6 +79,15 @@ const runningPlan = z
   .passthrough();
 export type RunningPlan = z.infer<typeof runningPlan>;
 
+/** A cut-off or garbled body ends the count. It is nobody's answer. */
+async function stripeBody(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new Error("stripe_body_unreadable");
+  }
+}
+
 /** Lists subscriptions, every page. */
 function stripePlans<Plan extends { id: string }>(
   key: string,
@@ -83,7 +108,7 @@ function stripePlans<Plan extends { id: string }>(
     });
     // Never surface Stripe's body: it holds customer data.
     if (!response.ok) throw new Error(`stripe_read_failed_${response.status}`);
-    const parsed = page.safeParse(await response.json());
+    const parsed = page.safeParse(await stripeBody(response));
     if (!parsed.success) throw new Error("stripe_plan_shape_unknown");
     const last = parsed.data.data.at(-1);
     if (!parsed.data.has_more) return parsed.data.data;
@@ -93,33 +118,52 @@ function stripePlans<Plan extends { id: string }>(
 }
 
 /** Every plan on one customer, ended ones too. */
-export async function readCustomerPlanIds(
+export async function readCustomerPlans(
   key: string,
   customer: string,
   request: typeof fetch = fetch,
-): Promise<string[]> {
-  const pages = stripePlans(key, request, runningPlan.pick({ id: true }));
-  return (await pages({ customer, status: "all" })).map((plan) => plan.id);
+): Promise<CustomerPlan[]> {
+  return stripePlans(key, request, customerPlan)({ customer, status: "all" });
 }
 
-/** Every running plan on the Stripe account, with its customer, by status. */
+const runs = ({ status }: { status: string }) =>
+  RUNNING_PLAN_STATUSES.some((running) => running === status);
+
+/** Every running plan on the Stripe account, with its customer, and how many have
+ * another status. One listing of everything that isn't canceled: with a listing for
+ * each status, a plan that changed status in between would be in none.
+ */
 export async function readRunningPlans(
   key: string,
   request: typeof fetch = fetch,
-): Promise<RunningPlan[]> {
-  const pages = stripePlans(key, request, runningPlan);
-  const found = await mapInOrder(RUNNING_PLAN_STATUSES, (status) =>
-    pages({ status, "expand[]": "data.customer" }),
-  );
-  // A plan can change status between two lists.
-  return [...new Map(found.flat().map((plan) => [plan.id, plan])).values()];
+): Promise<{ plans: RunningPlan[]; notRunning: Record<string, number> }> {
+  const pages = stripePlans(key, request, anyPlan);
+  const found = await pages({ "expand[]": "data.customer" });
+  const parsed = z.array(runningPlan).safeParse(found.filter(runs));
+  if (!parsed.success) throw new Error("stripe_plan_shape_unknown");
+  const others = found.filter((plan) => !runs(plan)).map((plan) => plan.status);
+  return {
+    plans: parsed.data,
+    notRunning: Object.fromEntries(
+      [...new Set(others)].map((status) => [
+        status,
+        others.filter((other) => other === status).length,
+      ]),
+    ),
+  };
 }
 
 export type CountReason =
   | ImportedRefusal
   /** The button's lookup doesn't lead from the owner back to this plan. */
   | "lookup_missed"
-  /** This plan is fine, but another plan of the same member is refused. */
+  /** Neither the catalogue nor the import knows it. */
+  | "plan_unknown"
+  /** Stripe says the new site bills this imported plan, and we have no record that
+   * it moved. */
+  | "adoption_not_recorded"
+  /** Another plan of the same member is refused, and is named. This one may have
+   * a problem of its own, which shows once the other is fixed. */
   | "other_plan_refused"
   /** A row this count reads isn't in the shape the site expects. */
   | "row_unreadable";
@@ -160,6 +204,62 @@ async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R
 
 const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata);
 
+const fieldRows = z.tuple([z.array(z.object({ fields: z.unknown() })), z.unknown()]);
+const json = (value: unknown): unknown => (typeof value === "string" ? JSON.parse(value) : value);
+
+/** Our own row says this plan moved over from the old site. */
+async function isAdopted(db: RenewalSql, subscriptionId: string) {
+  const stored = fieldRows.parse(
+    await db.execute(
+      `SELECT s.fields FROM egghead_MerchantSubscription ms
+       JOIN egghead_Subscription s ON s.merchantSubscriptionId = ms.id
+       WHERE ms.identifier = ?`,
+      [subscriptionId],
+    ),
+  )[0];
+  return stored.some((row) => handoverState(json(row.fields)) === "adopted");
+}
+
+/** They also have a seat on somebody else's team here, as the profile reads it. */
+async function onAnothersTeam(db: RenewalSql, userId: string) {
+  const teams = fieldRows.parse(
+    await db.execute(
+      `SELECT s.fields FROM egghead_Entitlement g
+       JOIN egghead_Subscription s ON s.id = g.sourceId COLLATE utf8mb4_unicode_ci
+       WHERE g.userId = ? AND g.sourceType = ? AND g.deletedAt IS NULL
+         AND (g.expiresAt IS NULL OR g.expiresAt > CURRENT_TIMESTAMP(3))
+         AND s.status IN (${CURRENT_SUBSCRIPTION_STATUSES.map(() => "?").join(", ")})`,
+      [userId, STRIPE_SUBSCRIPTION_SOURCE, ...CURRENT_SUBSCRIPTION_STATUSES],
+    ),
+  )[0];
+  return teams.some(({ fields }) => {
+    const stored = json(fields);
+    const owner = z.object({ ownerId: z.string() }).safeParse(stored);
+    return isTeamSubscription(stored) && owner.success && owner.data.ownerId !== userId;
+  });
+}
+
+const accessRows = z.tuple([
+  z.array(
+    z.object({
+      entitlementType: z.string(),
+      sellableId: z.string().nullable(),
+      sellableType: z.string().nullable(),
+      restrictedToCountry: z.string().nullable(),
+    }),
+  ),
+  z.unknown(),
+]);
+/** The rule checkout asks before it sells someone a plan. */
+async function hasLibraryAccess(db: RenewalSql, userId: string) {
+  const [grants] = accessRows.parse(
+    await db.execute(ACCESS_ENTITLEMENT_ROWS_SQL, [userId, userId, userId]),
+  );
+  return grants.some((grant) => entitlementGrantsAccess(grant, {}));
+}
+const sameAddress = (a: string, b: unknown) =>
+  typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
+
 async function hasOwnSeat(db: RenewalSql, userId: string, subscriptionId: string) {
   const seats = mapRows.parse(
     await db.execute(
@@ -178,7 +278,7 @@ export async function countOldSiteBilling(input: {
   db: RenewalSql;
   plans: readonly RunningPlan[];
   /** Every plan on a customer, ended ones too. */
-  customerPlanIds: (customerId: string) => Promise<string[]>;
+  customerPlans: (customerId: string) => Promise<CustomerPlan[]>;
   now: number;
   /** Null when no key was given, so nobody was checked. */
   blocked: ((email: string) => Promise<boolean>) | null;
@@ -191,8 +291,14 @@ export async function countOldSiteBilling(input: {
   );
   const newSite = (plan: RunningPlan) =>
     customerOwner(plan.customer["metadata"], now) === "new_site_owner";
-  const ours = input.plans.filter((plan) => egghead(plan) || mapped.has(plan.id));
-  const oldSite = ours.filter((plan) => !newSite(plan));
+  // An imported plan stays in the map after it moves here.
+  const moved = await inLanes(input.plans.filter(newSite), async (plan) => ({
+    plan,
+    imported: mapped.has(plan.id),
+    recorded: !mapped.has(plan.id) || (await isAdopted(db, plan.id)),
+  }));
+  const unrecorded = new Set(moved.filter((row) => !row.recorded).map((row) => row.plan.id));
+  const oldSite = input.plans.filter((plan) => !newSite(plan) || unrecorded.has(plan.id));
   const running = new Map(
     input.plans.map((plan): [string, StripePlan] => [
       plan.id,
@@ -200,20 +306,24 @@ export async function countOldSiteBilling(input: {
     ]),
   );
   const portals = new Map<string, Promise<ImportedPortal>>();
-  const emails = new Map<string, string>();
-  /** Plans on a button's customer that no map row knows: whose they were is not on
-   * record here, so somebody has to ask Rails. */
+  const members = new Map<string, { email: string; billingAddress: unknown }>();
+  /** Plans on a button's customer that name no payer, with a map row or without.
+   * Whose they were is not on record here, so somebody has to ask Rails. */
   const unknownPlans: { customerId: string; subscriptionId: string }[] = [];
   const stripe: ReadStripe = {
     runningPlan: async (id) => running.get(id) ?? null,
-    customerPlanIds: async (customerId) => {
-      const ids = await input.customerPlanIds(customerId);
-      unknownPlans.push(
-        ...ids
-          .filter((id) => !mapped.has(id))
-          .map((subscriptionId) => ({ customerId, subscriptionId })),
+    customerPlans: async (customerId) => {
+      const found = await input.customerPlans(customerId);
+      const payers = await planPayers(
+        db,
+        found.map((plan) => plan.id),
       );
-      return ids;
+      unknownPlans.push(
+        ...found
+          .filter((plan) => !payers.has(plan.id))
+          .map((plan) => ({ customerId, subscriptionId: plan.id })),
+      );
+      return found;
     },
   };
   function portalFor(userId: string) {
@@ -226,7 +336,14 @@ export async function countOldSiteBilling(input: {
   async function outcomeFor(
     plan: RunningPlan,
   ): Promise<Pick<Counted, "outcome" | "userId" | "severalPlans">> {
-    if (!egghead(plan)) return { outcome: "not_in_catalogue", userId: null, severalPlans: false };
+    if (unrecorded.has(plan.id))
+      return { outcome: "adoption_not_recorded", userId: null, severalPlans: false };
+    if (!egghead(plan))
+      return {
+        outcome: mapped.has(plan.id) ? "not_in_catalogue" : "plan_unknown",
+        userId: null,
+        severalPlans: false,
+      };
     const owner = await importedPlanOwner(db, plan.id, plan.customer.id);
     if ("refusal" in owner) return { outcome: owner.refusal, userId: null, severalPlans: false };
     const { userId } = owner;
@@ -241,7 +358,7 @@ export async function countOldSiteBilling(input: {
     }
     if (portal.state === "none" || !portal.plans.some((candidate) => candidate.id === plan.id))
       return { outcome: "lookup_missed", userId, severalPlans: false };
-    emails.set(userId, owner.email);
+    members.set(userId, { email: owner.email, billingAddress: plan.customer["email"] });
     const severalPlans = portal.plans.length > 1;
     const seats = plan.items.data.reduce((sum, item) => sum + (item.quantity ?? 1), 0);
     if (seats <= 1) return { outcome: "button_individual", userId, severalPlans };
@@ -254,12 +371,16 @@ export async function countOldSiteBilling(input: {
     };
   }
   const counted = await inLanes(oldSite, async (plan): Promise<Counted> => {
+    const renewsAt = getStripeSubscriptionCurrentPeriodEnd(plan);
     const facts = {
       subscriptionId: plan.id,
       customerId: plan.customer.id,
       status: plan.status,
-      renewsAt: getStripeSubscriptionCurrentPeriodEnd(plan),
-      ending: plan.cancel_at_period_end || plan.cancel_at !== null,
+      renewsAt,
+      // One that ends later still renews before then.
+      ending:
+        plan.cancel_at_period_end ||
+        (plan.cancel_at !== null && (renewsAt === null || plan.cancel_at <= renewsAt)),
     };
     try {
       return { ...facts, ...(await outcomeFor(plan)) };
@@ -270,29 +391,43 @@ export async function countOldSiteBilling(input: {
     }
   });
   const { blocked } = input;
-  const listed = blocked ? await inLanes([...emails.values()], (email) => blocked(email)) : null;
+  const listed = blocked
+    ? await inLanes([...members.values()], ({ email }) => blocked(email))
+    : null;
+  const facts = await inLanes([...members], async ([userId, { email, billingAddress }]) => ({
+    anothersTeam: await onAnothersTeam(db, userId),
+    otherAddress: !sameAddress(email, billingAddress),
+    access: await hasLibraryAccess(db, userId),
+  }));
   const buttons = counted.filter((plan) => plan.outcome.startsWith("button_"));
   const refusals = counted.filter((plan) => !plan.outcome.startsWith("button_"));
-  const others = input.plans.filter((plan) => !egghead(plan) && !mapped.has(plan.id));
   return {
     report: {
       countedAt: new Date(now * 1000).toISOString(),
       running: {
         onStripe: input.plans.length,
-        otherSites: others.length,
-        newSite: ours.length - oldSite.length,
+        newSite: moved.length - unrecorded.size,
+        /** Of those: imported plans that moved here, by our own record too. */
+        newSiteImported: moved.filter((row) => row.imported && row.recorded).length,
         oldSite: oldSite.length,
       },
       button: {
         plans: buttons.length,
-        members: emails.size,
+        members: members.size,
         individual: tally(buttons, "button_individual"),
         teamOwnerWithSeat: tally(buttons, "button_team_with_seat"),
         teamOwnerWithoutSeat: tally(buttons, "button_team_without_seat"),
         membersWithSeveralPlans: new Set(
           buttons.filter((plan) => plan.severalPlans).map((plan) => plan.userId),
         ).size,
-        /** They have a plan we have no record of. Rails says whose it was. */
+        /** Their profile shows the team and this plan. */
+        membersOnAnothersTeam: facts.filter((member) => member.anothersTeam).length,
+        /** Checkout looks for a running plan by the account's address. */
+        membersWithAnotherStripeAddress: facts.filter((member) => member.otherAddress).length,
+        /** Of those: nothing else would stop a second purchase. */
+        andWithoutLibraryAccess: facts.filter((member) => member.otherAddress && !member.access)
+          .length,
+        /** They have a plan that names no payer here. Rails says whose it was. */
         customersWithUnknownPlans: new Set(unknownPlans.map((plan) => plan.customerId)).size,
         /** They can't sign in to press it. */
         membersOnBlockList: listed ? listed.filter(Boolean).length : "not checked: no key",
@@ -314,10 +449,12 @@ export async function countOldSiteBilling(input: {
     ids: {
       plans: counted,
       unknownPlans,
-      /** Running plans taken for another site's. Look for an egghead product here. */
-      otherSiteProducts: [
-        ...new Set(others.flatMap((plan) => plan.items.data.map((item) => item.price.product))),
-      ].toSorted((a, b) => a.localeCompare(b)),
+      newSitePlans: moved.map(({ plan, imported, recorded }) => ({
+        subscriptionId: plan.id,
+        customerId: plan.customer.id,
+        imported,
+        recorded,
+      })),
     },
   };
 }
@@ -338,6 +475,7 @@ function renewals(plans: readonly Counted[], now: number) {
       earliest === undefined ? null : new Date(earliest * 1000).toISOString().slice(0, 10),
     renewingWithin7Days: within(7),
     renewingWithin30Days: within(30),
+    renewalDateUnknown: plans.filter((plan) => !plan.ending && plan.renewsAt === null).length,
     pastDue: plans.filter((plan) => plan.status === "past_due").length,
     setToEnd: plans.filter((plan) => plan.ending).length,
   };
@@ -355,7 +493,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
     throw new Error("ids_file_path_refused");
   });
   if (await lstat(file).catch(() => null)) throw new Error("ids_file_exists");
-  const plans = await readRunningPlans(key);
+  const { plans, notRunning } = await readRunningPlans(key);
   const pool = mysql.createPool({ ...snapshotMysqlOptions(reader), connectionLimit: LANES });
   try {
     const db: RenewalSql = { execute: (sql, values) => pool.execute(sql, values) };
@@ -363,7 +501,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
     const { report, ids } = await countOldSiteBilling({
       db,
       plans,
-      customerPlanIds: (customerId) => readCustomerPlanIds(key, customerId),
+      customerPlans: (customerId) => readCustomerPlans(key, customerId),
       now: Math.floor(Date.now() / 1000),
       blocked: blockKey
         ? createSuppressionCheck({
@@ -380,7 +518,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
         : null,
     });
     await writeBridgePrivate(file, `${JSON.stringify(ids, null, 2)}\n`);
-    console.info(JSON.stringify(report, null, 2));
+    console.info(JSON.stringify({ ...report, notRunning }, null, 2));
   } finally {
     await pool.end();
   }

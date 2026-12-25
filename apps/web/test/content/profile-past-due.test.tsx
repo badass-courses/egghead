@@ -6,7 +6,7 @@ import type { PrivateAccountProfile } from "../../src/profile/data";
 import type { OwnedTeamSubscription, TeamMembershipAccess } from "../../src/subscriptions/team";
 
 const deps = vi.hoisted(() => ({
-  billing: vi.fn<() => Promise<MemberBilling | null>>(),
+  billing: vi.fn<() => Promise<MemberBilling | "unavailable" | null>>(),
   profile: vi.fn<() => Promise<PrivateAccountProfile | null>>(),
   owned: vi.fn<() => Promise<OwnedTeamSubscription | null>>(),
   seat: vi.fn<() => Promise<TeamMembershipAccess | null>>(),
@@ -51,6 +51,9 @@ const PAYMENT_PROBLEM = "Your membership has a payment problem.";
 // The button element itself: the notice also says "under Manage Membership".
 const button = (html: string, label: string) =>
   new RegExp(`<button[^>]*>${label}</button>`).test(html);
+// Someone who pays is never told they have no plan.
+const NO_PLAN = /Subscribe|No active membership|Unlock the full library/;
+const UNAVAILABLE = "We couldn’t load your billing.";
 // The pricing link someone without a plan sees.
 const subscribe = (html: string) => />Subscribe</.test(html);
 const TEAM = "Canceling ends the team membership right away, for everyone on it.";
@@ -165,9 +168,63 @@ it("someone who pays for a plan without library access can see and manage it", a
   expect(html).toContain("$300");
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(false);
-  expect(html).not.toContain("Subscribe for full library access.");
-  expect(subscribe(html)).toBe(false);
+  expect(html).toContain("Membership active");
+  expect(html).not.toMatch(NO_PLAN);
 });
+
+it.each([true, false])("a failed read sends someone to Support (library: %s)", async (library) => {
+  deps.profile.mockResolvedValue(profile(library));
+  deps.billing.mockResolvedValue("unavailable");
+  const html = await render();
+  expect(html).toContain(UNAVAILABLE);
+  expect(html).toContain("mailto:support@egghead.io");
+  expect(html).not.toMatch(NO_PLAN);
+  expect(button(html, "Manage Membership")).toBe(false);
+  expect(html).not.toContain("will not renew");
+});
+
+it("no plan is still no plan", async () => {
+  deps.profile.mockResolvedValue(profile(false));
+  deps.billing.mockResolvedValue(null);
+  const html = await render();
+  expect(html).not.toContain(UNAVAILABLE);
+  expect(subscribe(html)).toBe(true);
+});
+
+it("a plan that ended lends its dates to nobody's library access", async () => {
+  deps.billing.mockResolvedValue({
+    ...billing(false),
+    pastDue: false,
+    running: false,
+    cancelAtPeriodEnd: true,
+  });
+  const html = await render();
+  expect(html).not.toMatch(/Yearly|\$300|2027|will not renew/);
+  // Its invoices are still there to open.
+  expect(button(html, "Manage Membership")).toBe(true);
+});
+
+it("two past-due plans leave canceling to Support", async () => {
+  deps.billing.mockResolvedValue({ ...billing(false), supportCancels: true });
+  const html = await render();
+  expect(html).toContain("more than one of your plans did not go through");
+  expect(html).toContain("email support@egghead.io to cancel");
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(button(html, "Cancel Membership")).toBe(false);
+});
+
+it.each([
+  ["running", "You also have a plan from the old site."],
+  ["unknown", "You may also have a plan from the old site."],
+] as const)(
+  "beside a new-site plan, an old one that is %s goes to Support",
+  async (oldPlan, text) => {
+    deps.billing.mockResolvedValue({ ...billing(false), pastDue: false, oldPlan });
+    const html = (await render()).replaceAll(/\s+/g, " ");
+    expect(html).toContain(text);
+    expect(button(html, "Manage Membership")).toBe(true);
+  },
+);
 
 it("several plans on one customer show the buttons without a single price or date", async () => {
   deps.billing.mockResolvedValue({
@@ -194,19 +251,46 @@ it("a member whose plan has ended gets no billing buttons", async () => {
   expect(subscribe(html)).toBe(true);
 });
 
-it("a teammate sees no notice and no billing buttons", async () => {
-  deps.seat.mockResolvedValue({
-    ownerEmail: "boss@example.test",
-    ownerId: "boss",
-    ownerName: "Boss",
-    productName: "egghead Pro",
-    subscriptionId: "sub_boss",
-  });
-  deps.billing.mockResolvedValue(billing(true));
+const seat: TeamMembershipAccess = {
+  ownerEmail: "boss@example.test",
+  ownerId: "boss",
+  ownerName: "Boss",
+  productName: "egghead Pro",
+  subscriptionId: "sub_boss",
+};
+
+it.each([
+  ["no plan of their own", null],
+  ["a plan of their own that ended", { ...billing(true), running: false }],
+])("a teammate with %s sees no notice and no billing buttons", async (_, own) => {
+  deps.seat.mockResolvedValue(seat);
+  deps.billing.mockResolvedValue(own);
   const html = await render();
+  expect(html).toContain("through a team account.");
   expect(html).not.toContain("Your last payment did not go through.");
-  expect(html).not.toContain("Cancel Membership");
+  expect(button(html, "Manage Membership")).toBe(false);
+  expect(button(html, "Cancel Membership")).toBe(false);
   expect(html).not.toContain("Contact support to manage this access.");
-  // A teammate's billing is never read.
-  expect(deps.billing).not.toHaveBeenCalled();
+  expect(html).not.toContain("plan of your own");
+  expect(html).not.toContain("Yearly");
+});
+
+it("a teammate who also pays for a plan of their own can manage and cancel it", async () => {
+  deps.seat.mockResolvedValue(seat);
+  deps.billing.mockResolvedValue(billing(false));
+  const html = await render();
+  expect(html).toContain("Boss");
+  expect(html).toContain("You also pay for a plan of your own.");
+  expect(html).toContain("Yearly");
+  expect(html).toContain(INDIVIDUAL);
+  expect(button(html, "Manage Membership")).toBe(true);
+  expect(button(html, "Cancel Membership")).toBe(true);
+});
+
+it("a teammate whose own plan can't be read is sent to Support", async () => {
+  deps.seat.mockResolvedValue(seat);
+  deps.billing.mockResolvedValue("unavailable");
+  const html = await render();
+  expect(html).toContain(UNAVAILABLE);
+  expect(html).toContain("through a team account.");
 });

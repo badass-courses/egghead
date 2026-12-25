@@ -43,11 +43,13 @@ export type StripePlan<Plan = unknown> = {
   customer: unknown;
   plan: Plan;
 };
+/** `userId` is the member the plan's own metadata names, if any. */
+export type CustomerPlan = { id: string; userId: string | null };
 export type ReadStripe<Plan = unknown> = {
   /** Null when Stripe has no running plan with this id. */
   runningPlan: (subscriptionId: string) => Promise<StripePlan<Plan> | null>;
   /** Every plan on this customer, ended ones too. */
-  customerPlanIds: (customerId: string) => Promise<string[]>;
+  customerPlans: (customerId: string) => Promise<CustomerPlan[]>;
 };
 
 export type ImportedPortal<Plan = unknown> =
@@ -199,42 +201,35 @@ async function hasNewSitePlan(db: RenewalSql, userId: string, imported: readonly
   return native.some((row) => row.identifier === null || !imported.includes(row.identifier));
 }
 
-/** Stripe's page shows every plan, card and invoice on the customer, so another
- * member's ended plan on it is enough to keep it closed. A plan we have no record
- * of names nobody and doesn't count; `old-site-billing-count.ts` lists those.
+const mapRows = rows(z.object({ stripeSubscriptionId: z.string(), sourceId: z.string() }));
+const payerRows = rows(z.object({ sourceId: z.string(), userId: z.string() }));
+
+/** Who the import says pays, or paid, for each of these plans. A plan without
+ * anyone is left out: it has no map row, or nothing that names its payer.
  */
-async function hasOtherMember(
+export async function planPayers(
   db: RenewalSql,
-  userId: string,
-  customerId: string,
   planIds: readonly string[],
-) {
-  const stored = memberRows.parse(
-    await db.execute("SELECT userId FROM egghead_MerchantCustomer WHERE identifier = ?", [
-      customerId,
-    ]),
-  )[0];
-  if (stored.some((row) => row.userId !== userId)) return true;
-  if (planIds.length === 0) return false;
-  const sources = sourceRows
-    .parse(
-      await db.execute(
-        `SELECT sourceId FROM GrantSubscriptionMap
-       WHERE stripeSubscriptionId IN (${marks(planIds)})`,
-        [...planIds],
-      ),
-    )[0]
-    .map((row) => row.sourceId);
-  if (sources.length === 0) return false;
-  const grants = [IMPORTED_GRANT_SOURCE, ...sources];
-  const payers = memberRows.parse(
+): Promise<Map<string, string[]>> {
+  if (planIds.length === 0) return new Map();
+  const mapped = mapRows.parse(
     await db.execute(
-      `SELECT g.userId
+      `SELECT stripeSubscriptionId, sourceId FROM GrantSubscriptionMap
+       WHERE stripeSubscriptionId IN (${marks(planIds)})`,
+      [...planIds],
+    ),
+  )[0];
+  if (mapped.length === 0) return new Map();
+  const sources = mapped.map((row) => row.sourceId);
+  const grants = [IMPORTED_GRANT_SOURCE, ...sources];
+  const payers = payerRows.parse(
+    await db.execute(
+      `SELECT g.sourceId, g.userId
      FROM egghead_Entitlement g
      WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)})
        AND g.organizationId IS NULL AND g.userId IS NOT NULL
      UNION
-     SELECT m.userId
+     SELECT g.sourceId, m.userId
      FROM egghead_Entitlement g
      JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
      WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)})
@@ -242,7 +237,36 @@ async function hasOtherMember(
       [...grants, ...grants],
     ),
   )[0];
-  return payers.some((row) => row.userId !== userId);
+  return new Map(
+    mapped.flatMap(({ stripeSubscriptionId, sourceId }) => {
+      const named = payers.filter((row) => row.sourceId === sourceId).map((row) => row.userId);
+      return named.length > 0 ? [[stripeSubscriptionId, named] as const] : [];
+    }),
+  );
+}
+
+/** Stripe's page shows every plan, card and invoice on the customer, so another
+ * member's ended plan on it is enough to keep it closed. A plan that names nobody,
+ * here or in Stripe, doesn't count; `old-site-billing-count.ts` lists those.
+ */
+async function hasOtherMember(
+  db: RenewalSql,
+  userId: string,
+  customerId: string,
+  plans: readonly CustomerPlan[],
+) {
+  if (plans.some((plan) => plan.userId !== null && plan.userId !== userId)) return true;
+  const stored = memberRows.parse(
+    await db.execute("SELECT userId FROM egghead_MerchantCustomer WHERE identifier = ?", [
+      customerId,
+    ]),
+  )[0];
+  if (stored.some((row) => row.userId !== userId)) return true;
+  const payers = await planPayers(
+    db,
+    plans.map((plan) => plan.id),
+  );
+  return [...payers.values()].flat().some((payer) => payer !== userId);
 }
 
 /** What the billing button does for this member. The profile and the button both
@@ -283,12 +307,7 @@ export async function importedPortal<Plan>(
   if (plans.some((plan) => plan.customerId !== first.customerId))
     return { state: "refused", reason: "several_customers", subscriptionId: null };
   if (
-    await hasOtherMember(
-      db,
-      userId,
-      first.customerId,
-      await stripe.customerPlanIds(first.customerId),
-    )
+    await hasOtherMember(db, userId, first.customerId, await stripe.customerPlans(first.customerId))
   )
     return { state: "refused", reason: "shared_customer", subscriptionId: null };
   if (await hasNewSitePlan(db, userId, ids))

@@ -83,6 +83,8 @@ the plans from Stripe on every click, and chooses Manage or Cancel from that. We
 is the only one that proves the owner: builder checks only that no Stripe tag
 names someone else. A customer with another member's plan on it, even an ended one,
 gets no page, because Stripe shows every plan, card and invoice on the customer.
+A member with a running plan on each site manages the new one here, and Support
+changes or cancels the old one.
 
 Builder opens the same pages only while Rails owns the Stripe customer and no
 handover is scheduled, and writes nothing to Stripe. Each event still goes to

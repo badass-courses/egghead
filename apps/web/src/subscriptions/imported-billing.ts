@@ -5,6 +5,7 @@ import { stripeSubscriptionGrantsAccess } from "./access";
 import { builderPortal } from "./builder-payments";
 import { importedPortal, type StripePlan } from "./imported-portal";
 import type { PortalFlow } from "./pilot";
+import { FixedMessageError } from "./alerts";
 import { productionWriterRequested } from "./production";
 
 type Subscription = Awaited<ReturnType<StripePaymentAdapter["getSubscription"]>>;
@@ -20,54 +21,82 @@ async function readRunningPlan(
   return { id: subscriptionId, customerId, customer, plan };
 }
 
-async function readCustomerPlanIds(payments: StripePaymentAdapter, customer: string) {
+async function readCustomerPlans(payments: StripePaymentAdapter, customer: string) {
   const plans = await payments.stripe.subscriptions
     .list({ customer, status: "all", limit: 100 })
     .autoPagingToArray({ limit: 1000 });
-  return plans.map((plan) => plan.id);
+  return plans.map((plan) => ({ id: plan.id, userId: plan.metadata["userId"] ?? null }));
 }
 
-/** This member's running plans from the old site, when billing may open for them.
- * Null means none, or a plan that Support has to handle. A failed read throws.
- * Only the production writer can ask builder for the page, so nothing is looked
- * up without it.
- */
-export async function getImportedMembership(userId: string) {
-  if (!productionWriterRequested()) return null;
+/** Asked for only once the database names a plan. */
+function stripePayments() {
   const payments = getMembershipStripeProvider()?.options.paymentsAdapter;
-  if (!(payments instanceof StripePaymentAdapter)) return null;
+  if (payments instanceof StripePaymentAdapter) return payments;
+  throw new FixedMessageError("Membership Stripe provider is unavailable");
+}
+
+export type ImportedMembership =
+  /** No running plan from the old site. */
+  | { state: "none" }
+  /** There is one, and only Support can handle it. */
+  | { state: "refused" }
+  | {
+      state: "open";
+      payments: StripePaymentAdapter;
+      customerId: string;
+      plans: Subscription[];
+    };
+
+/** This member's running plans from the old site. A failed read throws; it is
+ * never "none". `known` is a plan the caller already has: a team moved over from
+ * the old site keeps its import record. Only the production writer can ask builder
+ * for the page, so nothing is looked up without it.
+ */
+export async function getImportedMembership(
+  userId: string,
+  known?: string,
+): Promise<ImportedMembership> {
+  if (!productionWriterRequested()) return { state: "none" };
   const portal = await importedPortal(
     getEggheadMysqlPool(),
     {
-      runningPlan: (subscriptionId) => readRunningPlan(payments, subscriptionId),
-      customerPlanIds: (customerId) => readCustomerPlanIds(payments, customerId),
+      runningPlan: async (subscriptionId) =>
+        subscriptionId === known ? null : readRunningPlan(stripePayments(), subscriptionId),
+      customerPlans: (customerId) => readCustomerPlans(stripePayments(), customerId),
     },
     userId,
   );
-  if (portal.state !== "open") return null;
-  return { payments, customerId: portal.customerId, plans: portal.plans.map(({ plan }) => plan) };
+  if (portal.state !== "open") return { state: portal.state };
+  return {
+    state: "open",
+    payments: stripePayments(),
+    customerId: portal.customerId,
+    plans: portal.plans.map(({ plan }) => plan),
+  };
 }
 
 /** Past-due plans Stripe's own page won't cancel. */
-function cancelable(plans: readonly Subscription[]) {
+export function cancelable(plans: readonly Subscription[]) {
   return plans.filter((plan) => plan.status === "past_due" && !plan.cancel_at_period_end);
 }
 
 /** The plan Cancel would end at once. With more than one past due there is no
- * single plan to name, so there is no Cancel; Manage lists them all.
+ * single plan to name, so Support cancels; Manage still changes the card.
  */
-export function planToCancel(plans: readonly Subscription[]) {
+function planToCancel(plans: readonly Subscription[]) {
   const [plan, ...others] = cancelable(plans);
   return plan && others.length === 0 ? plan : null;
 }
 
-/** Repeats the whole lookup: what the page showed is never trusted. The payment may
- * have gone through since Cancel was shown. Manage can then cancel the plan, so the
- * member goes there and no paid-up plan is ended at once.
+/** The page for a lookup made at this click: what the profile showed is never
+ * trusted. The payment may have gone through since Cancel was shown. Manage can then
+ * cancel the plan, so the member goes there and no paid-up plan is ended at once.
  */
-export async function importedPortalUrl(userId: string, flow?: PortalFlow) {
-  const membership = await getImportedMembership(userId);
-  if (!membership) return null;
+export async function importedPortalUrl(
+  userId: string,
+  membership: Extract<ImportedMembership, { state: "open" }>,
+  flow?: PortalFlow,
+) {
   const ending = flow === "cancel" && cancelable(membership.plans).length > 0;
   const plan = ending ? planToCancel(membership.plans) : membership.plans[0];
   if (!plan) return null;

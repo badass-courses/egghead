@@ -38,6 +38,7 @@ import { CancelMembershipButton, ManageMembershipButton } from "./manage-members
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
 import { SignOutButton } from "./sign-out-button";
+import { SupportEmail } from "../recovery";
 
 export const metadata: Metadata = {
   title: "Your profile | egghead",
@@ -162,17 +163,22 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
 
   const teammateMembership =
     teamMembership && teamMembership.ownerId !== currentUser.id ? teamMembership : null;
-  const membershipBilling =
-    isEggheadFreeMode() || teammateMembership ? null : await getMemberBilling(currentUser.id);
+  const billing = isEggheadFreeMode() ? null : await getMemberBilling(currentUser.id);
+  // They pay, or may, and we can't show for what. Never "Subscribe".
+  const billingUnavailable = billing === "unavailable";
+  const foundBilling = billing === "unavailable" ? null : billing;
+  // A teammate can also pay for a plan of their own. The team's is never read.
+  const membershipBilling = teammateMembership && !foundBilling?.running ? null : foundBilling;
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
   // The plan, Manage Membership and cancel. Someone can pay for a plan without
   // library access: a past-due member while Stripe still retries the card, or a
   // team's owner without a seat. Both need them.
   const hasRunningPlan = Boolean(membershipBilling?.running);
-  const showsBillingControls = !teammateMembership && (hasLibraryMembership || hasRunningPlan);
-  // A past-due plan always shows both buttons the notice names (above). A
-  // teammate's billing is null, so they never see it.
+  // The dates and price of a plan that ended would read as today's.
+  const runningBilling = hasRunningPlan ? membershipBilling : null;
+  const showsBillingControls = hasRunningPlan || (!teammateMembership && hasLibraryMembership);
+  // A past-due plan always shows what the notice names (above).
   const pastDueText = pastDueNotice(membershipBilling);
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
@@ -181,13 +187,13 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
     : !hasLibraryMembership && staffAccount
       ? staffAccount.description
       : teammateMembership
-        ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.`
+        ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.${hasRunningPlan ? " You also pay for a plan of your own." : ""}`
         : hasLibraryMembership
           ? "Your membership includes the full egghead library."
           : // Not "subscribe": they have a plan, beside its notice and buttons.
             membershipBilling?.pastDue
             ? "Your membership has a payment problem."
-            : hasRunningPlan
+            : hasRunningPlan || billingUnavailable
               ? hasIncludedCourses
                 ? "Your included courses and free resources remain available."
                 : "Free resources remain available."
@@ -284,13 +290,19 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               <p className="flex items-center gap-2 text-sm font-extrabold text-muted-foreground">
                 <span
                   aria-hidden
-                  className={`size-2.5 shrink-0 rounded-full ${hasLibraryMembership || staffAccount ? "bg-sage" : "bg-rust"}`}
+                  className={`size-2.5 shrink-0 rounded-full ${hasLibraryMembership || staffAccount || (hasRunningPlan && !membershipBilling?.pastDue) ? "bg-sage" : "bg-rust"}`}
                 />
                 {hasLibraryMembership
                   ? "Membership active"
                   : staffAccount
                     ? staffAccount.status
-                    : "No active membership"}
+                    : hasRunningPlan
+                      ? membershipBilling?.pastDue
+                        ? "Payment problem"
+                        : "Membership active"
+                      : billingUnavailable
+                        ? "Membership not loaded"
+                        : "No active membership"}
               </p>
               <h2
                 className="mt-3 text-balance text-3xl font-black tracking-tight"
@@ -302,7 +314,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     ? "Full library access"
                     : staffAccount
                       ? staffAccount.heading
-                      : "Unlock the full library"}
+                      : hasRunningPlan || billingUnavailable
+                        ? "Your membership"
+                        : "Unlock the full library"}
               </h2>
               <p className="mt-2 max-w-[62ch] text-pretty text-base text-muted-foreground">
                 {membershipDescription}
@@ -325,42 +339,52 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     ) : null}
                   </div>
                 </dl>
-              ) : hasLibraryMembership || hasRunningPlan ? (
+              ) : null}
+              {showsBillingControls ? (
                 <dl className="mt-5 grid max-w-2xl gap-x-8 gap-y-3 border-t border-border pt-4 sm:grid-cols-3">
                   <div className="min-w-0">
                     <dt className="text-xs font-extrabold text-muted-foreground">Active plan</dt>
                     <dd className="mt-1 break-words font-extrabold">
-                      {membershipBilling?.billingInterval ?? "Billing details unavailable"}
+                      {runningBilling?.billingInterval ?? "Billing details unavailable"}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-xs font-extrabold text-muted-foreground">Cost</dt>
                     <dd className="mt-1 font-extrabold">
-                      {membershipBilling?.cost ?? "Not available"}
+                      {runningBilling?.cost ?? "Not available"}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-xs font-extrabold text-muted-foreground">
-                      {membershipBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
+                      {runningBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
                     </dt>
                     <dd className="mt-1 font-extrabold">
-                      {membershipBilling?.renewsAt
-                        ? formatMembershipDate(membershipBilling.renewsAt)
+                      {runningBilling?.renewsAt
+                        ? formatMembershipDate(runningBilling.renewsAt)
                         : "Billing details unavailable"}
                     </dd>
                   </div>
                 </dl>
               ) : null}
-              {!teammateMembership &&
-              membershipBilling?.cancelAtPeriodEnd &&
-              membershipBilling.renewsAt ? (
+              {runningBilling?.cancelAtPeriodEnd && runningBilling.renewsAt ? (
                 <p className="mt-3 text-sm font-bold text-rust">
-                  Your membership is set to end on{" "}
-                  {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.
+                  Your membership is set to end on {formatMembershipDate(runningBilling.renewsAt)}{" "}
+                  and will not renew.
                 </p>
               ) : null}
               {pastDueText ? (
                 <p className="mt-3 text-sm font-bold text-rust">{pastDueText}</p>
+              ) : null}
+              {billingUnavailable ? (
+                <p className="mt-3 text-sm font-bold text-rust">
+                  We couldn’t load your billing. Email <SupportEmail /> and we’ll help.
+                </p>
+              ) : null}
+              {membershipBilling?.oldPlan ? (
+                <p className="mt-3 text-sm font-bold text-rust">
+                  You {membershipBilling.oldPlan === "running" ? "also" : "may also"} have a plan
+                  from the old site. Email <SupportEmail /> to change or cancel it.
+                </p>
               ) : null}
             </div>
 
@@ -379,7 +403,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     <form action={manageMembership}>
                       <ManageMembershipButton />
                     </form>
-                    {membershipBilling.pastDue && !membershipBilling.cancelAtPeriodEnd ? (
+                    {membershipBilling.pastDue &&
+                    !membershipBilling.cancelAtPeriodEnd &&
+                    !membershipBilling.supportCancels ? (
                       <form action={cancelMembership}>
                         <CancelMembershipButton />
                       </form>
@@ -400,7 +426,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {staffAccount.actionLabel}
                 </a>
               </div>
-            ) : !hasLibraryMembership && !isEggheadFreeMode() ? (
+            ) : !hasLibraryMembership && !billingUnavailable && !isEggheadFreeMode() ? (
               <div className="grid justify-items-stretch gap-3 md:justify-items-center">
                 <Link
                   className="press inline-flex w-full items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] text-base font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover md:min-w-44"
