@@ -11,7 +11,8 @@ import {
 } from "./erasure-cb-store";
 import { discover, heldOwnSnapshot, targeted, type Discovery } from "./erasure-cb-reads";
 import { inventory } from "./erasure-cb-store";
-import { refuse } from "./erasure-cb-evidence";
+import { errorCode, refuse } from "./erasure-cb-evidence";
+import { heldChanges } from "./erasure-cb-held";
 import { sequence } from "./erasure-cb-sequence";
 import { legacyIndexMarkers, type LegacyIndexAccess } from "./erasure-cb-legacy-index";
 import {
@@ -21,10 +22,29 @@ import {
 } from "./erasure-cb-legacy-index-db";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 const row = z.record(z.string(), scalar),
-  snapshot = z.record(z.string(), z.array(row));
+  snapshot = z.record(z.string(), z.array(row)),
+  change = z.object({ table: z.string(), key: row, before: row, set: row.nullable() });
+/**
+ * What the CourseBuilder writers were doing during a run. Always recorded. The
+ * subscription writer is never paused; only the grant writer can be.
+ */
+export const writersSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("running") }),
+  z.object({ state: z.literal("grant-writer-paused"), reference: z.string() }),
+]);
+export type Writers = z.infer<typeof writersSchema>;
+export function writersFrom(pauseReference: string | undefined): Writers {
+  if (pauseReference === undefined) return { state: "running" };
+  if (!/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(pauseReference))
+    refuse("GRANT_WRITER_PAUSE_REFERENCE_INVALID");
+  return { state: "grant-writer-paused", reference: pauseReference };
+}
+/** A writer changed the rows while they were being read. Nothing was written. */
+export const isMovingRead = (error: unknown) =>
+  ["TARGET_CLOSURE_DRIFT", "TARGET_REFERENCE_DRIFT"].includes(errorCode(error));
 export const readbackSchema = z.object({
-  kind: z.literal("readback-v2"),
-  grantWriterPauseReference: z.string(),
+  kind: z.literal("readback-v3"),
+  writers: writersSchema,
   journal: z.array(
     z.object({
       event: z.string(),
@@ -47,7 +67,7 @@ export const readbackSchema = z.object({
     z.object({
       id: z.string(),
       hmac: z.string(),
-      changes: z.array(z.object({ table: z.string(), key: row, before: row, set: row.nullable() })),
+      changes: z.array(change),
       // The subject's index selectors, sealed with the plan; absent in pre-index plans.
       legacyIndex: z
         .object({
@@ -60,6 +80,8 @@ export const readbackSchema = z.object({
   held: z.array(
     z.object({ id: z.string(), hmac: z.string(), anchorOnly: z.boolean(), expected: snapshot }),
   ),
+  /** Every change the pass sent in a transaction it then rolled back. */
+  undone: z.array(change),
 });
 export type ReadbackPlan = z.infer<typeof readbackSchema>;
 export const anchorsOnly = (data: Snapshot): Snapshot => ({
@@ -200,6 +222,8 @@ export async function finishReadback(input: {
   const findings = rediscoveryFindings(remaining, erasedHashes);
   await journal({ event: "rediscovery", ...findings });
   if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+  const pendingCodes = new Map<string, string>();
+  let heldDataChanged = 0;
   await sequence(plan.held, async (held) => {
     const deadlineAt = performance.now() + input.readBudget;
     try {
@@ -233,9 +257,28 @@ export async function finishReadback(input: {
           deadlineAt,
         });
       }
-      if (keyed(held.expected, key) !== keyed(heldOwnSnapshot(after, held.id), key))
-        refuse("HELD_DATA_READBACK_DRIFT");
+      const changed = heldChanges({
+        columns,
+        expected: held.expected,
+        now: heldOwnSnapshot(after, held.id),
+        committed: plan.deleted.flatMap((candidate) => candidate.changes),
+        undone: plan.undone,
+      });
+      if (changed.pass.length) refuse("HELD_DATA_READBACK_DRIFT");
+      if (changed.others.length) {
+        heldDataChanged++;
+        await journal({
+          event: "held_data_changed",
+          subject: keyed(held.id, key).slice(0, 16),
+          tables: changed.others,
+        });
+      }
     } catch (error) {
+      if (isMovingRead(error)) {
+        pending.add(held.id);
+        pendingCodes.set(held.id, errorCode(error));
+        return;
+      }
       if (!isReadBudgetError(error)) throw error;
       pending.add(held.id);
       await input.reconnect();
@@ -245,7 +288,7 @@ export async function finishReadback(input: {
     journal({
       event: "readback_pending",
       subject: keyed(id, key).slice(0, 16),
-      code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+      code: pendingCodes.get(id) ?? "TRANSACTION_READ_BUDGET_EXCEEDED",
       cleanupAuthorized: false,
     }),
   );
@@ -253,7 +296,7 @@ export async function finishReadback(input: {
   if (pending.size || remainingDeleteUsers) {
     await journal({
       event: "readback_incomplete",
-      grantWriterPauseReference: plan.grantWriterPauseReference,
+      writers: plan.writers,
       remainingDeleteUsers,
       pending: pending.size,
       cleanupAuthorized: false,
@@ -265,7 +308,8 @@ export async function finishReadback(input: {
     resumed: true,
     remainingDeleteUsers,
     sentinelGuardLive: plan.sentinelGuardLive,
-    grantWriterPauseReference: plan.grantWriterPauseReference,
+    writers: plan.writers,
+    heldDataChanged,
     heldBillingChecked: false,
     supportFaults: plan.supportFaults,
     destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),

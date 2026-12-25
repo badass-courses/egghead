@@ -252,7 +252,7 @@ export async function inventory(db: Db): Promise<Column[]> {
       primary: r.primary === 1,
     }));
 }
-function sameWrittenValue(
+export function sameWrittenValue(
   column: string,
   actual: CellValues[number] | undefined,
   expected: CellValues[number],

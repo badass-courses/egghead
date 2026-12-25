@@ -411,6 +411,8 @@ export async function schemaSql(db: Db, columns: Column[]) {
 }
 const orderedCells = (value: Row) =>
   Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b));
+/** Equal for equal rows, whatever order their columns were selected in. */
+export const rowDigest = (row: Row) => sha(orderedCells(row));
 export async function lockPrimaryRows(
   db: Db,
   columns: Column[],
@@ -434,8 +436,7 @@ export async function lockPrimaryRows(
       refuse("LOCKED_PRIMARY_KEY_DRIFT");
     for (const row of batch.rows) {
       const actual = byKey.get(keyOf(row));
-      if (!actual || sha(orderedCells(actual)) !== sha(orderedCells(row)))
-        refuse("LOCKED_PRIMARY_KEY_DRIFT");
+      if (!actual || rowDigest(actual) !== rowDigest(row)) refuse("LOCKED_PRIMARY_KEY_DRIFT");
       result.push(actual);
     }
   });
@@ -520,7 +521,8 @@ export async function targeted(input: {
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
-  // this is not global mapping-first ordering and requires external writer/DDL quiet.
+  // this is not global mapping-first ordering. A writer taking the same rows in another
+  // order can deadlock with this one: MySQL stops one side, and either is safe to rerun.
   await read("egghead_MerchantCustomer", "userId", [id]);
   await sequence(
     [...policyTables].filter((table) => table !== "egghead_User"),

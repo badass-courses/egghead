@@ -38,7 +38,7 @@
     "erasure:cb:authority": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-authority.ts",
     "erasure:cb:prepare-rails-task": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-prepare-rails-task.ts",
     "erasure:cb:decrypt-rails": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-decrypt-rails.ts",
-    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts scripts/erasure-cb-cli.test.ts scripts/erasure-cb-legacy-index.test.ts scripts/erasure-cb-preaxiom.mysql.test.ts scripts/erasure-cb-native.mysql.test.ts",
+    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts scripts/erasure-cb-cli.test.ts scripts/erasure-cb-legacy-index.test.ts scripts/erasure-cb-preaxiom.mysql.test.ts scripts/erasure-cb-native.mysql.test.ts scripts/erasure-cb-writers.mysql.test.ts scripts/erasure-cb-writers-on.mysql.test.ts",
     "email:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/email-delivery-contract.ts && pnpm --filter @egghead/web exec vitest run src/coursebuilder/generic-mail-erasure.test.ts",
     "auth:canary:mysql": "pnpm --filter @egghead/web exec vitest run --config vitest.login-canary-mysql.config.ts",
     "auth:wiring:contract": "pnpm --filter @egghead/web exec vitest run --config vitest.auth.config.ts",

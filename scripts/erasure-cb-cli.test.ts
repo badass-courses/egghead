@@ -2463,8 +2463,8 @@ void test("partial commit refuses old receipt and recovers only the remainder un
     const apply = await f.applyArgs();
     let attempts = 0;
     let failedId = "";
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (candidate, db) => {
@@ -2475,7 +2475,7 @@ void test("partial commit refuses old receipt and recovers only the remainder un
           }
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = z
       .array(
@@ -2797,21 +2797,23 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
       1,
     );
   }));
-void test("native CLI detects locked per-user drift and journals cause before rollback", async () =>
+void test("native CLI holds a person whose rows drifted and journals cause before rollback", async () =>
   fixture(async (f) => {
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: f.http,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
           await db.execute("UPDATE egghead_User SET name='changed' WHERE id='target'");
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.equal(journal.includes("clean_readback"), false);
+    assert.ok(journal.includes('"event":"held_data_changed"'));
     assert.ok(journal.includes('"code":"PER_USER_DELETE_DRIFT"'));
     assert.ok(journal.includes('"rollbackRequested":true'));
     assert.equal(
@@ -4529,8 +4531,8 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
     f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
@@ -4539,7 +4541,7 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
           );
         },
       }),
-      { code: "PER_USER_DELETE_DRIFT" },
+      2,
     );
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
     assert.equal(
@@ -5496,9 +5498,12 @@ void test("apply repeats email Search and durably records a newly found post-era
         });
       return Response.json({ data: [], has_more: false });
     };
-    await assert.rejects(
-      runCli(apply.argv, f.env, { http: fresh, emit: f.emit }),
-      /PER_USER_DELETE_DRIFT/,
+    // Held, and the support fault for the charge gives the exit code.
+    assert.equal(await runCli(apply.argv, f.env, { http: fresh, emit: f.emit }), 4);
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes(
+        '"event":"user_held","classification":"retry","code":"PER_USER_DELETE_DRIFT"',
+      ),
     );
     assert.ok(searches >= 2);
     assert.ok(
@@ -5514,7 +5519,7 @@ void test("apply repeats email Search and durably records a newly found post-era
       1,
     );
   }));
-void test("writer-pause attestation is mandatory and a native deadlock error rolls back one user as retry", async () =>
+void test("a malformed writer-pause reference refuses and a native deadlock error rolls back one user as retry", async () =>
   fixture(async (f) => {
     await addCleanSubject(f);
     await refreshEvidence(f);
@@ -5522,14 +5527,13 @@ void test("writer-pause attestation is mandatory and a native deadlock error rol
     const apply = await f.applyArgs();
     await assert.rejects(
       runCli(
-        apply.argv.filter(
-          (arg) =>
-            !["--grant-writer-paused", "lockjaw-env-readback:synthetic-writer-off"].includes(arg),
+        apply.argv.map((arg) =>
+          arg === "lockjaw-env-readback:synthetic-writer-off" ? "off" : arg,
         ),
         f.env,
         { http: f.http, emit: f.emit },
       ),
-      /GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED/,
+      /GRANT_WRITER_PAUSE_REFERENCE_INVALID/,
     );
     assert.equal(
       await runCli(apply.argv, f.env, {

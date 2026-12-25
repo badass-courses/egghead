@@ -1,0 +1,826 @@
+// The erasure pass with every writer on. The rule under test: a person whose
+// rows change while the pass works on them is held, whole, and the pass carries
+// on with the next one. Real MySQL 8, real locks, real writer code. Native
+// fixture only; never consumes a DATABASE_URL.
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { test } from "node:test";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { drizzle } from "drizzle-orm/mysql2";
+import mysql from "mysql2/promise";
+import { z } from "zod";
+import { createMysqlSelfServiceStore } from "../apps/web/src/db/erasure-self-service";
+import * as schema from "../apps/web/src/db/schema";
+import { PROGRESS_WRITES } from "../apps/web/src/progress/progress-writer";
+import { heldChanges } from "./erasure-cb-held";
+import { ErasureError } from "./erasure-cb-evidence";
+import { keyed, sha, type Change, type Column, type Row } from "./erasure-cb-model";
+import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
+import { discover } from "./erasure-cb-reads";
+import { sequence } from "./erasure-cb-sequence";
+import { inventory, queryRows, type connect, type Db } from "./erasure-cb-store";
+import { emit, fixture, http, key, runCli } from "./fixtures/erasure-cb/cli-fixture";
+import { fixtureConnect } from "./fixtures/erasure-cb/connection";
+import {
+  RENEWED,
+  count,
+  grantWriter,
+  localStatus,
+  seedEndedPlan,
+  seedRailsGrant,
+  seedSubscription,
+  untilLockWait,
+  usersNamed,
+  withSubscriptionWriter,
+  type Fixture,
+} from "./fixtures/erasure-cb/writers";
+
+const subject = (id: string) => keyed(id, key).slice(0, 16);
+const entry = z.looseObject({
+  event: z.string(),
+  subject: z.string().optional(),
+  code: z.string().optional(),
+  tables: z.array(z.string()).optional(),
+});
+const journal = async (f: Fixture) =>
+  z.array(entry).parse(
+    (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  );
+const holdOf = async (f: Fixture, id: string) =>
+  (await journal(f)).find((row) => row.event === "user_held" && row.subject === subject(id))?.code;
+
+/** Block another account, as the block list writer does. */
+async function block(f: Fixture, email: string) {
+  await f.db.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+    [await suppressionHmac(email, key)],
+  );
+}
+/** A second person to delete. The pass goes by address hash, so after `target`. */
+async function addSecond(f: Fixture) {
+  await f.db.execute(
+    "INSERT INTO egghead_User (id,email,createdAt) VALUES ('second','second@example.invalid','2020-01-03 00:00:00')",
+  );
+  await block(f, "second@example.invalid");
+}
+/** Rails evidence for everyone now blocked. */
+async function refreshEvidence(f: Fixture) {
+  const found = await discover(f.db, await inventory(f.db), key);
+  const hmacs = [...new Set([...found.matches.values()].map((match) => match.hmac))].toSorted();
+  const template = f.evidence.facts[0];
+  assert.ok(template);
+  const bytes = sealPlan(
+    {
+      ...f.evidence,
+      capturedAt: new Date().toISOString(),
+      candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
+      facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
+    },
+    key,
+    "rails-evidence",
+  );
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+}
+async function twoPeople(f: Fixture) {
+  await addSecond(f);
+  await refreshEvidence(f);
+  await f.dry();
+  return f.applyArgs();
+}
+const apply = (f: Fixture, argv: string[], deps: CliDependencies = {}) =>
+  runCli(argv, f.env, { http, emit, ...deps });
+
+/** The production progress statement, on a connection of its own. */
+async function saveProgress(f: Fixture, userId: string, lesson: string) {
+  const db = await mysql.createConnection(f.raw);
+  try {
+    await db.execute(PROGRESS_WRITES.complete, [userId, lesson, "{}"]);
+  } finally {
+    await db.end();
+  }
+}
+/** Everything the held person had, plus what the writer added, and nobody else held. */
+async function assertOnlyTargetHeld(f: Fixture) {
+  assert.equal(await usersNamed(f, "target"), 1);
+  assert.equal(
+    await count(f, "SELECT COUNT(*) AS n FROM egghead_User WHERE email='erase@example.invalid'"),
+    1,
+  );
+  assert.equal(
+    await count(f, "SELECT COUNT(*) AS n FROM egghead_Purchase WHERE userId='target'"),
+    1,
+  );
+  assert.equal(await usersNamed(f, "second"), 0, "the next person was still erased");
+}
+
+// The gap this change closes: MySQL lets a row in while the pass holds the
+// person's other rows, and the pass's own reads can't see it.
+void test("a progress row saved after the pass read the person holds them, and the next person is erased", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(
+      await count(f, "SELECT COUNT(*) AS n FROM egghead_ResourceProgress WHERE userId='target'"),
+      1,
+    );
+    assert.equal(await holdOf(f, "target"), "ROWS_CHANGED_BEFORE_COMMIT");
+    assert.deepEqual(
+      (await journal(f)).find((row) => row.event === "rows_changed_before_commit")?.tables,
+      ["egghead_ResourceProgress"],
+    );
+  }));
+
+void test("a progress row saved just before COMMIT is caught too", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeRead: async (phase, id) => {
+          if (phase === "commit-check" && id === "target") await saveProgress(f, "target", "late");
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(await holdOf(f, "target"), "ROWS_CHANGED_BEFORE_COMMIT");
+  }));
+
+void test("a table the pass learns about later is compared without anyone listing it here", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target")
+            await f.db.query(
+              "INSERT INTO egghead_CommunicationPreference (id,userId,channelId,preferenceTypeId) VALUES ('late','target','c','t')",
+            );
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.deepEqual(
+      (await journal(f)).find((row) => row.event === "rows_changed_before_commit")?.tables,
+      ["egghead_CommunicationPreference"],
+    );
+  }));
+
+void test("the second connection waits on none of the pass's locks and adds none", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const { argv } = await f.applyArgs();
+    const sessions: Db[] = [];
+    let statements: string[] = [];
+    let looked = false;
+    const watched: typeof connect = async (raw, mode) => {
+      const db = await fixtureConnect(raw, mode);
+      if (mode !== "read-only") return db;
+      sessions.push(db);
+      return new Proxy(db, {
+        get(target, property) {
+          const value: unknown = Reflect.get(target, property, target);
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const parsed = z.object({ sql: z.string() }).safeParse(args[0]);
+            if (property === "query" && parsed.success) statements.push(parsed.data.sql);
+            assert.notEqual(property, "execute", "it never writes");
+            assert.notEqual(property, "beginTransaction", "it holds no transaction");
+            return Reflect.apply(value, target, args);
+          };
+        },
+      });
+    };
+    assert.equal(
+      await apply(f, argv, {
+        connect: watched,
+        beforeRead: async (phase) => {
+          if (phase !== "commit-check") return;
+          looked = true;
+          statements = [];
+          // The pass holds the person's rows right now; a locking read would wait.
+          assert.ok(
+            await count(
+              f,
+              "SELECT COUNT(*) AS n FROM performance_schema.data_locks WHERE OBJECT_SCHEMA = ? AND LOCK_TYPE = 'RECORD'",
+              [f.database],
+            ),
+          );
+        },
+      }),
+      0,
+    );
+    assert.ok(looked);
+    assert.equal(sessions.length, 1, "one connection for the whole run");
+    assert.ok(statements.length > 10);
+    for (const sql of statements) {
+      assert.match(sql, /^\s*SELECT/);
+      assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE/);
+    }
+  }));
+
+void test("the second connection running out of time holds that person; the next gets a new one", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let opened = 0;
+    assert.equal(
+      await apply(f, argv, {
+        connect: (raw, mode) => {
+          if (mode === "read-only") opened++;
+          return fixtureConnect(raw, mode);
+        },
+        beforeRead: async (phase, id, db) => {
+          if (phase === "commit-check" && id === "target")
+            await queryRows(db, "SELECT SLEEP(1)", [], 10);
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(await holdOf(f, "target"), "COMMIT_CHECK_TIMEOUT");
+    assert.equal(opened, 2);
+    // The pass's own connection was fine, so it rolled back in the ordinary way.
+    assert.ok(!(await journal(f)).some((row) => row.event === "closed_connection_rolled_back"));
+  }));
+
+void test("without a second connection nobody is erased", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        connect: (raw, mode) =>
+          mode === "read-only"
+            ? Promise.reject(new Error("synthetic refusal"))
+            : fixtureConnect(raw, mode),
+      }),
+      2,
+    );
+    assert.equal(await usersNamed(f, "target"), 1);
+    assert.equal(await usersNamed(f, "second"), 1);
+    assert.equal(await holdOf(f, "target"), "COMMIT_CHECK_UNAVAILABLE");
+  }));
+
+for (const setting of [
+  "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+  // One long transaction would keep showing the rows as they were when it began.
+  "SET SESSION autocommit = 0",
+])
+  void test(`a second connection that can't be trusted stops the run first: ${setting}`, async () =>
+    fixture(async (f) => {
+      const { argv } = await twoPeople(f);
+      await assert.rejects(
+        apply(f, argv, {
+          connect: async (raw, mode) => {
+            const db = await fixtureConnect(raw, mode);
+            if (mode === "read-only") await db.query(setting);
+            return db;
+          },
+        }),
+        { code: "COMMIT_CHECK_SESSION_UNSAFE" },
+      );
+      assert.equal(await usersNamed(f, "target"), 1);
+      assert.equal(await usersNamed(f, "second"), 1);
+    }));
+
+void test("a grant event that lands before the pass locks the person holds them", async () =>
+  fixture(async (f) => {
+    await seedRailsGrant(f);
+    const { argv } = await twoPeople(f);
+    const { deliver } = grantWriter(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          if (candidate.id === "target") assert.equal((await deliver()).status, 200);
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(await holdOf(f, "target"), "PER_USER_DELETE_DRIFT");
+    assert.equal(await count(f, "SELECT COUNT(*) AS n FROM GrantEventReceipt"), 1);
+  }));
+
+void test("a grant event for someone already erased changes nothing and is acknowledged", async () =>
+  fixture(async (f) => {
+    await seedRailsGrant(f);
+    const { argv } = await twoPeople(f);
+    const { deliver } = grantWriter(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          if (candidate.id === "second") assert.equal((await deliver()).status, 200);
+        },
+      }),
+      0,
+    );
+    assert.equal(await usersNamed(f, "target"), 0);
+    assert.equal(await usersNamed(f, "second"), 0);
+    assert.equal(
+      await count(f, "SELECT COUNT(*) AS n FROM egghead_Entitlement WHERE userId='target'"),
+      0,
+    );
+  }));
+
+void test("a subscription event that lands before the pass locks the person holds them", async () =>
+  fixture(async (f) => {
+    await seedEndedPlan(f);
+    const { argv } = await twoPeople(f);
+    await withSubscriptionWriter(f, {}, async (writer) => {
+      assert.equal(
+        await apply(f, argv, {
+          beforeTransaction: async (candidate) => {
+            if (candidate.id === "target")
+              await writer.deliver("canceled", "sub_saved", "cus_saved");
+          },
+        }),
+        2,
+      );
+    });
+    await assertOnlyTargetHeld(f);
+    assert.equal(await localStatus(f, "saved"), "canceled", "the writer's change is kept");
+    assert.notEqual(await holdOf(f, "target"), undefined);
+  }));
+
+void test("a subscription event after the person is erased brings nothing back", async () =>
+  fixture(async (f) => {
+    await seedEndedPlan(f);
+    const { argv } = await twoPeople(f);
+    await withSubscriptionWriter(f, {}, async (writer) => {
+      let late: unknown;
+      assert.equal(
+        await apply(f, argv, {
+          beforeTransaction: async (candidate) => {
+            if (candidate.id === "second")
+              late = await writer.deliver("canceled", "sub_saved", "cus_saved");
+          },
+        }),
+        0,
+      );
+      // The anonymised plan row keeps its old status. The writer skips it and
+      // raises its own alert; the runbook says so.
+      assert.deepEqual(late, {
+        status: "skipped",
+        reason: "incomplete-subscription-row",
+      });
+    });
+    assert.equal(await usersNamed(f, "target"), 0);
+  }));
+
+/** Someone else's transaction, holding the person's own row. */
+async function holdUserRow(f: Fixture, id: string) {
+  const db = await mysql.createConnection(f.raw);
+  await db.beginTransaction();
+  await db.execute("SELECT id FROM egghead_User WHERE id = ? FOR UPDATE", [id]);
+  return async () => {
+    await db.rollback();
+    await db.end();
+  };
+}
+
+void test("a writer that keeps a lock past the pass's 5 second limit holds one person", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let freed: Promise<void> | undefined;
+    assert.equal(
+      await apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          if (candidate.id !== "target") return;
+          const free = await holdUserRow(f, "target");
+          freed = new Promise<void>((resolve) => setTimeout(resolve, 7000)).then(free);
+        },
+      }),
+      2,
+    );
+    await freed;
+    await assertOnlyTargetHeld(f);
+    assert.match((await holdOf(f, "target")) ?? "", /^DB_READ_TIMEOUT:/);
+    assert.ok(
+      (await journal(f)).some(
+        (row) => row.event === "closed_connection_rolled_back" && row.subject === subject("target"),
+      ),
+      "the pass showed its closed connection had let go before moving on",
+    );
+  }));
+
+void test("a write that times out leaves the connection busy, so it is closed and proved rolled back", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate, db) => {
+          if (candidate.id !== "target") return;
+          await db.execute("UPDATE egghead_User SET name='must not stay' WHERE id='target'");
+          await db.execute({ sql: "SELECT SLEEP(2)", timeout: 10 });
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.equal(
+      await count(f, "SELECT COUNT(*) AS n FROM egghead_User WHERE name='must not stay'"),
+      0,
+    );
+    assert.ok((await journal(f)).some((row) => row.event === "closed_connection_rolled_back"));
+  }));
+
+void test("a closed connection that can't be shown to have rolled back stops the run", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let free: (() => Promise<void>) | undefined;
+    const events: unknown[] = [];
+    await assert.rejects(
+      apply(f, argv, {
+        emit: (event) => events.push(event),
+        closedRollbackWaitMs: 600,
+        beforeTransaction: async (candidate) => {
+          assert.equal(candidate.id, "target", "nobody after them is touched");
+          free = await holdUserRow(f, "target");
+        },
+      }),
+      /DB_READ_TIMEOUT/,
+    );
+    await free?.();
+    assert.ok(JSON.stringify(events).includes("rollback_unproven"));
+    assert.equal(await usersNamed(f, "target"), 1);
+    assert.equal(await usersNamed(f, "second"), 1);
+  }));
+
+void test("a COMMIT that gets no answer stops the run, even though the pass closed the connection", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          assert.equal(candidate.id, "target", "nobody after them is touched");
+        },
+        // COMMIT reaches the server; only the answer is lost to our own timer.
+        commit: async (db) => {
+          await db.query("COMMIT");
+          await db.query({ sql: "SELECT SLEEP(1)", timeout: 10 });
+        },
+      }),
+    );
+    const rows = await journal(f);
+    assert.ok(rows.some((row) => row["transactionState"] === "commit-requested"));
+    assert.ok(!rows.some((row) => row.event === "user_held"));
+    assert.ok(!rows.some((row) => row.event === "closed_connection_rolled_back"));
+    assert.equal(await usersNamed(f, "second"), 1);
+  }));
+
+void test("a failed rollback on a live connection still stops the run", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        beforeTransaction: async (candidate) => {
+          assert.equal(candidate.id, "target", "nobody after them is touched");
+        },
+        beforeMutations: () => saveProgress(f, "target", "late"),
+        rollback: () => Promise.reject(new ErasureError("ROLLBACK_TRANSPORT_FAILED")),
+      }),
+      { code: "ROWS_CHANGED_BEFORE_COMMIT" },
+    );
+    assert.equal(await usersNamed(f, "second"), 1);
+  }));
+
+void test("a rollback that didn't undo the pass's own deletes is caught by the last readback", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    await assert.rejects(
+      apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+        // The server says yes to the rollback, but the deletes are there.
+        rollback: async (db) => {
+          await db.query("COMMIT");
+        },
+      }),
+      { code: "HELD_DATA_READBACK_DRIFT" },
+    );
+  }));
+
+void test("a held person a writer changes again later in the run is recorded, not a fault", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+        beforeTransaction: async (candidate) => {
+          // The pass had sent, then rolled back, a change to this same row.
+          if (candidate.id === "second")
+            await f.db.execute("UPDATE egghead_User SET name='Changed' WHERE id='target'");
+        },
+      }),
+      2,
+    );
+    await assertOnlyTargetHeld(f);
+    assert.deepEqual(
+      (await journal(f)).find((row) => row.event === "held_data_changed"),
+      {
+        event: "held_data_changed",
+        subject: subject("target"),
+        tables: ["egghead_ResourceProgress", "egghead_User"],
+      },
+    );
+    // The saved readback plan carries the same record, so a resume agrees.
+    const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
+    const resume = [
+      ...f.args.slice(0, 6),
+      "--readback-only",
+      sealed,
+      "--readback-sha",
+      sha(await readFile(sealed, "utf8")),
+      "--out",
+      path.join(f.dir, "resume.jsonl"),
+    ];
+    assert.equal(await runCli(resume, f.env, { http, emit }), 2);
+    const resumed = await readFile(path.join(f.dir, "resume.jsonl"), "utf8");
+    assert.ok(resumed.includes('"event":"held_data_changed"'));
+    assert.ok(resumed.includes('"writers":{"state":"grant-writer-paused"'));
+  }));
+
+/** The production store that lifts a block when its owner signs in again. */
+async function signInLift(f: Fixture) {
+  const pool = mysql.createPool({ uri: f.raw, timezone: "Z", connectionLimit: 1 });
+  try {
+    const store = createMysqlSelfServiceStore(drizzle(pool, { mode: "planetscale", schema }));
+    return await store.lift({ hmac: f.hmac, at: new Date() });
+  } finally {
+    await pool.end();
+  }
+}
+const LIFTS: Record<string, (f: Fixture) => Promise<unknown>> = {
+  "by hand": (f) =>
+    f.db.execute("UPDATE egghead_ErasureSuppression SET liftedAt = NOW() WHERE hmac = ?", [f.hmac]),
+  "by the person signing in": signInLift,
+};
+for (const [how, lift] of Object.entries(LIFTS))
+  void test(`a block lifted ${how} mid-run holds that person`, async () =>
+    fixture(async (f) => {
+      const { argv } = await twoPeople(f);
+      assert.equal(
+        await apply(f, argv, {
+          beforeTransaction: async (candidate) => {
+            if (candidate.id === "target") await lift(f);
+          },
+        }),
+        2,
+      );
+      await assertOnlyTargetHeld(f);
+      assert.equal(await holdOf(f, "target"), "PER_USER_DELETE_DRIFT");
+    }));
+
+void test("a sign-in that would lift the block waits for the pass, and finds the account gone", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    let lifting: Promise<boolean> | undefined;
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id !== "target") return;
+          lifting = signInLift(f);
+          await untilLockWait(f);
+        },
+      }),
+      0,
+    );
+    assert.equal(await lifting, true);
+    assert.equal(await usersNamed(f, "target"), 0);
+  }));
+
+void test("blocks added while the pass runs are left for the next run", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('later','later@example.invalid','2020-01-04 00:00:00')",
+    );
+    const { argv } = await twoPeople(f);
+    assert.equal(
+      await apply(f, argv, {
+        // One for someone with an account here, one for nobody we know.
+        beforeMutations: async (candidate) => {
+          if (candidate.id !== "target") return;
+          await block(f, "later@example.invalid");
+          await block(f, "stranger@example.invalid");
+        },
+      }),
+      0,
+    );
+    assert.equal(await usersNamed(f, "target"), 0);
+    assert.equal(await usersNamed(f, "second"), 0);
+    assert.equal(await usersNamed(f, "later"), 1, "never part of the reviewed list");
+    assert.ok((await journal(f)).some((row) => row.event === "clean_readback"));
+  }));
+
+void test("blocks added between the review and the run refuse it before anything is deleted", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('later','later@example.invalid','2020-01-04 00:00:00')",
+    );
+    const { argv } = await twoPeople(f);
+    await block(f, "later@example.invalid");
+    await assert.rejects(apply(f, argv), { code: "RAILS_CANDIDATE_SET_MISMATCH" });
+    assert.equal(await usersNamed(f, "target"), 1);
+  }));
+
+/** Stripe for a run with one paying person in it. */
+const payingHttp: typeof fetch = async (request) => {
+  const url = new URL(request instanceof Request ? request.url : request);
+  const plan = { id: "sub_payer", customer: "cus_payer", created: 100, status: "active" };
+  if (url.pathname === "/v1/subscriptions/sub_payer") return Response.json(plan);
+  if (url.pathname === "/v1/subscriptions" && url.searchParams.get("customer") === "cus_payer")
+    return Response.json({ data: [plan], has_more: false });
+  return Response.json({ data: [], has_more: false });
+};
+for (const listed of [false, true])
+  void test(`a blocked person who still pays renews during the run and doesn't stop it (${listed ? "with" : "without"} a subject list)`, async () =>
+    fixture(async (f) => {
+      await f.db.execute(
+        "INSERT INTO egghead_User (id,email,createdAt) VALUES ('payer','payer@example.invalid','2020-01-04 00:00:00')",
+      );
+      await block(f, "payer@example.invalid");
+      await seedSubscription(f, {
+        name: "payer",
+        owner: "payer",
+        kind: "individual",
+        seats: [{ membership: "payer-seat", user: "payer", invitedBy: "payer" }],
+      });
+      await addSecond(f);
+      await refreshEvidence(f);
+      if (listed) {
+        const file = path.join(f.dir, "subjects.json");
+        const bytes = JSON.stringify({
+          version: 1,
+          hmacs: [f.hmac, await suppressionHmac("second@example.invalid", key)],
+        });
+        await writeFile(file, bytes);
+        f.args.push("--subject-file", file, "--subject-sha", sha(bytes));
+      }
+      assert.ok(
+        [0, 4].includes(
+          await runCli([...f.args, "--out", f.out], f.env, { http: payingHttp, emit }),
+        ),
+      );
+      const { argv } = await f.applyArgs();
+      await withSubscriptionWriter(f, {}, async (writer) => {
+        const code = await apply(f, argv, {
+          http: payingHttp,
+          beforeMutations: async (candidate) => {
+            if (candidate.id !== "target") return;
+            const renewed = await writer.deliver("renewed", "sub_payer", "cus_payer");
+            assert.equal(z.object({ status: z.string() }).parse(renewed).status, "applied");
+          },
+        });
+        // 4 is the pass's exit for a support note, here the paying customer.
+        assert.ok(code === 0 || code === 4, `exit ${code}`);
+      });
+      assert.equal(await usersNamed(f, "target"), 0);
+      assert.equal(await usersNamed(f, "second"), 0);
+      assert.equal(await usersNamed(f, "payer"), 1);
+      assert.equal(
+        await count(
+          f,
+          "SELECT COUNT(*) AS n FROM egghead_Entitlement WHERE userId='payer' AND deletedAt IS NULL AND UNIX_TIMESTAMP(expiresAt) = ?",
+          [String(RENEWED)],
+        ),
+        1,
+        "the renewal is kept",
+      );
+      const rows = await journal(f);
+      assert.equal(rows.at(-1)?.event, "clean_readback");
+      assert.equal(rows.at(-1)?.["heldDataChanged"], listed ? 0 : 1);
+      assert.equal(
+        rows.some((row) => row.event === "held_data_changed"),
+        !listed,
+        "a listed run never reads the payer at all",
+      );
+    }));
+
+void test("the receipt and the journal say what the writers were doing", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const receipt = z
+      .looseObject({ version: z.number(), writers: z.unknown() })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.version, 10);
+    assert.deepEqual(receipt.writers, { state: "running" });
+    assert.ok(!("grantWriterPauseReference" in receipt));
+    const { argv } = await f.applyArgs();
+    const flag = argv.indexOf("--grant-writer-paused");
+    const invalid = argv.with(flag + 1, "no");
+    await assert.rejects(apply(f, invalid), { code: "GRANT_WRITER_PAUSE_REFERENCE_INVALID" });
+    assert.equal(await apply(f, argv.toSpliced(flag, 2)), 0);
+    const rows = await journal(f);
+    for (const event of ["apply_started", "clean_readback"])
+      assert.deepEqual(rows.find((row) => row.event === event)?.["writers"], { state: "running" });
+  }));
+
+void test("a receipt or readback plan from before this change is refused", async () =>
+  fixture(async (f) => {
+    const { argv } = await twoPeople(f);
+    const receipt = z.looseObject({}).parse(JSON.parse(await readFile(f.out, "utf8")));
+    const { writers: _writers, ...rest } = receipt;
+    const file = path.join(f.dir, "old.json");
+    await sequence(
+      [
+        { ...rest, version: 9, grantWriterPauseReference: null },
+        { ...rest, version: 10 },
+      ],
+      async (old) => {
+        const bytes = JSON.stringify(old);
+        await writeFile(file, bytes);
+        const next = argv
+          .with(argv.indexOf("--receipt") + 1, file)
+          .with(argv.indexOf("--receipt-sha") + 1, sha(bytes));
+        await assert.rejects(apply(f, next), z.ZodError);
+      },
+    );
+    assert.equal(await usersNamed(f, "target"), 1);
+
+    assert.equal(
+      await apply(f, argv, {
+        beforeMutations: async (candidate) => {
+          if (candidate.id === "target") await saveProgress(f, "target", "late");
+        },
+      }),
+      2,
+    );
+    const saved = z
+      .looseObject({ kind: z.literal("readback-v3") })
+      .parse(
+        openPlan(await readFile(path.join(f.dir, "apply.jsonl.readback-sealed"), "utf8"), key),
+      );
+    const bytes = sealPlan({ ...saved, kind: "readback-v2" }, key);
+    const plan = path.join(f.dir, "old.readback");
+    await writeFile(plan, bytes);
+    await assert.rejects(
+      runCli(
+        [
+          ...f.args.slice(0, 6),
+          "--readback-only",
+          plan,
+          "--readback-sha",
+          sha(bytes),
+          "--out",
+          path.join(f.dir, "old-resume.jsonl"),
+        ],
+        f.env,
+        { http, emit },
+      ),
+      z.ZodError,
+    );
+  }));
+
+// The rule itself, on plain rows: who changed a held person's data?
+void test("a held person's changed rows are judged by the statements the pass sent", () => {
+  const columns: Column[] = [
+    { table: "t", column: "id", dataType: "varchar", primary: true },
+    { table: "t", column: "email", dataType: "varchar", primary: false },
+    { table: "t", column: "name", dataType: "varchar", primary: false },
+  ];
+  const row: Row = { id: "a", email: "a@example.invalid", name: "A" };
+  const change = (set: Row | null): Change => ({ table: "t", key: { id: "a" }, before: row, set });
+  const judge = (now: Row[], input: { committed?: Change[]; undone?: Change[] } = {}) =>
+    heldChanges({
+      columns,
+      expected: { t: [row] },
+      now: { t: now },
+      committed: input.committed ?? [],
+      undone: input.undone ?? [],
+    });
+  const same = { pass: [], others: [] };
+  const ours = { pass: ["t"], others: [] };
+  const theirs = { pass: [], others: ["t"] };
+  const renamed = { ...row, name: "B" };
+  assert.deepEqual(judge([row]), same);
+  // The pass sent nothing for the row, whatever happened to it.
+  assert.deepEqual(judge([]), theirs);
+  assert.deepEqual(judge([renamed]), theirs);
+  assert.deepEqual(judge([row, { ...row, id: "b" }]), theirs);
+  // It sent a delete and rolled back.
+  assert.deepEqual(judge([row], { undone: [change(null)] }), same);
+  assert.deepEqual(judge([], { undone: [change(null)] }), ours);
+  assert.deepEqual(judge([renamed], { undone: [change(null)] }), theirs);
+  // It sent an update and rolled back. One of its values there is enough to stop.
+  const update = change({ email: "erased", name: "A" });
+  assert.deepEqual(judge([{ ...row, email: "erased" }], { undone: [update] }), ours);
+  assert.deepEqual(judge([{ ...renamed, email: "erased" }], { undone: [update] }), ours);
+  assert.deepEqual(judge([renamed], { undone: [update] }), theirs);
+  // It committed a change to the row, so any other content is unexplained.
+  assert.deepEqual(judge([renamed], { committed: [change({ name: "A" })] }), ours);
+});
