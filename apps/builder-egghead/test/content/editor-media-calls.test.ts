@@ -52,12 +52,12 @@ describe('looking up a video or listing images', () => {
 		expect(await Promise.all(calls(user))).toEqual([{ id: 'video' }, []])
 	})
 	it.each([
-		['signed out', null],
-		['signed in without a role', { ...user, roles: [] }],
-	])('refuses someone %s, and reads nothing', async (_who, signedIn) => {
+		['signed out', null, 'UNAUTHORIZED'],
+		['signed in without a role', { ...user, roles: [] }, 'FORBIDDEN'],
+	])('refuses someone %s, and reads nothing', async (_who, signedIn, code) => {
 		await Promise.all(
 			calls(signedIn).map((call) =>
-				expect(call).rejects.toMatchObject({ code: 'UNAUTHORIZED' }),
+				expect(call).rejects.toMatchObject({ code }),
 			),
 		)
 		expect(mocks.video).not.toHaveBeenCalled()
