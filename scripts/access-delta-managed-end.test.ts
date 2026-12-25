@@ -197,6 +197,7 @@ void describe("managed team grants end after the paid-to day", () => {
     const corrected = run([team(day(-5), "cancelled")], cancelled);
     assert.equal(endOf(corrected.after), midnight(-4));
     assert.equal(asks(corrected), false);
+    assert.equal(listOf(corrected).alreadyEnded.count, 0, "it has another end until this run");
     assert.equal(receipt(corrected).changes.byClass[MANAGED_TEAM_NOT_PAID], 0);
     assert.equal(receipt(corrected).changes.byClass["entitlement_extend"], 1);
     const back = run([team(day(-15), "cancelled")], cancelled);
@@ -375,6 +376,7 @@ void describe("managed team grants end after the paid-to day", () => {
         result.plan.heldManagedSubscriptions.map((held) => [held.railsSourceId, held.reason]),
         [[TEAM, reason]],
       );
+      assert.equal(receipt(result).heldManagedSubscriptions.count, 1, "listed once");
       const failures = receipt(result).gate.failures.join();
       assert.match(failures, /--accept-stale-managed/);
       assert.doesNotMatch(failures, APPROVE);
@@ -433,6 +435,14 @@ void describe("managed team grants end after the paid-to day", () => {
     // Their own plan goes: that row ends as usual, and the managed one still gives access.
     const later = run([team(null, "no_period_end")], result.after);
     assert.equal(hasPro(later.after, NOW + 400 * DAY), true);
+    // A second team that cancelled ends as usual, because they aren't held.
+    const teams = [team(day(-10), "cancelled", PERSON, "7703"), ...lines];
+    const second = run(
+      teams,
+      openRow([team(day(20)), team(day(20), null, PERSON, "7703"), ownPlan()]),
+    );
+    assert.deepEqual(ended(second), [["7703", midnight(-9)]]);
+    assert.ok(isLive(second.after, managedRow()));
     // Deleted in Rails: nothing is kept.
     const gone = run(lines, before, { people: [], pro: [PERSON] });
     assert.equal(isLive(gone.after, managedRow()), false);
@@ -464,7 +474,9 @@ void describe("managed team grants end after the paid-to day", () => {
   void test("the plan file keeps the approval, and an older plan file still reads", () => {
     const { plan } = run([team(day(-10), "cancelled")], openRow());
     const gateInputs = defaultGateInputs({ acceptManagedEnds: "a" });
+    const removals = [{ key: "k", kind: "membership_revoke", railsUserIds: [PERSON] }];
     const text = serializePlan({
+      managedOtherRemovals: removals,
       exportSha256: "e",
       database: "d",
       hostSha256: "h",
@@ -478,10 +490,10 @@ void describe("managed team grants end after the paid-to day", () => {
     assert.deepEqual(read.ops, plan.ops);
     assert.deepEqual(gateInputsDiff(read.gateInputs, gateInputs), []);
     assert.deepEqual(gateInputsDiff(read.gateInputs, defaultGateInputs()), ["acceptManagedEnds"]);
-    assert.deepEqual(read.managedOtherRemovals, []);
+    assert.deepEqual(read.managedOtherRemovals, removals);
     const older = text
       .replace('"acceptManagedEnds":"a",', "")
-      .replace(',"managedOtherRemovals":[]', "");
+      .replace(`,"managedOtherRemovals":${JSON.stringify(removals)}`, "");
     assert.equal(older.includes("managedOtherRemovals"), false);
     assert.equal(parsePlan(older).gateInputs.acceptManagedEnds, null);
     assert.deepEqual(parsePlan(older).managedOtherRemovals, []);
