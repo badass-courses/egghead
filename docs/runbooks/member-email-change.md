@@ -16,8 +16,12 @@ This page starts after that.
 3. Every session, and every unused sign-in or sign-up link. The member signs in
    again with the new address.
 4. A row in `egghead_MemberEmailChange`, with hashes instead of addresses. From
-   then on nobody can sign up with the old address, and the Rails import can't
-   put it back.
+   then on the new site starts no account at the old address, and the Rails
+   import can't put it back on this member. While Rails still sells, someone can
+   still buy there with it, and gets their own account.
+
+**Never edit or delete a row in that table.** The erasure pass, sign-up and the
+Rails import all rely on it.
 
 It leaves alone linked GitHub accounts, feed URLs, team seats and Stripe
 customers that Rails owns.
@@ -116,6 +120,13 @@ Then apply it as above: `--undo` in place of `--request`, and no `--receipt`. It
 ends every session again. It runs only while nothing else about the member
 changed: the same address, linked accounts and Stripe customers, and nobody else
 on the old address.
+
+## When someone else needs the old address
+
+A company can give the old address to a new person. The new site won't sign them
+up or seat them on a team with it, and there is no tool to reopen it yet. Ask
+them to use a different address, or have the team invite a different one. Don't
+edit the table to get past it.
 
 ## On import day
 

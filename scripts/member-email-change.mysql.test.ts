@@ -16,12 +16,14 @@ import {
 } from "@egghead/core/membership-offer";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
+import { normalizeEmail } from "../apps/web/src/access/rails-access-delta";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  normalizeLegacyIdentityEmail,
   suppressionKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import { existingUserId } from "../apps/web/src/signup/signin-link";
@@ -35,7 +37,11 @@ import {
   runMemberEmailChange,
   type ChangeDeps,
 } from "./member-email-change";
-import { EmailChangeRefused, type RefusalCode } from "./member-email-change-model";
+import {
+  EmailChangeRefused,
+  requestedAddresses,
+  type RefusalCode,
+} from "./member-email-change-model";
 import { privateScratchRoot } from "./private-scratch";
 
 const raw = process.env["MEMBER_EMAIL_CHANGE_MYSQL_URL"];
@@ -364,7 +370,7 @@ async function account(who: Member) {
     who.userId,
   ]);
   const [record] = await readRows(
-    "SELECT state FROM egghead_MemberEmailChange WHERE userId = ? ORDER BY createdAt DESC LIMIT 1",
+    "SELECT state FROM egghead_MemberEmailChange WHERE userId = ? AND state <> 'moved_back' ORDER BY createdAt DESC LIMIT 1",
     [who.userId],
   );
   return {
@@ -1030,9 +1036,20 @@ void test("undo puts back the address and Stripe, and the old address works agai
   });
   assert.equal(fake.customers.get(id)?.email, who.oldEmail);
   assert.equal(await existingUserId(db, who.oldEmail), who.userId);
+  // The move back is on record with its own time, once, for the erasure pass.
+  const movesBack = () =>
+    readRows(
+      "SELECT oldHmac, newHmac, ABS(TIMESTAMPDIFF(MINUTE, createdAt, UTC_TIMESTAMP(3))) AS minutes FROM egghead_MemberEmailChange WHERE userId = ? AND state = 'moved_back'",
+      [who.userId],
+    );
+  const movedBack = [
+    { oldHmac: await hash(who.newEmail), newHmac: await hash(who.oldEmail), minutes: 0 },
+  ];
+  assert.deepEqual(await movesBack(), movedBack);
   // The mistaken address was never theirs, so it stays open to its owner.
   assert.deepEqual(await route(who.newEmail), { kind: "cb_new" });
   assert.equal((await undo.apply())["alreadyDone"], true);
+  assert.deepEqual(await movesBack(), movedBack);
   assert.deepEqual((await change(fake, who, { undo: run.receipt })).dry.refusals, [
     "ACCOUNT_EMAIL_MISMATCH",
     "CHANGE_ALREADY_UNDONE",
@@ -1067,6 +1084,9 @@ void test("undo of a change Stripe never took, and an undo that stops at Stripe 
   fake.state.failure = null;
   assert.equal((await stopped.apply())["resumed"], true);
   assert.equal(fake.customers.get(id)?.email, who.oldEmail);
+  // Two undos, one of them finished on a second run: two moves back.
+  const back = "SELECT 1 FROM egghead_MemberEmailChange WHERE userId = ? AND state = 'moved_back'";
+  assert.equal((await readRows(back, [who.userId])).length, 2);
 });
 
 void test("undo refuses once something else changed", async () => {
@@ -1118,6 +1138,21 @@ void test("undo refuses once something else changed", async () => {
 
 const connect = (database: string, apply = false) =>
   connectFromEnvironment({ database, branch: "local", apply });
+
+void test("the script hashes an address as sign-up and the Rails import do", async () => {
+  const mixed = "  Mixed.Case@Example.INVALID ";
+  const { newEmail } = requestedAddresses({
+    version: 1,
+    userId: "synthetic",
+    oldEmail: "old@example.invalid",
+    newEmail: mixed,
+    supportReference: "case-1",
+    reviewer: "Synthetic",
+  });
+  const signup = await suppressionHmac(normalizeLegacyIdentityEmail(mixed), KEY);
+  assert.equal(await hash(newEmail), signup);
+  assert.equal(await suppressionHmac(normalizeEmail(mixed), KEY), signup);
+});
 
 void test("the command line refuses loose files, the wrong database and the wrong key", async () => {
   const fake = fakeStripe();

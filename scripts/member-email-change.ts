@@ -133,11 +133,16 @@ async function moveAccount(
       move.userId,
     ]);
     const ended = await endOldAccess(db, move);
-    if (move.undo)
+    if (move.undo) {
       await db.query("UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE id = ?", [
         plan.id,
       ]);
-    else
+      // The move back gets its own row, for its time. The erasure pass needs it.
+      await db.query(
+        "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'moved_back', UTC_TIMESTAMP(3))",
+        [randomUUID(), move.userId, move.fromHmac, move.toHmac],
+      );
+    } else
       await db.query(
         "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'stripe_pending', UTC_TIMESTAMP(3))",
         [plan.id, move.userId, move.fromHmac, move.toHmac],

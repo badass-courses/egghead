@@ -432,7 +432,8 @@ hold codes are:
   found inside the fulfilment transaction also parks here (reason
   `suppressed`). Reason `former_address` means an operator moved a member off
   this address (`egghead_MemberEmailChange`), so ask which account they meant
-  to pay for. Cancel the new subscription and refund it, or move the buyer by
+  to pay for. If the same change stops the Rails access import, follow "On
+  import day" in `docs/runbooks/member-email-change.md`. Cancel the new subscription and refund it, or move the buyer by
   hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Cancel the new

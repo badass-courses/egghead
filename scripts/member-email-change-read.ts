@@ -8,6 +8,7 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { finalOwner, ownerAt, readOwnerMarker } from "@egghead/core/owner-timeline";
 import type { Connection } from "mysql2/promise";
 import { z } from "zod";
+import { FORMER_ADDRESS_STATES } from "../apps/web/src/db/member-email-changes";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   CHECKOUT_RESERVATION_FIELD,
@@ -226,8 +227,8 @@ export async function readDatabase(
   const anothers = await select(
     db,
     anyRow,
-    "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND userId <> ? AND state IN ('stripe_pending', 'done') LIMIT 1",
-    [move.toHmac, move.userId],
+    "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND userId <> ? AND state IN (?, ?) LIMIT 1",
+    [move.toHmac, move.userId, ...FORMER_ADDRESS_STATES],
   );
   const accounts = await select(
     db,
