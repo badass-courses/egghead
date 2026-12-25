@@ -411,8 +411,17 @@ unmarked legacy rows use main's seat-count rule. A NULL
 non-current one. `getTeamMembershipForUser` uses the same NULL-expiry rule.
 
 The pricing page and checkout action also check current imported access through the lesson
-reader. An assigned imported seat or a direct grant blocks repurchase. Expired, deleted and
-unassigned grants leave checkout available. Beta and production show a closed state.
+reader. An assigned imported seat or a direct grant blocks repurchase. Beta and production show a
+closed state.
+
+Expired, deleted and unassigned grants give no access, but their plan can still bill: a failed
+payment, or a team's owner without a seat. So the checkout action, for one seat and for a team,
+also asks the import which old-site plans this member pays for and reads those from Stripe. A
+running one refuses with `billing-elsewhere`, whatever address its Stripe customer has, and the
+page points to the profile and Support. A plan the import gives to somebody else doesn't count. A
+failed read refuses with `checkout-retry` and says to try again. A signed-out buyer with an account
+is sent to sign in first, so they meet the same check. Stripe is only asked about members with an
+old plan.
 
 Grant metadata readers: `access/evaluate.ts` reads `status`, `sellableId`, `sellableType` and
 `restrictedToCountry`; `persist` writes `status`, `productId` and `stripeSubscriptionId`. Nothing in
