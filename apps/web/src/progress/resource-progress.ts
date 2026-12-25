@@ -205,12 +205,12 @@ export async function completeResourcesForUser(input: {
   resourceIds: readonly string[];
   source: string;
 }) {
-  const resourceIds = [...new Set(input.resourceIds.filter(Boolean))];
+  // In one order, so two saves of the same lessons rarely wait on each other.
+  const resourceIds = [...new Set(input.resourceIds.filter(Boolean))].toSorted();
   if (resourceIds.length === 0) return { affectedRows: 0 };
 
   const fields = JSON.stringify({ source: input.source, localOnly: true });
   return progressTransaction(async ({ write }) => {
-    // One connection, so these run in order.
     const changed = await Promise.all(
       resourceIds.map((resourceId) => write("complete", [input.userId, resourceId, fields])),
     );
