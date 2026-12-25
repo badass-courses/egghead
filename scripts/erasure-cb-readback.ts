@@ -149,6 +149,8 @@ export async function finishReadback(input: {
   // readback below refuses (LEGACY_INDEX_APPEARED_DURING_APPLY).
   const columns = await inventory(input.getDb());
   const subjectOf = (person: { id: string }) => keyed(person.id, key).slice(0, 16);
+  // Taken before anything about a person is read.
+  const tooSoon = Date.now() - Date.parse(plan.savedAt) < (input.laterScanMs ?? LATER_SCAN_MS);
   // One transaction, so one row settles it: nothing else deletes a user, and a
   // new sign-in gets a new id.
   const { unanswered } = plan;
@@ -260,7 +262,6 @@ export async function finishReadback(input: {
       await input.reconnect();
     }
   }
-  const scanStartedAt = Date.now();
   const remaining = await discover(input.getDb(), columns, key, {
     requiredHashes: plan.deleted.map((candidate) => candidate.hmac),
     requiredSubjects: plan.deleted.map(erasedSubject),
@@ -270,6 +271,37 @@ export async function finishReadback(input: {
     new Map(plan.deleted.map((person) => [person.hmac, committed.get(subjectOf(person)) ?? null])),
   );
   await journal({ event: "rediscovery", ...findings });
+
+  // The answer for each person, so nobody has to put it together from the rest.
+  // Before the held people are compared: a difference there stops the scan.
+  const people = plan.deleted.map((person) => {
+    const prefix = person.hmac.slice(0, 16);
+    const why = [
+      ...(tooSoon ? ["too_soon"] : []),
+      ...(findings.scanBlockers ? ["scan_incomplete"] : []),
+      ...(pending.has(person.id) ? ["not_read"] : []),
+      ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
+    ];
+    return { prefix, subject: subjectOf(person), why };
+  });
+  await journal({
+    event: "people_done",
+    done: people
+      .filter(({ why }) => !why.length)
+      .map(({ prefix, subject }) => ({ prefix, subject })),
+    notDone: [
+      ...people.filter(({ why }) => why.length),
+      ...notDeleted.map((subject) => ({
+        subject,
+        // Their COMMIT could still be under way.
+        why: [
+          ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
+          "not_deleted",
+        ],
+      })),
+    ],
+  });
+
   const pendingCodes = new Map<string, string>();
   let heldDataChanged = 0;
   await sequence(plan.held, async (held) => {
@@ -340,27 +372,6 @@ export async function finishReadback(input: {
       cleanupAuthorized: false,
     }),
   );
-
-  // The answer for each person, so nobody has to put it together from the rest.
-  const tooSoon = scanStartedAt - Date.parse(plan.savedAt) < (input.laterScanMs ?? LATER_SCAN_MS);
-  const people = plan.deleted.map((person) => {
-    const prefix = person.hmac.slice(0, 16);
-    const why = [
-      ...(tooSoon ? ["too_soon"] : []),
-      ...(findings.scanBlockers ? ["scan_incomplete"] : []),
-      ...(pending.has(person.id) ? ["not_read"] : []),
-      ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
-    ];
-    return { prefix, subject: subjectOf(person), why };
-  });
-  await journal({
-    event: "people_done",
-    done: people.filter(({ why }) => !why.length).map(({ prefix }) => prefix),
-    notDone: [
-      ...people.filter(({ why }) => why.length),
-      ...notDeleted.map((subject) => ({ subject, why: ["not_deleted"] })),
-    ],
-  });
 
   // Only now: what the scan found is about erased people, and the held ones
   // had to be compared either way.

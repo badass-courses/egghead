@@ -24,12 +24,12 @@ What protects a person whose rows change while the pass works on them:
 
 **Nobody is done until a later scan says so.** Every apply saves a readback plan, also when it stopped. Its name and SHA are in the last event of the journal, `clean_readback`, `readback_pending` or `apply_stopped`. Wait at least 15 minutes after the run, so that no request from before the delete is still under way. Then run ["Readback-only continuation"](#readback-only-continuation-never-deletion-replay) with that plan. It only reads.
 
-**Read one event in its journal, `people_done`.** A person is done when their address prefix is under `done`, and only then. The exit code doesn't matter for this. Everyone else is under `notDone`, by keyed subject, with the reasons under `why`:
+**Read one event in its journal, `people_done`.** A person is done when their `subject` is under `done`, and only then. Match by `subject`, the same one as in the dry receipt, not by the address prefix. The exit code doesn't matter for this. Everyone else is under `notDone`, with the reasons under `why`:
 
 - `too_soon`: 15 minutes hadn't passed yet. Run it again later.
 - `not_read`, `scan_incomplete`: something couldn't be read. Run it again.
 - `rows_left`: something is left that a new sign-in doesn't explain. See `remaining` in the `rediscovery` event. Stop and page Piston.
-- `not_deleted`: nothing was committed for them. They need a new dry run. If the run stopped at their COMMIT, believe this only from a scan at least 15 minutes later.
+- `not_deleted`: nothing was committed for them. They need a new dry run. With `too_soon` next to it, their COMMIT got no answer and could still arrive. Run the scan again later.
 
 If there is no `people_done` event, nobody is shown to be done. If the run stopped and there is no saved plan (`readback_plan_failed` on the terminal), stop and page Piston.
 
@@ -43,7 +43,7 @@ A held person keeps everything. The pass carries on with the next one and ends w
 - During their turn, the sign-in form waits a few seconds for the pass. They then get the usual "check your email" page and a link. The link signs them in to a new, empty account, because the old one is gone.
 - That puts their address back in the database, so the final scan stops the run with `FINAL_SUPPRESSION_REDISCOVERY_FAILED`, and so does every later scan. Everyone was handled, and the held people were compared before it stopped. The journal's `rediscovery` event says what was found, per address prefix and table, under `remaining`.
 - The later scan decides whether a new sign-in explains all of it. That takes three things: every row is in `egghead_VerificationToken` (the link, which stays after the click), `egghead_User`, `egghead_Session`, `egghead_Account` or `egghead_ResourceProgress`; none names the deleted account or its membership (`ofErasedAccount` is 0); and every row was made after the delete (`notAfterDelete` is 0). A session and a GitHub login have no date, so they count as new only if their account is.
-- The dates come from the database, for the delete as well as the rows. A link is dated to the second. So one made within about a second of the delete can't be told from one made just before it, and counts as left over.
+- The delete is dated by the database. The rows are often dated by the web server, whose clock can be ahead. So a row only counts as made after the delete when it's dated more than a minute later. Someone who really did sign in within that minute gets `rows_left` too. This allows for a clock up to a minute ahead, not more.
 - **For `rows_left`, stop and page Piston.** Don't delete anything by hand, and don't erase the new account.
 
 The pass and a writer can deadlock. MySQL stops one of them, and either is safe: the pass holds that person, the grant writer answers 503 and is sent the event again, and the subscription worker runs its transaction again. `scripts/erasure-cb-writers.mysql.test.ts` runs the real writers against the pass to show it.
