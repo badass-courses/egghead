@@ -76,7 +76,7 @@ changes ownership at checkout.
 - The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
   An old-site plan shows its next invoice's total, labeled "Next invoice", because many carry a
   lifelong discount. With
-  no next invoice, or several plans, the price reads "Not available". The plan and its buttons
+  no total from Stripe, or several plans, it reads "Not available". A plan set to end reads "None". The plan and its buttons
   show for anyone who pays for a running plan, with or without library access.
 - The Manage page shows past invoices at `https://egghead.io` and not at the pilot address. Web
   and builder both refuse the other setting. The cancel-only page never shows them.

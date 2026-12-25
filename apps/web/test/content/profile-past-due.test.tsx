@@ -238,6 +238,17 @@ it("says when the amount is the next invoice's, not the plan's price", async () 
   expect(old).not.toContain("Cost</dt>");
 });
 
+it("says no invoice is coming for an old plan set to end, and only then", async () => {
+  const old = { ...billing(false), pastDue: false, cost: null, costIsNextInvoice: true };
+  deps.billing.mockResolvedValue({ ...old, cancelAtPeriodEnd: true });
+  expect(await render()).toContain(">None</dd>");
+  // Stripe couldn't say.
+  deps.billing.mockResolvedValue(old);
+  expect(await render()).toContain(">Not available</dd>");
+  deps.billing.mockResolvedValue({ ...old, costIsNextInvoice: false, cancelAtPeriodEnd: true });
+  expect(await render()).toContain(">Not available</dd>");
+});
+
 it("several plans on one customer show the buttons without a single price or date", async () => {
   deps.billing.mockResolvedValue({
     ...billing(false),
