@@ -22,6 +22,7 @@ begin
   raise 'candidate_hash' unless targets.uniq == targets && targets.all? { |h| h.match?(/\A[a-f0-9]{64}\z/) }
   # This file is custody-reviewed erasure-event evidence. Mailkick.created_at is
   # NOT assumed to be an erasure event: it can be an earlier marketing opt-out.
+  # It only confirms that a deletion in the log was this address's (see below).
   authority_bytes = File.binread(ENV.fetch('ERASURE_DATE_AUTHORITY_FILE'))
   raise 'date_authority_sha' unless Digest::SHA256.hexdigest(authority_bytes) == ENV.fetch('ERASURE_DATE_AUTHORITY_SHA256')
   authority = JSON.parse(authority_bytes)
@@ -36,21 +37,28 @@ begin
   facts = []
   optout_bindings = Hash.new { |h, k| h[k] = [] }
   unresolved_bindings = Hash.new(0)
+  hashed_opt_outs = Hash.new { |h, k| h[k] = [] }
   live_users = Hash.new { |h, k| h[k] = [] }
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   own_scrambled = ->(user) { /\Auser_#{user.id}_[0-9a-f]{8}@example\.com\z/.match?(user.email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
-  # Rails no longer logs the address of a deletion. The opt-out it left behind
-  # still says whose address this was, so the account's own log can date it. Only
-  # if everything agrees: the log never names this address, no custody receipt
-  # speaks for it, its opt-outs name one account, and that account is erased
-  # under its own id. Anything else stays without a date.
+  # Rails no longer logs the address of a deletion. The deletion itself opts the
+  # account out before it replaces the address, so a hashed opt-out made between
+  # the logged start and end shows whose address it erased. The account's own log
+  # can then date it. Only if everything else agrees too: the log never names this
+  # address, no custody receipt speaks for it, its opt-outs name one account, and
+  # that account is erased under its own id. Anything else stays without a date.
+  # An older opt-out proves nothing: the address or the deletion may have been
+  # another one. Rails takes both times from the same clock, so there's no margin.
   deletion_by_account = lambda do |digest, users, bindings, unresolved, custody|
     ids = bindings.map(&:first).uniq
     next nil if custody || unresolved.positive? || held_by_address.include?(digest) || ids.length != 1
     owner = users.find { |user| user.id == ids.first }
     next nil unless owner && own_scrambled.call(owner)
-    deletions_by_account[ErasureCbSupport.rails_account_hmac(owner.id, key)]
+    deletion = deletions_by_account[ErasureCbSupport.rails_account_hmac(owner.id, key)]
+    next nil unless deletion
+    window = deletion.fetch('firstStartedAt')..deletion.fetch('lastCompletedAt')
+    deletion if hashed_opt_outs[digest].any? { |made_at| window.cover?(made_at) }
   end
   # Whether nobody can reach this account by address any more: it has only its own
   # scrambled one. A second contact has the same address with its own id in it.
@@ -86,12 +94,14 @@ begin
       if optout.user_type == 'User'
         user_ids[digest] << optout.user_id
         optout_bindings[digest] << [optout.user_id, 'login']
+        hashed_opt_outs[digest] << iso.call(optout.created_at) unless stored_hmac.to_s.empty? || optout.created_at.nil?
       elsif optout.user_type == 'Contact'
         ErasureCbSupport.fact_family('contacts')
         contact = Contact.select(:id, :user_id).find_by(id: optout.user_id)
         if contact&.user_id
           user_ids[digest] << contact.user_id
           optout_bindings[digest] << [contact.user_id, 'contact']
+          hashed_opt_outs[digest] << iso.call(optout.created_at) unless stored_hmac.to_s.empty? || optout.created_at.nil?
         else
           unresolved_bindings[digest] += 1
         end

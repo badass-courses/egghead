@@ -36,6 +36,8 @@ const address = "original@example.invalid";
 const hmac = await suppressionHmac(address, key);
 const candidateBytes = await readFile(file("candidates.json"), "utf8");
 const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-by-account-"));
+/** Rails opted this address out, hashed, a few milliseconds into the deletion. */
+const deletionOptOut = { email_hmac: hmac, created_at: "2026-11-28T10:00:00.012Z" };
 const deletion = {
   firstStartedAt: "2026-11-28T10:00:00.000Z",
   lastCompletedAt: "2026-11-28T10:00:02.000Z",
@@ -45,6 +47,8 @@ type Case = {
   models?: (models: Models) => void;
   account?: string;
   heldByAddress?: string[];
+  /** The log named the address, so the date comes from there. */
+  dated?: { hmac: string; erasedAt: string }[];
   custody?: Parameters<typeof fixtureCustodyRecord>[1];
 };
 
@@ -57,12 +61,18 @@ async function evidenceFor(input: Case) {
   Object.assign(models["User"]?.find((row) => row["id"] === 2) ?? {}, {
     email: "user_2_abcdef12@example.com",
   });
+  Object.assign(models["Mailkick::OptOut"]?.[0] ?? {}, {
+    email: "user_2_abcdef12@example.com",
+    ...deletionOptOut,
+  });
   input.models?.(models);
   let authority = fixtureAuthority({
     candidateBytes,
     candidateCount: 3,
-    records: [],
-    withoutAddress: [{ account: railsAccountHmac(input.account ?? "2", key), ...deletion }],
+    records: input.dated ?? [],
+    withoutAddress: input.dated
+      ? []
+      : [{ account: railsAccountHmac(input.account ?? "2", key), ...deletion }],
     heldByAddress: input.heldByAddress ?? [],
   });
   if (input.custody) {
@@ -106,6 +116,10 @@ async function evidenceFor(input: Case) {
 const setEmail = (email: string) => (models: Models) => {
   Object.assign(models["User"]?.find((row) => row["id"] === 2) ?? {}, { email });
 };
+/** Changes the opt-out that the deletion made. */
+const setOptOut = (row: Record<string, unknown>) => (models: Models) => {
+  Object.assign(models["Mailkick::OptOut"]?.[0] ?? {}, row);
+};
 const optOut = (row: Record<string, unknown>) => (models: Models) => {
   models["Mailkick::OptOut"]?.push({ active: true, list: null, email: address, ...row });
 };
@@ -119,9 +133,82 @@ void test("an erased account's own log dates its address, from the first start",
   // Two opt-outs for one account are still one account.
   const both = await evidenceFor({ models: optOut({ user_type: "User", user_id: 2 }) });
   assert.equal(both.erasureAt, deletion.firstStartedAt);
+  // The deletion's own opt-out can be the account's instead of a contact's, and
+  // as early as the first start or as late as the last completion.
+  await sequence(["firstStartedAt", "lastCompletedAt"] as const, async (edge) => {
+    const own = await evidenceFor({
+      models: setOptOut({ user_type: "User", user_id: 2, created_at: deletion[edge] }),
+    });
+    assert.equal(own.erasureAt, deletion.firstStartedAt, edge);
+  });
+});
+
+void test("an older address of the account doesn't get the date of its deletion", async () => {
+  // Somebody else has that address now and is asked about too. The account opted out
+  // under it years ago. evidenceFor() checks that nobody else gets a date.
+  const evidence = await evidenceFor({
+    models: optOut({
+      user_type: "User",
+      user_id: 2,
+      email: "user_2_abcdef12@example.com",
+      email_hmac: await suppressionHmac("case+tag@example.invalid", key),
+      created_at: "2019-05-01T10:00:00.000Z",
+    }),
+  });
+  assert.equal(evidence.erasureAt, deletion.firstStartedAt);
+});
+
+void test("an unhashed opt-out from a repeat run changes nothing", async () => {
+  // The first start named the address. The repeat ran on the scrambled account.
+  const erasedAt = "2026-04-09T22:54:48.121Z";
+  const evidence = await evidenceFor({
+    dated: [{ hmac, erasedAt }],
+    models: (models) => {
+      setOptOut({ created_at: "2026-04-09T22:54:48.133Z" })(models);
+      optOut({
+        user_type: "User",
+        user_id: 2,
+        email: "user_2_abcdef12@example.com",
+        email_hmac: null,
+        created_at: "2026-04-09T22:54:48.500Z",
+      })(models);
+    },
+  });
+  assert.equal(evidence.erasureAt, erasedAt);
 });
 
 const undated: Record<string, Case> = {
+  // They came back after a deletion the log doesn't have, and this is only the repeat.
+  // The account was opted out already, so the repeat made no row.
+  "the account was erased before the log begins": {
+    models: setOptOut({ created_at: "2025-11-03T10:00:00.012Z" }),
+  },
+  // The account had this address once. It was deleted under another one.
+  "the deletion erased another address of the account": {
+    models: (models) => {
+      setOptOut({ created_at: "2019-05-01T10:00:00.000Z" })(models);
+      optOut({
+        user_type: "User",
+        user_id: 2,
+        email: "user_2_abcdef12@example.com",
+        email_hmac: "b".repeat(64),
+        created_at: deletionOptOut.created_at,
+      })(models);
+    },
+  },
+  "they had opted out before they were deleted": {
+    models: setOptOut({ user_type: "User", user_id: 2, created_at: "2022-09-22T10:00:00.000Z" }),
+  },
+  "the opt-out from the deletion isn't hashed": {
+    models: setOptOut({ email: address, email_hmac: null }),
+  },
+  "the opt-out has no date": { models: setOptOut({ created_at: null }) },
+  "the opt-out is a millisecond older than the first start": {
+    models: setOptOut({ created_at: "2026-11-28T09:59:59.999Z" }),
+  },
+  "the opt-out is a millisecond newer than the last completion": {
+    models: setOptOut({ created_at: "2026-11-28T10:00:02.001Z" }),
+  },
   "the account isn't erased": { models: setEmail("someone@example.invalid") },
   "the scrambled address has another account's id": {
     models: setEmail("user_3_abcdef12@example.com"),
