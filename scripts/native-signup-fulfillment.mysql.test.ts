@@ -242,6 +242,7 @@ function deps(
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => options.suppressed ?? false,
+    isFormerAddress: async () => false,
     cbUserExists: async (email) =>
       (await rows("SELECT id FROM egghead_User WHERE email = ?", [email])).length > 0,
     railsIdHeldByOtherCbUser: async (railsUserId, email) =>
@@ -1180,6 +1181,7 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
   const base = deps();
   const routes: readonly [string, Partial<SignupRouteReaders>][] = [
     ["suppressed", { isSuppressed: async () => true }],
+    ["former_address", { isFormerAddress: async () => true }],
     [
       "index_unavailable",
       { legacyIndex: { ...base.routeReaders.legacyIndex, newestCompletedRun: async () => null } },
@@ -1308,6 +1310,7 @@ void test("PR 172 H3: an account whose address only folds onto the payer's is so
       label,
     );
     const readers = liveRouteDeps().routeReaders;
+    assert.equal(await readers.isFormerAddress(buyer.email), false, label);
     assert.equal(await readers.cbUserExists(buyer.email), false, label);
     assert.equal(
       await readers.railsIdHeldByOtherCbUser(parseRailsUserId(otherRailsId), buyer.email),

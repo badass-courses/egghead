@@ -94,6 +94,7 @@ const REASONS: readonly RailsRouteReason[] = [
   "ambiguous_index",
   "live_rails_subscription",
   "rails_id_already_linked",
+  "former_address",
 ];
 
 void test("route table: exactly one email per route, and the email never names the reason", async () => {
@@ -1616,6 +1617,7 @@ void test("PR 172 H3: the start refuses every non-ASCII address with the same fi
               { emailNormalized: email, now: Date.now() },
               {
                 isSuppressed: async () => false,
+                isFormerAddress: async () => false,
                 cbUserExists: async () => true,
                 railsIdHeldByOtherCbUser: async () => false,
                 legacyIndex: {

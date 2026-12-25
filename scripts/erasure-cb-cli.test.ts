@@ -6315,12 +6315,24 @@ void test("CLI native request: an address a member has left stops the run by nam
     // Nor does naming the new owner turn that old request into theirs.
     await refuses({ userId: "target" }, "NATIVE_REQUEST_FORMER_ADDRESS");
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
-    // The target's own request, first filed under the address they left. It is
-    // filed again under their address now, with their id. The other member left
-    // that address long before it was made, and their record stays.
+    // The other member left long before the request, but the target was moved
+    // onto the address after it, so the target can't be who asked.
     await f.db.execute(
       "UPDATE egghead_MemberEmailChange SET createdAt = '2022-01-01' WHERE userId = 'other'",
     );
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    // Nor when nobody ever left it.
+    await f.db.execute("UPDATE egghead_MemberEmailChange SET oldHmac = ? WHERE userId = 'other'", [
+      sha("unrelated"),
+    ]);
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    await f.db.execute("UPDATE egghead_MemberEmailChange SET oldHmac = ? WHERE userId = 'other'", [
+      f.hmac,
+    ]);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // The target's own request, first filed under the address they left. It is
+    // filed again under their address now, with their id. The other member's
+    // record stays.
     await file({ hmac: f.hmac, userId: "target" });
     await f.dry();
     const apply = await f.applyArgs();
