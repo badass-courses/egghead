@@ -1637,6 +1637,9 @@ void test("the runbook takes out one added link and signs that member out", asyn
   const values = { USER_ID: "member-1", GITHUB_ID: "github-101" };
   assert.deepEqual(await followRunbook(TAKE_OUT, values), [0, 0]);
   assert.deepEqual(await links(), { 101: "1", 109: "9" });
+  // Someone else's GitHub account, so this member keeps their own.
+  await followRunbook(TAKE_OUT, { ...values, USER_ID: "member-9" });
+  assert.deepEqual(await links(), { 101: "1", 109: "9" });
 });
 
 void test("the runbook puts back the same link, unless the member has changed", async () => {

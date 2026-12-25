@@ -30,8 +30,8 @@ GitHub account. Those are in the private files.
 - **GitHub sign-in must still be off, for the first job.** The dry run and the apply
   both ask the new site and stop if it is on. Rails is no longer right about links
   after that. Clearing a note works either way. **Don't turn it on during an apply.**
-- A database login: read-only for a dry run, one that can write for an apply, and
-  never the app's own.
+- A database login that isn't the app's own. For a dry run it only reads. For an
+  apply, **make one that can write for that run alone, and delete it straight after.**
 - A read-only login for Rails, for the first job.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL` and
@@ -54,7 +54,13 @@ GitHub account. Those are in the private files.
 
 ## Match the links to Rails
 
-Run it close to the switch. Everything has to happen within 24 hours of step 1.
+**Run it again right before GitHub sign-in goes on, even if it has run before.** Until
+then, members keep linking and unlinking GitHub on the existing site. Each run needs
+its own export, plan and approval, all within 24 hours of step 1.
+
+The first real run was on December 25, 2026. It did exactly what its plan said and
+skipped nobody. A new export and dry run then found nothing left to do, and three
+links picked at random matched Rails. The counts are in its private folder.
 
 1. Read Rails. The file holds account numbers, GitHub ids and hashes of addresses.
 
@@ -279,9 +285,10 @@ to the address on file and wait for the member's reply from it.
 
 Every file here is private. The receipt says who made and approved the plan, the id
 of the approval message, and for each member what changed, when, and Support's case.
-Delete `rails.jsonl` as soon as
-step 6 is done. Lockjaw keeps the rest of the folder for 30 days after the switch, or
-after the note was cleared, then deletes the whole folder and crosses it off the list.
+Delete every `rails.jsonl` as soon as step 6 is done, including the one step 6 made.
+Lockjaw keeps the rest, with `plan.json` and every receipt, for 30 days after the
+switch, or after the note was cleared. Then Lockjaw deletes the whole folder and
+crosses it off the list. Undoing a change needs both files.
 
 ## Refusals
 
