@@ -1,5 +1,4 @@
 import * as React from 'react'
-import Link from 'next/link'
 import { VideoUploader } from '@/components/resources-crud/video-uploader'
 import { useFormContext } from 'react-hook-form'
 import type { Post } from '@/lib/posts'
@@ -7,7 +6,7 @@ import { useResource } from '@/components/resource-form/resource-context'
 import { api } from '@/trpc/react'
 import { pollVideoResource } from '@/utils/poll-video-resource'
 import MuxPlayer from '@mux/mux-player-react'
-import { Edit, Loader2, MoreVertical, Play } from 'lucide-react'
+import { Loader2, MoreVertical, Play } from 'lucide-react'
 
 import type { ContentResource } from '@coursebuilder/core/schemas'
 import {
@@ -205,15 +204,6 @@ export default function StandaloneVideoResourceUploaderAndViewer() {
 											}}
 										>
 											Preview
-										</DropdownMenuItem>
-										<DropdownMenuItem asChild>
-											<Link
-												href={`/videos/${videoResource.id}`}
-												onClick={(e) => e.stopPropagation()}
-											>
-												<Edit className="mr-2 h-4 w-4" />
-												Edit Transcript
-											</Link>
 										</DropdownMenuItem>
 									</DropdownMenuContent>
 								</DropdownMenu>

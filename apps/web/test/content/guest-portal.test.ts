@@ -104,6 +104,8 @@ describe("guest owner portal", () => {
   it.each([
     ["no intent", { signup: "native" }],
     ["a malformed intent", stamped("not-a-uuid")],
+    // Builder takes only a v4 intent id, so web refuses any other version first.
+    ["a non-v4 intent", stamped("6a1b2c3d-4e5f-1a6b-8c7d-9e0f1a2b3c4d")],
   ])("refuses a plan stamped with %s", async (_, planMetadata) => {
     const open = vi.fn(async () => url);
     const { db } = world();

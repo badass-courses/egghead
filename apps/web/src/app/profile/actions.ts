@@ -10,12 +10,14 @@ import { getCurrentUser } from "../../coursebuilder/current-user";
 import { sessionToken } from "../../coursebuilder/github-callback";
 import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
 import { withLoginOnlyRequestPhase } from "../../coursebuilder/login-only-deferred-work";
+import { knownErrorCode } from "../../db/known-error-code";
 import { profileNameSchema } from "../../profile/contracts";
 import { updatePrivateProfileName } from "../../profile/data";
 import { disconnectPrivateGithubAccount } from "../../profile/github-disconnect";
 import { isReadOnlyBeta } from "../../runtime";
 import { signIn, signOut } from "../../server/auth";
 import { disconnectMemberGithub } from "../../server/login-only-github";
+import { saveMemberName } from "../../server/login-only-profile";
 import { getMembershipBillingPortalUrl } from "../../subscriptions/billing";
 
 export type GithubDisconnectActionResult =
@@ -58,6 +60,18 @@ export async function cancelMembership() {
   redirect(billingPortalUrl);
 }
 
+/** True only when the name is stored. */
+async function saveName(input: { actorUserId: string; profileUserId: string; name: string }) {
+  try {
+    if (!isLoginOnlyCanary()) return (await updatePrivateProfileName(input)).updated;
+    await withLoginOnlyRequestPhase(async () => saveMemberName(input));
+    return true;
+  } catch (error) {
+    console.error("[profile] Display name was not saved", knownErrorCode(error));
+    return false;
+  }
+}
+
 export async function updateProfileName(formData: FormData) {
   if (isReadOnlyBeta()) redirect("/profile");
   const currentUser = await getCurrentUser();
@@ -66,13 +80,12 @@ export async function updateProfileName(formData: FormData) {
   const parsedName = profileNameSchema.safeParse(formData.get("name"));
   if (!parsedName.success) redirect("/profile?error=invalid-name");
 
-  const result = await updatePrivateProfileName({
+  const saved = await saveName({
     actorUserId: currentUser.id,
     profileUserId: currentUser.id,
     name: parsedName.data,
   });
-
-  if (!result.updated) redirect("/profile?error=account-not-found");
+  if (!saved) redirect("/profile?error=name-not-saved");
 
   revalidatePath("/profile");
   revalidatePath(`/profile/${encodeURIComponent(currentUser.id)}`);
