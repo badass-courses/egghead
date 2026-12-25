@@ -102,7 +102,10 @@ apply, start over with a new folder and a new dry run.
 
 ## Undo
 
-Use it for a mistyped address, or when Support finds the request was wrong.
+Use it for a mistyped address, or when Support finds the request was wrong. If
+Rails owns the member's email, change it back in Rails first and wait for the
+next identity index load. Until the undo runs, the Rails import holds that
+member and its gate fails, so undo soon after the load.
 
 ```sh
 pnpm member:email-change --undo "$PRIVATE/receipt.json" \

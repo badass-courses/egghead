@@ -128,7 +128,7 @@ const PRO_ITEMS = {
   data: [{ price: { id: "price_x", product: EGGHEAD_STRIPE_CATALOGUE.products[0] } }],
 };
 const outage = () => new Error("synthetic Stripe outage quoting member@example.invalid");
-const page = <T>(data: T[]) => ({ data, has_more: false });
+const page = <T>(data: T[]) => ({ data: data.slice(0, 25), has_more: data.length > 25 });
 
 function fakeStripe() {
   const customers = new Map<string, FakeCustomer>();
@@ -557,11 +557,30 @@ void test("a Rails member changes in Rails first; then this finishes the rest", 
   assert.equal(early.dry["accountAlreadyMoved"], false);
   await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [who.newEmail, who.userId]);
   await refuses(early.apply(), "PLAN_MISMATCH");
+  // Someone took the old address in between: ending its access could hurt them.
+  await db.query("INSERT INTO egghead_User (id, email) VALUES ('took-old-address', ?)", [
+    who.oldEmail,
+  ]);
+  assert.deepEqual((await change(fake, who, { request })).dry.refusals, [
+    "OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT",
+  ]);
+  await db.query("DELETE FROM egghead_User WHERE id = 'took-old-address'");
   const run = await change(fake, who, { request });
   assert.equal(run.dry["accountAlreadyMoved"], true);
   assert.equal(run.dry["customersLeft"], 1);
   await run.apply();
   assert.deepEqual(await account(who), moved(who));
+  // An undo also waits for Rails, then for its Stripe worker.
+  const undo = { undo: run.receipt };
+  assert.deepEqual((await change(fake, who, undo)).dry.refusals, [
+    "CHANGE_RAILS_FIRST",
+    "RAILS_BILLING_NOT_MOVED",
+  ]);
+  await clearIndex();
+  await inIndex(who.oldEmail, "9001", 1);
+  billed.email = who.oldEmail;
+  assert.equal((await (await change(fake, who, undo)).apply()).state, "undone");
+  assert.equal((await account(who)).email, who.oldEmail);
   assert.deepEqual(fake.state.updates, [], "Rails's customer is never written");
   await clearIndex();
 });
@@ -749,6 +768,18 @@ void test("every other refusal, each on its own, and nothing is written", async 
       }),
     ),
     {
+      code: "STRIPE_READ_INCOMPLETE",
+      arrange: async (who, fake) => {
+        for (let n = 0; n < 26; n++)
+          fake.customers.set(`cus_many${n}`, {
+            id: `cus_many${n}`,
+            email: who.oldEmail,
+            metadata: {},
+            livemode: false,
+          });
+      },
+    },
+    {
       code: "STRIPE_CUSTOMER_UNMAPPED",
       arrange: async (who, fake) =>
         fake.customers.set("cus_unmapped", {
@@ -925,6 +956,25 @@ void test("a failure inside the database step leaves all of it as it was", async
   assert.equal((await run.apply()).state, "done");
 });
 
+void test("a row someone else holds locked: try again, and nothing is written", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const run = await change(fake, who);
+  const holder = await mysql.createConnection({ uri: schemaUrl.href });
+  try {
+    await holder.beginTransaction();
+    await holder.query("SELECT id FROM egghead_User WHERE id = ? FOR UPDATE", [who.userId]);
+    const impatient = script(fake, ({ db: connection }) => {
+      void connection.query("SET innodb_lock_wait_timeout = 1");
+    });
+    await refuses(run.apply(0, impatient), "TRY_AGAIN");
+  } finally {
+    await holder.end();
+  }
+  assert.deepEqual(await account(who), untouched(who));
+  assert.equal((await run.apply()).state, "done");
+});
+
 void test("two runs of one plan at once: one change, one record", async () => {
   const fake = fakeStripe();
   const who = await member();
@@ -1039,6 +1089,10 @@ void test("undo refuses once something else changed", async () => {
         ),
     ],
     ["CHANGED_SINCE", (who, fake) => pays(fake, { ...who, oldEmail: who.newEmail })],
+    [
+      "CHANGE_NOT_RECORDED",
+      (who) => db.query("DELETE FROM egghead_MemberEmailChange WHERE userId = ?", [who.userId]),
+    ],
     [
       "ACCOUNT_EMAIL_MISMATCH",
       (who) =>
