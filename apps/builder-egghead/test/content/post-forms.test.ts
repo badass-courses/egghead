@@ -49,9 +49,9 @@ describe("creating a post", () => {
   it("stays submitting, title and all, until a slow hand-over is done", async () => {
     const form = filled();
     let submitting: boolean | undefined;
-    form.subscribe({
-      formState: {},
-      callback: ({ isSubmitting }) => {
+    // What `useForm` listens to for the state it renders.
+    form.control._subjects.state.subscribe({
+      next: ({ isSubmitting = submitting }) => {
         submitting = isSubmitting;
       },
     });
