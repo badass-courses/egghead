@@ -29,36 +29,66 @@ export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
  * subscription has ended and every invoice is void. Anything else is refused,
  * so this click opens no second checkout. That includes a session Stripe expired
  * itself that left its subscription `incomplete`.
+ *
+ * `justClosed`: this request has just closed the session, or re-read it because
+ * it changed under us. Only then can Stripe still be finishing, so only then is
+ * a session part way to settled read again (`SETTLE_READS`). One found already
+ * expired is checked once.
  */
-export const assertSettled = (stripe: Client, session: Session, flow: Flow) =>
-	awaitSettled(stripe, session, flow, SETTLE_READS)
-
-async function awaitSettled(stripe: Client, session: Session, flow: Flow, reads: number): Promise<void> {
+export async function assertSettled(stripe: Client, session: Session, flow: Flow, justClosed: boolean) {
 	const billing = await readBilling(stripe, session, flow)
 	if (isSessionSettled(billing)) return
-	if (reads > 1 && isSettling(billing)) {
-		await pause(SETTLE_GAP_MS)
-		return awaitSettled(stripe, session, flow, reads - 1)
-	}
-	// The one sign that an old invoice may still be payable. Logged once, after
-	// the last read.
+	if (!justClosed || !isSettling(billing)) payable(flow, billing)
+	return readAgain(stripe, session, flow, billing, SETTLE_READS - 1, Date.now())
+}
+
+async function readAgain(
+	stripe: Client,
+	session: Session,
+	flow: Flow,
+	last: SessionBilling | null,
+	left: number,
+	since: number
+): Promise<void> {
+	await pause(SETTLE_GAP_MS)
+	// No new read once the limit has passed, however slow Stripe was.
+	if (Date.now() - since >= SETTLE_LIMIT_MS) payable(flow, last)
+	// A read that fails now still reports what the last one saw.
+	const billing = await readBilling(stripe, session, flow).catch((error: unknown) => {
+		logPayable(flow, last)
+		throw error
+	})
+	if (isSessionSettled(billing)) return
+	if (left <= 1 || !isSettling(billing)) payable(flow, billing)
+	return readAgain(stripe, session, flow, billing, left - 1, since)
+}
+
+/** The one sign that an old invoice may still be payable. Logged once per
+ * close, after the last read.
+ */
+const logPayable = (flow: Flow, billing: SessionBilling | null) =>
 	console.error(`${BILLING_ALERTS[flow].payable} ${JSON.stringify(billing)}`)
+
+function payable(flow: Flow, billing: SessionBilling | null): never {
+	logPayable(flow, billing)
 	throw new Error('Expired checkout may still be payable')
 }
 
 /** Stripe ends a closed session's declined plan and voids its invoice inside
  * the expire call: 20 of 20 test-mode closes, individual and team, read settled
- * on the first read. Stripe doesn't promise that, so an expired session that
- * is only part way there is read again, up to three more times, 500 ms apart.
- * That adds at most about 2.5 s to a close; web gives the whole builder call
- * 15 s.
+ * on the first read. Stripe doesn't promise that, so a session just closed that
+ * is only part way there is read again: up to three more times, 500 ms apart,
+ * and no new read once 2 s have passed since the first. That is 1.5 s of pauses
+ * plus up to 6 Stripe calls. Web gives the whole builder call 15 s, and the
+ * membership route allows 30 (`maxDuration`).
  */
 export const SETTLE_READS = 4
 export const SETTLE_GAP_MS = 500
+export const SETTLE_LIMIT_MS = 2000
 
 /** Still on the way to settled: the plan is `incomplete` or has ended, and
  * every invoice is `open` or `void`. A paid, draft or uncollectible invoice, or
- * any other plan state, is refused at once, as is a failed read.
+ * any other plan state, is refused at once.
  */
 const isSettling = (billing: SessionBilling | null) =>
 	billing !== null &&
