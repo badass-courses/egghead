@@ -158,3 +158,5 @@ EGGHEAD_TYPESENSE_INDEX_APPROVED=true pnpm search:typesense-index --recreate
 ```
 
 Do not run that command against a shared or production collection without explicit authorization.
+
+<!-- A text-only change, to try the checks. -->
