@@ -2,6 +2,9 @@ import { expect, it } from 'vitest'
 import { ERASURE_SENTINEL_EMAIL } from '@egghead/core/erasure-sentinel'
 import { membershipCustomerMetadata, signupGuestCustomerMetadata } from '@egghead/core/membership-offer'
 import {
+	apex,
+	apexLive,
+	apexProfile,
 	cancelProfile,
 	fixture,
 	guest,
@@ -23,9 +26,10 @@ const request = {
 	subscriptionId: 'sub_guest',
 	signupIntentId: intentId,
 }
+// What Stripe stores on the plan: the session's subscription_data.metadata.
 const stamps = [
-	['an individual signup', signupFixture().params.metadata],
-	['a team signup', teamFixture(false).params.metadata],
+	['an individual signup', signupFixture().params.subscription_data.metadata],
+	['a team signup', teamFixture(false).params.subscription_data.metadata],
 ] as const
 const returnUrl = 'https://egghead-web.vercel.app/profile'
 const portalSession = {
@@ -116,8 +120,13 @@ it.each(stamps)('refuses %s whose Stripe facts do not match', async (_, stamp) =
 		// Not current.
 		[{ ...f.plan, status: 'canceled' }],
 		[{ ...f.plan, status: 'incomplete' }],
-		// Another live plan beside it, or another order's ended plan.
+		// Another live or chargeable plan beside it, or another order's ended plan.
 		[f.plan, { ...f.plan, id: 'sub_second' }],
+		[f.plan, { ...f.plan, id: 'sub_second', status: 'incomplete' }],
+		[f.plan, { ...f.plan, id: 'sub_second', status: 'unpaid' }],
+		[f.plan, { ...f.plan, id: 'sub_second', status: 'paused' }],
+		[f.plan, { ...f.plan, id: 'sub_old', status: 'canceled', metadata: { ...stamp, signup_intent_id: otherIntent } }],
+		[f.plan, { ...f.plan, id: 'sub_old', status: 'incomplete_expired', metadata: { ...stamp, signup_intent_id: otherIntent } }],
 		[f.plan, { ...f.plan, id: 'sub_old', status: 'canceled', metadata: membershipCustomerMetadata(userId) }],
 		// The plan is not on this customer at all.
 		[{ ...f.plan, id: 'sub_other' }],
@@ -134,7 +143,7 @@ it.each(stamps)('refuses %s whose Stripe facts do not match', async (_, stamp) =
 })
 
 it('takes only the bound guest-portal shape', async () => {
-	const f = guestFixture(signupFixture().params.metadata)
+	const f = guestFixture(signupFixture().params.subscription_data.metadata)
 	const { signupIntentId: _dropped, ...withoutIntent } = request
 	for (const input of [
 		withoutIntent,
@@ -144,4 +153,21 @@ it('takes only the bound guest-portal shape', async () => {
 	])
 		expect((await f.send(input)).status).toBe(400)
 	expect(f.provider).not.toHaveBeenCalled()
+})
+
+it.each(stamps)('the owner of %s opens the portal for a trialing plan', async (_, stamp) => {
+	const f = guestFixture(stamp, 'trialing')
+	expect((await f.send(request)).status).toBe(200)
+	expect(f.openPortal).toHaveBeenCalledOnce()
+})
+
+it('needs the apex flag exactly when the destination is the apex', async () => {
+	const f = guestFixture(signupFixture().params.subscription_data.metadata)
+	f.getProfile.mockResolvedValue(apexProfile)
+	f.openPortal.mockResolvedValue({ ...portalSession, url: portalSession.url })
+	expect((await f.send(request, apexLive)).status).toBe(503)
+	expect((await f.send({ ...request, apex: true }, live)).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+	expect((await f.send({ ...request, apex: true }, apexLive)).status).toBe(200)
+	expect(f.openPortal.mock.calls[0]?.[0]).toMatchObject({ return_url: apex + '/profile' })
 })
