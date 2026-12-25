@@ -358,6 +358,20 @@ void test("who never gets a link: a Disconnect, an erasure, a ban, a different a
   assert.deepEqual(await links(), {});
 });
 
+void test("an erasure that was lifted no longer counts, for a copy or for a note", async () => {
+  await member(1);
+  await member(2, { fields: NOTED });
+  onRails(1, 101);
+  await suppress(mail(1));
+  await suppress(mail(2));
+  await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP(3)");
+  assert.deepEqual((await (await plan()).apply()).result, tally(0, 1));
+  assert.deepEqual((await (await clear("member-2")).apply()).result, {
+    mode: "apply",
+    clearNote: "done",
+  });
+});
+
 void test("an address that differs only by case or outer spaces is the same address", async () => {
   await member(1);
   onRails(1, 101, { email: ` MEMBER-1@Example.invalid\n` });
