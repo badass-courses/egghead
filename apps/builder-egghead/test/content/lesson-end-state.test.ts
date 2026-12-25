@@ -114,10 +114,16 @@ describe.each([
     expect(state()).toBe("retired");
   });
 
-  it("retires a published lesson that has no date", async () => {
-    given("published", null);
+  it.each(["published", "retired"])("retires a %s lesson that has no date", async (before) => {
+    given(before, null);
     await end();
     expect(state()).toBe("retired");
+  });
+
+  it("keeps a cancelled lesson cancelled, even if it has a date", async () => {
+    given("cancelled", "2026-01-01");
+    await end();
+    expect(state()).toBe("cancelled");
   });
 
   it("retires an approved lesson that still has its date", async () => {
@@ -160,9 +166,11 @@ describe("after an archive", () => {
   it("a draft can come back, or be published", async () => {
     given("approved", null);
     await archive();
+    expect(state()).toBe("cancelled");
     await act("unpublish", "draft");
     expect(state()).toBe("approved");
     await archive();
+    expect(state()).toBe("cancelled");
     await act("publish", "published");
     expect(state()).toBe("published");
     // Its date is set now, so the next archive retires it.

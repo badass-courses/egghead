@@ -89,17 +89,18 @@ export async function createEggheadLesson(input: {
 
 /**
  * Ends a lesson whose post is being deleted: `retired` if it was published,
- * `cancelled` if it wasn't. The list holds the states Rails can cancel from,
- * and `cancelled` itself, so a second write keeps it. `updateEggheadLesson`
- * has the same rule for an archive.
+ * `cancelled` if it wasn't. The list holds the states Rails can cancel from.
+ * A lesson that is already `cancelled` stays so, whatever its publish date.
+ * `updateEggheadLesson` has the same rule for an archive.
  */
 export async function endEggheadLesson(eggheadLessonId: number) {
 	return eggheadPgQuery(
 		`UPDATE lessons SET
 			state = CASE
+				WHEN state = 'cancelled' THEN 'cancelled'
 				WHEN published_at IS NULL AND state IN (
 					'proposed', 'accepted', 'claimed', 'submitted',
-					'updated', 'rejected', 'approved', 'cancelled'
+					'updated', 'rejected', 'approved'
 				) THEN 'cancelled'
 				ELSE 'retired'
 			END
@@ -143,9 +144,10 @@ export async function updateEggheadLesson(input: {
 		`UPDATE lessons SET
 			state = CASE
 				WHEN $1 <> 'retired' THEN $1
+				WHEN state = 'cancelled' THEN 'cancelled'
 				WHEN published_at IS NULL AND state IN (
 					'proposed', 'accepted', 'claimed', 'submitted',
-					'updated', 'rejected', 'approved', 'cancelled'
+					'updated', 'rejected', 'approved'
 				) THEN 'cancelled'
 				ELSE 'retired'
 			END,

@@ -33,6 +33,8 @@ const { upsertPostToTypeSense } = await import("@/lib/typesense/post");
 
 const LESSON = 10;
 const PLAYLIST = 20;
+/** Without this, the driver reads the column as the server's local time. */
+const AS_UTC = "published_at AT TIME ZONE 'UTC' AS published_at";
 const published_at = new Date("2026-01-02T03:04:05Z");
 type Row = { id: number; published_at: Date | null; state: string };
 let tables: Record<string, Row[]> = {};
@@ -91,6 +93,7 @@ describe("indexing a published post", () => {
     expect(mocks.upsert).toHaveBeenCalledWith(
       expect.objectContaining({ id: "10", published_at_timestamp: published_at.getTime() }),
     );
+    expect(mocks.query.mock.lastCall?.[0]).toContain(AS_UTC);
   });
 
   it("leaves the date out when the lesson has none", async () => {
@@ -110,6 +113,7 @@ describe("indexing a published post", () => {
         published_at_timestamp: published_at.getTime(),
       }),
     );
+    expect(mocks.query.mock.lastCall?.[0]).toContain(AS_UTC);
   });
 
   it.each([
