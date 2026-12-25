@@ -1010,7 +1010,7 @@ void test("a stopped change won't finish on another database, or once the accoun
   // The recorded time is UTC, whatever the connection's own zone: the erasure
   // pass compares it with the time of a request.
   const pacific = script(fake, (connection) => connection.query("SET time_zone = '-08:00'"));
-  await refuses(run.apply(0, pacific), "STRIPE_FAILED");
+  await refuses(run.apply(0, pacific), "STRIPE_FAILED", "CHANGE_PENDING");
   const [recordedAt] = await readRows(
     "SELECT ABS(TIMESTAMPDIFF(MINUTE, createdAt, UTC_TIMESTAMP(3))) AS minutes FROM egghead_MemberEmailChange WHERE userId = ?",
     [who.userId],
@@ -1035,7 +1035,7 @@ void test("a stop before, during or after Stripe's write finishes on the next ru
     const id = await pays(fake, who);
     const run = await change(fake, who);
     fake.state.failure = failure;
-    await refuses(run.apply(), "STRIPE_FAILED");
+    await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
     // Ours is whole and says Stripe is outstanding; the old address is already out.
     assert.deepEqual(await account(who), { ...moved(who), state: "stripe_pending" }, failure);
     assert.deepEqual(await route(who.oldEmail), { kind: "rails", reason: "former_address" });
@@ -1242,20 +1242,24 @@ void test("a resume writes only to a customer that is still this member's", asyn
   });
   const run = await change(fake, who);
   fake.state.failure = "before";
-  await refuses(run.apply(), "STRIPE_FAILED");
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   const mapping = (userId: string) =>
     db.query("UPDATE egghead_MerchantCustomer SET userId = ? WHERE identifier = ?", [userId, id]);
   await mapping("someone-else");
-  await refuses(run.apply(), "STRIPE_CUSTOMER_UNCLEAR");
+  await refuses(run.apply(), "STRIPE_CUSTOMER_UNCLEAR", "CHANGE_PENDING");
   await mapping(who.userId);
   await db.query("UPDATE egghead_MerchantCustomer SET identifier = 'gone' WHERE identifier = ?", [
     id,
   ]);
-  await refuses(run.apply(), "STRIPE_CUSTOMER_UNCLEAR");
+  await refuses(run.apply(), "STRIPE_CUSTOMER_UNCLEAR", "CHANGE_PENDING");
   await db.query("UPDATE egghead_MerchantCustomer SET identifier = ? WHERE identifier = 'gone'", [
     id,
   ]);
+  // Somebody gave the customer a third address in Stripe.
+  Object.assign(fake.customers.get(id) ?? {}, { email: "third@example.invalid" });
+  await refuses(run.apply(), "STRIPE_EMAIL_UNEXPECTED", "CHANGE_PENDING");
+  Object.assign(fake.customers.get(id) ?? {}, { email: who.oldEmail });
   assert.deepEqual(fake.state.updates, []);
   assert.equal((await account(who)).state, "stripe_pending");
   // Opened through the new address in the meantime. A resume ends it too.
@@ -1268,7 +1272,7 @@ void test("a resume writes only to a customer that is still this member's", asyn
   const deleted = await pays(fake, gone);
   const stopped = await change(fake, gone);
   fake.state.failure = "before";
-  await refuses(stopped.apply(), "STRIPE_FAILED");
+  await refuses(stopped.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   Object.assign(fake.customers.get(deleted) ?? {}, { deleted: true });
   assert.equal((await stopped.apply())["customersChanged"], 0);
@@ -1284,7 +1288,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
     await pays(fake, who);
     const run = await change(fake, who);
     fake.state.failure = "before";
-    await refuses(run.apply(), "STRIPE_FAILED");
+    await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
     fake.state.failure = null;
     return { who, run };
   };
@@ -1306,7 +1310,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
   await pays(fake, written);
   const lost = await change(fake, written);
   fake.state.failure = "lost";
-  await refuses(lost.apply(), "STRIPE_FAILED");
+  await refuses(lost.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   await suppress(written.newEmail);
   await refuses(lost.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
@@ -1319,7 +1323,7 @@ void test("a stopped change never goes on for someone erased since", async () =>
   await first.apply();
   const undo = await change(fake, back, { undo: first.receipt });
   fake.state.failure = "before";
-  await refuses(undo.apply(), "STRIPE_FAILED");
+  await refuses(undo.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   await suppress(back.oldEmail);
   await refuses(undo.apply(), "ADDRESS_SUPPRESSED", "CHANGE_PENDING");
@@ -1430,7 +1434,7 @@ void test("a write that lands after an undo is reported, never taken for done", 
   const id = await pays(fake, who);
   const run = await change(fake, who);
   fake.state.failure = "before";
-  await refuses(run.apply(), "STRIPE_FAILED");
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   const paused = gate<void>();
   const resume = gate<void>();
@@ -1493,7 +1497,7 @@ void test("a slow run can't put the new address back after an undo", async () =>
   const id = await pays(fake, who);
   const run = await change(fake, who);
   fake.state.failure = "before";
-  await refuses(run.apply(), "STRIPE_FAILED");
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   const paused = gate<void>();
   const resume = gate<void>();
@@ -1534,7 +1538,7 @@ void test("a plan is good for a day, but a change it started can always finish",
   clock.restore();
   clock = later(DAY - 60_000);
   fake.state.failure = "before";
-  await refuses(run.apply(), "STRIPE_FAILED");
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   clock.restore();
   clock = later(2 * DAY);
@@ -1610,7 +1614,7 @@ void test("an undo waits for its change to finish, and can stop at Stripe itself
   const id = await pays(fake, who);
   const run = await change(fake, who);
   fake.state.failure = "before";
-  await refuses(run.apply(), "STRIPE_FAILED");
+  await refuses(run.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   fake.state.failure = null;
   // Stripe is outstanding, and a run of the change may still be writing there.
   const early = await change(fake, who, { undo: run.receipt });
@@ -1637,7 +1641,7 @@ void test("an undo waits for its change to finish, and can stop at Stripe itself
   await (await change(fake, who, { undo: onward.receipt })).apply();
   const stopped = await change(fake, who, { undo: next.receipt });
   fake.state.failure = "before";
-  await refuses(stopped.apply(), "STRIPE_FAILED");
+  await refuses(stopped.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
   assert.equal(fake.customers.get(id)?.email, who.newEmail);
   fake.state.failure = null;
   assert.equal((await stopped.apply())["resumed"], true);
