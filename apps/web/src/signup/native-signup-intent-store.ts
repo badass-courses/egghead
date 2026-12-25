@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -333,7 +333,7 @@ export async function reviewSignupQuote(database: Database, token: string, now: 
       and(
         eq(nativeSignupIntents.intentId, link.intentId),
         inArray(nativeSignupIntents.state, [...OFFER_STATES]),
-        isNull(nativeSignupIntents.userId),
+        or(ne(nativeSignupIntents.state, "pay_expired"), isNull(nativeSignupIntents.userId)),
         gt(nativeSignupIntents.expiresAt, now),
       ),
     )
@@ -396,13 +396,29 @@ async function lockSignupLinkIntent(tx: Transaction, intentId: string) {
   return intent;
 }
 
+/** The team attempt a guest link may settle: this intent, attempt and session. */
+export type GuestTeamAttempt = {
+  readonly identityHmac: string;
+  readonly intentId: string;
+  readonly attempt: number;
+  readonly sessionId: string;
+  /** Null once recording the team expiry has cleared it. */
+  readonly email: string | null;
+};
+
 /**
  * The guest team attempt behind a valid, unused individual link, read under
  * the intent lock without spending the link. Only the link's holder may close
- * that team checkout: the address typed into a form proves nothing. `none` for
- * an invalid link (the claim then refuses it) or a row with no team attempt to
- * settle; `held` for a team payment that arrived and awaits fulfilment or
- * review.
+ * that team checkout or reopen its offer: the address typed into a form proves
+ * nothing.
+ * - `none`: an invalid link (the claim then refuses it), or nothing to settle;
+ * - `opening`: a team create may still reach Stripe;
+ * - `held`: a team payment arrived and awaits fulfilment or review;
+ * - `open`: a team session to close;
+ * - `expired`: a closed team session still on record. Recording that expiry
+ *   clears the email and ends the row, so this needs only the link itself: the
+ *   expiry webhook can get there before the holder's retry. Its plan must be
+ *   proven ended before any claim.
  */
 export async function guestTeamAttemptForLink(
   database: Database,
@@ -411,79 +427,111 @@ export async function guestTeamAttemptForLink(
   | { readonly kind: "none" }
   | { readonly kind: "opening" }
   | { readonly kind: "held" }
-  | {
-      readonly kind: "open";
-      readonly identityHmac: string;
-      readonly intentId: string;
-      readonly email: string;
-      readonly expiresAt: Date;
-    }
+  | ({ readonly kind: "open" | "expired" } & GuestTeamAttempt)
 > {
   const parsed = parseSignupLinkToken(input.linkToken);
   if (!parsed) return { kind: "none" };
   return database.transaction(async (tx) => {
     const intent = await lockSignupLinkIntent(tx, parsed.intentId);
-    if (!intent?.email || intent.userId !== null || intent.expiresAt <= input.now)
+    if (!intent || intent.userId !== null) return { kind: "none" } as const;
+    if (!(await signupLinkExpiry(tx, intent.identityHmac, parsed.secretHash, input.now)))
       return { kind: "none" } as const;
-    const [link] = await tx
-      .select({ token: verificationTokens.token })
-      .from(verificationTokens)
-      .where(
-        and(
-          eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
-          eq(verificationTokens.token, parsed.secretHash),
-          gt(verificationTokens.expires, input.now),
-        ),
-      )
-      .limit(1);
-    if (!link) return { kind: "none" } as const;
-    if (intent.state === "pay_opening") return { kind: "opening" } as const;
-    if (isHeldPayment(intent.state)) return { kind: "held" } as const;
-    if (intent.state === "pay_open" && intent.sessionId)
-      return {
-        kind: "open",
+    const attempt = (kind: "open" | "expired", sessionId: string) =>
+      ({
+        kind,
         identityHmac: intent.identityHmac,
         intentId: parsed.intentId,
+        attempt: intent.attempt,
+        sessionId,
         email: intent.email,
-        expiresAt: intent.expiresAt,
-      } as const;
+      }) as const;
+    if (intent.state === "pay_expired" && intent.sessionId)
+      return attempt("expired", intent.sessionId);
+    if (!intent.email || intent.expiresAt <= input.now) return { kind: "none" } as const;
+    if (intent.state === "pay_opening") return { kind: "opening" } as const;
+    if (isHeldPayment(intent.state)) return { kind: "held" } as const;
+    if (intent.state === "pay_open" && intent.sessionId) return attempt("open", intent.sessionId);
     return { kind: "none" } as const;
   });
 }
 
+/** When this identity's link, by its secret's hash, stops working; null if it
+ * is spent, replaced or expired. Read under the intent lock. */
+async function signupLinkExpiry(
+  tx: Transaction,
+  identityHmac: string,
+  secretHash: string,
+  now: Date,
+) {
+  const [link] = await tx
+    .select({ token: verificationTokens.token, expires: verificationTokens.expires })
+    .from(verificationTokens)
+    .where(
+      and(
+        eq(verificationTokens.identifier, signupCheckoutIdentifier(identityHmac)),
+        eq(verificationTokens.token, secretHash),
+        gt(verificationTokens.expires, now),
+      ),
+    )
+    .limit(1);
+  return link?.expires ?? null;
+}
+
 /**
- * Recording a team expiry clears the row's email and ends its link, so a stale
- * team link can't be reused. When the link holder's own click closed that team
- * attempt, give the offer they are holding back: the same intent and attempt,
- * still `pay_expired`, guest and emailless. False if anything moved on.
+ * Recording a team expiry clears the row's email and ends it, so a stale team
+ * link can't be reused. Once the link holder's team session is closed and
+ * settled, give back the offer they hold: the same intent and attempt, still a
+ * guest's `pay_expired`. All in one transaction, under the intent lock:
+ * - this link must still be the identity's unspent link, so a newer link (which
+ *   replaced it) is never touched;
+ * - an unlifted erasure suppression stops it, so an address erased during the
+ *   close never comes back;
+ * - the row lives as long as the link does, never less than it already has.
+ * The email written is the row's own when it still has one. False if anything
+ * moved on, and the claim then decides.
  */
 export async function reopenGuestOffer(
   database: Database,
   input: {
+    readonly linkToken: unknown;
     readonly identityHmac: string;
     readonly intentId: string;
     readonly attempt: number;
     readonly email: string;
-    readonly expiresAt: Date;
     readonly now: Date;
   },
 ) {
-  const result = affected.parse(
-    await database
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed || parsed.intentId !== input.intentId) return false;
+  return database.transaction(async (tx) => {
+    const intent = await lockSignupLinkIntent(tx, input.intentId);
+    if (
+      !intent ||
+      intent.identityHmac !== input.identityHmac ||
+      intent.attempt !== input.attempt ||
+      intent.state !== "pay_expired" ||
+      intent.userId !== null
+    )
+      return false;
+    const linkExpires = await signupLinkExpiry(
+      tx,
+      intent.identityHmac,
+      parsed.secretHash,
+      input.now,
+    );
+    if (!linkExpires) return false;
+    const [erased] = await unliftedSuppression(tx, [intent.identityHmac]).limit(1);
+    if (erased) return false;
+    await tx
       .update(nativeSignupIntents)
-      .set({ email: input.email, expiresAt: input.expiresAt, updatedAt: input.now })
-      .where(
-        and(
-          eq(nativeSignupIntents.identityHmac, input.identityHmac),
-          eq(nativeSignupIntents.intentId, input.intentId),
-          eq(nativeSignupIntents.attempt, input.attempt),
-          eq(nativeSignupIntents.state, "pay_expired"),
-          isNull(nativeSignupIntents.userId),
-          isNull(nativeSignupIntents.email),
-        ),
-      ),
-  );
-  return result[0].affectedRows === 1;
+      .set({
+        email: intent.email ?? input.email,
+        expiresAt: intent.expiresAt > linkExpires ? intent.expiresAt : linkExpires,
+        updatedAt: input.now,
+      })
+      .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
+    return true;
+  });
 }
 
 // Only locates the buyer lock. reservePaymentAttempt rechecks this address

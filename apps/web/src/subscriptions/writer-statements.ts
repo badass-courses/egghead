@@ -83,7 +83,7 @@ const membershipStatements = new Set([
   "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
   "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
-  "select `attemptOrder` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`userId` is null and `egghead_NativeSignupIntent`.`expiresAt` > ?) limit ?",
+  "select `attemptOrder` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` in (?) and (`egghead_NativeSignupIntent`.`state` <> ? or `egghead_NativeSignupIntent`.`userId` is null) and `egghead_NativeSignupIntent`.`expiresAt` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attemptOrder` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // M7: the start reads the bound account with the intent.
@@ -133,10 +133,12 @@ const membershipStatements = new Set([
   // A guest's closed team attempt: the claim starts a fresh individual attempt
   // and clears the team session.
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
-  // The link holder's own close gives back the offer they hold (reopenGuestOffer).
-  "update `egghead_NativeSignupIntent` set `email` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`userId` is null and `egghead_NativeSignupIntent`.`email` is null)",
+  // The link holder's settled team close gives back the offer they hold
+  // (reopenGuestOffer), under the intent lock, after the link and suppression reads.
+  "update `egghead_NativeSignupIntent` set `email` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   // The link holder's team attempt (guestTeamAttemptForLink): the link is read, never spent.
-  "select `token` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
+  "select `token`, `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
   // PR 172 H6: the recorded session never shortens the intent's expiry.
@@ -197,7 +199,7 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
     () => [0],
   ],
   [
-    "select `token` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
+    "select `token`, `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
     () => [0],
   ],
 ]);

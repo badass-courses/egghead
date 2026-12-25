@@ -57,6 +57,14 @@ async function eligibleOwner(user: { id: string; email: string }) {
 type Decision = Awaited<ReturnType<typeof reservePaymentAttempt>>;
 type BuilderBuyer = Parameters<typeof builderTeamCheckout>[0]["buyer"];
 
+/** Builder closed the session, but recording its expiry failed. */
+export class TeamExpiryRecordError extends Error {
+  constructor(cause: unknown) {
+    super("Team checkout expiry not recorded", { cause });
+    this.name = "TeamExpiryRecordError";
+  }
+}
+
 /** Close a team attempt's recorded session through builder and record the
  * expiry, which drops the organization's mirror. `pay_expired` on success. */
 export async function closeTeamAttempt(
@@ -124,7 +132,9 @@ async function settlePrevious(
       },
     },
     new Date(),
-  );
+  ).catch((cause: unknown) => {
+    throw new TeamExpiryRecordError(cause);
+  });
 }
 
 export async function openTeamCheckout(input: {

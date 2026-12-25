@@ -1,8 +1,12 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
-import { readSessionBilling } from "@egghead/core/session-billing";
+import { isSessionSettled, readSessionBilling } from "@egghead/core/session-billing";
 import { z } from "zod";
-import { guestTeamAttemptForLink, reopenGuestOffer } from "../signup/native-signup-intent-store";
+import {
+  guestTeamAttemptForLink,
+  reopenGuestOffer,
+  type GuestTeamAttempt,
+} from "../signup/native-signup-intent-store";
 import { signupIdentityHmac } from "../signup/native-signup-runtime";
 import { safeErrorSummary } from "./alerts";
 import type { getMembershipServices } from "./catalog";
@@ -11,7 +15,7 @@ import { getMembershipDatabase } from "./database";
 import { withReservation } from "./individual-settle";
 import { readPaymentPin, type PaymentAttempt } from "./team-attempt";
 import { lockIdentity, personalOrgId, releaseUnpinnedAttempt } from "./team-attempt-store";
-import { closeTeamAttempt } from "./team-checkout";
+import { closeTeamAttempt, TeamExpiryRecordError } from "./team-checkout";
 
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 
@@ -33,8 +37,9 @@ const mirror = z.object({ paymentVersion: z.literal(1), token: z.uuid() });
  *   another checkout is pending, or the billing check refuses, as before.
  * Runs before the billing check: a card declined on the team session leaves an
  * incomplete plan on the buyer's own customer, which that check refuses. Builder
- * answers a close only once that plan has ended and its invoice is void, and web
- * reads it back again. A close builder refuses, for a plan still ending or any
+ * answers a close only once that plan has ended and its invoice is void, and
+ * expireBuilderTeamCheckout then reads the session and its billing again with
+ * web's own key and requires the same. A close builder refuses, for a plan still ending or any
  * other reason, is `pending`: the attempt stays open, so a retry settles it, and
  * the billing check never calls a half-ended team plan other billing. Only a
  * refused close whose session shows a paid invoice goes on to that check, which
@@ -81,7 +86,10 @@ export async function settleTeamMirror(
       { userId: user.id, organizationId, customerId: saved.identifier },
       requestOrigin,
     ).catch((error: unknown) => {
-      console.warn(TEAM_ATTEMPT_LEFT, { reason: "close-refused", error: safeErrorSummary(error) });
+      console.warn(TEAM_ATTEMPT_LEFT, {
+        reason: closeFailure(error),
+        error: safeErrorSummary(error),
+      });
       return "refused" as const;
     });
     if (state === "refused") return afterRefusedClose(services, row.sessionId);
@@ -115,15 +123,22 @@ async function sessionShowsPaid(services: Services, sessionId: string) {
     .catch(() => false);
 }
 
+/** `close-refused`: builder or web's own check refused the close.
+ * `close-failed`: the session closed, but recording its expiry failed. */
+const closeFailure = (error: unknown) =>
+  error instanceof TeamExpiryRecordError ? "close-failed" : "close-refused";
+
 /**
  * Before a signed-out individual click claims its link, settle that buyer's own
  * team attempt, as settleTeamMirror does for a signed-in buyer. Only the holder
  * of a valid, unused link gets past `guestTeamAttemptForLink`, and nothing here
  * spends the link:
- * - `proceed`: nothing to settle, or the team session is now closed and
- *   settled (`pay_expired`). The claim then starts a fresh individual attempt;
- * - `pending`: a team create may still be in flight, or builder refused the
- *   close (a plan still ending, or any error). A retry of the same link works;
+ * - `proceed`: nothing to settle, or the team session is closed and nothing of
+ *   it can be paid. The offer the link holds is given back first, and the claim
+ *   then starts a fresh individual attempt;
+ * - `pending`: a team create may still be in flight, builder refused the close,
+ *   a closed session's plan is still ending, or anything failed. A retry of the
+ *   same link works, even after the expiry webhook has recorded the close;
  * - `paid`: a team payment arrived, before or during the close. No checkout.
  * Two clicks at once both ask builder to close the same session, which is
  * idempotent. Only one claim spends the link, so at most one checkout opens.
@@ -134,15 +149,31 @@ export async function settleGuestTeamAttempt(
   now: Date,
 ): Promise<"proceed" | "pending" | "paid"> {
   const db = getMembershipDatabase();
-  const found = await guestTeamAttemptForLink(db, { linkToken, now });
-  if (found.kind === "none") return "proceed";
-  if (found.kind === "held") return guestLeft("paid", "team-payment-held");
-  if (found.kind === "opening") return guestLeft("pending", "team-create-in-flight");
   try {
+    const found = await guestTeamAttemptForLink(db, { linkToken, now });
+    if (found.kind === "none") return "proceed";
+    if (found.kind === "held") return guestLeft("paid", "team-payment-held");
+    if (found.kind === "opening") return guestLeft("pending", "team-create-in-flight");
+    // The same intent, attempt and session as the link read found, or wait.
     const row = await db.transaction((tx) => lockIdentity(tx, found.identityHmac));
-    if (!row || row.userId !== null || row.state !== "pay_open" || !row.sessionId)
+    if (
+      !row ||
+      row.userId !== null ||
+      row.intentId !== found.intentId ||
+      row.attempt !== found.attempt ||
+      row.sessionId !== found.sessionId ||
+      row.state !== (found.kind === "open" ? "pay_open" : "pay_expired")
+    )
       return guestLeft("pending", "changed");
-    if (!row.attemptOrder) return guestLeft("pending", "no-pin");
+    if (found.kind === "expired") {
+      // Closed already, by an earlier click, the expiry webhook or Stripe
+      // itself: only a settled session lets the link through.
+      const billing = await expiredSessionBilling(services, found.sessionId);
+      if (billing === "paid") return guestLeft("paid", "paid");
+      if (billing !== "settled") return guestLeft("pending", billing);
+      return giveOfferBack(services, found, linkToken, now, "already-closed");
+    }
+    if (!row.attemptOrder || !found.email) return guestLeft("pending", "changed");
     const attempt: PaymentAttempt = {
       identityHmac: found.identityHmac,
       intentId: row.intentId,
@@ -154,35 +185,76 @@ export async function settleGuestTeamAttempt(
     const state = await closeTeamAttempt(
       services,
       attempt,
-      row.sessionId,
+      found.sessionId,
       { email: found.email },
       null,
     ).catch((error: unknown) => {
       console.warn(GUEST_TEAM_ATTEMPT_LEFT, {
-        reason: "close-refused",
+        reason: closeFailure(error),
         error: safeErrorSummary(error),
       });
       return "refused" as const;
     });
-    if (state === "pay_expired") {
-      // A false here means another click moved on first: its claim decides.
-      await reopenGuestOffer(db, {
-        identityHmac: found.identityHmac,
-        intentId: found.intentId,
-        attempt: row.attempt,
-        email: found.email,
-        expiresAt: found.expiresAt,
-        now,
-      });
-      console.warn(GUEST_TEAM_ATTEMPT_SETTLED, { outcome: "closed" });
-      return "proceed";
-    }
-    if (await sessionShowsPaid(services, row.sessionId)) return guestLeft("paid", "paid");
+    // Builder and web's own read both found it closed and settled.
+    if (state === "pay_expired") return giveOfferBack(services, found, linkToken, now, "closed");
+    if (await sessionShowsPaid(services, found.sessionId)) return guestLeft("paid", "paid");
     return state === "refused" ? "pending" : guestLeft("pending", "still-open");
   } catch (error) {
     console.warn(GUEST_TEAM_ATTEMPT_LEFT, { reason: "error", error: safeErrorSummary(error) });
     return "pending";
   }
+}
+
+/** A closed team session, read fresh: `settled` once nothing of it can be paid. */
+async function expiredSessionBilling(services: Services, sessionId: string) {
+  const { stripe } = services.payments;
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+  if (session.id !== sessionId) return "unreadable" as const;
+  if (session.status === "complete") return "paid" as const;
+  if (session.status !== "expired") return "session-open" as const;
+  const billing = await readSessionBilling(stripe, session);
+  if (isSessionSettled(billing)) return "settled" as const;
+  return billing?.invoices.includes("paid") ? ("paid" as const) : ("plan-ending" as const);
+}
+
+/** Give the link holder's offer back, then let the claim decide. Without an
+ * address to restore (the row's is cleared, and the team customer's doesn't
+ * match this identity), the claim refuses the link and the buyer confirms
+ * their email again: issue then sends a link that works.
+ */
+async function giveOfferBack(
+  services: Services,
+  found: GuestTeamAttempt,
+  linkToken: unknown,
+  now: Date,
+  outcome: "closed" | "already-closed",
+) {
+  const email = found.email ?? (await teamCustomerEmail(services, found));
+  const reopened =
+    email !== null &&
+    (await reopenGuestOffer(getMembershipDatabase(), {
+      linkToken,
+      identityHmac: found.identityHmac,
+      intentId: found.intentId,
+      attempt: found.attempt,
+      email,
+      now,
+    }));
+  console.warn(GUEST_TEAM_ATTEMPT_SETTLED, { outcome, reopened });
+  return "proceed" as const;
+}
+
+/** The team session's customer's address, only if it is this identity's:
+ * builder made that customer with the buyer's own email. */
+async function teamCustomerEmail(services: Services, found: GuestTeamAttempt) {
+  const { stripe } = services.payments;
+  const session = await stripe.checkout.sessions.retrieve(found.sessionId);
+  const customerId = typeof session.customer === "string" ? session.customer : session.customer?.id;
+  if (!customerId) return null;
+  const customer = await stripe.customers.retrieve(customerId);
+  if (customer.deleted || !customer.email) return null;
+  const email = normalizeSuppressionEmail(customer.email);
+  return (await signupIdentityHmac(email)) === found.identityHmac ? email : null;
 }
 
 export const GUEST_TEAM_ATTEMPT_SETTLED = "[signup] Cleared an abandoned team checkout";
