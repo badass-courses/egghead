@@ -58,6 +58,19 @@ Proposed Vercel Firewall rules for Lockjaw to apply **before public traffic**, n
 
 Include the deployed email-action `Next-Action` identifier on any alternate path Next forwards to that action; refresh the identifier matcher on deployments. Protect progressive form POSTs at `/login` even without that header. These are edge IP rules, not per-address quotas. Run the authorized 80-request fixture probe before enabling the public rules, or use an explicitly approved temporary proof-client exception. No application bypass is introduced. Distributed abuse, scale-out and slow provider tasks still require edge/platform monitoring; the 50-slot gate alone is not that protection.
 
+## GitHub callbacks
+
+GitHub sign-in is still off in this mode: Auth.js registers only Postmark, and `/api/auth/callback/github` ends at `/login?error=Configuration` as before. The route already treats that callback on its own terms, so turning the provider on later cannot change email sign-in:
+
+- **Separate slots.** Each instance holds at most 20 GitHub callbacks, counted apart from the 50 email slots. A slow GitHub cannot refuse an email sign-in. A callback beyond the limit goes to `/login?error=OAuthCallbackError` with no Auth.js work.
+- **Time limits.** One GitHub request may take 5 seconds, body included, and the whole callback 10 seconds. The overall limit redirects to the same `/login` error. Either limit logs exactly `[auth] GitHub sign-in timed out`.
+- **Nothing outlives the callback.** However it ends (answered, timed out, failed, or the browser left), the GitHub request in flight is aborted, no later one is sent, and the request's database authority is withdrawn. A statement the database has already received can still finish. At worst that leaves a session row nobody holds a cookie for, until it expires.
+- **GitHub only.** Requests go to `github.com` and `api.github.com`, and redirects are refused.
+- **Response floor.** The 700 ms bucket still applies. Three GitHub requests often outlast one bucket, so a callback never logs the floor alarm.
+- **No current session.** The callback never sees the browser's session cookie. Otherwise Auth.js would attach the GitHub account to whoever is signed in. The path is matched the way Auth.js matches it, including doubled slashes after `/api/auth`. A new session replaces the old cookie and expires any split `.0`, `.1` parts of it; the old row stays until it expires. A sign-in that fails leaves the current session alone.
+
+The login-only GitHub provider (`createGithubProvider({ loginOnly: true })`) checks `state` as well as PKCE, and treats a failed email request as a failed sign-in, not as "no verified email". Beta and standard sign-in keep their own checks, requests and slots. `test/auth/github-callback.test.ts` proves this with the real route and Auth.js against a fake GitHub.
+
 ## Local proof
 
 `pnpm auth:wiring:contract` runs the actual assembled application route/provider/callback and own-form flow with synthetic identities. Only Next platform context, SQL transport and outgoing HTTP are replaced. It covers existing/unknown/suppressed identities, previously issued links, deletion races, replay, missing configuration, private SQL/provider errors, GitHub absence, standard off-mode and unchanged beta behavior. No live identities or mail services are used.
