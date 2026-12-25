@@ -362,10 +362,12 @@ void test("a member is found by their Rails account number, never by an address"
   onRails(1, 101);
   await member(2, { fields: { legacyRailsUserId: "rails-9" } });
   onRails(2, 102);
+  // Their own Rails account, so the tool does read member 2.
+  onRails(9, 109, { email: mail(2) });
   const planned = await plan();
-  assert.deepEqual(planned.counts, { "skip.notHere": 2 });
-  assert.deepEqual((await planned.apply()).result, tally(0, 0));
-  assert.deepEqual(await links(), {});
+  assert.deepEqual(planned.counts, { "skip.notHere": 2, "add.missing": 1 });
+  assert.deepEqual((await planned.apply()).result, tally(0, 1));
+  assert.deepEqual(await links(), { 109: "2" });
 });
 
 void test("a GitHub account that Rails moved to another account goes with it", async () => {
