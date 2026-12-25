@@ -70,13 +70,15 @@ export const ourFileRouter = {
 					key: opts.file.key,
 				})
 
+				// The handler uses fileName as the new row's id: mint it here, never
+				// from the client's file name. The name stays as the title.
+				const videoResourceId = newUploadedVideoId(opts.file.name)
+
 				await inngest.send({
 					name: VIDEO_UPLOADED_EVENT,
 					data: {
 						originalMediaUrl: opts.file.url,
-						// The handler uses fileName as the new row's id: mint it here,
-						// never from the client's file name. The name stays as the title.
-						fileName: newUploadedVideoId(opts.file.name),
+						fileName: videoResourceId,
 						title: opts.file.name || 'untitled',
 						parentResourceId: opts.metadata.parentResourceId,
 						fileKey: opts.file.key,
@@ -87,10 +89,15 @@ export const ourFileRouter = {
 				})
 
 				console.log('Successfully sent event to Inngest')
+
+				// UploadThing hands this to the page, which waits for that row.
+				return { videoResourceId }
 			} catch (error) {
 				console.error('Error in onUploadComplete:', error)
 				// Don't throw here to prevent the client from receiving an error
-				// after the upload is already complete
+				// after the upload is already complete. No id tells the page that
+				// nothing will come of this upload.
+				return { videoResourceId: null }
 			}
 		}),
 } satisfies FileRouter
