@@ -13,6 +13,11 @@ export const PAYMENT_STATES = [
   "pay_fulfilled",
   "pay_expired",
 ] as const;
+/** The buyer paid, and Support or a retry still has to finish it. */
+export const HELD_PAYMENT_STATES = ["parked", "paid_pending", "pay_parked"] as const;
+export function isHeldPayment(state: string) {
+  return HELD_PAYMENT_STATES.some((value) => value === state);
+}
 export function isPaymentState(state: string) {
   return PAYMENT_STATES.some((value) => value === state);
 }
