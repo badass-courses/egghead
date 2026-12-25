@@ -376,7 +376,7 @@ describe('Builder profiles', () => {
 	it('preserves unrelated profile and user fields on self and admin changes', async () => {
 		const stored = {
 			...author,
-			fields: { preserved: true },
+			fields: { preserved: true, private: 'stored' },
 			profiles: [{ fields: { preserved: true } }],
 		}
 		h.user.mockResolvedValue(stored)
@@ -406,14 +406,25 @@ describe('Builder profiles', () => {
 			bio: 'Edited',
 		})
 		const admin = await caller('admin', 'admin')
-		await admin.updateProfile({ ...profile, name: 'Admin Edit' })
+		// The answer repeats the edit and nothing else from the stored row.
+		const { userId: _, ...edited } = { ...profile, name: 'Admin Edit' }
+		expect(await admin.updateProfile({ ...profile, name: 'Admin Edit' })).toEqual(edited)
 		await admin.updateInstructorAccount(slack)
 		expect(await getInstructorByline('author')).toBe('Admin Edit')
 		expect(stored.fields).toEqual({
 			preserved: true,
+			private: 'stored',
 			slackId: 'member',
 			slackChannelId: 'channel',
 		})
+	})
+
+	it('has no call that looks up a member', () => {
+		expect(Object.keys(usersRouter._def.procedures).sort()).toEqual([
+			'githubConnected',
+			'updateInstructorAccount',
+			'updateProfile',
+		])
 	})
 
 	it('refuses cross-user edits and non-admin Slack changes before writes', async () => {

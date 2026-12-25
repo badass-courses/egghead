@@ -1,6 +1,6 @@
 import { notFound, redirect } from 'next/navigation'
 import { courseBuilderAdapter } from '@/db'
-import { getCachedEventOrEventSeries } from '@/lib/events-query'
+import { getEventOrEventSeries } from '@/lib/events-query'
 import { getServerAuthSession } from '@/server/auth'
 
 import { EditEventForm } from './_components/edit-event-form'
@@ -19,7 +19,8 @@ export default async function EditEventPage({ params }: EditEventPageProps) {
 		redirect('/')
 	}
 
-	const event = await getCachedEventOrEventSeries(resolvedParams.slug)
+	// Not the cached copy, which can be an hour behind an upload.
+	const event = await getEventOrEventSeries(resolvedParams.slug)
 
 	if (!event) {
 		notFound()

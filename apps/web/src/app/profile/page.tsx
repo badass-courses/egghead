@@ -10,8 +10,13 @@ import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 
 import { normalizeRequestCountry } from "../../access/evaluate";
-import { isEmailAuthConfigured, isGithubConnectAvailable } from "../../coursebuilder/auth-config";
+import {
+  isEmailAuthConfigured,
+  isGithubAuthConfigured,
+  isGithubConnectAvailable,
+} from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
 import { getPrivateAccountProfile } from "../../profile/data";
 import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
@@ -28,6 +33,7 @@ import {
   completionFilterFromSearchParam,
 } from "./completion-filter-controls";
 import { GithubAccountControl } from "./github-account-control";
+import { MemberGithubControl } from "./member-github-control";
 import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
@@ -603,11 +609,19 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 <h2 className="text-2xl font-black tracking-tight" id="accounts-heading">
                   Connected accounts
                 </h2>
-                <GithubAccountControl
-                  connected={profile.githubConnection.connected}
-                  connectionAvailable={isGithubConnectAvailable()}
-                  disconnectAllowed={profile.githubConnection.disconnectAllowed}
-                />
+                {isLoginOnlyCanary() ? (
+                  <MemberGithubControl
+                    emailSignInAvailable={profile.emailSignInAvailable}
+                    githubSignInOn={isGithubAuthConfigured()}
+                    state={profile.memberGithub}
+                  />
+                ) : (
+                  <GithubAccountControl
+                    connected={profile.githubConnection.connected}
+                    connectionAvailable={isGithubConnectAvailable()}
+                    disconnectAllowed={profile.githubConnection.disconnectAllowed}
+                  />
+                )}
                 <p className="mt-3 text-xs text-muted-foreground">
                   Connection details are private and never appear on your public profile.
                 </p>
