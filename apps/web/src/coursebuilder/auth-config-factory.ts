@@ -1,8 +1,13 @@
 import type { Adapter } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import { signInEmailRefusal } from "@egghead/core/email-identity";
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 
-import { GITHUB_EMAIL_UNVERIFIED_ERROR } from "./github-provider";
+import {
+  GITHUB_EMAIL_UNVERIFIED_ERROR,
+  GITHUB_NO_MEMBER_ERROR,
+  githubMemberError,
+} from "./github-provider";
 import { reportSignInEmailRefused } from "./sign-in-email-refusal";
 
 type CreateAuthConfigOptions = {
@@ -62,6 +67,17 @@ export function createAuthConfig({
           return request
             ? `/api/auth/verify-request?${new URLSearchParams({ provider: account.provider, type: "email" })}`
             : false;
+        }
+        // Existing-member mode already decided who this GitHub account is.
+        // `user` is a separate read of the link, so it must be that member too.
+        const memberError = account?.provider === "github" ? githubMemberError(profile) : undefined;
+        if (memberError !== undefined) {
+          if (memberError) return `/login?error=${memberError}`;
+          const same =
+            user.email &&
+            profile?.email &&
+            normalizeSuppressionEmail(user.email) === normalizeSuppressionEmail(profile.email);
+          return same ? true : `/login?error=${GITHUB_NO_MEMBER_ERROR}`;
         }
         if (
           authorizeSignIn &&

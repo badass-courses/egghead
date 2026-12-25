@@ -47,6 +47,21 @@ export function withoutCurrentSession(request: NextRequest) {
   return new NextRequest(request.url, { method: request.method, headers, signal: request.signal });
 }
 
+/**
+ * Auth.js answers most failures with `Configuration`, a code email links share.
+ * On a GitHub callback it means the sign-in did not finish.
+ */
+export function withUnfinishedGithubError(request: Request, response: Response) {
+  const header = response.headers.get("location");
+  const location = header ? new URL(header, request.url) : null;
+  if (location?.pathname !== "/login" || location.searchParams.get("error") !== "Configuration")
+    return response;
+  location.searchParams.set("error", GITHUB_SIGN_IN_UNFINISHED_ERROR);
+  const headers = new Headers(response.headers);
+  headers.set("location", location.href);
+  return new Response(null, { status: response.status, headers });
+}
+
 /** Refuse at the deadline and abort the GitHub request still in flight. */
 export async function withGithubCallbackDeadline<T>(operation: () => Promise<T>) {
   const deadline = new AbortController();

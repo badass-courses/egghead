@@ -1,0 +1,619 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { inspect } from "node:util";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { ERASURE_SENTINEL_EMAIL, ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  AUTH_QUERY_FINGERPRINTS,
+  authQueryFingerprint,
+} from "../../src/db/auth-query-fingerprints";
+
+// The assembled app: real route, Auth.js, providers, storage guards and SQL
+// guard. Only Next's platform context, the SQL transport and GitHub are fake.
+type Row = Record<string, unknown>;
+const db = vi.hoisted(() => ({
+  users: new Map<string, Record<string, unknown>>(),
+  accounts: new Array<Record<string, unknown>>(),
+  sessions: new Map<string, Record<string, unknown>>(),
+  suppressed: new Set<string>(),
+  sql: new Array<string>(),
+  fails: false,
+  run: (_sql: string, _values: readonly unknown[]): Record<string, unknown>[] | number => {
+    throw new Error("Unset database");
+  },
+}));
+vi.mock("mysql2/promise", () => ({
+  default: {
+    createPool: () => {
+      const query = async (
+        input: string | { sql: string; rowsAsArray?: boolean },
+        values: readonly unknown[] = [],
+      ) => {
+        const sql = typeof input === "string" ? input : input.sql;
+        db.sql.push(sql);
+        if (db.fails) throw new Error("synthetic database failure private@example.test");
+        const result = db.run(sql, values);
+        if (typeof result === "number") return [{ affectedRows: result }, []];
+        if (typeof input === "string" || !input.rowsAsArray) return [result, []];
+        const columns = sql.slice(7, sql.indexOf(" from ")).split(", ");
+        return [result.map((row) => columns.map((column) => row[column] ?? null)), []];
+      };
+      return {
+        query,
+        execute: query,
+        end: async () => {},
+        pool: { on: () => {} },
+        getConnection: async () => Promise.reject(new Error("No transaction belongs here")),
+      };
+    },
+  },
+}));
+vi.mock("next/server", async (importOriginal) => {
+  const { AsyncLocalStorage: Native } = await import("node:async_hooks");
+  vi.stubGlobal("AsyncLocalStorage", Native);
+  return { ...(await importOriginal<Record<string, unknown>>()), after: () => {} };
+});
+vi.mock("node:timers/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:timers/promises")>()),
+  // The response floor; its timing has its own tests.
+  setTimeout: async () => {},
+}));
+const headers = new Headers({ host: "github-sign-in.example.test", "x-forwarded-proto": "https" });
+vi.mock("next/headers", () => ({
+  headers: async () => headers,
+  cookies: async () => ({ getAll: () => [], set: () => {} }),
+}));
+
+const BASE = "https://github-sign-in.example.test";
+const KEY = "synthetic-github-sign-in-suppression";
+const MEMBER = "member@example.test";
+const OTHER = "other-member@example.test";
+const UNKNOWN = "nobody@example.test";
+const CODE = "synthetic-private-code";
+const ACCESS_TOKEN = "synthetic-private-access-token";
+const GITHUB_ID = 42_000_002;
+const NO_MEMBER = `${BASE}/login?error=GithubNoMember`;
+const UNVERIFIED = `${BASE}/login?error=GithubEmailUnverified`;
+const UNFINISHED = `${BASE}/login?error=OAuthCallbackError`;
+
+const Q = AUTH_QUERY_FINGERPRINTS;
+/** The column comparison is accent- and case-insensitive, like the database's. */
+const collates = (left: unknown, right: unknown) =>
+  String(left).localeCompare(String(right), "en", { sensitivity: "base" }) === 0;
+/** One row under both bare and table-qualified column names. */
+const columns = (table: string, row: Row = {}) =>
+  Object.fromEntries(
+    Object.entries(row).flatMap(([name, value]) => [
+      [`\`${name}\``, value],
+      [name, value],
+      [`\`${table}\`.\`${name}\``, value],
+    ]),
+  );
+const userRow = (row: Row | undefined) => columns("egghead_User", row);
+
+db.run = (raw, values) => {
+  const sql = authQueryFingerprint(raw);
+  const [first, second, third] = values;
+  // Beta reads suppression through its own content query.
+  if (sql.startsWith("select ") && sql.includes("from `egghead_ErasureSuppression`"))
+    return db.suppressed.has(String(first))
+      ? [columns("egghead_ErasureSuppression", { hmac: first })]
+      : [];
+  if (sql === Q.userById)
+    return [...db.users.values()].filter((u) => u["id"] === first).map(userRow);
+  if (sql === Q.userByEmail)
+    return [...db.users.values()].filter((u) => collates(u["email"], first)).map(userRow);
+  if (sql === Q.userByAccount)
+    return db.accounts
+      .filter((a) => a["providerAccountId"] === first && a["provider"] === second)
+      .map((a) =>
+        Object.assign(columns("egghead_Account", a), userRow(db.users.get(String(a["userId"])))),
+      );
+  if (sql === Q.linkAccount) {
+    const [userId, type, provider, providerAccountId] = values;
+    db.accounts.push({ userId, type, provider, providerAccountId });
+    return 1;
+  }
+  if (sql === Q.createSession) {
+    db.sessions.set(String(first), { sessionToken: first, userId: second, expires: third });
+    return 1;
+  }
+  const session = db.sessions.get(String(first));
+  if (sql === Q.sessionByToken) return session ? [columns("egghead_Session", session)] : [];
+  if (sql === Q.sessionAndUser)
+    return session
+      ? [
+          {
+            ...userRow(db.users.get(String(session["userId"]))),
+            ...columns("egghead_Session", session),
+          },
+        ]
+      : [];
+  throw new Error("Unexpected statement");
+};
+
+/** What the fake GitHub answers. */
+type GithubEmail = { email: string; primary: boolean; verified: boolean };
+const github = { id: GITHUB_ID, emails: new Array<GithubEmail>(), down: "" };
+const verified = (...emails: string[]) =>
+  emails.map((email, index) => ({ email, primary: index === 0, verified: true }));
+const logs: unknown[][] = [];
+
+function seedUser(id: string, email: string) {
+  db.users.set(id, {
+    id,
+    name: "Synthetic",
+    role: "user",
+    email,
+    fields: "{}",
+    emailVerified: null,
+    image: null,
+    createdAt: "2026-12-01 00:00:00",
+  });
+}
+function seedLink(userId: string, id = GITHUB_ID) {
+  const providerAccountId = String(id);
+  db.accounts.push({ userId, type: "oauth", provider: "github", providerAccountId });
+}
+async function suppress(email: string) {
+  db.suppressed.add(await suppressionHmac(email, KEY));
+}
+
+beforeEach(() => {
+  vi.resetModules();
+  db.users.clear();
+  db.accounts.length = 0;
+  db.sessions.clear();
+  db.suppressed.clear();
+  db.sql.length = 0;
+  db.fails = false;
+  logs.length = 0;
+  Object.assign(github, { id: GITHUB_ID, emails: verified(MEMBER), down: "" });
+  seedUser("member", MEMBER);
+  seedUser("other", OTHER);
+  for (const [name, value] of Object.entries({
+    EGGHEAD_RUNTIME: "production",
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    DATABASE_URL: "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+    AUTH_DATABASE_URL: "mysql://auth:synthetic@aws.connect.psdb.cloud/egghead",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: KEY,
+    AUTH_SECRET: "synthetic-github-sign-in-secret",
+    AUTH_URL: BASE,
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "fixture@example.test",
+    SEND_EMAILS: "true",
+    GITHUB_CLIENT_ID: "synthetic-github",
+    GITHUB_CLIENT_SECRET: "synthetic-github-secret",
+    CREATE_USER_ON_LOGIN: "true",
+  }))
+    vi.stubEnv(name, value);
+  vi.stubEnv("EGGHEAD_AUTH_ENABLED", undefined);
+  vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const call = url.pathname.split("/").at(-1);
+    if (!["github.com", "api.github.com"].includes(url.hostname))
+      throw new Error("Unexpected network");
+    if (github.down === call) return Response.json({ message: "down" }, { status: 503 });
+    if (call === "access_token")
+      return Response.json({ access_token: ACCESS_TOKEN, token_type: "bearer", scope: "" });
+    if (call === "user")
+      return Response.json({
+        id: github.id,
+        login: "octo",
+        name: null,
+        email: null,
+        avatar_url: "",
+      });
+    return Response.json(github.emails);
+  });
+  for (const method of ["error", "warn", "info", "log", "debug"] as const)
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      logs.push(args);
+    });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+type Jar = Map<string, string>;
+async function request(jar: Jar, path: string, body?: URLSearchParams) {
+  const { NextRequest } = await import("next/server");
+  const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
+  const input = new NextRequest(`${BASE}/api/auth/${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    ...(body ? { body } : {}),
+  });
+  const response = body ? await POST(input) : await GET(input);
+  for (const header of response.headers.getSetCookie()) {
+    const pair = header.split(";")[0] ?? "";
+    const index = pair.indexOf("=");
+    const value = pair.slice(index + 1);
+    if (value) jar.set(pair.slice(0, index), value);
+    else jar.delete(pair.slice(0, index));
+  }
+  return response;
+}
+
+/** Sign in from the start, and report where the browser ends up. */
+async function signIn(jar: Jar = new Map(), answer: Record<string, string> = { code: CODE }) {
+  const csrf: unknown = await (await request(jar, "csrf")).json();
+  const csrfToken = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+  if (typeof csrfToken !== "string") throw new Error("Missing CSRF token");
+  const start = await request(
+    jar,
+    "signin/github",
+    new URLSearchParams({ csrfToken, callbackUrl: `${BASE}/profile` }),
+  );
+  const authorize = new URL(start.headers.get("location") ?? "");
+  const state = authorize.searchParams.get("state");
+  const before = db.sql.length;
+  const response = await request(
+    jar,
+    `callback/github?${new URLSearchParams({ ...answer, ...(state ? { state } : {}) })}`,
+  );
+  const sql = db.sql.slice(before);
+  return { authorize, response, sql, location: response.headers.get("location") };
+}
+async function sessionUser(jar: Jar) {
+  const session: unknown = await (await request(jar, "session")).json();
+  const user = session && typeof session === "object" ? Reflect.get(session, "user") : null;
+  return user ? Reflect.get(user, "id") : null;
+}
+
+/** Nothing but a session may ever be written, and logs stay value-free. */
+function expectNoOtherWrites(before: { users: number; accounts: number }) {
+  expect({ users: db.users.size, accounts: db.accounts.length }).toEqual(before);
+  const writes = db.sql.filter((sql) => !/^select /i.test(sql));
+  expect(new Set(writes)).toEqual(new Set(db.sessions.size > 0 ? [Q.createSession] : []));
+}
+const counts = () => ({ users: db.users.size, accounts: db.accounts.length });
+function expectPrivateLogs() {
+  const output = inspect(logs, { depth: 8 });
+  for (const value of ["example.test", CODE, ACCESS_TOKEN, String(GITHUB_ID)])
+    expect(output).not.toContain(value);
+}
+async function expectSignedIn(id: string) {
+  const before = counts();
+  const jar: Jar = new Map();
+  const { location } = await signIn(jar);
+  expect(location).toBe(`${BASE}/profile`);
+  expect(await sessionUser(jar)).toBe(id);
+  expectNoOtherWrites(before);
+  expectPrivateLogs();
+}
+async function expectRefused(expected: string) {
+  const before = counts();
+  const jar: Jar = new Map();
+  const { response, location } = await signIn(jar);
+  expect(location).toBe(expected);
+  expect(await sessionUser(jar)).toBeNull();
+  expect(db.sessions.size).toBe(0);
+  expectNoOtherWrites(before);
+  expectPrivateLogs();
+  return response;
+}
+
+describe("existing members sign in", () => {
+  it("offers GitHub next to email links", async () => {
+    expect(Object.keys(await (await request(new Map(), "providers")).json())).toEqual([
+      "github",
+      "postmark",
+    ]);
+  });
+  it("on the production apex, which needs no pilot flag", async () => {
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+    await expectSignedIn("member");
+    db.sessions.clear();
+    db.sql.length = 0;
+    github.emails = verified(UNKNOWN);
+    await expectRefused(NO_MEMBER);
+  });
+  it("by a linked GitHub id, whatever its addresses", async () => {
+    seedLink("member");
+    github.emails = verified(UNKNOWN);
+    await expectSignedIn("member");
+  });
+  it("by a linked GitHub id with no verified address", async () => {
+    seedLink("member");
+    github.emails = [{ email: MEMBER, primary: true, verified: false }];
+    await expectSignedIn("member");
+  });
+  it("by a verified primary address, and writes no link", async () => {
+    await expectSignedIn("member");
+  });
+  it("by any other verified address, in any case", async () => {
+    github.emails = verified(UNKNOWN, "work@example.test", MEMBER.toUpperCase());
+    await expectSignedIn("member");
+  });
+  it("when their stored address has capitals", async () => {
+    seedUser("member", "Member@Example.test");
+    await expectSignedIn("member");
+  });
+  it("again and again, still without a link", async () => {
+    await signIn();
+    await expectSignedIn("member");
+  });
+  it("from two GitHub accounts that verified the same address", async () => {
+    await expectSignedIn("member");
+    github.id += 1;
+    await expectSignedIn("member");
+  });
+  it("as the linked member when the address belongs to another", async () => {
+    seedLink("member");
+    github.emails = verified(OTHER);
+    await expectSignedIn("member");
+  });
+  it("and replace whoever was signed in", async () => {
+    const jar: Jar = new Map();
+    github.emails = verified(OTHER);
+    await signIn(jar);
+    expect(await sessionUser(jar)).toBe("other");
+    github.emails = verified(MEMBER);
+    await signIn(jar);
+    expect(await sessionUser(jar)).toBe("member");
+  });
+  it("until their own address is suppressed", async () => {
+    const jar: Jar = new Map();
+    await signIn(jar);
+    expect(await sessionUser(jar)).toBe("member");
+    await suppress(MEMBER);
+    expect(await sessionUser(jar)).toBeNull();
+  });
+});
+
+/** Everything a browser can see, without the random values and times in cookies. */
+async function shape(response: Response) {
+  const visible = [...response.headers].map(([name, value]) => [
+    name,
+    name === "set-cookie" ? value.replace(/=[^;]*/, "=").replace(/expires=[^;]*/i, "") : value,
+  ]);
+  return { status: response.status, headers: visible, body: await response.text() };
+}
+
+describe("everyone else is refused", () => {
+  // Same response for each, so it never says which one a person is.
+  const nobody: Record<string, () => Promise<void> | void> = {
+    unknown: () => {
+      github.emails = verified(UNKNOWN);
+    },
+    "erased, address suppressed": async () => {
+      db.users.delete("member");
+      await suppress(MEMBER);
+    },
+    "suppressed member": () => suppress(MEMBER),
+    "suppressed second address": async () => {
+      github.emails = verified(MEMBER, UNKNOWN);
+      await suppress(UNKNOWN);
+    },
+    "linked, own address suppressed": async () => {
+      seedLink("member");
+      github.emails = verified(UNKNOWN);
+      await suppress(MEMBER);
+    },
+    "linked, GitHub address suppressed": async () => {
+      seedLink("member");
+      github.emails = verified(UNKNOWN);
+      await suppress(UNKNOWN);
+    },
+    "linked and refused, address of a healthy member": async () => {
+      seedLink("member");
+      github.emails = verified(OTHER);
+      await suppress(MEMBER);
+    },
+    "two members": () => {
+      github.emails = verified(MEMBER, OTHER);
+    },
+    "erasure sentinel by address": () => {
+      seedUser(ERASURE_SENTINEL_USER_ID, ERASURE_SENTINEL_EMAIL);
+      github.emails = verified(ERASURE_SENTINEL_EMAIL);
+    },
+    "erasure sentinel by link": () => {
+      seedUser(ERASURE_SENTINEL_USER_ID, ERASURE_SENTINEL_EMAIL);
+      seedLink(ERASURE_SENTINEL_USER_ID);
+    },
+    "matching address unverified, another verified": () => {
+      github.emails = [
+        { email: MEMBER, primary: true, verified: false },
+        { email: UNKNOWN, primary: false, verified: true },
+      ];
+    },
+    "look-alike address": () => {
+      github.emails = verified("mémber@example.test");
+    },
+  };
+  it.each(Object.keys(nobody))("%s, with the one shared answer", async (kind) => {
+    github.emails = verified(UNKNOWN);
+    const expected = await shape(await expectRefused(NO_MEMBER));
+    github.emails = verified(MEMBER);
+    await nobody[kind]?.();
+    expect(await shape(await expectRefused(NO_MEMBER))).toEqual(expected);
+  });
+  it.each(["matching", "linked and suppressed", "none"])(
+    "no verified address (%s)",
+    async (kind) => {
+      github.emails = kind === "none" ? [] : [{ email: MEMBER, primary: true, verified: false }];
+      if (kind === "linked and suppressed") {
+        seedLink("member");
+        await suppress(MEMBER);
+      }
+      await expectRefused(UNVERIFIED);
+    },
+  );
+  it("a GitHub response cannot claim to be a member", async () => {
+    github.emails = verified(UNKNOWN);
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await real(input, init);
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.endsWith("/user")) return response;
+      const profile: unknown = await response.json();
+      return Response.json({
+        ...(profile && typeof profile === "object" ? profile : {}),
+        email: MEMBER,
+        "github-member-error": null,
+      });
+    });
+    await expectRefused(NO_MEMBER);
+  });
+});
+
+describe("a sign-in that cannot finish", () => {
+  it("cancelled at GitHub", async () => {
+    const { location, sql } = await signIn(new Map(), { error: "access_denied" });
+    expect(location).toBe(UNFINISHED);
+    expect(sql).toEqual([]);
+    expectPrivateLogs();
+  });
+  it.each(["access_token", "user", "emails"])("GitHub's %s endpoint is down", async (call) => {
+    seedLink("member");
+    github.down = call;
+    await expectRefused(UNFINISHED);
+  });
+  it("a wrong state", async () => {
+    const { location } = await signIn(new Map(), { code: CODE });
+    expect(location).toBe(`${BASE}/profile`);
+    const forged = await request(new Map(), `callback/github?code=${CODE}&state=forged`);
+    expect(forged.headers.get("location")).toBe(UNFINISHED);
+  });
+  it("a database failure", async () => {
+    const jar: Jar = new Map();
+    db.fails = true;
+    const { location } = await signIn(jar);
+    expect(location).toBe(UNFINISHED);
+    db.fails = false;
+    expect(await sessionUser(jar)).toBeNull();
+    expectPrivateLogs();
+  });
+  it.each(["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "AUTH_DATABASE_URL", "POSTMARK_API_KEY"])(
+    "%s missing: the constrained configuration is still required",
+    async (name) => {
+      vi.stubEnv(name, undefined);
+      seedLink("member");
+      const { location } = await signIn();
+      expect(location).toBe(UNFINISHED);
+      expect(db.sql).toEqual([]);
+      expect(db.sessions.size).toBe(0);
+    },
+  );
+});
+
+describe("with either GitHub setting missing", () => {
+  it.each(["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"])("%s: email links only", async (name) => {
+    vi.stubEnv(name, undefined);
+    expect(Object.keys(await (await request(new Map(), "providers")).json())).toEqual(["postmark"]);
+    const { isGithubAuthConfigured, isGithubConnectAvailable } =
+      await import("../../src/coursebuilder/auth-config");
+    expect([isGithubAuthConfigured(), isGithubConnectAvailable()]).toEqual([false, false]);
+    const callback = await request(new Map(), `callback/github?code=${CODE}`);
+    expect(callback.headers.get("location")).toBe(`${BASE}/login?error=Configuration`);
+    expect(db.sql).toEqual([]);
+  });
+});
+
+describe("pages", () => {
+  it("the login button starts a sign-in, and connecting from the profile stays off", async () => {
+    const { isGithubAuthConfigured, isGithubConnectAvailable } =
+      await import("../../src/coursebuilder/auth-config");
+    expect([isGithubAuthConfigured(), isGithubConnectAvailable()]).toEqual([true, false]);
+    const { signIn: start } = await import("../../src/server/auth");
+    const url: unknown = await start("github", { redirectTo: "/profile", redirect: false });
+    const authorize = new URL(String(url));
+    expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
+    expect(authorize.searchParams.get("state")).toBeTruthy();
+    expect(db.sql).toEqual([]);
+  });
+  it("says what happened in the approved words", async () => {
+    const React = await import("react");
+    vi.stubGlobal("React", React);
+    const { LoginErrorAlert } = await import("../../src/app/login/login-error");
+    const render = (location: string) =>
+      renderToStaticMarkup(
+        React.createElement(LoginErrorAlert, {
+          error: new URL(location).searchParams.get("error") ?? undefined,
+        }),
+      );
+    const text = (location: string) =>
+      render(location)
+        .replace(/<[^>]*>/g, "")
+        .replaceAll("&#x27;", "'");
+    expect(text(NO_MEMBER)).toBe(
+      "We couldn't find an egghead account for that GitHub account. Try an email link with the address you signed up with, or write to support@egghead.io.",
+    );
+    expect(render(NO_MEMBER)).toContain('href="mailto:support@egghead.io"');
+    expect(text(UNFINISHED)).toBe("GitHub sign-in didn't finish. Try again, or use an email link.");
+    expect(text(UNVERIFIED)).toContain("no verified email address");
+    expect(render(`${BASE}/login?error=Configuration`)).toBe("");
+  });
+});
+
+describe("beta keeps its own GitHub sign-in", () => {
+  beforeEach(() => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+  });
+  it("links a matched member and asks GitHub for no state", async () => {
+    const jar: Jar = new Map();
+    const { authorize, location } = await signIn(jar);
+    expect([...authorize.searchParams.keys()].toSorted()).toEqual([
+      "client_id",
+      "code_challenge",
+      "code_challenge_method",
+      "redirect_uri",
+      "response_type",
+      "scope",
+    ]);
+    expect(location).toBe(`${BASE}/profile`);
+    expect(await sessionUser(jar)).toBe("member");
+    expect(db.accounts).toEqual([
+      {
+        userId: "member",
+        type: "oauth",
+        provider: "github",
+        providerAccountId: String(GITHUB_ID),
+      },
+    ]);
+  });
+  it("signs in a linked member whose GitHub address is another member's", async () => {
+    seedLink("member");
+    github.emails = verified(OTHER);
+    const jar: Jar = new Map();
+    expect((await signIn(jar)).location).toBe(`${BASE}/profile`);
+    expect(await sessionUser(jar)).toBe("member");
+    expect(db.accounts).toHaveLength(1);
+  });
+  it.each([
+    ["unknown", verified(UNKNOWN), "AccessDenied"],
+    ["second address only", verified(UNKNOWN, MEMBER), "AccessDenied"],
+    ["unverified", [{ email: MEMBER, primary: true, verified: false }], "AccessDenied"],
+  ])("refuses %s as before", async (_kind, emails, error) => {
+    github.emails = emails;
+    const jar: Jar = new Map();
+    expect((await signIn(jar)).location).toBe(`${BASE}/login?error=${error}`);
+    expect(await sessionUser(jar)).toBeNull();
+    expect(db.accounts).toEqual([]);
+  });
+  it("counts a failed email request as no verified address", async () => {
+    github.down = "emails";
+    expect((await signIn()).location).toBe(`${BASE}/login?error=AccessDenied`);
+  });
+  it("answers a GitHub outage with its own code", async () => {
+    github.down = "user";
+    expect((await signIn()).location).toBe(`${BASE}/login?error=Configuration`);
+  });
+  it("still offers the connection from the profile", async () => {
+    const config: object = await import("../../src/coursebuilder/auth-config");
+    const available: unknown = Reflect.get(config, "isGithubConnectAvailable");
+    expect(typeof available === "function" ? available() : null).toBe(true);
+  });
+});

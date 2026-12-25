@@ -1,4 +1,6 @@
 import { deferLoginOnlyToken } from "../coursebuilder/login-only-deferred-work";
+import { isSafeSignInEmail } from "@egghead/core/email-identity";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isLoginOnlySuppressed, createLoginOnlySuppressionCheck } from "./login-only-suppression";
 import { getAuthMysqlPool } from "../db/auth-database";
@@ -56,6 +58,46 @@ async function eligibleUser(email: string, reader: EligibilityReader, boundUserI
   return user;
 }
 
+const sameEmail = (left: string, right: string) =>
+  normalizeSuppressionEmail(left) === normalizeSuppressionEmail(right);
+
+async function linkedGithubUser(providerAccountId: string) {
+  const adapter = loginOnlyAdapter();
+  if (!adapter.getUserByAccount) throw new Error("Auth account lookup is unavailable");
+  return adapter.getUserByAccount({ provider: "github", providerAccountId });
+}
+
+/** The stored address of the one existing member a GitHub account may sign in
+ * as. A linked GitHub id decides alone; only without a link do the verified
+ * addresses count, and then exactly one member must hold them. Any suppressed
+ * address refuses, linked or not. Every refusal is the same null; a failed read
+ * throws. Reads run one at a time, so a long address list never fills the pool
+ * that email sign-in shares.
+ */
+async function findGithubMember(github: { id: string; emails: readonly string[] }) {
+  requireConstrainedAuth();
+  const linked = await linkedGithubUser(github.id);
+  const found = await github.emails.reduce(
+    async (previous, email) => {
+      const { suppressed, members } = await previous;
+      const refused = await isLoginOnlySuppressed(email);
+      // The database matches look-alikes, so an unsafe address is never looked up.
+      const user = isSafeSignInEmail(email)
+        ? await getAuthUserForLoginOnlyEligibility(normalizeSuppressionEmail(email))
+        : null;
+      if (user && sameEmail(user.email, email)) members.set(user.id, user.email);
+      return { suppressed: suppressed || refused, members };
+    },
+    Promise.resolve({ suppressed: false, members: new Map<string, string>() }),
+  );
+  const candidates = linked ? [[linked.id, linked.email] as const] : [...found.members];
+  const [member] = candidates;
+  if (!member || candidates.length > 1) return null;
+  const [id, email] = member;
+  const refused = await isLoginOnlySuppressed(email);
+  return found.suppressed || refused || isErasureSentinelUser({ id, email }) ? null : email;
+}
+
 /** Built inside the deferred task, never selected through a context cache.
  * All suppression/identity/token operations close over this explicit client.
  */
@@ -78,7 +120,7 @@ export function createDeferredLoginOnlyStorage() {
 export type DeferredLoginOnlyStorage = ReturnType<typeof createDeferredLoginOnlyStorage>;
 
 /** Existing users only: Auth.js may set emailVerified on first sign-in and
- * write session/token rows. No user creation, linking or other user mutation.
+ * write session/token rows. No user creation, link row or other user mutation.
  */
 export function getLoginOnlyAuthStorage() {
   const adapter = createBetaAuthAdapter(loginOnlyAdapter, {
@@ -91,6 +133,16 @@ export function getLoginOnlyAuthStorage() {
     // Auth.js performs this lookup before the request callback. A refusal is
     // null, not an exception revealing suppression through a different page.
     getUserByEmail: (email: string) => eligibleUser(email, requestReader),
+    findGithubMember,
+    // Auth.js reads the link itself, before and after its `signIn` callback.
+    // An erased or suppressed owner reads as no link, never as an exception.
+    async getUserByAccount(account: { provider: string; providerAccountId: string }) {
+      requireConstrainedAuth();
+      if (account.provider !== "github") return null;
+      const user = await linkedGithubUser(account.providerAccountId);
+      if (!user || isErasureSentinelUser(user)) return null;
+      return (await isLoginOnlySuppressed(user.email)) ? null : user;
+    },
     async createVerificationToken(
       token: Parameters<NonNullable<typeof adapter.createVerificationToken>>[0],
     ) {
@@ -112,8 +164,10 @@ export function getLoginOnlyAuthStorage() {
     async createUser() {
       throw new Error("Login-only registration is closed");
     },
+    // Auth.js links a GitHub account it matched by email. Nothing is written:
+    // the next sign-in matches the same verified address again.
     async linkAccount() {
-      throw new Error("Login-only account linking is closed");
+      requireConstrainedAuth();
     },
   };
 }

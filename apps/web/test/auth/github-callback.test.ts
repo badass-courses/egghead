@@ -14,7 +14,10 @@ import {
   GITHUB_SIGN_IN_TIMED_OUT,
   githubFetch,
 } from "../../src/coursebuilder/github-callback";
-import { createGithubProvider } from "../../src/coursebuilder/github-provider";
+import {
+  createGithubProvider,
+  type FindGithubMember,
+} from "../../src/coursebuilder/github-provider";
 import {
   admitGithubCallback,
   admitLoginOnlyRequest,
@@ -25,9 +28,10 @@ import {
 } from "../../src/coursebuilder/login-only-response-floor";
 import { createMemoryAuthStore } from "./auth-store";
 
-// The real route, Auth.js and login-only GitHub provider. The assembled app
-// does not register that provider yet, so `server/auth` is replaced by the same
-// Auth.js handler over an in-memory store. GitHub is a fake `fetch`.
+// The real route, Auth.js and existing-member GitHub provider, for the limits
+// and session handling. `server/auth` is replaced by the same Auth.js handler
+// over an in-memory store, and GitHub is a fake `fetch`. The assembled app's own
+// member rules are in `github-sign-in.test.ts`.
 const platform = vi.hoisted(() => ({
   handler: (_request: Request): Promise<Response> => Promise.reject(new Error("No handler")),
   afterTasks: new Array<() => Promise<void> | void>(),
@@ -83,16 +87,22 @@ function githubResponse(call: GithubCall) {
 function githubCall(url: string): GithubCall {
   if (url === "https://github.com/login/oauth/access_token") return "token";
   if (url === "https://api.github.com/user") return "user";
-  if (url === "https://api.github.com/user/emails") return "emails";
+  if (url === "https://api.github.com/user/emails?per_page=100") return "emails";
   throw new Error("Unexpected network");
 }
+
+const findMember: FindGithubMember = async ({ id, emails: [email] }) => {
+  const account = { provider: "github", providerAccountId: id };
+  const linked = await store.adapter.getUserByAccount?.(account);
+  return (linked ?? (email ? await store.adapter.getUserByEmail?.(email) : null))?.email ?? null;
+};
 
 const config: NextAuthConfig = withValueFreeAuthLogger(
   {
     ...createAuthConfig({
       adapter: store.adapter,
       providers: [
-        createGithubProvider({ clientId: "synthetic", clientSecret: "synthetic", loginOnly: true }),
+        createGithubProvider({ clientId: "synthetic", clientSecret: "synthetic", findMember }),
       ],
       secret: "synthetic-github-callback-secret",
     }),
@@ -343,7 +353,7 @@ it("beta and standard sign-in keep their checks and plain fetch", () => {
   const standard = createGithubProvider(options).options;
   expect(standard).not.toHaveProperty("checks");
   expect(standard?.[customFetch]).toBeUndefined();
-  const loginOnly = createGithubProvider({ ...options, loginOnly: true }).options;
+  const loginOnly = createGithubProvider({ ...options, findMember }).options;
   expect(loginOnly).toHaveProperty("checks", ["pkce", "state"]);
   expect(loginOnly?.[customFetch]).toBe(githubFetch);
 });
