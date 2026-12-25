@@ -227,10 +227,15 @@ legacy_account_match AS (
              AND s.stripe_subscription_id = NULLIF(BTRIM(ls.stripe_subscription_id), ''))
            AS account_subscription_id
   FROM subscriptions ls
-  -- accounts.stripe_customer_id is unique, so one legacy subscription matches one account.
+  -- "Exactly one running plan" is counted on the matched account, so that account
+  -- has to be the customer's only one. Rails keeps accounts.stripe_customer_id
+  -- unique today; if two accounts ever share a customer, neither matches.
   LEFT JOIN accounts a
     ON a.stripe_customer_id = ls.stripe_id
    AND ls.stripe_id ~ '^cus_[A-Za-z0-9]+$'
+   AND NOT EXISTS (SELECT 1 FROM accounts other
+                    WHERE other.stripe_customer_id = a.stripe_customer_id
+                      AND other.id <> a.id)
   WHERE ls.id IN (SELECT source_id FROM backing WHERE source = 'legacy_subscription')
 ),
 referenced_users AS (

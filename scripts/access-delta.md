@@ -205,7 +205,7 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 Rails can hold one plan twice: an old legacy subscription and an account subscription. The account grant ends with the paid period. The legacy grant has no end date, so on its own it would keep Pro open after the member cancels. A legacy grant is **covered**, and not given, when all of these hold:
 
 - the old record and an account in Rails have the same Stripe customer;
-- that customer has exactly one running account subscription (`trialing`, `active`, `past_due` or `unpaid`);
+- that customer has exactly one running account subscription (`trialing`, `active`, `past_due` or `unpaid`), counted over every account with that customer. Rails allows only one such account; if there were ever two, neither matches;
 - the person has a member seat on it, and it gives access right now;
 - if the old record stores a Stripe subscription id (almost none do), it is that subscription's;
 - if the legacy row is live, the account grant lasts more than a day past the export.
@@ -214,17 +214,17 @@ The row is then closed as an `entitlement_revoke` with the reason `covered_by_ac
 
 Anything else stays, and `backingGrants.legacyAccountReview` lists the ones beside an account plan, with a reason:
 
-| Reason                   | Meaning                                                                        |
-| ------------------------ | ------------------------------------------------------------------------------ |
-| `no_stripe_customer`     | Either side has no Stripe customer.                                            |
-| `different_customer`     | A seat on somebody else's plan, for example a team, beside their own old plan. |
-| `different_subscription` | The old record stores another Stripe subscription id.                          |
-| `several_running_plans`  | Two or more running account subscriptions on that customer.                    |
-| `account_plan_ended`     | The customer's account subscription is no longer running.                      |
-| `account_plan_not_paid`  | It is running, but gives no access now.                                        |
-| `no_seat`                | The person has no member seat on it.                                           |
-| `handed_over`            | CourseBuilder owns that team.                                                  |
-| `ends_within_a_day`      | The account grant ends too soon to rely on.                                    |
+| Reason                   | Meaning                                                                                                                 |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `no_stripe_customer`     | Either side has no Stripe customer.                                                                                     |
+| `different_customer`     | A seat on somebody else's plan, for example a team, beside their own old plan. Also a customer that two accounts share. |
+| `different_subscription` | The old record stores another Stripe subscription id.                                                                   |
+| `several_running_plans`  | Two or more running account subscriptions on that customer.                                                             |
+| `account_plan_ended`     | The customer's account subscription is no longer running.                                                               |
+| `account_plan_not_paid`  | It is running, but gives no access now.                                                                                 |
+| `no_seat`                | The person has no member seat on it.                                                                                    |
+| `handed_over`            | CourseBuilder owns that team.                                                                                           |
+| `ends_within_a_day`      | The account grant ends too soon to rely on.                                                                             |
 
 `ends_within_a_day` means a member renewing that afternoon can't lose access. A second run some days later is normal: it closes those rows once the plan has renewed.
 
