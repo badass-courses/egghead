@@ -130,13 +130,16 @@ export const ContentVideoResourceField = <T extends ContentResourceBase>({
 		() => nextVideo(uploadedVideoId.current, initialVideoResource?.id).id,
 	)
 
+	const { setValue } = form
 	React.useEffect(() => {
-		const next = nextVideo(uploadedVideoId.current, initialVideoResource?.id)
+		const uploaded = uploadedVideoId.current
+		const next = nextVideo(uploaded, initialVideoResource?.id)
 		uploadedVideoId.current = next.uploaded
 		setVideoResourceId(next.id)
-		// A refresh rebuilds the form from data that doesn't have the upload yet.
-		if (next.uploaded) form.setValue('fields.videoResourceId', next.uploaded)
-	}, [initialVideoResource?.id, uploadedVideoId, form])
+		// A refresh rebuilds the form from the saved field, which only a Save
+		// updates. That is so even once the upload is attached.
+		if (uploaded) setValue('fields.videoResourceId', uploaded)
+	}, [initialVideoResource?.id, uploadedVideoId, setValue])
 
 	const { videoResource, waitingFor, slow, failed, reprocess } =
 		useEditorVideo(videoResourceId)
