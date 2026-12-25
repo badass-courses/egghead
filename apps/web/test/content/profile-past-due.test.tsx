@@ -27,7 +27,7 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
 }));
 vi.mock("../../src/coursebuilder/auth-config", () => ({
   isEmailAuthConfigured: () => false,
-  isGithubAuthConfigured: () => false,
+  isGithubConnectAvailable: () => false,
 }));
 vi.mock("../../src/profile/data", () => ({ getPrivateAccountProfile: deps.profile }));
 vi.mock("../../src/subscriptions/billing", () => ({ getMembershipBillingSummary: deps.billing }));
