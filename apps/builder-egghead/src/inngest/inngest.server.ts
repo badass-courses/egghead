@@ -84,8 +84,8 @@ const middleware = createInngestMiddleware({
 	db: courseBuilderAdapter,
 	siteRootUrl: env.NEXT_PUBLIC_URL,
 	mediaUploadProvider: new UTApi(),
-	// Only the resource-chat job calls this. It streamed its answers over the
-	// live-update service, and no screen offers it any more.
+	// Only CourseBuilder's resource-chat job calls this, and the builder does
+	// not register it (see core-functions.ts).
 	openaiProvider: MockOpenAIProvider,
 	// The live-update service has shut down. CourseBuilder's jobs await each
 	// broadcast, and one that throws fails the job before it sends its next

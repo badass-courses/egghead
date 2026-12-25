@@ -1,5 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { RESOURCE_CHAT_REQUEST_EVENT } from "@coursebuilder/core/events/resource-chat";
+import { courseBuilderCoreFunctions } from "@coursebuilder/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -37,7 +39,9 @@ vi.mock("@coursebuilder/server/create-inngest-middleware", async (original) => {
 });
 
 await import("@/inngest/inngest.server");
-const { builderCoreFunctions } = await import("@/inngest/core-functions");
+const { builderCoreFunctions, LIVE_UPDATE_ONLY_FUNCTION_IDS } = await import(
+  "@/inngest/core-functions"
+);
 const { imageResourceCreated } = await import(
   "@/inngest/functions/cloudinary/image-resource-created"
 );
@@ -163,6 +167,24 @@ describe("jobs that announce their result", () => {
   ] as const)("%s still fails when its own work fails", async (name, work) => {
     work.mockRejectedValueOnce(new Error("database down"));
     await expect(run(name)).rejects.toThrow("database down");
+  });
+});
+
+describe("jobs whose only result was a live update", () => {
+  const listening = (fns: readonly { config: { id: string }; trigger: unknown }[]) =>
+    fns
+      .filter(({ trigger }) => JSON.stringify(trigger).includes(RESOURCE_CHAT_REQUEST_EVENT))
+      .map(({ config }) => config.id);
+
+  it("are not registered, so a finished transcript starts no AI job", () => {
+    const ids = builderCoreFunctions.map(({ config }) => config.id);
+    for (const id of LIVE_UPDATE_ONLY_FUNCTION_IDS) {
+      // A package bump that renames one must fail here, not run it again.
+      expect(courseBuilderCoreFunctions.map(({ config }) => config.id)).toContain(id);
+      expect(ids).not.toContain(id);
+    }
+    expect(listening(courseBuilderCoreFunctions)).toEqual(["resource-chat"]);
+    expect(listening(builderCoreFunctions)).toEqual([]);
   });
 });
 
