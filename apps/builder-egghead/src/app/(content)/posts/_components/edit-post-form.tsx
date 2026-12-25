@@ -7,7 +7,7 @@ import {
 	onPostSave,
 } from '@/app/(content)/posts/[slug]/edit/actions'
 import { ImageResourceUploader } from '@/components/image-uploader/image-resource-uploader'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
+import { noAssistant } from '@/components/resource-form/no-assistant'
 import { Post, PostSchema } from '@/lib/posts'
 import { postEditPath } from '@/lib/posts/edit-path'
 import { EditPostSchema } from '@/lib/posts/schemas'
@@ -101,11 +101,7 @@ export function EditPostForm({
 			getResourcePath={(slug) => `/${slug}`}
 			updateResource={updatePost}
 			form={form}
-			availableWorkflows={[]}
-			sendResourceChatMessage={sendResourceChatMessage}
-			// Required by the package, but only its AI assistant uses it, and that
-			// needs the live-update service, which has shut down.
-			hostUrl=""
+			{...noAssistant}
 			user={session?.data?.user}
 			onSave={onPostSave}
 			onPublish={onPostPublish}

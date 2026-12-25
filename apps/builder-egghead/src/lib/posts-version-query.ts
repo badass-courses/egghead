@@ -12,7 +12,7 @@ import { generateContentHash } from './posts'
  * True only for a primary-key collision on this exact version id. MySQL cuts
  * the value it reports to 64 characters.
  */
-function isDuplicateVersion(error: unknown, versionId: string) {
+export function isDuplicateVersion(error: unknown, versionId: string) {
 	if (!(error instanceof Error)) return false
 	const [, entry, key] =
 		/Duplicate entry '([^']*)' for key '([^']*)'/.exec(error.message) ?? []
