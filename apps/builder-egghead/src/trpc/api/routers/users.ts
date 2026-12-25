@@ -15,18 +15,6 @@ import { z } from 'zod'
 import { isEmpty } from '@coursebuilder/nodash'
 
 export const usersRouter = createTRPCRouter({
-	get: publicProcedure
-		.input(
-			z.object({
-				userId: z.string(),
-			}),
-		)
-		.query(async ({ ctx, input }) => {
-			return await db.query.users.findFirst({
-				where: (users, { eq }) => eq(users.id, input.userId),
-			})
-		}),
-
 	githubConnected: publicProcedure.query(async ({ ctx, input }) => {
 		const token = await getServerAuthSession()
 		if (!token.session?.user) return false
@@ -102,7 +90,6 @@ export const usersRouter = createTRPCRouter({
 			}
 
 			return {
-				...(fullUser && fullUser.fields),
 				name: input.name,
 				twitter: input.twitter,
 				website: input.website,

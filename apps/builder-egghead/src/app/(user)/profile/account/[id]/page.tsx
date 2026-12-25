@@ -4,6 +4,7 @@ import { db } from '@/db'
 import { getServerAuthSession } from '@/server/auth'
 
 import EditAccountForm from '../../_components/edit-account-form'
+import { accountFormUser } from '../../_components/form-user'
 
 type Props = {
 	params: Promise<{ id: string }>
@@ -17,18 +18,16 @@ export default async function ProfilePage(props: Props) {
 		redirect('/')
 	}
 
-	const fullUser = await db.query.users.findFirst({
+	const account = await db.query.users.findFirst({
+		columns: { id: true, name: true, email: true, fields: true },
 		where: (users, { eq }) => eq(users.id, params.id),
-		with: {
-			profiles: true,
-		},
 	})
-	if (!fullUser) notFound()
+	if (!account) notFound()
 
 	return (
 		<Layout>
 			<main className="max-w-(--breakpoint-sm) mx-auto w-full">
-				<EditAccountForm user={fullUser} />
+				<EditAccountForm user={accountFormUser(account)} />
 			</main>
 		</Layout>
 	)

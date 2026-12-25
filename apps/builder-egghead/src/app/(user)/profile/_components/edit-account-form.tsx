@@ -20,6 +20,8 @@ import {
 	useToast,
 } from '@coursebuilder/ui'
 
+import type { AccountFormUser } from './form-user'
+
 const formSchema = z.object({
 	name: z.string(),
 	email: z.string().email(),
@@ -29,7 +31,7 @@ const formSchema = z.object({
 })
 
 const EditAccountForm: React.FC<{
-	user: any
+	user: AccountFormUser
 }> = ({ user }) => {
 	const { data: abilityRules } = api.ability.getCurrentAbilityRules.useQuery()
 	const ability = createAppAbility(abilityRules)
@@ -50,18 +52,18 @@ const EditAccountForm: React.FC<{
 	const form = useForm<z.infer<typeof formSchema>>({
 		resolver: zodResolver(formSchema),
 		defaultValues: {
-			name: user?.name || '',
-			email: user?.email || '',
-			affiliateCode: user?.fields?.affiliateCode || '',
-			slackChannelId: user?.fields?.slackChannelId || '',
-			slackId: user?.fields?.slackId || '',
+			name: user.name,
+			email: user.email,
+			affiliateCode: user.fields.affiliateCode,
+			slackChannelId: user.fields.slackChannelId,
+			slackId: user.fields.slackId,
 		},
 		values: {
-			name: user?.name || '',
-			email: user?.email || '',
-			affiliateCode: user?.fields?.affiliateCode || '',
-			slackChannelId: user?.fields?.slackChannelId || '',
-			slackId: user?.fields?.slackId || '',
+			name: user.name,
+			email: user.email,
+			affiliateCode: user.fields.affiliateCode,
+			slackChannelId: user.fields.slackChannelId,
+			slackId: user.fields.slackId,
 		},
 		reValidateMode: 'onBlur',
 	})
@@ -106,7 +108,7 @@ const EditAccountForm: React.FC<{
 								</FormItem>
 							)}
 						/>
-						{user?.fields?.affiliateCode && isContributor && (
+						{user.fields.affiliateCode && isContributor && (
 							<FormField
 								name="affiliateCode"
 								render={({ field }) => (
@@ -119,7 +121,7 @@ const EditAccountForm: React.FC<{
 													type="button"
 													onClick={() => {
 														navigator.clipboard.writeText(
-															`?af=${user?.fields?.affiliateCode}`,
+															`?af=${user.fields.affiliateCode}`,
 														)
 														toast({
 															title: 'Affiliate Code Copied to Clipboard',
@@ -140,7 +142,7 @@ const EditAccountForm: React.FC<{
 										</FormControl>
 										<FormDescription>
 											Append your code to the end of egghead URLs to track your
-											referrals. e.g. ?af={user?.fields?.affiliateCode}
+											referrals. e.g. ?af={user.fields.affiliateCode}
 										</FormDescription>
 									</FormItem>
 								)}
