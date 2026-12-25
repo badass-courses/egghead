@@ -1,10 +1,10 @@
 import { expect, it } from 'vitest'
 import { cancelProfile, customerId, fixture, portal, profile, sale, teamFixture } from './membership-fixtures'
 
-// What a native team plan and a native team signup plan carry, as Stripe copies
-// them from the session onto the subscription.
-const teamOrder = teamFixture(true).params.metadata
-const teamSignup = teamFixture(false).params.metadata
+// What a native team plan and a native team signup plan carry: the session's
+// subscription_data.metadata, which Stripe stores on the subscription.
+const teamOrder = teamFixture(true).params.subscription_data.metadata
+const teamSignup = teamFixture(false).params.subscription_data.metadata
 const shapes = [
 	['a signed-in team order', teamOrder],
 	['a team signup', teamSignup],
@@ -97,4 +97,44 @@ it('an individual member with an old expired team attempt opens the portal', asy
 	})
 	f.openPortal.mockResolvedValue(portalSession)
 	expect((await f.send(portal)).status).toBe(200)
+})
+
+it('the portal checks the managed plan before skipping expired attempts', async () => {
+	const f = fixture()
+	f.openPortal.mockResolvedValue(portalSession)
+	// The managed id names an expired attempt: never a plan, whoever it is stamped for.
+	for (const metadata of [f.plan.metadata, teamOrder, { ...teamOrder, userId: 'someone_else' }, teamSignup]) {
+		f.plans.mockResolvedValueOnce({
+			has_more: false,
+			data: [{ ...f.plan, metadata, status: 'incomplete_expired' }],
+		})
+		expect((await f.send(portal)).status).toBe(503)
+	}
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+it('the portal refuses a team signup as the managed plan: it names no user', async () => {
+	const f = fixture()
+	f.plans.mockResolvedValue({ has_more: false, data: [{ ...f.plan, metadata: teamSignup }] })
+	expect((await f.send(portal)).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+const { egghead_team: _team, ...bulkWithoutTeam } = teamOrder
+const badTeamTags = [
+	['no egghead_team', bulkWithoutTeam],
+	['a wrong egghead_team', { ...teamOrder, egghead_team: 'team-volume-v0' }],
+	['bulk false with egghead_team', { ...teamOrder, bulk: 'false' }],
+] as const
+
+it.each(badTeamTags)('the portal refuses a bulk plan with %s, managed or ended', async (_, metadata) => {
+	const f = fixture()
+	f.plans.mockResolvedValueOnce({ has_more: false, data: [{ ...f.plan, metadata }] })
+	expect((await f.send(portal)).status).toBe(503)
+	f.plans.mockResolvedValueOnce({
+		has_more: false,
+		data: [f.plan, { ...f.plan, id: 'sub_old_team', metadata, status: 'canceled' }],
+	})
+	expect((await f.send(portal)).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
 })
