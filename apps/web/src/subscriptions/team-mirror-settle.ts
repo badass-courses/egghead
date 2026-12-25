@@ -8,7 +8,7 @@ import {
   type GuestTeamAttempt,
 } from "../signup/native-signup-intent-store";
 import { signupIdentityHmac } from "../signup/native-signup-runtime";
-import { safeErrorSummary } from "./alerts";
+import { checkoutSupportReference, reportSubscriptionAlert, safeErrorSummary } from "./alerts";
 import type { getMembershipServices } from "./catalog";
 import { findMembershipCustomer } from "./checkout";
 import { getMembershipDatabase } from "./database";
@@ -140,6 +140,7 @@ const closeFailure = (error: unknown) =>
  *   a closed session's plan is still ending, or anything failed. A retry of the
  *   same link works, even after the expiry webhook has recorded the close;
  * - `paid`: a team payment arrived, before or during the close. No checkout.
+ *   On a row already recorded as closed, that raises `guest-team-expired-paid`.
  * Two clicks at once both ask builder to close the same session, which is
  * idempotent. Only one claim spends the link, so at most one checkout opens.
  */
@@ -166,10 +167,17 @@ export async function settleGuestTeamAttempt(
     )
       return guestLeft("pending", "changed");
     if (found.kind === "expired") {
-      // Closed already, by an earlier click, the expiry webhook or Stripe
-      // itself: only a settled session lets the link through.
+      // Closed already, by an earlier click or the team page, each only once
+      // the session had settled: only a settled session lets the link through.
       const billing = await expiredSessionBilling(services, found.sessionId);
-      if (billing === "paid") return guestLeft("paid", "paid");
+      if (billing === "paid") {
+        // Recorded as closed, yet paid: an operator's refund review, or a bug.
+        // Either way the buyer is told they don't need to pay; a person looks.
+        reportSubscriptionAlert(GUEST_TEAM_EXPIRED_PAID, {
+          reference: checkoutSupportReference(found.sessionId),
+        });
+        return "paid";
+      }
       if (billing !== "settled") return guestLeft("pending", billing);
       return giveOfferBack(services, found, linkToken, now, "already-closed");
     }
@@ -258,6 +266,7 @@ async function teamCustomerEmail(services: Services, found: GuestTeamAttempt) {
 }
 
 export const GUEST_TEAM_ATTEMPT_SETTLED = "[signup] Cleared an abandoned team checkout";
+export const GUEST_TEAM_EXPIRED_PAID = "guest-team-expired-paid";
 export const GUEST_TEAM_ATTEMPT_LEFT = "[signup] Kept a team checkout attempt";
 
 function guestLeft<T extends "pending" | "paid">(result: T, reason: string) {

@@ -96,8 +96,9 @@ export async function continueSignupCheckout(
   // A team checkout this buyer left open would refuse the link for good.
   const team = await deps.settleTeam(input.linkToken, deps.now());
   if (team === "pending") return { kind: "refused", reason: "checkout-pending" };
-  // The team order's own payment: never a second checkout.
-  if (team === "paid") return { kind: "refused", reason: "billing-elsewhere" };
+  // The team order's own payment: never a second checkout. The thanks page
+  // says no payment is needed, with Support's address.
+  if (team === "paid") return { kind: "refused", reason: "already-paid" };
   const claimed = await deps.claim(input.linkToken, deps.now());
   if (!claimed) return { kind: "link_invalid" };
   const route = await deps.route(claimed.emailNormalized);

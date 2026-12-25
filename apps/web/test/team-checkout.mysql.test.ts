@@ -81,6 +81,7 @@ import { checkoutSupportReference } from "../src/subscriptions/alerts";
 import {
   GUEST_TEAM_ATTEMPT_LEFT,
   GUEST_TEAM_ATTEMPT_SETTLED,
+  GUEST_TEAM_EXPIRED_PAID,
   settleGuestTeamAttempt,
   TEAM_ATTEMPT_LEFT,
   TEAM_ATTEMPT_SETTLED,
@@ -309,7 +310,8 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         made = { ...customer, metadata };
         return Response.json(made);
       }
-      if (path === "/v1/customers/" + customer.id) return Response.json(made);
+      // Stripe always reports a balance; a guest signup refuses a customer without one.
+      if (path === "/v1/customers/" + customer.id) return Response.json({ balance: 0, ...made });
       const old = individual;
       if (old) {
         const late = old.onCreate;
@@ -2187,6 +2189,37 @@ function guestClick(checkout: Checkout, link: string) {
   } as const;
   return { steps, run: () => continueSignupCheckout({ linkToken: link, selection }, deps) };
 }
+/** Another click or the team page closes the team session first, as the live
+ * close does: recording that expiry clears the row's email and ends it. */
+async function recordClose(checkout: Checkout) {
+  const services = getMembershipServices();
+  assert.ok(services);
+  expect(
+    await closeTeamAttempt(
+      services,
+      checkout.attempt,
+      checkout.opened.id,
+      { email: checkout.email },
+      null,
+    ),
+  ).toBe("pay_expired");
+  expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
+}
+/** The click with the live route's own open, billing check included. */
+function guestClickToStripe(link: string) {
+  const live = runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN);
+  const deps: SignupCheckoutDeps = { ...live, route: async () => ({ kind: "cb_new" }) };
+  const selection = {
+    priceId: PRO_PRODUCT + "-annual",
+    quotedCents: String(proSeatCents("annual", 1)),
+    plan: "annual",
+    origin: MEMBERSHIP_ORIGIN,
+    country: "US",
+  } as const;
+  return continueSignupCheckout({ linkToken: link, selection }, deps).catch(
+    (error: unknown) => error,
+  );
+}
 async function suppress(identityHmac: string) {
   await getEggheadMysqlPool().query(
     "INSERT INTO egghead_ErasureSuppression (hmac, source, createdAt) VALUES (?, 'test', UTC_TIMESTAMP(3))",
@@ -2369,7 +2402,7 @@ describe("a signed-out buyer's team checkout before an individual link", () => {
     expect(await settleGuest(link)).toBe("proceed");
     expect(await claimLink(checkout, link)).toMatchObject({ attempt: 2 });
   });
-  it("a team session recorded as expired but found paid never reaches the claim", async () => {
+  it("a team session recorded as expired but found paid never reaches the claim, and raises an alert", async () => {
     const checkout = await start("annual", 5, true);
     const link = await checkout.individualLink();
     await getEggheadMysqlPool().query(
@@ -2377,8 +2410,71 @@ describe("a signed-out buyer's team checkout before an individual link", () => {
       [checkout.identityHmac],
     );
     checkout.pay();
-    expect(await settleGuest(link)).toBe("paid");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await settleGuest(link)).toBe("paid");
+      // The same reference as the thanks page and the webhook's access alarm.
+      expect(alertLines(errors, GUEST_TEAM_EXPIRED_PAID)).toEqual([
+        `[egghead-subscriptions] alert=${GUEST_TEAM_EXPIRED_PAID} ${JSON.stringify({
+          reference: checkoutSupportReference(checkout.opened.id),
+        })}`,
+      ]);
+      expectNoSecrets(errors, checkout, linkSecrets(link));
+    } finally {
+      errors.mockRestore();
+    }
     expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
+  });
+  it("a closed team session no card was ever tried on lets the link through", async () => {
+    // The ordinary abandoned checkout: Stripe made no plan, so there is none to end.
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    await recordClose(checkout);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await settleGuest(link)).toBe("proceed");
+      expect(warn).toHaveBeenCalledWith(GUEST_TEAM_ATTEMPT_SETTLED, {
+        outcome: "already-closed",
+        reopened: true,
+      });
+    } finally {
+      warn.mockRestore();
+    }
+    expect(checkout.closes()).toBe(1);
+    expect(await checkout.intentRow()).toMatchObject({ email: checkout.email });
+    expect(await claimLink(checkout, link)).toMatchObject({ attempt: 2, step: { kind: "open" } });
+  });
+  it("two clicks at once on a closed team session with its email cleared open at most one checkout", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    await recordClose(checkout);
+    const click = async () =>
+      (await settleGuest(link)) === "proceed" ? claimLink(checkout, link) : null;
+    const claims = await Promise.all([click(), click()]);
+    const won = claims.filter((claimed) => claimed !== null);
+    expect(won).toHaveLength(1);
+    expect(won[0]).toMatchObject({ attempt: 2, step: { kind: "open" } });
+    expect(await checkout.intentRow()).toMatchObject({
+      state: "opening",
+      sessionId: null,
+      email: checkout.email,
+    });
+    expect(checkout.closes()).toBe(1);
+  });
+  it("after closing a declined team checkout, the real billing check lets the individual checkout open", async () => {
+    // Stripe ends the declined plan as incomplete_expired with its invoice void.
+    const checkout = await start("annual", 5, true);
+    checkout.decline();
+    const link = await checkout.individualLink();
+    const result = await guestClickToStripe(link);
+    expect(result).not.toEqual({ kind: "refused", reason: "billing-elsewhere" });
+    expect(result).not.toEqual({ kind: "refused", reason: "checkout-pending" });
+    expect(result).not.toEqual({ kind: "refused", reason: "invalid-product" });
+    // Past the claim, web's billing check and builder's own checks, as far as
+    // Stripe's create: this fixture models only the first order, so that create
+    // is refused.
+    expect(checkout.closes()).toBe(1);
+    expect(checkout.creates()).toBe(2);
   });
   it("an address erased during the close never comes back, and the link opens nothing", async () => {
     const checkout = await start("annual", 5, true);
@@ -2401,7 +2497,7 @@ describe("a signed-out buyer's team checkout before an individual link", () => {
     paid.pay();
     const paidLink = await paid.individualLink();
     const second = guestClick(paid, paidLink);
-    expect(await second.run()).toEqual({ kind: "refused", reason: "billing-elsewhere" });
+    expect(await second.run()).toEqual({ kind: "refused", reason: "already-paid" });
     expect(second.steps).toEqual([]);
   });
   it("a fulfilled team buyer is sent to sign in, never sent another checkout link", async () => {
@@ -2752,7 +2848,7 @@ for (const form of ["the same team form", "a team form with more seats", "the in
         ),
         // The click settles the link's team attempt first, finds it paid, and
         // stops before the claim: the link isn't spent and nothing is sold.
-      ).toEqual({ kind: "refused", reason: "billing-elsewhere" });
+      ).toEqual({ kind: "refused", reason: "already-paid" });
     else {
       // Their paid session is found and can't be closed. The form's own action
       // sends that to Support (test/content/team-checkout.test.tsx).

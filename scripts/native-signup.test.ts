@@ -604,7 +604,7 @@ void test("checkout click: a paid team order never opens a second checkout", asy
   const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "paid");
   assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
     kind: "refused",
-    reason: "billing-elsewhere",
+    reason: "already-paid",
   });
   assert.deepEqual(calls, ["team:true"]);
 });
