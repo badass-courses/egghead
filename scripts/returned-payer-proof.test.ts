@@ -8,9 +8,10 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { canonicalBridge } from "../apps/web/src/access/access-bridge-model";
+import { canonicalBridge, sequenceBridge } from "../apps/web/src/access/access-bridge-model";
 import { parseReturnedProof } from "../apps/web/src/access/returned-payer-lift";
 import { classifyReturnedSubject } from "../apps/web/src/access/returned-payer-proof";
+import { custodyReader } from "./returned-payer-lift";
 const exec = promisify(execFile);
 const runner = fileURLToPath(
   new URL("./fixtures/erasure-cb/returned-proof-runner.rb", import.meta.url),
@@ -192,8 +193,7 @@ void test("real Ruby contact ownership and OAuth observations do not confer retu
   const f = await fixture();
   const binding = f.rows.optouts[0];
   assert.ok(binding);
-  binding.user_type = "Contact";
-  binding.user_id = 99;
+  Object.assign(binding, { user_type: "Contact", user_id: 99, email: "payer@example.invalid" });
   const contact = f.rows.contacts[0];
   assert.ok(contact);
   contact.user_id = 20;
@@ -230,6 +230,68 @@ void test("the collector reads opt-outs from before and after Rails replaced the
   assert.equal(await kind(), "proven_return");
   Object.assign(binding, { email_hmac: null });
   assert.equal(await kind(), "proven_return");
+});
+void test("a replacement address that isn't this owner's holds this person, and nobody else", async () => {
+  const f = await fixture();
+  const [binding] = f.rows.optouts;
+  assert.ok(binding);
+  const rows: [row: Record<string, unknown>, reason: string][] = [
+    [{ email: "user_77_aabb0011@example.com" }, "replaced_address_not_owners"],
+    // A contact's address on the account's own row.
+    [{ email: "user_10_aabb0011_contact_99@example.com" }, "replaced_address_not_owners"],
+    [
+      { user_type: "Contact", user_id: 99, email: "user_10_aabb0011_contact_98@example.com" },
+      "replaced_address_not_owners",
+    ],
+    [
+      { user_type: "Contact", user_id: 99, email: "user_99_aabb0011_contact_99@example.com" },
+      "replaced_address_not_owners",
+    ],
+    // Rails also replaces an opt-out that only ever had an address, and leaves it without an owner.
+    [{ user_type: null, user_id: null }, "missing_owner_link"],
+    // The contact is gone.
+    [{ user_type: "Contact", user_id: 98 }, "unresolved_owner"],
+  ];
+  await sequenceBridge(rows, async ([row, reason]) => {
+    const optouts = [{ ...binding, ...row }];
+    const { stdout } = await capture({ ...f.rows, optouts }, f.hash);
+    const subject = parseReturnedProof(stdout).subjects[0];
+    assert.ok(subject);
+    assert.equal(classifyReturnedSubject(subject).reason, reason);
+  });
+});
+void test("a replaced opt-out with no hash is counted, because nobody can say whose it was", async () => {
+  const f = await fixture();
+  const [binding] = f.rows.optouts;
+  assert.ok(binding);
+  assert.equal(parseReturnedProof((await capture(f.rows, f.hash)).stdout).optOutsWithoutHash, 0);
+  const lost = { ...binding, id: 101, email_hmac: null };
+  const { stdout } = await capture({ ...f.rows, optouts: [binding, lost] }, f.hash);
+  const proof = parseReturnedProof(stdout);
+  assert.equal(proof.optOutsWithoutHash, 1);
+  assert.equal(proof.subjects[0]?.bindings.length, 1);
+});
+void test("a reader that runs too long is named, and only the proof reader speaks for the proof script", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "returned-reader-"));
+  const reader = async (name: string, body: string) => {
+    const path = join(dir, name);
+    await writeFile(path, `#!/usr/bin/env node\n${body}\n`, { mode: 0o700 });
+    return path;
+  };
+  const slow = await reader("slow.cjs", "setTimeout(() => {}, 60_000);");
+  await assert.rejects(
+    custodyReader("pending", slow, {}, 1000),
+    /^LiftInputError: The pending reader ran for 1 seconds and was stopped\.$/,
+  );
+  const refusing = await reader(
+    "refusing.cjs",
+    "console.error('RETURNED_PAYER_PROOF_REFUSED step=load_users rows=0 code=unexpected');process.exit(1);",
+  );
+  await assert.rejects(custodyReader("proof", refusing), /proof script stopped at step=load_users/);
+  await assert.rejects(
+    custodyReader("pending", refusing),
+    /^Error: Returned pending reader unavail/,
+  );
 });
 
 type Rows = Awaited<ReturnType<typeof fixture>>["rows"];
@@ -297,10 +359,20 @@ const failures: {
       ],
     }),
   },
+  ...["user_10_aabb001@example.com", "user_10_aabb0011@example.org", "user_10_aabb0011"].map(
+    (email) => ({
+      step: "load_opt_outs",
+      rows: 0,
+      code: "source_hash_conflict",
+      data: (rows: Rows) => ({
+        optouts: rows.optouts.map((row) => Object.assign({}, row, { email })),
+      }),
+    }),
+  ),
   { step: "commit_read", rows: 0, code: "connection_lost", data: () => ({ fail: "commit" }) },
 ];
 for (const failure of failures)
-  void test(`the collector names its step and stops: ${failure.step}, ${failure.code}`, async () => {
+  void test(`the collector names its step and stops: ${failure.step}, ${failure.code}, row ${failure.rows}`, async () => {
     const f = await fixture();
     const rows = { ...f.rows, ...failure.data?.(f.rows) };
     await assert.rejects(capture(rows, f.hash, failure.env), (error: unknown) => {

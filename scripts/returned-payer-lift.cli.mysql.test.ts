@@ -457,6 +457,16 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             match: /target drift/,
           },
           {
+            label: "empty-flag",
+            argv: [...planning, "--approved", "", "--approvals", ""],
+            match: /--approved is empty/,
+          },
+          ...["--open", "--pending", "--pending-reader"].map((flag) => ({
+            label: `unused${flag}`,
+            argv: [...base, flag, proofPath],
+            match: /didn't check for deletion requests/,
+          })),
+          {
             label: "relative-proof-reader",
             argv: [
               ...base,
@@ -862,6 +872,9 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "nonregular-proof",
           "unknown-command",
           "unknown-option",
+          "unused--open",
+          "unused--pending",
+          "unused--pending-reader",
           "apply-nonwrite-command",
           ...[
             "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
@@ -875,6 +888,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "missing-plan-output",
           "missing-held-output",
           "missing-candidates-output",
+          "empty-flag",
           "empty-lift-check",
           "target-drift",
           "relative-proof-reader",
@@ -1005,11 +1019,13 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
       coverage: ["queues", "scheduled", "retry", "dead"],
       hmacs: [],
     });
-    const open = await file("open.json", {
-      format: "egghead-bridge-open/v1",
-      generatedAt,
-      hmacs: [],
-    });
+    const openFile = (name: string, hmacs: string[] = []) =>
+      file(name, {
+        format: "egghead-bridge-open/v1",
+        generatedAt: new Date().toISOString(),
+        hmacs,
+      });
+    const open = await openFile("open.json");
     const env = {
       ...process.env,
       RETURNED_LIFT_DATABASE_URL: keptUrl.toString(),
@@ -1074,6 +1090,10 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
     assert.match(oneFile.stderr, /--pending and --open go together/);
     const oneList = await plan("one-list", ["--approved", pending]);
     assert.match(oneList.stderr, /--approved and --approvals go together/);
+    // What an unset shell variable looks like. It must not plan without the files.
+    const unset = await plan("unset", ["--pending", "", "--open", ""]);
+    assert.equal(unset.code, 1);
+    assert.match(unset.stderr, /RETURNED_LIFT_REFUSED: --pending is empty/);
 
     assert.equal(
       (await list("no-case", await approved("no-case.json", sourceCanaries.cbAccount, null))).code,
@@ -1097,6 +1117,7 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
     assert.deepEqual(readyPlan.ops[0]?.kept, {
       moveProof: "read_by_person",
       caseRef: "case-1",
+      readFor: "kept_move_undated",
       addressUnconfirmed: true,
       lastActiveAt: "2026-12-05T00:00:00.000Z",
     });
@@ -1123,9 +1144,19 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
     const untouched = [{ liftedAt: null, liftedSource: null, railsReturnedAt: null }];
     const missing = await apply("missing.json", ["--open", open]);
     assert.match(missing.stderr, /apply needs --pending-reader/);
+    const clear = await pendingReader("clear.cjs", []);
+    // The plan's own open file can't show who has asked since.
+    const same = await apply("same.json", ["--open", open, "--pending-reader", clear]);
+    assert.match(same.stderr, /Apply needs both deletion files captured after the plan/);
+    assert.deepEqual(await state(), untouched);
+    const askedOpen = await openFile("asked-open.json", [f.hash]);
+    const askedThere = await apply("there.json", ["--open", askedOpen, "--pending-reader", clear]);
+    assert.equal(askedThere.code, 1);
+    assert.deepEqual(await state(), untouched);
+    const openNow = await openFile("open-now.json");
     const asked = await apply("asked.json", [
       "--open",
-      open,
+      openNow,
       "--pending-reader",
       await pendingReader("asked.cjs", [f.hash]),
     ]);
@@ -1133,8 +1164,7 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
     assert.deepEqual(await state(), untouched);
     // What stopped the Rails script reaches the operator, and nothing else does.
     await writeFile(captured.fixturePaths.data, JSON.stringify({ ...f.rows, fail: "users" }));
-    const clear = await pendingReader("clear.cjs", []);
-    const stopped = await apply("stopped.json", ["--open", open, "--pending-reader", clear]);
+    const stopped = await apply("stopped.json", ["--open", openNow, "--pending-reader", clear]);
     assert.match(
       stopped.stderr,
       /RETURNED_LIFT_REFUSED: The Rails proof script stopped at step=load_users rows=0 code=unexpected\./,
@@ -1147,13 +1177,13 @@ await test("actual operator CLI: a kept account needs its approved id, its case 
     );
     const garbled = await apply(
       "garbled.json",
-      ["--open", open, "--pending-reader", clear],
+      ["--open", openNow, "--pending-reader", clear],
       chatty,
     );
     assert.equal(garbled.code, 1);
     assert.doesNotMatch(garbled.stderr, /RETURNED_LIFT_REFUSED|row 7/);
     await writeFile(captured.fixturePaths.data, JSON.stringify(f.rows));
-    const lifted = await apply("lifted.json", ["--open", open, "--pending-reader", clear]);
+    const lifted = await apply("lifted.json", ["--open", openNow, "--pending-reader", clear]);
     assert.equal(lifted.code, 0, lifted.stderr);
     assert.equal(Reflect.get(Object(await json("lifted.json")), "liftedKept"), 1);
     const [row] = await state();

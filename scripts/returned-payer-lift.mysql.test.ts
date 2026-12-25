@@ -432,7 +432,10 @@ await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry,
           snapshot: await readLiftSnapshot(db),
         });
         assert.equal(replanned.counts.planned, 0);
-        assert.equal(replanned.held[0]?.reason, "re_erasure_newer_than_return");
+        assert.equal(
+          replanned.held[0]?.reason,
+          keptRun ? "kept_re_erased" : "re_erasure_newer_than_return",
+        );
         assert.equal(
           canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")),
           originalUser,

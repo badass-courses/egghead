@@ -13,6 +13,7 @@ import {
 } from "./access-bridge-model";
 import {
   classifyReturnedSubject,
+  readingReasonSchema,
   proofTime,
   railsProofId,
   returnedProofSchema,
@@ -28,9 +29,11 @@ export const liftRowSchema = z.strictObject({
   liftedAt: proofTime.nullable(),
   liftedSource: z.string().nullable(),
   /** For a return, when the new Rails account was created. For a kept account,
-   * the deletion's upper bound: the address came back no earlier than that.
-   * Never the account's last activity. Any later re-erasure beats this time and
-   * stays in force, and a page view must not be able to undo one. */
+   * the last write to the deleted one. That is an upper bound on the deletion,
+   * not on when the address came back, so it can be later than a re-erasure that
+   * followed the move. A kept account that was erased again is therefore never
+   * lifted, whatever the times say. Never the account's last activity either: a
+   * page view must not be able to undo an erasure. */
   railsReturnedAt: proofTime.nullable(),
   railsReturnedUserId: railsProofId.nullable(),
   reErasedAt: proofTime.nullable(),
@@ -72,6 +75,8 @@ const moveProofSchema = z.enum(["deletion_opt_out", "leftover_change_request", "
 const keptSchema = z.strictObject({
   moveProof: moveProofSchema,
   caseRef: caseRefSchema.nullable(),
+  /** What the person had to settle. Apply refuses if it is something else by then. */
+  readFor: readingReasonSchema.nullable(),
   /** The address may have been taken without a link sent to it, so whoever reads
    * the plan checks that it does belong to this account's holder now. */
   addressUnconfirmed: z.boolean(),
@@ -118,6 +123,7 @@ export type LiftHeld = {
     | "not_approved"
     | "approval_needs_case_reference"
     | "re_erasure_newer_than_return"
+    | "kept_re_erased"
     | "source_clock_after_capture"
     | "review_batch_limit";
 };
@@ -173,6 +179,16 @@ function liftFacts(result: ReturnedClassification): LiftFacts | null {
     returnedAt: returned ? returnedCreatedAt : erasureUpperBound,
   };
 }
+const readFor = (result: ReturnedClassification) =>
+  result.kind === "kept_needs_reading" ? result.reason : null;
+/** Whether anything this lift stands on is dated after the proof was collected. */
+function datedAfterCapture(facts: LiftFacts, subject: ReturnedSubject, capturedAt: string) {
+  const times = [facts.returnedCreatedAt, facts.erasureUpperBound];
+  if (facts.kind === "kept_account")
+    for (const live of subject.liveUsers)
+      times.push(...(live.lastActiveAt ? [live.lastActiveAt] : []), ...live.addressRequestedAt);
+  return times.some((at) => at > capturedAt);
+}
 export function parseReturnedProof(bytes: string): ReturnedProof {
   const proof = returnedProofSchema.parse(JSON.parse(bytes));
   if (bytes !== `${canonicalBridge(proof)}\n`) throw new Error("returned proof must be canonical");
@@ -191,7 +207,8 @@ export function freezeLiftPlan(value: LiftPlan) {
     plan.ops.some(
       (op) =>
         (op.kind === "kept_account") !== (op.kept !== null) ||
-        (op.kept?.moveProof === "read_by_person" && op.kept.caseRef === null),
+        (op.kept?.moveProof === "read_by_person") !== Boolean(op.kept?.readFor) ||
+        (op.kept?.readFor && op.kept.caseRef === null),
     )
   )
     throw new Error("kept account operation without its move proof");
@@ -258,6 +275,7 @@ export async function planReturnedLifts(input: {
     keptMoveProofs: { deletion_opt_out: 0, leftover_change_request: 0, read_by_person: 0 },
     approved: approvals.size,
     approvedUnused: 0,
+    optOutsWithoutHash: input.proof.optOutsWithoutHash,
     listed: 0,
     paidListed: 0,
     planned: 0,
@@ -301,11 +319,12 @@ export async function planReturnedLifts(input: {
       hold(result.reason);
       return;
     }
-    if (
-      facts.returnedCreatedAt > input.proof.capturedAt ||
-      facts.erasureUpperBound > input.proof.capturedAt
-    ) {
+    if (datedAfterCapture(facts, subject, input.proof.capturedAt)) {
       hold("source_clock_after_capture", "identity_held");
+      return;
+    }
+    if (before.reErasedAt !== null && facts.kind === "kept_account") {
+      hold("kept_re_erased", "identity_held");
       return;
     }
     if (before.reErasedAt !== null && facts.returnedAt <= before.reErasedAt) {
@@ -360,6 +379,7 @@ export async function planReturnedLifts(input: {
         ? keptSchema.parse({
             moveProof: result.kind === "kept_account" ? result.moveProof : "read_by_person",
             caseRef: approval?.caseRef ?? null,
+            readFor: readFor(result),
             addressUnconfirmed:
               result.kind !== "kept_account" || result.movedAfter < ADDRESS_CONFIRMED_FROM,
             lastActiveAt: result.lastActiveAt,
@@ -470,8 +490,14 @@ export async function applyReturnedLifts(input: {
   const requests =
     input.plan.deletionRequestsSha256 === null ? null : await input.loadDeletionRequests?.();
   if (requests === undefined) throw new Error("apply needs current deletion requests");
-  if (requests && requests.pending.generatedAt <= input.plan.generatedAt)
-    throw new Error("apply needs newly captured pending deletions");
+  if (
+    requests &&
+    (requests.pending.generatedAt <= input.plan.generatedAt ||
+      requests.open.generatedAt <= input.plan.generatedAt)
+  )
+    throw new LiftInputError(
+      "Apply needs both deletion files captured after the plan. At least one is older.",
+    );
   const refuseDeleting = () => {
     if (!requests) return;
     const deleting = deletionHmacs(requests, input.now(), input.plan.maxAgeMs);
@@ -507,9 +533,10 @@ export async function applyReturnedLifts(input: {
         !classified ||
         // This settles the kind too: only a kept account has a move proof.
         moveProof !== (op.kept?.moveProof ?? null) ||
+        readFor(result) !== (op.kept?.readFor ?? null) ||
         classified.returnedUserId !== op.railsUserId ||
         classified.erasedUserId !== op.erasedUserId ||
-        classified.returnedCreatedAt > proof.capturedAt ||
+        datedAfterCapture(classified, subject, proof.capturedAt) ||
         classified.erasureUpperBound > proof.capturedAt
       )
         throw new Error("fresh source proof no longer proves return");

@@ -99,9 +99,19 @@ module ReturnedPayerRailsProof
 
   # The address DeleteUserService leaves on an opt-out, for the user or one of
   # their contacts. It keeps the hash of the address it replaced, so the two differ.
-  def self.replaced?(email)
+  # The original is gone, so a wrong hash beside a right address can't be seen here.
+  def self.replacement_address(email)
     domain = Regexp.escape(User::DELETED_USER_EMAIL_DOMAIN)
-    /\Auser_[1-9]\d*_[0-9a-f]{8}(?:_contact_[1-9]\d*)?@#{domain}\z/.match?(email.to_s)
+    /\Auser_(?<user>[1-9]\d*)_[0-9a-f]{8}(?:_contact_(?<contact>[1-9]\d*))?@#{domain}\z/.match(email.to_s)
+  end
+
+  # Whether that address was written for this row's owner. A contact's has the id of
+  # the user who had it, then its own id, except the main contact: it shares the user's.
+  def self.replacement(match, kind, owner_id, row)
+    return 'none' unless match
+    own = !owner_id.nil? && match[:user] == owner_id &&
+          (match[:contact].nil? || (kind == 'Contact' && match[:contact] == id(row.fetch('user_id'))))
+    own ? 'own' : 'other'
   end
 
   def self.candidates(path)
@@ -182,6 +192,7 @@ module ReturnedPayerRailsProof
         end
 
         progress.start('load_opt_outs')
+        without_hash = 0
         # Both pre-archive raw mailkick and the approved hash-preserving archive
         # are supported. Existing hash evidence must never be silently replaced.
         names = db.columns('mailkick_opt_outs').map(&:name)
@@ -189,12 +200,17 @@ module ReturnedPayerRailsProof
         identity = %w[email_hmac email].select { |name| names.include?(name) }
         progress.each(db.select_all("SELECT id, user_id, user_type, created_at, #{identity.join(', ')} FROM mailkick_opt_outs ORDER BY id").to_a) do |row|
           hash = row['email_hmac']
+          stand_in = replacement_address(row['email'])
           if hash.nil?
             next if row['email'].to_s.strip.empty?
+            if stand_in
+              without_hash += 1
+              next
+            end
             hash = ErasureCbSupport.hash_email(row.fetch('email'), key)
           end
           raise 'source_hash_invalid' unless hash.is_a?(String) && /\A[0-9a-f]{64}\z/.match?(hash)
-          if !row['email'].to_s.strip.empty? && !replaced?(row['email']) && hash != ErasureCbSupport.hash_email(row['email'], key)
+          if !row['email'].to_s.strip.empty? && !stand_in && hash != ErasureCbSupport.hash_email(row['email'], key)
             raise 'source_hash_conflict'
           end
           subject = subjects[hash]
@@ -209,6 +225,7 @@ module ReturnedPayerRailsProof
             # has. So an opt-out it wrote is from while the account still had the address.
             # Deleting changes the row's address and updated_at, never created_at.
             'createdAt' => optional_time(row.fetch('created_at')),
+            'replacement' => replacement(stand_in, kind, owner_id, row),
             'owner' => owner && { 'railsUserId' => id(owner.fetch('id')), 'scrubbed' => scrubbed?(owner), 'updatedAt' => time(owner.fetch('updated_at')) }
           }
         end
@@ -216,7 +233,8 @@ module ReturnedPayerRailsProof
 
         progress.start('commit_read')
         { 'format' => 'egghead-returned-payer-proof/v2', 'capturedAt' => captured_at, 'challenge' => challenge, 'complete' => true,
-          'coverage' => %w[users mailkick_opt_outs contacts oauth email_change_requests], 'subjects' => subjects.values }
+          'coverage' => %w[users mailkick_opt_outs contacts oauth email_change_requests],
+          'optOutsWithoutHash' => without_hash, 'subjects' => subjects.values }
       end
     ensure
       ActiveRecord::Base.logger = old_logger

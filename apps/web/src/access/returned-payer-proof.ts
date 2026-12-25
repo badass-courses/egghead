@@ -39,6 +39,10 @@ export const returnedSubjectSchema = z.strictObject({
       ownerUserId: railsProofId.nullable(),
       owner: ownerSchema.nullable(),
       createdAt: proofTime.nullable(),
+      /** Whether the opt-out still has the address someone unsubscribed (`none`),
+       * the one Rails puts there when it deletes this owner (`own`), or one it
+       * writes for somebody else (`other`). */
+      replacement: z.enum(["none", "own", "other"]),
     }),
   ),
   oauthOnly: z.boolean(),
@@ -58,6 +62,9 @@ export const returnedProofSchema = z
       z.literal("oauth"),
       z.literal("email_change_requests"),
     ]),
+    /** Opt-outs whose address was replaced and that have no hash. Nobody can say
+     * whose address those were, so the proof can only count them. */
+    optOutsWithoutHash: z.number().int().nonnegative(),
     subjects: z.array(returnedSubjectSchema),
   })
   .superRefine((proof, context) => {
@@ -77,6 +84,14 @@ export type ReturnedSubject = z.infer<typeof returnedSubjectSchema>;
 export type ReturnedProof = z.infer<typeof returnedProofSchema>;
 /** What shows that the address moved to the kept account after the deletion. */
 export type MoveProof = "deletion_opt_out" | "leftover_change_request";
+/** Why only a person can settle a kept account. */
+export const readingReasonSchema = z.enum([
+  "kept_move_undated",
+  "kept_move_not_after_erasure",
+  "kept_contact_only",
+  "kept_address_spelling",
+]);
+export type ReadingReason = z.infer<typeof readingReasonSchema>;
 type KeptAccount = {
   erasedUserId: string;
   returnedUserId: string;
@@ -102,14 +117,7 @@ export type ReturnedClassification =
     })
   /** Every other condition holds, but the records can't show when the address
    * moved. Only a person who has read the case can lift it. */
-  | (KeptAccount & {
-      kind: "kept_needs_reading";
-      reason:
-        | "kept_move_undated"
-        | "kept_move_not_after_erasure"
-        | "kept_contact_only"
-        | "kept_address_spelling";
-    })
+  | (KeptAccount & { kind: "kept_needs_reading"; reason: ReadingReason })
   | { kind: "contact_collision"; reason: "contact_owner_is_live" }
   | { kind: "oauth_only"; reason: "oauth_is_not_return_proof" }
   | {
@@ -131,11 +139,16 @@ export type ReturnedClassification =
         | "conflicting_owners"
         | "owner_binding_mismatch"
         | "conflicting_owner_clock"
+        | "replaced_address_not_owners"
         | "duplicate_binding";
     };
 
 /** How long before the deletion's last write its own opt-out may be. */
 const DELETION_OPT_OUT_WINDOW_MS = 5 * 60_000;
+/** Since 2026-11-25 a deletion also replaces the address on every opt-out the
+ * account has. Before that it left them alone, so an older one proves nothing by
+ * still having its address. One written since then that does isn't finished. */
+const OPT_OUTS_REPLACED_FROM = "2026-11-26T00:00:00.000Z";
 
 /**
  * The live account is older than the deletion, so its age proves nothing. The
@@ -149,7 +162,8 @@ const DELETION_OPT_OUT_WINDOW_MS = 5 * 60_000;
  * - The opt-out the deletion wrote. DeleteUserService has always opted the user
  *   out first and replaced the address second, so the deleted account still had
  *   the address at that time. An account that was already unsubscribed gets no
- *   new row, and its older row dates nothing.
+ *   new row, and its older row dates nothing. This is strong evidence, not
+ *   proof: an ordinary unsubscribe minutes before the deletion looks the same.
  * - A change request the live account never finished, made after the deletion.
  */
 function classifyKeptAccount(
@@ -177,7 +191,11 @@ function classifyKeptAccount(
   if (live.addressRequestedAt.some((at) => at <= owner.updatedAt))
     return { kind: "kept_needs_reading", reason: "kept_move_not_after_erasure", ...kept };
   const optOut = own
-    .flatMap(({ createdAt }) => createdAt ?? [])
+    .flatMap(({ createdAt, replacement }) =>
+      createdAt !== null && (replacement === "own" || createdAt < OPT_OUTS_REPLACED_FROM)
+        ? createdAt
+        : [],
+    )
     .filter((at) => {
       const before = Date.parse(owner.updatedAt) - Date.parse(at);
       return before >= 0 && before <= DELETION_OPT_OUT_WINDOW_MS;
@@ -225,6 +243,9 @@ export function classifyReturnedSubject(subject: ReturnedSubject): ReturnedClass
     return { kind: "ambiguous", reason: "conflicting_owners" };
   if (new Set(owned.map(({ owner }) => owner.updatedAt)).size !== 1)
     return { kind: "ambiguous", reason: "conflicting_owner_clock" };
+  // The row has another account's replacement address, so it can't vouch for this one.
+  if (owned.some(({ binding }) => binding.replacement === "other"))
+    return { kind: "ambiguous", reason: "replaced_address_not_owners" };
   if (owned.some(({ binding, owner }) => binding.kind === "Contact" && !owner.scrubbed))
     return { kind: "contact_collision", reason: "contact_owner_is_live" };
   if (owned.some(({ owner }) => !owner.scrubbed))

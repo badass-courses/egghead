@@ -45,6 +45,7 @@ function returnedFixture() {
         ownerUserId: "10",
         owner: { railsUserId: "10", scrubbed: true, updatedAt: "2026-11-01T00:00:00.000Z" },
         createdAt: "2026-10-31T23:59:59.000Z",
+        replacement: "none",
       },
     ],
   });
@@ -187,6 +188,15 @@ const negativeProofCases: {
     },
     expected: { kind: "ambiguous", reason: "conflicting_owner_clock" },
   },
+  {
+    name: "an opt-out with another account's replacement address stays held",
+    change: (s) => {
+      const b = s.bindings[0];
+      assert.ok(b);
+      s.bindings.push({ ...b, optOutId: "101", replacement: "other" });
+    },
+    expected: { kind: "ambiguous", reason: "replaced_address_not_owners" },
+  },
 ];
 for (const scenario of negativeProofCases)
   void test(scenario.name, () => {
@@ -280,6 +290,33 @@ const keptCases: {
       binding.createdAt = "2026-11-01T00:00:00.001Z";
     },
     expected: reading("kept_move_undated"),
+  },
+  {
+    name: "a replaced opt-out from a deletion since the change dates the move",
+    change: (live, binding) => {
+      assert.ok(binding.owner);
+      binding.owner.updatedAt = "2026-11-30T00:00:01.000Z";
+      binding.createdAt = "2026-11-30T00:00:00.000Z";
+      binding.replacement = "own";
+      live.lastActiveAt = "2026-12-05T00:00:00.000Z";
+    },
+    expected: {
+      ...keptByOptOut,
+      erasureUpperBound: "2026-11-30T00:00:01.000Z",
+      movedAfter: "2026-11-30T00:00:00.000Z",
+    },
+  },
+  {
+    name: "one that still has its address since then isn't from a finished deletion",
+    change: (_live, binding) => {
+      assert.ok(binding.owner);
+      binding.owner.updatedAt = "2026-11-26T00:00:01.000Z";
+      binding.createdAt = "2026-11-26T00:00:00.000Z";
+    },
+    expected: {
+      ...reading("kept_move_undated"),
+      erasureUpperBound: "2026-11-26T00:00:01.000Z",
+    },
   },
   {
     name: "an opt-out with no time dates nothing",
@@ -411,6 +448,21 @@ void test("a source creation clock after capture is held rather than treated as 
   const result = await planReturnedLifts(f);
   assert.equal(result.counts.planned, 0);
   assert.equal(result.held[0]?.reason, "source_clock_after_capture");
+});
+void test("a kept account's activity or request dated after capture is held, and refused at apply", async () => {
+  const changes = [
+    { lastActiveAt: "2026-12-11T00:00:00.000Z" },
+    { addressRequestedAt: ["2026-12-11T00:00:00.000Z"] },
+  ];
+  await Promise.all(
+    changes.map(async (change) => {
+      const f = await keptLiftFixture();
+      const planned = await planReturnedLifts(f);
+      Object.assign(f.proof.subjects[0]?.liveUsers[0] ?? {}, change);
+      assert.equal(await onlyHold(f), "source_clock_after_capture");
+      await assert.rejects(applyKept(f, planned), /proof/);
+    }),
+  );
 });
 
 void test("a duplicate CB source id is held at planning and rechecked at apply", async () => {
@@ -574,6 +626,7 @@ void test("an approved kept account lifts, dated by the deletion and never by it
   assert.deepEqual(op?.kept, {
     moveProof: "deletion_opt_out",
     caseRef: null,
+    readFor: null,
     addressUnconfirmed: true,
     lastActiveAt: "2026-12-05T00:00:00.000Z",
   });
@@ -591,7 +644,8 @@ void test("an approved kept account lifts, dated by the deletion and never by it
   assert.equal(row?.railsReturnedAt, "2026-11-01T00:00:00.000Z");
   assert.equal(row?.railsReturnedUserId, "20");
   assert.equal(row?.liftedSource, "kept on Rails");
-  const again = await planReturnedLifts(f);
+  f.proof.capturedAt = new Date(APPLY_TIME).toISOString();
+  const again = await planReturnedLifts({ ...f, now: APPLY_TIME });
   assert.equal(again.counts.alreadyLifted, 1);
   assert.deepEqual(
     again.approvalOutcomes.map(({ outcome }) => outcome),
@@ -614,12 +668,29 @@ void test("activity since a re-erasure never brings a kept account back", async 
   await assert.rejects(applyKept(f, planned), /changed after plan/);
   const replanned = await planReturnedLifts({ ...f, approved: approvedList("case-1") });
   assert.equal(replanned.counts.planned, 0);
-  assert.equal(replanned.held[0]?.reason, "re_erasure_newer_than_return");
-  // At the very same moment, the erasure wins.
-  const [current] = f.snapshot.rows;
-  assert.ok(current);
-  current.reErasedAt = "2026-11-01T00:00:00.000Z";
+  assert.equal(replanned.held[0]?.reason, "kept_re_erased");
+});
+void test("a re-erasure holds a kept account even when a later write moved the deletion's time past it", async () => {
+  // Deleted on October 1, moved, erased again on October 10. Then something wrote
+  // to the deleted row on November 1, and the kept account was used after that.
+  const f = await keptLiftFixture();
+  const binding = f.proof.subjects[0]?.bindings[0];
+  const [row] = f.snapshot.rows;
+  assert.ok(binding && row);
+  binding.createdAt = "2026-10-01T00:00:00.000Z";
+  const approved = approvedList("case-1");
+  assert.equal((await planReturnedLifts({ ...f, approved })).counts.planned, 1);
+  row.reErasedAt = "2026-10-10T00:00:00.000Z";
+  assert.equal(await onlyHold({ ...f, approved }), "kept_re_erased");
+});
+void test("a return in the same moment as a re-erasure is held", async () => {
+  const f = await liftFixture();
+  const [row] = f.snapshot.rows;
+  assert.ok(row);
+  row.reErasedAt = "2026-12-01T00:00:00.000Z";
   assert.equal(await onlyHold(f), "re_erasure_newer_than_return");
+  row.reErasedAt = "2026-11-30T23:59:59.999Z";
+  assert.equal((await planReturnedLifts(f)).counts.planned, 1);
 });
 void test("a list top-up between plan and apply changes nothing, and one between proof and plan refuses", async () => {
   const f = await keptLiftFixture();
@@ -635,9 +706,18 @@ void test("apply refuses a plan whose kind or move proof isn't what the fresh pr
   const { plan } = await planReturnedLifts(f);
   const op = plan.ops[0];
   assert.ok(op?.kept);
-  const claims = [
+  const claims: (typeof plan.ops)[number][] = [
     { ...op, kept: { ...op.kept, moveProof: "leftover_change_request" as const } },
     { ...op, kind: "proven_return" as const, kept: null },
+    {
+      ...op,
+      kept: {
+        ...op.kept,
+        moveProof: "read_by_person",
+        caseRef: "case-1",
+        readFor: "kept_contact_only",
+      },
+    },
   ];
   await Promise.all(
     claims.map(async (claim) => {
@@ -677,15 +757,21 @@ void test("a kept account needs a person's approval and both deletion files", as
   );
 });
 void test("only a named case lets a person's reading stand in for a dated move", async () => {
-  const cases: ((subject: ReturnedSubject) => void)[] = [
-    (s) => Object.assign(s.bindings[0] ?? {}, { createdAt: "2026-10-16T09:00:00.000Z" }),
-    (s) => Object.assign(s.bindings[0] ?? {}, { kind: "Contact" }),
-    (s) => Object.assign(s.liveUsers[0] ?? {}, { plainAddress: false }),
-    (s) =>
-      Object.assign(s.liveUsers[0] ?? {}, { addressRequestedAt: ["2026-10-01T00:00:00.000Z"] }),
+  const cases: [readFor: string, change: (subject: ReturnedSubject) => void][] = [
+    [
+      "kept_move_undated",
+      (s) => Object.assign(s.bindings[0] ?? {}, { createdAt: "2026-10-16T09:00:00.000Z" }),
+    ],
+    ["kept_contact_only", (s) => Object.assign(s.bindings[0] ?? {}, { kind: "Contact" })],
+    ["kept_address_spelling", (s) => Object.assign(s.liveUsers[0] ?? {}, { plainAddress: false })],
+    [
+      "kept_move_not_after_erasure",
+      (s) =>
+        Object.assign(s.liveUsers[0] ?? {}, { addressRequestedAt: ["2026-10-01T00:00:00.000Z"] }),
+    ],
   ];
   await Promise.all(
-    cases.map(async (change) => {
+    cases.map(async ([readFor, change]) => {
       const f = await keptLiftFixture();
       const subject = f.proof.subjects[0];
       assert.ok(subject);
@@ -693,7 +779,7 @@ void test("only a named case lets a person's reading stand in for a dated move",
       const { approved: _none, ...unread } = f;
       const held = (await planReturnedLifts(unread)).held[0];
       assert.equal(held?.kind, "kept_needs_reading");
-      assert.match(held.reason, /^kept_/);
+      assert.equal(held.reason, readFor);
       const noCase = await planReturnedLifts(f);
       assert.equal(noCase.held[0]?.reason, "approval_needs_case_reference");
       assert.deepEqual(noCase.approvalOutcomes[0], {
@@ -706,6 +792,7 @@ void test("only a named case lets a person's reading stand in for a dated move",
       assert.deepEqual(planned.plan.ops[0]?.kept, {
         moveProof: "read_by_person",
         caseRef: "case-1",
+        readFor,
         addressUnconfirmed: true,
         lastActiveAt: "2026-12-05T00:00:00.000Z",
       });
@@ -812,7 +899,7 @@ void test("apply reads the deletion requests again and refuses when they changed
   const before = structuredClone(f.snapshot.rows);
   const refusals: [Partial<Parameters<typeof applyReturnedLifts>[0]>, RegExp][] = [
     [{ loadDeletionRequests: undefined }, /needs current deletion requests/],
-    [{ loadDeletionRequests: async () => deletionFiles(PLAN_TIME) }, /newly captured/],
+    [{ loadDeletionRequests: async () => deletionFiles(PLAN_TIME) }, /captured after the plan/],
     [
       { loadDeletionRequests: async () => deletionFiles(at, { pending: [hash] }) },
       /requested since the plan/,
@@ -825,10 +912,19 @@ void test("apply reads the deletion requests again and refuses when they changed
       {
         loadDeletionRequests: async () => ({
           ...deletionFiles(at),
-          open: deletionFiles("2026-12-09T23:55:59.999Z").open,
+          open: deletionFiles(PLAN_TIME).open,
         }),
       },
-      /stale or future/,
+      /captured after the plan/,
+    ],
+    [
+      {
+        loadDeletionRequests: async () => ({
+          ...deletionFiles(at),
+          pending: deletionFiles(PLAN_TIME).pending,
+        }),
+      },
+      /captured after the plan/,
     ],
   ];
   await Promise.all(
@@ -888,6 +984,7 @@ export async function liftFixture() {
   user.identityHmac = hash;
   const proof = returnedProofSchema.parse({
     format: "egghead-returned-payer-proof/v2",
+    optOutsWithoutHash: 0,
     capturedAt: "2026-12-10T00:00:00.000Z",
     challenge: "plan",
     complete: true,

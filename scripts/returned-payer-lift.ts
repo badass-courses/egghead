@@ -55,10 +55,11 @@ const collectorRefusal =
   /^RETURNED_PAYER_PROOF_REFUSED (step=[a-z_]{1,32} rows=\d{1,12} code=[a-z_]{1,40})$/m;
 /** Runs a custody-owned executable. It gets its own reader capability, never the
  * target writer URL. */
-async function custodyReader(
+export async function custodyReader(
   source: "proof" | "pending",
   path: string,
   extra: Record<string, string> = {},
+  timeout = 60_000,
 ) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => name !== "RETURNED_LIFT_DATABASE_URL"),
@@ -66,12 +67,22 @@ async function custodyReader(
   const captured = await exec(path, [], {
     encoding: "utf8",
     env: { ...env, NODE_ENV: process.env.NODE_ENV, ...extra },
-    timeout: 60_000,
+    timeout,
     maxBuffer: 32 * 1024 * 1024,
   }).catch((error: unknown) => {
-    const stderr: unknown = error instanceof Error ? Reflect.get(error, "stderr") : null;
+    const detail = (name: string): unknown =>
+      error instanceof Error ? Reflect.get(error, name) : null;
+    // Too much output also kills the reader, but sets a code.
+    if (detail("killed") === true && !detail("code"))
+      throw new LiftInputError(
+        `The ${source} reader ran for ${timeout / 1000} seconds and was stopped.`,
+      );
+    const stderr = detail("stderr");
     // Only a whole line in the collector's own shape: a step, a count and a code.
-    const refusal = typeof stderr === "string" ? collectorRefusal.exec(stderr)?.[1] : undefined;
+    const refusal =
+      source === "proof" && typeof stderr === "string"
+        ? collectorRefusal.exec(stderr)?.[1]
+        : undefined;
     if (refusal) throw new LiftInputError(`The Rails proof script stopped at ${refusal}.`);
     throw new Error(`Returned ${source} reader unavailable`);
   });
@@ -105,6 +116,9 @@ export async function runReturnedPayerLift(argv: string[]) {
       apply: { type: "boolean", default: false },
     },
   });
+  // An unset shell variable arrives as "", and must not read as "not given".
+  for (const [name, value] of Object.entries(values))
+    if (value === "") throw new LiftInputError(`--${name} is empty. Is its variable set?`);
   const command = z
     .enum(["candidates", "plan", "apply", "lift-check", "rearm"])
     .parse(values.command);
@@ -119,15 +133,22 @@ export async function runReturnedPayerLift(argv: string[]) {
     required(values.proof);
     required(values.plan);
     required(values.held);
-    if (Boolean(values.approved) !== Boolean(values.approvals))
+    if ((values.approved === undefined) !== (values.approvals === undefined))
       throw new LiftInputError("--approved and --approvals go together: a list, and its outcome.");
-    if (Boolean(values.pending) !== Boolean(values.open))
+    if ((values.pending === undefined) !== (values.open === undefined))
       throw new LiftInputError("--pending and --open go together. One alone misses requests.");
   }
   const plan =
     command === "apply"
       ? parseLiftPlan(await custodyFile(required(values.plan)), required(values.hash))
       : null;
+  if (
+    plan?.deletionRequestsSha256 === null &&
+    (values.pending ?? values["pending-reader"] ?? values.open) !== undefined
+  )
+    throw new LiftInputError(
+      "This plan didn't check for deletion requests, so apply can't either. Make a new plan with --pending and --open.",
+    );
   const writing = (command === "apply" || command === "rearm") && values.apply;
   const { db, target } = await connectBridge({
     raw: required(process.env["RETURNED_LIFT_DATABASE_URL"]),

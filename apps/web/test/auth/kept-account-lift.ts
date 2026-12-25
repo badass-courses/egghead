@@ -178,6 +178,7 @@ export async function openKeptAccount(url: string, key: string) {
     const proof = (capturedAt: string, challenge: string) =>
       returnedProofSchema.parse({
         format: "egghead-returned-payer-proof/v2",
+        optOutsWithoutHash: 0,
         capturedAt,
         challenge,
         complete: true,
@@ -206,6 +207,7 @@ export async function openKeptAccount(url: string, key: string) {
                 ownerUserId: "10",
                 owner: { railsUserId: "10", scrubbed: true, updatedAt: erased },
                 createdAt: at(-minutes(60 * 24 * 30) - 1000),
+                replacement: "own",
               },
             ],
           },

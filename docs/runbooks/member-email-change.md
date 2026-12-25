@@ -149,13 +149,25 @@ with it, or gets no access there, even though the account they pay with is fine.
 **Park the spare instead of deleting it.** Parking means changing its address in Rails to
 one nobody uses, which blocks nothing.
 
-1. **Pick an address that can't receive mail.** It must not look like
-   `user_<id>_<8 hex characters>@example.com`. Rails writes that when it deletes someone,
-   so the account would count as erased.
+**Before you touch the spare, both of these must be true. If either isn't, stop and page
+Piston.**
+
+- **The member has opened a link sent to the spare's address.** Their word isn't enough. The
+  spare could be someone else's account, and parking it would lock that person out.
+- **The spare has nothing of its own:** no plan, no purchase and no team seat.
+
+Then:
+
+1. **Use `parked-<spare's Rails id>@example.com`.** Nobody can receive mail there. Don't use
+   another domain, because Rails has new addresses checked and may refuse it. Never use
+   `user_<id>_<8 hex characters>@example.com`. Rails writes that when it deletes someone, so
+   the account would count as erased.
 2. **Change the spare's address first.** Rails passes the new address on to Stripe and to
    the contact record.
 3. **Check every contact of the spare.** Rails can't give two contacts the same address, so
-   a second one can keep the freed address without an error. None may still have it.
+   a second one can keep the freed address without an error. If one still has it, change that
+   contact to `parked-<spare's Rails id>-contact-<contact id>@example.com` and check them all
+   again. Don't go on until none has it.
 4. **Only then unsubscribe the spare.** Rails stores an unsubscribe by address, for the
    account and for each of its contacts. Any other order can unsubscribe the account the
    member keeps.
@@ -175,7 +187,8 @@ close the case before it's done:
    - `present` is 0: it isn't blocked now. The next suppression load adds it, so check
      again after that load.
    - `present` is 1 and `activeLifts` is 0: it's blocked. Go on.
-   - `activeLifts` is 1: it's already lifted.
+   - `activeLifts` is 1: it's already lifted. The command also exits with code 2 and names
+     `pnpm erasure:rearm`. That's expected here. Don't run it: it would block the address again.
 
 2. **Lift it only if the member proved the address by opening a link sent to it.** If
    Support or anyone else typed it in, get that proof first.
@@ -183,7 +196,7 @@ close the case before it's done:
    the reference.
 4. Check that the member can sign in with the address and has their access.
 
-**If this script refuses with `ADDRESS_SUPPRESSED`, stop and page Piston.** It refuses a
+**If `pnpm member:email-change` refuses with `ADDRESS_SUPPRESSED`, stop and page Piston.** It refuses a
 suppressed address even after a lift, and the lift needs the account to have the address
 already. Don't edit the suppression table to get past it.
 

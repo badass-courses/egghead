@@ -28,15 +28,16 @@ A kept account needs all of these:
 3. The address moved to it after the deletion.
 4. It has been used since the deletion.
 5. Nobody has asked for that account or address to be deleted.
-6. A person has read the case and approved it.
+6. The address hasn't been erased again since the first deletion. If it has, the account is held as `kept_re_erased`, whatever the times say.
+7. A person has read the case and approved it.
 
 Rails doesn't record when an address moves. A finished change request is deleted, and `users.email` being unique shows only that the deleted account let go of the address at some point, perhaps long before. So the plan names what dates the move, as `moveProof`:
 
-| `moveProof`               | What it means                                                                                                                                                                                |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `deletion_opt_out`        | The deletion wrote its own opt-out, at most five minutes before its last write. Rails opts the user out first and replaces the address second, so the deleted account still had the address. |
-| `leftover_change_request` | The live account asked for this address after the deletion and never finished that request. Rails takes a request only while no account has the address.                                     |
-| `read_by_person`          | The records can't date the move. A person read the case, and the approved list gives its reference.                                                                                          |
+| `moveProof`               | What it means                                                                                                                                                                                                                                                                                        |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deletion_opt_out`        | The deletion wrote its own opt-out, at most five minutes before its last write. Rails opts the user out first and replaces the address second, so the deleted account still had the address. This is strong evidence, not proof: an ordinary unsubscribe minutes before the deletion looks the same. |
+| `leftover_change_request` | The live account asked for this address after the deletion and never finished that request. Rails takes a request only while no account has the address.                                                                                                                                             |
+| `read_by_person`          | The records can't date the move. A person read the case, and the approved list gives its reference.                                                                                                                                                                                                  |
 
 These always need `read_by_person`. The held list shows the reason until someone approves them:
 
@@ -47,13 +48,20 @@ These always need `read_by_person`. The held list shows the reason until someone
 | `kept_contact_only`           | The deleted account is linked only through a contact, so nothing shows the account had the address.                                                              |
 | `kept_address_spelling`       | The live address has capitals or outer spaces, so the two may match by spelling alone. An alias such as `+news` is a different address and never matches.        |
 
-A person can't approve past anything else: a ban, a second live account, a second deleted account, `kept_not_active_since` or `open_deletion_request`.
+The plan keeps that reason as `readFor`, next to the case reference. Apply refuses if the reason is a different one by then.
+
+A person can't approve past anything else: a ban, a second live account, a second deleted account, `kept_re_erased`, `kept_not_active_since` or `open_deletion_request`. Page Piston about those.
+
+Two more hold either kind of lift, for that person only:
+
+- **`missing_owner_link`:** an opt-out for the address has no owner. Rails leaves one like that when someone unsubscribed by address alone.
+- **`replaced_address_not_owners`:** an opt-out has the replacement address of a different account, so its records contradict each other.
 
 **`lastActiveAt` isn't proof that the member signed in.** It moves on any signed-in request, including one from an old session, and when staff view the site as that person. Don't treat it as proof when you read a case.
 
 **`addressUnconfirmed`** means the account may have taken the address without opening a link sent to it. Check that the address does belong to this account's holder now. Without the flag, staff could still have typed the address in, so check anyway if anything looks odd.
 
-`railsReturnedAt` for a kept account is the deletion's upper bound, not its last activity. A later erasure always beats it, and using the site can't undo one.
+`railsReturnedAt` for a kept account is the last write to the deleted account, never its own last activity. That isn't when the address moved. It can be later than a second erasure, which is why `kept_re_erased` holds every such account. After a lift, `pnpm erasure:rearm` ends it when the address is erased again.
 
 Private plans retain opaque CB account IDs and old/new Rails account IDs. They are customer-linked identifiers, not anonymous telemetry, and stay in mode-0600 custody outside the repo and Brain. Plans contain a row-state fingerprint for exact drift detection, never raw free-text suppression or lift provenance. Regenerate pre-review plans with the new shape. Never copy plan contents into outputs: Rails IDs and pre-HMAC normalised addresses are forbidden in receipts, journals, other output artifacts, stdout/stderr and rejection messages/stacks.
 
@@ -72,6 +80,10 @@ The operator configures separate reader/writer username pins and an approved `RE
 2. The approved Rails reader wrapper runs `scripts/rails-returned-payer-proof.rb` in Rails, with `RETURNED_LIFT_CANDIDATES_FILE` pointing at that file and an initial `RETURNED_LIFT_PROOF_CHALLENGE`. It must capture stdout directly to a mode-0600 private proof file, never a log. The collector uses a repeatable-read, read-only transaction and SELECTs only. It scans Users, Mailkick bindings, Contact owner links, unfinished email change requests and OAuth provider observations, so the reader needs SELECT on all of them. `scripts/rails-erasure-cb-support.rb` must sit beside it. It prioritizes Rails active, unexpired account-subscription links through scoped owner/member roles; that flag is not an independent Stripe billing attestation.
 
    A refusal is one line on stderr, such as `RETURNED_PAYER_PROOF_REFUSED step=load_opt_outs rows=12 code=source_hash_conflict`: the step it stopped in, how many of that step's rows it had done, and a code from a fixed list. It never has a value, an id or an address. **The wrapper must pass that line on.** `source_hash_conflict` means a row's address and its hash disagree, and the address isn't one Rails writes when it deletes someone.
+
+   If the reader itself takes over 60 seconds, the command says `The proof reader ran for 60 seconds and was stopped`. That is a slow read, not a refusal.
+
+   **`optOutsWithoutHash`** in the plan's report counts opt-outs whose address was replaced and that have no hash. Nobody can say whose address those were. One could hide a second deleted account for an address in the plan, so tell Piston if it isn't 0.
 
    Proof files from before account activity was read (`v1`) are refused. Collect a new one.
 
@@ -131,7 +143,9 @@ The operator configures separate reader/writer username pins and an approved `RE
      --proof-reader "$APPROVED_READER_WRAPPER" --receipt "$PRIVATE/lift-receipt.json"
    ```
 
-   If the plan read the deletion files, add `--pending-reader "$CUSTODY_PENDING_READER" --open "$PRIVATE/open-erasure.json"`, both freshly captured. Apply refuses the whole plan if anyone in it has asked to be deleted since.
+   If the plan read the deletion files, add `--pending-reader "$CUSTODY_PENDING_READER" --open "$PRIVATE/open-erasure.json"`, both captured after the plan. Apply refuses older ones, and refuses the whole plan if anyone in it has asked to be deleted since. If the plan didn't read the deletion files, apply refuses these flags. Make a new plan with `--pending` and `--open` instead.
+
+   An empty flag value is refused too. It usually means that a shell variable isn't set.
 
    The reader wrapper receives a fresh random challenge. It must collect new source proof, not replay the plan's file. The target writer URL is removed from its environment. Capture precedes target locks; proof freshness is checked again after locking. Source facts, target identity and row state must still match. The transaction writes only lift/provenance metadata plus audit, reads back exactly and preserves earlier verified self-sign-in time/source. `railsReturnedAt` records the proved Rails account creation time, or the deletion's upper bound for a kept account, never proof capture time. The audit row names the kind, and for a kept account its `moveProof`. A repeated committed plan is an audited no-op; changed/re-armed rows refuse replay.
 
