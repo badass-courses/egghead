@@ -243,8 +243,9 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     .flatMap(([userId, events]) => {
       const history = namesNoAddress(events) ? historyOf(userId) : null;
       if (history === null || history.held !== null) return [];
-      const { firstStartedAt, lastCompletedAt } = history;
-      return [{ account: railsAccountHmac(userId, input.key), firstStartedAt, lastCompletedAt }];
+      const { firstStartedAt, firstCompletedAt, lastCompletedAt } = history;
+      const account = railsAccountHmac(userId, input.key);
+      return [{ account, firstStartedAt, firstCompletedAt, lastCompletedAt }];
     })
     .toSorted((a, b) => a.account.localeCompare(b.account));
   const completionReceipt = {

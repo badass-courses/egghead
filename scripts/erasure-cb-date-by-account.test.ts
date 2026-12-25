@@ -40,7 +40,9 @@ const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure
 const deletionOptOut = { email_hmac: hmac, created_at: "2026-11-28T10:00:00.012Z" };
 const deletion = {
   firstStartedAt: "2026-11-28T10:00:00.000Z",
-  lastCompletedAt: "2026-11-28T10:00:02.000Z",
+  firstCompletedAt: "2026-11-28T10:00:02.000Z",
+  // It ran again two days later, on the scrambled account.
+  lastCompletedAt: "2026-11-30T10:00:02.000Z",
 };
 type Models = Record<string, Record<string, unknown>[]>;
 type Case = {
@@ -57,11 +59,13 @@ async function evidenceFor(input: Case) {
   const models = z
     .record(z.string(), z.array(z.record(z.string(), z.unknown())))
     .parse(JSON.parse(await readFile(file("rails-models.json"), "utf8")));
-  // Account 2 was erased. A contact's opt-out still says whose address it was.
+  // Account 2 was erased. The opt-out from that deletion says whose address it was.
   Object.assign(models["User"]?.find((row) => row["id"] === 2) ?? {}, {
     email: "user_2_abcdef12@example.com",
   });
   Object.assign(models["Mailkick::OptOut"]?.[0] ?? {}, {
+    user_type: "User",
+    user_id: 2,
     email: "user_2_abcdef12@example.com",
     ...deletionOptOut,
   });
@@ -131,14 +135,11 @@ void test("an erased account's own log dates its address, from the first start",
   assert.equal(evidence.lastDeletionCompletedAt, deletion.lastCompletedAt);
   assert.equal(evidence.authoritySource, "axiom-completed-deletion-start");
   // Two opt-outs for one account are still one account.
-  const both = await evidenceFor({ models: optOut({ user_type: "User", user_id: 2 }) });
+  const both = await evidenceFor({ models: optOut({ user_type: "Contact", user_id: 7 }) });
   assert.equal(both.erasureAt, deletion.firstStartedAt);
-  // The deletion's own opt-out can be the account's instead of a contact's, and
-  // as early as the first start or as late as the last completion.
-  await sequence(["firstStartedAt", "lastCompletedAt"] as const, async (edge) => {
-    const own = await evidenceFor({
-      models: setOptOut({ user_type: "User", user_id: 2, created_at: deletion[edge] }),
-    });
+  // The opt-out can be as early as the first start or as late as the first completion.
+  await sequence(["firstStartedAt", "firstCompletedAt"] as const, async (edge) => {
+    const own = await evidenceFor({ models: setOptOut({ created_at: deletion[edge] }) });
     assert.equal(own.erasureAt, deletion.firstStartedAt, edge);
   });
 });
@@ -196,8 +197,20 @@ const undated: Record<string, Case> = {
       })(models);
     },
   },
+  // Rails opts the contacts out in the same deletion. Somebody else can have the address.
+  "the address belongs only to a contact of the account": {
+    models: (models) => {
+      setOptOut({ email_hmac: "b".repeat(64) })(models);
+      optOut({
+        user_type: "Contact",
+        user_id: 7,
+        email: "user_2_abcdef12_contact_7@example.com",
+        ...deletionOptOut,
+      })(models);
+    },
+  },
   "they had opted out before they were deleted": {
-    models: setOptOut({ user_type: "User", user_id: 2, created_at: "2022-09-22T10:00:00.000Z" }),
+    models: setOptOut({ created_at: "2022-09-22T10:00:00.000Z" }),
   },
   "the opt-out from the deletion isn't hashed": {
     models: setOptOut({ email: address, email_hmac: null }),
@@ -206,7 +219,10 @@ const undated: Record<string, Case> = {
   "the opt-out is a millisecond older than the first start": {
     models: setOptOut({ created_at: "2026-11-28T09:59:59.999Z" }),
   },
-  "the opt-out is a millisecond newer than the last completion": {
+  "the opt-out is from between two deletions of the account": {
+    models: setOptOut({ created_at: "2026-11-29T10:00:00.000Z" }),
+  },
+  "the opt-out is a millisecond newer than the first completion": {
     models: setOptOut({ created_at: "2026-11-28T10:00:02.001Z" }),
   },
   "the account isn't erased": { models: setEmail("someone@example.invalid") },

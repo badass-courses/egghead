@@ -13,7 +13,12 @@ export function fixtureAuthority(input: {
   candidateBytes: string;
   records: { hmac: string; erasedAt: string }[];
   candidateCount: number;
-  withoutAddress?: { account: string; firstStartedAt: string; lastCompletedAt: string }[];
+  withoutAddress?: {
+    account: string;
+    firstStartedAt: string;
+    firstCompletedAt: string;
+    lastCompletedAt: string;
+  }[];
   heldByAddress?: string[];
 }) {
   const endTime = "2026-12-02T18:00:00.000Z";

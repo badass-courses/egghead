@@ -206,9 +206,9 @@ module ErasureCbSupport
     raise 'date_authority_held_by_address' unless held_by_address.is_a?(Array) && held_by_address == held_by_address.uniq.sort && (held_by_address - targets).empty? && (held_by_address & events.map { |row| row.fetch('hmac') }).empty?
     without_address = authority.fetch('withoutAddress')
     accounts = without_address.map do |row|
-      exact_keys(row, %w[account firstStartedAt lastCompletedAt], 'date_authority_account_keys')
-      first, last = row.fetch('firstStartedAt'), row.fetch('lastCompletedAt')
-      raise 'date_authority_account_time' unless [first, last].all? { |value| authority_time(value).utc.iso8601(3) == value } && first >= start_time && last > first && last < end_time
+      exact_keys(row, %w[account firstStartedAt firstCompletedAt lastCompletedAt], 'date_authority_account_keys')
+      first, completed, last = row.fetch('firstStartedAt'), row.fetch('firstCompletedAt'), row.fetch('lastCompletedAt')
+      raise 'date_authority_account_time' unless [first, completed, last].all? { |value| authority_time(value).utc.iso8601(3) == value } && first >= start_time && completed > first && last >= completed && last < end_time
       row.fetch('account')
     end
     raise 'date_authority_accounts' unless accounts.length == receipt.fetch('withoutAddress') && accounts == accounts.uniq.sort && accounts.all? { |value| value.match?(/\A[a-f0-9]{64}\z/) }
