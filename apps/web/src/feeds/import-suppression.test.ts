@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mysqlSuppressionLookup } from "../access/erasure-suppression";
 import { createEggheadMysqlConnection } from "../db/local-docker";
 import { assertFeedSourceHmacs, importBatch, runLegacyFeedTokenImport } from "./token-import-run";
 import { parseLegacyFeedTokenExport } from "./token-import";
@@ -206,6 +207,14 @@ describe("addresses lifted for one Rails account", () => {
     change();
     expect(await feed()).toBe(0);
     expect(await progress()).toBe(0);
+  });
+  it("a source address alone is held too when the key is missing", async () => {
+    const { contains } = mysqlSuppressionLookup(await createEggheadMysqlConnection(), () =>
+      now.getTime(),
+    ).forAccount("1");
+    expect(await contains(hmac(fixture.source))).toBe(false);
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "");
+    expect(await contains(hmac(fixture.source))).toBe(true);
   });
   it("both stop when a lift can't be read", async () => {
     fixture.lifts = [lift(fixture.source, { liftedAt: "soon" })];

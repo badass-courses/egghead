@@ -718,10 +718,11 @@ describe.skipIf(!testDatabaseUrl)(
 
     it("imports a lifted member's history for the Rails account the lift names, and no other", async () => {
       const email = "alpha@example.test";
+      // An older erasure, the return and the lift, all within one second.
       const run = async (railsReturnedUserId: string) => {
         await db.execute("DELETE FROM egghead_ErasureSuppression");
         await db.execute(
-          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02', '2025-12-01', ?)",
+          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, reErasedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02 00:00:00.300', '2025-12-02 00:00:00.200', '2025-12-02 00:00:00.100', ?)",
           [await suppressionHmac(email, "synthetic-progress-fixture-key"), railsReturnedUserId],
         );
         const receipt = await runProgressImport({
