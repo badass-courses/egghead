@@ -259,8 +259,6 @@ export async function setup() {
     return {
       argv: [
         "--apply",
-        "--grant-writer-paused",
-        "lockjaw-env-readback:synthetic-writer-off",
         "--sentinel-guard-live",
         (await guardFixture()).sha,
         ...writerArgs,

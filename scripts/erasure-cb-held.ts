@@ -30,8 +30,10 @@ const sameRow = (left: Row, right: Row) =>
 
 /** The row now looks as this rolled-back statement would have left it. */
 function showsChange(change: Change, now: Row | undefined): boolean {
-  if (change.set === null) return now === undefined;
-  if (!now) return false;
+  // The rows compared are the person's own. A row the statement would have moved
+  // to someone else is missing here, just as a deleted one is.
+  if (!now) return true;
+  if (change.set === null) return false;
   return Object.entries(change.set).some(
     ([column, value]) =>
       !sameWrittenValue(column, change.before[column], value) &&

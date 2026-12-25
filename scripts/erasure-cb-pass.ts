@@ -476,8 +476,19 @@ const holdOnePerson: ReadonlySet<string> = new Set([
   "TRANSACTION_COMMIT_BUDGET_EXCEEDED",
   ...commitCheckHolds,
 ]);
+/**
+ * The number of an error the database itself sent. A broken connection has an
+ * errno too, a negative one from the operating system and without a SQL state.
+ * That one says nothing about the statement, so it isn't counted here.
+ */
 const errnoOf = (error: unknown): number | null =>
-  typeof error === "object" && error !== null && "errno" in error && typeof error.errno === "number"
+  typeof error === "object" &&
+  error !== null &&
+  "errno" in error &&
+  typeof error.errno === "number" &&
+  error.errno > 0 &&
+  "sqlState" in error &&
+  typeof error.sqlState === "string"
     ? error.errno
     : null;
 /**
@@ -660,6 +671,8 @@ export async function runCli(
   )
     refuse("PINNED_BATCH_OR_WINDOW_CHANGED");
   if (pinned && pinned.source !== source) refuse("SOURCE_MISMATCH");
+  // The approval was given for a run with the writers in this state.
+  if (pinned && sha(pinned.writers) !== sha(writers)) refuse("WRITERS_STATE_CHANGED");
   const railsBytes = args["rails-evidence"]
     ? await pinnedFile(args["rails-evidence"], args["rails-sha"], "RAILS_EVIDENCE_PIN_REQUIRED")
     : null;
@@ -1522,9 +1535,57 @@ export async function runCli(
     );
     const readbackPending = new Set<string>(),
       retrySubjects = new Set<string>();
-    // Every change sent in a transaction that didn't commit, for the held readback.
+    // Every change sent in a transaction that didn't commit, or that we can't say
+    // committed, for the held readback.
     const undone: Change[] = [];
+    const committedIds = new Set<string>();
     const indexSubjects = new Map<string, LegacyIndexSubject>();
+    const expectedNow = (id: string, before: Snapshot, committed: Change[]) =>
+      heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed);
+    /**
+     * Save what a later, read-only look needs. Every apply leaves one, however it
+     * ended: a writer can add a row about someone after the last scan has passed
+     * its table, so nobody is finished until a later scan finds nothing.
+     */
+    const saveReadback = async () => {
+      const done = deletePlan.candidates.filter((candidate) => committedIds.has(candidate.id));
+      const committed = done.flatMap((candidate) => candidate.changes);
+      const bytes = sealPlan(
+        readbackSchema.parse({
+          kind: "readback-v3",
+          journal: (await readFile(out, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line)),
+          writers,
+          source,
+          schema,
+          receiptSha: sha(pinnedBytes),
+          sentinelGuardLive,
+          // The index key generation the sealed HMACs and markers were made under.
+          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
+          supportFaults: faults,
+          deleted: done.map(({ id, hmac, changes }) => ({
+            id,
+            hmac,
+            changes,
+            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
+          })),
+          held: [...targetById]
+            .filter(([id]) => !committedIds.has(id))
+            .map(([id, before]) => ({
+              id,
+              hmac: (discovery.matches.get(id) ?? refuse("HELD_MATCH_MISSING")).hmac,
+              anchorOnly: oversizedSubjects.has(id) || slowSubjects.has(id),
+              expected: expectedNow(id, before, committed),
+            })),
+          undone,
+        }),
+        key,
+      );
+      await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
+      return { readbackPlan: basename(`${out}.readback-sealed`), readbackSha256: sha(bytes) };
+    };
     try {
       let sentinelInserts = 0;
       await sequence(deletePlan.candidates, async (candidate) => {
@@ -1619,8 +1680,9 @@ export async function runCli(
           );
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
           // The same reads as above, through the same code, on the second connection.
-          // What still gets past: a row committed in the moment between this and COMMIT,
-          // or a copy in a column only the full scan covers. The final scan finds both.
+          // What still gets past: a row added to a table between this read of that table
+          // and COMMIT, or a copy in a column only the full scan covers. The final scan
+          // looks for both.
           const moved = await commitCheck.compare(
             fresh,
             async (witness) => {
@@ -1660,6 +1722,7 @@ export async function runCli(
           if (deps.commit) await deps.commit(db, commitTimeout);
           else await db.query({ sql: "COMMIT", timeout: commitTimeout });
           state = "commit-acknowledged";
+          committedIds.add(candidate.id);
           if (sentinelEffect === "created") sentinelInserts++;
           await journal({
             event: "user_committed",
@@ -1674,7 +1737,9 @@ export async function runCli(
           });
         } catch (error) {
           const code = errorCode(error);
-          const rollbackNeeded = state === "open" || state === "commit-requested";
+          // Never after COMMIT was sent: a ROLLBACK can't change how that ended, and
+          // its "yes" would read as proof that nothing was committed.
+          const rollbackNeeded = state === "open";
           // Record the original cause BEFORE rollback; rollback itself may fail.
           try {
             await journal({
@@ -1693,8 +1758,10 @@ export async function runCli(
             });
           }
           let rollbackAcknowledged = !rollbackNeeded;
-          undone.push(...sent);
-          if (state === "open" && timedOutHere(error)) {
+          if (state !== "commit-acknowledged") undone.push(...sent);
+          if (state === "commit-requested") {
+            db.destroy();
+          } else if (rollbackNeeded && timedOutHere(error)) {
             db.destroy();
             rollbackAcknowledged = await rolledBackAfterClose(candidate.id);
             if (rollbackAcknowledged)
@@ -1805,11 +1872,8 @@ export async function runCli(
         scanMs: monotonicNow() - rediscoveryStarted,
         ...finalFindings,
       });
-      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
 
       const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
-      const expectedNow = (id: string, before: Snapshot) =>
-        heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed);
       let heldDataChanged = 0;
       await sequence([...targetById], async ([id, before]) => {
         if (deleteIds.has(id)) return;
@@ -1835,7 +1899,7 @@ export async function runCli(
         }
         const changed = heldChanges({
           columns,
-          expected: expectedNow(id, before),
+          expected: expectedNow(id, before, committed),
           now: heldOwnSnapshot(after, id),
           committed,
           undone,
@@ -1884,51 +1948,18 @@ export async function runCli(
             });
         },
       );
+      // Only now: what the scan found is about erased people, and the held ones
+      // had to be compared either way.
+      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+      const savedReadback = await saveReadback();
       if (readbackPending.size || slowSubjects.size || retrySubjects.size || vanished.length) {
-        const saved = readbackSchema.parse({
-          kind: "readback-v3",
-          journal: (await readFile(out, "utf8"))
-            .trim()
-            .split("\n")
-            .map((line) => JSON.parse(line)),
-          writers,
-          source,
-          schema,
-          receiptSha: sha(pinnedBytes),
-          sentinelGuardLive,
-          // The index key generation the sealed HMACs and markers were made under.
-          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
-          supportFaults: faults,
-          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({
-            id,
-            hmac,
-            changes,
-            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
-          })),
-          held: [...targetById]
-            .filter(([id]) => !deleteIds.has(id))
-            .map(([id, before]) => {
-              const match = discovery.matches.get(id);
-              if (!match) refuse("HELD_MATCH_MISSING");
-              return {
-                id,
-                hmac: match.hmac,
-                anchorOnly: oversizedSubjects.has(id) || slowSubjects.has(id),
-                expected: expectedNow(id, before),
-              };
-            }),
-          undone,
-        });
-        const bytes = sealPlan(saved, key);
-        await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
         await journal({
           event: "readback_pending",
           pending: readbackPending.size,
           deferred: slowSubjects.size,
           retry: retrySubjects.size,
           cleanupAuthorized: false,
-          readbackPlan: basename(`${out}.readback-sealed`),
-          readbackSha256: sha(bytes),
+          ...savedReadback,
         });
         return faults.length ? 4 : 2;
       }
@@ -1940,16 +1971,22 @@ export async function runCli(
         ...guestLedgerDiagnostics(guestLedger),
         heldBillingChecked: heldStripe !== null,
         backupBranch: backup.branch,
+        ...savedReadback,
         destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
       });
       return faults.length ? 4 : 0;
     } catch (error) {
+      const savedReadback = await saveReadback().catch((saveError: unknown) => {
+        emit({ event: "readback_plan_failed", code: errorCode(saveError) });
+        return {};
+      });
       try {
         await journal({
           event: "apply_stopped",
           code: errorCode(error),
           backupBranch: backup.branch,
           cleanupAuthorized: false,
+          ...savedReadback,
         });
       } catch {
         emit({ event: "journal_failed", code: errorCode(error) });
