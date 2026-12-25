@@ -920,14 +920,18 @@ the same alert and receipts as any other hold. Then a last step marks the order
 still says `pay_open`. The hold and its own alert stand. `reference` matches the
 one on the `paid-checkout-without-access` line:
 
-| `reason`    | What it means                                             | What to do                                                                 |
-| ----------- | --------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `failed`    | Stripe or the database didn't answer                      | Rerun or resend, as above. The next hold records it, or the order finishes |
-| `unpaid`    | Stripe no longer shows the session as complete and paid   | Read the session in Stripe before anything else                            |
-| `unmatched` | The buyer's record names another session, or there's none | Find which session was paid, and tell Piston                               |
+| `reason`    | What it means                                                                                                                          | What to do                                                                                                            |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `failed`    | Stripe or the database didn't answer, or team writes are closed                                                                        | Reopen team writes if they're closed. Then rerun or resend, as above: the next hold records it, or the order finishes |
+| `unpaid`    | Stripe no longer shows the session as complete and paid                                                                                | Read the session in Stripe before anything else                                                                       |
+| `unmatched` | The buyer's record names another session, or we found no record: the session names no buyer, or their email has changed since checkout | Find which session was paid, and tell Piston                                                                          |
 
-After a refund, tell Piston before you tell the buyer they can buy again: the
-order stays `paid_pending` until it's closed.
+Nothing reruns it for you: the run has ended as `skipped`, so a person has to
+rerun it or resend the event.
+
+After a refund, tell Piston before you tell the buyer they can buy again. The
+order stays `paid_pending`, and nothing closes a refunded one yet, so checkout
+keeps refusing them.
 
 ### Paid team delivery and production team writes
 

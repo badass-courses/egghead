@@ -16,14 +16,19 @@ const paidSession = z.object({
   id: z.string().min(1),
   status: z.literal("complete"),
   payment_status: z.literal("paid"),
-  metadata: z.union([
-    z.object({ signup_intent_id: z.uuid() }).transform((m) => ({ intentId: m.signup_intent_id })),
-    z.object({ userId: z.string().min(1) }).transform((m) => ({ userId: m.userId })),
-  ]),
+  metadata: z.unknown(),
 });
+// Read apart from the payment: a paid session that names no buyer is still paid.
+const namedBuyer = z.union([
+  z.object({ signup_intent_id: z.uuid() }).transform((m) => ({ intentId: m.signup_intent_id })),
+  z.object({ userId: z.string().min(1) }).transform((m) => ({ userId: m.userId })),
+]);
 
 /** The buyer's lock key. Stripe metadata only finds the record; the record
- * itself must then name this session (holdPaidTeamOrder). */
+ * itself must then name this session (holdPaidTeamOrder).
+ * Both lookups match approved membership-writer statements word for word
+ * (writer-statements.ts). That's why the first selects columns it doesn't use
+ * and the second takes a row lock: any other wording is refused in production. */
 async function buyerIdentity(db: Database, buyer: { intentId: string } | { userId: string }) {
   if ("intentId" in buyer) {
     const [intent] = await db
@@ -56,7 +61,8 @@ async function buyerIdentity(db: Database, buyer: { intentId: string } | { userI
 export async function recordHeldTeamOrder(
   sessionId: string,
   deps: {
-    readonly db: Database;
+    /** Called inside the guard, so a connection that can't open is `failed`. */
+    readonly db: () => Database;
     readonly readSession: (sessionId: string) => Promise<unknown>;
     readonly now: () => Date;
   },
@@ -73,9 +79,11 @@ export async function recordHeldTeamOrder(
       unrecorded("unpaid");
       return "unpaid";
     }
-    const identityHmac = await buyerIdentity(deps.db, session.data.metadata);
+    const db = deps.db();
+    const buyer = namedBuyer.safeParse(session.data.metadata);
+    const identityHmac = buyer.success ? await buyerIdentity(db, buyer.data) : null;
     const outcome = identityHmac
-      ? await holdPaidTeamOrder(deps.db, { identityHmac, sessionId, now: deps.now() })
+      ? await holdPaidTeamOrder(db, { identityHmac, sessionId, now: deps.now() })
       : "unmatched";
     if (outcome === "unmatched") unrecorded(outcome);
     return outcome;
