@@ -61,7 +61,10 @@ function marks(values: readonly string[]) {
   return values.map(() => "?").join(", ");
 }
 
-/** Stripe plans the import ties to this member as the payer, not as a teammate. */
+/** Stripe plans the import ties to this member as the payer, not as a teammate.
+ * A closed grant still counts: its plan may be running, and leaving it out would
+ * give this member a button that hides it.
+ */
 export async function importedPlanIds(db: RenewalSql, userId: string): Promise<string[]> {
   const grant = [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT];
   const owned = sourceRows
@@ -72,12 +75,12 @@ export async function importedPlanIds(db: RenewalSql, userId: string): Promise<s
      JOIN egghead_Entitlement g ON g.organizationId = m.organizationId
      WHERE m.userId = ? AND JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole') = TRUE
        AND g.sourceType = ? AND g.entitlementType = ?
-       AND g.deletedAt IS NULL AND g.organizationMembershipId IS NULL
+       AND g.organizationMembershipId IS NULL
      UNION
      SELECT g.sourceId
      FROM egghead_Entitlement g
      WHERE g.userId = ? AND g.sourceType = ? AND g.entitlementType = ?
-       AND g.deletedAt IS NULL AND g.organizationMembershipId IS NULL`,
+       AND g.organizationMembershipId IS NULL`,
         [userId, ...grant, userId, ...grant],
       ),
     )[0]
