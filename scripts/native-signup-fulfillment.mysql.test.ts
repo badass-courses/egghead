@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { z } from "zod";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 
@@ -58,7 +58,8 @@ await installProFixture(pool);
 
 const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
-const { signupIdentityHmac } = await import("../apps/web/src/signup/native-signup-runtime");
+const { hasHeldPayment, signupIdentityHmac } =
+  await import("../apps/web/src/signup/native-signup-runtime");
 const fulfilment = await import("../apps/web/src/signup/native-signup-fulfillment");
 const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
 const { signupGuestCustomerMetadata, hostedSignupCheckout } =
@@ -242,6 +243,7 @@ function deps(
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => options.suppressed ?? false,
+    isFormerAddress: async () => false,
     cbUserExists: async (email) =>
       (await rows("SELECT id FROM egghead_User WHERE email = ?", [email])).length > 0,
     railsIdHeldByOtherCbUser: async (railsUserId, email) =>
@@ -1180,6 +1182,7 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
   const base = deps();
   const routes: readonly [string, Partial<SignupRouteReaders>][] = [
     ["suppressed", { isSuppressed: async () => true }],
+    ["former_address", { isFormerAddress: async () => true }],
     [
       "index_unavailable",
       { legacyIndex: { ...base.routeReaders.legacyIndex, newestCompletedRun: async () => null } },
@@ -1308,6 +1311,7 @@ void test("PR 172 H3: an account whose address only folds onto the payer's is so
       label,
     );
     const readers = liveRouteDeps().routeReaders;
+    assert.equal(await readers.isFormerAddress(buyer.email), false, label);
     assert.equal(await readers.cbUserExists(buyer.email), false, label);
     assert.equal(
       await readers.railsIdHeldByOtherCbUser(parseRailsUserId(otherRailsId), buyer.email),
@@ -1463,11 +1467,20 @@ void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before 
 // commits before the start takes the intent lock.
 const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
 
-function racingStart(buyer: Guest, between: () => Promise<void>) {
+function racingStart(
+  buyer: Pick<Guest, "email">,
+  between: () => Promise<void>,
+  readers: SignupRouteReaders = liveRouteDeps().routeReaders,
+  team?: { interval: "annual"; quantity: number },
+) {
   const minted: string[] = [];
-  const readers = liveRouteDeps().routeReaders;
   const plan = planSignupStartEmail(
-    { emailNormalized: buyer.email, plan: null, origin: "https://egghead.example" },
+    {
+      emailNormalized: buyer.email,
+      plan: null,
+      origin: "https://egghead.example",
+      ...(team ? { team } : {}),
+    },
     {
       route: async (email) => {
         const route = await resolvePaidSignupRouteForTest(email, readers);
@@ -1477,6 +1490,7 @@ function racingStart(buyer: Guest, between: () => Promise<void>) {
       },
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
+      hasHeldPayment: (identityHmac) => hasHeldPayment(getMembershipSqlClient(), identityHmac),
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1590,6 +1604,62 @@ void test("M7: a fulfilled intent whose account moved to another address is kept
   assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
 });
 
+void test("a buyer whose paid signup was parked for Rails is told it arrived, never sent to pay again", async () => {
+  const buyer = await guest("held-rails");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+  const start = () =>
+    racingStart(buyer, async () => {}, live.routeReaders).plan.then((result) => result?.kind);
+  assert.equal(await start(), "rails_checkout");
+  await rejectsWith(fulfil(buyer, live), "signup-park-rails");
+  assert.equal(await start(), "payment_received");
+  // A parked team order is held too, though nothing in production parks one
+  // yet. A finished or unpaid one isn't.
+  const states = [
+    ["pay_parked", "payment_received"],
+    ["pay_open", "rails_checkout"],
+    ["pay_expired", "rails_checkout"],
+    ["session_open", "rails_checkout"],
+  ] as const;
+  await mapInOrder(states, async ([held, kind]) => {
+    await pool.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      held,
+      buyer.identityHmac,
+    ]);
+    assert.equal(await start(), kind, held);
+  });
+});
+
+void test("a held payment wins over a former address, for an individual and a team", async () => {
+  const buyer = await guest("held-former");
+  const team = { interval: "annual", quantity: 5 } as const;
+  const starts = async () => [
+    (await racingStart(buyer, async () => {}).plan).kind,
+    (await racingStart(buyer, async () => {}, undefined, team).plan).kind,
+  ];
+  // The member is moved off this address while its checkout is open.
+  await pool.query(
+    "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, ?, ?, ?, 'done')",
+    [randomUUID(), randomUUID(), buyer.identityHmac, "e".repeat(64)],
+  );
+  assert.deepEqual(await resolvePaidSignupRouteForTest(buyer.email, liveRouteDeps().routeReaders), {
+    kind: "rails",
+    reason: "former_address",
+  });
+  assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+  // The payment lands, and is parked because of the move.
+  await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
+  assert.equal((await state(buyer))?.["state"], "parked");
+  assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+  // A parked team order wins too.
+  await pool.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_parked' WHERE identityHmac = ?",
+    [buyer.identityHmac],
+  );
+  assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+});
+
 void test("legacy guest delivery cannot grant or park a versioned payment", async () => {
   const buyer = await guest("payment-lock");
   await pool.query(
@@ -1604,6 +1674,7 @@ void test("legacy guest delivery cannot grant or park a versioned payment", asyn
 const { paidTeam, testQuote } = await import("./team-checkout-fixture");
 const { fulfillTeamCheckout } = await import("../apps/web/src/subscriptions/team-checkout-store");
 const { teamCheckoutReady } = await import("../apps/web/src/subscriptions/team-checkout-readback");
+const { recordHeldTeamOrder } = await import("../apps/web/src/subscriptions/team-hold");
 const { ensurePersonalOrganization } =
   await import("../apps/web/src/subscriptions/personal-organization");
 const { reservePaymentAttempt, advancePaymentAttempt } =
@@ -1670,8 +1741,8 @@ async function teamFixture(
     attemptId: attempt.pin.id,
     orderKey: attempt.pin.orderKey,
     sessionId: order.session.id,
-    status: "complete" as const,
-    paymentStatus: "paid" as const,
+    status: "open" as const,
+    paymentStatus: "unpaid" as const,
     quantity,
     totalCents: quote.totalCents,
     pinnedPrice: quote.pinnedPrice,
@@ -1680,7 +1751,7 @@ async function teamFixture(
   };
   assert.equal(
     await advancePaymentAttempt(writer, attempt, { kind: "readback", session }, now),
-    "paid_pending",
+    "pay_open",
   );
   const fulfill = () => fulfillTeamCheckout(order.signed, order.snapshot, order.expanded, deps());
   return {
@@ -1907,7 +1978,7 @@ void test("a failure on the last team write rolls back identity, organization, m
   }
   assert.deepEqual(await usersFor(order.email), []);
   assert.deepEqual(await counts(), before);
-  assert.equal((await state(order))?.["state"], "paid_pending");
+  assert.equal((await state(order))?.["state"], "pay_open");
   await order.fulfill();
 });
 
@@ -2025,8 +2096,64 @@ void test("a second organization with an imported owner role blocks activation e
     ],
   );
   await rejectsWith(order.fulfill(), "checkout-billing-overlap");
-  assert.equal((await state(order))?.["state"], "paid_pending");
+  assert.equal((await state(order))?.["state"], "pay_open");
 });
+
+for (const signedIn of [true, false])
+  void test(`a ${signedIn ? "signed-in" : "guest"} team payment held at delivery is told it arrived, on either form`, async () => {
+    const order = await teamFixture(signedIn);
+    const railsUserId = parseRailsUserId(railsId());
+    assert.ok(railsUserId);
+    // Every address here now belongs to the existing site.
+    const live = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] });
+    const readers = { ...live.routeReaders, cbUserExists: async () => false };
+    const starts = async () => [
+      (await racingStart(order, async () => {}, readers).plan)?.kind,
+      (await racingStart(order, async () => {}, readers, { interval: "annual", quantity: 5 }).plan)
+        ?.kind,
+    ];
+    assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+    const errors = mock.method(console, "error", () => {});
+    try {
+      const result = await handleCheckoutSessionCompleted(
+        { ...order.event, data: { object: order.signed } },
+        async (_name, work) => work(),
+        {
+          writesAllowed: () => true,
+          routeEvent: async () => ({
+            stamp: {
+              eventId: order.event.id,
+              owner: "cb",
+              basis: "customer_timeline",
+              markerGeneration: 1,
+              decidedAt: 1,
+            },
+            eventCreated: order.event.created,
+            stripeCustomerId: order.customer.id,
+          }),
+          loadSnapshot: async () => order.snapshot,
+          createRows: (session, observed) =>
+            fulfillTeamCheckout(session, observed, order.expanded, {
+              ...live,
+              routeReaders: readers,
+            }),
+          recordTeamHold: (sessionId) =>
+            recordHeldTeamOrder(sessionId, {
+              db: () => writer,
+              readSession: async () => order.expanded,
+              now: () => new Date(),
+            }),
+          announce: async () => assert.fail("a held order is never announced"),
+          reconcile: async () => assert.fail("a held order has no plan to reconcile"),
+        },
+      );
+      assert.equal(result.status, "skipped");
+    } finally {
+      errors.mock.restore();
+    }
+    assert.equal((await state(order))?.["state"], "paid_pending");
+    assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+  });
 
 // Run the real catalog, token, pin, session readback and reconciliation against
 // MySQL. The Stripe adapter below has only local synthetic responses.

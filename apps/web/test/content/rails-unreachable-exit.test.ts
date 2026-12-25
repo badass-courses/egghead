@@ -543,6 +543,7 @@ function readers(completedAt: number, existing = false): SignupRouteReaders {
   return {
     isSuppressed: async () => false,
     cbUserExists: async () => existing,
+    isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,
     legacyIndex: {
       newestCompletedRun: async () => ({ seq: 1, completedAt, keyFingerprint: "fixture" }),
@@ -564,6 +565,7 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       route: () => resolveSignupRoute(input, data),
       intentStoreReady: async () => true,
       identityHmac: async () => "fixture",
+      hasHeldPayment: async () => false,
       issueCheckoutLink,
       existingUserId: async () => null,
       issueSignInLink: vi.fn(),

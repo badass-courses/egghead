@@ -4,7 +4,7 @@ import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
 import { erasureSuppression } from "../db/erasure-suppression";
-import { nativeSignupIntents } from "../db/native-signup-intents";
+import { isHeldPayment, nativeSignupIntents } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
 import {
@@ -160,12 +160,7 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
       .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
       .for("update");
     if (intent?.state === "pay_fulfilled") return { kind: "fulfilled" } as const;
-    if (
-      intent?.state === "parked" ||
-      intent?.state === "paid_pending" ||
-      intent?.state === "pay_parked"
-    )
-      return { kind: "parked" } as const;
+    if (intent && isHeldPayment(intent.state)) return { kind: "parked" } as const;
     // A stale guest route cannot attach an email or a token to a signed-in checkout.
     if (intent?.userId && (intent.state === "pay_opening" || intent.state === "pay_open"))
       return { kind: "fulfilled" } as const;

@@ -18,6 +18,7 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 
@@ -48,7 +49,8 @@ function sameOrder(tags: Record<string, string> | null, userId: string, team = f
 			tags['userId'] === userId &&
 			tags['organizationId'] &&
 			tags['bulk'] === (team ? 'true' : 'false') &&
-			(!team || tags['egghead_team'] === 'team-volume-v1') &&
+			// Only a team order carries the team tag.
+			tags['egghead_team'] === (team ? 'team-volume-v1' : undefined) &&
 			tags['productId'] === PRO_PRODUCT &&
 			tags['priceId'] &&
 			tags['egghead_checkout_id']
@@ -180,6 +182,9 @@ export async function runPayment(
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
+	// A signed-out buyer's customer carries the signup intent, not a user id.
+	if (input.action === 'guest-portal')
+		return guestPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
@@ -206,15 +211,19 @@ export async function runPayment(
 	const pinned = await profile(stripe, env, destination, input.action === 'portal' ? input.flow : undefined)
 	for (const row of subscriptions.data) {
 		if (!row.livemode || row.customer !== input.customerId) refuse()
-		// An expired incomplete attempt never became a plan, whatever order
-		// made it: a declined team card or signup leaves one on this customer.
-		if (row.status === 'incomplete_expired') continue
 		if (input.action === 'portal' && row.id === input.subscriptionId) {
-			// The plan being managed: this user's own individual or native team order.
-			if (!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+			// The plan being managed: this user's own individual or native team
+			// order, checked before any skip, and never an attempt that expired.
+			if (
+				row.status === 'incomplete_expired' ||
+				(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+			)
 				refuse()
 			continue
 		}
+		// An expired incomplete attempt never became a plan, whatever order
+		// made it: a declined team card or signup leaves one on this customer.
+		if (row.status === 'incomplete_expired') continue
 		// A previous subscription is outside the new-buyer pilot, even if
 		// it has ended. Only the portal tolerates this user's own ended plan,
 		// individual or native team.

@@ -2,15 +2,14 @@
 
 import * as React from 'react'
 import { PostMetadataFormFields } from '@/app/(content)/posts/_components/edit-post-form-metadata'
-import { MobileEditPostForm } from '@/app/(content)/posts/_components/edit-post-form-mobile'
 import {
 	onPostPublish,
 	onPostSave,
 } from '@/app/(content)/posts/[slug]/edit/actions'
 import { ImageResourceUploader } from '@/components/image-uploader/image-resource-uploader'
-import { env } from '@/env.mjs'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
+import { noAssistant } from '@/components/resource-form/no-assistant'
 import { Post, PostSchema } from '@/lib/posts'
+import { postEditPath } from '@/lib/posts/edit-path'
 import { EditPostSchema } from '@/lib/posts/schemas'
 import { updatePost } from '@/lib/posts-query'
 import { type EditorTag } from '@/lib/tags'
@@ -90,7 +89,7 @@ export function EditPostForm({
 		? [
 				{
 					title: courseContext.fields?.title || '',
-					href: `/posts/${courseContext.fields?.slug}/edit`,
+					href: postEditPath(courseContext.id),
 				},
 			]
 		: []
@@ -102,9 +101,7 @@ export function EditPostForm({
 			getResourcePath={(slug) => `/${slug}`}
 			updateResource={updatePost}
 			form={form}
-			availableWorkflows={[]}
-			sendResourceChatMessage={sendResourceChatMessage}
-			hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+			{...noAssistant}
 			user={session?.data?.user}
 			onSave={onPostSave}
 			onPublish={onPostPublish}
@@ -157,7 +154,6 @@ export function EditPostForm({
 					),
 					toolComponent: <PublishPostChecklist key={'post-checklist'} />,
 				},
-				{ id: 'assistant' },
 				...(isAdmin
 					? [
 							{

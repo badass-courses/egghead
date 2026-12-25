@@ -142,6 +142,7 @@ export const EMPTY_SNAPSHOT: CbSnapshot = {
   memberships: [],
   organizationIds: [],
   handedOver: [],
+  movedOffExportEmail: [],
 };
 
 /** True when an op writes into the team (its organization, source or rows). */

@@ -159,6 +159,7 @@ function julySnapshot(): CbSnapshot {
       ),
     exportEmailKeys: {},
     handedOver: [],
+    movedOffExportEmail: [],
     entitlements: july.entitlements,
     memberships: july.memberships,
     organizationIds: july.organizations
@@ -1098,6 +1099,21 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     // A case-only change is the same email under the collation: no update.
     const recased = analyze(exportWithEmail("101", "U101@Example.test"), julySnapshot(), NOW_MS);
     assert.equal(opFor(recased.plan.ops, "user_email_update", ids.user("101")), undefined);
+  });
+
+  void test("a recorded email change is never undone: the update is held, access stays, and the gate fails", () => {
+    const renamed = exportWithEmail("101", "renamed101@example.test");
+    const result = analyze(
+      renamed,
+      { ...julySnapshot(), movedOffExportEmail: [ids.user("101")] },
+      NOW_MS,
+    );
+    assert.equal(opFor(result.plan.ops, "user_email_update", ids.user("101")), undefined);
+    assert.equal(result.remainingAfterSimulation, 0);
+    const receipt = buildReceipt(renamed, result, CTX);
+    assert.equal(receipt.identityConflicts.emailUpdateHeld, 1);
+    assert.equal(receipt.gate.pass, false);
+    assert.equal(result.after.summary.underGrantUsers, 0, "101 keeps access by legacy id");
   });
 
   void test("#9: an email update onto an address another user holds is held and fails the gate", () => {
@@ -4229,6 +4245,69 @@ void describe(
       const row = await query("SELECT email FROM egghead_User WHERE id = ?", [ids.user("101")]);
       assert.equal(row[0]?.["email"], "renamed101@example.test");
       assert.equal((await runtimeAccess(ids.user("101"))).granted, true);
+    });
+
+    void test("the store finds a recorded email change by the member and the old address's hash", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      // 101 was moved off this address, and the export still has it.
+      const renamed = exportWithEmail("101", " Renamed101@Example.TEST ");
+      const planned = async () => {
+        const analysis = await run.analyzeDatabase(db, renamed, NOW_MS, SMALL);
+        return {
+          movedOff: analysis.snapshot.movedOffExportEmail,
+          updates: Boolean(opFor(analysis.plan.ops, "user_email_update", ids.user("101"))),
+        };
+      };
+      const free = { movedOff: [], updates: true };
+      const held = { movedOff: [ids.user("101")], updates: false };
+      // No table until its reviewed DDL runs: no recorded changes.
+      await query("DROP TABLE IF EXISTS egghead_MemberEmailChange");
+      assert.deepEqual(await planned(), free);
+      const ddl = await readFile(
+        new URL("../apps/web/src/signup/migrations/0004-member-email-change.sql", import.meta.url),
+        "utf8",
+      );
+      await query(ddl.replace(/^--.*$/gm, "").replace(/;\s*$/, ""));
+      try {
+        const record = (id: string, userId: string, oldHmac: string) =>
+          query(
+            "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, ?, ?, ?, 'done')",
+            [id, userId, oldHmac, "0".repeat(64)],
+          );
+        const old = await suppressionHmac("renamed101@example.test", key);
+        // Someone else's change, and 101's change off another address, don't count.
+        await record("other-user", ids.user("103"), old);
+        await record("other-address", ids.user("101"), "1".repeat(64));
+        assert.deepEqual(await planned(), free);
+        await record("this-change", ids.user("101"), old);
+        assert.deepEqual(await planned(), held);
+        const state = (value: string) =>
+          query("UPDATE egghead_MemberEmailChange SET state = ? WHERE id = 'this-change'", [value]);
+        await state("stripe_pending");
+        assert.deepEqual(await planned(), held);
+        // An undo gives the address back.
+        await state("undo_pending");
+        assert.deepEqual(await planned(), free);
+        await state("undone");
+        assert.deepEqual(await planned(), free);
+        // Nor does the undo's own row hold the address it moved the member off.
+        await state("moved_back");
+        assert.deepEqual(await planned(), free);
+        // Rows it can't read are never "no changes".
+        await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN oldHmac TO unreadable");
+        try {
+          await assert.rejects(planned(), { errno: 1054 });
+        } finally {
+          await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN unreadable TO oldHmac");
+        }
+        Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+        await assert.rejects(planned(), /recorded email changes unreadable/);
+      } finally {
+        process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = key;
+        await query("DROP TABLE IF EXISTS egghead_MemberEmailChange");
+      }
     });
 
     void test("#18: a user_link raced by another link fails the batch loudly", async () => {

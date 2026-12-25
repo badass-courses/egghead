@@ -1,6 +1,20 @@
 import { isAuthEnabled } from "../../../../coursebuilder/auth-capability";
 import { isLoginOnlyCanary } from "../../../../coursebuilder/login-only-canary";
-import { admitLoginOnlyRequest } from "../../../../coursebuilder/login-only-response-floor";
+import {
+  GITHUB_SIGN_IN_TIMED_OUT,
+  GITHUB_SIGN_IN_UNFINISHED_ERROR,
+  GithubCallbackTimeout,
+  isGithubCallback,
+  withGithubCallbackDeadline,
+  withoutCurrentSession,
+  withReplacedSession,
+  withUnfinishedGithubError,
+} from "../../../../coursebuilder/github-callback";
+import { githubCredentials } from "../../../../coursebuilder/github-provider";
+import {
+  admitGithubCallback,
+  admitLoginOnlyRequest,
+} from "../../../../coursebuilder/login-only-response-floor";
 import {
   cancelLoginOnlyRequest,
   captureLoginOnlyCancellation,
@@ -16,13 +30,31 @@ import { GET as authGet, POST as authPost } from "../../../../server/auth";
 // Statically analyzable deployment contract; queue tests pin the shared budget.
 export const maxDuration = 300;
 
+/** Core's error redirect, for a refusal Core never sees. */
+function loginErrorResponse(request: Request, error: string) {
+  // Mirror next-auth@5.0.0-beta.25 reqWithEnvURL (not publicly exported):
+  // select with ?? first, then keep the request origin if it is empty.
+  // Core's Verification catch uses this origin, not forwarded headers.
+  const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
+  const origin = new URL(authUrl || request.url).origin;
+  const location = new URL(`/login?error=${error}`, origin);
+  // Core's return-redirect mode is header-driven, including on GET.
+  if (request.headers.has("X-Auth-Return-Redirect")) return Response.json({ url: location.href });
+  return Response.redirect(location, 302);
+}
+
 async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof authGet) {
   const canary = isLoginOnlyCanary();
   const path = new URL(request.url).pathname.replace(/\/+$/, "");
   // These GETs only return configuration/CSRF state; route tests assert no SQL.
   const identityFree =
     request.method === "GET" && ["/api/auth/csrf", "/api/auth/providers"].includes(path);
-  const finish = canary && !identityFree ? admitLoginOnlyRequest() : undefined;
+  // Existing-member mode only. A GitHub callback has its own slots, time limit
+  // and session handling; every other request keeps the email sign-in's path.
+  const github = canary && isGithubCallback(path);
+  const admit = github ? admitGithubCallback : admitLoginOnlyRequest;
+  const finish = canary && !identityFree ? admit() : undefined;
+  if (github && !finish) return loginErrorResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
   if (canary && !identityFree && !finish)
     return Response.json(
       { error: "Sign-in unavailable" },
@@ -46,19 +78,21 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
           request.method === "GET" &&
           path === "/api/auth/callback/postmark" &&
           (!query["token"] || !query["email"])
-        ) {
-          // Mirror next-auth@5.0.0-beta.25 reqWithEnvURL (not publicly exported):
-          // select with ?? first, then keep the request origin if it is empty.
-          // Core's Verification catch uses this origin, not forwarded headers.
-          const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
-          const origin = new URL(authUrl || url).origin;
-          const location = new URL("/login?error=Verification", origin);
-          // Core's return-redirect mode is header-driven, including on GET.
-          if (request.headers.has("X-Auth-Return-Redirect"))
-            return Response.json({ url: location.href });
-          return Response.redirect(location, 302);
-        }
+        )
+          return loginErrorResponse(request, "Verification");
         if (!canary || !finish) return await handler(request);
+        if (github)
+          return await withGithubCallbackDeadline(async () => {
+            reason = "request-body";
+            const buffered = await readLoginOnlyRequest(request);
+            reason = "auth-handler";
+            const answer = handler(withoutCurrentSession(buffered));
+            const response = withReplacedSession(
+              buffered,
+              await untilLoginOnlyAbort(answer, request.signal),
+            );
+            return githubCredentials() ? withUnfinishedGithubError(request, response) : response;
+          }, request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";
@@ -71,6 +105,10 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
       if (!canary || !finish) throw error;
       // Cancel first: even hostile error accessors cannot leave work active.
       cancelLoginOnlyRequest();
+      if (error instanceof GithubCallbackTimeout) {
+        console.error(GITHUB_SIGN_IN_TIMED_OUT);
+        return loginErrorResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
+      }
       let classification = { class: "unknown", code: "unknown" };
       let status = 400;
       try {

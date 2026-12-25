@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { isEmailAuthConfigured, isGithubAuthConfigured } from "../../coursebuilder/auth-config";
+import { isEmailAuthConfigured, isGithubConnectAvailable } from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { profileNameSchema } from "../../profile/contracts";
 import { updatePrivateProfileName } from "../../profile/data";
@@ -26,7 +26,7 @@ export async function signOutOfEgghead() {
 export async function connectGithubAccount() {
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) redirect("/login?callbackUrl=%2Fprofile");
-  if (!isGithubAuthConfigured()) redirect("/profile");
+  if (!isGithubConnectAvailable()) redirect("/profile");
 
   await signIn("github", { redirectTo: "/profile" });
 }

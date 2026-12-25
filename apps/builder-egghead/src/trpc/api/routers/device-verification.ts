@@ -17,13 +17,12 @@ export const deviceVerificationRouter = createTRPCRouter({
 		)
 		.mutation(async ({ input }) => {
 			const { session } = await getServerAuthSession()
+			// Signed out, the session is still an object, without a user.
+			if (!session?.user) return { status: 'login-required' }
 
 			// Approving a device mints a bearer token for this account, so only
 			// builder editors may, checked before the code is even looked up.
-			if (
-				session?.user &&
-				!isEditorRole((session.user.roles ?? []).map((role) => role.name))
-			) {
+			if (!isEditorRole((session.user.roles ?? []).map((role) => role.name))) {
 				return { status: 'editors-only' }
 			}
 
@@ -42,10 +41,6 @@ export const deviceVerificationRouter = createTRPCRouter({
 
 					if (isAfter(new Date(), deviceVerification.expires)) {
 						return { status: 'code-expired' }
-					}
-
-					if (!session.user) {
-						return { status: 'login-required' }
 					}
 
 					const verified = await db

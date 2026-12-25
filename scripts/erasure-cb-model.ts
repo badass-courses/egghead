@@ -139,6 +139,7 @@ export const deleteTables = [
   "PurchaseUserTransfer",
   "Invite",
   "NativeSignupIntent",
+  "MemberEmailChange",
 ] as const;
 export const moneyTables = [
   "Purchase",

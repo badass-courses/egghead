@@ -1,4 +1,3 @@
-import { env } from '@/env.mjs'
 import { IMAGE_RESOURCE_CREATED_EVENT } from '@/inngest/events/image-resource-created'
 import { inngest } from '@/inngest/inngest.server'
 
@@ -15,7 +14,7 @@ export const imageResourceCreated = inngest.createFunction(
 					requestId: event.data.resourceId,
 					name: 'image.resource.created',
 				},
-				roomId: env.NEXT_PUBLIC_PARTYKIT_ROOM_NAME,
+				roomId: event.data.resourceId,
 			})
 		})
 

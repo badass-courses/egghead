@@ -73,7 +73,7 @@ after(async () => {
 });
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
-const { intentStoreReady, signupIdentityHmac } =
+const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
@@ -485,6 +485,8 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   try {
     // Same statement, on a schema without the table: not ready, never an error.
     assert.equal(await intentStoreReady(plain), false);
+    // Nobody has paid here yet, so a start still gets its Rails link.
+    assert.equal(await hasHeldPayment(plain, hmac(1)), false);
     // Sol r2 (data, unverified): MySQL 1146 through the retention path. The
     // runner skips and never sweeps; with its own defaults it sweeps the writer.
     const { runNativeSignupRetention } =
@@ -572,6 +574,45 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       await signupIdentityHmac(erased),
     ]);
     assert.deepEqual(await route(erased), { kind: "rails", reason: "suppressed" });
+    // An operator moved a member off this address. Every route above ran before
+    // the reviewed DDL, so a missing table recorded no changes.
+    await mapInOrder(await migration("0004-member-email-change.sql"), (statement) =>
+      db.query(statement),
+    );
+    const former = "former@example.invalid";
+    const formerHmac = await signupIdentityHmac(former);
+    // An unfinished sign-up left its intent. Retention deletes that row, and
+    // the recorded change still refuses the address.
+    issued(await issue(formerHmac, NOW, former));
+    assert.deepEqual(await route(former), { kind: "cb_new" });
+    await db.query(
+      "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, 'cb-user-1', ?, ?, 'stripe_pending')",
+      [randomUUID(), formerHmac, await signupIdentityHmac("member@example.invalid")],
+    );
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    await store.sweepNativeSignupIntents(
+      writer,
+      new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1),
+    );
+    assert.equal(await intent(formerHmac), null);
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    // The member's own address, and a later account on the old one, are accounts.
+    assert.deepEqual(await route("member@example.invalid"), { kind: "existing_cb_account" });
+    const stated = (state: string) =>
+      db.query("UPDATE egghead_MemberEmailChange SET state = ?", [state]);
+    await stated("done");
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    // An undo gives the address back, so the row no longer says it is former.
+    await mapInOrder(["undo_pending", "undone"], async (state) => {
+      await stated(state);
+      assert.deepEqual(await route(former), { kind: "cb_new" }, state);
+    });
+    await stated("done");
+    await db.query(
+      "INSERT INTO egghead_User (id, email, name) VALUES ('cb-user-2', ?, 'Synthetic')",
+      [former],
+    );
+    assert.deepEqual(await route(former), { kind: "existing_cb_account" });
     // With the flag off the paid route still reads fresh: a paid session finishes.
     Reflect.deleteProperty(process.env, "EGGHEAD_NATIVE_SIGNUP_ENABLED");
     assert.deepEqual(

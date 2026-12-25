@@ -1,6 +1,8 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { getAuthMysqlPool } from "../db/auth-database";
+import { isMissingTableError } from "../db/missing-table";
+import { isHeldPayment } from "../db/native-signup-intents";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
@@ -18,9 +20,6 @@ export function nativeSignupStartAvailable(env: Readonly<Record<string, string |
   return isNativeSignupEnabled(env) && signInLinksAvailable();
 }
 
-const NO_SUCH_TABLE = 1146;
-const driverErrno = z.object({ errno: z.literal(NO_SUCH_TABLE) });
-
 /** True once the reviewed intent DDL is applied. A missing table is the only
  * "not ready" answer; any other failure is thrown, never read as permission.
  */
@@ -32,9 +31,33 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
       (error: unknown) => ({ error }),
     );
   if (!failure) return true;
-  if (driverErrno.safeParse(failure.error).success) return false;
+  if (isMissingTableError(failure.error)) return false;
   // Value-free: a driver error can carry SQL text or connection details.
   throw new Error("Native signup readiness check failed");
+}
+
+const intentStates = z.array(z.object({ state: z.string() }));
+
+/** This identity has paid, and Support or a retry still has to finish it.
+ * A failed read throws: never read as "hasn't paid".
+ */
+export async function hasHeldPayment(
+  client: SqlQueryClient,
+  identityHmac: string,
+): Promise<boolean> {
+  const read = await client
+    .query("SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1", [
+      identityHmac,
+    ])
+    .then(
+      ([rows]) => ({ rows }),
+      (error: unknown) => ({ error }),
+    );
+  if ("rows" in read) return intentStates.parse(read.rows).some((row) => isHeldPayment(row.state));
+  // No table yet, so nobody has paid here.
+  if (isMissingTableError(read.error)) return false;
+  // Value-free: a driver error can carry the identity.
+  throw new Error("Native signup payment check failed");
 }
 
 /** The erasure suppression HMAC: the intent's identity and lock key. */
@@ -58,6 +81,7 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
     intentStoreReady: () => intentStoreReady(sql),
     identityHmac: signupIdentityHmac,
+    hasHeldPayment: (identityHmac) => hasHeldPayment(sql, identityHmac),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),
