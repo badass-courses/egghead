@@ -1,5 +1,6 @@
 {
   "apps/web/src/app/q/[[...all]]/search-instructor-filter.tsx": "Same-origin instructor search builds the query string from user input.",
+  "apps/web/src/coursebuilder/github-callback.ts": "Existing-member GitHub sign-in puts a time limit on its requests; any origin but github.com and api.github.com is refused, and redirects are not followed.",
   "apps/web/src/coursebuilder/github-provider.ts": "GitHub OAuth reads user and verified-email endpoints through a URL-taking helper.",
   "apps/web/src/profile/data.ts": "Avatar discovery sends a HEAD request to the generated Gravatar URL.",
   "apps/web/src/subscriptions/grants/configuration.ts": "Grant-writer configuration wraps approved provider reads with deadline signals.",

@@ -1,6 +1,8 @@
+import { customFetch } from "@auth/core";
 import GithubProvider, { type GitHubEmail, type GitHubProfile } from "@auth/core/providers/github";
 import { isSafeSignInEmail, signInEmailRefusal } from "@egghead/core/email-identity";
 
+import { githubFetch } from "./github-callback";
 import { reportSignInEmailRefused } from "./sign-in-email-refusal";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
@@ -9,6 +11,12 @@ type GithubProviderOptions = {
   clientId: string;
   clientSecret: string;
   normalizeIdentifier?: (email: string) => string;
+  /**
+   * Existing-member sign-in: a `state` check next to PKCE, a time limit on
+   * every GitHub request, and a failed email request fails the sign-in
+   * instead of counting as "no verified email".
+   */
+  loginOnly?: boolean;
 };
 
 function isGithubEmail(value: unknown): value is GitHubEmail {
@@ -64,15 +72,16 @@ export const GITHUB_OAUTH_SCOPE = "read:user user:email";
 /** `/login` error code for a GitHub sign-in with no verified email. */
 export const GITHUB_EMAIL_UNVERIFIED_ERROR = "GithubEmailUnverified";
 
-function githubRequest(url: string, accessToken: string | undefined) {
+function githubRequest(url: string, accessToken: string | undefined, limited = false) {
   if (!accessToken) throw new Error("GitHub sign-in returned no access token");
 
-  return fetch(url, {
+  const init = {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "User-Agent": "authjs",
     },
-  });
+  };
+  return limited ? githubFetch(url, init) : fetch(url, init);
 }
 
 /**
@@ -89,6 +98,16 @@ async function fetchGithubEmails(accessToken: string | undefined): Promise<GitHu
   } catch {
     return [];
   }
+}
+
+/** As above, but GitHub being down is an error, never "no verified email". */
+async function requireGithubEmails(accessToken: string | undefined): Promise<GitHubEmail[]> {
+  const url = `${GITHUB_API_BASE_URL}/user/emails`;
+  const response = await githubRequest(url, accessToken, true);
+  if (!response.ok) throw new Error("GitHub email request failed");
+  const emails: unknown = await response.json();
+  if (!Array.isArray(emails)) throw new Error("GitHub returned an invalid email list");
+  return emails.filter(isGithubEmail);
 }
 
 function isGithubProfile(value: unknown): value is GitHubProfile {
@@ -117,23 +136,32 @@ export function createGithubProvider({
   clientId,
   clientSecret,
   normalizeIdentifier,
+  loginOnly = false,
 }: GithubProviderOptions) {
   return GithubProvider({
     clientId,
     clientSecret,
     allowDangerousEmailAccountLinking: true,
     authorization: { params: { scope: GITHUB_OAUTH_SCOPE } },
+    // Auth.js makes the token request itself, through this fetch.
+    ...(loginOnly ? { checks: ["pkce", "state"], [customFetch]: githubFetch } : {}),
     userinfo: {
       url: `${GITHUB_API_BASE_URL}/user`,
       async request({ tokens }: { tokens: { access_token?: string } }) {
-        const response = await githubRequest(`${GITHUB_API_BASE_URL}/user`, tokens.access_token);
+        const response = await githubRequest(
+          `${GITHUB_API_BASE_URL}/user`,
+          tokens.access_token,
+          loginOnly,
+        );
         if (!response.ok) {
           throw new Error(`GitHub user request failed with status ${response.status}`);
         }
         const profile: unknown = await response.json();
         if (!isGithubProfile(profile)) throw new Error("GitHub returned an invalid user profile");
 
-        const emails = await fetchGithubEmails(tokens.access_token);
+        const emails = await (loginOnly ? requireGithubEmails : fetchGithubEmails)(
+          tokens.access_token,
+        );
         // A verified look-alike is dropped by selectVerifiedGithubEmail; say so.
         for (const { email, verified } of emails) {
           const refusal = verified ? signInEmailRefusal(email) : null;
