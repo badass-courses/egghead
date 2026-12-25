@@ -6241,6 +6241,9 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
 void test("CLI native request: a CourseBuilder-native subject is planned, sealed and erased under its pinned request", async () =>
   fixture(async (f) => {
     const native = await nativeTarget(f);
+    // Also the whole pass before the email change table exists.
+    const tables = await inventory(f.db);
+    assert.ok(!tables.some((column) => column.table === "egghead_MemberEmailChange"));
     await f.dry();
     const receipt = z
       .object({
@@ -6277,7 +6280,7 @@ void test("CLI native request: a CourseBuilder-native subject is planned, sealed
     );
   }));
 
-void test("CLI native request: a former address stops the run by name and erases nothing", async () =>
+void test("CLI native request: an address a member has left stops the run by name; filed by account, it erases only them", async () =>
   fixture(async (f) => {
     await applyMigration(f, "0004-member-email-change.sql");
     const native = await nativeTarget(f);
@@ -6286,17 +6289,39 @@ void test("CLI native request: a former address stops the run by name and erases
       "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'target',?,?,'done')",
       [randomUUID(), former, f.hmac],
     );
-    const bytes = canonicalNativeRequests({
-      ...native.reviewed,
-      requests: [{ ...native.request, hmac: former }],
-    });
-    await writeFile(native.file, bytes);
-    f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
-    await assert.rejects(
-      runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
-      { code: "NATIVE_REQUEST_FORMER_ADDRESS" },
+    const file = async (request: { hmac?: string; userId?: string }) => {
+      const bytes = canonicalNativeRequests({
+        ...native.reviewed,
+        requests: [{ ...native.request, ...request }],
+      });
+      await writeFile(native.file, bytes);
+      f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+    };
+    const refuses = async (request: { hmac?: string; userId?: string }, code: string) => {
+      await file(request);
+      await assert.rejects(
+        runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+        { code },
+      );
+    };
+    await refuses({ hmac: former }, "NATIVE_REQUEST_FORMER_ADDRESS");
+    // The target has the address now, but another member left it after the request.
+    await f.db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'other',?,?,'done')",
+      [randomUUID(), f.hmac, sha("elsewhere")],
     );
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    await refuses({ userId: "other" }, "NATIVE_REQUEST_ACCOUNT_MISMATCH");
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // Filed by account, it erases the member it names and leaves the other's record.
+    await file({ userId: "target" });
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+    assert.deepEqual(await queryRows(f.db, "SELECT userId FROM egghead_MemberEmailChange"), [
+      { userId: "other" },
+    ]);
   }));
 
 void test("CLI native request: a changed, reformatted, unpinned or removed request file refuses apply", async () =>
