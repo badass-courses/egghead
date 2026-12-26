@@ -1003,7 +1003,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 2 * 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
-      keptForWriter: null,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals(base), []);
@@ -1038,7 +1038,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
-      keptForWriter: null,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     });
     assert.equal(refusals.length, 1);
@@ -1067,7 +1067,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
-      keptForWriter: null,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     });
     assert.deepEqual(refusals, ["the saved plan was computed against a different database host"]);
@@ -1093,7 +1093,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 2 * 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
-      keptForWriter: null,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals({ ...base, nowMs: NOW_MS + 119 * 60_000 }), []);
@@ -2011,7 +2011,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: "anything: resume compares ops, not the sha",
-      keptForWriter: null,
+      keptForWriter: { reviewed: "k", now: "k" },
       resume: { freshOpsOutsidePlan: 0 },
       gate: { pass: true, failures: [] },
     });

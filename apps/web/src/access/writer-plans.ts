@@ -118,8 +118,8 @@ export interface WriterDatesInput {
   readonly entitlements: ReadonlyMap<string, ExpectedEntitlement>;
   /** The team's own row of each plan Rails doesn't show as paid. */
   readonly unpaidTeamIds: ReadonlySet<string>;
-  /** The person still has a seat, maybe under another id, and Rails' side gives no new grant for it. */
-  readonly seatedWithoutGrant: (row: CbEntitlement) => boolean;
+  /** The person still has a seat on a plan Rails doesn't show as paid, maybe under another id. */
+  readonly seatedUnpaid: (row: CbEntitlement) => boolean;
   /** The export's plans that have an account. */
   readonly subscriptions: ReadonlyMap<string, Pick<RailsSubscription, "status">>;
   /** Rails' own period end per plan, as ISO. */
@@ -152,6 +152,11 @@ function withEnd(row: ExpectedEntitlement, end: string | null, periodEnd: unknow
     expiresAt: end,
     metadata: Object.assign({}, row.metadata, { currentPeriodEnd: periodEnd }),
   });
+}
+
+/** One person on one plan, whatever the id of their seat. */
+function personOn(row: Pick<CbEntitlement, "sourceId" | "metadata">): string {
+  return JSON.stringify([row.sourceId, row.metadata["railsUserId"]]);
 }
 
 /** Put the writer's dates into what Rails would give, and keep what only the writer may close. */
@@ -223,6 +228,8 @@ export function writerDates(input: WriterDatesInput): WriterDates {
     differs(planId, row.id, "given_plan_date", end);
   }
 
+  // Their seat has a row that isn't given. One under an older seat id stays then.
+  const withoutGrant = new Set(notGiven.filter((row) => row.userId !== null).map(personOn));
   for (const row of rows) {
     const planId = row.sourceId;
     if (
@@ -235,7 +242,11 @@ export function writerDates(input: WriterDatesInput): WriterDates {
       continue;
     const inExport = input.subscriptions.has(planId);
     // In the export and paid, or the person's seat is gone: Rails decides who sits in a team.
-    if (inExport && !input.unpaidTeamIds.has(row.id) && !input.seatedWithoutGrant(row)) continue;
+    const seated =
+      input.unpaidTeamIds.has(row.id) ||
+      input.seatedUnpaid(row) ||
+      (row.userId !== null && withoutGrant.has(personOn(row)));
+    if (inExport && !seated) continue;
     if (!plans.isOpen(row)) {
       // Never delete it: the writer can only move the end of a row that is there.
       kept.set(row.id, "ended");

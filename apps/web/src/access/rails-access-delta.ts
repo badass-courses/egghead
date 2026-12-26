@@ -2027,8 +2027,10 @@ export interface WriterPlanReport {
     readonly railsUserId: string | null;
     /** Open, and its person's account is gone in Rails: the plan should be cancelled. */
     readonly openAndDeletedInRails: boolean;
+    /** Open, and its person owns the plan but has no seat on it in Rails: they may be the payer. */
+    readonly openAndOwner: boolean;
   }[];
-  /** Exhausted plans that neither the export nor any row knows. */
+  /** Exhausted plans that neither the export (with an account) nor any row knows. */
   readonly unknownExhausted: readonly string[];
   /** Rails says `pro`, but their plan is the grant writer's: no open-ended bare `pro` for them. */
   readonly barePro: readonly BareProOnWriterPlan[];
@@ -2305,24 +2307,28 @@ export interface DeltaPlanOptions {
 /**
  * Rails ids of everybody whose `pro` role can come from a plan that isn't Rails'
  * to date, with those plan ids. A plan the export doesn't have: everybody with a
- * grant on it, open or ended. One it does have: its members, once Stripe gave up
- * or no grant of it is open. A member without the seat role is on no other list.
+ * grant on it, open or ended, and every member of that team. One it does have: its
+ * members, once Stripe gave up or no grant of it is open. A member without the seat
+ * role is on no other list.
  */
 function peopleOnWriterPlans(
   snapshot: CbSnapshot,
   plans: WriterPlans,
+  /** Every plan in the export, also one without an account. */
+  subscriptions: ReadonlyMap<string, RailsSubscription>,
+  /** The ones with an account. */
   exported: ReadonlyMap<string, RailsSubscription>,
   decidedElsewhere: (row: CbEntitlement) => boolean,
 ): ReadonlyMap<string, readonly string[]> {
   const railsIdByUser = new Map(
     snapshot.users.map((user) => [user.id, user.legacyRailsUserId] as const),
   );
-  const seatsByOrganization = new Map<string | null, CbMembership[]>();
+  // Also without a seat: an owner can have the `pro` role and no seat.
+  const membersOf = new Map<string | null, CbMembership[]>();
   for (const membership of snapshot.memberships) {
-    if (!membershipGrants(membership)) continue;
-    const seats = seatsByOrganization.get(membership.organizationId);
-    if (seats) seats.push(membership);
-    else seatsByOrganization.set(membership.organizationId, [membership]);
+    const members = membersOf.get(membership.organizationId);
+    if (members) members.push(membership);
+    else membersOf.set(membership.organizationId, [membership]);
   }
   const people = new Map<string, string[]>();
   const add = (id: string, planId: string) =>
@@ -2333,7 +2339,7 @@ function peopleOnWriterPlans(
       .map((row) => row.sourceId),
   );
   const adoptedPlans = new Set(snapshot.handedOver.map((team) => team.sourceId));
-  for (const [planId, sub] of exported) {
+  for (const [planId, sub] of subscriptions) {
     const ended =
       plans.exhausted.has(planId) || (plans.writerWins(planId) && !openPlans.has(planId));
     if (!ended || adoptedPlans.has(planId)) continue;
@@ -2351,16 +2357,13 @@ function peopleOnWriterPlans(
       decidedElsewhere(row)
     )
       continue;
-    const seats =
-      row.userId === null && row.organizationId !== null
-        ? (seatsByOrganization.get(row.organizationId) ?? [])
-        : [];
+    const members = row.organizationId === null ? [] : (membersOf.get(row.organizationId) ?? []);
     const ids = [
       row.metadata["railsUserId"],
       row.userId === null ? null : railsIdByUser.get(row.userId),
-      ...seats.flatMap((seat) => [
-        seat.fields["legacyRailsUserId"],
-        railsIdByUser.get(seat.userId),
+      ...members.flatMap((member) => [
+        member.fields["legacyRailsUserId"],
+        railsIdByUser.get(member.userId),
       ]),
     ];
     for (const id of new Set(ids)) {
@@ -2469,7 +2472,7 @@ export function computeDeltaPlan(
       handedOver: snapshot.handedOver,
       accountPlanEnd,
     },
-    peopleOnWriterPlans(snapshot, plans, exportedPlans, decidedElsewhere),
+    peopleOnWriterPlans(snapshot, plans, subscriptionsById, exportedPlans, decidedElsewhere),
   );
   const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
   const identities = resolveIdentities(projectedExport, snapshot);
@@ -2480,14 +2483,9 @@ export function computeDeltaPlan(
     staleByGrantedUser,
     nowMs,
   );
-  // Rails gives these people no new grant, so a row under an older seat id has to stay.
-  const seatsWithoutGrant = new Set(
+  const unpaidSeats = new Set(
     [...exportedPlans.values()]
-      .filter(
-        (sub) =>
-          plans.exhausted.has(sub.railsAccountSubscriptionId) ||
-          !subscriptionPaidThrough(sub, nowMs),
-      )
+      .filter((sub) => !subscriptionPaidThrough(sub, nowMs))
       .flatMap((sub) =>
         sub.members
           .filter((member) => member.hasMemberRole)
@@ -2497,9 +2495,8 @@ export function computeDeltaPlan(
   const dates = writerDates({
     entitlements: railsProjection.entitlements,
     unpaidTeamIds: railsProjection.unpaidTeamIds,
-    seatedWithoutGrant: (row) =>
-      row.userId !== null &&
-      seatsWithoutGrant.has(seatName(row.sourceId, row.metadata["railsUserId"])),
+    seatedUnpaid: (row) =>
+      row.userId !== null && unpaidSeats.has(seatName(row.sourceId, row.metadata["railsUserId"])),
     subscriptions: exportedPlans,
     railsEnd: (planId) => railsTimestampToIso(subscriptionsById.get(planId)?.currentPeriodEnd),
     rows: snapshot.entitlements,
@@ -2524,6 +2521,24 @@ export function computeDeltaPlan(
     }),
   );
   const closedOnMappedPlan: WriterPlanReport["closed"][number][] = [];
+  /** Rails names the owner. Where it names none, the CourseBuilder team does. */
+  const ownsWithoutSeat = (row: CbEntitlement, railsUserId: string) => {
+    const members = subscriptionsById.get(row.sourceId)?.members ?? [];
+    // With a seat, only a row under its older id closes: they get the one under the new id.
+    if (members.some((member) => member.railsUserId === railsUserId && member.hasMemberRole)) {
+      return false;
+    }
+    const owners = members.filter((member) => member.hasOwnerRole);
+    return owners.length > 0
+      ? owners.some((member) => member.railsUserId === railsUserId)
+      : snapshot.memberships.some(
+          (membership) =>
+            membership.organizationId === row.organizationId &&
+            membership.role === "owner" &&
+            (membership.userId === row.userId ||
+              membership.fields["legacyRailsUserId"] === railsUserId),
+        );
+  };
   const ops: DeltaOp[] = [];
   const unresolvedRailsUserIds = new Set(
     [...identities].filter(([, outcome]) => outcome.kind === "unresolved").map(([id]) => id),
@@ -2857,6 +2872,11 @@ export function computeDeltaPlan(
         entitlementId: row.id,
         railsUserId: typeof railsUserId === "string" ? railsUserId : null,
         openAndDeletedInRails: kind === "entitlement_revoke" && isOrphan(railsUserId),
+        openAndOwner:
+          kind === "entitlement_revoke" &&
+          typeof railsUserId === "string" &&
+          !isOrphan(railsUserId) &&
+          ownsWithoutSeat(row, railsUserId),
       });
     }
     const coveredRow = kind === "entitlement_revoke" ? coveredById.get(row.id) : undefined;
@@ -3021,7 +3041,7 @@ export function computeDeltaPlan(
       unknownExhausted: [...plans.exhausted]
         .filter(
           (planId) =>
-            !subscriptionsById.has(planId) &&
+            !exportedPlans.has(planId) &&
             !snapshot.entitlements.some(
               (row) => row.sourceType === SUBSCRIPTION_SOURCE_TYPE && row.sourceId === planId,
             ),

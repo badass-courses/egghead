@@ -610,10 +610,10 @@ async function main() {
         maxExportAgeMs,
         exhaustedCapturedAtMs: exhausted === null ? null : Date.parse(exhausted.list.capturedAt),
         freshPlanSha256: planSha256(selectedOps),
-        keptForWriter:
-          plan.keptForWriterSha256 === null
-            ? null
-            : { reviewed: plan.keptForWriterSha256, now: built.writerPlans.kept.sha256 },
+        keptForWriter: {
+          reviewed: plan.keptForWriterSha256,
+          now: built.writerPlans.kept.sha256,
+        },
         ...(mode === "resume"
           ? {
               resume: {

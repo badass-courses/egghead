@@ -868,6 +868,7 @@ export function paidWithoutAccess(
     railsExport.subscriptions.map((sub) => [sub.railsAccountSubscriptionId, sub.status]),
   );
   const linked = usersByRailsId(after);
+  const notGiven = new Set(plan.writerPlans.notGiven.map((row) => row.id));
   const wanted = [
     ...plan.writerPlans.lessThanRails.flatMap((row) => {
       // The team's own row: every member with a seat has a row of their own here.
@@ -876,23 +877,45 @@ export function paidWithoutAccess(
       if (typeof railsUserId !== "string") {
         throw new Error(`account grant ${row.id} names no Rails user`);
       }
-      return [{ railsUserId, planIds: [row.sourceId], userIds: [row.userId] }];
+      // The writer can move the end of a kept grant. It never opens one that isn't given,
+      // so whatever else they have must last as long as Rails says they paid.
+      const paidUntilMs =
+        !notGiven.has(row.id) || row.expiresAt === null ? 0 : Date.parse(row.expiresAt) - 1;
+      const untilMs = Math.max(servedAtMs, paidUntilMs);
+      return [{ railsUserId, planIds: [row.sourceId], userIds: [row.userId], untilMs }];
     }),
     ...plan.writerPlans.barePro.map((holder) => ({
       railsUserId: holder.railsUserId,
       planIds: holder.railsAccountSubscriptionIds,
       userIds: linked.get(holder.railsUserId) ?? [],
+      // Rails has no end for a bare `pro` role.
+      untilMs: Number.POSITIVE_INFINITY,
     })),
     // Only `writer` accepts that somebody has no access. After `rails` they must have it.
   ].filter((person) => person.planIds.some((id) => options.rulings.get(id) !== "writer"));
   if (wanted.length === 0) return [];
-  const served = usersWithAllAccess(
-    after,
-    wanted.flatMap((person) => person.userIds),
-    servedAtMs,
+  const everyone = wanted.flatMap((person) => person.userIds);
+  const servedUntil = new Map(
+    [...new Set(wanted.map((person) => person.untilMs))].map(
+      (untilMs) => [untilMs, usersWithAllAccess(after, everyone, untilMs)] as const,
+    ),
   );
+  /** An open grant of the plan itself, which the writer keeps moving. */
+  const hasPlanGrant = (planIds: readonly string[], userIds: readonly string[]) => {
+    const entitlements = after.entitlements.filter(
+      (row) =>
+        row.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
+        planIds.includes(row.sourceId) &&
+        !options.exhausted.has(row.sourceId),
+    );
+    return usersWithAllAccess({ ...after, entitlements }, userIds, servedAtMs).size > 0;
+  };
   return wanted
-    .filter((person) => !person.userIds.some((userId) => served.has(userId)))
+    .filter(
+      (person) =>
+        !person.userIds.some((userId) => servedUntil.get(person.untilMs)?.has(userId)) &&
+        !hasPlanGrant(person.planIds, person.userIds),
+    )
     .map((person) => ({
       railsUserId: person.railsUserId,
       railsAccountSubscriptionIds: person.planIds,
@@ -1142,7 +1165,7 @@ export interface ApplyPreconditions {
   /** Plan sha computed from CourseBuilder right now. */
   readonly freshPlanSha256: string;
   /** The rows and seats left to the grant writer (`keptForWriterSha256`). Null: an older plan. */
-  readonly keptForWriter: { readonly reviewed: string; readonly now: string } | null;
+  readonly keptForWriter: { readonly reviewed: string | null; readonly now: string };
   /**
    * What the fresh plan must be: the reviewed plan's sha for `--apply`. For
    * `--resume`, the fresh ops must all be in the plan's unapplied tail
@@ -1205,7 +1228,11 @@ export function applyRefusals(input: ApplyPreconditions): string[] {
     );
   }
   // They are no ops, so the plan's sha doesn't cover them.
-  if (input.keptForWriter !== null && input.keptForWriter.reviewed !== input.keptForWriter.now) {
+  if (input.keptForWriter.reviewed === null) {
+    refusals.push(
+      `the saved plan is from an older version, without what it leaves to the grant writer; ${NEW_OUT_ADVICE}`,
+    );
+  } else if (input.keptForWriter.reviewed !== input.keptForWriter.now) {
     refusals.push(
       `the grants and seats left to the grant writer changed since the reviewed dry run; ${NEW_OUT_ADVICE}`,
     );
@@ -1892,25 +1919,32 @@ export function buildReceipt(
     }
     if (writerPlans.unknownExhausted.length > 0) {
       failures.push(
-        `the exhausted list names plans that neither the export nor CourseBuilder knows: ${writerPlans.unknownExhausted.join(", ")}; ` +
+        `the exhausted list names plans that CourseBuilder doesn't know and the export lacks, or has without an account: ${writerPlans.unknownExhausted.join(", ")}; ` +
           "check in Stripe whose they are and that nobody gets access by another way, then pass --mapped-plan <railsAccountSubscriptionId>=writer for each",
       );
     }
-    const deletedPayers = [
-      ...new Set(
-        plan.writerPlans.closed
-          .filter(
-            (grant) =>
-              grant.openAndDeletedInRails &&
-              gate.mappedPlanRulings[grant.railsAccountSubscriptionId] !== "rails",
-          )
-          .map((grant) => grant.railsAccountSubscriptionId),
-      ),
-    ].toSorted();
+    const unruledPlans = (
+      grants: readonly DeltaPlan["writerPlans"]["closed"][number][],
+    ): readonly string[] =>
+      [...new Set(grants.map((grant) => grant.railsAccountSubscriptionId))]
+        .filter((planId) => gate.mappedPlanRulings[planId] !== "rails")
+        .toSorted();
+    const deletedPayers = unruledPlans(
+      plan.writerPlans.closed.filter((grant) => grant.openAndDeletedInRails),
+    );
     if (deletedPayers.length > 0) {
       failures.push(
         `accounts deleted in Rails still have an open grant on a mapped plan, so somebody may still be paying: ${deletedPayers.join(", ")}; ` +
           "check each plan in Stripe, then pass --mapped-plan <railsAccountSubscriptionId>=rails to close the grant",
+      );
+    }
+    const ownersClosed = unruledPlans(
+      plan.writerPlans.closed.filter((grant) => grant.openAndOwner),
+    );
+    if (ownersClosed.length > 0) {
+      failures.push(
+        `the owner of a mapped plan has no seat on it in Rails, so this would close their open grant: ${ownersClosed.join(", ")}; ` +
+          "check in Rails and Stripe whether they are the one paying, then pass --mapped-plan <railsAccountSubscriptionId>=rails to close it",
       );
     }
     if (plan.writerPlans.unusedRulings.length > 0) {
