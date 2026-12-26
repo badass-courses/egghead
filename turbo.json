@@ -1,12 +1,12 @@
 {
   "$schema": "https://turbo.build/schema.json",
-  "globalPassThroughEnv": ["VITEST_*"],
   "tasks": {
     "check": {
       "dependsOn": ["^check"],
       "outputs": []
     },
     "test": {
+      "passThroughEnv": ["VITEST_*"],
       "outputs": []
     },
     "dev": {
@@ -26,10 +26,12 @@
       "outputs": []
     },
     "//#check": {
+      "passThroughEnv": ["VITEST_*"],
       "cache": false,
       "outputs": []
     },
     "//#test": {
+      "passThroughEnv": ["VITEST_*"],
       "outputs": []
     }
   }

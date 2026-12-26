@@ -141,7 +141,12 @@ void test("a patch it can't judge is refused", () => {
   // Without context lines nothing is left to look for.
   refuses(patch(`${HEAD}@@ -3 +2,0 @@\n-end\n`), /only removes lines/);
   const twice = "@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-older\n+new\n";
-  refuses(patch(`${HEAD}${twice}`), /two hunks in one file that read the same/);
+  refuses(patch(`${HEAD}${twice}`), /two hunks in one file/);
+  // The short one is a part of the long one, whichever comes first.
+  const short = "@@ -1 +1 @@\n-old\n+new\n";
+  const long = "@@ -9 +9,2 @@\n-older\n+new\n+more\n";
+  refuses(patch(`${HEAD}${short}${long}`), /two hunks in one file/);
+  refuses(patch(`${HEAD}${long}${short}`), /two hunks in one file/);
   refuses(patch("--- a/old.js\n+++ /dev/null\n"), /removes a file/);
   refuses(patch("just a note\n"), /has nothing to check/);
   refuses({ config: LISTED.replace("time@1.0.0", "time") }, /without one exact version/);
