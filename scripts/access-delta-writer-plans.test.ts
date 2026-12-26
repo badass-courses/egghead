@@ -122,6 +122,14 @@ const giftFor = (days: number): Line =>
 const getsBarePro = (result: Run) =>
   result.plan.barePro.active.some((holder) => holder.railsUserId === PERSON);
 
+/** As the bridge writes a new member's grant: the team is in its metadata only. */
+const bridged = (row: CbEntitlement): Partial<CbEntitlement> =>
+  row.userId === null
+    ? {}
+    : {
+        organizationId: null,
+        metadata: { ...row.metadata, bridgeOrganizationId: row.organizationId },
+      };
 const quiet = { pro: [] };
 const noSeat = (seat: string, person: string, isOwner: boolean) =>
   member(seat, person, { member: false, owner: isOwner });
@@ -468,6 +476,10 @@ void describe("a mapped plan the export doesn't have", () => {
     assert.deepEqual(open.openIds, kept.endedIds);
     assert.deepEqual(open.membershipIds, kept.membershipIds);
     assert.notEqual(open.sha256, kept.sha256);
+    // The bridge's grant alone names its team too.
+    const alone = edit(written(at(200)), (row) => (row.id === teamRow ? null : bridged(row)));
+    const { plan: made } = run([elsewhere], alone, { people, pro: [] });
+    assert.deepEqual([...made.writerPlans.keptMembershipIds], kept.membershipIds);
   });
 
   void test("an ended grant doesn't keep a seat on a CourseBuilder plan without a ruling", () => {
@@ -478,6 +490,8 @@ void describe("a mapped plan the export doesn't have", () => {
     assert.equal(seatOf(written(at(-3))).heldSeatFlags.length, 1);
     assert.equal(seatOf(written(at(-3))).writerPlans.keptMembershipIds.size, 0);
     assert.equal(seatOf(written(at(200))).heldSeatFlags.length, 0);
+    const alone = edit(written(at(200)), (row) => (row.id === teamRow ? null : bridged(row)));
+    assert.equal(seatOf(alone).heldSeatFlags.length, 0);
   });
 
   void test("an unmapped one closes as before", () => {
@@ -738,6 +752,17 @@ void describe("a seat removed in Rails", () => {
     }
     // Rails names no owner, and the team here still does.
     assert.match(asks(inTeam([])), CLOSES);
+    const nobody = [plan("active", at(30), [second])];
+    const from = (before: CbSnapshot) => asks(run(nobody, before, { people, pro: [] }));
+    const byBridge = edit(written(at(366), { seats }), bridged);
+    assert.match(from(byBridge), CLOSES);
+    // Here somebody else owns the team, or nobody does.
+    const owners = (role: string) =>
+      byBridge.memberships.map((row) =>
+        Object.assign({}, row, { role: row.id === ids.membership("8501") ? "user" : role }),
+      );
+    assert.doesNotMatch(from({ ...byBridge, memberships: owners("owner") }), CLOSES);
+    assert.match(from({ ...byBridge, memberships: owners("user") }), CLOSES);
     // Rails names somebody else, or they only lost their seat.
     const handed = inTeam([
       noSeat("8501", PERSON, false),

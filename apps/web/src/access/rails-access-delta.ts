@@ -2306,6 +2306,12 @@ export interface DeltaPlanOptions {
   readonly writerPlans?: WriterPlanOptions;
 }
 
+/** The bridge leaves `organizationId` empty on a new member's grant, and keeps the team here. */
+function teamOf(row: CbEntitlement): string | null {
+  const bridged = row.metadata["bridgeOrganizationId"];
+  return row.organizationId ?? (typeof bridged === "string" ? bridged : null);
+}
+
 /**
  * Rails ids of everybody whose `pro` role can come from a plan that isn't Rails'
  * to date, with those plan ids. A plan the export doesn't have: everybody with a
@@ -2519,13 +2525,15 @@ export function computeDeltaPlan(
   const keptOrganizations = new Set(
     [...dates.kept.keys()].flatMap((id) => {
       const row = entitlementsById.get(id);
-      return row?.organizationId && !expected.organizations.has(row.organizationId)
-        ? [row.organizationId]
-        : [];
+      const team = row === undefined ? null : teamOf(row);
+      return team !== null && !expected.organizations.has(team) ? [team] : [];
     }),
   );
   const closedOnMappedPlan: WriterPlanReport["closed"][number][] = [];
-  /** Rails names the owner. Where it names none, the CourseBuilder team does. */
+  /**
+   * Rails names the owner. Where it names none, the CourseBuilder team does. If neither
+   * does, this person may well be the one paying.
+   */
   const ownsWithoutSeat = (row: CbEntitlement, railsUserId: string) => {
     const members = subscriptionsById.get(row.sourceId)?.members ?? [];
     // With a seat, only a row under its older id closes: they get the one under the new id.
@@ -2533,15 +2541,20 @@ export function computeDeltaPlan(
       return false;
     }
     const owners = members.filter((member) => member.hasOwnerRole);
-    return owners.length > 0
-      ? owners.some((member) => member.railsUserId === railsUserId)
-      : snapshot.memberships.some(
-          (membership) =>
-            membership.organizationId === row.organizationId &&
-            membership.role === "owner" &&
-            (membership.userId === row.userId ||
-              membership.fields["legacyRailsUserId"] === railsUserId),
-        );
+    if (owners.length > 0) return owners.some((member) => member.railsUserId === railsUserId);
+    const team = teamOf(row);
+    const teamOwners = snapshot.memberships.filter(
+      (membership) =>
+        team !== null && membership.organizationId === team && membership.role === "owner",
+    );
+    return (
+      teamOwners.length === 0 ||
+      teamOwners.some(
+        (membership) =>
+          membership.userId === row.userId ||
+          membership.fields["legacyRailsUserId"] === railsUserId,
+      )
+    );
   };
   /**
    * Everything this import leaves the same user (or the team itself) on that plan ends sooner.
@@ -2625,7 +2638,10 @@ export function computeDeltaPlan(
   );
   // An ended plan alone doesn't keep a seat that gives access to a CourseBuilder plan.
   const openKeptOrganizations = new Set(
-    [...keptOpenIds].map((id) => entitlementsById.get(id)?.organizationId ?? null),
+    [...keptOpenIds].flatMap((id) => {
+      const row = entitlementsById.get(id);
+      return row === undefined ? [] : [teamOf(row)];
+    }),
   );
   const seatStaysForWriter = (organizationId: string | null) =>
     organizationId !== null &&

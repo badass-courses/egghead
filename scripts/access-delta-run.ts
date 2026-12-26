@@ -1947,7 +1947,7 @@ export function buildReceipt(
     if (ownersClosed.length > 0) {
       failures.push(
         `the owner of a mapped plan has no seat on it in Rails, so this would close their open grant: ${ownersClosed.join(", ")}; ` +
-          "check in Rails and Stripe whether they are the one paying, then pass --mapped-plan <railsAccountSubscriptionId>=rails to close it",
+          "check in Rails and Stripe whether they are the one paying (a plan without an owner in Rails or here is listed too), then pass --mapped-plan <railsAccountSubscriptionId>=rails to close it",
       );
     }
     const replacedSooner = [
