@@ -74,11 +74,19 @@ function marks(values: readonly string[]) {
   return values.map(() => "?").join(", ");
 }
 
+/** An id the old site made up for a gift, or for a customer it invoiced by hand.
+ * Stripe never had it, and none of Stripe's own ids look like it.
+ */
+export function isStandInPlan(id: string) {
+  return /^(?:sub_gift|sub|cus)_not_in_stripe(?:_|$)/.test(id);
+}
+
 /** Stripe plans the import ties to this member as the payer, not as a teammate.
  * For a team's owner any grant of the team counts, a seat's too. One plan with only
  * seat grants names no payer, and has to be refused, not taken for no plan.
  * A closed grant still counts: its plan may be running, and leaving it out would
- * give this member a button that hides it.
+ * give this member a button that hides it. Made-up ids are left out: asking Stripe
+ * for one fails, and would hide a plan they do pay for.
  */
 export async function importedPlanIds(db: RenewalSql, userId: string): Promise<string[]> {
   const grant = [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT];
@@ -108,7 +116,8 @@ export async function importedPlanIds(db: RenewalSql, userId: string): Promise<s
         owned,
       ),
     )[0]
-    .map((row) => row.stripeSubscriptionId);
+    .map((row) => row.stripeSubscriptionId)
+    .filter((id) => !isStandInPlan(id));
 }
 
 /** Says why nobody may open billing for a plan. It explains a refusal that has

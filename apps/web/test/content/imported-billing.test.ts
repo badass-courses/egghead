@@ -2,7 +2,6 @@ import { inspect } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
-import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { paysOnOldSite } from "../../src/subscriptions/imported-billing";
 import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
 
@@ -186,28 +185,18 @@ describe("what the profile shows", () => {
     expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", renewsAt: null });
   });
 
-  it("takes a plan Stripe never had for no plan, and any other failure for a failure", async () => {
-    // The old site gave a gift an id of its own. Someone can pay as well.
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const missing = { type: "StripeInvalidRequestError", code: "resource_missing" };
-    const gift = Object.assign(new Error("No such subscription"), missing, { statusCode: 404 });
-    member({ old: { sub_gift_not_in_stripe_1: { unread: gift }, sub_old: {} } });
-    expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", running: true });
-    expect(await getMembershipBillingPortalUrl("buyer")).not.toBeNull();
-    member({ old: { sub_gift_not_in_stripe_1: { unread: gift } } });
-    expect(await getMemberBilling("buyer")).toBeNull();
-    expect(log).not.toHaveBeenCalled();
-    await mapInOrder(
-      [
-        Object.assign(new Error("Too many requests"), { code: "rate_limit", statusCode: 429 }),
-        Object.assign(new Error("No such route"), { statusCode: 404 }),
-        Object.assign(new Error("Odd"), missing, { statusCode: 400 }),
-      ],
-      async (unread) => {
-        member({ old: { sub_gift_not_in_stripe_1: { unread }, sub_old: {} } });
-        expect(await getMemberBilling("buyer")).toBe("unavailable");
-      },
-    );
+  it("takes a plan Stripe doesn't know for a failed read, never for no plan", async () => {
+    // With a key for another account, Stripe says this about every plan.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const unread = Object.assign(new Error("No such subscription"), {
+      type: "StripeInvalidRequestError",
+      code: "resource_missing",
+      statusCode: 404,
+    });
+    member({ old: { sub_old: { unread } } });
+    expect(await getMemberBilling("buyer")).toBe("unavailable");
+    expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
+    expect(api.builder).not.toHaveBeenCalled();
   });
 
   it("puts a running new-site plan first, and says when the old site has one too", async () => {
@@ -483,17 +472,17 @@ describe("before checkout sells a plan", () => {
     expect(await paysOnOldSite("buyer")).toBe(true);
   });
 
-  it("sells to someone whose old gift has no Stripe plan behind it", async () => {
+  it("sells nothing when Stripe doesn't know a plan the import names", async () => {
+    // With a key for another account, Stripe says this about every plan.
     const unread = Object.assign(new Error("No such subscription"), {
       code: "resource_missing",
       statusCode: 404,
     });
-    member({ old: { sub_gift_not_in_stripe_1: { unread } } });
+    member({ old: { sub_old: { unread } } });
     api.pays.mockImplementation(
-      (async (_db, runningPlan) =>
-        (await runningPlan("sub_gift_not_in_stripe_1")) !== null) satisfies Pays,
+      (async (_db, runningPlan) => (await runningPlan("sub_old")) !== null) satisfies Pays,
     );
-    expect(await paysOnOldSite("buyer")).toBe(false);
+    await expect(paysOnOldSite("buyer")).rejects.toThrow("No such subscription");
   });
 
   it("passes a failed read on, and asks nothing where nothing can be sold", async () => {
