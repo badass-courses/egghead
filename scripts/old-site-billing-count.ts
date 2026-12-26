@@ -55,6 +55,8 @@ const LANES = 6;
 
 /** What a listing needs before its running plans are read in full. */
 const anyPlan = z.looseObject({ id: z.string(), status: z.string() });
+const runs = ({ status }: { status: string }) =>
+  RUNNING_PLAN_STATUSES.some((running) => running === status);
 const customerPlan = z
   .object({ id: z.string(), metadata: z.record(z.string(), z.string()) })
   .transform(({ id, metadata }): CustomerPlan => ({ id, userId: metadata["userId"] ?? null }));
@@ -130,7 +132,10 @@ export async function readCustomerPlans(
 
 const missingPlan = z.object({ error: z.object({ code: z.literal("resource_missing") }) });
 
-/** Whether Stripe has this plan at all. Only its own "no such plan" is a no. */
+/** Whether Stripe has this plan at all. Only its own "no such plan" is a no. It is
+ * asked about plans the listing didn't have running. One that runs by now belongs in
+ * the count, so the count ends and the next one has it.
+ */
 export async function knownToStripe(
   key: string,
   subscriptionId: string,
@@ -145,16 +150,15 @@ export async function knownToStripe(
     signal: AbortSignal.timeout(30_000),
   });
   if (response.ok) {
-    await response.body?.cancel();
+    const plan = anyPlan.safeParse(await stripeBody(response));
+    if (!plan.success) throw new Error("stripe_plan_shape_unknown");
+    if (runs(plan.data)) throw new Error("plan_started_during_count");
     return true;
   }
   if (response.status === 404 && missingPlan.safeParse(await stripeBody(response)).success)
     return false;
   throw new Error(`stripe_read_failed_${response.status}`);
 }
-
-const runs = ({ status }: { status: string }) =>
-  RUNNING_PLAN_STATUSES.some((running) => running === status);
 
 /** Every running plan on the Stripe account, with its customer, and how many have
  * another status. One listing of everything that isn't canceled: with a listing for
@@ -389,7 +393,9 @@ export async function countOldSiteBilling(input: {
   // Someone the old site invoices by hand pays, and the page can't tell. Without
   // library access it would say Subscribe.
   const invoiced = standIns.filter((id) => !isGiftPlan(id));
-  const invoicedPayers = [...(await planPayers(db, invoiced))].flatMap(([subscriptionId, payers]) =>
+  const payersByPlan = await planPayers(db, invoiced);
+  const invoicedWithoutPayer = invoiced.filter((id) => !payersByPlan.has(id));
+  const invoicedPayers = [...payersByPlan].flatMap(([subscriptionId, payers]) =>
     payers.map((userId) => ({ subscriptionId, userId })),
   );
   const invoicedWithoutAccess = (
@@ -556,6 +562,8 @@ export async function countOldSiteBilling(input: {
           invoicedByHand: invoiced.length,
           /** Their payers who'd be told to subscribe. */
           invoicedPayersWithoutAccess: new Set(invoicedWithoutAccess.map((row) => row.userId)).size,
+          /** Nobody here is on record as their payer, so nobody was checked. */
+          invoicedWithoutPayer: invoicedWithoutPayer.length,
         },
         /** Members with the owner role on a team, or a grant, whose running plan
          * somebody else pays for, or nobody we know. */
@@ -605,6 +613,7 @@ export async function countOldSiteBilling(input: {
         subscriptionId,
         userId,
       })),
+      invoicedWithoutPayer,
       ownersNotPaying,
       newSitePlans: moved.map(({ plan, imported, recorded }) => ({
         subscriptionId: plan.id,
@@ -690,6 +699,7 @@ const HINTS: Record<string, string> = {
   reader_or_stripe_key_missing: "set GRANT_REPLAY_CB_READER_URL and GRANT_REPLAY_STRIPE_KEY",
   ids_file_path_refused: "use an absolute path in an existing folder outside the repository",
   ids_file_exists: "it is never overwritten; name a new file",
+  plan_started_during_count: "a plan became active while this ran; run it again",
   stripe_read_failed_401: "Stripe refused the key",
   stripe_read_failed_403: "the key needs read access to Subscriptions and Customers",
 };

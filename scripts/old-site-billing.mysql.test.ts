@@ -796,24 +796,41 @@ void test("an import that gives access for a plan Stripe doesn't have running is
     await account([unseated], { named: "cus_not_in_stripe_", seat: false }),
   ];
   await account([await person()], { named: "cus_not_in_stripe_", seat: false, closed: true });
+  // Two teams it invoices with nothing but a teammate's seat: the first has an owner
+  // on record, without a seat, and the second has none.
+  const seatOnlyOwner = await person();
+  const seatOnly = await mapInOrder([[seatOnlyOwner], []], async (owners) => {
+    const made = await account(owners, { named: "sub_not_in_stripe_", team: false, seat: false });
+    const mate = await person();
+    const membershipId = await member(made.organizationId, mate, false);
+    await grant({ ...made, userId: mate.id, membershipId });
+    return made;
+  });
   const { report, ids } = await count([stripePlan(running.plan)]);
   assert.deepEqual(without.importedWithoutStripe, {
     gifts: 0,
     invoicedByHand: 0,
     invoicedPayersWithoutAccess: 0,
+    invoicedWithoutPayer: 0,
   });
   assert.deepEqual(report.running.importedWithoutStripe, {
     gifts: 2,
-    invoicedByHand: 2,
-    invoicedPayersWithoutAccess: 1,
+    invoicedByHand: 4,
+    invoicedPayersWithoutAccess: 2,
+    invoicedWithoutPayer: 1,
   });
-  assert.deepEqual(ids.invoicedPayersWithoutAccess, [
-    { subscriptionId: standIns[3]?.plan, userId: unseated.id },
-  ]);
-  assert.equal(report.running.importedButNotRunning, without.importedButNotRunning);
-  // Other cases left theirs behind, so only these nine are looked at.
   assert.deepEqual(
-    [running, gone, ended, closed, unmapped, ...standIns].filter(({ plan }) =>
+    ids.invoicedPayersWithoutAccess.toSorted((a, b) => a.userId.localeCompare(b.userId)),
+    [
+      { subscriptionId: standIns[3]?.plan, userId: unseated.id },
+      { subscriptionId: seatOnly[0]?.plan, userId: seatOnlyOwner.id },
+    ].toSorted((a, b) => a.userId.localeCompare(b.userId)),
+  );
+  assert.deepEqual(ids.invoicedWithoutPayer, [seatOnly[1]?.plan]);
+  assert.equal(report.running.importedButNotRunning, without.importedButNotRunning);
+  // Other cases left theirs behind, so only these eleven are looked at.
+  assert.deepEqual(
+    [running, gone, ended, closed, unmapped, ...standIns, ...seatOnly].filter(({ plan }) =>
       ids.importedButNotRunning.includes(plan),
     ),
     [gone],
@@ -834,9 +851,13 @@ void test("a plan Stripe doesn't know costs its member the button, as on the pag
   });
   assert.equal(counted.report.running.unknownToStripe, 1);
   assert.deepEqual(counted.ids.unknownToStripe, [lost.plan]);
-  // It has its own line, live or not.
+  // It has its own line, live or not, and only that one.
   const live = await count(plans, null, undefined, [lost.plan, good.plan, fine.plan]);
   assert.equal(live.report.running.unknownToStripe, 1);
+  const stopped = await count([stripePlan(fine.plan)], null, undefined, [lost.plan, good.plan]);
+  assert.deepEqual(stopped.ids.unknownToStripe.toSorted(), [good.plan, lost.plan].toSorted());
+  assert.ok(!stopped.ids.importedButNotRunning.includes(good.plan));
+  assert.ok((await count([stripePlan(fine.plan)])).ids.importedButNotRunning.includes(good.plan));
   assert.equal((await count(plans)).report.running.unknownToStripe, 0);
   assert.equal((await count(plans)).outcomes[good.plan], "button_individual");
 });

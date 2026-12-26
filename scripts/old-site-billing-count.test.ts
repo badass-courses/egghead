@@ -72,6 +72,9 @@ void test("a plan is unknown only when Stripe says so itself", async () => {
       return Response.json(body, { status });
     });
   assert.equal(await answer(200, plan("sub_1", "canceled")), true);
+  // It wasn't running when the plans were listed. The next count has it.
+  await assert.rejects(answer(200, plan("sub_1", "active")), /plan_started_during_count/);
+  await assert.rejects(answer(200, { id: "sub_1" }), /stripe_plan_shape_unknown/);
   assert.equal(await answer(404, { error: { code: "resource_missing" } }), false);
   await assert.rejects(answer(404, { error: { code: "other" } }), /stripe_read_failed_404/);
   await assert.rejects(
