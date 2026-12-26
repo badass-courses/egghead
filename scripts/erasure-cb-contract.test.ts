@@ -29,7 +29,7 @@ import {
   type ReviewedBlockerException,
 } from "./erasure-cb-exceptions";
 import { createAuthJsAdapter } from "../apps/web/src/server/auth-js-adapter";
-import { isGithubLinkWithoutSignIn } from "./erasure-cb-github-link";
+import { GITHUB_LINK_RULE_FROM, isGithubLinkWithoutSignIn } from "./erasure-cb-github-link";
 import {
   sha,
   keyed,
@@ -904,6 +904,7 @@ async function billingCandidate(
   stripe: StripeEvidence,
   extra: Snapshot = {},
   reviewedBlockerExceptions: readonly ReviewedBlockerException[] = [],
+  asOf = 500000,
 ) {
   assert.ok(target.rails);
   const snapshot: Snapshot = {
@@ -927,7 +928,7 @@ async function billingCandidate(
       })),
     ),
     key,
-    asOf: 500000,
+    asOf,
     stripe,
     rails: new Map([[target.hmac, target.rails]]),
     reviewedBlockerExceptions,
@@ -1457,6 +1458,12 @@ void test("reviewed request comparison preserves milliseconds and conservative m
 
 void test("a GitHub link no sign-in made is no hold; anything else undated is", async () => {
   const target = await identity();
+  const { rails } = target;
+  assert.ok(rails);
+  const erased = (erasureAt: string): BillingIdentity => ({
+    ...target,
+    rails: { ...rails, erasureAt },
+  });
   const stripe: StripeEvidence = new Map([[target.id, { live: 0, latest: 0, complete: true }]]);
   const member: Row = {
     id: target.id,
@@ -1481,12 +1488,19 @@ void test("a GitHub link no sign-in made is no hold; anything else undated is", 
     session_state: null,
     refresh_token_expires_in: null,
   };
-  const decide = (account: Row, user = member, extra: Snapshot = {}) =>
-    billingCandidate(target, stripe, {
-      egghead_User: [user],
-      egghead_Account: [account],
-      ...extra,
-    });
+  const decide = (
+    account: Row,
+    user = member,
+    extra: Snapshot = {},
+    erasedAt = "2026-06-10T00:05:00.000Z",
+  ) =>
+    billingCandidate(
+      erased(erasedAt),
+      stripe,
+      { egghead_User: [user], egghead_Account: [account], ...extra },
+      [],
+      Date.parse("2026-06-11T00:00:00.000Z"),
+    );
 
   const signedInAt = (time: string): Row => ({
     ...member,
@@ -1518,21 +1532,29 @@ void test("a GitHub link no sign-in made is no hold; anything else undated is", 
   await holds("a column nobody knows", { ...link, linkedBy: "synthetic" });
   await holds("another provider", { ...link, provider: "egghead" });
   await holds("another type", { ...link, type: "oidc" });
-  assert.equal(isGithubLinkWithoutSignIn(link, target.id), true);
-  assert.equal(isGithubLinkWithoutSignIn(link, "somebody-else"), false);
+  const from = GITHUB_LINK_RULE_FROM;
+  assert.equal(isGithubLinkWithoutSignIn(link, target.id, from), true);
+  assert.equal(isGithubLinkWithoutSignIn(link, "somebody-else", from), false);
   await holds("no Rails id", link, { ...member, legacyRailsUserId: null, fields: "{}" });
   await holds("two different Rails ids", link, { ...member, legacyRailsUserId: "18" });
 
+  // Only for deletions from the date on which GitHub sign-in is known to have been off.
+  const first = await decide(link, member, {}, "2026-06-09T00:00:00.000Z");
+  assert.equal(first.group, "delete");
+  const before = await decide(link, member, {}, "2026-06-08T23:59:59.999Z");
+  assert.deepEqual(before.blockers, ["OAUTH_ACCOUNT_CREATION_UNKNOWN"]);
+  assert.equal(before.group, "held: unresolved coverage");
+
   // It clears nothing else: these people came back.
   const returned = await Promise.all([
-    decide({ ...link, createdAt: "1970-01-01T00:06:00Z" }),
-    decide({ ...link, updatedAt: "1970-01-01T00:06:00Z" }),
-    decide(link, { ...member, emailVerified: "1970-01-01T00:06:00Z" }),
+    decide({ ...link, createdAt: "2026-06-10T00:06:00Z" }),
+    decide({ ...link, updatedAt: "2026-06-10T00:06:00Z" }),
+    decide(link, { ...member, emailVerified: "2026-06-10T00:06:00Z" }),
     // Signed in through the link and out again: only this time is left.
-    decide(link, signedInAt("1970-01-01T00:06:00.000Z")),
+    decide(link, signedInAt("2026-06-10T00:06:00.000Z")),
     decide(link, member, {
       egghead_Session: [
-        { userId: target.id, sessionToken: "synthetic", expires: "1970-01-01T00:06:00Z" },
+        { userId: target.id, sessionToken: "synthetic", expires: "2026-06-10T00:06:00Z" },
       ],
     }),
   ]);
@@ -1540,7 +1562,7 @@ void test("a GitHub link no sign-in made is no hold; anything else undated is", 
     returned.map((candidate) => candidate.group),
     returned.map(() => "returned"),
   );
-  assert.equal((await decide(link, signedInAt("1970-01-01T00:04:00.000Z"))).group, "delete");
+  assert.equal((await decide(link, signedInAt("2026-06-10T00:04:00.000Z"))).group, "delete");
 });
 
 void test("a link a GitHub sign-in makes is never taken for one it didn't, in either way we store it", async () => {
@@ -1572,8 +1594,9 @@ void test("a link a GitHub sign-in makes is never taken for one it didn't, in ei
       "session_state",
     ];
     const row = { ...Object.fromEntries(columns.map((name) => [name, null])), ...written[0] };
-    assert.equal(isGithubLinkWithoutSignIn(row, "target"), false);
-    assert.equal(isGithubLinkWithoutSignIn({ ...row, access_token: null }, "target"), true);
+    const from = GITHUB_LINK_RULE_FROM;
+    assert.equal(isGithubLinkWithoutSignIn(row, "target", from), false);
+    assert.equal(isGithubLinkWithoutSignIn({ ...row, access_token: null }, "target", from), true);
   });
 });
 

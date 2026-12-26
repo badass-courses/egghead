@@ -17,6 +17,15 @@ const SIGN_IN = [
 ];
 
 /**
+ * Only for deletions from June 9, 2026, 00:00 UTC on. From then on, nobody could
+ * sign in with GitHub against this database without leaving a trace. Vercel's
+ * record of settings and the code of each site show it. Before that they don't:
+ * the builder offered GitHub in 2024, and beta's first database setting was
+ * replaced on June 8.
+ */
+export const GITHUB_LINK_RULE_FROM = Date.parse("2026-06-09T00:00:00.000Z");
+
+/**
  * A GitHub link of this user that no sign-in made, so its missing date doesn't
  * matter. Making a link by signing in with or connecting GitHub needs the access
  * token first and stores it with the row. A column that wasn't read, or one we
@@ -26,8 +35,9 @@ const SIGN_IN = [
  * nothing to the link. The time in the user's `fields` shows that
  * (`storeGithubSession`), and the model reads it like every other date there.
  */
-export function isGithubLinkWithoutSignIn(row: Row, userId: string): boolean {
+export function isGithubLinkWithoutSignIn(row: Row, userId: string, erasedAt: number): boolean {
   return (
+    erasedAt >= GITHUB_LINK_RULE_FROM &&
     row["userId"] === userId &&
     row["provider"] === "github" &&
     row["type"] === "oauth" &&

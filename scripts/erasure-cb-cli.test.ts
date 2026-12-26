@@ -2138,17 +2138,18 @@ void test("paid charges after erasure on a canceled subscription are held, never
       1,
     );
   }));
-async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>) {
+async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>, erasureAt?: string) {
   const discovery = await discover(f.db, await inventory(f.db), key);
   const hmacs = [...new Set([...discovery.matches.values()].map((match) => match.hmac))].toSorted();
   const template = f.evidence.facts[0];
   assert.ok(template);
+  const evidence = { ...template.evidence, ...(erasureAt === undefined ? {} : { erasureAt }) };
   const bytes = sealPlan(
     {
       ...f.evidence,
       capturedAt: new Date().toISOString(),
       candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
-      facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
+      facts: hmacs.map((hmac) => ({ hmac, evidence })),
     },
     key,
     "rails-evidence",
@@ -2357,16 +2358,22 @@ void test("CLI deletes a person whose GitHub link holds nothing from a sign-in, 
     await f.db.execute(
       "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
     );
-    await refreshEvidence(f);
+    const holds = async (name: string) => {
+      const out = path.join(f.dir, name);
+      assert.equal(
+        await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+        3,
+      );
+      const held = await receiptData(out);
+      assert.equal(held.expectedDeleteCount, 0);
+      assert.equal(held.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+    };
+    // Deleted before the rule's date: the link alone still holds.
+    await refreshEvidence(f, "2026-06-08T23:59:59.000Z");
+    await holds("deleted-before.json");
+    await refreshEvidence(f, "2026-06-09T00:00:00.000Z");
     await f.db.execute("UPDATE egghead_Account SET access_token='synthetic'");
-    const signedIn = path.join(f.dir, "signed-in.json");
-    assert.equal(
-      await runCli([...f.args, "--out", signedIn], f.env, { http: emptyHttp, emit: f.emit }),
-      3,
-    );
-    const held = await receiptData(signedIn);
-    assert.equal(held.expectedDeleteCount, 0);
-    assert.equal(held.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+    await holds("signed-in.json");
 
     await f.db.execute("UPDATE egghead_Account SET access_token=NULL");
     await f.dry();
@@ -2385,12 +2392,12 @@ void test("CLI holds a person who signed in through such a link after the deleti
     await f.db.execute(
       "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
     );
-    await refreshEvidence(f);
-    const erasedAt = Date.parse(f.evidence.facts[0]?.evidence.erasureAt ?? "");
+    const erasureAt = "2026-06-10T00:05:00.000Z";
+    await refreshEvidence(f, erasureAt);
     // The site's own statement writes the time, and the command reads it back.
     const signIn = async (minutes: number) =>
       f.db.execute(AUTH_QUERY_FINGERPRINTS.noteGithubSignIn, [
-        new Date(erasedAt + minutes * 60_000).toISOString(),
+        new Date(Date.parse(erasureAt) + minutes * 60_000).toISOString(),
         "target",
       ]);
     await signIn(1);

@@ -101,13 +101,13 @@ So such a link doesn't hold the person by itself. It is deleted with the rest. A
 - the provider is `github`, the type is `oauth`, and the link belongs to this user;
 - every column a sign-in could fill is `NULL`. An empty text is not `NULL`;
 - every other column is `NULL` too, also one this code doesn't know yet;
-- the user has a Rails id, and the deletion has a date.
+- the user has a Rails id, and the deletion was on June 9, 2026, 00:00 UTC or later (`GITHUB_LINK_RULE_FROM`).
 
 Anything else still holds with `OAUTH_ACCOUNT_CREATION_UNKNOWN`. Everything else that shows a return stays as it is: a date after the deletion on the link itself, a session, a verified address, progress, tokens and payments. The rules below for people without a deletion date, and for a newer Rails account, still hold for any link.
 
 **Made is not the same as used.** Signing in through a link that is already there writes nothing to the link. It stores a session, and signing out deletes that again. So a link without a token doesn't show that nobody signed in through it. Two things cover that:
 
-- **Before the change that added this rule was deployed:** GitHub sign-in must not have been on while it could reach this database. Checked on December 25, 2026, against Vercel's record of settings and the code of each site: it wasn't, from June 8, 2026, 6:55 AM Pacific on. **This rule has no switch, so don't run an apply for someone deleted before that time from a checkout that contains it.** Nothing shows what an earlier sign-in would have left.
+- **Before the change that added this rule was deployed:** nobody could sign in with GitHub against this database from June 9, 2026, 00:00 UTC on. That was checked on December 25, 2026, against Vercel's record of settings and the code of each site. It isn't shown for the time before, so the code leaves out earlier deletions: their links still hold. Nobody has to sort them out by hand.
 - **Since that change was deployed:** a GitHub sign-in in login-only mode also stores its time in the member's own `egghead_User.fields`, as `githubSignedInAt`, in the same transaction as the session. Signing out leaves it. A time after the deletion there is a return, like any other date in those fields.
 
 **Rolling back:** turn GitHub sign-in off before any rollback of the site or of this change. If it ran without storing the time, use a checkout without this rule for deletions from before that period ended: someone could have come back without a trace.

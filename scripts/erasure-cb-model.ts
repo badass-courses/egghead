@@ -691,7 +691,7 @@ export async function buildPlan(input: {
           erasedAt !== null &&
           date(row["createdAt"]) === null &&
           !reviewedAccount &&
-          !(boundRailsId(user) !== null && isGithubLinkWithoutSignIn(row, id))
+          !(boundRailsId(user) !== null && isGithubLinkWithoutSignIn(row, id, erasedAt))
         )
           candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
       }
