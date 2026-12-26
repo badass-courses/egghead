@@ -3,7 +3,8 @@ import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { headers } from "next/headers";
-import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
+import { MembershipPicker } from "./membership-picker";
+import { TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
 import { isEggheadFreeMode } from "../../free-mode";
@@ -17,7 +18,7 @@ import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { productionWriterRequested } from "../../subscriptions/production";
-import { proOffer } from "../../subscriptions/public-offer";
+import { PRO_PRODUCT, proOffer } from "../../subscriptions/public-offer";
 import { OVER_CAPACITY_HEADING, overCapacityCopy } from "../../subscriptions/over-capacity-copy";
 import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
@@ -33,6 +34,17 @@ const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 type PricingProps = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
+
+function UnavailableMembership() {
+  return (
+    <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">
+      <h2 className="text-xl font-black">Membership options are unavailable.</h2>
+      <p className="font-semibold text-muted-foreground">
+        No active recurring membership prices are configured. Please try again later.
+      </p>
+    </div>
+  );
+}
 
 function ClosedMembershipPricing({
   returnTo,
@@ -125,19 +137,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     (selector === undefined || (selector === "classic" && !apex)) &&
     !query["session_id"]
   ) {
+    // The catalog accepts Pro only when all three billing intervals are mapped.
+    const products = await getActiveMembershipProducts();
+    if (!products.some((product) => product.id === PRO_PRODUCT)) return <UnavailableMembership />;
     return (
-      <section className={subscriptionPanelClassName}>
-        <h1 className="text-center text-3xl font-black">Choose your membership</h1>
-        <Link
-          className="text-center underline"
-          href={individualPricing(individualPlan(query["plan"]), "start", returnTo)}
-        >
-          Individual Pro
-        </Link>
-        <Link className="text-center underline" href={TEAM_PRICING}>
-          Team Pro
-        </Link>
-      </section>
+      <MembershipPicker
+        initialPlan={individualPlan(query["plan"]) ?? "annual"}
+        returnTo={returnTo}
+      />
     );
   }
   if (
@@ -346,12 +353,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           />
         </div>
       ) : (
-        <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">
-          <h2 className="text-xl font-black">Membership options are unavailable.</h2>
-          <p className="font-semibold text-muted-foreground">
-            No active recurring membership prices are configured. Please try again later.
-          </p>
-        </div>
+        <UnavailableMembership />
       )}
     </section>
   );

@@ -330,12 +330,22 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
 });
+it("hides the picker when the catalog rejects Pro", async () => {
+  f.products.mockResolvedValue([]);
+  const html = await render(<Pricing searchParams={Promise.resolve({})} />);
+  expect(html).toContain("Membership options are unavailable.");
+  expect(html).not.toContain("Review Individual Pro");
+});
+
 it("keeps the apex classic fallback out of signup when both plans are available", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
   f.user.mockResolvedValue(null);
   const plans = await render(<Pricing searchParams={Promise.resolve({})} />);
   expect(plans).toContain("Individual Pro");
-  expect(plans).toContain(TEAM_PRICING);
+  expect(plans).toContain("Just me");
+  expect(plans).toContain("My team");
+  expect(plans).toContain('href="/pricing?checkout=individual&amp;plan=annual"');
+  expect(plans).toContain("$150");
   const classic = await page({ checkout: "classic", plan: "monthly" });
   expect(classic).toContain('href="/checkout/support"');
   expect(classic).not.toContain('id="native-signup-email"');
