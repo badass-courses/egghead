@@ -17,7 +17,7 @@ vi.mock("../../src/coursebuilder/auth-config", () => ({
   isGithubConnectAvailable: () => false,
 }));
 vi.mock("../../src/profile/data", () => ({ getPrivateAccountProfile: deps.profile }));
-vi.mock("../../src/subscriptions/billing", () => ({ getMembershipBillingSummary: deps.billing }));
+vi.mock("../../src/subscriptions/billing", () => ({ getMemberBilling: deps.billing }));
 vi.mock("../../src/subscriptions/team", () => ({
   getTeamMembershipForUser: async () => null,
   getOwnedTeamSubscription: async () => null,

@@ -49,7 +49,7 @@ function teamErrorMessage(error: string | undefined) {
 
 function teamNoticeMessage(notice: string | undefined) {
   if (notice === "reduction-prepared")
-    return "Your retained members are saved. Change the seat count in billing when you are ready.";
+    return "Your retained members are saved. To change the seat count, email support@egghead.io.";
   if (notice === "seat-claimed") return "Your seat is active. Welcome to the team.";
   if (notice === "seat-removed") return "The seat is available for someone new.";
   if (notice === "invite-sent") return "Invitation sent. The seat is claimed when they accept.";
@@ -247,9 +247,13 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
             <Button type="submit" disabled={!writesAllowed} variant="ghost">
               Save retained members
             </Button>
-            <Link href="/profile" className="text-sm font-bold underline">
-              Open your profile to manage billing
-            </Link>
+            <p className="text-sm">
+              To change the number of seats you pay for, email{" "}
+              <a className="font-bold underline" href="mailto:support@egghead.io">
+                support@egghead.io
+              </a>
+              .
+            </p>
           </form>
         ) : null}
 

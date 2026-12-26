@@ -164,6 +164,8 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
   "Membership event delivery is unavailable",
   "Membership payments are unavailable",
   "Membership payment not visible yet",
+  "Membership Stripe provider is unavailable",
+  "A running membership could not be read",
   "Membership portal is not configured",
   "Unsafe membership portal configuration",
   "A Stripe secret or restricted key is required",

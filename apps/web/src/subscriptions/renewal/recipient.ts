@@ -59,12 +59,16 @@ export async function renewalRecipient(
   subscriptionId: string,
   stripeCustomerId: string,
 ): Promise<RenewalRecipient | null> {
+  // The plain comparisons find the grants by index (source_idx); the BINARY ones
+  // then decide by bytes. BINARY alone reads every egghead grant for one plan.
   const imported = z.tuple([z.array(importedRow), z.unknown()]).parse(
     await db.execute(
       `SELECT map.sourceId, g.id AS grantId, u.id AS userId, u.email, u.name, u.fields AS userFields,
        g.organizationId, m.fields AS membershipFields
      FROM GrantSubscriptionMap map
-     LEFT JOIN egghead_Entitlement g ON BINARY g.sourceId = BINARY map.sourceId
+     LEFT JOIN egghead_Entitlement g ON g.sourceType = 'rails_account_subscription'
+       AND g.sourceId = CONVERT(map.sourceId USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+       AND BINARY g.sourceId = BINARY map.sourceId
        AND BINARY g.sourceType = 'rails_account_subscription'
        AND g.entitlementType = 'egghead_all_access_subscription'
        AND g.deletedAt IS NULL AND g.organizationMembershipId IS NULL

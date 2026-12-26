@@ -173,7 +173,7 @@ describe("membership cancel flow", () => {
     expect(api.portal).toHaveBeenCalledOnce();
   });
 
-  it("keeps a released team on the regular path, which refuses an untagged customer", async () => {
+  it("opens no page for a team handed back to Rails that the import doesn't name", async () => {
     production();
     member(
       {},
@@ -182,10 +182,9 @@ describe("membership cancel flow", () => {
         handover: { ...adoptedFields.handover, state: "released", releasedAt: 2 },
       },
     );
-    api.portal.mockResolvedValue(null);
     await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBeNull();
     expect(api.adopted).not.toHaveBeenCalled();
-    expect(api.portal).toHaveBeenCalledOnce();
+    expect(api.portal).not.toHaveBeenCalled();
   });
 
   it.each([

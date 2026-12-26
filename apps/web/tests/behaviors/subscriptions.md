@@ -54,6 +54,42 @@ changes ownership at checkout.
   as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the
   Stripe customer now and finally, no CB membership tag, an egghead plan on that customer in
   `active`, `past_due` or `trialing`, and no tag naming anyone else. It writes no metadata.
+- The owner of a plan bought on the old site, which Rails still bills, opens billing through the
+  builder's `rails-portal` action. Web goes from the member's owner memberships and direct grants
+  to their Stripe plans, and each running plan must name that same member as its one owner. An
+  ended or closed grant still counts, because a member whose payment failed needs billing most.
+  Several plans open together on one Stripe customer. Live plans on several customers, any plan
+  that fails a check, or a banned or erased owner get "We couldn't load your billing" and
+  Support's address. So does a Stripe customer with another member's plan on it, even an ended
+  one, by our records or by the member the plan names in Stripe. A teammate never gets a button
+  for the team's plan. A plan of their own shows below the team, with its buttons.
+- A failed read, or a plan the lookup refuses, never shows as "no plan", and never opens the page
+  of a plan that ended.
+- A gift from the old site, or a plan it invoiced by hand, has an id Stripe never had. Stripe isn't
+  asked for it, so it can't hide a plan they do pay for. Any other plan Stripe doesn't know is a
+  failed read, never "no plan".
+- An old team that gave up all its seats still renews, for nothing: the profile shows its date.
+- A running plan on each site: the new-site plan keeps its buttons, and the profile says they also
+  pay for an older egghead plan, and to email Support about it. If that read failed, it says there
+  may be one.
+- Someone who pays but has no library access, such as a team's owner without a seat, reads that
+  their own account doesn't have it, and whom to email if they need it.
+- A team handed back to Rails opens only through the import. Until the import names it, the
+  profile and the button leave it to Support.
+- Both buttons repeat the lookup and read Stripe again. Cancel ends the one past-due plan. If the
+  payment went through since the page was shown, it opens Manage instead. When one of several
+  plans is past due there is no Cancel button, because the other plan would still charge. The
+  notice says there is more than one plan, and to email Support to cancel.
+- The profile shows a running new-site plan first, then an old-site one, then a plan that ended.
+  An old-site plan shows its next invoice's total, labeled "Next invoice", because many carry a
+  lifelong discount. With
+  no total from Stripe, or several plans, it reads "Not available". A plan set to end reads "None", unless its last payment failed, because Stripe still tries that one. The plan and its buttons
+  show for anyone who pays for a running plan, with or without library access.
+- The Manage page shows past invoices at `https://egghead.io` and not at the pilot address. Web
+  and builder both refuse the other setting. The cancel-only page never shows them.
+- `scripts/old-site-billing-count.ts` is a read-only count of who gets the button and why the
+  others don't. It asks the same lookup as the button. Every running plan on Stripe ends up in
+  one of its numbers. An answer it can't read stops it.
 - Someone who bought while signed out opens billing through the builder's `guest-portal`
   action, for an individual or a team plan, in both the normal and the cancel flow. Web
   requires the renewal resolver to name this user as the plan's one native owner, an active
