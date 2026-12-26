@@ -2840,3 +2840,40 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
       else process.env[name] = value;
   }
 });
+
+void test("stuck team creates: counts pay_opening rows past their replay window, guests and signed-in apart", async () => {
+  const at = new Date("2027-03-01T12:00:00.000Z");
+  const HOUR = 60 * 60 * 1000;
+  // Earlier tests leave their own rows, so compare against the count before.
+  const before = await store.countStuckTeamCreates(writer, at);
+  const rows: [number, string, Date | null, string | null][] = [
+    // Counted: 23 hours or more since the attempt began, or no start at all.
+    [0xf0000001, "pay_opening", new Date(at.getTime() - 23 * HOUR), null],
+    [0xf0000002, "pay_opening", new Date(at.getTime() - 40 * DAY), null],
+    [0xf0000003, "pay_opening", null, null],
+    [0xf0000004, "pay_opening", new Date(at.getTime() - 30 * HOUR), "cb-stuck-signed-in"],
+    // Not counted: still replayable, or in another state.
+    [0xf0000005, "pay_opening", new Date(at.getTime() - 23 * HOUR + 1), null],
+    [0xf0000006, "pay_opening", new Date(at.getTime() - 22 * HOUR), "cb-stuck-recent"],
+    [0xf0000007, "pay_open", new Date(at.getTime() - 40 * DAY), null],
+    [0xf0000008, "pay_expired", new Date(at.getTime() - 40 * DAY), "cb-stuck-expired"],
+    [0xf0000009, "paid_pending", new Date(at.getTime() - 40 * DAY), null],
+  ];
+  await mapInOrder(rows, ([n, state, started, userId]) =>
+    db.query(
+      "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, userId, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?)",
+      [hmac(n), randomUUID(), state, started, userId, new Date(at.getTime() + DAY)],
+    ),
+  );
+  try {
+    const counted = await store.countStuckTeamCreates(writer, at);
+    assert.deepEqual(
+      { guest: counted.guest - before.guest, signedIn: counted.signedIn - before.signedIn },
+      { guest: 3, signedIn: 1 },
+    );
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      rows.map(([n]) => hmac(n)),
+    ]);
+  }
+});
