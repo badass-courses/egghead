@@ -116,7 +116,7 @@ jobs:
               "scripts/check-installed-patches.ts" \
               "apps/builder-egghead/test/fixtures/live-schema.sql" \
               "tsconfig.base.json" \
-              "package.json" \
+              "**/package.json" \
               "pnpm-lock.yaml" \
               "pnpm-workspace.yaml" \
               ".github/workflows/web-build.yml" \

@@ -3,10 +3,11 @@
 # Vercel doesn't build egghead-web for a pull request. It cancels that build and
 # still reports success, so its check says nothing about the change.
 #
-# No secrets. The build reads the lists of courses, lessons and articles from the
-# database, so it gets a throwaway one with our tables and nothing in them. Pages
-# with real content aren't built here. scripts/check-vercel-routes.ts has nothing
-# to measure either: only Vercel's own build writes the file it reads.
+# No secrets. The build reads courses, lessons and articles from the database and
+# prerenders their pages, so it gets a throwaway one with our tables and one made-up
+# page of each kind. A new kind of prerendered page needs its row in build-seed.sql
+# and its path in the last step. scripts/check-vercel-routes.ts has nothing to
+# measure here: only Vercel's own build writes the file it reads.
 name: web-build
 
 on:
@@ -49,6 +50,18 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Our tables, empty
-        run: mysql -h 127.0.0.1 -uroot -proot web_build_test < apps/builder-egghead/test/fixtures/live-schema.sql
+      - name: Our tables, with one made-up page of each kind
+        run: |
+          mysql -h 127.0.0.1 -uroot -proot web_build_test < apps/builder-egghead/test/fixtures/live-schema.sql
+          mysql -h 127.0.0.1 -uroot -proot web_build_test < apps/web/test/content/build-seed.sql
       - run: pnpm --filter @egghead/web build
+      # Without this, a query that no longer finds the rows would pass as an empty site.
+      - name: Every made-up page was built
+        run: |
+          for page in \
+            /build-course /build-course/build-section-lesson /build-course/build-free-lesson \
+            /build-lesson /lessons/build-lesson/embed /build-podcast /build-podcast/build-episode \
+            /build-article /build-talk /build-case-study /build-success-story /build-campaign; do
+            jq -e --arg page "$page" '.routes[$page] | . != null and (.initialStatus // 200) == 200' \
+              apps/web/.next/prerender-manifest.json > /dev/null || { echo "Not built: $page"; exit 1; }
+          done
