@@ -1321,6 +1321,12 @@ void test("a billing address of the team's own stays", async () => {
   assert.equal(second.email, capitals.next.email);
 });
 
+const somebodyJoins = async (team: Team) =>
+  db.query(
+    "UPDATE egghead_Subscription SET fields = JSON_ARRAY_APPEND(fields, '$.membershipState.assignments', CAST(? AS JSON)) WHERE id = ?",
+    [JSON.stringify({ userId: (await person()).userId, assignedAt: 2000 }), team.subscriptionId],
+  );
+
 void test("an address or a seat count that changed since the dry run stops the change", async () => {
   const fake = fakeStripe();
   const setEmail = (who: Person) =>
@@ -1329,14 +1335,7 @@ void test("an address or a seat count that changed since the dry run stops the c
     [
       (team: Team) => setEmail(team.old),
       (team: Team) => setEmail(team.next),
-      async (team: Team) =>
-        db.query(
-          "UPDATE egghead_Subscription SET fields = JSON_ARRAY_APPEND(fields, '$.membershipState.assignments', CAST(? AS JSON)) WHERE id = ?",
-          [
-            JSON.stringify({ userId: (await person()).userId, assignedAt: 2000 }),
-            team.subscriptionId,
-          ],
-        ),
+      somebodyJoins,
       (team: Team) =>
         db.query(
           "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 6) WHERE id = ?",
@@ -1451,6 +1450,17 @@ void test("a stop anywhere is finished by running it again", async () => {
     "TRY_AGAIN",
   );
   await check(team, run);
+});
+
+void test("a change that stopped still finishes when somebody joins in between", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  const run = await halfway(fake, team);
+  await somebodyJoins(team);
+  assert.equal((await run.apply()).state, "done");
+  assert.deepEqual(await administrators(team), everywhere(team, team.next));
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
+  assert.equal(seats(await storedState(team)).length, 4);
 });
 
 void test("an unfinished change writes nothing more once the team or the person has changed", async () => {
