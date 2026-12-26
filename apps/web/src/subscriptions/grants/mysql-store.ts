@@ -21,7 +21,7 @@ import {
   GrantSchemaMissing,
   GrantStoreUnavailable,
 } from "./schema";
-import { readPayerEvidence, type PayerEvidence } from "./payer-evidence";
+import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
   execute(sql: string, values: (string | number | null)[]): Promise<unknown>;
@@ -609,7 +609,7 @@ export function createMysqlGrantStore(
                 }
                 return result;
               },
-              latestPayers: async (grants) => {
+              latestOwners: async (grants) => {
                 const asked = grants.map((grant) => {
                   const row = lockedRows.get(grant.id);
                   if (!row || locked.get(grant.id) !== grant)
@@ -624,15 +624,12 @@ export function createMysqlGrantStore(
                     (member) => [member.id, member],
                   ),
                 );
-                return new Map<string, PayerEvidence>(
-                  await mapInOrder(
-                    asked,
-                    async (row): Promise<[string, PayerEvidence]> => [
-                      row.id,
-                      await readPayerEvidence(row, async (id) => latest.get(id)),
-                    ],
-                  ),
+                const owners = await mapInOrder(asked, async (row) =>
+                  (await readPayerEvidence(row, async (id) => latest.get(id))) === "owner"
+                    ? [row.id]
+                    : [],
                 );
+                return new Set(owners.flat());
               },
               update: async (grant, expiresAt) => {
                 if (

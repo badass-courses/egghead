@@ -9,12 +9,10 @@ import {
   grantWriterEnabled,
   terminalGrantEvent,
   type GrantBoundary,
-  type GrantDecision,
   type GrantRoster,
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
-import type { PayerEvidence } from "./payer-evidence";
 import { GrantIdentityDrift } from "./store";
 import { identityDriftFault, configurationParkedFault } from "./parked-fault";
 import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
@@ -80,10 +78,6 @@ function extensionCandidates(rows: GrantBoundary[]) {
     (row) => !row.deleted && !row.erasureSentinel && counts.get(row.beneficiary) === 1,
   );
 }
-const periodRefused = (decision: GrantDecision) =>
-  decision.reason === "team_period_lineage_missing" ||
-  decision.reason === "team_period_lineage_ambiguous" ||
-  decision.reason === "team_period_lineage_limit";
 function sourceRoster(
   rows: GrantBoundary[],
   sub: ShadowSubscription,
@@ -304,14 +298,18 @@ export async function dispatchGrantEvent(
         if (needsPeriod && (!prepared.needed || prepared.start !== fresh.currentPeriodStart(id)))
           throw new Error("Grant roster or billing period changed after preflight; retry");
         const duplicates = beneficiaryCounts(rows);
-        // Without a proved previous period only the owner is extended, and an import can
-        // make somebody the owner while this event waits for the grant locks. The
-        // membership in this transaction's snapshot is then out of date, so nobody is
-        // left behind on its word alone.
-        const leftBehind = candidates.filter((row) => periodRefused(decide(row, evidence)));
-        const latestPayers = leftBehind.length
-          ? await transaction.latestPayers(leftBehind)
-          : new Map<string, PayerEvidence>();
+        // Some seats are left behind only because their holder isn't the owner. An import can
+        // make somebody the owner while this event waits for the grant locks, and the
+        // membership in this transaction's snapshot is then out of date. So those are read
+        // once more. Only a yes counts: anything else leaves the snapshot's answer.
+        const ownerWouldPass = candidates.filter(
+          (row) =>
+            decide(row, evidence).action === "skip" &&
+            decide({ ...row, payerEvidence: "owner" }, evidence).action === "update",
+        );
+        const newOwners = ownerWouldPass.length
+          ? await transaction.latestOwners(ownerWouldPass)
+          : new Set<string>();
         await mapInOrder(rows, async (row) => {
           if (
             !row.deleted &&
@@ -329,7 +327,7 @@ export async function dispatchGrantEvent(
             return;
           }
           const before = row.expiresAt;
-          const payerEvidence = latestPayers.get(row.id) ?? row.payerEvidence ?? "unknown";
+          const payerEvidence = newOwners.has(row.id) ? "owner" : (row.payerEvidence ?? "unknown");
           const decision = decide({ ...row, payerEvidence }, evidence);
           if (decision.action === "update") await transaction.update(row, decision.expiresAt);
           outcomes.push({
