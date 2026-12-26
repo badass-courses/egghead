@@ -11,6 +11,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
   importedPortal,
+  isGiftPlan,
   isStandInPlan,
   type CustomerPlan,
   type StripePlan,
@@ -228,11 +229,13 @@ async function count(
   plans: RunningPlan[],
   blocked: string[] | null = null,
   ended?: Record<string, string[]>,
+  unknown: string[] = [],
 ) {
   const result = await countOldSiteBilling({
     db,
     plans,
     customerPlans: plansOn(plans, ended),
+    known: async (id) => !unknown.includes(id),
     now: NOW,
     blocked: blocked && (async (email) => blocked.includes(email)),
   });
@@ -709,6 +712,7 @@ void test("a plan the new site bills is counted by name, and only our own record
     importedButNotRunning: _,
     importedWithoutStripe: __,
     ownersNotPaying: ___,
+    unknownToStripe: ____,
     ...running
   } = counted.report.running;
   assert.deepEqual(running, { onStripe: 7, newSite: 2, newSiteImported: 1, oldSite: 5 });
@@ -782,16 +786,32 @@ void test("an import that gives access for a plan Stripe doesn't have running is
   ];
   const unmapped = await account([await person()], { mapped: false });
   const without = (await count([stripePlan(running.plan)])).report.running;
-  // The old site's own ids, for a gift and for two customers it invoiced.
-  const standIns = await mapInOrder(
-    ["sub_gift_not_in_stripe_", "sub_not_in_stripe_", "cus_not_in_stripe_"],
-    async (named) => account([await person()], { named }),
-  );
+  // The old site's own ids: a gift, and customers it invoices. The last one owns a
+  // team without a seat, so nothing gives them access.
+  const unseated = await person();
+  const standIns = [
+    await account([await person()], { named: "sub_gift_not_in_stripe_" }),
+    await account([await person()], { named: "sub_gift_not_in_stripe_", seat: false }),
+    await account([await person()], { named: "sub_not_in_stripe_" }),
+    await account([unseated], { named: "cus_not_in_stripe_", seat: false }),
+  ];
+  await account([await person()], { named: "cus_not_in_stripe_", seat: false, closed: true });
   const { report, ids } = await count([stripePlan(running.plan)]);
-  assert.equal(without.importedWithoutStripe, 0);
-  assert.equal(report.running.importedWithoutStripe, 3);
+  assert.deepEqual(without.importedWithoutStripe, {
+    gifts: 0,
+    invoicedByHand: 0,
+    invoicedPayersWithoutAccess: 0,
+  });
+  assert.deepEqual(report.running.importedWithoutStripe, {
+    gifts: 2,
+    invoicedByHand: 2,
+    invoicedPayersWithoutAccess: 1,
+  });
+  assert.deepEqual(ids.invoicedPayersWithoutAccess, [
+    { subscriptionId: standIns[3]?.plan, userId: unseated.id },
+  ]);
   assert.equal(report.running.importedButNotRunning, without.importedButNotRunning);
-  // Other cases left theirs behind, so only these eight are looked at.
+  // Other cases left theirs behind, so only these nine are looked at.
   assert.deepEqual(
     [running, gone, ended, closed, unmapped, ...standIns].filter(({ plan }) =>
       ids.importedButNotRunning.includes(plan),
@@ -800,6 +820,40 @@ void test("an import that gives access for a plan Stripe doesn't have running is
   );
   assert.equal(report.running.importedButNotRunning, ids.importedButNotRunning.length);
   assert.equal(new Set(ids.importedButNotRunning).size, ids.importedButNotRunning.length);
+});
+
+void test("a plan Stripe doesn't know costs its member the button, as on the page", async () => {
+  const [payer, other] = [await person(), await person()];
+  const [good, lost] = [await account([payer]), await account([payer], { closed: true })];
+  const fine = await account([other]);
+  const plans = [stripePlan(good.plan), stripePlan(fine.plan)];
+  const counted = await count(plans, null, undefined, [lost.plan]);
+  assert.deepEqual(counted.outcomes, {
+    [good.plan]: "member_has_unknown_plan",
+    [fine.plan]: "button_individual",
+  });
+  assert.equal(counted.report.running.unknownToStripe, 1);
+  assert.deepEqual(counted.ids.unknownToStripe, [lost.plan]);
+  // It has its own line, live or not.
+  const live = await count(plans, null, undefined, [lost.plan, good.plan, fine.plan]);
+  assert.equal(live.report.running.unknownToStripe, 1);
+  assert.equal((await count(plans)).report.running.unknownToStripe, 0);
+  assert.equal((await count(plans)).outcomes[good.plan], "button_individual");
+});
+
+void test("a failed look at an ended plan ends the count", async () => {
+  await account([await person()]);
+  await assert.rejects(
+    countOldSiteBilling({
+      db,
+      plans: [],
+      customerPlans: async () => [],
+      known: async () => Promise.reject(new Error("stripe_read_failed_500")),
+      now: NOW,
+      blocked: null,
+    }),
+    /stripe_read_failed_500/,
+  );
 });
 
 void test("a gift's made-up id never reaches Stripe, and doesn't hide a plan they pay for", async () => {
@@ -835,12 +889,12 @@ void test("only the old site's own made-up ids are left out", () => {
       "sub_not_in_stripes",
       "xsub_gift_not_in_stripe_0a1b",
       "sub_gift_1",
-    ].filter(isStandInPlan),
+    ].flatMap((id) => (isStandInPlan(id) ? [[id, isGiftPlan(id)]] : [])),
     [
-      "sub_gift_not_in_stripe",
-      "sub_gift_not_in_stripe_0a1b",
-      "sub_not_in_stripe_0a1b",
-      "cus_not_in_stripe_0a1b",
+      ["sub_gift_not_in_stripe", true],
+      ["sub_gift_not_in_stripe_0a1b", true],
+      ["sub_not_in_stripe_0a1b", false],
+      ["cus_not_in_stripe_0a1b", false],
     ],
   );
 });
@@ -940,6 +994,7 @@ void test("a failed database read ends the count instead of becoming an answer",
         db: broken,
         plans: [stripePlan(plan)],
         customerPlans: async () => [{ id: plan, userId: null }],
+        known: async () => true,
         now: NOW,
         blocked: null,
       }),

@@ -175,6 +175,8 @@ describe("what the profile shows", () => {
       running: true,
       team: false,
     });
+    member({ old: { sub_old: { quantity: 0, status: "past_due" } } });
+    expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true, team: false });
     // Without a date from Stripe there is none to show, and the rest stays.
     member({ old: { sub_old: { quantity: 0, undated: true } } });
     expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$150.00", renewsAt: null });
@@ -249,6 +251,11 @@ describe("what the profile shows", () => {
       team: false,
     });
     expect(upcoming).not.toHaveBeenCalled();
+    // One ends and the other goes on, so they still pay: never "set to end".
+    member({ old: { sub_a: { cancel_at_period_end: true }, sub_b: {} } });
+    const oneEnds = await getMemberBilling("buyer");
+    expect(oneEnds).toMatchObject({ cost: null, cancelAtPeriodEnd: false });
+    expect(oneEnds).not.toHaveProperty("costIsNextInvoice");
     // One set to end already leaves nothing to cancel by hand.
     member({ old: { sub_a: { status: "past_due", cancel_at_period_end: true }, sub_b: {} } });
     expect(await getMemberBilling("buyer")).not.toHaveProperty("supportCancels");

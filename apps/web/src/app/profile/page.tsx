@@ -194,7 +194,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
     "Your membership has a payment problem."
   ) : hasRunningPlan ? (
     <>
-      You pay for this plan, but your own account doesn’t have library access. If you need it, email{" "}
+      You manage this plan, but your own account doesn’t have library access. If you need it, email{" "}
       <SupportEmail />.
     </>
   ) : billingUnavailable ? (
@@ -362,8 +362,11 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     </dt>
                     <dd className="mt-1 font-extrabold">
                       {runningBilling?.cost ??
-                        // Set to end: nothing more will be charged.
-                        (runningBilling?.costIsNextInvoice && runningBilling.cancelAtPeriodEnd
+                        // Set to end: nothing more will be charged, unless a payment failed.
+                        // Stripe still tries that one.
+                        (runningBilling?.costIsNextInvoice &&
+                        runningBilling.cancelAtPeriodEnd &&
+                        !runningBilling.pastDue
                           ? "None"
                           : "Not available")}
                     </dd>

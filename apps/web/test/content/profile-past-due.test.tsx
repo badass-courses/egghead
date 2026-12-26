@@ -56,7 +56,7 @@ const NO_PLAN = /Subscribe|No active membership|Unlock the full library/;
 const UNAVAILABLE = "We couldn’t load your billing.";
 // For a payer whose own account has no library access.
 const PAYS_WITHOUT_ACCESS =
-  /You pay for this plan, but your own account doesn’t have library access\. If you need it, email <a[^>]*href="mailto:support@egghead\.io"/;
+  /You manage this plan, but your own account doesn’t have library access\. If you need it, email <a[^>]*href="mailto:support@egghead\.io"/;
 const words = (html: string) => html.replaceAll(/\s+/g, " ");
 // The pricing link someone without a plan sees.
 const subscribe = (html: string) => />Subscribe</.test(html);
@@ -194,7 +194,7 @@ it("says nothing about access when it couldn't read it", async () => {
   // The whole box fails, and with it every sentence about the plan.
   expect(errors).toEqual([new Error("gone")]);
   expect(html).not.toContain("Synthetic Owner");
-  expect(html).not.toContain("You pay for this plan");
+  expect(html).not.toContain("You manage this plan");
 });
 
 it.each([true, false])("a failed read sends someone to Support (library: %s)", async (library) => {
@@ -271,6 +271,11 @@ it("says no invoice is coming for an old plan set to end, and only then", async 
   // Stripe couldn't say.
   deps.billing.mockResolvedValue(old);
   expect(await render()).toContain(">Not available</dd>");
+  // Stripe still tries the payment that failed.
+  deps.billing.mockResolvedValue({ ...old, cancelAtPeriodEnd: true, pastDue: true });
+  const failed = await render();
+  expect(failed).toContain(">Not available</dd>");
+  expect(failed).not.toContain(">None</dd>");
   deps.billing.mockResolvedValue({ ...old, costIsNextInvoice: false, cancelAtPeriodEnd: true });
   expect(await render()).toContain(">Not available</dd>");
 });
