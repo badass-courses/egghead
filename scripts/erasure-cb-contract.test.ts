@@ -1455,7 +1455,7 @@ void test("reviewed request comparison preserves milliseconds and conservative m
   assert.equal(check("2026-12-11", new Map([[subject, null]])), "EXCEPTION_ERASURE_TIME_REQUIRED");
 });
 
-void test("a GitHub link that holds nothing from a sign-in is no hold; anything else undated is", async () => {
+void test("a GitHub link no sign-in made is no hold; anything else undated is", async () => {
   const target = await identity();
   const stripe: StripeEvidence = new Map([[target.id, { live: 0, latest: 0, complete: true }]]);
   const member: Row = {
@@ -1487,6 +1487,11 @@ void test("a GitHub link that holds nothing from a sign-in is no hold; anything 
       egghead_Account: [account],
       ...extra,
     });
+
+  const signedInAt = (time: string): Row => ({
+    ...member,
+    fields: JSON.stringify({ legacyRailsUserId: "17", githubSignedInAt: time }),
+  });
 
   const clean = await decide(link);
   assert.deepEqual(clean.blockers, []);
@@ -1523,6 +1528,8 @@ void test("a GitHub link that holds nothing from a sign-in is no hold; anything 
     decide({ ...link, createdAt: "1970-01-01T00:06:00Z" }),
     decide({ ...link, updatedAt: "1970-01-01T00:06:00Z" }),
     decide(link, { ...member, emailVerified: "1970-01-01T00:06:00Z" }),
+    // Signed in through the link and out again: only this time is left.
+    decide(link, signedInAt("1970-01-01T00:06:00.000Z")),
     decide(link, member, {
       egghead_Session: [
         { userId: target.id, sessionToken: "synthetic", expires: "1970-01-01T00:06:00Z" },
@@ -1531,11 +1538,12 @@ void test("a GitHub link that holds nothing from a sign-in is no hold; anything 
   ]);
   assert.deepEqual(
     returned.map((candidate) => candidate.group),
-    ["returned", "returned", "returned", "returned"],
+    returned.map(() => "returned"),
   );
+  assert.equal((await decide(link, signedInAt("1970-01-01T00:04:00.000Z"))).group, "delete");
 });
 
-void test("a GitHub sign-in's own row is never one without a sign-in, in either way we store it", async () => {
+void test("a link a GitHub sign-in makes is never taken for one it didn't, in either way we store it", async () => {
   await sequence([true, false], async (fixedAccountInsert) => {
     const written: Row[] = [];
     const storage = {

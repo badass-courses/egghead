@@ -89,9 +89,9 @@ Unknown-time activity facts are aggregates only: observed auth/session/progress/
 
 Every live-subscription, confirmed-renewal, unresolved-paid-charge-origin or recent-charge-with-unknown-time alert contains the target's keyed HMAC prefix. Each receipt target lists its live-subscription count. Nonterminal subscription is not proof that money was collected; investigate the `charge_after_erasure` alert and provider records as a support fault. The CLI never cancels, refunds or sends anything. Each support fault is synchronously appended and fsynced immediately to `<out>.faults.jsonl` (exclusive-create, mode 0600), deduplicated by keyed subject/kind, included in the dry receipt or apply journal, and still printed as a structured event. Exit 4 at completion means support faults were observed, even if allowed work completed. The desk relays them; the CLI has no Rat King transport. A fault-write failure stops the run rather than losing the fault.
 
-### GitHub links no sign-in wrote
+### GitHub links no sign-in made
 
-`egghead_Account` has no creation date, so a link normally can't show whether it is older than the deletion. But a GitHub link that stores nothing from a sign-in can't be a return, whatever its age. Signing in with GitHub, or connecting it, needs GitHub's access token first and stores it with the link. Two things write a link without one, and both are ours:
+`egghead_Account` has no creation date, so a link normally can't show whether it is older than the deletion. For a GitHub link that stores nothing from a sign-in, the missing date doesn't matter: the person didn't make it. Making a link by signing in with GitHub, or by connecting it, needs GitHub's access token first and stores it with the link. Two things write a link without one, and both are ours:
 
 - the user import, which copied each member's GitHub link from Rails;
 - the links tool (`docs/runbooks/github-links.md`), which copies the links Rails has. It gives none to anyone erased, suppressed or banned.
@@ -105,7 +105,12 @@ So such a link doesn't hold the person by itself. It is deleted with the rest. A
 
 Anything else still holds with `OAUTH_ACCOUNT_CREATION_UNKNOWN`. Everything else that shows a return stays as it is: a date after the deletion on the link itself, a session, a verified address, progress, tokens and payments. The rules below for people without a deletion date, and for a newer Rails account, still hold for any link.
 
-If sign-in ever stops storing the token, this rule has to go first. Two tests watch that: `scripts/erasure-cb-contract.test.ts` for how our adapter stores it, and `apps/web/test/auth/github-account-linking.test.ts` for the whole sign-in.
+**Made is not the same as used.** Signing in through a link that is already there writes nothing to the link. It stores a session, and signing out deletes that again. So a link without a token doesn't show that nobody signed in through it. Two things cover that:
+
+- GitHub sign-in was never on for members while it could reach this database, up to the change that added this rule.
+- Since that change, a GitHub sign-in in login-only mode also stores its time in the member's own `egghead_User.fields`, as `githubSignedInAt`, in the same transaction as the session. Signing out leaves it. A time after the deletion there is a return, like any other date in those fields.
+
+This rule needs both halves. If a link sign-in ever stops storing the token, or a GitHub sign-in ever stops storing its time, the rule has to go first. Tests watch both: `scripts/erasure-cb-contract.test.ts` for what the pass makes of them, `apps/web/test/auth/github-account-linking.test.ts` for the token, and `apps/web/test/auth/github-sign-in.test.ts` and `login-only-canary.mysql.ts` for the time.
 
 ### Pre-Axiom own-login binding authority (desk policy)
 

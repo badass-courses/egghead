@@ -17,10 +17,14 @@ const SIGN_IN = [
 ];
 
 /**
- * A GitHub link of this user that no sign-in wrote, so it is no sign of a
- * return, whatever its age. Every way to sign in with or connect GitHub needs
- * the access token first and stores it with the row. A column that wasn't read,
- * or one we don't know that holds something, proves nothing: then it isn't one.
+ * A GitHub link of this user that no sign-in made, so its missing date doesn't
+ * matter. Making a link by signing in with or connecting GitHub needs the access
+ * token first and stores it with the row. A column that wasn't read, or one we
+ * don't know that holds something, proves nothing: then it isn't one.
+ *
+ * It says nothing about whether somebody signed in through it: that writes
+ * nothing to the link. The time in the user's `fields` shows that
+ * (`storeGithubSession`), and the model reads it like every other date there.
  */
 export function isGithubLinkWithoutSignIn(row: Row, userId: string): boolean {
   return (

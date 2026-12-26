@@ -168,12 +168,13 @@ db.run = (raw, values) => {
     if (user) user["name"] = first;
     return user ? 1 : 0;
   }
-  if (sql === Q.noteGithubDisconnected) {
+  if (sql === Q.noteGithubDisconnected || sql === Q.noteGithubSignIn) {
     const user = db.users.get(String(second));
     if (!user) return 0;
     const { fields: before } = user;
     const fields: unknown = typeof before === "string" ? JSON.parse(before) : {};
-    user["fields"] = JSON.stringify(Object.assign({}, fields, { githubDisconnectedAt: first }));
+    const key = sql === Q.noteGithubSignIn ? "githubSignedInAt" : "githubDisconnectedAt";
+    user["fields"] = JSON.stringify(Object.assign({}, fields, { [key]: first }));
     return 1;
   }
   if (sql === Q.githubLinksByUser)
@@ -385,13 +386,19 @@ async function sessionUser(jar: Jar) {
   return user ? Reflect.get(user, "id") : null;
 }
 
-/** Nothing but a session may ever be written, and logs stay value-free. */
+/** Nothing but a session and its time may ever be written, and logs stay value-free. */
 function expectNoOtherWrites(before: { users: number; accounts: number }) {
   expect({ users: db.users.size, accounts: db.accounts.length }).toEqual(before);
   const writes = db.sql.filter((sql) => !/^select /i.test(sql));
-  expect(new Set(writes)).toEqual(new Set(db.sessions.size > 0 ? [Q.createSession] : []));
+  expect(new Set(writes)).toEqual(
+    new Set(db.sessions.size > 0 ? [Q.createSession, Q.noteGithubSignIn] : []),
+  );
 }
 const counts = () => ({ users: db.users.size, accounts: db.accounts.length });
+const fieldsOf = (id: string): unknown => JSON.parse(String(db.users.get(id)?.["fields"]));
+const TIME: unknown = expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
+/** What a GitHub sign-in leaves on the member, even once they have signed out. */
+const SIGNED_IN = { githubSignedInAt: TIME };
 function expectPrivateLogs() {
   const output = inspect(logs, { depth: 8 });
   for (const value of ["example.test", CODE, ACCESS_TOKEN, String(GITHUB_ID)])
@@ -403,6 +410,7 @@ async function expectSignedIn(id: string) {
   const { location } = await signIn(jar);
   expect(location).toBe(`${BASE}/profile`);
   expect(await sessionUser(jar)).toBe(id);
+  expect(fieldsOf(id)).toEqual(SIGNED_IN);
   expectNoOtherWrites(before);
   expectPrivateLogs();
 }
@@ -908,6 +916,7 @@ describe("a sign-in that cannot finish", () => {
     ["during the last member read", Q.userById],
     ["during the locked read", Q.userByIdForUpdate],
     ["while the session is stored", Q.createSession],
+    ["while its time is stored", Q.noteGithubSignIn],
   ])("the browser leaves %s", async (_when, statement) => {
     if (statement === Q.userByEmail) github.emails = verified(UNKNOWN, MEMBER, OTHER);
     const jar: Jar = new Map();
@@ -1093,7 +1102,6 @@ describe("disconnecting GitHub", () => {
       headers.delete("cookie");
     }
   }
-  const stored = (id: string): unknown => JSON.parse(String(db.users.get(id)?.["fields"]));
 
   it.each([
     ["linked", 1],
@@ -1113,11 +1121,12 @@ describe("disconnecting GitHub", () => {
     github.id = GITHUB_ID;
 
     expect(await disconnect(here)).toEqual({ status: "disconnected" });
-    expect(stored("member")).toEqual({
+    expect(fieldsOf("member")).toEqual({
       synthetic: { kept: [1] },
-      githubDisconnectedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+      ...SIGNED_IN,
+      githubDisconnectedAt: TIME,
     });
-    expect(stored("other")).toEqual({});
+    expect(fieldsOf("other")).toEqual(SIGNED_IN);
     expect(db.accounts.map((a) => [a["userId"], a["provider"]])).toEqual([
       ["other", "github"],
       ["member", "egghead"],
@@ -1148,7 +1157,7 @@ describe("disconnecting GitHub", () => {
     };
     expect(await disconnect(jar)).toEqual({ status: "error" });
     db.during = async () => {};
-    expect(stored("member")).toEqual({});
+    expect(fieldsOf("member")).toEqual(SIGNED_IN);
     expect([db.accounts.length, db.sessions.size]).toEqual([1, 2]);
     expect((await signIn()).location).toBe(`${BASE}/profile`);
     expectPrivateLogs();
@@ -1162,7 +1171,7 @@ describe("disconnecting GitHub", () => {
         Object.assign(db.users.get("member") ?? {}, { fields: "null" });
     };
     expect(await disconnect(jar)).toEqual({ status: "error" });
-    expect([stored("member"), db.accounts.length]).toEqual([{}, 1]);
+    expect([fieldsOf("member"), db.accounts.length]).toEqual([SIGNED_IN, 1]);
   });
   it.each([
     ["AUTH_URL", "https"],
@@ -1194,8 +1203,8 @@ describe("disconnecting GitHub", () => {
       headers.delete("x-forwarded-proto");
     }
     expect([...db.sessions.keys()]).toEqual([read, unread]);
-    expect(stored("member")).toHaveProperty("githubDisconnectedAt");
-    expect(stored("other")).toEqual({});
+    expect(fieldsOf("member")).toHaveProperty("githubDisconnectedAt");
+    expect(fieldsOf("other")).toEqual({});
   });
   it("needs a signed-in member, and never acts for another", async () => {
     seedLink("member");
