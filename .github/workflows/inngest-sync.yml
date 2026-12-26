@@ -17,7 +17,8 @@
 #   (it reads true on back-to-back syncs of an unchanged app). The builder needs
 #   no backstop: its own /api/cron PUTs its serve route every 5 minutes.
 # - workflow_dispatch: sync one app by hand.
-# - pull_request: unit tests when the script or this workflow changes.
+# - workflow_call: unit tests, from merge-ready.yml when the script or this
+#   workflow changes on a pull request.
 #
 # repository_dispatch and schedule only run from the default branch.
 name: inngest-sync
@@ -37,10 +38,8 @@ on:
         options:
           - egghead-web
           - course-builder-egghead
-  pull_request:
-    paths:
-      - "scripts/inngest-sync*"
-      - ".github/workflows/inngest-sync.yml"
+  # merge-ready.yml calls this on a pull request that changes one of its paths.
+  workflow_call:
 
 permissions:
   contents: read

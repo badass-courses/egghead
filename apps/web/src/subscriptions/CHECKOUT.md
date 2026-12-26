@@ -400,6 +400,11 @@ therefore survives a bare change of the user's address. Change an address only
 with `pnpm member:email-change` (`docs/runbooks/member-email-change.md`),
 which also ends every session and unused link.
 
+Change who runs a team only with `pnpm team:administrator-change`
+(`docs/runbooks/team-administrator-change.md`). It moves our records and Stripe
+together. The original checkout's event is refused if it is sent again after
+that, which changes nothing but raises `paid-checkout-without-access`.
+
 ### Before turning it on
 
 1. Apply `apps/web/src/signup/migrations/0002-native-signup-intent.sql`
@@ -593,11 +598,10 @@ Then:
   the code, below. If this alert is a renewal more than 7 days after the hold,
   the buyer was charged again: cancel and refund every payment, as above.
 - **The reason is `retries-exhausted`:** the delivery arrived and its run
-  failed. Fix what failed it, then rerun the run from the Inngest dashboard. A
-  resend from Stripe within 24 hours of the first delivery does nothing, because
-  Inngest ignores the repeated event for that long. Nobody has yet tested
-  whether a rerun gets past that, so if no new run starts, wait until 24 hours
-  after the first delivery and resend.
+  failed. Fix what failed it, then rerun the run, as in
+  [Resend a delivery](#resend-a-delivery) ("It reached Inngest and the run
+  failed"). A resend from Stripe within 24 hours of the first delivery does
+  nothing.
 - **Neither:** go on to the Checkout session, below.
 
 Where each hold code goes:
@@ -675,8 +679,9 @@ The alerts:
 `signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
 was charged twice. It names the intent and the sessions. The daily run raises it
 for an intent still in `opening`, so neither payment has been delivered. Resend
-both deliveries: the first gives access, and the second parks as
-`signup-park-overlap`. Cancel and refund that one.
+both deliveries, as in [Resend a delivery](#resend-a-delivery): the first gives
+access, and the second parks as `signup-park-overlap`. Cancel and refund that
+one.
 
 **That alert does not cover every double payment:**
 
@@ -768,12 +773,16 @@ same name.
 - **`signup-closed-unchecked`: act now.** Builder closed the session, or may
   have: its close failed and so did the read after it. Or it found the session
   just closed by another click. Either way the read failed or took more than
-  3 s, so nothing says whether money can still come in. The line carries only
-  `reference`, the session's support reference (the first 12 characters of the
-  SHA-256 of its id), and never the buyer. Only when the close failed and the
-  read after it failed too does it also carry Stripe's `closeType` and
-  `closeCode` for the close (`none` when Stripe gave none). A later billing read
-  that fails leaves them out, so their absence doesn't mean the close worked.
+  3 s, so nothing says whether money can still come in. It also alerts when the
+  close lost its connection, got a 500 from Stripe, or took more than 5 s
+  (builder then gives up on it), and the read after it still found the session
+  `open`: Stripe may finish that close later. The line carries only `reference`, the session's support
+  reference (the first 12 characters of the SHA-256 of its id), and never the
+  buyer. When the close failed and the read after it failed or found it
+  `open`, the line also carries `closeType` and `closeCode` for the close:
+  Stripe's, `CloseLimit` when builder gave up after 5 s, and `none` when there
+  was none. A later billing read that fails leaves them out, so their absence
+  doesn't mean the close worked.
   Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
@@ -783,9 +792,10 @@ same name.
   Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
   their organization's checkout reservation, or as the newest Checkout Session on
   their Stripe customer, and check that its reference matches. Look the session
-  up first. If it is still `open`, the close did not land, and the buyer's next
-  click will try again. If it is `complete`, the buyer paid: cancel and void
-  nothing. Otherwise read its subscription and invoices fresh, and follow the
+  up first. If it is still `open`, the close did not land: there is nothing to
+  repair, and the buyer's next click will try again. While Stripe is failing,
+  each click can raise this line again: repeats with the same `reference` are
+  one case. If it is `complete`, the buyer paid: cancel and void nothing. Otherwise read its subscription and invoices fresh, and follow the
   `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
@@ -920,9 +930,12 @@ Both carry only the error's fixed fields.
 Signed-in buyers who still wait, with no automatic way out (none is new: before
 this change they waited too):
 
-- **A team create pinned with no session** (`pay_opening`): after 23 hours, once
-  Stripe confirms no session for that checkout key, Lockjaw records
-  `no_session_created` through the audited manual resolution (below).
+- **A team create pinned with no session** (`pay_opening`): 5 minutes after
+  its pinned session expiry, or 23 hours after the attempt began if it has no
+  pinned expiry, `native-signup.team-create.stuck` counts it daily. Once
+  Stripe's complete session list shows no session for that exact attempt,
+  Lockjaw records `no_session_created` through the audited manual resolution
+  (below).
 - **No saved customer** for a `pay_open` attempt,
 - **an email changed since the team attempt** (the identity lookup finds no
   row for the new address), and
@@ -1023,8 +1036,9 @@ For Support:
   closed by then, so a new start from pricing stores the discount and works.
   Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
-  `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
-  Lockjaw resolves it as above.
+  `checkout-pending` on every click. From the same point
+  `native-signup.team-create.stuck` counts it daily, and Lockjaw resolves it
+  as above.
 - **`alert=guest-team-expired-paid`** with `reference` is a bug. A signed-out
   buyer's link found their team session complete or paid, on a row recorded as
   closed with no refund close for that attempt. They were sent to the thanks
@@ -1034,8 +1048,11 @@ For Support:
 
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
-can replay its pinned parameters and original keys for less than 23 hours.
-After that, reconcile the original attempt. Never release it on a timeout.
+can replay its pinned parameters and original keys for less than 23 hours,
+but that only helps if Stripe made the session: Stripe makes no new one with
+under 30 minutes left before the pinned expiry, so a create that never
+reached Stripe can be retried for about 5 minutes. After that, reconcile the
+original attempt. Never release it on a timeout.
 
 A refusal after reserving gives the attempt back, as long as it never reached
 Stripe. Examples are an address that now routes elsewhere or has an account, a
@@ -1283,7 +1300,7 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
     the preserved buyer lock, reconciles the subscription, grants the owner
     seat, and sends the announcement/welcome idempotently.
   - **Parked paid order (`pay_parked`, which a held delivery never sets) or lost
-    create (`pay_opening` past 23 hours):** Lockjaw executes the audited manual resolution via
+    create (`pay_opening`, counted by `native-signup.team-create.stuck`):** Lockjaw executes the audited manual resolution via
     `advancePaymentAttempt(db, attempt, { kind: "review", proof }, now)`
     (`apps/web/src/subscriptions/team-attempt-store.ts`, validated by
     `reviewedPaymentState()` in `apps/web/src/subscriptions/team-attempt.ts`),
@@ -1292,8 +1309,10 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
     back to `paid_pending` and then replay
     `egghead-web-stripe-subscription-checkout-session-completed` so
     `fulfillTeamCheckout()` delivers the seat; use `outcome: "no_session_created"`
-    (only after 23 hours once Stripe confirms no session exists for that exact
-    checkout key) to transition the attempt to `pay_expired` and clear any
+    (only once Stripe's complete session list shows no session for that exact
+    attempt, taken 5 minutes or more after the pinned session expiry, or 23
+    hours after the attempt began if none was pinned; see "A lost create" under
+    the manual resolution steps) to transition the attempt to `pay_expired` and clear any
     signed-in organization reservation mirror. For a refunded order, never write
     `refunded_and_cancelled` yourself:
     [the script](../../../../docs/runbooks/close-refunded-order.md) checks Stripe and does it.
@@ -1391,6 +1410,55 @@ exhausts its retries, that day's release is skipped too, under the sweep's own
 `native-signup-retention-retries-exhausted` alert. A failed release never undoes
 a sweep.
 
+Then the run counts team creates, guest or signed-in, still `pay_opening` 5
+minutes after their pinned session expiry, 23 hours after the attempt began,
+or with no start time. By then no create can make a session, every click
+answers `checkout-pending`, and nothing moves the attempt on. The manual
+resolution accepts a row from the same point, by the same rule. `native-signup.team-create.stuck` carries only the `guest` and
+`signedIn` counts. Retention keeps these rows, so it alerts daily until each
+one is resolved. Find them as `pay_opening` rows on `NativeSignupIntent` whose
+`sessionExpiresAt` is more than 5 minutes past, or whose `attemptStartedAt` is
+more than 23 hours old or null; a row with a `userId` is a signed-in buyer's.
+A row with no start time can't be resolved that way: pass it to the
+engineers. Resolve each through the audited manual resolution under
+"Paid team delivery and production team writes" (a lost create). The count is
+a read only, and runs only after the release step succeeds.
+
+Last, the run reads Stripe for team checkouts, guest or signed-in, still
+`pay_open` though their session expired between 5 minutes and 7 days ago:
+newest first, at most 100 a run. Nothing else reads these rows, and nothing
+here writes. Each read has an 8-second limit and no retry, ten run at once,
+and a read that fails never stops the rest. No new ten start once 40 seconds
+of the step have gone, so it ends well inside the route's 300 seconds; their
+rows count as unread. These alerts carry counts alone:
+
+- `native-signup.team-sessions.paid-undelivered`: Stripe says the team
+  session is `complete`, and no delivery moved the row on. A buyer paid for a
+  team and has no seats. Find the `pay_open` rows whose `sessionExpiresAt` is
+  in that window, read each session, and for a `complete` one replay its
+  delivery as under "Paid team delivery and production team writes". It
+  repeats daily until the delivery lands, for up to a week after the session
+  expired, while the row stays among the newest 100 (see `capped`). Act on the
+  first one: a later run may not read the row again.
+- `native-signup.team-sessions.mismatch`: a session still open past its
+  expiry (`open`), one Stripe doesn't have (`missing`), or another session or
+  the other Stripe mode (`mismatched`). Pass it to the engineers.
+- `native-signup.team-sessions.unread`: a read failed or took more than 8
+  seconds, or its page never started (`notStarted`) because the step ran out
+  of time. Those rows are read again the next day, so it is not a sign that
+  they are fine.
+- `native-signup.team-sessions.capped`: more than 100 rows fell in the week,
+  and the oldest were not read. Each day they slip further back, and after
+  the week no run reads them. Read the rest of the week by hand: every
+  `pay_open` row whose `sessionExpiresAt` is in the window, past the newest
+  100, each session read in Stripe, and a `complete` one handled as above.
+- `native-signup.team-sessions.no-stripe`: writes are on but Stripe is not
+  configured, so nothing was read.
+
+Each run logs every count, `notStarted` and `capped` in a
+`native-signup-team-session-check` receipt. The check runs only after the
+steps before it succeed, and a failure in it never undoes them.
+
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:
 an address or row can outlive its retention point by up to a day, until the
@@ -1426,11 +1494,94 @@ Follow every page to the end. This is the walk `findSignupSession` does.
 1. **A payment stands.** Resend the `checkout.session.completed` delivery of every
    paid session that is not refunded. The first gives access, or a
    `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`:
-   cancel and refund it.
+   cancel and refund it. How: "Resend a delivery" below.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
-   saying this. Follow the hold code above.
+   saying this. Follow its hold code in
+   [What a held signup raises](#what-a-held-signup-raises).
 3. **It was refunded.** Free the address, as below. Left alone, an individual's
    frees itself 37 days after the session expired, and a team's never does.
+
+##### Resend a delivery
+
+Lockjaw does this, with a write-capable key from custody, because it is a live
+Stripe action. Piston or Yolk names the session. Work on one session at a time.
+
+**Find the event.** List Stripe events of type `checkout.session.completed`
+created around the session's completion time, and keep the one whose
+`data.object.id` is the session. Stripe returns only events from the last 30
+days.
+
+**See what our endpoint said.** In Workbench, select the live membership
+endpoint (`/api/stripe/subscriptions`, above), then **Event deliveries**. Each
+event shows `Delivered`, `Pending` or `Failed`, and each attempt shows the HTTP
+status we returned:
+
+- **200 with a `receipt=checkout-delivered` line** for the session's support
+  reference: the delivery reached Inngest. Go to "It reached Inngest" below.
+- **200 with no such line:** the endpoint read the session as not ours (not a
+  subscription, or without our checkout metadata) and dropped it. A resend gets
+  the same answer. Bring it to Piston.
+- **503:** the membership writer is off, its configuration is missing, or
+  handing the event to Inngest failed. Stripe keeps retrying. Fix the cause
+  first; until then a resend gets 503 too.
+- **400:** the signature, the mode (live or test) or the body didn't check out,
+  which usually means the wrong endpoint or signing secret. Fix that first.
+
+**It never reached Inngest: resend it from Stripe.** Stripe's limits, from
+[its webhook docs](https://docs.stripe.com/webhooks#manual-retries):
+
+> In the Stripe Dashboard, click **Resend** when looking at a specific event.
+> This works for up to 15 days after the event creation.
+>
+> With the Stripe CLI, run the
+> `stripe events resend <event_id> --webhook-endpoint=<endpoint_id>` command.
+> This works for up to 30 days after the event creation.
+
+Use the CLI: it covers the longer window, and its command and output are the
+receipt. Keep the Dashboard button as the fallback. For a live event, add
+`--live`, and name the live membership endpoint by its id, read from Workbench
+at the time, never from this doc or another endpoint. Stripe also says a manual
+resend "doesn't cancel Stripe's automatic retry behavior, even if it results in
+a `2xx` status code", so the same event can arrive again. That is safe (below).
+
+**It reached Inngest and the run failed: rerun the run.** For 24 hours a resend
+does nothing. The webhook sends the event to Inngest under the Stripe event's
+id, and
+[Inngest ignores](https://www.inngest.com/docs/guides/handling-idempotency) a
+repeated id for 24 hours: the duplicate "will be visible in your event history,
+but it will _not_ trigger any functions". The checkout function
+(`stripe-subscription-checkout-session-completed`) also allows one run per
+session in that window. So within that day the resend answers 200 and logs
+`checkout-delivered`, and nothing runs. Fix what failed the run, then rerun it
+from the Inngest dashboard. Nobody has yet tested whether a rerun gets past the
+per-session limit, so if no new run starts, wait until 24 hours after the first
+delivery and resend from Stripe. After 24 hours a resend starts a new run.
+
+**How to tell it worked.** Within minutes the buyer has access, or a
+`paid-checkout-without-access` alert names a hold code: a `signup-park-*` park
+also marks the intent `parked`. A resend that answers 200 and changes neither did
+nothing: check the 24-hour case above.
+
+**Resending twice is safe, and so is resending one that already landed.**
+Fulfilment knows the session that fulfilled an intent:
+
+- a redelivery of it returns the same rows, with no new park, alarm or receipt;
+- duplicate deliveries, one after another or at the same time, write the rows
+  once;
+- a redelivered park keeps the first park's 30-day expiry;
+- the welcome is announced once per session.
+
+So if the first delivery did arrive, a resend changes nothing: the buyer keeps
+access, or the hold stays as it was. Within 24 hours of the first, it
+doesn't run at all.
+
+**When Stripe can no longer resend it.** After 30 days neither the Dashboard nor
+the CLI can resend the event, and the event list no longer returns it. If the
+event reached Inngest, its run may still be there to rerun. Otherwise nothing
+here replays a session: bring it to Piston. Don't write rows by hand, and don't
+create a new Checkout Session for the buyer. An individual's intent is deleted
+37 days after the session expired, and a delivery after that is held for buyer
+review.
 
 ##### Free a refunded buyer's address
 
@@ -1580,9 +1731,18 @@ paused (`EGGHEAD_TEAM_CHECKOUT_ENABLED` unset/off). After Support / Yolk
 verifies the Stripe session and ownership, Lockjaw supplies opaque staff and
 case codes with the review evidence in `advancePaymentAttempt`.
 
-- For a lost create, reconcile a known Stripe session by readback. Only attest
-  `no_session_created` after 23 hours, once Stripe confirms no session for
-  this exact checkout key and no request is outstanding. Uncertainty keeps the lock.
+- **A lost create:** reconcile a known Stripe session by readback. Only attest
+  `no_session_created` once Stripe's complete session list shows no session
+  for this exact attempt and no request is outstanding, and set `verifiedAt` to
+  when you took that list. It must be 5 minutes or more after the row's
+  pinned `sessionExpiresAt`, or 23 hours after `attemptStartedAt` if none is
+  pinned; the resolution refuses anything earlier. Complete means every
+  Checkout Session created since 10 minutes before `attemptStartedAt`, read
+  through the last page: Stripe stores `created` in whole seconds, and the
+  clocks can differ. The match below drops the extra sessions. A match has `egghead_checkout_id` equal to the attempt's pin id (a
+  guest's: its intent id) and the attempt's `orderKey`. Stripe can't search
+  sessions by metadata, so read the list, never a search. Uncertainty keeps
+  the lock.
 - For a parked session, use `resume_fulfillment` to retry the original paid
   order under the same lock. After a refund, release it for a new purchase with
   [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md), which

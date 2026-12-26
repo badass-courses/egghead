@@ -6,6 +6,7 @@
       "outputs": []
     },
     "test": {
+      "passThroughEnv": ["VITEST_*"],
       "outputs": []
     },
     "dev": {
@@ -25,10 +26,12 @@
       "outputs": []
     },
     "//#check": {
+      "passThroughEnv": ["VITEST_*"],
       "cache": false,
       "outputs": []
     },
     "//#test": {
+      "passThroughEnv": ["VITEST_*"],
       "outputs": []
     }
   }

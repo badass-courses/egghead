@@ -44,6 +44,7 @@ import {
   reviewSignupQuote,
 } from "../src/signup/native-signup-intent-store";
 import { pinSignupQuote, startSignupQuote } from "../src/signup/signup-discount";
+import { displayDiscount } from "../src/subscriptions/discount-pricing";
 import { resolveDiscount } from "@egghead/discounts/catalog";
 import { sendSignupStartNow } from "../src/signup/native-signup-defer";
 import { NATIVE_SIGNUP_FLAG_ENV } from "../src/signup/signup-route";
@@ -259,6 +260,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   let individual: Individual | null = null;
   // The customer as Stripe now holds it: a create stamps its own metadata.
   let made: Omit<typeof customer, "metadata"> & { metadata: Record<string, string> } = customer;
+  let customerDeleted = false;
   const triedPlan = () => ({ ...subscription, status: tried?.subscription });
   // Reads of the declined plan that still show it incomplete after a close.
   let endLag = 0;
@@ -340,7 +342,12 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         return Response.json(made);
       }
       // Stripe always reports a balance; a guest signup refuses a customer without one.
-      if (path === "/v1/customers/" + customer.id) return Response.json({ balance: 0, ...made });
+      if (path === "/v1/customers/" + customer.id)
+        return Response.json(
+          customerDeleted
+            ? { id: customer.id, object: "customer", deleted: true }
+            : { balance: 0, ...made },
+        );
       const old = individual;
       if (old) {
         const late = old.onCreate;
@@ -545,6 +552,10 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     breakSessionReads: () => {
       lookupsFail = true;
     },
+    /** The team session's Stripe customer is deleted. */
+    deleteCustomer: () => {
+      customerDeleted = true;
+    },
     /** Another egghead plan at the same address, from some other checkout. */
     subscribeElsewhere: (state: string) => {
       elsewhere.push({ ...subscription, id: subscription.id + "Other", status: state });
@@ -647,6 +658,7 @@ async function start(
     pay,
     decline,
     breakSessionReads,
+    deleteCustomer,
     endLater,
     lapse,
     subscribeElsewhere,
@@ -1050,6 +1062,7 @@ async function start(
     closes,
     decline,
     breakSessionReads,
+    deleteCustomer,
     endLater,
     lapse,
     subscribeElsewhere,
@@ -2785,6 +2798,45 @@ async function verifyEmail(userId: string, verified: boolean) {
     [verified, userId],
   );
 }
+/** What scripts/team-administrator-change.ts writes here, for a teammate who
+ * already has a seat. Its own suite proves the script. */
+async function makeTeamAdministrator(stripeSubscriptionId: string, from: string) {
+  const pool = getEggheadMysqlPool();
+  const id = checkoutSubscriptionId(stripeSubscriptionId);
+  const userId = "next-" + randomUUID();
+  const email = userId + "@example.invalid";
+  await pool.query(
+    "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+    [userId, email],
+  );
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id,organizationId,invitedById,userId,fields) SELECT ?,organizationId,?,?,JSON_OBJECT() FROM egghead_Subscription WHERE id = ?",
+    ["om-" + userId, from, userId, id],
+  );
+  await pool.query(
+    `UPDATE egghead_Subscription SET fields = JSON_ARRAY_APPEND(
+       JSON_SET(fields, '$.ownerId', ?, '$.membershipState.ownerId', ?),
+       '$.membershipState.assignments', JSON_OBJECT('userId', ?, 'assignedAt', ?)) WHERE id = ?`,
+    [userId, userId, userId, Date.now(), id],
+  );
+  await pool.query(
+    `UPDATE egghead_MerchantCustomer SET userId = ? WHERE id =
+       (SELECT merchantCustomerId FROM egghead_MerchantSubscription WHERE identifier = ?)`,
+    [userId, stripeSubscriptionId],
+  );
+  return { userId, email };
+}
+async function teamRecords(stripeSubscriptionId: string) {
+  const [rows] = await getEggheadMysqlPool().query(
+    `SELECT s.*, mc.userId AS payer, mc.identifier AS customer FROM egghead_Subscription s
+     JOIN egghead_MerchantSubscription ms ON ms.id = s.merchantSubscriptionId
+     JOIN egghead_MerchantCustomer mc ON mc.id = ms.merchantCustomerId WHERE s.id = ?`,
+    [checkoutSubscriptionId(stripeSubscriptionId)],
+  );
+  const [row] = z.array(z.record(z.string(), z.unknown())).parse(rows);
+  assert.ok(row);
+  return row;
+}
 const alertLines = (errors: { mock: { calls: unknown[][] } }, code: string) =>
   errors.mock.calls.filter(([line]) => String(line).includes(`alert=${code} `)).map(String);
 
@@ -3014,6 +3066,48 @@ for (const guest of [true, false]) {
     expect(await checkout.seatHolders()).toHaveLength(1);
     expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
     if (!guest) expect(await checkout.marker()).toBeNull();
+    errors.mockRestore();
+  });
+
+  it(`a ${buyer}'s order sent again after the team got a new administrator changes nothing`, async () => {
+    const checkout = await start("annual", 5, guest);
+    const { order, opened, db } = checkout;
+    const event = await deliver(checkout, false);
+    const first = worker(checkout, event);
+    expect((await first.run()).status).toBe("active");
+    const [owner] = first.owners;
+    assert.ok(owner);
+    const next = await makeTeamAdministrator(order.subscription.id, owner);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const team = () => teamRecords(order.subscription.id);
+    const before = await team();
+    const again = async () => {
+      const { run, owners, welcomes } = worker(checkout, event);
+      expect(await run()).toMatchObject({ status: "skipped" });
+      expect(owners).toEqual([]);
+      expect(welcomes).toEqual([]);
+      expect(await team()).toEqual(before);
+      // The order was finished, and a refused repeat doesn't mark it held.
+      expect(
+        await recordHeldTeamOrder(opened.id, {
+          db: () => db,
+          readSession: (id) => checkout.paymentsAdapter.getTeamCheckoutSession(id),
+          now: () => new Date(),
+        }),
+      ).toBe("finished");
+      expect(await checkout.intentRow()).toMatchObject({ state: "pay_fulfilled" });
+      expect((await getOwnedTeamSubscription(next.userId))?.usedSeats).toBe(2);
+      expect(await getOwnedTeamSubscription(owner)).toBeNull();
+      expect(await getBillingSubscriptionForUser(owner)).toBeNull();
+    };
+    // Our records have moved and Stripe hasn't, then both have.
+    await again();
+    order.customer.email = next.email;
+    if (!guest) {
+      Object.assign(order.customer.metadata, { userId: next.userId });
+      Object.assign(order.subscription.metadata, { userId: next.userId });
+    }
+    await again();
     errors.mockRestore();
   });
 
@@ -3901,6 +3995,65 @@ describe("a signed-out buyer's discounted link sent while their team checkout wa
       await takeLinkForReissue(checkout.db, { linkToken: link.token, now: new Date() }),
     ).toBeNull();
   });
+  it("a link whose address can't be restored answers checkout-retry, not a wait that never ends", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    // Stripe expired the team session; the webhook recorded it and cleared the
+    // address, and the team customer is gone, so nothing can give it back.
+    checkout.lapse();
+    checkout.deleteCustomer();
+    await getEggheadMysqlPool().query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired', email = NULL, expiresAt = UTC_TIMESTAMP(3) WHERE identityHmac = ?",
+      [checkout.identityHmac],
+    );
+    const sent: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const click = () =>
+      lostClick(link, shownFor(link), "SK", async (url) => {
+        sent.push(url);
+        return { status: "sent" };
+      });
+    expect(await click()).toEqual({ kind: "refused", reason: "checkout-retry" });
+    // Every later click says the same: the link still has its lost offer.
+    expect(await click()).toEqual({ kind: "refused", reason: "checkout-retry" });
+    expect(sent).toEqual([]);
+    expect(await quotedLinkLostOffer(checkout.db, link.token, new Date())).toBe(true);
+    // A new start from pricing asks for the address again, and its link works.
+    const again = await issueSignupCheckoutLink(checkout.db, {
+      identityHmac: checkout.identityHmac,
+      emailNormalized: checkout.email,
+      now: new Date(),
+      quote: link.quote,
+    });
+    assert.equal(again.kind, "issued");
+    const token = again.kind === "issued" ? again.linkToken : "";
+    expect(await reviewSignupQuote(checkout.db, token, new Date())).toEqual(link.quote);
+  });
+  for (const [name, rows, selection, country] of [
+    ["a regional price", [regional], "ppp", "SK"],
+    ["a coupon", [coupon], "coupon:SAVE", "US"],
+  ] as const)
+    it(`${name}: the emailed link's own query shows the page the offer the click needs`, async () => {
+      offer(rows);
+      const checkout = await start("annual", 5, true);
+      const link = await quotedLink(checkout, selection, country);
+      const sent: string[] = [];
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(
+        await lostClick(link, shownFor(link), country, async (url) => {
+          sent.push(url);
+          return { status: "sent" };
+        }),
+      ).toEqual({ kind: "check_email" });
+      const [url] = sent;
+      assert.ok(url);
+      // The page reads the discount from the link's query, never from the token.
+      const query = Object.fromEntries(new URL(url).searchParams);
+      const shown = displayDiscount(query, "monthly", country);
+      assert.ok(shown && shown !== "unavailable");
+      expect({ selection: shown.selection, key: shown.key }).toEqual(shownFor(link));
+    });
   it("a team session paid by the click answers already-paid and sends nothing", async () => {
     offer([regional]);
     const checkout = await start("annual", 5, true);

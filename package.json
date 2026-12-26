@@ -6,6 +6,8 @@
     "dev": "turbo dev --filter=@egghead/web",
     "member:email-change": "tsx --tsconfig apps/web/tsconfig.json scripts/member-email-change.ts",
     "member:email-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/member-email-change.mysql.test.ts",
+    "team:administrator-change": "tsx --tsconfig apps/web/tsconfig.json scripts/team-administrator-change.ts",
+    "team:administrator-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/team-administrator-change.mysql.test.ts",
     "github:links": "tsx --tsconfig apps/web/tsconfig.json scripts/github-links.ts",
     "github:links:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links.mysql.test.ts",
     "github:links:pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links-export.pg.test.ts",
@@ -50,7 +52,7 @@
     "team:handover": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/team-handover-run.ts",
     "access:delta": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta.ts",
     "access:delta:rollback": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta-rollback.ts",
-    "access:delta:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta.test.ts scripts/access-delta-topup.test.ts scripts/access-paid-through.test.ts scripts/access-delta-one-grant.test.ts",
+    "access:delta:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta.test.ts scripts/access-delta-topup.test.ts scripts/access-paid-through.test.ts scripts/access-delta-one-grant.test.ts scripts/access-delta-managed-end.test.ts",
     "access:delta:pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta-export.pg.test.ts",
     "signup:index:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/legacy-identity-index.test.ts scripts/native-signup.test.ts scripts/native-signup-welcome.test.ts scripts/signup-alert-lines.test.ts",
     "signup:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/legacy-identity-index.mysql.test.ts scripts/native-signup.mysql.test.ts",
@@ -135,5 +137,5 @@
     "vitest": "5.1.2",
     "zod": "^4.4.3"
   },
-  "packageManager": "pnpm@11.3.0"
+  "packageManager": "pnpm@11.29.1"
 }

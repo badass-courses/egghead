@@ -411,6 +411,8 @@ export async function connectFromEnvironment(options: {
   database: string;
   branch: string;
   apply: boolean;
+  /** The switch an operator sets for this script's applies. */
+  approval?: string;
 }): Promise<ChangeDeps> {
   const url = getDatabaseUrl();
   const safety = options.apply
@@ -419,7 +421,7 @@ export async function connectFromEnvironment(options: {
   if (safety.database !== options.database) refuseChange("WRONG_DATABASE");
   if (
     options.apply &&
-    (process.env["EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED"] !== "true" ||
+    (process.env[options.approval ?? "EGGHEAD_MEMBER_EMAIL_CHANGE_APPROVED"] !== "true" ||
       (process.env["EGGHEAD_DB_READ_ONLY"] ?? "").trim() !== "")
   )
     refuseChange("APPROVAL_REQUIRED");

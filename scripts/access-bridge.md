@@ -83,14 +83,21 @@ A covered grant without a live row is left out if the account grant is live or i
 the same plan. Otherwise there are two cases:
 
 - `account_grant_missing`: the account grant can't be made yet, because the person
-  has no team membership in CourseBuilder. The bridge writes the old grant, and the
-  next import closes it. If it can't write that either, the entry says `not_given`.
+  has no membership of that team in CourseBuilder, under any id. The bridge writes
+  the old grant, and the next import closes it. If it can't write that either, the
+  entry says `not_given`.
 - `account_grant_held`: the account grant is held on purpose, so the old one isn't
   written in its place. The grant writer or the exhausted list decides on that plan,
   or a row or membership doesn't match and somebody has to look (`ambiguous`).
 
 `legacyReview` in the output counts these people by reason. The receipt has the
 list, as `legacySubscriptions`. It holds member ids, so keep it private.
+
+A managed team's grant ends 30 days after the team's paid-to day. The bridge adds
+it with that end and moves a dated one forward when the team pays. An open-ended one
+from before that rule is counted as `would-shorten-or-end` until the import
+dates it. So is a dated one whose end would move earlier. A closed grant stays
+closed and counts as `ambiguous`.
 
 Exhausted-retry sources are also held without changing their existing expiry.
 The desk's read-only gate identifies `past_due` subscriptions whose latest
@@ -197,7 +204,7 @@ The commands below do not acquire credentials or run automatically.
 ### 1. Plan: no database writes
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command plan \
   --export "$RUN_DIR/rails-access-export.jsonl" \
   --pending "$RUN_DIR/pending-plan.json" \
@@ -222,7 +229,7 @@ approval from mutable file contents at apply time.
 With the separately approved writer injected as `ACCESS_BRIDGE_DATABASE_URL`:
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command apply --apply \
   --hash "$PLAN_SHA256" --plan "$RUN_DIR/access-plan.json" \
   --export "$RUN_DIR/rails-access-export.jsonl" \
@@ -273,7 +280,7 @@ Neither private file goes into Brain or logs.
 Refresh the pending/open captures first. Inject the CB reader again:
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command readback \
   --hash "$PLAN_SHA256" --plan "$RUN_DIR/access-plan.json" \
   --export "$RUN_DIR/rails-access-export.jsonl" \
@@ -394,15 +401,15 @@ identity, team-roster checks, write preconditions and shared-reach alarms.
 ## Offline and physical proof
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   --test scripts/access-bridge.test.ts
 
 # Only a newly named loopback MySQL 8 *_test schema. The suite refuses reuse.
 ACCESS_BRIDGE_MYSQL_URL='<disposable local test URL>' \
-  mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+  mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   --test scripts/access-bridge.mysql.test.ts
 
-mise exec pnpm@11.3.0 -- pnpm check
+mise exec pnpm@11.29.1 -- pnpm check
 ```
 
 The physical suite executes the real CLI with a non-empty plan and captures
