@@ -97,7 +97,7 @@ export function SubscriptionOptions({
   const unitCents = selectedOption.volume
     ? proSeatCents(selectedOption.volume, quantity)
     : Math.round(selectedOption.unitAmount * 100);
-  const regional = teamPurchase ? null : selectedOption.regional;
+  const regional = teamPurchase || !checkoutAvailable ? null : selectedOption.regional;
   const picked = regional && useRegional ? regional : selectedOption.discount;
   const unavailable = picked === "unavailable";
   const discount = picked === "unavailable" ? null : picked;
@@ -188,8 +188,8 @@ export function SubscriptionOptions({
           {regional ? (
             <div className="mx-auto grid w-full max-w-[24rem] gap-3 rounded-2xl bg-well p-4 text-left text-sm shadow-well">
               <p className="font-semibold">
-                It looks like you’re in {regional.country}. The price for one person there is{" "}
-                {regional.percentOff}% lower.
+                It looks like you’re in {regional.country}. The regular price for one person is{" "}
+                {regional.percentOff}% lower there.
               </p>
               <label className="flex min-h-11 cursor-pointer items-center gap-3 font-extrabold">
                 <input

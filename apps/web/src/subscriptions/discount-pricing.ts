@@ -10,6 +10,8 @@ export type DisplayDiscount = {
 
 export type RegionalPrice = DisplayDiscount & { country: string; percentOff: number };
 
+const INTERVALS = ["monthly", "quarterly", "annual"] as const satisfies ProInterval[];
+
 /** Only Vercel's own geolocation may qualify a buyer for regional pricing. */
 export function discountCountry(headers: Pick<Headers, "get">) {
   return headers.get("x-vercel-ip-country") ?? "US";
@@ -40,6 +42,9 @@ export function displayDiscount(
 /** One plan's price without and with the buyer's regional discount. The regional one
  * is offered only when it costs less than the price already shown, and never beside
  * a coupon, because the two don't add up.
+ *
+ * Someone who picked it for one plan (`ppp=1`) can still look at the others: a plan
+ * without one has its usual price, as long as some plan has one in this country.
  */
 export function pricesFor(
   query: Record<string, string | string[] | undefined>,
@@ -50,8 +55,13 @@ export function pricesFor(
   if (query["coupon"] !== undefined) return { discount: asked, regional: null };
   const shown = displayDiscount({}, interval, country);
   const regional = shown === "unavailable" ? null : regionalPrice(interval, country);
-  if (!regional || shown === "unavailable" || (shown && shown.total <= regional.total))
-    return { discount: asked, regional: null };
+  if (!regional || shown === "unavailable" || (shown && shown.total <= regional.total)) {
+    const elsewhere =
+      query["ppp"] === "1" &&
+      asked === "unavailable" &&
+      INTERVALS.some((plan) => regionalPrice(plan, country));
+    return { discount: elsewhere ? shown : asked, regional: null };
+  }
   return { discount: shown, regional };
 }
 

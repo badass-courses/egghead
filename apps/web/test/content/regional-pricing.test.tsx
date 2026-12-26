@@ -68,6 +68,18 @@ it("still says a regional link doesn't work where there is no regional price", (
   });
 });
 
+it("keeps the usual price of a plan without one after picking it for another", () => {
+  expect(pricesFor({ ppp: "1" }, "monthly", "IN")).toEqual({ discount: null, regional: null });
+  // During a sale that is the sale price.
+  catalog(ppp, { ...sale(100), interval: "monthly" });
+  expect(pricesFor({ ppp: "1" }, "monthly", "IN")).toMatchObject({
+    discount: { selection: "sale" },
+    regional: null,
+  });
+  // A broken link stays one.
+  expect(pricesFor({ ppp: "2" }, "monthly", "IN").discount).toBe("unavailable");
+});
+
 it("is offered during a sale only when it costs less", () => {
   catalog(ppp, sale(100));
   expect(pricesFor({}, "annual", "IN")).toMatchObject({
@@ -81,7 +93,9 @@ it("is offered during a sale only when it costs less", () => {
   });
 });
 
-function render(props: { picked?: boolean; signedIn?: boolean; option?: object } = {}) {
+function render(
+  props: { picked?: boolean; signedIn?: boolean; closed?: boolean; option?: object } = {},
+) {
   const option: SubscriptionOption = {
     productId: "egghead-pro",
     priceId: "egghead-pro-annual",
@@ -99,7 +113,7 @@ function render(props: { picked?: boolean; signedIn?: boolean; option?: object }
   };
   return renderToStaticMarkup(
     <SubscriptionOptions
-      checkoutAvailable
+      checkoutAvailable={!props.closed}
       configured
       defaultPriceId={option.priceId}
       individual
@@ -118,7 +132,7 @@ const total = new Intl.NumberFormat("en-US", {
 it("charges the usual price until the buyer picks the regional one", () => {
   const html = render();
   expect(html).toContain("in India.");
-  expect(html).toContain(`${percentOff}% lower`);
+  expect(html).toContain(`The regular price for one person is ${percentOff}% lower there.`);
   expect(html).toContain("$150");
   expect(html).not.toContain("discountSelection");
   expect(html).not.toContain('checked="" class="size-5');
@@ -143,4 +157,19 @@ it("says nothing where there is no regional price", () => {
   const html = render({ picked: true, option: { discount: null, regional: null } });
   expect(html).not.toMatch(/regional|It looks like/);
   expect(html).not.toContain("discountSelection");
+});
+
+it("lets them buy a plan without one after picking it for another", () => {
+  const html = render({ picked: true, option: pricesFor({ ppp: "1" }, "monthly", "IN") });
+  expect(html).not.toContain("unavailable");
+  expect(html).not.toContain("discountSelection");
+  expect(html).toContain('name="quotedCents" value="15000"');
+  expect(html).toContain('type="submit"');
+});
+
+it("offers nothing while memberships are closed", () => {
+  const html = render({ picked: true, closed: true });
+  expect(html).toContain("New memberships are closed.");
+  expect(html).not.toMatch(/regional|It looks like/);
+  expect(html).toContain("$150");
 });
