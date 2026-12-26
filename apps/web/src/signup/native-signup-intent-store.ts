@@ -11,7 +11,7 @@ import {
 } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
-import { CREATE_REPLAY_WINDOW_MS, readPaymentPin } from "../subscriptions/team-attempt";
+import { lostCreateCutoffs, readPaymentPin } from "../subscriptions/team-attempt";
 import {
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -1402,15 +1402,17 @@ const stuckCounts = z.object({
 });
 
 /**
- * Team creates still `pay_opening` once their create can no longer be
- * replayed: 23 hours after the attempt began, or with no start time at all.
- * Every click on one answers pending, and only the audited manual resolution
+ * Team creates still `pay_opening` once their create counts as lost
+ * (isLostCreate, by the same cutoffs): 23 hours after the attempt began, or 5
+ * minutes after its pinned session expiry, whichever is first. A row with no
+ * start time is counted too, though the manual resolution refuses it, so
+ * someone looks. Every click on one answers pending, and only the audited manual resolution
  * moves it on (CHECKOUT.md). Retention keeps these rows, so the same ones are
  * counted every day until they are resolved. Counts only: no identity, buyer
  * or session leaves this read. Guests have no `userId`.
  */
 export async function countStuckTeamCreates(database: Database, now: Date) {
-  const cutoff = new Date(now.getTime() - CREATE_REPLAY_WINDOW_MS);
+  const lost = lostCreateCutoffs(now);
   const rows = await database
     .select({
       guest: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NULL), 0)`,
@@ -1422,7 +1424,8 @@ export async function countStuckTeamCreates(database: Database, now: Date) {
         eq(nativeSignupIntents.state, "pay_opening"),
         or(
           isNull(nativeSignupIntents.attemptStartedAt),
-          lte(nativeSignupIntents.attemptStartedAt, cutoff),
+          lte(nativeSignupIntents.attemptStartedAt, lost.startedBy),
+          lte(nativeSignupIntents.sessionExpiresAt, lost.expiredBy),
         ),
       ),
     );

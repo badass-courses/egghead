@@ -925,10 +925,12 @@ Both carry only the error's fixed fields.
 Signed-in buyers who still wait, with no automatic way out (none is new: before
 this change they waited too):
 
-- **A team create pinned with no session** (`pay_opening`): after 23 hours,
-  `native-signup.team-create.stuck` counts it daily. Once Stripe confirms no
-  session for that checkout key, Lockjaw records `no_session_created` through
-  the audited manual resolution (below).
+- **A team create pinned with no session** (`pay_opening`): 5 minutes after
+  its pinned session expiry, or 23 hours after the attempt began if it has no
+  pinned expiry, `native-signup.team-create.stuck` counts it daily. Once
+  Stripe's complete session list shows no session for that exact attempt,
+  Lockjaw records `no_session_created` through the audited manual resolution
+  (below).
 - **No saved customer** for a `pay_open` attempt,
 - **an email changed since the team attempt** (the identity lookup finds no
   row for the new address), and
@@ -1029,7 +1031,7 @@ For Support:
   closed by then, so a new start from pricing stores the discount and works.
   Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
-  `checkout-pending` on every click. After 23 hours
+  `checkout-pending` on every click. From the same point
   `native-signup.team-create.stuck` counts it daily, and Lockjaw resolves it
   as above.
 - **`alert=guest-team-expired-paid`** with `reference` is a bug. A signed-out
@@ -1041,8 +1043,11 @@ For Support:
 
 Reserve under the normalized identity lock, then check the buyer and personal
 organization. Commit before calling the provider. A retry of the same order
-can replay its pinned parameters and original keys for less than 23 hours.
-After that, reconcile the original attempt. Never release it on a timeout.
+can replay its pinned parameters and original keys for less than 23 hours,
+but that only helps if Stripe made the session: Stripe makes no new one with
+under 30 minutes left before the pinned expiry, so a create that never
+reached Stripe can be retried for about 5 minutes. After that, reconcile the
+original attempt. Never release it on a timeout.
 
 A refusal after reserving gives the attempt back, as long as it never reached
 Stripe. Examples are an address that now routes elsewhere or has an account, a
@@ -1290,7 +1295,7 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
     the preserved buyer lock, reconciles the subscription, grants the owner
     seat, and sends the announcement/welcome idempotently.
   - **Parked paid order (`pay_parked`, which a held delivery never sets) or lost
-    create (`pay_opening` past 23 hours):** Lockjaw executes the audited manual resolution via
+    create (`pay_opening`, counted by `native-signup.team-create.stuck`):** Lockjaw executes the audited manual resolution via
     `advancePaymentAttempt(db, attempt, { kind: "review", proof }, now)`
     (`apps/web/src/subscriptions/team-attempt-store.ts`, validated by
     `reviewedPaymentState()` in `apps/web/src/subscriptions/team-attempt.ts`),
@@ -1299,8 +1304,10 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
     back to `paid_pending` and then replay
     `egghead-web-stripe-subscription-checkout-session-completed` so
     `fulfillTeamCheckout()` delivers the seat; use `outcome: "no_session_created"`
-    (only after 23 hours once Stripe confirms no session exists for that exact
-    checkout key) to transition the attempt to `pay_expired` and clear any
+    (only once Stripe's complete session list shows no session for that exact
+    attempt, taken 5 minutes or more after the pinned session expiry, or 23
+    hours after the attempt began if none was pinned; see "A lost create" under
+    the manual resolution steps) to transition the attempt to `pay_expired` and clear any
     signed-in organization reservation mirror. For a refunded order, never write
     `refunded_and_cancelled` yourself:
     [the script](../../../../docs/runbooks/close-refunded-order.md) checks Stripe and does it.
@@ -1398,14 +1405,17 @@ exhausts its retries, that day's release is skipped too, under the sweep's own
 `native-signup-retention-retries-exhausted` alert. A failed release never undoes
 a sweep.
 
-Last, the run counts team creates, guest or signed-in, still `pay_opening` 23
-hours after the attempt began, or with no start time. By then the create can't
-be replayed, every click answers `checkout-pending`, and nothing moves the
-attempt on. `native-signup.team-create.stuck` carries only the `guest` and
+Last, the run counts team creates, guest or signed-in, still `pay_opening` 5
+minutes after their pinned session expiry, 23 hours after the attempt began,
+or with no start time. By then no create can make a session, every click
+answers `checkout-pending`, and nothing moves the attempt on. The manual
+resolution accepts a row from the same point, by the same rule. `native-signup.team-create.stuck` carries only the `guest` and
 `signedIn` counts. Retention keeps these rows, so it alerts daily until each
 one is resolved. Find them as `pay_opening` rows on `NativeSignupIntent` whose
-`attemptStartedAt` is more than 23 hours old or null; a row with a `userId` is
-a signed-in buyer's. Resolve each through the audited manual resolution under
+`sessionExpiresAt` is more than 5 minutes past, or whose `attemptStartedAt` is
+more than 23 hours old or null; a row with a `userId` is a signed-in buyer's.
+A row with no start time can't be resolved that way: pass it to the
+engineers. Resolve each through the audited manual resolution under
 "Paid team delivery and production team writes" (a lost create). The count is
 a read only, and runs only after the release step succeeds.
 
@@ -1598,9 +1608,17 @@ paused (`EGGHEAD_TEAM_CHECKOUT_ENABLED` unset/off). After Support / Yolk
 verifies the Stripe session and ownership, Lockjaw supplies opaque staff and
 case codes with the review evidence in `advancePaymentAttempt`.
 
-- For a lost create, reconcile a known Stripe session by readback. Only attest
-  `no_session_created` after 23 hours, once Stripe confirms no session for
-  this exact checkout key and no request is outstanding. Uncertainty keeps the lock.
+- **A lost create:** reconcile a known Stripe session by readback. Only attest
+  `no_session_created` once Stripe's complete session list shows no session
+  for this exact attempt and no request is outstanding, and set `verifiedAt` to
+  when you took that list. It must be 5 minutes or more after the row's
+  pinned `sessionExpiresAt`, or 23 hours after `attemptStartedAt` if none is
+  pinned; the resolution refuses anything earlier. Complete means every
+  Checkout Session created since `attemptStartedAt`, read through the last
+  page. A match has `egghead_checkout_id` equal to the attempt's pin id (a
+  guest's: its intent id) and the attempt's `orderKey`. Stripe can't search
+  sessions by metadata, so read the list, never a search. Uncertainty keeps
+  the lock.
 - For a parked session, use `resume_fulfillment` to retry the original paid
   order under the same lock. After a refund, release it for a new purchase with
   [Close a refunded order](../../../../docs/runbooks/close-refunded-order.md), which
