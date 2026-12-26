@@ -220,7 +220,9 @@ void test("missing key refuses imports and sends with a counted address-free war
   );
   assert.equal(result.status, "erased");
   assert.equal(sends, 0);
-  assert.deepEqual(warnings, ["erasure_suppression_key_missing: send_refused count=1"]);
+  assert.deepEqual(warnings, [
+    "erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing",
+  ]);
   assert.ok(warnings.every((message) => !message.includes(address) && !message.includes(key)));
 });
 void test("suppressed send refuses before network or development content logging", async () => {

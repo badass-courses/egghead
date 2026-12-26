@@ -71,7 +71,9 @@ export function createSuppressionCheck(input: {
     const key = input.key();
     if (!key) {
       if (input.purpose === "send") {
-        (input.warn ?? console.warn)("erasure_suppression_key_missing: send_refused count=1");
+        (input.warn ?? console.warn)(
+          "erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing",
+        );
       }
       return true;
     }
