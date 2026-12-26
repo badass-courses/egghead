@@ -58,21 +58,27 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (Boolean(values.apply) === Boolean(values["dry-run"]))
       throw new Error("Expected explicit mapping mode");
     if (values.apply) {
-      // Settings and file first: a fill that nobody can compare must not start.
+      // First: without a key or a file for the list, nothing is inserted. Whether the
+      // key works only shows after the insert.
       const comparison = await prepareComparison(process.env, values.out);
-      console.info(JSON.stringify(await fillGrantMap(process.env, true)));
-      // After the insert, not before it: from here on the grant writer handles a
-      // new payment, and one that came earlier shows up as a plan that is behind.
-      process.exitCode = await comparison.run();
+      try {
+        console.info(JSON.stringify(await fillGrantMap(process.env, true)));
+        // After the insert, not before it: from here on the grant writer handles a
+        // new payment, and one that came earlier shows up as a plan that is behind.
+        process.exitCode = await comparison.run();
+      } finally {
+        await comparison.close();
+      }
     } else console.info(JSON.stringify(await fillGrantMap(process.env, false)));
   } catch (error) {
     if (error instanceof NotCompared) reportNotCompared(error);
-    console.error(
-      JSON.stringify({
-        name: "subscription.grants.map.failed",
-        reason: "snapshot_or_identity_validation_failed",
-      }),
-    );
+    else
+      console.error(
+        JSON.stringify({
+          name: "subscription.grants.map.failed",
+          reason: "snapshot_or_identity_validation_failed",
+        }),
+      );
     process.exitCode = 1;
   }
 }

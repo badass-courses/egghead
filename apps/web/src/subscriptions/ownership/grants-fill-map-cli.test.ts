@@ -144,7 +144,7 @@ const db = {
 globalThis.fetch = async (url) => {
   log.push("stripe");
   const active = new URL(url).searchParams.get("status") === "active";
-  return Response.json({ has_more: false, data: active ? [{ id: s.stripeId, status: "active", current_period_end: s.end, latest_invoice: { status: "paid" } }] : [] }, { status: s.stripeStatus });
+  return Response.json({ has_more: false, data: active ? [{ id: s.stripeId, status: "active", current_period_end: s.end, latest_invoice: { status: "paid", billing_reason: "subscription_cycle" }, metadata: {}, items: {} }] : [] }, { status: s.stripeStatus });
 };
 mock.module(s.mysql, { defaultExport: { createConnection: async () => db } });
 mock.module(s.snapshot, { namedExports: {
@@ -190,7 +190,7 @@ writeFileSync(s.proof, JSON.stringify(log));
       await rm(directory, { recursive: true, force: true });
     }
   }
-  const order = ["commit", "stripe", "stripe", "stripe", "stripe", "read", "read"];
+  const order = ["commit", "stripe", "stripe", "stripe", "stripe", "read", "read", "read"];
 
   it("exits 0 when the new row's grant has Stripe's end", async () => {
     const { status, lines, log } = await apply({ ourEnd: end });
@@ -220,7 +220,9 @@ writeFileSync(s.proof, JSON.stringify(log));
   it("inserts nothing without a file for the list, or with both modes", async () => {
     const withoutFile = await apply({ ourEnd: end, args: () => ["--apply"] });
     expect(withoutFile).toMatchObject({ status: 1, lines: [], log: [] });
+    // Nothing was read, so it doesn't blame the snapshot too.
     expect(withoutFile.stderr).toContain('"stage":"configuration"');
+    expect(withoutFile.stderr).not.toContain("map.failed");
     expect(
       await apply({
         ourEnd: end,
