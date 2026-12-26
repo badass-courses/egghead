@@ -11,6 +11,11 @@
 # reopening it, starts a new run.
 #
 # A new test workflow gets three lines here: its paths, its job, and its result.
+# `pnpm ci:paths:test` (in `pnpm check`) fails when a file db-tests or
+# builder-schema runs or loads (test files, scripts, Vitest configs and
+# tsconfigs), or a file under scripts/ or apps/web/src/ one of those imports
+# by a relative path, matches none of its paths; it names each such file. A
+# command it can't read fails it too. Give a new test workflow a case there.
 # Vercel's builds report by themselves, so the rule can name them directly. Not
 # egghead-web's: Vercel doesn't build it for a pull request, so web-build.yml does.
 name: merge-ready
@@ -55,9 +60,10 @@ jobs:
             echo "db-tests=$(changed \
               "apps/web/src/progress/**" \
               "apps/web/src/db/**" \
-              "apps/web/test/auth/erasure-production-*" \
-              "apps/web/test/auth/kept-account-lift.ts" \
+              "apps/web/test/auth/**" \
               "apps/web/vitest.auth.config.ts" \
+              "apps/web/vitest.config.ts" \
+              "apps/web/tsconfig.json" \
               "scripts/progress-import*" \
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \
@@ -67,7 +73,7 @@ jobs:
               "scripts/team-checkout-fixture.ts" \
               "scripts/close-refunded-order*" \
               "scripts/refunded-order-fixture.ts" \
-              "apps/web/test/team-checkout.mysql.test.ts" \
+              "apps/web/test/team-*.mysql.test.ts" \
               "apps/builder-egghead/src/server/membership/**" \
               "scripts/access-delta*" \
               "scripts/access-bridge*" \
@@ -79,7 +85,16 @@ jobs:
               "packages/core/**" \
               "apps/web/src/subscriptions/**" \
               "apps/web/src/inngest/**" \
-              "apps/web/src/coursebuilder/stripe-provider.ts" \
+              "apps/web/src/coursebuilder/**" \
+              "apps/web/src/server/**" \
+              "apps/web/src/app/api/auth/**" \
+              "apps/web/src/app/login/**" \
+              "apps/web/src/app/profile/**" \
+              "apps/web/src/app/team/**" \
+              "apps/web/src/content/lesson-progress-read.ts" \
+              "apps/web/src/local-membership/**" \
+              "apps/web/src/profile/**" \
+              "apps/web/src/runtime.ts" \
               "scripts/subscription-*" \
               "scripts/stripe-subscription-contract.ts" \
               "scripts/team-handover*" \
@@ -93,7 +108,15 @@ jobs:
               "scripts/sql/rails-access-*" \
               "scripts/github-links*" \
               "scripts/sql/rails-github-links-export.sql" \
-              "apps/web/src/coursebuilder/github-disconnected.ts" \
+              "scripts/access-paid-through*" \
+              "scripts/auth-capability-fence*" \
+              "scripts/customer-io-producer-fence*" \
+              "scripts/erasure-sdk-token*" \
+              "scripts/erasure-suppression*" \
+              "scripts/erasure-writer-schema-guard.ts" \
+              "scripts/private-scratch.ts" \
+              "scripts/member-email-change*" \
+              "scripts/team-administrator-change*" \
               ".github/workflows/db-tests.yml" \
               "package.json" \
               "pnpm-lock.yaml" \

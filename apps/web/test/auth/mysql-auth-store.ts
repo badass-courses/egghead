@@ -83,6 +83,14 @@ export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
       const userId = rows[0]?.["userId"];
       return typeof userId === "string" ? userId : null;
     },
+    accountToken: async (provider, providerAccountId) => {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        "SELECT access_token FROM egghead_Account WHERE provider = ? AND providerAccountId = ?",
+        [provider, providerAccountId],
+      );
+      const token = rows[0]?.["access_token"];
+      return typeof token === "string" ? token : null;
+    },
     accountCount: () => count("SELECT COUNT(*) AS count FROM egghead_Account"),
     userCount: () => count("SELECT COUNT(*) AS count FROM egghead_User"),
     userEmail: async (userId) => {

@@ -279,6 +279,30 @@ export function assertBridgeFresh(at: string, now: number, maxAgeMs: number) {
   )
     throw new Error("stale or future bridge evidence");
 }
+/**
+ * The exhausted-retry list, checked: fresh by the given clock, captured before
+ * Rails was exported, and no subscription named twice. The bridge and the full
+ * import share it. Returns the Rails account subscription ids.
+ */
+export function exhaustedPlanIds(
+  input: z.infer<typeof exhaustedSchema>,
+  exportedAt: string,
+  now: number,
+  maxAgeMs: number,
+): ReadonlySet<string> {
+  const exhausted = exhaustedSchema.parse(input);
+  assertBridgeFresh(exhausted.capturedAt, now, maxAgeMs);
+  if (Date.parse(exhausted.capturedAt) > Date.parse(exportedAt))
+    throw new Error("exhausted retry capture is later than Rails snapshot");
+  const planIds = new Set(exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId));
+  if (
+    new Set(exhausted.pairs.map((pair) => pair.stripeSubscriptionId)).size !==
+      exhausted.pairs.length ||
+    planIds.size !== exhausted.pairs.length
+  )
+    throw new Error("ambiguous exhausted retry binding");
+  return planIds;
+}
 export function emptyBridgeCounts(): z.infer<typeof countsSchema> {
   return {
     add: 0,
