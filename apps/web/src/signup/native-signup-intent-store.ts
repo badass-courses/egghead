@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -11,7 +11,7 @@ import {
 } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
-import { readPaymentPin } from "../subscriptions/team-attempt";
+import { CREATE_REPLAY_WINDOW_MS, readPaymentPin } from "../subscriptions/team-attempt";
 import {
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -1394,4 +1394,37 @@ async function releaseSignupAttempt(database: Database, lapsed: LapsedAttempt, n
       );
     return true;
   });
+}
+
+const stuckCounts = z.object({
+  guest: z.coerce.number().int().nonnegative(),
+  signedIn: z.coerce.number().int().nonnegative(),
+});
+
+/**
+ * Team creates still `pay_opening` once their create can no longer be
+ * replayed: 23 hours after the attempt began, or with no start time at all.
+ * Every click on one answers pending, and only the audited manual resolution
+ * moves it on (CHECKOUT.md). Retention keeps these rows, so the same ones are
+ * counted every day until they are resolved. Counts only: no identity, buyer
+ * or session leaves this read. Guests have no `userId`.
+ */
+export async function countStuckTeamCreates(database: Database, now: Date) {
+  const cutoff = new Date(now.getTime() - CREATE_REPLAY_WINDOW_MS);
+  const rows = await database
+    .select({
+      guest: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NULL), 0)`,
+      signedIn: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NOT NULL), 0)`,
+    })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.state, "pay_opening"),
+        or(
+          isNull(nativeSignupIntents.attemptStartedAt),
+          lte(nativeSignupIntents.attemptStartedAt, cutoff),
+        ),
+      ),
+    );
+  return stuckCounts.parse(rows[0] ?? { guest: 0, signedIn: 0 });
 }

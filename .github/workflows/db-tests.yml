@@ -3,58 +3,13 @@
 # Each suite is one step against the throwaway MySQL and Postgres service
 # containers below. No secrets: every database here is created for the run.
 # Add other MySQL suites (feeds) as further steps or jobs, and their paths to
-# the pull_request filter. `pnpm check` runs locally only, so CI runs the
-# subscription suites in the `subscriptions` job.
+# merge-ready.yml. `pnpm check` runs locally only, so CI runs the subscription
+# suites in the `subscriptions` job.
 name: db-tests
 
 on:
-  pull_request:
-    paths:
-      - "apps/web/src/progress/**"
-      - "apps/web/src/db/**"
-      # The native auth harness must run for its own test/config-only changes.
-      - "apps/web/test/auth/erasure-production-*"
-      - "apps/web/test/auth/kept-account-lift.ts"
-      - "apps/web/vitest.auth.config.ts"
-      - "scripts/progress-import*"
-      - "scripts/sql/rails-progress-export*"
-      - "apps/web/src/access/**"
-      - "apps/web/src/signup/**"
-      - "scripts/legacy-identity-index*"
-      - "scripts/native-signup*.mysql.test.ts"
-      - "scripts/team-checkout-fixture.ts"
-      - "scripts/close-refunded-order*"
-      - "scripts/refunded-order-fixture.ts"
-      - "apps/web/test/team-checkout.mysql.test.ts"
-      - "apps/builder-egghead/src/server/membership/**"
-      - "scripts/access-delta*"
-      - "scripts/access-bridge*"
-      - "scripts/returned-payer-*"
-      - "scripts/lifted-plan-mail*"
-      - "scripts/sql/returned-payer-lift.sql"
-      - "scripts/rails-returned-payer-proof.rb"
-      - "scripts/erasure-cb-*"
-      - "packages/core/**"
-      - "apps/web/src/subscriptions/**"
-      - "apps/web/src/inngest/**"
-      - "apps/web/src/coursebuilder/stripe-provider.ts"
-      - "scripts/subscription-*"
-      - "scripts/stripe-subscription-contract.ts"
-      - "scripts/team-handover*"
-      - "apps/web/src/workshops/checkout.ts"
-      - "tsconfig.scripts.json"
-      - "tsconfig.base.json"
-      - "scripts/rails-erasure-cb-*.rb"
-      - "scripts/fixtures/erasure-cb/**"
-      - "scripts/sql/erasure-suppression.sql"
-      - "apps/builder-egghead/test/fixtures/live-schema.sql"
-      - "scripts/sql/rails-access-*"
-      - "scripts/github-links*"
-      - "scripts/sql/rails-github-links-export.sql"
-      - "apps/web/src/coursebuilder/github-disconnected.ts"
-      - ".github/workflows/db-tests.yml"
-      - "package.json"
-      - "pnpm-lock.yaml"
+  # merge-ready.yml calls this on a pull request that changes one of its paths.
+  workflow_call:
   schedule:
     - cron: "17 11 * * *"
   workflow_dispatch:
@@ -131,8 +86,8 @@ jobs:
           GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
         run: pnpm github:links:pg-test
 
-  # The three jobs below were one, called access-delta, of about 20 minutes. None
-  # needs anything from another, so they run side by side.
+  # The three jobs below were one of about 20 minutes. None needs anything from
+  # another, so they run side by side.
   access-suites:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -285,24 +240,6 @@ jobs:
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
-
-  # Merging waits for a check with this name. It's green only if all three passed.
-  # Without always() it would be skipped after a failure, and GitHub counts a
-  # skipped check as passed.
-  access-delta:
-    if: always()
-    needs: [access-suites, erasure, auth-wiring]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: All three jobs passed
-        env:
-          ACCESS_SUITES: ${{ needs.access-suites.result }}
-          ERASURE: ${{ needs.erasure.result }}
-          AUTH_WIRING: ${{ needs.auth-wiring.result }}
-        run: |
-          echo "access-suites: $ACCESS_SUITES, erasure: $ERASURE, auth-wiring: $AUTH_WIRING"
-          test "$ACCESS_SUITES $ERASURE $AUTH_WIRING" = "success success success"
 
   # Subscription and billing suites. `pnpm check` runs these locally; nothing
   # else in CI does, so a change under apps/web/src/subscriptions or inngest
