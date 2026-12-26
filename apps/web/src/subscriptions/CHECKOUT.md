@@ -154,7 +154,9 @@ member: signed out they are sent to sign in, and signed in the checkout refuses
 the ended plan. Send them to support until the PR that lets past members buy
 again lands.
 
-A plan is past due when its last payment failed and Stripe still tries the card.
+A plan is past due when its last payment failed and Stripe still tries the card, or
+when the bank wants the member to confirm the payment. Then Stripe doesn't try again,
+and saving a new card doesn't pay the invoice: the member chooses **Confirm payment**.
 What Stripe's own page offers then depends on its version of the page. Either it
 shows no cancel, or one that ends the plan only at the end of the period. After
 that one the failed invoice stays open and Stripe goes on charging the card for

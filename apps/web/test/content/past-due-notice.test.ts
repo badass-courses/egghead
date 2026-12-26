@@ -6,13 +6,13 @@ const pastDue = { pastDue: true, cancelAtPeriodEnd: false };
 describe("past-due notice", () => {
   it("says canceling ends an individual membership right away", () => {
     expect(pastDueNotice({ ...pastDue, team: false })).toBe(
-      "Your last payment didn’t go through. To pay, choose Manage Membership, open the plan and choose Update payment method. Or cancel below. Canceling ends this membership right away.",
+      "Your last payment didn’t go through. To pay, choose Manage Membership and open the plan. If you see Confirm payment, choose that. If not, choose Update payment method. Or cancel below. Canceling ends this membership right away.",
     );
   });
 
   it("says canceling ends a team membership right away, for everyone on it", () => {
     expect(pastDueNotice({ ...pastDue, team: true })).toBe(
-      "Your last payment didn’t go through. To pay, choose Manage Membership, open the plan and choose Update payment method. Or cancel below. Canceling ends the team membership right away, for everyone on it.",
+      "Your last payment didn’t go through. To pay, choose Manage Membership and open the plan. If you see Confirm payment, choose that. If not, choose Update payment method. Or cancel below. Canceling ends the team membership right away, for everyone on it.",
     );
   });
 
@@ -34,7 +34,7 @@ describe("past-due notice", () => {
 
   it("names the step to pay and leaves canceling to Support with several plans", () => {
     expect(pastDueNotice({ ...pastDue, team: false, supportCancels: true })).toBe(
-      "You have more than one plan, and at least one payment didn’t go through. To pay, choose Manage Membership, open the plan and choose Update payment method. To cancel, email support@egghead.io.",
+      "You have more than one plan, and at least one payment didn’t go through. To pay, choose Manage Membership and open the plan. If you see Confirm payment, choose that. If not, choose Update payment method. To cancel, email support@egghead.io.",
     );
   });
 
