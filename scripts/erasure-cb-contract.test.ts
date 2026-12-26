@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { z } from "zod";
 import { mkdtemp, mkdir, readdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,8 @@ import {
   reviewedExceptionFailure,
   type ReviewedBlockerException,
 } from "./erasure-cb-exceptions";
+import { createAuthJsAdapter } from "../apps/web/src/server/auth-js-adapter";
+import { isGithubLinkWithoutSignIn } from "./erasure-cb-github-link";
 import {
   sha,
   keyed,
@@ -34,6 +37,8 @@ import {
   buildPlan,
   type Candidate,
   type StripeEvidence,
+  scalar,
+  type Row,
   type Snapshot,
 } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
@@ -1448,6 +1453,120 @@ void test("reviewed request comparison preserves milliseconds and conservative m
   assert.equal(check("2026-12-13"), "EXCEPTION_REQUEST_DATE_INVALID");
   assert.equal(check("2026-12-11", new Map()), "EXCEPTION_SUBJECT_NOT_DISCOVERED");
   assert.equal(check("2026-12-11", new Map([[subject, null]])), "EXCEPTION_ERASURE_TIME_REQUIRED");
+});
+
+void test("a GitHub link that holds nothing from a sign-in is no hold; anything else undated is", async () => {
+  const target = await identity();
+  const stripe: StripeEvidence = new Map([[target.id, { live: 0, latest: 0, complete: true }]]);
+  const member: Row = {
+    id: target.id,
+    email: target.emails[0] ?? "",
+    createdAt: "1970-01-01T00:00:00Z",
+    legacyRailsUserId: "17",
+    fields: '{"legacyRailsUserId":"17"}',
+  };
+  const link: Row = {
+    userId: target.id,
+    type: "oauth",
+    provider: "github",
+    providerAccountId: "4242",
+    refresh_token: null,
+    access_token: null,
+    oauth_token: null,
+    oauth_token_secret: null,
+    expires_at: null,
+    token_type: null,
+    scope: null,
+    id_token: null,
+    session_state: null,
+    refresh_token_expires_in: null,
+  };
+  const decide = (account: Row, user = member, extra: Snapshot = {}) =>
+    billingCandidate(target, stripe, {
+      egghead_User: [user],
+      egghead_Account: [account],
+      ...extra,
+    });
+
+  const clean = await decide(link);
+  assert.deepEqual(clean.blockers, []);
+  assert.equal(clean.group, "delete");
+  assert.ok(clean.changes.some((c) => c.table === "egghead_Account" && c.set === null));
+  // The same once the table has a creation date that old rows don't have.
+  assert.equal((await decide({ ...link, createdAt: null })).group, "delete");
+
+  const holds = async (name: string, account: Row, user = member) => {
+    const held = await decide(account, user);
+    assert.deepEqual(held.blockers, ["OAUTH_ACCOUNT_CREATION_UNKNOWN"], name);
+    assert.equal(held.group, "held: unresolved coverage", name);
+  };
+  await sequence(
+    Object.keys(link).filter((column) => link[column] === null),
+    async (column) => {
+      await holds(`${column} filled`, { ...link, [column]: "synthetic" });
+      await holds(`${column} empty text`, { ...link, [column]: "" });
+      const unread = { ...link };
+      delete unread[column];
+      await holds(`${column} not read`, unread);
+    },
+  );
+  await holds("a column nobody knows", { ...link, linkedBy: "synthetic" });
+  await holds("another provider", { ...link, provider: "egghead" });
+  await holds("another type", { ...link, type: "oidc" });
+  assert.equal(isGithubLinkWithoutSignIn(link, target.id), true);
+  assert.equal(isGithubLinkWithoutSignIn(link, "somebody-else"), false);
+  await holds("no Rails id", link, { ...member, legacyRailsUserId: null, fields: "{}" });
+  await holds("two different Rails ids", link, { ...member, legacyRailsUserId: "18" });
+
+  // It clears nothing else: these people came back.
+  const returned = await Promise.all([
+    decide({ ...link, createdAt: "1970-01-01T00:06:00Z" }),
+    decide({ ...link, updatedAt: "1970-01-01T00:06:00Z" }),
+    decide(link, { ...member, emailVerified: "1970-01-01T00:06:00Z" }),
+    decide(link, member, {
+      egghead_Session: [
+        { userId: target.id, sessionToken: "synthetic", expires: "1970-01-01T00:06:00Z" },
+      ],
+    }),
+  ]);
+  assert.deepEqual(
+    returned.map((candidate) => candidate.group),
+    ["returned", "returned", "returned", "returned"],
+  );
+});
+
+void test("a GitHub sign-in's own row is never one without a sign-in, in either way we store it", async () => {
+  await sequence([true, false], async (fixedAccountInsert) => {
+    const written: Row[] = [];
+    const storage = {
+      linkAccount: async (account: object) => {
+        written.push(z.record(z.string(), scalar).parse(account));
+      },
+    };
+    await createAuthJsAdapter(storage, { fixedAccountInsert }).linkAccount?.({
+      userId: "target",
+      type: "oauth",
+      provider: "github",
+      providerAccountId: "4242",
+      access_token: "synthetic",
+    });
+    assert.equal(written[0]?.["access_token"], "synthetic");
+    // As the table gives it back: what wasn't stored is null.
+    const columns = [
+      "refresh_token",
+      "id_token",
+      "oauth_token",
+      "oauth_token_secret",
+      "token_type",
+      "scope",
+      "expires_at",
+      "refresh_token_expires_in",
+      "session_state",
+    ];
+    const row = { ...Object.fromEntries(columns.map((name) => [name, null])), ...written[0] };
+    assert.equal(isGithubLinkWithoutSignIn(row, "target"), false);
+    assert.equal(isGithubLinkWithoutSignIn({ ...row, access_token: null }, "target"), true);
+  });
 });
 
 void test("direct request clears only its subject's unknown Account creation, never another hold or return", async () => {

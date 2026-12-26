@@ -2347,6 +2347,35 @@ void test("OAuth holds use Axiom erasure plus Account creation; the production c
     assert.equal(receipt.groups["held: unresolved coverage"], 1);
     assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
   }));
+void test("CLI deletes a person whose GitHub link holds nothing from a sign-in, and holds one with a token", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
+    // As the user import and the links tool write it.
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
+    );
+    await refreshEvidence(f);
+    await f.db.execute("UPDATE egghead_Account SET access_token='synthetic'");
+    const signedIn = path.join(f.dir, "signed-in.json");
+    assert.equal(
+      await runCli([...f.args, "--out", signedIn], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const held = await receiptData(signedIn);
+    assert.equal(held.expectedDeleteCount, 0);
+    assert.equal(held.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+
+    await f.db.execute("UPDATE egghead_Account SET access_token=NULL");
+    await f.dry();
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], undefined);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
 void test("shared tombstone holds both CB users and keeps candidate-specific Stripe evidence", async () =>
   fixture(async (f) => {
     await f.db.execute(

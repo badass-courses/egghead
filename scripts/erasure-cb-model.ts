@@ -16,6 +16,7 @@ import {
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
+import { isGithubLinkWithoutSignIn } from "./erasure-cb-github-link";
 import {
   NATIVE_REQUEST_AUTHORITY,
   NATIVE_REQUEST_INELIGIBLE,
@@ -596,7 +597,9 @@ export async function buildPlan(input: {
     }
     // A native request covers only a subject Rails never knew: its suppression
     // row came from a native request, its user has no Rails id, and the legacy
-    // identity index has no row for it. Anything else holds.
+    // identity index has no row for it. Anything else holds. Don't look at
+    // `rail?.erasureAt` here: an accepted request always brings its own, so
+    // every native request would hold.
     if (
       native &&
       (!rows(snapshot, "ErasureSuppression").some(
@@ -687,7 +690,8 @@ export async function buildPlan(input: {
           table === "Account" &&
           erasedAt !== null &&
           date(row["createdAt"]) === null &&
-          !reviewedAccount
+          !reviewedAccount &&
+          !(boundRailsId(user) !== null && isGithubLinkWithoutSignIn(row, id))
         )
           candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
       }
