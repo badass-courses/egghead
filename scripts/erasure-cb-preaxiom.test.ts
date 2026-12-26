@@ -1062,7 +1062,7 @@ const groupAfterSignIn = async (
   Object.assign(input.facts, {
     erasureAt: "2026-01-01T00:00:00.000Z",
     firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
-    lastDeletionCompletedAt: "2026-01-01T06:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
     authoritySource: "axiom-completed-deletion-start",
     onlyOwnScrambledAddress: true,
     lastSignInAt: "2026-01-01T07:55:00.000Z",
@@ -1082,7 +1082,7 @@ void test("a sign-in within a day of the deletion isn't a return when no address
     ["the only one ever", { previousSignInAt: null }],
     ["two from one IP address", { previousSignInAt: second, sameSignInIp: true }],
     ["exactly a day after the first start", { lastSignInAt: day }],
-    ["runs that take a whole day", { lastDeletionCompletedAt: day }],
+    ["runs that take ten minutes", { lastDeletionCompletedAt: "2026-01-01T00:10:00.000Z" }],
   ];
   await sequence(stays, async ([name, facts]) => {
     assert.equal(await groupAfterSignIn(facts), "delete", name);
@@ -1095,7 +1095,7 @@ void test("a sign-in within a day of the deletion isn't a return when no address
     ["two without an IP address", { previousSignInAt: second, sameSignInIp: undefined }],
     ["two, one at the very start", { previousSignInAt: "2026-01-01T00:00:00.000Z" }],
     ["a second one nobody read", { previousSignInAt: undefined, sameSignInIp: true }],
-    ["runs more than a day apart", { lastDeletionCompletedAt: "2026-01-02T00:00:00.001Z" }],
+    ["a second more than ten minutes", { lastDeletionCompletedAt: "2026-01-01T00:10:01.000Z" }],
     ["no start in the log", { firstDeletionStartedAt: null }],
     ["activity in Rails afterwards", { activityAfterDeletion: 1 }],
     ["activity nobody counted", { activityAfterDeletion: undefined }],

@@ -261,10 +261,13 @@ export function keyed(value: unknown, key: string): string {
     .digest("hex");
 }
 const DAY_MS = 86400000;
+/** Rails can run a deletion again. Runs further apart may have a return between them. */
+const DELETION_RUNS_MS = 10 * 60_000;
 /** Rails can note a sign-in or two from the browser someone deleted their account in.
  * That isn't a return: no address leads to the account any more, all of it was within
  * a day of the first start, from one IP address, and the account did nothing after its
- * last deletion completed. The erasure date itself is the start, so that everything
+ * last deletion completed. What it did before that isn't counted, so all runs have to be
+ * over within ten minutes. The erasure date itself is the start, so that everything
  * else after it counts as activity. Anything missing here still holds. */
 function signInFromDeletion(rail: RailsFacts): boolean {
   const signedInAt = date(rail.lastSignInAt);
@@ -277,7 +280,7 @@ function signInFromDeletion(rail: RailsFacts): boolean {
   const dayAfter = startedAt + DAY_MS;
   return (
     rail.onlyOwnScrambledAddress === true &&
-    completedAt <= dayAfter &&
+    completedAt <= startedAt + DELETION_RUNS_MS &&
     signedInAt <= dayAfter &&
     (previousAt === null || previousAt < startedAt || rail.sameSignInIp === true) &&
     rail.activityAfterDeletion === 0
