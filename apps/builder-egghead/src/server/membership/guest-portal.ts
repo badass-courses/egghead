@@ -6,7 +6,7 @@ import {
 	type MembershipDestination,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
-import { openPortalSession, type PinnedProfile } from './portal'
+import { openPortalSession, paymentFailed, type ChooseProfile } from './portal'
 import type { Client } from './requests'
 
 function refuse(): never {
@@ -50,7 +50,7 @@ export async function guestPortal(
 	stripe: Client,
 	input: Extract<MembershipRequest, { action: 'guest-portal' }>,
 	requestId: string,
-	pinned: PinnedProfile,
+	choose: ChooseProfile,
 	destination: MembershipDestination
 ) {
 	const customer = await stripe.customers.retrieve(input.customerId)
@@ -81,9 +81,6 @@ export async function guestPortal(
 		else if (!ENDED.has(row.status)) refuse()
 	}
 	if (!managed || !PORTAL_STATUSES.has(managed.status)) refuse()
-	// The cancel flow is only for a plan Stripe's portal won't cancel: past_due,
-	// with no cancel already scheduled (the regular portal can undo that one).
-	if (input.flow === 'cancel' && (managed.status !== 'past_due' || managed.cancel_at_period_end))
-		refuse()
-	return openPortalSession(stripe, input, pinned, destination, 'egghead-guest-portal-' + requestId)
+	if (input.flow === 'cancel' && !paymentFailed(managed)) refuse()
+	return openPortalSession(stripe, input, await choose(managed), destination, 'egghead-guest-portal-' + requestId)
 }

@@ -9,6 +9,17 @@ function refuse(): never {
 }
 
 export type PortalFlow = 'cancel' | undefined
+/** What a profile is for. Undefined is the regular Manage page. */
+type ProfileKind = 'cancel' | 'past-due' | undefined
+
+/** A payment failed and no cancel is scheduled. Stripe's page may show its own
+ * Cancel for such a plan, which ends it only at the end of the period: the failed
+ * invoice stays open and Stripe goes on charging the card for it. Or it shows none.
+ * So Manage opens without it, and our own cancel flow ends the plan at once.
+ * With a cancel already scheduled the regular page opens, which can undo it.
+ */
+export const paymentFailed = (plan: { status: string; cancel_at_period_end: boolean }) =>
+	plan.status === 'past_due' && !plan.cancel_at_period_end
 
 const KNOWN_FEATURES = new Set([
 	'customer_update',
@@ -28,46 +39,53 @@ function unknownFeatureOn(features: object) {
 }
 
 const minted = Symbol('pinned portal profile')
-/** A portal configuration read back and checked for exactly one flow. Only
- * `checkProfile` can make one, so a session never opens on an unchecked or
- * account-default configuration, or on the Manage profile for a cancel.
+/** A portal configuration read back and checked for exactly one kind of page.
+ * Only `checkProfile` can make one, so a session never opens on an unchecked or
+ * account-default configuration, or on a Manage profile for a cancel.
  */
 export class PinnedProfile {
 	constructor(
 		token: typeof minted,
 		readonly id: string,
-		readonly flow: PortalFlow
+		readonly kind: ProfileKind
 	) {
 		if (token !== minted) refuse()
 	}
 }
 
-/** Manage: card updates, cancel at period end. Cancel (past_due only): cancel
- * immediately, which turns off collection of the failed renewal (Stripe,
- * subscription statuses: canceled), and nothing else. Manage also shows past
- * invoices where the destination says so, and only there. Plan and quantity
- * changes, and every other feature, must be off on both.
+/** Manage: card updates, cancel at period end. Past due: the same page without any
+ * cancel. Cancel (past_due only): cancel immediately, which turns off collection of
+ * the failed renewal (Stripe, subscription statuses: canceled), and nothing else.
+ * Both Manage pages also show past invoices where the destination says so, and only
+ * there. Plan and quantity changes, and every other feature, must be off on all.
  */
 export function checkProfile(
 	row: Profile,
 	id: string,
 	destination: MembershipDestination,
-	flow?: PortalFlow
+	kind?: ProfileKind
 ) {
 	const f = row.features
-	const cancel = flow === 'cancel'
+	const cancel = kind === 'cancel'
+	const label =
+		kind === 'cancel'
+			? destination.cancelPortalLabel
+			: kind === 'past-due'
+				? destination.pastDuePortalLabel
+				: destination.portalLabel
 	if (
 		row.id !== id ||
 		!row.livemode ||
 		!row.active ||
 		row.is_default ||
-		row.metadata?.['egghead_portal'] !==
-			(cancel ? destination.cancelPortalLabel : destination.portalLabel) ||
+		row.metadata?.['egghead_portal'] !== label ||
 		row.default_return_url !== destination.profile ||
 		f.payment_method_update.enabled === cancel ||
-		!f.subscription_cancel.enabled ||
-		f.subscription_cancel.mode !== (cancel ? 'immediately' : 'at_period_end') ||
-		f.subscription_cancel.proration_behavior !== 'none' ||
+		f.subscription_cancel.enabled === (kind === 'past-due') ||
+		// Stripe keeps a mode and a proration on a profile whose cancel is off.
+		(f.subscription_cancel.enabled &&
+			(f.subscription_cancel.mode !== (cancel ? 'immediately' : 'at_period_end') ||
+				f.subscription_cancel.proration_behavior !== 'none')) ||
 		// Stripe needs reason options on every profile; the cancel one must not ask.
 		(cancel && f.subscription_cancel.cancellation_reason.enabled) ||
 		f.customer_update.enabled ||
@@ -76,8 +94,35 @@ export function checkProfile(
 		unknownFeatureOn(f)
 	)
 		refuse()
-	return new PinnedProfile(minted, row.id, flow)
+	return new PinnedProfile(minted, row.id, kind)
 }
+
+export const PAST_DUE_PROFILE_ALERT =
+	'[billing] Past-due billing page not usable, opened the regular one alert=past-due-portal-unusable'
+
+/** The page for the plan as Stripe has it at this click. `pinned` is the profile
+ * already checked for the flow asked for. Without a past-due profile everyone gets
+ * the regular page. One that can't be used does the same and says so: a member who
+ * wants to pay must get to a page.
+ */
+export async function profileFor(
+	stripe: Client,
+	pastDueId: string | undefined,
+	destination: MembershipDestination,
+	pinned: PinnedProfile,
+	plan: Parameters<typeof paymentFailed>[0]
+) {
+	if (!pastDueId || pinned.kind !== undefined || !paymentFailed(plan)) return pinned
+	try {
+		if (!/^bpc_[a-zA-Z0-9]+$/.test(pastDueId)) refuse()
+		const row = await stripe.billingPortal.configurations.retrieve(pastDueId)
+		return checkProfile(row, pastDueId, destination, 'past-due')
+	} catch {
+		console.error(PAST_DUE_PROFILE_ALERT)
+		return pinned
+	}
+}
+export type ChooseProfile = (plan: Parameters<typeof paymentFailed>[0]) => Promise<PinnedProfile>
 
 /** One create-only operation on the separately signed setup route. Never set
  * a default. A mismatch, duplicate, missing default or incomplete list stops it.
@@ -110,13 +155,11 @@ export async function setupPortal(stripe: Client, destination: MembershipDestina
 	return checkProfile(await api.retrieve(profile.id), profile.id, destination).id
 }
 
-/** One portal session for one subscription the caller already verified.
- * A past_due subscription shows no cancel button in Stripe's portal while the
- * portal can still take a payment, and no configuration changes that (Stripe,
- * customer portal limitations). The `cancel` flow is Stripe's
- * subscription_cancel deep link, which always offers cancel. It opens only on
- * the cancel profile, which cancels immediately. Read back the flow as well as
- * the customer and profile.
+/** One portal session for one subscription the caller already verified. The
+ * `cancel` flow is Stripe's subscription_cancel deep link, which always offers
+ * cancel, also for a past_due plan (paymentFailed). It opens only on the cancel
+ * profile, which cancels immediately. Read back the flow as well as the customer
+ * and profile.
  */
 export async function openPortalSession(
 	stripe: Client,
@@ -126,7 +169,7 @@ export async function openPortalSession(
 	idempotencyKey: string
 ) {
 	const cancel = input.flow === 'cancel'
-	if (!(profile instanceof PinnedProfile) || profile.flow !== input.flow) refuse()
+	if (!(profile instanceof PinnedProfile) || (profile.kind === 'cancel') !== cancel) refuse()
 	const configuration = profile.id
 	const session = await stripe.billingPortal.sessions.create(
 		{
@@ -146,7 +189,8 @@ export async function openPortalSession(
 					}
 				: {}),
 		},
-		{ idempotencyKey: cancel ? idempotencyKey + '-cancel' : idempotencyKey }
+		// One key per kind of page: Stripe refuses a key used again with another profile.
+		{ idempotencyKey: profile.kind ? idempotencyKey + '-' + profile.kind : idempotencyKey }
 	)
 	if (
 		!session.livemode ||

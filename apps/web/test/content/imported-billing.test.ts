@@ -361,17 +361,18 @@ describe("what the buttons ask for", () => {
     });
   });
 
-  it.each<[string, Record<string, Plan>]>([
-    ["both", { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } }],
-    ["the first", { sub_a: { status: "past_due" }, sub_b: {} }],
-    ["the second", { sub_a: {}, sub_b: { status: "past_due" } }],
-  ])("leaves canceling to Support when %s of two plans is past due", async (_, old) => {
+  it.each<[string, Record<string, Plan>, string]>([
+    ["both", { sub_a: { status: "past_due" }, sub_b: { status: "past_due" } }, "sub_a"],
+    ["the first", { sub_a: { status: "past_due" }, sub_b: {} }, "sub_a"],
+    ["the second", { sub_a: {}, sub_b: { status: "past_due" } }, "sub_b"],
+  ])("leaves canceling to Support when %s of two plans is past due", async (_, old, failed) => {
     member({ old });
     expect(await getMemberBilling("buyer")).toMatchObject({ pastDue: true, supportCancels: true });
     // Ending one would look like leaving, and the other would still charge them.
     expect(await getMembershipBillingPortalUrl("buyer", "cancel")).toBeNull();
     expect(api.builder).not.toHaveBeenCalled();
-    // The card can still be changed.
+    // The card can still be changed. Builder opens the page for the plan it is given,
+    // so it gets the one whose payment failed.
     await getMembershipBillingPortalUrl("buyer");
     expect(api.builder.mock.calls).toEqual([
       [
@@ -379,7 +380,7 @@ describe("what the buttons ask for", () => {
           action: "rails-portal",
           userId: "buyer",
           customerId: "cus_old",
-          subscriptionId: "sub_a",
+          subscriptionId: failed,
         },
       ],
     ]);

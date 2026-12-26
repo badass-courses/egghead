@@ -46,16 +46,63 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    `NEXT_PUBLIC_APP_URL=https://egghead.io`. The apex keeps existing-account
    email login, scoped storage and suppression with `EGGHEAD_LOGIN_ONLY_CANARY`
    unset. Verify sign-in, blocked registration and an earlier welcome link.
-2. Set Builder's `EGGHEAD_MEMBERSHIP_ORIGIN=https://egghead.io`. Use the
-   protected setup procedure below for a separate `egghead-individual-apex-v1`
-   portal returning to `https://egghead.io/profile`. Pin its configuration ID
-   in both projects. Keep the pilot profile for rollback. The signed request
-   and Builder configuration must agree before opening a session.
+2. Before the move, make the three `egghead.io/profile` profiles in the table
+   below. The protected setup procedure can make the Manage one; the billing
+   operator makes the other two. Read each one back against its row. Then change
+   these in one step and deploy builder before web:
+
+   | Setting                                             | Web | Builder |
+   | --------------------------------------------------- | --- | ------- |
+   | `EGGHEAD_MEMBERSHIP_ORIGIN=https://egghead.io`      |     | yes     |
+   | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          | yes | yes     |
+   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   | yes | yes     |
+   | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |     | yes     |
+
+   A profile for the other address is refused, so a missed one closes that page,
+   or for the past-due one opens the regular page. Keep the profiles for
+   `egghead-web.vercel.app` for rollback. The signed request and Builder
+   configuration must agree before opening a session.
+
 3. Verify paused pricing, billing access and delivery before enabling the
    existing sales switches. Native signup still requires its own opt-in.
    Check all three plans from `/pricing`, sign-in, cancellation, thanks and
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
+
+### Plans from the old site, before the move
+
+Run `scripts/old-site-billing-count.ts` (its header says how) from the version of
+web that will serve `egghead.io`. The last run comes after the old checkout is
+closed, the last import is done and the map between plans and grants is filled.
+
+- `no_map_row`, `no_owner` and `unknownToStripe` are 0. Those payers would see
+  Subscribe, or no button.
+- `invoicedWithoutPayer` is 0, or each one is explained.
+- Every other plan without a button, and every id in `importedButNotRunning` and
+  `ownersNotPaying`, is explained by id.
+
+If it stops with `plan_started_during_count`, run it again.
+
+### The Stripe billing page profiles
+
+A profile is a Stripe billing portal configuration. Every one is live, active and
+not the account default. The label is its `egghead_portal` metadata. Plan and
+quantity changes are off on all of them, and so is anything Stripe adds later.
+
+| Label                                 | Returns to                       | New card | Past invoices | Customer details   | Cancel        | Setting                                             |
+| ------------------------------------- | -------------------------------- | -------- | ------------- | ------------------ | ------------- | --------------------------------------------------- |
+| `egghead-individual-v1`               | `egghead-web.vercel.app/profile` | on       | off           | off                | end of period | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          |
+| `egghead-individual-past-due-v1`      | `egghead-web.vercel.app/profile` | on       | off           | off                | **off**       | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |
+| `egghead-individual-cancel-v1`        | `egghead-web.vercel.app/profile` | off      | off           | off                | **at once**   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   |
+| `egghead-individual-apex-v1`          | `egghead.io/profile`             | on       | **on**        | off                | end of period | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          |
+| `egghead-individual-apex-past-due-v1` | `egghead.io/profile`             | on       | **on**        | off                | **off**       | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |
+| `egghead-individual-apex-cancel-v1`   | `egghead.io/profile`             | off      | off           | off                | **at once**   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   |
+| `egghead-next-past-due-v1`            | `egghead.io/user/membership`     | on       | on            | address and tax ID | **off**       | `STRIPE_PORTAL_MANAGE_PAST_DUE_ID` in egghead-next  |
+
+Every cancel that is on has no proration. The two cancel-only profiles ask for no
+reason. egghead-next, the site on `egghead.io` until the move, also uses
+`egghead-individual-cancel-v1`, as `STRIPE_PORTAL_CANCEL_NOW_ID`. It names its own
+return address on each visit. Everyone else there gets the account default.
 
 The portal cancel flow, the adopted team owner's portal, the guest owner's
 portal and the portal for plans bought on the old site add request fields
@@ -93,7 +140,8 @@ whoever owned the customer when it happened.
 The Manage page for `https://egghead.io` must show past invoices, and the one
 for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
 apex Manage profile before the domain moves.** Until it reads back on, builder
-opens no Manage page there. The cancel-only profile keeps it off at both.
+opens no Manage page there. The past-due profile follows the same rule. The
+cancel-only profile keeps it off at both.
 A builder from before this rule refuses a profile that has it on. So if you roll
 builder back past it, turn invoice history off in the apex profile again.
 
@@ -106,8 +154,28 @@ member: signed out they are sent to sign in, and signed in the checkout refuses
 the ended plan. Send them to support until the PR that lets past members buy
 again lands.
 
-The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
-cancel. It opens on a separate cancel-only portal profile pinned by
+A plan is past due when its last payment failed and Stripe still tries the card.
+What Stripe's own page offers then depends on its version of the page. Either it
+shows no cancel, or one that ends the plan only at the end of the period. After
+that one the failed invoice stays open and Stripe goes on charging the card for
+it. So for a `past_due` plan with no cancel scheduled:
+
+- **Manage opens on the past-due profile,** which has no cancel. Builder reads the
+  plan at every click and picks the profile; web never asks for one. Only builder
+  needs `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION`. Until it is set,
+  everyone gets the regular Manage page. A profile that is set but fails its
+  check does the same and logs `alert=past-due-portal-unusable` in the builder
+  project: fix the setting or the profile.
+- **Our own Cancel** ends the plan at once, as below.
+- **With several plans** on one customer the page hides cancel for all of them.
+  The profile sends those members to Support.
+
+A `past_due` plan that is already set to end opens the regular page, which can
+undo that. The profile shows no date for it, because the period Stripe names is
+the unpaid one.
+
+The cancel flow is only for a `past_due` plan. It opens on a separate cancel-only
+portal profile pinned by
 `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION` on both production projects.
 That profile cancels **immediately** with no proration, asks no reason and
 offers nothing else (no card, plan, quantity, customer or invoice changes).
@@ -139,10 +207,11 @@ confirm in the still-open Stripe page. They then cancel a just-paid period at
 once, with no proration or credit. If a member reports paying and then losing
 access on cancel, refund that renewal by hand.
 
-For rollback pause sales, restore the pilot origin and portal ID in both
-projects and re-enable the login-only flag on web. Builder defaults to
-`https://egghead-web.vercel.app` when its origin is unset. Pilot pricing
-still requires `?checkout=individual`.
+For rollback pause sales and put the settings of step 2 back together: remove the
+origin in Builder, restore the pilot Manage and cancel IDs in both projects and
+the pilot past-due ID in Builder. Re-enable the login-only flag on web. Builder
+defaults to `https://egghead-web.vercel.app` when its origin is unset. Pilot
+pricing still requires `?checkout=individual`.
 
 ## Before taking a real sale
 

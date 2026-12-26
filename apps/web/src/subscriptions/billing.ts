@@ -33,7 +33,7 @@ export type MembershipBillingSummary = {
   cancelAtPeriodEnd: boolean;
   /** Stripe still bills this plan; false for one that ended. */
   running: boolean;
-  /** Stripe's portal shows no cancel button for a past_due plan; offer the cancel flow. */
+  /** The last payment failed. Our own cancel flow is the way to end such a plan. */
   pastDue: boolean;
   /** This same plan is a team's: signed-in, guest or adopted from Rails. */
   team: boolean;
@@ -378,8 +378,8 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
     const customer = membership.stripeSubscription.customer;
     const customerId = typeof customer === "string" ? customer : customer.id;
     const subscriptionId = membership.stripeSubscription.id;
-    // The cancel flow cancels immediately, so it is only for a plan Stripe's
-    // own portal won't cancel: past_due, with no cancel already scheduled.
+    // The cancel flow cancels immediately, so it is only for a plan whose payment
+    // failed, with no cancel already scheduled.
     if (
       flow === "cancel" &&
       (membership.stripeSubscription.status !== "past_due" ||

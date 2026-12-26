@@ -1,7 +1,7 @@
 import type { MembershipDestination } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import { railsPortalRefusal } from '@egghead/core/rails-portal'
-import { openPortalSession, type PinnedProfile } from './portal'
+import { openPortalSession, paymentFailed, type ChooseProfile } from './portal'
 import type { Client } from './requests'
 
 function refuse(): never {
@@ -19,7 +19,7 @@ export async function railsPortal(
 	stripe: Client,
 	input: Extract<MembershipRequest, { action: 'rails-portal' }>,
 	requestId: string,
-	pinned: PinnedProfile,
+	choose: ChooseProfile,
 	destination: MembershipDestination,
 	now = Math.floor(Date.now() / 1000)
 ) {
@@ -31,17 +31,11 @@ export async function railsPortal(
 		railsPortalRefusal({ customer, subscription, userId: input.userId, now })
 	)
 		refuse()
-	// The cancel flow is only for a plan Stripe's portal won't cancel: past_due,
-	// with no cancel already scheduled (the regular portal can undo that one).
-	if (
-		input.flow === 'cancel' &&
-		(subscription.status !== 'past_due' || subscription.cancel_at_period_end)
-	)
-		refuse()
+	if (input.flow === 'cancel' && !paymentFailed(subscription)) refuse()
 	return openPortalSession(
 		stripe,
 		input,
-		pinned,
+		await choose(subscription),
 		destination,
 		'egghead-rails-portal-' + requestId
 	)
