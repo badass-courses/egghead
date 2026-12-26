@@ -314,6 +314,12 @@ void describe("a missing grant on a mapped plan", () => {
       assert.match(failures(short).join(), /1 people have paid access/);
     }
     assert.deepEqual(failures(beside(5, undefined, { rulings: { [PLAN]: "writer" } })), []);
+    // Another plan of theirs that ends sooner is no better than a gift.
+    const other = subscription("9601", "7601", "active", 1, at(5), [
+      member("8601", PERSON, { member: true, owner: true }),
+    ]);
+    const twoPlans = run([plan("active", at(330)), other], written(at(-3)));
+    assert.equal(twoPlans.analysis.paidWithoutAccess.length, 1);
     // It can move the end of an open one, so there a day is enough.
     assert.deepEqual(beside(5, written(at(HOUR))).analysis.paidWithoutAccess, []);
   });
@@ -516,10 +522,6 @@ void describe("a mapped plan the export doesn't have", () => {
   });
 
   void test("a bare `pro` role has no end, so access that has one needs a ruling", () => {
-    const line = (days: number | null) =>
-      days === null
-        ? backingGrant("gift", "7901", PERSON, { expiresAt: "2039-01-01" })
-        : giftFor(days);
     // Somebody with a live gift isn't bare `pro`. One their own team gives them is no backing.
     const teamGrant = (expiresAt: string | null) => {
       const before = written(at(-3));
@@ -532,7 +534,7 @@ void describe("a mapped plan the export doesn't have", () => {
     assert.equal(asks(at(300)), 1);
     assert.equal(asks(null), 0);
     assert.equal(
-      run([elsewhere, line(5)], written(at(-3)), kept).plan.writerPlans.barePro.length,
+      run([elsewhere, giftFor(5)], written(at(-3)), kept).plan.writerPlans.barePro.length,
       0,
     );
     // The plan's own open grant is the writer's to extend, unless Stripe gave up.
@@ -635,6 +637,13 @@ void describe("a seat removed in Rails", () => {
       assert.equal(alarm(result).entitlementRevokes, 0);
       assert.deepEqual(failures(result), []);
     }
+    // A colleague who was removed still loses theirs.
+    const both = edit(written(at(10), { seats }), (row) =>
+      row.id === teamRow ? null : ofPlan(row) ? { expiresAt: null } : {},
+    );
+    const result = run([plan("active", at(27), [renamed])], both, { people, pro: [] });
+    assert.equal(isLive(result.after, seatRow()), true);
+    assert.equal(isLive(result.after, seatRow("8502")), false);
   });
 
   void test("the owner's open grant closes only after a ruling, a removed member's as before", () => {
@@ -951,6 +960,7 @@ void describe("rulings, the alarm and the saved plan", () => {
           { mappedPlanRulings: rulings },
         ).gate.failures.join();
       assert.match(stops({}), DELETED);
+      assert.doesNotMatch(stops({}), /owner of a mapped plan/, "said once");
       assert.match(stops({ [PLAN]: "writer" }), DELETED);
       assert.doesNotMatch(stops({ [PLAN]: "rails" }), DELETED);
       assert.match(stops({}, [PERSON]), DELETED);
