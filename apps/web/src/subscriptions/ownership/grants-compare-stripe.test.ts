@@ -143,6 +143,7 @@ describe("comparing one mapped plan", () => {
     for (const grants of [unproved, unproved.toReversed()])
       expect(compareOne(plan("a"), grants)).toMatchObject({
         group: "behind",
+        ownerBehind: "proven",
         earlierGrantIds: ["new"],
       });
   });
@@ -259,8 +260,8 @@ it("counts each group, and plans and grants without a map row", () => {
       grant("6", NOW, "owner", { payerEvidence: "owner" }),
       grant("7", END, "other"),
       grant("7", NOW, "maybe", { payerEvidence: "unknown" }),
-      grant("8", NOW, "over"),
       grant("8", NOW + HOUR, "open"),
+      grant("8", NOW, "over"),
       grant("9", NOW),
       grant("10", null),
       { ...grant("11", END), deleted: true },
@@ -289,7 +290,7 @@ it("counts each group, and plans and grants without a map row", () => {
     ["sub_elsewhere", "otherProduct"],
   ]);
   expect(unmappedSources).toEqual([
-    { sourceId: "8", open: true, grantIds: ["over", "open"] },
+    { sourceId: "8", open: true, grantIds: ["open", "over"] },
     { sourceId: "9", open: false, grantIds: ["grant-9"] },
     { sourceId: "10", open: true, grantIds: ["grant-10"] },
   ]);

@@ -130,7 +130,7 @@ It needs `GRANT_REPLAY_CB_READER_URL` and `STRIPE_SHADOW_READ_KEY` (subscription
 
 | Exit | Meaning                                                                                                                                                                                                                                                 |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Every mapped plan that is active, past due or on trial was compared and none is behind, and no running egghead plan is without a map row.                                                                                                               |
+| 0    | Every mapped plan that is active, past due or on trial was compared and none is behind, and no running plan without a map row is unexplained.                                                                                                           |
 | 2    | Somebody has to look at each plan in `behind` or `plansWithoutMapRow.unexplained`.                                                                                                                                                                      |
 | 1    | Not compared: a setting, a Stripe page or a database read failed, or no mapped plan runs in Stripe (wrong key?). This says nothing about access. After a fill, the map rows are still there. Run the comparison again on its own, with a new file name. |
 
