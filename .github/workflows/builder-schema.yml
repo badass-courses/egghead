@@ -22,3 +22,54 @@ jobs:
       - name: Builder and adapter schema drift plus token lifecycle
         working-directory: apps/builder-egghead
         run: pnpm exec vitest run --config vitest.workshops.config.ts test/schema/live-schema.test.ts test/auth/device-token-lifecycle.test.ts
+
+  # Builder and workshop catalog suites against real MySQL, each on its own
+  # fresh *_test database.
+  builder-mysql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        # The version the db-tests suites run against.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Test databases
+        run: node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE staff_test'); await c.query('CREATE DATABASE invite_test'); await c.query('CREATE DATABASE post_version_test'); await c.query('CREATE DATABASE workshop_test'); await c.query('CREATE DATABASE egghead_workshop_test'); await c.end(); })"
+      - name: Staff sign-in, invite identity and post version race (MySQL)
+        working-directory: apps/builder-egghead
+        env:
+          STAFF_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/staff_test
+          INVITE_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/invite_test
+          POST_VERSION_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/post_version_test
+        run: pnpm exec vitest run --config vitest.workshops.config.ts test/auth/staff-sign-in.mysql.test.ts test/content/invite-identity.mysql.test.ts test/content/post-version-race.mysql.test.ts
+      - name: Workshop store, content store and device actor (MySQL)
+        working-directory: apps/builder-egghead
+        env:
+          WORKSHOP_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/workshop_test
+          EGGHEAD_RUNTIME: local
+        run: pnpm exec vitest run --config vitest.workshops-mysql.config.ts test/workshops-mysql
+      - name: Workshop catalog adapter (MySQL)
+        env:
+          WORKSHOP_CATALOG_MYSQL_URL: mysql://root:root@127.0.0.1:3306/egghead_workshop_test
+        run: pnpm workshop:mysql-test

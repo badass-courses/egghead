@@ -4,13 +4,24 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  databaseSuites,
   directImports,
   globPattern,
+  isDatabaseSuite,
+  launchedTests,
+  localImports,
   mergeReadyPaths,
+  NOT_RUN,
+  packageImports,
   ROOT,
   runCommands,
   simpleCommands,
   uncovered,
+  uncoveredPackages,
+  unrunSuites,
+  withPackageDependencies,
+  workspaceDependencies,
+  workspaceNames,
   workflowFiles,
 } from "./merge-ready-paths";
 
@@ -55,13 +66,165 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     // `tsx <script>`, and the tsconfig TSX_TSCONFIG_PATH or --tsconfig loads.
     "scripts/stripe-subscription-contract.ts",
     "apps/web/tsconfig.json",
+    // A test run that a runner script starts itself.
+    "apps/web/src/feeds/mysql.integration.test.ts",
+    "apps/web/test/content/free-mode-readers.mysql.test.ts",
+    // A file a `node` script is given to load.
+    "apps/builder-egghead/test/fixtures/live-schema.sql",
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
+    "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
+    "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
+    "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/store.test.ts",
+    "apps/builder-egghead/vitest.workshops-mysql.config.ts",
     "apps/builder-egghead/vitest.workshops.config.ts",
+    // `vitest run <file>` from a root package.json script.
+    "packages/workshop-catalog/integration/mysql.test.ts",
   ]);
+});
+
+void test("every database suite is run by db-tests or builder-schema, or says why not", () => {
+  const run = [
+    ...workflowFiles(".github/workflows/db-tests.yml"),
+    ...workflowFiles(".github/workflows/builder-schema.yml"),
+  ];
+  assert.deepEqual(
+    unrunSuites(run),
+    [],
+    "no workflow runs these: add each to db-tests.yml or builder-schema.yml, or to NOT_RUN with the reason",
+  );
+  const suites = databaseSuites();
+  for (const { suite, why } of NOT_RUN) {
+    assert.ok(
+      existsSync(path.join(ROOT, suite)),
+      `${suite} is in NOT_RUN but is gone: take it out`,
+    );
+    assert.ok(suites.includes(suite), `${suite} is in NOT_RUN but isn't a database suite`);
+    assert.ok(!run.includes(suite), `${suite} is in NOT_RUN but a workflow runs it: take it out`);
+    assert.match(why, /^[A-Z][^.]*(?:\.[a-z][^.]*)*\.$/, `${suite}: one sentence, please`);
+  }
+  // A suite is a test or integration file with a mysql or pg part in its path.
+  assert.deepEqual(
+    unrunSuites(
+      [],
+      [
+        "scripts/new.mysql.test.ts",
+        "apps/web/src/x/mysql.integration.ts",
+        "apps/builder-egghead/test/workshops-mysql/new.test.ts",
+        ...NOT_RUN.map(({ suite }) => suite),
+      ],
+    ),
+    [
+      "scripts/new.mysql.test.ts",
+      "apps/web/src/x/mysql.integration.ts",
+      "apps/builder-egghead/test/workshops-mysql/new.test.ts",
+    ],
+  );
+  for (const [file, suite] of [
+    ["scripts/a.mysql.test.ts", true],
+    ["apps/web/src/feeds/mysql.integration.test.ts", true],
+    ["scripts/team-handover-rails.pg.test.ts", true],
+    ["apps/web/test/auth/login-only-canary.mysql.ts", true],
+    ["scripts/feeds-mysql-test.ts", true],
+    ["apps/web/test/auth/mysql-auth-store.ts", false],
+    ["apps/web/vitest.login-canary-mysql.config.ts", false],
+    ["scripts/subscription-store.test.ts", false],
+    ["scripts/mysqlish.test.ts", false],
+  ] as const)
+    assert.equal(isDatabaseSuite(file), suite, file);
+});
+
+for (const { name, file } of workflows) {
+  void test(`merge-ready runs ${name} for a change to any workspace package those files import`, () => {
+    const files = workflowFiles(file);
+    const missing = uncoveredPackages(
+      withPackageDependencies(packageImports([...files, ...localImports(files)])),
+      mergeReadyPaths(name),
+    );
+    assert.deepEqual(
+      missing,
+      [],
+      `merge-ready.yml's ${name} paths don't cover these imported packages: add <folder>/** for each`,
+    );
+  });
+}
+
+void test("a package that an imported package needs counts too, and so on until nothing new comes", () => {
+  // The catalog store names @egghead/workshop-catalog; workshops comes only through its package.json.
+  assert.deepEqual(workspaceDependencies("packages/workshop-catalog"), ["packages/workshops"]);
+  assert.deepEqual(workspaceDependencies("packages/discounts"), ["packages/core"]);
+  assert.deepEqual(withPackageDependencies(["packages/workshop-catalog"]), [
+    "packages/workshop-catalog",
+    "packages/workshops",
+  ]);
+  // Peer dependencies count; versions not from the workspace and dev dependencies don't.
+  assert.deepEqual(
+    workspaceNames({
+      dependencies: { "@egghead/a": "workspace:*", zod: "^4.0.0" },
+      peerDependencies: { "@egghead/b": "workspace:^" },
+      devDependencies: { "@egghead/c": "workspace:*" },
+    }),
+    ["@egghead/a", "@egghead/b"],
+  );
+  // Further steps and loops, on a made-up graph.
+  const graph = new Map([
+    ["packages/a", ["packages/b"]],
+    ["packages/b", ["packages/c", "packages/a"]],
+  ]);
+  assert.deepEqual(
+    withPackageDependencies(["packages/a"], (folder) => graph.get(folder) ?? []),
+    ["packages/a", "packages/b", "packages/c"],
+  );
+});
+
+void test("a package only an imported file outside scripts/ and apps/web/src/ names still counts", () => {
+  // Relative: the suite names no discounts import; the builder's stripe.ts does.
+  const admin = "scripts/team-administrator-change.mysql.test.ts";
+  assert.ok(!packageImports([admin, ...directImports([admin])]).includes("packages/discounts"));
+  assert.ok(localImports([admin]).includes("apps/builder-egghead/src/server/membership/stripe.ts"));
+  assert.ok(packageImports([admin, ...localImports([admin])]).includes("packages/discounts"));
+  // The builder's @/ alias: the suite reaches packages/core only through it.
+  const staff = "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts";
+  assert.ok(!packageImports([staff]).includes("packages/core"));
+  assert.ok(localImports([staff]).includes("apps/builder-egghead/src/server/staff-sign-in.ts"));
+  assert.ok(packageImports([staff, ...localImports([staff])]).includes("packages/core"));
+  // directImports keeps its own filter for the path lists.
+  assert.ok(!directImports([admin]).some((file) => file.startsWith("apps/builder-egghead/")));
+});
+
+void test("a workspace package counts by name, by subpath, and by a relative path into packages/", () => {
+  // By name (@egghead/core) and by a relative path into packages/discounts.
+  assert.deepEqual(packageImports(["scripts/discounted-pro-switchon.mysql.test.ts"]), [
+    "packages/core",
+    "packages/discounts",
+  ]);
+  assert.deepEqual(packageImports(["packages/workshop-catalog/integration/mysql.test.ts"]), [
+    "packages/workshop-catalog",
+    "packages/workshops",
+  ]);
+  // An app is not a package here, and a file with no package imports names none.
+  assert.deepEqual(packageImports(["scripts/mysql-schema-load.ts"]), []);
+  // A package only partly covered still counts as missing.
+  assert.deepEqual(uncoveredPackages(["packages/discounts"], ["packages/discounts/src/**"]), [
+    "packages/discounts",
+  ]);
+  assert.deepEqual(uncoveredPackages(["packages/discounts"], ["packages/discounts/**"]), []);
+});
+
+void test("a runner script's own test run counts; a test file's quoted paths don't", () => {
+  assert.deepEqual(launchedTests("scripts/feeds-mysql-test.ts"), [
+    "apps/web/src/feeds/mysql.integration.test.ts",
+    "apps/web/test/content/free-mode-readers.mysql.test.ts",
+  ]);
+  assert.deepEqual(launchedTests("scripts/merge-ready-paths.test.ts"), []);
+  // A script that starts no test run names no tests.
+  assert.deepEqual(launchedTests("scripts/mysql-schema-load.ts"), []);
 });
 
 void test("a path taken out of the list names the files it covered", () => {
@@ -145,25 +308,98 @@ void test("commands split at && ; and newlines only outside quotes, with env pre
   );
 });
 
-void test("run commands keep their step's working directory, one-line or block", () => {
+void test("run commands keep their step's working directory and their job's and step's env", () => {
   const workflow = [
     "jobs:",
     "  one:",
+    "    runs-on: ubuntu-24.04",
+    "    env:",
+    "      SHARED: job",
+    "      KEPT: job",
     "    steps:",
     "      - run: pnpm install",
     "      - name: In a folder",
     "        working-directory: apps/builder-egghead",
+    "        env:",
+    "          # A comment line.",
+    "          SHARED: step",
+    '          QUOTED: "a b"',
     "        run: |",
     "          first",
     "          second",
     "      - run: last",
     "        working-directory: packages/core",
+    "  two:",
+    "    steps:",
+    "      - run: alone",
   ].join("\n");
   assert.deepEqual(runCommands(workflow), [
-    { command: "pnpm install", cwd: "" },
-    { command: "first\nsecond", cwd: "apps/builder-egghead" },
-    { command: "last", cwd: "packages/core" },
+    { command: "pnpm install", cwd: "", env: { SHARED: "job", KEPT: "job" } },
+    {
+      command: "first\nsecond",
+      cwd: "apps/builder-egghead",
+      env: { SHARED: "step", KEPT: "job", QUOTED: "a b" },
+    },
+    { command: "last", cwd: "packages/core", env: { SHARED: "job", KEPT: "job" } },
+    { command: "alone", cwd: "", env: {} },
   ]);
+});
+
+/** A one-step workflow with TSX_TSCONFIG_PATH set on the job or the step. */
+const withEnv = (where: "job" | "step", command: string) =>
+  [
+    "jobs:",
+    "  one:",
+    ...(where === "job" ? ["    env:", "      TSX_TSCONFIG_PATH: apps/web/tsconfig.json"] : []),
+    "    steps:",
+    "      - name: A step",
+    ...(where === "step"
+      ? ["        env:", "          TSX_TSCONFIG_PATH: apps/web/tsconfig.json"]
+      : []),
+    `        run: ${command}`,
+  ].join("\n");
+
+void test("a step's or job's TSX_TSCONFIG_PATH loads that tsconfig, also for the scripts it calls", () => {
+  for (const where of ["job", "step"] as const) {
+    assert.deepEqual(
+      workflowFiles("given.yml", {
+        workflow: withEnv(where, "node --import tsx --test scripts/merge-ready-paths.test.ts"),
+      }),
+      ["apps/web/tsconfig.json", "scripts/merge-ready-paths.test.ts"],
+      where,
+    );
+    assert.deepEqual(
+      workflowFiles("given.yml", {
+        workflow: withEnv(where, "pnpm suite"),
+        scripts: { suite: "node --import tsx --test scripts/merge-ready-paths.test.ts" },
+      }),
+      ["apps/web/tsconfig.json", "scripts/merge-ready-paths.test.ts"],
+      `${where}, through a script`,
+    );
+  }
+});
+
+void test("|| splits too, a subshell's commands are read, and vitest with nothing to run fails", () => {
+  assert.deepEqual(
+    simpleCommands(
+      "command -v psql >/dev/null || (sudo apt-get update -qq && sudo apt-get install x)",
+    ),
+    [
+      { env: {}, words: ["command", "-v", "psql", ">/dev/null"] },
+      { env: {}, words: ["sudo", "apt-get", "update", "-qq"] },
+      { env: {}, words: ["sudo", "apt-get", "install", "x"] },
+    ],
+  );
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: steps("command -v x || (make everything)") }),
+    /can't read: make everything/,
+  );
+  const inScripts =
+    "jobs:\n  one:\n    steps:\n      - run: pnpm exec vitest run\n        working-directory: scripts\n";
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: inScripts }),
+    /vitest run in scripts: no config and no files/,
+  );
 });
 
 /** A one-step workflow running one command. */

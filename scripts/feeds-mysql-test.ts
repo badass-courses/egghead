@@ -67,9 +67,24 @@ async function main() {
   } finally {
     await connection.end();
   }
+  // One after the other on the same fixture: free mode inserts rows that the
+  // feed parity test would read as extra if they ran side by side.
   run(
     "pnpm",
     ["--filter", "@egghead/web", "exec", "vitest", "run", "src/feeds/mysql.integration.test.ts"],
+    env,
+  );
+  // Free mode's real readers and routes. It removes its rows in afterAll.
+  run(
+    "pnpm",
+    [
+      "--filter",
+      "@egghead/web",
+      "exec",
+      "vitest",
+      "run",
+      "test/content/free-mode-readers.mysql.test.ts",
+    ],
     env,
   );
 }

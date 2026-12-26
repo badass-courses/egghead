@@ -56,6 +56,7 @@ jobs:
           git rev-parse --verify HEAD^2
           # A moved file counts at both its paths. If git fails, the tests run.
           changed() { git diff --quiet --no-renames HEAD^1 HEAD -- "$@" && echo false || echo true; }
+          # ?slug? matches the [slug] folder: in a glob, [slug] is one character.
           {
             echo "db-tests=$(changed \
               "apps/web/src/progress/**" \
@@ -83,6 +84,8 @@ jobs:
               "scripts/rails-returned-payer-proof.rb" \
               "scripts/erasure-cb-*" \
               "packages/core/**" \
+              "packages/discounts/**" \
+              "packages/ui/**" \
               "apps/web/src/subscriptions/**" \
               "apps/web/src/inngest/**" \
               "apps/web/src/coursebuilder/**" \
@@ -91,7 +94,7 @@ jobs:
               "apps/web/src/app/login/**" \
               "apps/web/src/app/profile/**" \
               "apps/web/src/app/team/**" \
-              "apps/web/src/content/lesson-progress-read.ts" \
+              "apps/web/src/content/**" \
               "apps/web/src/local-membership/**" \
               "apps/web/src/profile/**" \
               "apps/web/src/runtime.ts" \
@@ -117,12 +120,23 @@ jobs:
               "scripts/private-scratch.ts" \
               "scripts/member-email-change*" \
               "scripts/team-administrator-change*" \
+              "apps/web/src/feeds/**" \
+              "apps/web/src/app/?slug?/**" \
+              "apps/web/src/app/lessons/**" \
+              "apps/web/test/content/*.mysql.test.ts" \
+              "apps/web/vitest.login-canary-mysql.config.ts" \
+              "scripts/discounted-pro-*" \
+              "scripts/feeds-mysql-test.ts" \
+              "scripts/grant-fill-map*" \
+              "scripts/mysql-schema-load.ts" \
               ".github/workflows/db-tests.yml" \
               "package.json" \
               "pnpm-lock.yaml" \
               ".github/workflows/merge-ready.yml")"
             echo "builder-schema=$(changed \
               "apps/builder-egghead/**" \
+              "packages/workshop-catalog/**" \
+              "packages/workshops/**" \
               "apps/web/src/db/**" \
               "packages/core/**" \
               "package.json" \

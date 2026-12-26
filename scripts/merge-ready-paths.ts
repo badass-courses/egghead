@@ -18,6 +18,10 @@ import { z } from "zod";
 
 const packageScripts = z.object({ scripts: z.record(z.string(), z.string()) });
 const packageName = z.object({ name: z.string() });
+const workspaceManifest = z.object({
+  dependencies: z.record(z.string(), z.string()).optional(),
+  peerDependencies: z.record(z.string(), z.string()).optional(),
+});
 
 /** The repository: this file lives in `scripts/`. */
 export const ROOT = path.resolve(import.meta.dirname, "..");
@@ -31,11 +35,28 @@ const SCRIPT = /\.[cm]?[jt]sx?$/;
 const TEST = /\.test\.[cm]?[jt]sx?$/;
 const indent = (text: string) => text.search(/\S/);
 
-/** One step's command, and the folder it runs in. */
-export type RunCommand = { readonly command: string; readonly cwd: string };
+/** One step's command, the folder it runs in, and the environment its job and step set. */
+export type RunCommand = {
+  readonly command: string;
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+};
 
-/** The step's `working-directory`, or the repository root. */
-function stepDirectory(lines: string[], at: number): string {
+/** The `KEY: value` lines of an `env:` block that starts at `at`. */
+function envBlock(lines: string[], at: number): Record<string, string> {
+  const env: Record<string, string> = {};
+  const column = indent(lines[at] ?? "");
+  for (const next of lines.slice(at + 1)) {
+    if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
+    if (indent(next) <= column) break;
+    const pair = /^\s*([A-Za-z_][A-Za-z0-9_]*):\s*(.*?)\s*$/.exec(next);
+    if (pair) env[pair[1] ?? ""] = (pair[2] ?? "").replace(/^(["'])(.*)\1$/, "$2");
+  }
+  return env;
+}
+
+/** The lines of the step a `run:` line belongs to, and of its job before its steps. */
+function stepContext(lines: string[], at: number): { cwd: string; env: Record<string, string> } {
   const isDash = (text: string, column: number) =>
     indent(text) === column && text.trimStart().startsWith("- ");
   const line = lines[at] ?? "";
@@ -43,13 +64,30 @@ function stepDirectory(lines: string[], at: number): string {
   const dash = line.trimStart().startsWith("- ") ? indent(line) : indent(line) - 2;
   let start = at;
   while (start > 0 && !isDash(lines[start] ?? "", dash)) start -= 1;
-  const step = [lines[start] ?? ""];
-  for (const next of lines.slice(start + 1)) {
-    if (next.trim() !== "" && indent(next) <= dash) break;
-    step.push(next);
-  }
-  const folders = step.map((text) => /^\s*(?:- )?working-directory: *(\S+)/.exec(text)?.[1]);
-  return folders.find((folder) => folder !== undefined) ?? "";
+  let end = start + 1;
+  while (end < lines.length && !(lines[end]?.trim() !== "" && indent(lines[end] ?? "") <= dash))
+    end += 1;
+  // The job: the nearest line above the step at the job key's column (`  name:`).
+  let job = start;
+  while (job > 0 && !/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[job] ?? "")) job -= 1;
+  const jobEnv = lines
+    .slice(job + 1, start)
+    .map((text, offset) => ({ text, index: job + 1 + offset }))
+    .find(({ text }) => /^ {4}env:\s*$/.test(text));
+  const stepEnvAt = lines
+    .slice(start, end)
+    .map((text, offset) => ({ text, index: start + offset }))
+    .find(({ text }) => /^\s*(?:- )?env:\s*$/.test(text));
+  const folders = lines
+    .slice(start, end)
+    .map((text) => /^\s*(?:- )?working-directory: *(\S+)/.exec(text)?.[1]);
+  return {
+    cwd: folders.find((folder) => folder !== undefined) ?? "",
+    env: {
+      ...(jobEnv ? envBlock(lines, jobEnv.index) : {}),
+      ...(stepEnvAt ? envBlock(lines, stepEnvAt.index) : {}),
+    },
+  };
 }
 
 /** Every command in a workflow's `run:` keys, one-line or block. */
@@ -60,9 +98,9 @@ export function runCommands(workflow: string): RunCommand[] {
     const match = /^(\s*)(?:- )?run: ?(.*)$/.exec(line);
     if (!match) return;
     const [, keyIndent = "", rest = ""] = match;
-    const cwd = stepDirectory(lines, at);
+    const { cwd, env } = stepContext(lines, at);
     if (rest !== "|" && rest !== ">") {
-      commands.push({ command: rest, cwd });
+      commands.push({ command: rest, cwd, env });
       return;
     }
     const block: string[] = [];
@@ -70,7 +108,7 @@ export function runCommands(workflow: string): RunCommand[] {
       if (next.trim() !== "" && indent(next) <= keyIndent.length) break;
       block.push(next.trim());
     }
-    commands.push({ command: block.join("\n"), cwd });
+    commands.push({ command: block.join("\n"), cwd, env });
   });
   return commands;
 }
@@ -78,7 +116,7 @@ export function runCommands(workflow: string): RunCommand[] {
 /** One simple command: its `VAR=value` prefixes, then its words. */
 export type SimpleCommand = { readonly env: Record<string, string>; readonly words: string[] };
 
-/** Split at `&&`, `;` and newlines outside quotes, then into words, quotes kept whole. */
+/** Split at `&&`, `||`, `;` and newlines outside quotes, then into words, quotes kept whole. */
 export function simpleCommands(command: string): SimpleCommand[] {
   const parts: string[] = [];
   let quote = "";
@@ -91,29 +129,42 @@ export function simpleCommands(command: string): SimpleCommand[] {
     } else if (char === '"' || char === "'") {
       quote = char;
       current += char;
-    } else if (char === "\n" || char === ";" || (char === "&" && command[at + 1] === "&")) {
+    } else if (
+      char === "\n" ||
+      char === ";" ||
+      ((char === "&" || char === "|") && command[at + 1] === char)
+    ) {
       parts.push(current);
       current = "";
-      if (char === "&") at += 1;
+      if (char !== "\n" && char !== ";") at += 1;
     } else current += char;
   }
   if (quote) throw new Error(`unclosed quote in: ${command}`);
   parts.push(current);
-  return parts
-    .map((part) => [...part.trim().matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word))
-    .filter((words) => words.length > 0)
-    .map((words) => {
-      const env: Record<string, string> = {};
-      let start = 0;
-      while (start < words.length) {
-        const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
-        if (!assignment) break;
-        env[assignment[1] ?? ""] = assignment[2] ?? "";
-        start += 1;
-      }
-      return { env, words: words.slice(start) };
-    })
-    .filter(({ words }) => words.length > 0);
+  return (
+    parts
+      // A subshell's ( ) only groups commands: read what is inside.
+      .map((part) =>
+        part
+          .trim()
+          .replace(/^\(\s*/, "")
+          .replace(/\s*\)$/, ""),
+      )
+      .map((part) => [...part.matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word))
+      .filter((words) => words.length > 0)
+      .map((words) => {
+        const env: Record<string, string> = {};
+        let start = 0;
+        while (start < words.length) {
+          const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
+          if (!assignment) break;
+          env[assignment[1] ?? ""] = assignment[2] ?? "";
+          start += 1;
+        }
+        return { env, words: words.slice(start) };
+      })
+      .filter(({ words }) => words.length > 0)
+  );
 }
 
 /** The vitest config a run loads: the named one, or the folder's default. */
@@ -131,7 +182,10 @@ function vitestFiles(args: string[], cwd: string): string[] {
     .filter((arg, at) => !arg.startsWith("-") && args[at - 1] !== "--config")
     .map((arg) => path.join(cwd, arg));
   const config = vitestConfig(args, cwd);
-  if (!config) return named;
+  if (!config) {
+    if (named.length === 0) throw new Error(`vitest run in ${cwd || "."}: no config and no files`);
+    return named;
+  }
   if (named.length > 0) return [config, ...named];
   const include = /include:\s*\[([^\]]*)\]/.exec(read(config))?.[1];
   if (include === undefined)
@@ -142,16 +196,21 @@ function vitestFiles(args: string[], cwd: string): string[] {
   ];
 }
 
-/** The folder of a workspace package named by `--filter`. */
-function filterDirectory(name: string): string {
+/** The folder of the workspace package with this name, if there is one. */
+function packageDirectory(name: string): string | undefined {
   const folders = ["apps", "packages"].flatMap((parent) =>
     readdirSync(path.join(ROOT, parent)).map((child) => `${parent}/${child}`),
   );
-  const found = folders.find(
+  return folders.find(
     (folder) =>
       isFile(`${folder}/package.json`) &&
       packageName.parse(JSON.parse(read(`${folder}/package.json`))).name === name,
   );
+}
+
+/** The folder of a workspace package named by `--filter`. */
+function filterDirectory(name: string): string {
+  const found = packageDirectory(name);
   if (!found) throw new Error(`--filter ${name}: no workspace package has that name`);
   return found;
 }
@@ -178,13 +237,45 @@ const HARMLESS: ReadonlyArray<{ readonly why: string; readonly is: (words: strin
     { why: "prints a tool's version", is: (words) => words.at(-1) === "--version" },
   ];
 
+/**
+ * Test files a runner script starts itself, such as `pnpm --filter @egghead/web
+ * exec vitest run <file>` from inside the script: each quoted test path, from
+ * the root or from a workspace package the script names in quotes.
+ */
+export function launchedTests(script: string): string[] {
+  if (!isFile(script)) return [];
+  const text = read(script);
+  // Only a script that starts a test run: other files, tests included, quote paths as data.
+  if (!/["'](?:vitest|--test)["']/.test(text)) return [];
+  const folders = [
+    "",
+    ...[...text.matchAll(/["'](@[\w-]+\/[\w-]+)["']/g)].flatMap(([, name = ""]) => {
+      const folder = packageDirectory(name);
+      return folder ? [folder] : [];
+    }),
+  ];
+  const named = [...text.matchAll(/["']([\w./-]+)["']/g)]
+    .map(([, name = ""]) => name)
+    .filter((name) => TEST.test(name));
+  return [
+    ...new Set(
+      named.flatMap((name) =>
+        folders.map((folder) => path.join(folder, name)).filter((file) => isFile(file)),
+      ),
+    ),
+  ].toSorted((a, b) => a.localeCompare(b));
+}
+
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
-  { env, words }: SimpleCommand,
+  command: SimpleCommand,
   cwd: string,
+  inherited: Record<string, string>,
   scripts: Record<string, string>,
   seen: Set<string>,
 ): string[] {
+  const { words } = command;
+  const env = { ...inherited, ...command.env };
   const loaded = env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [];
   if (HARMLESS.some(({ is }) => is(words))) return loaded;
   const [tool = "", ...args] = words;
@@ -204,14 +295,27 @@ function commandFiles(
     // Root package.json scripts run at the root.
     return [
       ...loaded,
-      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", scripts, seen)),
+      // The caller's env was counted at this pnpm call already.
+      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", {}, scripts, seen)),
     ];
   }
   if (tool === "node") {
     const files = args.filter((arg) => !arg.startsWith("-") && SCRIPT.test(arg));
     if (files.length === 0) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...files.map((file) => path.join(cwd, file))];
+    // Arguments that name a repository file, such as a schema a script loads.
+    const data = args.filter(
+      (arg) => !arg.startsWith("-") && !SCRIPT.test(arg) && isFile(path.join(cwd, arg)),
+    );
+    const run = files.map((file) => path.join(cwd, file));
+    return [
+      ...loaded,
+      ...run,
+      ...data.map((file) => path.join(cwd, file)),
+      ...run.flatMap(launchedTests),
+    ];
   }
+  if (tool === "vitest" && args[0] === "run")
+    return [...loaded, ...vitestFiles(args.slice(1), cwd)];
   if (tool === "tsx") {
     const at = args.indexOf("--tsconfig");
     const tsconfig = at === -1 ? [] : [path.join(cwd, args[at + 1] ?? "")];
@@ -219,7 +323,7 @@ function commandFiles(
       (arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tsconfig",
     );
     if (!file) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...tsconfig, path.join(cwd, file)];
+    return [...loaded, ...tsconfig, path.join(cwd, file), ...launchedTests(path.join(cwd, file))];
   }
   throw new Error(
     `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
@@ -251,8 +355,8 @@ export function workflowFiles(
 ): string[] {
   const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
   const seen = new Set<string>();
-  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd }) =>
-    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, scripts, seen)),
+  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd, env }) =>
+    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
   );
   return [...new Set(named.flatMap((entry) => expand(path.normalize(entry))))].toSorted();
 }
@@ -270,22 +374,116 @@ function resolveImport(from: string, specifier: string): string | null {
   return candidates.find(isFile) ?? null;
 }
 
-/** Files under `scripts/` or `apps/web/src/` that one of these files imports by a relative path. */
-export function directImports(files: string[]): string[] {
+/**
+ * The `@/` alias of the app or package a file is in, from its tsconfig.json:
+ * `"@/*": ["./src/*"]` gives "<folder>/src/". Undefined when it has none.
+ */
+function aliasRoot(file: string): string | undefined {
+  const folder = /^(?:apps|packages)\/[^/]+/.exec(file)?.[0];
+  if (!folder || !isFile(`${folder}/tsconfig.json`)) return undefined;
+  const target = /"@\/\*"\s*:\s*\[\s*"\.\/([^"*]*)\*"/.exec(read(`${folder}/tsconfig.json`))?.[1];
+  return target === undefined ? undefined : path.join(folder, target);
+}
+
+/**
+ * Files these files import by a relative path or their folder's `@/` alias,
+ * wherever they are: the first step of the import graph, not counting the
+ * files themselves.
+ */
+export function localImports(files: string[]): string[] {
   const imported = files.flatMap((file) => {
-    if (!SCRIPT.test(file)) return [];
+    if (!SCRIPT.test(file) || !isFile(file)) return [];
     const specifiers = [
-      ...read(file).matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g),
+      ...read(file).matchAll(/(?:from|import)\s*\(?\s*["']((?:\.{1,2}|@)\/[^"']+)["']/g),
     ].map(([, specifier = ""]) => specifier);
+    const alias = aliasRoot(file);
     return specifiers.flatMap((specifier) => {
+      if (specifier.startsWith("@/")) {
+        if (alias === undefined) return [];
+        const found = resolveImport(path.join(alias, "x"), `./${specifier.slice(2)}`);
+        return found ? [found] : [];
+      }
       const found = resolveImport(file, specifier);
       return found ? [found] : [];
     });
   });
-  return [...new Set(imported)]
-    .filter((file) => file.startsWith("scripts/") || file.startsWith("apps/web/src/"))
-    .filter((file) => !files.includes(file))
-    .toSorted();
+  return [...new Set(imported)].filter((file) => !files.includes(file)).toSorted();
+}
+
+/** Files under `scripts/` or `apps/web/src/` that one of these files imports directly. */
+export function directImports(files: string[]): string[] {
+  return localImports(files).filter(
+    (file) => file.startsWith("scripts/") || file.startsWith("apps/web/src/"),
+  );
+}
+
+/**
+ * Workspace packages these files import: by name (`@egghead/<name>`, with or
+ * without a subpath) or by a relative path into `packages/<name>/`. Each is
+ * the package's folder.
+ */
+export function packageImports(files: string[]): string[] {
+  const folders = files.flatMap((file) => {
+    if (!SCRIPT.test(file) || !isFile(file)) return [];
+    const specifiers = [...read(file).matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map(
+      ([, specifier = ""]) => specifier,
+    );
+    return specifiers.flatMap((specifier) => {
+      const named = /^(@[\w-]+\/[\w-]+)/.exec(specifier)?.[1];
+      if (named) {
+        const folder = packageDirectory(named);
+        return folder?.startsWith("packages/") ? [folder] : [];
+      }
+      if (!specifier.startsWith(".")) return [];
+      const target = path.join(path.dirname(file), specifier);
+      const folder = /^packages\/[^/]+/.exec(target)?.[0];
+      return folder ? [folder] : [];
+    });
+  });
+  return [...new Set(folders)].toSorted((a, b) => a.localeCompare(b));
+}
+
+/** The package names a package.json takes from the workspace: `workspace:` dependencies and peer dependencies. */
+export function workspaceNames(manifest: unknown): string[] {
+  const { dependencies, peerDependencies } = workspaceManifest.parse(manifest);
+  return Object.entries({ ...dependencies, ...peerDependencies })
+    .filter(([, version]) => version.startsWith("workspace:"))
+    .map(([name]) => name);
+}
+
+/** The workspace packages one package needs. */
+export function workspaceDependencies(folder: string): string[] {
+  if (!isFile(`${folder}/package.json`)) return [];
+  return workspaceNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
+    const found = packageDirectory(name);
+    return found?.startsWith("packages/") ? [found] : [];
+  });
+}
+
+/**
+ * These packages and every workspace package they need, and those need in
+ * turn, until nothing new comes: a change to any of them can change what the
+ * first ones do.
+ */
+export function withPackageDependencies(
+  folders: string[],
+  dependsOn: (folder: string) => string[] = workspaceDependencies,
+): string[] {
+  const found = new Set(folders);
+  const pending = [...folders];
+  for (let folder = pending.pop(); folder !== undefined; folder = pending.pop()) {
+    for (const next of dependsOn(folder)) {
+      if (found.has(next)) continue;
+      found.add(next);
+      pending.push(next);
+    }
+  }
+  return [...found].toSorted((a, b) => a.localeCompare(b));
+}
+
+/** Workspace packages whose files these paths don't all cover. */
+export function uncoveredPackages(folders: string[], paths: string[]): string[] {
+  return folders.filter((folder) => uncovered(filesUnder(folder), paths).length > 0);
 }
 
 /** The paths merge-ready.yml lists for one workflow. */
@@ -342,4 +540,48 @@ export function globPattern(glob: string): RegExp {
 export function uncovered(files: string[], paths: string[]): string[] {
   const patterns = paths.map(globPattern);
   return files.filter((file) => !patterns.some((pattern) => pattern.test(file)));
+}
+
+/** A database suite: a test or integration file with a `mysql` or `pg` part in its path. */
+const DATABASE_SUITE = /(?:^|[./-])(?:mysql|pg)[./-]/;
+const SUITE_FILE = /(?:[.-]test|\.integration|\.mysql)\.[cm]?[jt]sx?$/;
+
+/** Whether a path names a database suite. */
+export function isDatabaseSuite(file: string): boolean {
+  return DATABASE_SUITE.test(file) && SUITE_FILE.test(file);
+}
+
+/** Every database suite in the repository, outside node_modules. */
+export function databaseSuites(): string[] {
+  return ["apps", "packages", "scripts"].flatMap(filesUnder).filter(isDatabaseSuite).toSorted();
+}
+
+/**
+ * Database suites that no workflow runs on purpose, each with its reason in
+ * one sentence. The test fails when one of these files is gone, or when a
+ * workflow starts running it.
+ */
+export const NOT_RUN: ReadonlyArray<{ readonly suite: string; readonly why: string }> = [
+  {
+    suite: "apps/builder-egghead/test/workshops/egghead-pg-sql.test.ts",
+    why: "It only builds Postgres query text and needs no database; pnpm check runs it with the builder's tests.",
+  },
+  {
+    suite: "scripts/subscription-shadow-mysql-test.ts",
+    why: "It leases a PlanetScale fixture credential from this machine's secret store, and CI has no secrets.",
+  },
+  {
+    suite: "apps/web/src/subscriptions/ownership/grants-mysql.test.ts",
+    why: "It stubs mysql2 and needs no database; pnpm check runs it with the rest of the ownership folder.",
+  },
+  {
+    suite: "apps/web/src/subscriptions/ownership/shadow-mysql.test.ts",
+    why: "It stubs mysql2 and needs no database; pnpm check runs it with the rest of the ownership folder.",
+  },
+];
+
+/** Database suites that no workflow runs and that NOT_RUN doesn't explain. */
+export function unrunSuites(run: string[], suites = databaseSuites()): string[] {
+  const excused = new Set(NOT_RUN.map(({ suite }) => suite));
+  return suites.filter((suite) => !run.includes(suite) && !excused.has(suite));
 }

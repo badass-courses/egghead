@@ -241,6 +241,84 @@ jobs:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
 
+  # Feeds, free mode's readers and routes, and the archive listing, each on a
+  # fresh *_test database of its own.
+  content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        # The version the subscription suites run against.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Creates and stamps its own <name>_feeds_test database, then runs the
+      # feeds integration suite and the free mode readers proof on it.
+      - name: Feeds and free mode readers (MySQL)
+        env:
+          FEEDS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/feeds
+        run: pnpm feeds:mysql-test
+      - name: Archive plans and public listing (MySQL, live schema)
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE listing_test'); await c.end(); })"
+          LISTING_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/listing_test pnpm listing:mysql-test
+
+  # The login-only canary sets the server's time zone to -07:00 for its proof,
+  # so it gets a server of its own: suites sharing one would read NOW() in it.
+  login-canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        # The version the auth suites run against.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Login-only canary on physical MySQL
+        env:
+          LOGIN_CANARY_MYSQL_URL: mysql://root:root@127.0.0.1:3306/login_canary_test
+        run: pnpm auth:canary:mysql
+
   # Subscription and billing suites. `pnpm check` runs these locally; nothing
   # else in CI does, so a change under apps/web/src/subscriptions or inngest
   # would otherwise merge untested.
@@ -301,3 +379,16 @@ jobs:
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE renewal_test'); await c.query('CREATE DATABASE receipt_test'); await c.end(); })"
           RENEWAL_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/renewal_test pnpm renewal:mysql-test
           RECEIPT_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/receipt_test pnpm receipt:mysql-test
+      # Each makes its own fresh *_test database; the map fill names its own.
+      - name: Grant writer (native MySQL)
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE grant_test'); await c.end(); })"
+          GRANT_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/grant_test GRANT_MYSQL_TEST_DATABASE=grant_test pnpm grants:mysql-test
+      - name: Grant map fill (native MySQL)
+        env:
+          GRANT_FILL_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+        run: pnpm grants:fill-map:mysql-test
+      - name: Discounted Pro switch-on (native MySQL)
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE discount_test'); await c.end(); })"
+          SUBSCRIPTION_MYSQL_URL=mysql://root:root@127.0.0.1:3306/discount_test pnpm discounts:mysql-test
