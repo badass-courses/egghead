@@ -48,6 +48,8 @@ export type GrantReceipt = {
   ownershipSkips: number;
   tenantMetadataConflicts: number;
   unresolvedDeletedCustomers: number;
+  /** The invoice was paid after the plan had ended. Changes no access. */
+  paidAfterEnd?: true;
 };
 export interface GrantTransaction {
   /** Lock financial identity mappings before grants; an erased buyer must park even with no grants. */

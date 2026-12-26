@@ -17,6 +17,7 @@ import { GrantIdentityDrift } from "./store";
 import { identityDriftFault, configurationParkedFault } from "./parked-fault";
 import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
 import { reportGrantWriterAlarm } from "./readiness";
+import { logFingerprint, reportSubscriptionAlert } from "../alerts";
 import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import type { ConfirmationReader } from "./confirmation";
@@ -193,6 +194,7 @@ export async function dispatchGrantEvent(
           ownershipSkips: 0,
           tenantMetadataConflicts: 0,
           unresolvedDeletedCustomers: 0,
+          ...(first.paidAfterEnd() ? { paidAfterEnd: true } : {}),
         };
       };
       const affected = accessSubjects(first, event.data);
@@ -398,6 +400,7 @@ export async function dispatchGrantEvent(
         ownershipSkips: fresh.record.reason === "not-rails-owner" ? 1 : 0,
         tenantMetadataConflicts: fresh.record.tenantMetadataConflicts,
         unresolvedDeletedCustomers: fresh.record.unresolvedDeletedCustomers,
+        ...(fresh.paidAfterEnd() ? { paidAfterEnd: true } : {}),
       };
     },
     async (read) => {
@@ -470,6 +473,12 @@ export async function dispatchGrantEvent(
     },
     resolution,
   );
+  // Once per event: a repeat is a duplicate, and a parked event that is resolved later
+  // already raised it the first time.
+  if (result.status === "complete" && result.receipt.paidAfterEnd && !resolution)
+    reportSubscriptionAlert("payment-after-end", {
+      invoice: logFingerprint(event.data.data.object.id),
+    });
   const parked = result.status === "complete" ? result.receipt.parked : result.parked;
   if (parked) {
     console.error(JSON.stringify({ ...parked, stripeEventId: event.data.id }));
