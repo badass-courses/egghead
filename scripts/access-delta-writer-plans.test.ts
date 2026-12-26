@@ -535,6 +535,17 @@ void describe("a seat removed in Rails", () => {
     assert.equal(endOf(result.after, seatRow()), at(366));
     assert.equal(alarm(result).entitlementRevokes, 0);
     assert.equal(hasPro(result.after, NOW + 300 * DAY), true);
+    // Stripe gave up: nobody gets a new grant, so the open one keeps its own end.
+    const gaveUp = run([plan("past_due", at(27), [renamed])], written(at(5)), {
+      ...quiet,
+      exhausted: [PLAN],
+    });
+    assert.equal(endOf(gaveUp.after, seatRow()), at(5));
+    assert.equal(endOf(gaveUp.after, seatRow("8509")), undefined);
+    // Paid in Rails: the grant moves to the new id, with the writer's date.
+    const paid = run([plan("active", at(27), [renamed])], before, quiet);
+    assert.equal(endOf(paid.after, seatRow()), undefined);
+    assert.equal(endOf(paid.after, seatRow("8509")), at(366));
   });
 
   void test("is closed although the plan is mapped, and shows in the removals", () => {
@@ -637,6 +648,8 @@ void describe("a plan Stripe gave up on", () => {
     assert.equal(unknown(EMPTY, { [PLAN]: "writer" }), "");
     const closed = edit(written(at(-3)), (row) => (ofPlan(row) ? { deletedAt: at(-1) } : {}));
     assert.equal(unknown(closed), "", "a closed grant is known");
+    const exported = run([plan("past_due", at(27))], EMPTY, { ...quiet, exhausted: [PLAN] });
+    assert.deepEqual(failures(exported), [], "so is a plan the export has");
   });
 });
 
@@ -694,6 +707,21 @@ void describe("who covers an old legacy grant on a mapped plan", () => {
     assert.equal(isLive(result.after, seatRow()), false);
     assert.equal(isLive(result.after, legacyRow), true);
     assert.deepEqual(result.plan.coveredLegacy, []);
+    // Nor one whose seat has a new id, when nobody gets a new grant.
+    const renamed = plan("active", at(30), [["8509", PERSON], second]);
+    const moved = importOver(renamed, unmapped, { exhausted: [PLAN] });
+    assert.equal(isLive(moved.after, seatRow()), false);
+    assert.equal(isLive(moved.after, legacyRow), true);
+    // Mapped, the row stays, and covers.
+    const stays = importOver(renamed, team([]), { exhausted: [PLAN] });
+    assert.equal(isLive(stays.after, seatRow()), true);
+    assert.equal(isLive(stays.after, legacyRow), false);
+  });
+
+  void test("nor the plan's date once Stripe gave up, because nobody gets it", () => {
+    const result = importOver(paid, team([teamRow, seatRow()]), { exhausted: [PLAN] });
+    assert.equal(endOf(result.after, seatRow()), undefined);
+    assert.equal(isLive(result.after, legacyRow), true);
   });
 
   void test("the earlier end after a ruling for Rails", () => {

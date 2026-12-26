@@ -2445,8 +2445,8 @@ export function computeDeltaPlan(
         row.sourceId === planId &&
         row.userId !== null &&
         row.metadata["railsUserId"] === railsUserId &&
-        // While Rails shows the plan as paid, only the row of the seat it names stays.
-        (paid ? seatIds.has(row.id) : plans.writerWins(planId)),
+        // Under another id it stays only while Rails has no newer grant to replace it.
+        ((paid && seatIds.has(row.id)) || (plans.writerWins(planId) && (!paid || exhausted))),
     );
     // This import gives them a missing grant with the date of the plan's open one.
     if (own === undefined) return paid && !exhausted ? plans.planEnd(planId) : null;
@@ -2483,9 +2483,14 @@ export function computeDeltaPlan(
     staleByGrantedUser,
     nowMs,
   );
-  const unpaidSeats = new Set(
+  // Rails gives these people no new grant, so a row under an older seat id has to stay.
+  const seatsWithoutGrant = new Set(
     [...exportedPlans.values()]
-      .filter((sub) => !subscriptionPaidThrough(sub, nowMs))
+      .filter(
+        (sub) =>
+          plans.exhausted.has(sub.railsAccountSubscriptionId) ||
+          !subscriptionPaidThrough(sub, nowMs),
+      )
       .flatMap((sub) =>
         sub.members
           .filter((member) => member.hasMemberRole)
@@ -2495,8 +2500,9 @@ export function computeDeltaPlan(
   const dates = writerDates({
     entitlements: railsProjection.entitlements,
     notPaidIds: railsProjection.notPaidIds,
-    seatedUnpaid: (row) =>
-      row.userId !== null && unpaidSeats.has(seatName(row.sourceId, row.metadata["railsUserId"])),
+    seatedWithoutGrant: (row) =>
+      row.userId !== null &&
+      seatsWithoutGrant.has(seatName(row.sourceId, row.metadata["railsUserId"])),
     subscriptions: exportedPlans,
     railsEnd: (planId) => railsTimestampToIso(subscriptionsById.get(planId)?.currentPeriodEnd),
     rows: snapshot.entitlements,
