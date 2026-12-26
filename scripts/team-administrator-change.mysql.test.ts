@@ -1895,6 +1895,25 @@ void test("an undo gives a person the address they have today, and a team its ow
   await undo.apply();
   assert.deepEqual(inStripe(fake, team), { ...stripeNames(team, team.old), email: today });
 
+  // A new address of the person who hands it back is no obstacle. One the old
+  // administrator gets after the undo's dry run stops it before the first write.
+  const moved = await teamOf(fake, "signed");
+  const second = await change(fake, moved);
+  await second.apply();
+  const leave = async (who: Person, email: string) =>
+    db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [email, who.userId]);
+  await leave(moved.next, `today-${moved.next.email}`);
+  const early = await change(fake, moved, { undo: second.receipt });
+  assert.deepEqual(early.dry.refusals, []);
+  const latest = `latest-${moved.old.email}`;
+  await leave(moved.old, latest);
+  await refuses(early.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(await administrators(moved), everywhere(moved, moved.next));
+  assert.deepEqual(inStripe(fake, moved), stripeNames(moved, moved.next));
+  const again = await change(fake, moved, { undo: second.receipt });
+  assert.equal((await again.apply()).state, "undone");
+  assert.deepEqual(inStripe(fake, moved), { ...stripeNames(moved, moved.old), email: latest });
+
   const shared = await teamOf(fake, "signed");
   const customer = fake.customers.get(shared.customerId);
   assert.ok(customer);

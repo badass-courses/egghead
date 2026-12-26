@@ -92,11 +92,11 @@ and check the plan and the card in Stripe two hours after it.
 
 4. **Open `plan.json` and compare it with what Support verified,** character by
    character. Nothing else catches the wrong team or person.
-   - `from.email` and `to.email` are the addresses the two accounts have today: the
-     old administrator's and the new one's.
+   - `from` runs the team now and `to` will run it. In an undo, `to` is the old
+     administrator. Both `email` lines are the addresses their accounts have today.
    - `subscriptionId` is our id of the plan, and `organizationId` is the team's.
-   - `seats` says how many the team pays for and how many are taken. If they don't fit
-     the team Support described, stop.
+   - `seats` says how many the team pays for, by our own records and not Stripe's, and
+     how many are taken. If they don't fit the team Support described, stop.
    - `customer.email` is the address in Stripe, before and after. If both are the
      same, the team has a billing address of its own, or the old administrator's
      address in Stripe is out of date. Ask Support which, before you go on.
@@ -114,8 +114,9 @@ and check the plan and the card in Stripe two hours after it.
      --expect-plan "$PLAN_SHA" --receipt "$PRIVATE/receipt.json"
    ```
 
-   If somebody joined or left the team since the dry run, or one of the two has a new
-   address, it refuses with `PLAN_MISMATCH`. Do a new dry run and read it again.
+   If the number of seats paid for or taken changed since the dry run, or one of the two
+   has a new address, it refuses with `PLAN_MISMATCH`. Do a new dry run in a new
+   folder, and read it again.
 
    `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
    If it isn't, see [below](#if-foundsince-isnt-empty).
