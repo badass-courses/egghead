@@ -295,6 +295,9 @@ void test(name("a verified matching GitHub email links to the existing user"), a
   assert.equal(await sessionUserId(config, jar), existing);
   assert.equal(await githubOwner(verifiedOwner.id), existing);
   assert.equal(await store.userCount(), 1);
+  // The erasure pass takes a GitHub link without a token as one no sign-in wrote
+  // (scripts/erasure-cb-github-link.ts). Stop storing it, and that rule is wrong.
+  assert.equal(await store.accountToken("github", String(verifiedOwner.id)), "gho_test_token");
 
   const later = new CookieJar();
   await signInWithGithub(config, later, verifiedOwner);
@@ -446,6 +449,7 @@ void test(name("a new GitHub user gets a new account"), async () => {
   assert.notEqual(userId, existing);
   assert.equal(await store.userEmail(userId), "brand-new@example.test");
   assert.equal(await githubOwner(7_007), userId);
+  assert.equal(await store.accountToken("github", "7007"), "gho_test_token");
 });
 
 void test(name("magic link sign-in still works for an existing user"), async () => {

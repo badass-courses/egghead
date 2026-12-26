@@ -113,6 +113,7 @@ function setup(changes: Record<string, unknown> = {}) {
           auto_advance: state.autoAdvance,
           created: state.invoiceCreated,
           next_payment_attempt: state.nextPaymentAttempt,
+          payment_intent: "pi_synthetic",
           status:
             state.invoiceStatus ||
             (state.voidInvoice ? "void" : state.invoicePaid ? "paid" : "open"),
@@ -144,6 +145,8 @@ function setup(changes: Record<string, unknown> = {}) {
     catalogue,
     log,
     readTeamPeriod: async () => ({ kind: "proved", previousPeriodStart: now - 1000 }),
+    // Nobody was asked to confirm: see grants-confirmation.test.ts for the other case.
+    readConfirmation: async () => ({ kind: "used_up" }),
   };
   return { deps, state, store, retrieve, log };
 }
@@ -610,6 +613,7 @@ describe("imported grant mirror event table", () => {
         erasureSupportKey: "synthetic_configured_replay_key",
         events: [event("invoice.payment_failed")],
         stripe: fixture.deps.stripe,
+        readConfirmation: async () => ({ kind: "used_up" }),
         mapping: new Map([["sub_synthetic", ["7"]]]),
         grants: [{ ...grant(), expiresAt: exhausted ? year : before }],
         rails: [

@@ -359,7 +359,13 @@ const draft = (
   createdAt: string,
 ) =>
   draftPlan(
-    { createdAt, requestSha256: requestSha256(request), target: deps.target, live: deps.live },
+    {
+      createdAt,
+      requestSha256: requestSha256(request),
+      target: deps.target,
+      live: deps.live,
+      subscriptionId: request.subscriptionId,
+    },
     move,
     team ?? refuse("TEAM_NOT_FOUND"),
     stripe,
@@ -489,8 +495,8 @@ async function applyChange(
   const move = moveOf(request, receipt !== null);
   if (
     plan.undo !== move.undo ||
-    plan.fromUserId !== move.from ||
-    plan.toUserId !== move.to ||
+    plan.from.userId !== move.from ||
+    plan.to.userId !== move.to ||
     plan.target !== deps.target ||
     plan.live !== deps.live ||
     plan.requestSha256 !== requestSha256(request)
@@ -529,7 +535,7 @@ async function applyChange(
 const moves = ({ before, after }: { before: string | null; after: string | null }) =>
   before !== after;
 
-/** Yes or no only: the plan file has the ids and both addresses. */
+/** Yes or no only: the plan file has the ids and the addresses. */
 function report(
   plan: AdministratorPlan | null,
   refusals: readonly AdministratorRefusal[],
@@ -616,7 +622,7 @@ export async function runTeamAdministratorChange(
         return;
       }
       const content = `${canonicalBridge({
-        format: "egghead-team-administrator-change-receipt/v1",
+        format: "egghead-team-administrator-change-receipt/v2",
         planSha256: bridgeHash(planText(plan)),
         request,
         plan,

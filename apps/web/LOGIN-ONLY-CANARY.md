@@ -101,7 +101,7 @@ If any step fails, nothing changes and the page says so. If only the database's 
 
 The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected".
 
-**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error.
+**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error. The old user import (`migrate-users.ts` in migrate-egghead) does exactly that, and could erase `githubSignedInAt` the same way. It is retired and refuses the live database. It must not run again once GitHub sign-in has been on.
 
 **Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
 
@@ -109,9 +109,9 @@ The note is only read on the server. The profile page receives "connected", "not
 2. Clear the note with `pnpm github:links --clear-note`, as in [the runbook](../../docs/runbooks/github-links.md#let-one-member-use-github-again). A second person approves it. It removes the key: any value left there, even `null`, still counts as disconnected.
 3. Tell the member that their egghead address must be verified on GitHub. Disconnecting deleted their link and this mode never stores one, so the address is how GitHub finds them. A username in an email does not prove whose GitHub account it is, so it is not enough to restore a link.
 
-**What the auth login must be able to do.** Beyond the email flow: read and delete rows in `egghead_Account`, and update `egghead_User.fields`. It already deletes rows in `egghead_Session`. With a login that cannot do one of these, Disconnect fails, changes nothing and says so; the physical MySQL suite proves that for the link table.
+**What the auth login must be able to do.** Beyond the email flow: read and delete rows in `egghead_Account`, and update `egghead_User.fields`. It already deletes rows in `egghead_Session`. GitHub sign-in updates `fields` too, for the time it stores; without that right nobody can sign in with GitHub. With a login that cannot do one of these, Disconnect fails, changes nothing and says so; the physical MySQL suite proves that for the link table.
 
-**The rule for every sign-in mode.** Code that offers GitHub sign-in to members must refuse a member with the note, by link and by address, and read the note again before it stores a session. Check that before leaving this mode or going back to older code. If the code does not do it, GitHub sign-in must be off first.
+**The rule for every sign-in mode.** Code that offers GitHub sign-in to members must refuse a member with the note, by link and by address, and read the note again before it stores a session. It must also store the time of each GitHub sign-in as `githubSignedInAt` in the member's `egghead_User.fields`, in the same transaction as the session: the erasure pass depends on it (`docs/runbooks/erasure-cb-pass.md`, "GitHub links no sign-in made"). Beta and standard sign-in don't store it. Check both before leaving this mode or going back to older code. If the code does not do them, GitHub sign-in must be off first.
 
 ### Display name
 
