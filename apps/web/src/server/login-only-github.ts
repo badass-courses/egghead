@@ -25,6 +25,9 @@ async function readMember(connection: AuthSqlConnection, sql: string, userId: st
  * The time goes on the member as well. The session is all a GitHub sign-in
  * leaves otherwise, and signing out deletes it. The erasure pass reads the time
  * to see that a deleted person came back (scripts/erasure-cb-github-link.ts).
+ * If `fields` held something other than an object, MySQL would store no time and
+ * raise no error. Then `legacyRailsUserId`, which MySQL reads from `fields`, is
+ * empty too, and the pass holds a link of someone without one.
  */
 export async function storeGithubSession(session: AdapterSession, callback: AbortSignal) {
   requireConstrainedAuth();

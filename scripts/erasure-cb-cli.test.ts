@@ -42,6 +42,7 @@ import {
   walk,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
+import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
 import { signupCheckoutIdentifier } from "../apps/web/src/signup/native-signup-identifiers";
 import { applyFixtureReadIndexes } from "./fixtures/erasure-cb/read-indexes";
 import { fixture as clocklessFixture } from "./erasure-cb-preaxiom.fixtures";
@@ -2375,6 +2376,48 @@ void test("CLI deletes a person whose GitHub link holds nothing from a sign-in, 
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
+void test("CLI holds a person who signed in through such a link after the deletion, not before it", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
+    );
+    await refreshEvidence(f);
+    const erasedAt = Date.parse(f.evidence.facts[0]?.evidence.erasureAt ?? "");
+    // The site's own statement writes the time, and the command reads it back.
+    const signIn = async (minutes: number) =>
+      f.db.execute(AUTH_QUERY_FINGERPRINTS.noteGithubSignIn, [
+        new Date(erasedAt + minutes * 60_000).toISOString(),
+        "target",
+      ]);
+    await signIn(1);
+    const later = path.join(f.dir, "signed-in-later.json");
+    assert.equal(
+      await runCli([...f.args, "--out", later], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const held = await receiptData(later);
+    assert.equal(held.expectedDeleteCount, 0);
+    assert.equal(held.groups["returned"], 1);
+
+    await signIn(-1);
+    await f.dry();
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.groups["returned"], 0);
+
+    // Back between the dry run and the apply: the apply reads it again.
+    const apply = await f.applyArgs();
+    await signIn(1);
+    await assert.rejects(runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }));
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
   }));
 void test("shared tombstone holds both CB users and keeps candidate-specific Stripe evidence", async () =>
   fixture(async (f) => {
