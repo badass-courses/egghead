@@ -1,0 +1,54 @@
+# The production build of apps/web, before a merge instead of after it.
+#
+# Vercel doesn't build egghead-web for a pull request. It cancels that build and
+# still reports success, so its check says nothing about the change.
+#
+# No secrets. The build reads the lists of courses, lessons and articles from the
+# database, so it gets a throwaway one with our tables and nothing in them. Pages
+# with real content aren't built here. scripts/check-vercel-routes.ts has nothing
+# to measure either: only Vercel's own build writes the file it reads.
+name: web-build
+
+on:
+  # merge-ready.yml calls this on a pull request that changes one of its paths.
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: web_build_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      NEXT_TELEMETRY_DISABLED: "1"
+      EGGHEAD_RUNTIME: local
+      DATABASE_URL: mysql://root:root@127.0.0.1:3306/web_build_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Our tables, empty
+        run: mysql -h 127.0.0.1 -uroot -proot web_build_test < apps/builder-egghead/test/fixtures/live-schema.sql
+      - run: pnpm --filter @egghead/web build
