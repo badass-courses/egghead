@@ -93,6 +93,20 @@ it("is offered during a sale only when it costs less", () => {
   });
 });
 
+it("shows a sale that costs less to someone who picked the regional price", () => {
+  catalog(ppp, sale(14_900));
+  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+    discount: { selection: "sale", total: 100 },
+    regional: null,
+  });
+  // At the same price they keep what they picked.
+  catalog(ppp, sale(150 * percentOff));
+  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+    discount: { selection: "ppp" },
+    regional: null,
+  });
+});
+
 function render(
   props: { picked?: boolean; signedIn?: boolean; closed?: boolean; option?: object } = {},
 ) {

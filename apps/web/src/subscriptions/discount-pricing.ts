@@ -44,7 +44,8 @@ export function displayDiscount(
  * a coupon, because the two don't add up.
  *
  * Someone who picked it for one plan (`ppp=1`) can still look at the others: a plan
- * without one has its usual price, as long as some plan has one in this country.
+ * without one has its usual price, as long as some plan has one in this country. So
+ * does a plan with a sale that costs less.
  */
 export function pricesFor(
   query: Record<string, string | string[] | undefined>,
@@ -56,11 +57,12 @@ export function pricesFor(
   const shown = displayDiscount({}, interval, country);
   const regional = shown === "unavailable" ? null : regionalPrice(interval, country);
   if (!regional || shown === "unavailable" || (shown && shown.total <= regional.total)) {
-    const elsewhere =
+    const usual =
       query["ppp"] === "1" &&
-      asked === "unavailable" &&
-      INTERVALS.some((plan) => regionalPrice(plan, country));
-    return { discount: elsewhere ? shown : asked, regional: null };
+      (asked === "unavailable"
+        ? INTERVALS.some((plan) => regionalPrice(plan, country))
+        : asked && shown && shown !== "unavailable" && shown.total < asked.total);
+    return { discount: usual ? shown : asked, regional: null };
   }
   return { discount: shown, regional };
 }
