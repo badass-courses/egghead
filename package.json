@@ -6,6 +6,8 @@
     "dev": "turbo dev --filter=@egghead/web",
     "member:email-change": "tsx --tsconfig apps/web/tsconfig.json scripts/member-email-change.ts",
     "member:email-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/member-email-change.mysql.test.ts",
+    "team:administrator-change": "tsx --tsconfig apps/web/tsconfig.json scripts/team-administrator-change.ts",
+    "team:administrator-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/team-administrator-change.mysql.test.ts",
     "github:links": "tsx --tsconfig apps/web/tsconfig.json scripts/github-links.ts",
     "github:links:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links.mysql.test.ts",
     "github:links:pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links-export.pg.test.ts",
@@ -39,7 +41,7 @@
     "erasure:cb:authority": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-authority.ts",
     "erasure:cb:prepare-rails-task": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-prepare-rails-task.ts",
     "erasure:cb:decrypt-rails": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-decrypt-rails.ts",
-    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts scripts/erasure-cb-cli.test.ts scripts/erasure-cb-legacy-index.test.ts scripts/erasure-cb-preaxiom.mysql.test.ts scripts/erasure-cb-native.mysql.test.ts scripts/erasure-cb-writers.mysql.test.ts scripts/erasure-cb-writers-on.mysql.test.ts",
+    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts scripts/erasure-cb-cli.test.ts scripts/erasure-cb-legacy-index.test.ts scripts/erasure-cb-preaxiom.mysql.test.ts scripts/erasure-cb-native.mysql.test.ts scripts/erasure-cb-writers.mysql.test.ts scripts/erasure-cb-writers-on.mysql.test.ts scripts/erasure-cb-organization.mysql.test.ts",
     "email:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/email-delivery-contract.ts && pnpm --filter @egghead/web exec vitest run src/coursebuilder/generic-mail-erasure.test.ts",
     "auth:canary:mysql": "pnpm --filter @egghead/web exec vitest run --config vitest.login-canary-mysql.config.ts",
     "auth:wiring:contract": "pnpm --filter @egghead/web exec vitest run --config vitest.auth.config.ts",
@@ -135,5 +137,5 @@
     "vitest": "5.1.2",
     "zod": "^4.4.3"
   },
-  "packageManager": "pnpm@11.3.0"
+  "packageManager": "pnpm@11.29.1"
 }

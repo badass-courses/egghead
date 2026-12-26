@@ -205,7 +205,7 @@ The commands below do not acquire credentials or run automatically.
 ### 1. Plan: no database writes
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command plan \
   --export "$RUN_DIR/rails-access-export.jsonl" \
   --pending "$RUN_DIR/pending-plan.json" \
@@ -230,7 +230,7 @@ approval from mutable file contents at apply time.
 With the separately approved writer injected as `ACCESS_BRIDGE_DATABASE_URL`:
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command apply --apply \
   --hash "$PLAN_SHA256" --plan "$RUN_DIR/access-plan.json" \
   --export "$RUN_DIR/rails-access-export.jsonl" \
@@ -281,7 +281,7 @@ Neither private file goes into Brain or logs.
 Refresh the pending/open captures first. Inject the CB reader again:
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   scripts/access-bridge.ts --command readback \
   --hash "$PLAN_SHA256" --plan "$RUN_DIR/access-plan.json" \
   --export "$RUN_DIR/rails-access-export.jsonl" \
@@ -402,15 +402,15 @@ identity, team-roster checks, write preconditions and shared-reach alarms.
 ## Offline and physical proof
 
 ```sh
-mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   --test scripts/access-bridge.test.ts
 
 # Only a newly named loopback MySQL 8 *_test schema. The suite refuses reuse.
 ACCESS_BRIDGE_MYSQL_URL='<disposable local test URL>' \
-  mise exec pnpm@11.3.0 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
+  mise exec pnpm@11.29.1 -- pnpm exec tsx --tsconfig apps/web/tsconfig.json \
   --test scripts/access-bridge.mysql.test.ts
 
-mise exec pnpm@11.3.0 -- pnpm check
+mise exec pnpm@11.29.1 -- pnpm check
 ```
 
 The physical suite executes the real CLI with a non-empty plan and captures

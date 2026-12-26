@@ -11,7 +11,7 @@ The prior v2 prototype is preserved in the upstream checkout's stash, not applie
 
 ## Commands
 
-Use Node 24 with Corepack. Egghead selects pnpm 11.3.0; the upstream checkout selects its own pinned pnpm 11.1.2.
+Use Node 24 with Corepack. Egghead selects pnpm 11.29.1; the upstream checkout selects its own pinned pnpm 11.1.2.
 
 ```sh
 pnpm coursebuilder:local build

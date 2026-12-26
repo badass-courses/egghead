@@ -18,7 +18,7 @@ module ErasureCbSupport
   # Never copy exception messages, arbitrary class names or subject values.
   class TaskProgress
     STAGES = %w[input boot read encode transport].freeze
-    FAMILIES = %w[setup authority transaction users optouts contacts bound_users subscriptions accounts account_subscriptions purchases gifts bindings facts].freeze
+    FAMILIES = %w[setup authority transaction users optouts contacts bound_users subscriptions accounts account_subscriptions purchases gifts bindings activity facts].freeze
     EXCEPTIONS = %w[StandardError RuntimeError ArgumentError TypeError KeyError NoMethodError NameError RangeError IOError EOFError SystemExit Timeout::Error JSON::ParserError JSON::GeneratorError Encoding::CompatibilityError Encoding::InvalidByteSequenceError Encoding::UndefinedConversionError ActiveRecord::StatementInvalid ActiveRecord::RecordNotFound ActiveRecord::QueryCanceled ActiveRecord::ConnectionTimeoutError ActiveRecord::ConnectionNotEstablished PG::Error PG::QueryCanceled PG::ConnectionBad PG::InvalidTextRepresentation PG::CharacterNotInRepertoire Errno::EPIPE].freeze
 
     def initialize
@@ -178,7 +178,7 @@ module ErasureCbSupport
     raise 'date_authority_version' unless authority.fetch('version').is_a?(Integer) && authority.fetch('version') == 2
     receipt = authority.fetch('receipt')
     exact_keys(receipt, %w[version policy dataset apiHost apl countApl startTime endTime querySha256 candidateSha256 rowCount no_email matchedEvents authorityRecords withoutAddress held], 'date_authority_receipt_keys')
-    raise 'date_authority_policy' unless receipt.fetch('version').is_a?(Integer) && receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v4'
+    raise 'date_authority_policy' unless receipt.fetch('version').is_a?(Integer) && receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v5'
     start_time = '2026-02-04T00:00:00.000Z'
     end_time = receipt.fetch('endTime')
     raise 'date_authority_range' unless receipt.fetch('startTime') == start_time && authority_time(end_time).utc.iso8601(3) == end_time && end_time > start_time && authority_time(end_time) <= validation_now
@@ -213,7 +213,8 @@ module ErasureCbSupport
     end
     raise 'date_authority_accounts' unless accounts.length == receipt.fetch('withoutAddress') && accounts == accounts.uniq.sort && accounts.all? { |value| value.match?(/\A[a-f0-9]{64}\z/) }
     events.each do |row|
-      exact_keys(row, %w[hmac erasedAt completedAt firstStartedAt lastCompletedAt source], 'date_authority_record_keys')
+      exact_keys(row, %w[hmac account erasedAt completedAt firstStartedAt lastCompletedAt source], 'date_authority_record_keys')
+      raise 'date_authority_record_account' unless row.fetch('account').is_a?(String) && row.fetch('account').match?(/\A[a-f0-9]{64}\z/)
       raise 'date_authority_source' unless row.fetch('source') == 'axiom-completed-deletion-start' && targets.include?(row.fetch('hmac'))
       erased = row.fetch('erasedAt')
       completed = row.fetch('completedAt')

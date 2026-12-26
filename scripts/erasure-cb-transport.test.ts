@@ -93,6 +93,7 @@ const readFamilySchema = z.enum([
   "purchases",
   "gifts",
   "bindings",
+  "activity",
   "facts",
   "other",
 ]);
@@ -246,6 +247,10 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
         records: [{ ...record, unexpected: true }, ...authority.records.slice(1)],
       },
     },
+    ...[undefined, null, "42", "A".repeat(64)].map((value) => ({
+      name: `an address whose account is ${JSON.stringify(value)}`,
+      value: { ...authority, records: [{ ...record, account: value }, ...rest] },
+    })),
     {
       name: "unknown held counter key",
       value: {

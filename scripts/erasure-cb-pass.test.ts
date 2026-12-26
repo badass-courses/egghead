@@ -113,6 +113,7 @@ before(async () => {
     stripe.set(id, { live: id === "paid" ? 1 : 0, latest: 0 });
     fixtureRails.set(hmac, {
       erasureAt: id === "unknown" ? null : "2026-12-01T00:00:00.000Z",
+      activityAfterDeletion: 0,
       userCreatedAt: "2024-01-01T00:00:00.000Z",
       lastSignInAt: null,
       customerIds: [],
