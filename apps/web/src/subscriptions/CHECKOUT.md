@@ -920,9 +920,10 @@ Both carry only the error's fixed fields.
 Signed-in buyers who still wait, with no automatic way out (none is new: before
 this change they waited too):
 
-- **A team create pinned with no session** (`pay_opening`): after 23 hours, once
-  Stripe confirms no session for that checkout key, Lockjaw records
-  `no_session_created` through the audited manual resolution (below).
+- **A team create pinned with no session** (`pay_opening`): after 23 hours,
+  `native-signup.team-create.stuck` counts it daily. Once Stripe confirms no
+  session for that checkout key, Lockjaw records `no_session_created` through
+  the audited manual resolution (below).
 - **No saved customer** for a `pay_open` attempt,
 - **an email changed since the team attempt** (the identity lookup finds no
   row for the new address), and
@@ -1023,8 +1024,9 @@ For Support:
   closed by then, so a new start from pricing stores the discount and works.
   Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
-  `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
-  Lockjaw resolves it as above.
+  `checkout-pending` on every click. After 23 hours
+  `native-signup.team-create.stuck` counts it daily, and Lockjaw resolves it
+  as above.
 - **`alert=guest-team-expired-paid`** with `reference` is a bug. A signed-out
   buyer's link found their team session complete or paid, on a row recorded as
   closed with no refund close for that attempt. They were sent to the thanks
@@ -1390,6 +1392,17 @@ The release step runs only after the retention sweep succeeds. If the sweep
 exhausts its retries, that day's release is skipped too, under the sweep's own
 `native-signup-retention-retries-exhausted` alert. A failed release never undoes
 a sweep.
+
+Last, the run counts team creates, guest or signed-in, still `pay_opening` 23
+hours after the attempt began, or with no start time. By then the create can't
+be replayed, every click answers `checkout-pending`, and nothing moves the
+attempt on. `native-signup.team-create.stuck` carries only the `guest` and
+`signedIn` counts. Retention keeps these rows, so it alerts daily until each
+one is resolved. Find them as `pay_opening` rows on `NativeSignupIntent` whose
+`attemptStartedAt` is more than 23 hours old or null; a row with a `userId` is
+a signed-in buyer's. Resolve each through the audited manual resolution under
+"Paid team delivery and production team writes" (a lost create). The count is
+a read only, and runs only after the release step succeeds.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:

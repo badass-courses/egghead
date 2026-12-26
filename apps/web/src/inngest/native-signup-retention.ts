@@ -10,6 +10,7 @@ import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
 import { getMembershipServices } from "../subscriptions/catalog";
 import {
+  countStuckTeamCreates,
   RELEASE_MAX_ROWS,
   releaseExpiredSignupSessions,
   sweepNativeSignupIntents,
@@ -21,6 +22,7 @@ import { intentStoreReady } from "../signup/native-signup-runtime";
 export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
 export const NATIVE_SIGNUP_RETENTION_FUNCTION_ID = "native-signup-retention";
 export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incomplete";
+export const STUCK_TEAM_CREATE_ALERT = "native-signup.team-create.stuck";
 
 /** Value-free: the error class and, for our own fixed errors, the fixed message. */
 export function alertNativeSignupRetentionFailure({
@@ -144,6 +146,30 @@ export async function runSignupSessionRelease(
   return { kind: "released", ...result } as const;
 }
 
+/** Counts team creates nothing will move on (countStuckTeamCreates), and
+ * alerts while there are any. A read only; it alerts every day until each one
+ * is resolved by hand.
+ */
+export async function runStuckTeamCreateCount(
+  deps: {
+    readonly writesAllowed: () => boolean;
+    readonly ready: () => Promise<boolean>;
+    readonly count: typeof countStuckTeamCreates;
+    readonly now: () => Date;
+  } = {
+    writesAllowed: membershipWritesAllowed,
+    ready: () => intentStoreReady(getMembershipSqlClient()),
+    count: countStuckTeamCreates,
+    now: () => new Date(),
+  },
+) {
+  if (!deps.writesAllowed()) return { kind: "skipped", reason: "writes-blocked" } as const;
+  if (!(await deps.ready())) return { kind: "skipped", reason: "no-intent-table" } as const;
+  const counts = await deps.count(getMembershipDatabase(), deps.now());
+  if (counts.guest || counts.signedIn) reportSubscriptionAlert(STUCK_TEAM_CREATE_ALERT, counts);
+  return { kind: "counted", ...counts } as const;
+}
+
 /**
  * Daily retention for native signup intents, whatever the traffic: emails
  * go at expiry. Unresolved payments (including review holds) keep their
@@ -151,6 +177,7 @@ export async function runSignupSessionRelease(
  * Then abandoned checkouts leave `session_open`, in a step of their own, so a
  * Stripe fault never holds up retention. The reverse is accepted: a sweep that
  * exhausts its retries skips that day's release, and the next run catches up.
+ * Last, a read-only count of team creates stuck past their replay window.
  */
 export const nativeSignupRetention = inngest.createFunction(
   {
@@ -165,6 +192,7 @@ export const nativeSignupRetention = inngest.createFunction(
     const released = await step.run("release-expired-signup-sessions", () =>
       runSignupSessionRelease(),
     );
-    return { swept, released };
+    const stuck = await step.run("count-stuck-team-creates", () => runStuckTeamCreateCount());
+    return { swept, released, stuck };
   },
 );
