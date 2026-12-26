@@ -143,6 +143,7 @@ These are listed but don't fail the run:
 - **`plansWithoutMapRow.otherProduct`:** look at each one before the switch. The rule says "not egghead" for a product missing from its saved list, for another `site` in the plan's metadata, for a plan where only some items are egghead's, and for items it can't read. The file has the `site` and each item's price and product id under `soldAs`; `items: null` means they weren't readable.
 - **`sourcesWithoutMapRow`:** imported grants whose Rails subscription has no map row. Managed plans have no Stripe plan, so they belong here. If the plan runs in Stripe, it is in `unexplained` too.
 - **`pastDue`:** the writer caps the end while Stripe retries. Look at each one whose `billingReason` isn't `subscription_cycle`: a failed charge for an extra seat can hide a renewal that was paid and skipped.
+- **`pastDueWithoutOpenGrant`:** part of `pastDue`. Stripe still runs the plan, but the member's access is already closed. Look at each one: Stripe normally cancels a plan when it gives up, so access should last until then.
 - **`trialing`** and **`adoptedTeam`** (CourseBuilder owns that team's access).
 - **`plansWithEarlierGrants`:** the plan's latest grant is right, but somebody else's ends earlier or has ended. That can be correct for a team member who isn't the owner.
 
