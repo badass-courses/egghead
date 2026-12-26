@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import {
   directImports,
+  globPattern,
   mergeReadyPaths,
+  ROOT,
   runCommands,
+  simpleCommands,
   uncovered,
   workflowFiles,
 } from "./merge-ready-paths";
@@ -14,7 +20,7 @@ const workflows = [
 ] as const;
 
 for (const { name, file } of workflows) {
-  void test(`merge-ready runs ${name} for a change to any file it runs, or that its tests import`, () => {
+  void test(`merge-ready runs ${name} for a change to any file it runs or loads, or that those import`, () => {
     const files = workflowFiles(file);
     const missing = uncovered([...files, ...directImports(files)], mergeReadyPaths(name));
     assert.deepEqual(
@@ -33,8 +39,12 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "scripts/native-signup.mysql.test.ts",
     // A script that calls another script.
     "scripts/native-signup-fulfillment.mysql.test.ts",
-    // `pnpm --filter @egghead/web exec vitest run <files>`, from apps/web.
+    // A plain `node` run of a script, not a test runner.
+    "scripts/subscription-boundaries.ts",
+    // `pnpm --filter @egghead/web exec vitest run <files>`, from apps/web, with
+    // its default config.
     "apps/web/test/team-invite-signin.mysql.test.ts",
+    "apps/web/vitest.config.ts",
     // A vitest folder, and a config with only its own include list.
     "apps/web/src/progress/import.test.ts",
     "apps/web/vitest.auth.config.ts",
@@ -42,8 +52,9 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     // `node --test` written in the workflow itself, and `pnpm exec vitest run`.
     "scripts/access-bridge.mysql.test.ts",
     "packages/core/src/erasure-sentinel.test.ts",
-    // `tsx <script>`.
+    // `tsx <script>`, and the tsconfig TSX_TSCONFIG_PATH or --tsconfig loads.
     "scripts/stripe-subscription-contract.ts",
+    "apps/web/tsconfig.json",
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
@@ -66,6 +77,74 @@ void test("a path taken out of the list names the files it covered", () => {
   ]);
 });
 
+// The gate runs on a copy of the tree without git; GitHub and local runs have it.
+const hasGit = existsSync(path.join(ROOT, ".git"));
+void test(
+  "the matcher agrees with git's own glob pathspecs on every file, for every path in both lists",
+  { skip: hasGit ? false : "no git in this copy of the tree" },
+  () => {
+    const files = execFileSync("git", ["ls-files", "-z"], { cwd: ROOT, encoding: "utf8" })
+      .split("\0")
+      .filter(Boolean);
+    // Both lists, and shapes they don't use yet: a plain folder, part of a
+    // folder name, ** first, and * in the middle of a name.
+    const extra = [
+      "apps/web/src/subscriptions/receipt",
+      "apps/web/src/subscriptions/rec",
+      "**/package.json",
+      "scripts/*-mysql*.ts",
+    ];
+    for (const glob of [
+      ...mergeReadyPaths("db-tests"),
+      ...mergeReadyPaths("builder-schema"),
+      ...extra,
+    ]) {
+      const byGit = execFileSync("git", ["ls-files", "-z", "--", glob], {
+        cwd: ROOT,
+        encoding: "utf8",
+        env: { ...process.env, GIT_GLOB_PATHSPECS: "1" },
+      })
+        .split("\0")
+        .filter(Boolean);
+      assert.deepEqual(
+        files.filter((file) => globPattern(glob).test(file)),
+        byGit,
+        glob,
+      );
+    }
+  },
+);
+
+void test("globs: * stops at a slash, ** as a segment crosses them, a plain path covers its folder", () => {
+  const cases: [string, string, boolean][] = [
+    ["scripts/team-handover*", "scripts/team-handover-loop.ts", true],
+    ["scripts/team-handover*", "scripts/team-handover/x.ts", false],
+    ["apps/web/src/db/**", "apps/web/src/db/a/b.ts", true],
+    ["apps/web/src/db/**", "apps/web/src/dbx.ts", false],
+    ["**/package.json", "package.json", true],
+    ["**/package.json", "apps/web/package.json", true],
+    ["apps/web/test/team-*.mysql.test.ts", "apps/web/test/team-x.mysql.test.ts", true],
+    ["package.json", "package.json", true],
+    ["package.json", "apps/web/package.json", false],
+    ["apps/web/src/runtime.ts", "apps/web/src/runtime.tsx", false],
+    ["apps/web/src/subscriptions", "apps/web/src/subscriptions/receipt/delivery.ts", true],
+    ["apps/web/src/subscriptions", "apps/web/src/subscriptionsx.ts", false],
+  ];
+  for (const [glob, file, matches] of cases)
+    assert.equal(globPattern(glob).test(file), matches, `${glob} vs ${file}`);
+});
+
+void test("commands split at && ; and newlines only outside quotes, with env prefixes apart", () => {
+  assert.deepEqual(
+    simpleCommands(`A=1 B=2 node -e "x(); y() && z()" && pnpm one\nruby -e 'p 1; p 2'`),
+    [
+      { env: { A: "1", B: "2" }, words: ["node", "-e", '"x(); y() && z()"'] },
+      { env: {}, words: ["pnpm", "one"] },
+      { env: {}, words: ["ruby", "-e", "'p 1; p 2'"] },
+    ],
+  );
+});
+
 void test("run commands keep their step's working directory, one-line or block", () => {
   const workflow = [
     "jobs:",
@@ -85,6 +164,44 @@ void test("run commands keep their step's working directory, one-line or block",
     { command: "first\nsecond", cwd: "apps/builder-egghead" },
     { command: "last", cwd: "packages/core" },
   ]);
+});
+
+/** A one-step workflow running one command. */
+const steps = (command: string) => `jobs:\n  one:\n    steps:\n      - run: ${command}\n`;
+
+void test("a command it can't read fails, naming it, rather than counting as running nothing", () => {
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: steps("make everything") }),
+    /can't read: make everything/,
+  );
+  assert.throws(
+    () =>
+      workflowFiles("given.yml", {
+        workflow: steps("pnpm suite"),
+        scripts: { suite: "node --import tsx scripts/merge-ready-paths.ts && bun x" },
+      }),
+    /can't read: bun x/,
+  );
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: steps("pnpm missing") }),
+    /pnpm missing: no such package.json script/,
+  );
+  // The tsconfig a TSX_TSCONFIG_PATH prefix loads is one of its files.
+  assert.deepEqual(
+    workflowFiles("given.yml", {
+      workflow: steps(
+        "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/merge-ready-paths.test.ts",
+      ),
+    }),
+    ["apps/web/tsconfig.json", "scripts/merge-ready-paths.test.ts"],
+  );
+  // Known harmless commands read as nothing.
+  assert.deepEqual(
+    workflowFiles("given.yml", {
+      workflow: steps(`node -e "1" && ruby -e 'p 1' && test -n "$X" && pnpm install`),
+    }),
+    [],
+  );
 });
 
 void test("a path list the workflow file doesn't have fails, rather than reading as empty", () => {

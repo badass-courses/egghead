@@ -12,9 +12,10 @@
 #
 # A new test workflow gets three lines here: its paths, its job, and its result.
 # `pnpm ci:paths:test` (in `pnpm check`) fails when a file db-tests or
-# builder-schema runs, or a file under scripts/ or apps/web/src/ one of those
-# tests imports directly, matches none of its paths; it names each such file.
-# Give a new test workflow a case there too.
+# builder-schema runs or loads (test files, scripts, Vitest configs and
+# tsconfigs), or a file under scripts/ or apps/web/src/ one of those imports
+# by a relative path, matches none of its paths; it names each such file. A
+# command it can't read fails it too. Give a new test workflow a case there.
 # Vercel's builds report by themselves, so the rule can name them directly. Not
 # egghead-web's: Vercel doesn't build it for a pull request, so web-build.yml does.
 name: merge-ready
@@ -61,6 +62,8 @@ jobs:
               "apps/web/src/db/**" \
               "apps/web/test/auth/**" \
               "apps/web/vitest.auth.config.ts" \
+              "apps/web/vitest.config.ts" \
+              "apps/web/tsconfig.json" \
               "scripts/progress-import*" \
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \

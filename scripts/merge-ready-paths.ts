@@ -5,26 +5,34 @@
  * merge-ready.yml runs a test workflow only when a pull request changes one of
  * its paths. A test that the workflow runs but no path matches can change and
  * still be called ready with its own suite skipped. This reads the workflow's
- * `run:` lines, follows the package.json scripts they call to the test files,
- * and asks git, with the same pathspec rules merge-ready uses, which of those
- * files no path matches.
+ * `run:` lines, follows the package.json scripts they call to the files they
+ * run and the configs they load, and reports which of those files no path
+ * matches, by git's glob pathspec rules, as merge-ready reads them. A command
+ * it can't read fails, never counts as running nothing.
+ *
+ * It needs no git: the gate runs on a copy of the tree without one.
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
 const packageScripts = z.object({ scripts: z.record(z.string(), z.string()) });
+const packageName = z.object({ name: z.string() });
 
 /** The repository: this file lives in `scripts/`. */
 export const ROOT = path.resolve(import.meta.dirname, "..");
 
 const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
+const isFile = (file: string) =>
+  existsSync(path.join(ROOT, file)) && statSync(path.join(ROOT, file)).isFile();
+const isDirectory = (file: string) =>
+  existsSync(path.join(ROOT, file)) && statSync(path.join(ROOT, file)).isDirectory();
+const SCRIPT = /\.[cm]?[jt]sx?$/;
+const TEST = /\.test\.[cm]?[jt]sx?$/;
+const indent = (text: string) => text.search(/\S/);
 
 /** One step's command, and the folder it runs in. */
 export type RunCommand = { readonly command: string; readonly cwd: string };
-
-const indent = (text: string) => text.search(/\S/);
 
 /** The step's `working-directory`, or the repository root. */
 function stepDirectory(lines: string[], at: number): string {
@@ -67,121 +75,186 @@ export function runCommands(workflow: string): RunCommand[] {
   return commands;
 }
 
-/** Shell words, keeping quoted strings whole. Enough for our own commands. */
-function words(command: string): string[] {
-  return [...command.matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word);
-}
+/** One simple command: its `VAR=value` prefixes, then its words. */
+export type SimpleCommand = { readonly env: Record<string, string>; readonly words: string[] };
 
-/** One command split at `&&`, `;` and newlines, each part without leading `VAR=value`s. */
-function simpleCommands(command: string): string[][] {
-  return command
-    .split(/&&|;|\n/)
-    .map((part) => words(part.trim()))
-    .map((part) => {
-      const start = part.findIndex((word) => !/^[A-Z_][A-Z0-9_]*=/.test(word));
-      return start === -1 ? [] : part.slice(start);
+/** Split at `&&`, `;` and newlines outside quotes, then into words, quotes kept whole. */
+export function simpleCommands(command: string): SimpleCommand[] {
+  const parts: string[] = [];
+  let quote = "";
+  let current = "";
+  for (let at = 0; at < command.length; at += 1) {
+    const char = command[at] ?? "";
+    if (quote) {
+      if (char === quote) quote = "";
+      current += char;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+    } else if (char === "\n" || char === ";" || (char === "&" && command[at + 1] === "&")) {
+      parts.push(current);
+      current = "";
+      if (char === "&") at += 1;
+    } else current += char;
+  }
+  if (quote) throw new Error(`unclosed quote in: ${command}`);
+  parts.push(current);
+  return parts
+    .map((part) => [...part.trim().matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word))
+    .filter((words) => words.length > 0)
+    .map((words) => {
+      const env: Record<string, string> = {};
+      let start = 0;
+      while (start < words.length) {
+        const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
+        if (!assignment) break;
+        env[assignment[1] ?? ""] = assignment[2] ?? "";
+        start += 1;
+      }
+      return { env, words: words.slice(start) };
     })
-    .filter((part) => part.length > 0);
+    .filter(({ words }) => words.length > 0);
 }
 
-/** The test file arguments of `vitest run`, or its config's `include` if it names none. */
+/** The vitest config a run loads: the named one, or the folder's default. */
+function vitestConfig(args: string[], cwd: string): string | undefined {
+  const at = args.indexOf("--config");
+  if (at !== -1) return path.join(cwd, args[at + 1] ?? "");
+  return ["vitest.config.ts", "vitest.config.mts", "vitest.config.js"]
+    .map((name) => path.join(cwd, name))
+    .find(isFile);
+}
+
+/** A `vitest run`'s config, test arguments, and its config's include list if it names none. */
 function vitestFiles(args: string[], cwd: string): string[] {
-  const files: string[] = [];
-  let config: string | undefined;
-  for (let at = 0; at < args.length; at += 1) {
-    const arg = args[at] ?? "";
-    if (arg === "--config") {
-      config = args[at + 1];
-      at += 1;
-    } else if (!arg.startsWith("-")) files.push(path.join(cwd, arg));
-  }
-  if (config) {
-    const file = path.join(cwd, config);
-    files.push(file);
-    if (files.length === 1) {
-      const include = /include:\s*\[([^\]]*)\]/.exec(read(file))?.[1] ?? "";
-      files.push(
-        ...[...include.matchAll(/"([^"]+)"/g)].map(([, name = ""]) => path.join(cwd, name)),
-      );
-    }
-  }
-  return files;
-}
-
-/** Test files and scripts one command runs, from the repository root. */
-function commandFiles(
-  command: string[],
-  cwd: string,
-  scripts: Record<string, string>,
-  seen: Set<string>,
-): string[] {
-  const [tool = "", ...args] = command;
-  if (tool === "pnpm") {
-    const [first = "", ...rest] = args;
-    if (first === "install") return [];
-    if (first === "exec" && rest[0] === "vitest" && rest[1] === "run")
-      return vitestFiles(rest.slice(2), cwd);
-    if (first === "--filter" && rest[1] === "exec" && rest[2] === "vitest" && rest[3] === "run")
-      return vitestFiles(rest.slice(4), filterDirectory(rest[0] ?? ""));
-    const name = first === "run" ? (rest[0] ?? "") : first;
-    const script = scripts[name];
-    if (script === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
-    if (seen.has(name)) return [];
-    seen.add(name);
-    // Root package.json scripts run at the root.
-    return simpleCommands(script).flatMap((part) => commandFiles(part, "", scripts, seen));
-  }
-  if (tool === "node" && args.includes("--test"))
-    return args
-      .filter((arg) => !arg.startsWith("-") && /\.[cm]?[jt]sx?$/.test(arg))
-      .map((file) => path.join(cwd, file));
-  if (tool === "tsx") {
-    const files = args.filter((arg, at) => !arg.startsWith("-") && args[at - 1] !== "--tsconfig");
-    return files.slice(0, 1).map((file) => path.join(cwd, file));
-  }
-  return [];
+  const named = args
+    .filter((arg, at) => !arg.startsWith("-") && args[at - 1] !== "--config")
+    .map((arg) => path.join(cwd, arg));
+  const config = vitestConfig(args, cwd);
+  if (!config) return named;
+  if (named.length > 0) return [config, ...named];
+  const include = /include:\s*\[([^\]]*)\]/.exec(read(config))?.[1];
+  if (include === undefined)
+    throw new Error(`${config}: vitest run with no files and no include list`);
+  return [
+    config,
+    ...[...include.matchAll(/"([^"]+)"/g)].map(([, name = ""]) => path.join(cwd, name)),
+  ];
 }
 
 /** The folder of a workspace package named by `--filter`. */
 function filterDirectory(name: string): string {
-  const folders = ["apps/web", "apps/builder-egghead", "packages/core"];
+  const folders = ["apps", "packages"].flatMap((parent) =>
+    readdirSync(path.join(ROOT, parent)).map((child) => `${parent}/${child}`),
+  );
   const found = folders.find(
     (folder) =>
-      existsSync(path.join(ROOT, folder, "package.json")) &&
-      z.object({ name: z.string() }).parse(JSON.parse(read(`${folder}/package.json`))).name ===
-        name,
+      isFile(`${folder}/package.json`) &&
+      packageName.parse(JSON.parse(read(`${folder}/package.json`))).name === name,
   );
-  if (!found) throw new Error(`--filter ${name}: no known workspace package`);
+  if (!found) throw new Error(`--filter ${name}: no workspace package has that name`);
   return found;
 }
 
-/** Every file in the repository, tracked or new, that git would see change. */
-function repositoryFiles(): string[] {
-  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
-    cwd: ROOT,
-    encoding: "utf8",
-  })
-    .split("\0")
-    .filter(Boolean);
+/** Commands that run no repository file, and why each is safe to read as nothing. */
+const HARMLESS: ReadonlyArray<{ readonly why: string; readonly is: (words: string[]) => boolean }> =
+  [
+    { why: "installs dependencies", is: (words) => words.join(" ").startsWith("pnpm install") },
+    {
+      why: "inline script, no repository file",
+      is: (words) => words[0] === "node" && words[1] === "-e",
+    },
+    {
+      why: "inline Ruby version check",
+      is: (words) => words[0] === "ruby" && words[1] === "-e",
+    },
+    { why: "shell test of a variable", is: (words) => words[0] === "test" },
+    {
+      why: "looks for a system tool, installing it if missing",
+      is: (words) =>
+        (words[0] === "command" && words[1] === "-v") ||
+        (words[0] === "sudo" && words[1] === "apt-get"),
+    },
+    { why: "prints a tool's version", is: (words) => words.at(-1) === "--version" },
+  ];
+
+/** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
+function commandFiles(
+  { env, words }: SimpleCommand,
+  cwd: string,
+  scripts: Record<string, string>,
+  seen: Set<string>,
+): string[] {
+  const loaded = env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [];
+  if (HARMLESS.some(({ is }) => is(words))) return loaded;
+  const [tool = "", ...args] = words;
+  if (tool === "pnpm") {
+    const [first = "", ...rest] = args;
+    if (first === "exec" && rest[0] === "vitest" && rest[1] === "run")
+      return [...loaded, ...vitestFiles(rest.slice(2), cwd)];
+    if (first === "--filter" && rest[1] === "exec" && rest[2] === "vitest" && rest[3] === "run")
+      return [...loaded, ...vitestFiles(rest.slice(4), filterDirectory(rest[0] ?? ""))];
+    if (first.startsWith("-") || first === "exec")
+      throw new Error(`can't read: ${words.join(" ")}`);
+    const name = first === "run" ? (rest[0] ?? "") : first;
+    const script = scripts[name];
+    if (script === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
+    if (seen.has(name)) return loaded;
+    seen.add(name);
+    // Root package.json scripts run at the root.
+    return [
+      ...loaded,
+      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", scripts, seen)),
+    ];
+  }
+  if (tool === "node") {
+    const files = args.filter((arg) => !arg.startsWith("-") && SCRIPT.test(arg));
+    if (files.length === 0) throw new Error(`can't read: ${words.join(" ")}`);
+    return [...loaded, ...files.map((file) => path.join(cwd, file))];
+  }
+  if (tool === "tsx") {
+    const at = args.indexOf("--tsconfig");
+    const tsconfig = at === -1 ? [] : [path.join(cwd, args[at + 1] ?? "")];
+    const file = args.find(
+      (arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tsconfig",
+    );
+    if (!file) throw new Error(`can't read: ${words.join(" ")}`);
+    return [...loaded, ...tsconfig, path.join(cwd, file)];
+  }
+  throw new Error(
+    `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
+  );
 }
 
-/** A test file, or every test file in a folder vitest was pointed at. */
-function expand(entry: string, all: string[]): string[] {
-  const full = path.join(ROOT, entry);
-  if (existsSync(full) && statSync(full).isDirectory())
-    return all.filter((file) => file.startsWith(`${entry}/`) && /\.test\.[cm]?[jt]sx?$/.test(file));
+/** Files under a folder, not under node_modules. */
+function filesUnder(folder: string): string[] {
+  return readdirSync(path.join(ROOT, folder), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(ROOT, path.join(entry.parentPath, entry.name)))
+    .filter((file) => !file.split(path.sep).includes("node_modules"));
+}
+
+/** A file, or every test file in a folder vitest was pointed at. */
+function expand(entry: string): string[] {
+  if (isDirectory(entry))
+    return filesUnder(entry)
+      .filter((file) => TEST.test(file))
+      .toSorted();
+  if (!isFile(entry)) throw new Error(`${entry}: the workflow runs it, but there is no such file`);
   return [entry];
 }
 
-/** Every file a test workflow runs: its test files, configs and script entries. */
-export function workflowFiles(workflowFile: string): string[] {
-  const { scripts } = packageScripts.parse(JSON.parse(read("package.json")));
+/** Every file a test workflow runs or loads: test files, scripts, configs and tsconfigs. */
+export function workflowFiles(
+  workflowFile: string,
+  given: { readonly workflow?: string; readonly scripts?: Record<string, string> } = {},
+): string[] {
+  const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
   const seen = new Set<string>();
-  const all = repositoryFiles();
-  const named = runCommands(read(workflowFile)).flatMap(({ command, cwd }) =>
+  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd }) =>
     simpleCommands(command).flatMap((part) => commandFiles(part, cwd, scripts, seen)),
   );
-  return [...new Set(named.flatMap((entry) => expand(path.normalize(entry), all)))].toSorted();
+  return [...new Set(named.flatMap((entry) => expand(path.normalize(entry))))].toSorted();
 }
 
 /** A relative import's file: the name as written, or with a TypeScript extension. */
@@ -194,20 +267,15 @@ function resolveImport(from: string, specifier: string): string | null {
     `${base}.tsx`,
     `${base}/index.ts`,
   ];
-  return (
-    candidates.find(
-      (file) => existsSync(path.join(ROOT, file)) && statSync(path.join(ROOT, file)).isFile(),
-    ) ?? null
-  );
+  return candidates.find(isFile) ?? null;
 }
 
-/** Files under `scripts/` or `apps/web/src/` that one of these files imports directly. */
+/** Files under `scripts/` or `apps/web/src/` that one of these files imports by a relative path. */
 export function directImports(files: string[]): string[] {
   const imported = files.flatMap((file) => {
-    if (!/\.[cm]?[jt]sx?$/.test(file)) return [];
-    const source = read(file);
+    if (!SCRIPT.test(file)) return [];
     const specifiers = [
-      ...source.matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g),
+      ...read(file).matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g),
     ].map(([, specifier = ""]) => specifier);
     return specifiers.flatMap((specifier) => {
       const found = resolveImport(file, specifier);
@@ -231,17 +299,47 @@ export function mergeReadyPaths(
   return [...mergeReady.slice(start, end).matchAll(/^\s*"([^"]+)"/gm)].map(([, glob = ""]) => glob);
 }
 
-/** The files no path matches, by git's own pathspecs, as merge-ready reads them. */
+/**
+ * Git's glob pathspec (GIT_GLOB_PATHSPECS=1) as a regular expression: `*` and
+ * `?` stop at a slash; `**` as a whole segment crosses them. A path with no
+ * wildcard also matches everything under it, as a pathspec does.
+ */
+export function globPattern(glob: string): RegExp {
+  if (!/[*?[]/.test(glob)) {
+    const literal = glob.replaceAll(/[.+^${}()|\\]/g, "\\$&");
+    return new RegExp(`^${literal}(?:/.*)?$`);
+  }
+  let pattern = "";
+  for (let at = 0; at < glob.length; at += 1) {
+    const char = glob[at] ?? "";
+    const segmentStart = at === 0 || glob[at - 1] === "/";
+    if (char === "*" && glob[at + 1] === "*" && segmentStart) {
+      const after = glob[at + 2];
+      if (after === "/") {
+        pattern += "(?:.*/)?";
+        at += 2;
+        continue;
+      }
+      if (after === undefined) {
+        pattern += ".*";
+        at += 1;
+        continue;
+      }
+    }
+    if (char === "*") pattern += "[^/]*";
+    else if (char === "?") pattern += "[^/]";
+    else if (char === "[") {
+      const close = glob.indexOf("]", at + 1);
+      if (close === -1) throw new Error(`${glob}: unclosed [`);
+      pattern += `[${glob.slice(at + 1, close).replace(/^!/, "^")}]`;
+      at = close;
+    } else pattern += char.replaceAll(/[.+^${}()|\\/]/g, "\\$&");
+  }
+  return new RegExp(`^${pattern}$`);
+}
+
+/** The files no path matches. */
 export function uncovered(files: string[], paths: string[]): string[] {
-  if (files.length === 0) return [];
-  const matched = new Set(
-    execFileSync(
-      "git",
-      ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...paths],
-      { cwd: ROOT, encoding: "utf8", env: { ...process.env, GIT_GLOB_PATHSPECS: "1" } },
-    )
-      .split("\0")
-      .filter(Boolean),
-  );
-  return files.filter((file) => !matched.has(file));
+  const patterns = paths.map(globPattern);
+  return files.filter((file) => !patterns.some((pattern) => pattern.test(file)));
 }
