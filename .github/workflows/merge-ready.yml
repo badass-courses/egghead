@@ -11,7 +11,8 @@
 # reopening it, starts a new run.
 #
 # A new test workflow gets three lines here: its paths, its job, and its result.
-# Vercel's builds report by themselves, so the rule names them directly.
+# Vercel's builds report by themselves, so the rule can name them directly. Not
+# egghead-web's: Vercel doesn't build it for a pull request, so web-build.yml does.
 name: merge-ready
 
 on:
