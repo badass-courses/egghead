@@ -82,7 +82,12 @@ const banned = (role: string, fields: Record<string, unknown>) =>
 
 /** They pay for something else, here or on the old site. One billing button
  * can't serve both. The team being changed doesn't count. */
-async function paysForAnother(db: Connection, userId: string, subscriptionId: string) {
+async function paysForAnother(
+  db: Connection,
+  userId: string,
+  subscriptionId: string,
+  organizationId: string,
+) {
   const present = z.object({ present: z.literal(1) });
   const statuses = CURRENT_SUBSCRIPTION_STATUSES.map(() => "?").join(", ");
   // The customer's collation differs from the other two tables': see status.ts.
@@ -107,9 +112,9 @@ async function paysForAnother(db: Connection, userId: string, subscriptionId: st
      UNION
      (SELECT 1 AS present FROM egghead_OrganizationMembership m
      JOIN egghead_Entitlement g ON g.organizationId = m.organizationId
-     WHERE m.userId = ? AND JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole') = TRUE
-       AND ${live} LIMIT 1)`,
-    [userId, ...imported, userId, ...imported],
+     WHERE m.userId = ? AND m.organizationId <> ?
+       AND JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole') = TRUE AND ${live} LIMIT 1)`,
+    [userId, ...imported, userId, organizationId, ...imported],
   );
   return here.length > 0 || there.length > 0;
 }
@@ -216,7 +221,7 @@ async function readTeam(
     })),
     newEmail: usable && erasing.length === 0 ? next.email : null,
     oldEmail: users.find((user) => user.id === move.from)?.email ?? null,
-    newHasPlan: await paysForAnother(db, move.to, subscriptionId),
+    newHasPlan: await paysForAnother(db, move.to, subscriptionId, row.organizationId ?? ""),
   };
 }
 
@@ -419,7 +424,8 @@ const STOPS: ReadonlySet<AdministratorRefusal> = new Set([
   "CARD_ADDED_SINCE",
 ]);
 
-/** Set and read back what the plan moves in Stripe. Safe to repeat. */
+/** Set and read back what the plan moves in Stripe. Safe to repeat. With nothing left
+ * to write, `foundSince` still says what the last read found: a person has to look. */
 async function moveStripe(
   deps: ChangeDeps,
   plan: AdministratorPlan,
@@ -435,17 +441,17 @@ async function moveStripe(
     if (!now.team || teamPlace(now.team, now.move) !== "after") return refuse("CHANGED_SINCE");
     if (!now.stripe.customer) return refuse(...now.stripe.refusals);
     if (!fitsPlan(plan, now.team, now.stripe)) return refuse("CHANGED_SINCE");
-    if (inPlace(plan, now.stripe)) return now.stripe;
+    const foundSince = now.refusals.filter((code) => STOPS.has(code));
+    if (inPlace(plan, now.stripe)) return { stripe: now.stripe, foundSince };
     // Banned, or an erasure has begun: write their address nowhere.
     if (now.team.newEmail === null) return refuse("NEW_ADMINISTRATOR_UNAVAILABLE");
     // Their account has another address now, and this one may be somebody else's.
     if (customer.emailIsTheirs && !sameAddress(now.team.newEmail, customer.email.after))
       return refuse("CHANGED_SINCE");
-    const stops = now.refusals.filter((code) => STOPS.has(code));
-    return stops.length ? refuse(...stops) : now.stripe;
+    return foundSince.length ? refuse(...foundSince) : { stripe: now.stripe, foundSince };
   };
   const wrote: string[] = [];
-  const before = await standing();
+  const { stripe: before } = await standing();
   if (
     before.customer?.email !== customer.email.after ||
     before.customer?.userId !== customer.userId.after
@@ -456,15 +462,16 @@ async function moveStripe(
     });
     wrote.push("customer");
   }
-  const next = await standing();
+  const { stripe: next } = await standing();
   if (next.subscription?.userId !== subscription.userId.after && subscription.userId.after) {
     await stripe.subscriptions.update(subscription.id, {
       metadata: { userId: subscription.userId.after },
     });
     wrote.push("plan");
   }
-  if (!inPlace(plan, await standing())) refuse("STRIPE_FAILED");
-  return wrote;
+  const last = await standing();
+  if (!inPlace(plan, last.stripe)) refuse("STRIPE_FAILED");
+  return { stripeChanged: wrote, foundSince: last.foundSince };
 }
 
 /** Apply one approved plan, or finish one that stopped partway. */
@@ -499,14 +506,18 @@ async function applyChange(
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuse("PLAN_EXPIRED");
     await input.saveRecord();
     await moveTeam(deps, plan, request, receipt, facts.stripe);
+  } else if (receipt) {
+    // Back already, maybe because the change never got to the database. It must
+    // not run after this undo either.
+    await input.saveRecord();
   }
   // The team has moved. Whatever goes wrong now has to say so.
   try {
-    const stripeChanged = await moveStripe(deps, plan, request, receipt);
+    const inStripe = await moveStripe(deps, plan, request, receipt);
     // The rule that decides who gets the notices, and part of who opens billing.
     const recipient = await renewalRecipient(deps.db, plan.subscription.id, plan.customer.id);
     if (recipient?.userId !== move.to) refuse("TEAM_RECORDS_DISAGREE");
-    return { state: plan.undo ? "undone" : "done", resumed, stripeChanged };
+    return { state: plan.undo ? "undone" : "done", resumed, ...inStripe };
   } catch (error) {
     // Anything else is Stripe or the database not answering.
     const codes: readonly AdministratorRefusal[] =
@@ -620,7 +631,8 @@ export async function runTeamAdministratorChange(
       ...(await applyChange(deps, { plan, request, receipt, saveRecord })),
     };
   } finally {
-    await deps.db.end();
+    // It fails when the connection is gone, and must not hide what happened.
+    await deps.db.end().catch(() => undefined);
   }
 }
 

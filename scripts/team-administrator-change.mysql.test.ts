@@ -520,6 +520,7 @@ const outcome = z.looseObject({
   planSha256: z.string().nullish(),
   state: z.string().optional(),
   stripeChanged: z.array(z.string()).optional(),
+  foundSince: z.array(z.string()).optional(),
 });
 
 async function change(
@@ -984,6 +985,36 @@ void test("a running plan of their own refuses, wherever it is known", async () 
   ]);
 });
 
+/** An imported grant for a whole team, as the old site's import leaves it. */
+const teamGrant = (id: string, organizationId: string) =>
+  db.query(
+    "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?)",
+    [id, organizationId, id],
+  );
+
+void test("the team's own imported grant is no other plan, for a change or an undo", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "moved");
+  await teamGrant(`own-${team.organizationId}`, team.organizationId);
+  const run = await change(fake, team);
+  assert.deepEqual(run.dry.refusals, []);
+  const applied = await run.apply();
+  assert.deepEqual([applied.state, applied.foundSince], ["done", []]);
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
+  const undo = await change(fake, team, { undo: run.receipt });
+  assert.deepEqual(undo.dry.refusals, []);
+  const undone = await undo.apply();
+  assert.deepEqual([undone.state, undone.foundSince], ["undone", []]);
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.old));
+  // Another team they run there still is one.
+  await teamGrant("another-import", "another-team");
+  await db.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, fields) VALUES ('another-owner', 'another-team', 'x', ?, ?)",
+    [team.next.userId, JSON.stringify({ hasAccountOwnerRole: true })],
+  );
+  assert.deepEqual((await change(fake, team)).dry.refusals, ["NEW_ADMINISTRATOR_HAS_A_PLAN"]);
+});
+
 // --- Refusals ----------------------------------------------------------------
 
 void test("the people have to fit the team", async () => {
@@ -1406,11 +1437,13 @@ for (const undo of [false, true])
       assert.deepEqual(inStripe(at.fake, at.team), stripeNames(at.team, at.from));
       // Once a person has sorted it out, the same command finishes.
       putBack();
-      assert.equal((await at.run.apply()).state, undo ? "undone" : "done");
+      const finished = await at.run.apply();
+      assert.deepEqual([finished.state, finished.foundSince], [undo ? "undone" : "done", []]);
       assert.deepEqual(inStripe(at.fake, at.team), stripeNames(at.team, at.to));
-      // Finished is finished, whatever comes up in Stripe later.
+      // Finished is finished, whatever comes up in Stripe later. It does say so.
       await spoil(at);
-      assert.deepEqual((await at.run.apply()).stripeChanged, []);
+      const later = await at.run.apply();
+      assert.deepEqual([later.stripeChanged, later.foundSince], [[], [code]]);
     });
   });
 
@@ -1493,7 +1526,10 @@ void test("a commit nobody confirmed is named, and the same command finds out", 
             throw outage();
           },
           // Also when it stops before the commit: an open connection never lets the suite end.
-          end: async () => deps.db.destroy(),
+          end: async () => {
+            deps.db.destroy();
+            throw outage();
+          },
         });
         return deps;
       }),
@@ -1711,6 +1747,35 @@ void test("an undo never hands over a card that was added since", async () => {
   assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
 });
 
+void test("a card added when Stripe has nothing left to undo is still reported", async () => {
+  const fake = fakeStripe();
+  // No ids, and an address of the team's own: the undo writes nothing to Stripe.
+  const team = await teamOf(fake, "guest");
+  const customer = fake.customers.get(team.customerId);
+  assert.ok(customer);
+  customer.email = "accounts@example.invalid";
+  const run = await change(fake, team);
+  await run.apply();
+  const undo = await change(fake, team, { undo: run.receipt });
+  // Through a billing page that was open already, just after the undo's last check.
+  const undone = await undo.apply(
+    connectTo(fake, (sql) => {
+      if (sql.startsWith("UPDATE egghead_Subscription"))
+        fake.cards.get(team.customerId)?.push("pm_theirs");
+      return undefined;
+    }),
+  );
+  assert.deepEqual(
+    [undone.state, undone.stripeChanged, undone.foundSince],
+    ["undone", [], ["CARD_ADDED_SINCE"]],
+  );
+  assert.deepEqual(await administrators(team), everywhere(team, team.old));
+  // Until it is off the customer, a rerun says it again.
+  assert.deepEqual((await undo.apply()).foundSince, ["CARD_ADDED_SINCE"]);
+  fake.cards.get(team.customerId)?.pop();
+  assert.deepEqual((await undo.apply()).foundSince, []);
+});
+
 void test("an undo gives a person the address they have today, and a team its own back", async () => {
   const fake = fakeStripe();
   const team = await teamOf(fake, "signed");
@@ -1768,6 +1833,25 @@ void test("a change that was undone never runs again with the same receipt", asy
   );
   await refuses(forward.apply(), "ALREADY_UNDONE");
   assert.equal((await stopped.apply()).state, "undone");
+
+  // Also when the change never got to the database, so the undo finds the team back.
+  const third = await teamOf(fake, "signed");
+  const early = await change(fake, third);
+  await assert.rejects(
+    early.apply(
+      connectTo(fake, (sql) =>
+        sql.startsWith("UPDATE egghead_Subscription") ? Promise.reject(outage()) : undefined,
+      ),
+    ),
+    /synthetic/,
+  );
+  const back = await change(fake, third, { undo: early.receipt });
+  assert.deepEqual([back.dry.refusals, back.dry["alreadyMoved"]], [[], true]);
+  const found = await back.apply();
+  assert.deepEqual([found.state, found["resumed"]], ["undone", true]);
+  await refuses(early.apply(), "ALREADY_UNDONE");
+  assert.deepEqual(await administrators(third), everywhere(third, third.old));
+  assert.deepEqual(inStripe(fake, third), stripeNames(third, third.old));
 });
 
 void test("the command prints codes only", async () => {

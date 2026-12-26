@@ -109,7 +109,8 @@ and check the plan and the card in Stripe two hours after it.
      --expect-plan "$PLAN_SHA" --receipt "$PRIVATE/receipt.json"
    ```
 
-   `"state":"done"` means our database and Stripe agree.
+   `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
+   If it isn't, see [below](#if-foundsince-isnt-empty).
 
 6. Keep the whole folder. `receipt.json` is the only way to undo.
 
@@ -140,6 +141,21 @@ If `CHANGE_PENDING` comes with one of these codes, running it again won't help y
 - `NEW_ADMINISTRATOR_UNAVAILABLE`: the new administrator was banned, or their erasure
   has begun. Undo the change.
 
+### If `foundSince` isn't empty
+
+The team has moved and nothing is left to write, but something new is on the team's
+Stripe customer. Act on each code now, although it says `done` or `undone`:
+
+- `CARD_ADDED_SINCE`: somebody added a card after the change, and the undo is through.
+  The old administrator can see it. Find out whose card it is, as under [Undo](#undo).
+- `OTHER_PLAN_ON_CUSTOMER` or `OTHER_PURCHASE_ON_CUSTOMER`: whoever runs the team now
+  can see its invoices. A person has to separate the two in Stripe.
+- `NEW_ADMINISTRATOR_HAS_A_PLAN`: whoever runs the team now also pays for a plan of
+  their own. Support asks which one they want to keep.
+- `STRIPE_READ_INCOMPLETE`: run the same command again.
+
+Then run the same command again. It writes nothing, and `foundSince` should be empty.
+
 ## Undo
 
 It gives the team back to the old administrator, with the id Stripe had before. If the
@@ -152,8 +168,13 @@ if the old administrator has lost the seat they had, or if they now pay for a pl
 their own.
 
 **It also refuses if a card was added since the change (`CARD_ADDED_SINCE`).** The old
-administrator would get somebody else's card. Ask the new administrator, then remove
-that card in Stripe. Until the old administrator adds a card, a renewal can fail. Tell
+administrator would get somebody else's card. **First find out whose card it is.**
+
+- **The new administrator's:** ask them, then remove it in Stripe.
+- **The old administrator's own,** added after an undo that stopped partway: ask them,
+  remove it, finish the undo, and have them add it again before the next renewal.
+
+Until the old administrator adds a card, a renewal can fail. Tell
 the new administrator that invoices from their time stay on the team's customer, where
 the old one can open them.
 
@@ -179,7 +200,11 @@ EGGHEAD_TEAM_ADMINISTRATOR_CHANGE_APPROVED=true pnpm team:administrator-change \
   --database "$DATABASE" --branch "$BRANCH" --apply --expect-plan "$PLAN_SHA"
 ```
 
-`"state":"undone"` means everything agrees.
+`"state":"undone"` means everything agrees. Check `foundSince` here too.
+
+**Two hours after every undo, check the plan and the cards in Stripe.** The new
+administrator may have had a billing page open, and a card they add there after the
+last check is one the old administrator can see.
 
 ## An alert you can expect
 
