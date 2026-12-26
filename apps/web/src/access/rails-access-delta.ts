@@ -896,8 +896,8 @@ export interface ExpectedProjection {
   readonly memberships: Map<string, ExpectedMembership>;
   readonly organizations: Map<string, NewOrganization>;
   readonly policy: PolicyCounts;
-  /** Account rows not given because Rails shows no paid time left; the person still has the seat. */
-  readonly notPaidIds: ReadonlySet<string>;
+  /** The team's own row of each plan Rails shows no paid time on. */
+  readonly unpaidTeamIds: ReadonlySet<string>;
 }
 
 function roleEntitlement(grant: RailsRoleGrant, userId: string): ExpectedEntitlement {
@@ -1535,7 +1535,7 @@ export function buildExpectedProjection(
       rails_bare_pro_active: 0,
     },
   };
-  const notPaidIds = new Set<string>();
+  const unpaidTeamIds = new Set<string>();
   const put = (row: ExpectedEntitlement) => entitlements.set(row.id, row);
 
   for (const grant of railsExport.roleGrants) {
@@ -1581,7 +1581,7 @@ export function buildExpectedProjection(
         `Subscription ${sub.railsAccountSubscriptionId} paid boundary exceeds MySQL TIMESTAMP range; refusing an unbounded grant`,
       );
     }
-    if (!paidThrough) notPaidIds.add(projectionIds.entitlement(orgKey));
+    if (!paidThrough) unpaidTeamIds.add(projectionIds.entitlement(orgKey));
     else
       put({
         id: projectionIds.entitlement(orgKey),
@@ -1634,11 +1634,8 @@ export function buildExpectedProjection(
         policy.membersWithoutMemberRole++;
         continue;
       }
+      if (!paidThrough) continue;
       const seatKey = accountSeatKey(sub.railsAccountSubscriptionId, membershipId);
-      if (!paidThrough) {
-        notPaidIds.add(projectionIds.entitlement(seatKey));
-        continue;
-      }
       put({
         id: projectionIds.entitlement(seatKey),
         entitlementType: ALL_ACCESS_TYPE,
@@ -1762,7 +1759,7 @@ export function buildExpectedProjection(
     put(row);
   }
 
-  return { entitlements, memberships, organizations, policy, notPaidIds };
+  return { entitlements, memberships, organizations, policy, unpaidTeamIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -2499,7 +2496,7 @@ export function computeDeltaPlan(
   );
   const dates = writerDates({
     entitlements: railsProjection.entitlements,
-    notPaidIds: railsProjection.notPaidIds,
+    unpaidTeamIds: railsProjection.unpaidTeamIds,
     seatedWithoutGrant: (row) =>
       row.userId !== null &&
       seatsWithoutGrant.has(seatName(row.sourceId, row.metadata["railsUserId"])),

@@ -116,8 +116,8 @@ export interface PlanDifference {
 export interface WriterDatesInput {
   /** What Rails alone would give. */
   readonly entitlements: ReadonlyMap<string, ExpectedEntitlement>;
-  /** Rows Rails would give if it still showed their plan as paid: the person has the seat. */
-  readonly notPaidIds: ReadonlySet<string>;
+  /** The team's own row of each plan Rails doesn't show as paid. */
+  readonly unpaidTeamIds: ReadonlySet<string>;
   /** The person still has a seat, maybe under another id, and Rails' side gives no new grant for it. */
   readonly seatedWithoutGrant: (row: CbEntitlement) => boolean;
   /** The export's plans that have an account. */
@@ -235,7 +235,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
       continue;
     const inExport = input.subscriptions.has(planId);
     // In the export and paid, or the person's seat is gone: Rails decides who sits in a team.
-    if (inExport && !input.notPaidIds.has(row.id) && !input.seatedWithoutGrant(row)) continue;
+    if (inExport && !input.unpaidTeamIds.has(row.id) && !input.seatedWithoutGrant(row)) continue;
     if (!plans.isOpen(row)) {
       // Never delete it: the writer can only move the end of a row that is there.
       kept.set(row.id, "ended");
