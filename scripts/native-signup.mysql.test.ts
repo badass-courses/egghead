@@ -2619,6 +2619,80 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });
 
+void test("a new team attempt after a pinned one holds no expiry, so it is neither stuck nor resolvable early", async () => {
+  const MINUTE = 60 * 1000;
+  const b = await paymentBuyer("repin");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const pinned = await pinTeamExpiry(writer, start.attempt, undefined, () => NOW);
+  assert.equal(pinned, NOW.getTime() / 1000 + 35 * 60);
+  // The pinned create is lost 5 minutes after its expiry.
+  const lostAt = new Date(NOW.getTime() + 40 * MINUTE);
+  const proof = (attempt: typeof start.attempt, verifiedAt: Date) =>
+    ({
+      ...reviewCodes,
+      outcome: "no_session_created",
+      checkoutKey: paymentKeys(attempt).checkout,
+      verifiedAt,
+    }) as const;
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      start.attempt,
+      { kind: "review", proof: proof(start.attempt, lostAt) },
+      lostAt,
+    ),
+    "pay_expired",
+  );
+  const fresh = await b.signed(team(), lostAt);
+  assert.ok(fresh.kind === "create");
+  assert.ok(fresh.attempt.attempt > start.attempt.attempt);
+  const [rows] = await db.query(
+    "SELECT state, attemptStartedAt, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  assert.deepEqual(
+    z
+      .array(
+        z.object({
+          state: z.string(),
+          attemptStartedAt: z.date(),
+          sessionId: z.string().nullable(),
+          sessionExpiresAt: z.date().nullable(),
+        }),
+      )
+      .parse(rows),
+    [{ state: "pay_opening", attemptStartedAt: lostAt, sessionId: null, sessionExpiresAt: null }],
+  );
+  // Well past the old pin, but only 40 minutes into the new attempt: the old
+  // expiry is gone, so the fresh create is neither counted nor resolvable.
+  const check = new Date(lostAt.getTime() + 40 * MINUTE);
+  const before = await store.countStuckTeamCreates(writer, check);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      fresh.attempt,
+      { kind: "review", proof: proof(fresh.attempt, check) },
+      check,
+    ),
+    null,
+  );
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  try {
+    // With the fresh row out of pay_opening, the count is unchanged: it was never counted.
+    assert.deepEqual(await store.countStuckTeamCreates(writer, check), before);
+  } finally {
+    await db.query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'pay_opening' WHERE identityHmac = ?",
+      [fresh.attempt.identityHmac],
+    );
+  }
+});
+
 // PR 230 r2 (Astra B4, Opus B3): the real guest port. signupSessionPorts'
 // billingElsewhere runs the real checkoutBillingRefused, on real routing
 // readers over this schema, with only Stripe stubbed. A lapsed Rails payer's
@@ -2838,5 +2912,101 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     for (const [name, value] of previous)
       if (value === undefined) Reflect.deleteProperty(process.env, name);
       else process.env[name] = value;
+  }
+});
+
+void test("stuck team creates: counts pay_opening rows past 23 hours or past their pinned expiry, guests and signed-in apart", async () => {
+  const at = new Date("2027-03-01T12:00:00.000Z");
+  const HOUR = 60 * 60 * 1000;
+  const MINUTE = 60 * 1000;
+  const recent = new Date(at.getTime() - HOUR);
+  // Earlier tests leave their own rows, so compare against the count before.
+  const before = await store.countStuckTeamCreates(writer, at);
+  const rows: [number, string, Date | null, Date | null, string | null][] = [
+    // Counted: 23 hours or more since the attempt began, 5 minutes or more
+    // past a pinned expiry, or no start at all.
+    [0xf0000001, "pay_opening", new Date(at.getTime() - 23 * HOUR), null, null],
+    [0xf0000002, "pay_opening", new Date(at.getTime() - 40 * DAY), null, null],
+    [0xf0000003, "pay_opening", null, null, null],
+    [0xf0000004, "pay_opening", new Date(at.getTime() - 30 * HOUR), null, "cb-stuck-signed-in"],
+    [0xf000000a, "pay_opening", recent, new Date(at.getTime() - 5 * MINUTE), null],
+    [0xf000000b, "pay_opening", recent, new Date(at.getTime() - 20 * MINUTE), "cb-stuck-pinned"],
+    // Not counted: still replayable, inside the margin, or in another state.
+    [0xf0000005, "pay_opening", new Date(at.getTime() - 23 * HOUR + 1), null, null],
+    [0xf0000006, "pay_opening", new Date(at.getTime() - 22 * HOUR), null, "cb-stuck-recent"],
+    [0xf000000c, "pay_opening", recent, new Date(at.getTime() - 5 * MINUTE + 1), null],
+    [0xf000000d, "pay_opening", recent, new Date(at.getTime() + 30 * MINUTE), "cb-stuck-open"],
+    [0xf0000007, "pay_open", new Date(at.getTime() - 40 * DAY), recent, null],
+    [0xf0000008, "pay_expired", new Date(at.getTime() - 40 * DAY), recent, "cb-stuck-expired"],
+    [0xf0000009, "paid_pending", new Date(at.getTime() - 40 * DAY), recent, null],
+  ];
+  await mapInOrder(rows, ([n, state, started, pinned, userId]) =>
+    db.query(
+      "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, sessionExpiresAt, userId, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+      [hmac(n), randomUUID(), state, started, pinned, userId, new Date(at.getTime() + DAY)],
+    ),
+  );
+  try {
+    const counted = await store.countStuckTeamCreates(writer, at);
+    assert.deepEqual(
+      { guest: counted.guest - before.guest, signedIn: counted.signedIn - before.signedIn },
+      { guest: 4, signedIn: 2 },
+    );
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      rows.map(([n]) => hmac(n)),
+    ]);
+  }
+});
+
+void test("team sessions past expiry: pay_open with a session, settled, inside a week, newest first, capped", async () => {
+  const MINUTE = 60 * 1000;
+  const insert = (rows: [number, string, string | null, Date][]) =>
+    mapInOrder(rows, ([n, state, sessionId, expiry]) =>
+      db.query(
+        "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, sessionId, sessionExpiresAt, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+        [hmac(n), randomUUID(), state, expiry, sessionId, expiry, new Date(expiry.getTime() + DAY)],
+      ),
+    );
+  // Far past every other test's rows, so only these fall in the week.
+  const at = new Date("2027-06-01T12:00:00.000Z");
+  const ago = (ms: number) => new Date(at.getTime() - ms);
+  const rows: [number, string, string | null, Date][] = [
+    [0xf1000001, "pay_open", "cs_test_team_open_a", ago(5 * MINUTE)],
+    [0xf1000002, "pay_open", "cs_test_team_open_b", ago(6 * DAY)],
+    // Not read: still settling, a week old, no session, or another state.
+    [0xf1000003, "pay_open", "cs_test_team_open_c", ago(5 * MINUTE - 1)],
+    [0xf1000004, "pay_open", "cs_test_team_open_d", ago(7 * DAY)],
+    [0xf1000005, "pay_open", null, ago(60 * MINUTE)],
+    [0xf1000006, "pay_opening", "cs_test_team_open_f", ago(60 * MINUTE)],
+    [0xf1000007, "pay_expired", "cs_test_team_open_g", ago(60 * MINUTE)],
+    [0xf1000008, "paid_pending", "cs_test_team_open_h", ago(60 * MINUTE)],
+  ];
+  // A second week, later still, with one row more than a run reads.
+  const later = new Date(at.getTime() + 30 * DAY);
+  const many: [number, string, string | null, Date][] = Array.from(
+    { length: store.TEAM_SESSION_CHECK_ROWS + 1 },
+    (_, n) => [
+      0xf2000000 + n,
+      "pay_open",
+      `cs_test_team_many_${n}`,
+      new Date(later.getTime() - 10 * MINUTE - n * 1000),
+    ],
+  );
+  await insert([...rows, ...many]);
+  try {
+    assert.deepEqual(await store.openTeamSessionsPastExpiry(writer, at), {
+      sessionIds: ["cs_test_team_open_a", "cs_test_team_open_b"],
+      capped: false,
+    });
+    const capped = await store.openTeamSessionsPastExpiry(writer, later);
+    assert.equal(capped.capped, true);
+    assert.equal(capped.sessionIds.length, store.TEAM_SESSION_CHECK_ROWS);
+    assert.equal(capped.sessionIds[0], "cs_test_team_many_0");
+    assert.ok(!capped.sessionIds.includes(`cs_test_team_many_${store.TEAM_SESSION_CHECK_ROWS}`));
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      [...rows, ...many].map(([n]) => hmac(n)),
+    ]);
   }
 });

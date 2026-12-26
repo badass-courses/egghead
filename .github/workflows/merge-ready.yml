@@ -11,7 +11,8 @@
 # reopening it, starts a new run.
 #
 # A new test workflow gets three lines here: its paths, its job, and its result.
-# Vercel's builds report by themselves, so the rule names them directly.
+# Vercel's builds report by themselves, so the rule can name them directly. Not
+# egghead-web's: Vercel doesn't build it for a pull request, so web-build.yml does.
 name: merge-ready
 
 on:
@@ -32,6 +33,8 @@ jobs:
       db-tests: ${{ steps.paths.outputs.db-tests }}
       builder-schema: ${{ steps.paths.outputs.builder-schema }}
       inngest-sync: ${{ steps.paths.outputs.inngest-sync }}
+      web-build: ${{ steps.paths.outputs.web-build }}
+      types: ${{ steps.paths.outputs.types }}
     steps:
       # The pull request merged into main, and the main it was merged into.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +110,30 @@ jobs:
               "scripts/inngest-sync*" \
               ".github/workflows/inngest-sync.yml" \
               ".github/workflows/merge-ready.yml")"
+            echo "web-build=$(changed \
+              "apps/web/**" \
+              "packages/**" \
+              "patches/**" \
+              "scripts/check-installed-patches.ts" \
+              "apps/builder-egghead/test/fixtures/live-schema.sql" \
+              "tsconfig.base.json" \
+              "**/package.json" \
+              "pnpm-lock.yaml" \
+              "pnpm-workspace.yaml" \
+              ".github/workflows/web-build.yml" \
+              ".github/workflows/merge-ready.yml")"
+            echo "types=$(changed \
+              "apps/**" \
+              "packages/**" \
+              "scripts/**" \
+              "patches/**" \
+              "tsconfig*.json" \
+              "turbo.json" \
+              "package.json" \
+              "pnpm-lock.yaml" \
+              "pnpm-workspace.yaml" \
+              ".github/workflows/types.yml" \
+              ".github/workflows/merge-ready.yml")"
           } | tee -a "$GITHUB_OUTPUT"
 
   db-tests:
@@ -124,12 +151,22 @@ jobs:
     if: needs.changes.outputs.inngest-sync == 'true'
     uses: ./.github/workflows/inngest-sync.yml
 
+  web-build:
+    needs: changes
+    if: needs.changes.outputs.web-build == 'true'
+    uses: ./.github/workflows/web-build.yml
+
+  types:
+    needs: changes
+    if: needs.changes.outputs.types == 'true'
+    uses: ./.github/workflows/types.yml
+
   # Without always() it would be skipped after a failure, and GitHub counts a
   # skipped check as passed.
   result:
     name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
     if: always()
-    needs: [changes, db-tests, builder-schema, inngest-sync]
+    needs: [changes, db-tests, builder-schema, inngest-sync, web-build, types]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -141,6 +178,8 @@ jobs:
             db-tests ${{ needs.changes.outputs.db-tests }} ${{ needs.db-tests.result }}
             builder-schema ${{ needs.changes.outputs.builder-schema }} ${{ needs.builder-schema.result }}
             inngest-sync ${{ needs.changes.outputs.inngest-sync }} ${{ needs.inngest-sync.result }}
+            web-build ${{ needs.changes.outputs.web-build }} ${{ needs.web-build.result }}
+            types ${{ needs.changes.outputs.types }} ${{ needs.types.result }}
         run: |
           ready=true
           if [ "$CHANGES" != success ]; then
