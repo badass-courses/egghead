@@ -298,6 +298,18 @@ export async function dispatchGrantEvent(
         if (needsPeriod && (!prepared.needed || prepared.start !== fresh.currentPeriodStart(id)))
           throw new Error("Grant roster or billing period changed after preflight; retry");
         const duplicates = beneficiaryCounts(rows);
+        // Some seats are left behind only because their holder isn't the owner. An import can
+        // make somebody the owner while this event waits for the grant locks, and the
+        // membership in this transaction's snapshot is then out of date. So those are read
+        // once more. Only a yes counts: anything else leaves the snapshot's answer.
+        const ownerWouldPass = candidates.filter(
+          (row) =>
+            decide(row, evidence).action === "skip" &&
+            decide({ ...row, payerEvidence: "owner" }, evidence).action === "update",
+        );
+        const newOwners = ownerWouldPass.length
+          ? await transaction.latestOwners(ownerWouldPass)
+          : new Set<string>();
         await mapInOrder(rows, async (row) => {
           if (
             !row.deleted &&
@@ -315,7 +327,8 @@ export async function dispatchGrantEvent(
             return;
           }
           const before = row.expiresAt;
-          const decision = decide(row, evidence);
+          const payerEvidence = newOwners.has(row.id) ? "owner" : (row.payerEvidence ?? "unknown");
+          const decision = decide({ ...row, payerEvidence }, evidence);
           if (decision.action === "update") await transaction.update(row, decision.expiresAt);
           outcomes.push({
             subscriptionId: id,
@@ -327,7 +340,7 @@ export async function dispatchGrantEvent(
                 ? extensionReasons[evidence.kind]
                 : decision.reason,
             before,
-            payerEvidence: row.payerEvidence ?? "unknown",
+            payerEvidence,
             organizationGrant: row.organizationGrant,
             sourceSeats: sub.seats,
             ...(roster.period.kind === "proved"

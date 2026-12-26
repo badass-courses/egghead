@@ -55,6 +55,9 @@ export interface GrantTransaction {
   mappings(subscriptionId: string): Promise<string[]>;
   /** Lock all rows in source-id order BEFORE the final fresh Stripe read. */
   lockGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
+  /** The ids of the grants whose holder is the account's owner, from the latest committed
+   * memberships instead of the snapshot. Locks them, so ask only when a yes changes something. */
+  latestOwners(grants: GrantBoundary[]): Promise<Set<string>>;
   update(grant: GrantBoundary, expiresAt: number): Promise<void>;
 }
 export interface GrantPreparation {
@@ -371,6 +374,10 @@ export class MemoryGrantStore implements GrantStore {
           }
           return grouped;
         },
+        latestOwners: async (grants) =>
+          new Set(
+            grants.filter((grant) => grant.payerEvidence === "owner").map((grant) => grant.id),
+          ),
         update: async (grant, expiresAt) => {
           const row = copy.get(grant.id);
           if (
