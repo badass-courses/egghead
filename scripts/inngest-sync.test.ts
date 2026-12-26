@@ -185,3 +185,7 @@ void test("an ignored deployment_status says why", () => {
     reason: 'event "push" is not a deploy event',
   });
 });
+
+void test("planted: main must refuse a pull request with a red check", () => {
+  assert.fail("planted");
+});
