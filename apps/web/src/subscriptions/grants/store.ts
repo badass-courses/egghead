@@ -24,6 +24,7 @@ export type GrantOutcome = {
     | "renewal_retries_exhausted";
   nextPaymentAttempt?: number | null;
   extensionLimit?: number;
+  confirmationRequestedAt?: number;
   invoiceLinePeriodStart?: number;
   previousPeriodStart?: number;
   payerEvidence?: GrantBoundary["payerEvidence"];

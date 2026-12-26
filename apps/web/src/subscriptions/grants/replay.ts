@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
+import type { ConfirmationReader } from "./confirmation";
 import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import { getGrantPeriodEnd, getGrantPeriodStart } from "./provider-period";
 import type { ReplayLineageFacts } from "./replay-lineage";
@@ -46,6 +47,7 @@ export async function replayGrantCopy(input: {
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
   readTeamPeriod?: TeamPeriodReader;
+  readConfirmation?: ConfirmationReader;
   lineageFacts?: ReplayLineageFacts;
   mapping: ReadonlyMap<string, readonly string[]>;
   grants: GrantBoundary[];
@@ -69,6 +71,7 @@ export async function replayGrantCopy(input: {
   if (input.catalogue) deps.catalogue = input.catalogue;
   if (input.pauseWaivers) deps.pauseWaivers = input.pauseWaivers;
   if (input.readTeamPeriod) deps.readTeamPeriod = input.readTeamPeriod;
+  if (input.readConfirmation) deps.readConfirmation = input.readConfirmation;
   const events = input.events.toSorted((a, b) => a.created - b.created || a.id.localeCompare(b.id));
   const eventTypes: Partial<Record<ShadowEvent["type"], number>> = {};
   for (const event of events) eventTypes[event.type] = (eventTypes[event.type] ?? 0) + 1;

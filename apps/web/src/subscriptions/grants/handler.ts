@@ -19,6 +19,7 @@ import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
 import { reportGrantWriterAlarm } from "./readiness";
 import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
+import type { ConfirmationReader } from "./confirmation";
 import type { TeamPeriodEvidence, TeamPeriodReader } from "./team-period";
 
 const evidenceKinds = {
@@ -120,6 +121,7 @@ export interface GrantDependencies {
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
   readTeamPeriod?: TeamPeriodReader;
+  readConfirmation?: ConfirmationReader;
   log: (summary: {
     name:
       | "subscription.grants.complete"
@@ -238,6 +240,7 @@ export async function dispatchGrantEvent(
         now,
         deps.catalogue,
         deps.pauseWaivers,
+        deps.readConfirmation,
       );
       assertBinding(fresh);
       if (
@@ -365,6 +368,9 @@ export async function dispatchGrantEvent(
                     ? {
                         nextPaymentAttempt: evidence.nextPaymentAttempt,
                         extensionLimit: evidence.extensionLimit,
+                        ...(evidence.confirmationRequestedAt === undefined
+                          ? {}
+                          : { confirmationRequestedAt: evidence.confirmationRequestedAt }),
                       }
                     : {}),
                 }
@@ -401,6 +407,7 @@ export async function dispatchGrantEvent(
         now,
         deps.catalogue,
         deps.pauseWaivers,
+        deps.readConfirmation,
       );
       const snapshot = preflight;
       // Avoid paid/lineage reads for known erased financial identities. This is
@@ -488,6 +495,9 @@ export async function dispatchGrantEvent(
           outcome.grantId &&
           outcome.reason !== "deleted_grant" &&
           outcome.payerEvidence === "unknown",
+      ).length,
+      payment_state_unclear: result.receipt.outcomes.filter(
+        (outcome) => outcome.evidenceReason === "payment_state_unclear",
       ).length,
       tenant_skipped: result.receipt.skippedSubscriptions,
       ownership_skipped: result.receipt.ownershipSkips,

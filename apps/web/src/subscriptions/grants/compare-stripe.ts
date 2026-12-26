@@ -87,6 +87,8 @@ export type GrantComparison = {
     running: number;
     groups: Record<CompareGroup, number>;
     behindWithoutOpenGrant: number;
+    /** Stripe still runs the plan, but access is already closed. */
+    pastDueWithoutOpenGrant: number;
     /** Somebody else's grant is right, the owner's isn't. */
     behindOwnerOnly: number;
     /** The same, but the one who ends earlier may or may not be the owner. */
@@ -223,6 +225,8 @@ export function compareGrantEnds(input: {
     });
   const unmappedSources = sourcesWithoutMapRow(input.grants, input.map, input.now);
   const count = (group: CompareGroup) => plans.filter((plan) => plan.group === group).length;
+  const withoutOpenGrant = (group: CompareGroup) =>
+    plans.filter((plan) => plan.group === group && plan.ourEnd === "none").length;
   const behindBesideRight = (owner: ComparedPlan["ownerBehind"]) =>
     plans.filter(
       (plan) =>
@@ -242,9 +246,8 @@ export function compareGrantEnds(input: {
         invoiceNotPaid: count("invoiceNotPaid"),
         adoptedTeam: count("adoptedTeam"),
       },
-      behindWithoutOpenGrant: plans.filter(
-        (plan) => plan.group === "behind" && plan.ourEnd === "none",
-      ).length,
+      behindWithoutOpenGrant: withoutOpenGrant("behind"),
+      pastDueWithoutOpenGrant: withoutOpenGrant("pastDue"),
       behindOwnerOnly: behindBesideRight("proven"),
       behindOwnerUnknown: behindBesideRight("possible"),
       plansWithEarlierGrants: plans.filter((plan) => plan.earlierGrantIds.length > 0).length,
