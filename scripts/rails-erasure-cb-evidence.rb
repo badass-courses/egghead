@@ -40,8 +40,10 @@ begin
   hashed_opt_outs = Hash.new { |h, k| h[k] = [] }
   live_users = Hash.new { |h, k| h[k] = [] }
   unhashed_bindings = Hash.new { |h, k| h[k] = [] }
-  # Whose address it was, if the log still named both. Custody receipts don't say.
-  logged_accounts = events.each_with_object({}) { |row, all| all[row.fetch('hmac')] = row['account'] if row['account'] }
+  # Whose address it was, if the log still named both. Custody receipts don't say, so
+  # this comes from the log even when a receipt gives the date.
+  logged_accounts = axiom.fetch('records').to_h { |row| [row.fetch('hmac'), row.fetch('account')] }
+  logged_digests = logged_accounts.keys.group_by { |digest| logged_accounts.fetch(digest) }
   logged_owners = {}
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   own_scrambled = ->(user) { /\Auser_#{user.id}_[0-9a-f]{8}@example\.com\z/.match?(user.email.to_s) }
@@ -77,7 +79,7 @@ begin
     contacts.any? { |contact| contact[:email] == user.email } &&
       contacts.all? { |contact| [user.email, user.email.sub('@', "_contact_#{contact.id}@")].include?(contact[:email]) }
   end
-  # What the account did in Rails since its last deletion completed. A failed read
+  # What the account did in Rails since its deletion completed. A failed read
   # stops the whole export, so a zero here was read. No session row proves little:
   # Rails removes it when somebody signs out.
   activity_since = lambda do |user, completed_at|
@@ -93,10 +95,7 @@ begin
     ErasureCbSupport.fact_family('users')
     User.select(:id, :email).find_each do |user|
       next if ErasureCbSupport.normalize_email(user.email).empty?
-      if own_scrambled.call(user)
-        account = ErasureCbSupport.rails_account_hmac(user.id, key)
-        logged_accounts.each { |digest, logged| logged_owners[digest] = user.id if logged == account }
-      end
+      logged_digests.fetch(ErasureCbSupport.rails_account_hmac(user.id, key), []).each { |logged| logged_owners[logged] = user.id }
       digest = hash_email.call(user.email)
       if targets.include?(digest)
         user_ids[digest] << user.id
@@ -163,12 +162,15 @@ begin
       else
         users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
       end
+      # If the log says whose address it was, the facts have to be that account's. The
+      # opt-out alone can lead to an older account. Then nobody is resolved here.
+      identified = apart || !logged_accounts.key?(digest) || users.map(&:id) == [logged_owners[digest]]
       customers = []
       subscriptions = []
       subscription_ids = []
       purchases = []
       live_subscription_count = 0
-      complete = users.length == 1
+      complete = users.length == 1 && identified
       users.each do |user|
         ErasureCbSupport.fact_family('bound_users')
         # Present in some live revisions, absent in the checked-in Rails schema.
@@ -235,7 +237,7 @@ begin
       authority_conflict = !!unresolved_custody && !upper_bound
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
-      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 && !apart ? users.first.id.to_s : nil, railsUserCount: users.length + newer_accounts.length + (apart ? older_ids.length : 0), authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 && identified && !apart ? users.first.id.to_s : nil, railsUserCount: users.length + newer_accounts.length + (apart ? older_ids.length : 0), authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
       if source_record
         extra[:authoritySource] = source_record.fetch('source')
         # A custody receipt doesn't say either of these.
@@ -250,8 +252,9 @@ begin
       extra[:previousSignInAt] = sign_ins.length > 1 ? iso.call(sign_ins.sort[-2]) : nil
       ips = users.flat_map { |u| %i[current_sign_in_ip last_sign_in_ip].map { |name| u.has_attribute?(name) ? u[name].to_s : '' } }
       extra[:sameSignInIp] = users.length == 1 && ips.uniq.length == 1 && !ips.first.empty?
-      last_completed_at = source_record && source_record['lastCompletedAt']
-      extra[:activityAfterDeletion] = activity_since.call(users.first, last_completed_at) if last_completed_at && users.length == 1
+      # A receipt has one completion, or only the time its run can't have started before.
+      ended_at = source_record && (source_record['lastCompletedAt'] || source_record['completedAt'] || source_record['erasedAt'])
+      extra[:activityAfterDeletion] = activity_since.call(users.first, ended_at) if ended_at && users.length == 1 && identified
       erasure_at = source_record&.fetch('erasedAt')
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
       ErasureCbSupport.fact_family('facts')

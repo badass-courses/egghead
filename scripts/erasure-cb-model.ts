@@ -761,6 +761,13 @@ export async function buildPlan(input: {
         (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
     );
     if (rail && afterErasure(date(rail.lastSignInAt)) && !signInFromDeletion(rail)) returned = true;
+    // A browser or an app that was still signed in needs no new sign-in.
+    if ((rail?.activityAfterDeletion ?? 0) > 0) returned = true;
+    if (
+      rail?.activityAfterDeletion === undefined &&
+      (rail?.lastDeletionCompletedAt || rail?.authoritySource === "custody-erase-receipt")
+    )
+      candidate.blockers.push("RAILS_ACTIVITY_NOT_READ");
     if (
       rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||
       rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))

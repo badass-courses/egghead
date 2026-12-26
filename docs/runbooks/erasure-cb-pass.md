@@ -114,9 +114,9 @@ Rails can note a sign-in or two from the browser someone deleted their account i
 - Every sign-in was at most 24 hours after the **first** logged start, `firstDeletionStartedAt`.
 - The last logged completion, `lastDeletionCompletedAt`, was at most 10 minutes after that start. Runs further apart hold, because what the account did between them isn't counted.
 - Rails keeps the latest sign-in and the one before it. If both are after the start, both have an IP address and it's the same one (`sameSignInIp`). The export says only yes or no, never the address.
-- The account did nothing in Rails after the last completion (`activityAfterDeletion` is 0). That counts lesson views and progress by `updated_at`, and access tokens, access grants and rows in `session_activations` by `created_at`. It counts from the completion because a client can still get a token while the deletion runs.
+- The account did nothing in Rails after the last completion (`activityAfterDeletion` is 0). That counts lesson views and progress by `updated_at`, and access tokens, access grants and rows in `session_activations` by `created_at`. It counts from the completion because a client can still get a token while the deletion runs. With a custody receipt it counts from the receipt's own completion, or from its `erasedAt` if it has none.
 
-A row in `session_activations` holds. No row proves nothing by itself, because Rails removes it when somebody signs out.
+Activity after the deletion is a return even without a new sign-in: a browser or an app can still be signed in from before. If the count is missing, the person holds with `RAILS_ACTIVITY_NOT_READ`. No row in `session_activations` proves nothing by itself, because Rails removes it when somebody signs out.
 
 Anything else is a return: a later sign-in, or anything dated after the erasure, such as a session, progress, a purchase or a subscription. If one of these facts is missing, the person holds. If one of the reads fails, the export stops and writes nothing. A custody receipt has no logged start, so there every later sign-in is a return.
 
@@ -132,7 +132,9 @@ The deleted person can go only when:
 
 `updated_at`, `current_sign_in_at` and the opt-out's own date never stand in for the start of the deletion. Receipts count the newer accounts and never name them.
 
-**An older deleted account on the same address.** Rails makes no new opt-out when a hashed one for the address already exists. So the only opt-out can belong to an account that had the address before and was deleted, too. The log then says whose address it was, and the binding has the source `log`. The older account is left out only if it's scrambled under its own id and its opt-out is hashed. If it's live, gone or anything else, the person holds.
+**An older deleted account on the same address.** Rails makes no new opt-out when a hashed one for the address already exists. So the only opt-out can belong to an account that had the address before and was deleted, too. The log then says whose address it was, and the binding has the source `log`. The older account is left out only if it's scrambled under its own id and its opt-out is hashed. If it's live, gone or anything else, the person holds. Without a newer account, too, the facts have to be those of the account the log names. If the opt-outs lead to another one, the evidence is `partial` without a resolved id, and the person holds.
+
+**A custody receipt doesn't name an account.** If the log doesn't either, only the opt-outs say whose facts these are, and that could be an older account that had the address before. The export can't tell. Its opt-out can be years older than the deletion for an ordinary person, too, so that date proves nothing. Whoever writes the receipt has to check that the Rails account they erased is the one the opt-outs name, and that the account on the new site has the same Rails id.
 
 ### Organizations from our Rails import
 

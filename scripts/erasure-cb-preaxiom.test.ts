@@ -504,6 +504,7 @@ void test("known Axiom and custody precedence; unresolved sources or binding dis
       const input = await fixture();
       input.facts.erasureAt = "2026-01-01T00:00:00Z";
       input.facts.authoritySource = source;
+      input.facts.activityAfterDeletion = 0;
       const plan = await planFixture(input);
       assert.equal(plan.candidates[0]?.authoritySource, source);
       assert.equal(plan.candidates[0]?.group, "delete");
@@ -835,6 +836,7 @@ async function withNewerAccount() {
     erasureAt: "2026-01-01T00:00:00.000Z",
     firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
     lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
+    activityAfterDeletion: 0,
     authoritySource: "axiom-completed-deletion-start",
     resolvedRailsUserId: null,
     railsUserCount: 2,
@@ -1121,6 +1123,35 @@ void test("a sign-in within a day of the deletion isn't a return when no address
   await sequence(returned, async ([name, facts, snapshot]) => {
     assert.equal(await groupAfterSignIn(facts, snapshot), "returned", name);
   });
+});
+
+// Someone still signed in from before needs no new sign-in to go on using Rails.
+void test("activity in Rails after the deletion is a return, with or without a new sign-in", async () => {
+  const log = {
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
+    authoritySource: "axiom-completed-deletion-start" as const,
+  };
+  const receipt = { authoritySource: "custody-erase-receipt" as const };
+  await sequence([log, receipt], async (source) => {
+    await sequence([null, "2025-12-31T00:00:00.000Z"], async (lastSignInAt) => {
+      const candidate = async (activityAfterDeletion: number | undefined) => {
+        const input = await fixture();
+        const erasureAt = "2026-01-01T00:00:00.000Z";
+        Object.assign(input.facts, { erasureAt, lastSignInAt, ...source, activityAfterDeletion });
+        return (await planFixture(input)).candidates[0];
+      };
+      const name = `${source.authoritySource}, last sign-in ${lastSignInAt}`;
+      assert.equal((await candidate(0))?.group, "delete", name);
+      assert.equal((await candidate(1))?.group, "returned", name);
+      const unread = await candidate(undefined);
+      assert.equal(unread?.group, "held: unresolved coverage", name);
+      assert.ok(unread?.blockers.includes("RAILS_ACTIVITY_NOT_READ"), name);
+    });
+  });
+  const newer = await withNewerAccount();
+  newer.facts.activityAfterDeletion = 1;
+  assert.equal((await planFixture(newer)).candidates[0]?.group, "returned");
 });
 
 void test("without a proven deletion date a newer account still holds, and so does older evidence", async () => {

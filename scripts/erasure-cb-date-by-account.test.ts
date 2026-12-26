@@ -333,6 +333,7 @@ const threeAccounts = (change?: (models: Models) => void): Case => ({
     change?.(models);
   },
 });
+const at = (time: string) => ({ created_at: time, updated_at: time });
 const setUser = (id: number, row: Record<string, unknown>) => (models: Models) => {
   Object.assign(models["User"]?.find((user) => user["id"] === id) ?? {}, row);
 };
@@ -415,6 +416,79 @@ void test("the log says whose address it was when an older deleted account still
   });
 });
 
+const withoutNewer = (models: Models) => {
+  models["User"] = models["User"]?.filter((user) => user["id"] !== 3) ?? [];
+};
+// Without a newer account, the opt-outs alone say whose facts to read. If the log names
+// somebody else, those facts aren't the deleted person's.
+void test("facts of another account than the log names never count as the person's", async () => {
+  const erasedAt = "2026-04-09T22:54:48.121Z";
+  const account = railsAccountHmac("2", key);
+  const viewed = (models: Models) => {
+    models["LessonView"] = [{ user_id: 4, ...at("2026-05-01T00:00:00.000Z") }];
+  };
+  const other: [string, Case][] = [
+    ["both deleted, and nobody has the address now", threeAccounts(withoutNewer)],
+    [
+      "the older one did something later",
+      threeAccounts((models) => {
+        withoutNewer(models);
+        viewed(models);
+      }),
+    ],
+    ["the log names an account that Rails doesn't have", { dated: [{ hmac, erasedAt }] }],
+    [
+      "the log names an account without an opt-out",
+      { dated: [{ hmac, erasedAt, account: railsAccountHmac("1", key) }] },
+    ],
+    [
+      "a receipt gives the date, and the log still names the account",
+      {
+        dated: [
+          { hmac, erasedAt: "2026-02-06T01:00:00.000Z", account: railsAccountHmac("1", key) },
+        ],
+        custody: {
+          completionBasis: "run-start-lower-bound",
+          erasedAt: "2026-02-06T00:59:00.000Z",
+          completedAt: "2026-02-06T01:00:01.000Z",
+          timeEvidence: [
+            {
+              source: "issued-command",
+              recordedAt: "2026-02-06T01:00:00.000Z",
+              receiptSha256: "a".repeat(64),
+            },
+          ],
+        },
+      },
+    ],
+  ];
+  await sequence(other, async ([name, input]) => {
+    const evidence = await evidenceFor(input);
+    assert.equal(evidence.resolvedRailsUserId, null, name);
+    assert.equal(evidence.coverage, "partial", name);
+    assert.equal(evidence.activityAfterDeletion, undefined, name);
+  });
+
+  // The usual case: log and opt-out name the same account, erased or not.
+  const usual: [string, Case][] = [
+    ["erased", { dated: [{ hmac, erasedAt, account }] }],
+    [
+      "opted out years before",
+      {
+        dated: [{ hmac, erasedAt, account }],
+        models: setOptOut({ created_at: "2019-01-01T00:00:00.000Z" }),
+      },
+    ],
+    ["has the address again", { dated: [{ hmac, erasedAt, account }], models: setEmail(address) }],
+  ];
+  await sequence(usual, async ([name, input]) => {
+    const evidence = await evidenceFor(input);
+    assert.equal(evidence.resolvedRailsUserId, "2", name);
+    assert.equal(evidence.coverage, "complete", name);
+    assert.equal(evidence.activityAfterDeletion, 0, name);
+  });
+});
+
 void test("a deletion the log names doesn't use the opt-outs to say whose address it was", async () => {
   // Account 2 has the hashed opt-out, and the log says the address was account 4's.
   const evidence = await evidenceFor({
@@ -426,7 +500,6 @@ void test("a deletion the log names doesn't use the opt-outs to say whose addres
   assert.equal(evidence.ownRailsUserId, "4");
 });
 
-const at = (time: string) => ({ created_at: time, updated_at: time });
 void test("what Rails says about sign-ins and activity after the deletion", async () => {
   const signIns = (row: Record<string, unknown>) => ({ models: setUser(2, row) });
   const later = "2026-12-01T11:00:00.000Z";
@@ -492,5 +565,16 @@ void test("what Rails says about sign-ins and activity after the deletion", asyn
   });
   assert.equal(resumed.activityAfterDeletion, 1);
   assert.equal((await evidenceFor({})).activityAfterDeletion, 0);
-  assert.equal((await evidenceFor({ custody: {} })).activityAfterDeletion, undefined);
+  // A receipt's own completion is where its count begins.
+  assert.equal((await evidenceFor({ custody: {} })).activityAfterDeletion, 0);
+  const afterReceipt = await evidenceFor({
+    custody: {},
+    models: (models) => {
+      models["LessonView"] = [
+        { user_id: 2, ...at("2026-02-06T01:00:00.000Z") },
+        { user_id: 2, ...at("2026-02-06T00:59:59.999Z") },
+      ];
+    },
+  });
+  assert.equal(afterReceipt.activityAfterDeletion, 1);
 });
