@@ -1423,7 +1423,9 @@ Last, the run reads Stripe for team checkouts, guest or signed-in, still
 `pay_open` though their session expired between 5 minutes and 7 days ago:
 newest first, at most 100 a run. Nothing else reads these rows, and nothing
 here writes. Each read has an 8-second limit and no retry, ten run at once,
-and a read that fails never stops the rest. These alerts carry counts alone:
+and a read that fails never stops the rest. No new ten start once 40 seconds
+of the step have gone, so it ends well inside the route's 300 seconds; their
+rows count as unread. These alerts carry counts alone:
 
 - `native-signup.team-sessions.paid-undelivered`: Stripe says the team
   session is `complete`, and no delivery moved the row on. A buyer paid for a
@@ -1431,19 +1433,24 @@ and a read that fails never stops the rest. These alerts carry counts alone:
   in that window, read each session, and for a `complete` one replay its
   delivery as under "Paid team delivery and production team writes". It
   repeats daily until the delivery lands, for up to a week after the session
-  expired.
+  expired, while the row stays among the newest 100 (see `capped`). Act on the
+  first one: a later run may not read the row again.
 - `native-signup.team-sessions.mismatch`: a session still open past its
   expiry (`open`), one Stripe doesn't have (`missing`), or another session or
   the other Stripe mode (`mismatched`). Pass it to the engineers.
 - `native-signup.team-sessions.unread`: a read failed or took more than 8
-  seconds. Those rows are read again the next day, so it is not a sign that
+  seconds, or its page never started (`notStarted`) because the step ran out
+  of time. Those rows are read again the next day, so it is not a sign that
   they are fine.
 - `native-signup.team-sessions.capped`: more than 100 rows fell in the week,
-  and the oldest were not read.
+  and the oldest were not read. Each day they slip further back, and after
+  the week no run reads them. Read the rest of the week by hand: every
+  `pay_open` row whose `sessionExpiresAt` is in the window, past the newest
+  100, each session read in Stripe, and a `complete` one handled as above.
 - `native-signup.team-sessions.no-stripe`: writes are on but Stripe is not
   configured, so nothing was read.
 
-Each run logs every count, and `capped`, in a
+Each run logs every count, `notStarted` and `capped` in a
 `native-signup-team-session-check` receipt. The check runs only after the
 steps before it succeed, and a failure in it never undoes them.
 
@@ -1642,8 +1649,9 @@ case codes with the review evidence in `advancePaymentAttempt`.
   when you took that list. It must be 5 minutes or more after the row's
   pinned `sessionExpiresAt`, or 23 hours after `attemptStartedAt` if none is
   pinned; the resolution refuses anything earlier. Complete means every
-  Checkout Session created since `attemptStartedAt`, read through the last
-  page. A match has `egghead_checkout_id` equal to the attempt's pin id (a
+  Checkout Session created since 10 minutes before `attemptStartedAt`, read
+  through the last page: Stripe stores `created` in whole seconds, and the
+  clocks can differ. The match below drops the extra sessions. A match has `egghead_checkout_id` equal to the attempt's pin id (a
   guest's: its intent id) and the attempt's `orderKey`. Stripe can't search
   sessions by metadata, so read the list, never a search. Uncertainty keeps
   the lock.

@@ -29,6 +29,10 @@ export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incom
 export const STUCK_TEAM_CREATE_ALERT = "native-signup.team-create.stuck";
 /** One Stripe read in the team session check, whatever the client does. */
 export const TEAM_SESSION_READ_TIMEOUT_MS = 8000;
+// No page starts once this much of the step has gone, so the step ends within
+// about 50 seconds (this plus one page's read limit), far inside the Inngest
+// route's 300 seconds. Rows on pages not started count as unread.
+export const TEAM_SESSION_CHECK_BUDGET_MS = 40_000;
 
 /** Value-free: the error class and, for our own fixed errors, the fixed message. */
 export function alertNativeSignupRetentionFailure({
@@ -222,7 +226,8 @@ export function runtimeTeamSessionStatus():
  * (openTeamSessionsPastExpiry) and counts what it finds. Nothing writes. A
  * `complete` one is a paid team order whose delivery never came. A read that
  * fails or takes longer than TEAM_SESSION_READ_TIMEOUT_MS counts as `unread`,
- * never as fine, and never stops the other reads.
+ * never as fine, and never stops the other reads. So does every row on a page
+ * not started within TEAM_SESSION_CHECK_BUDGET_MS.
  */
 export async function runTeamSessionCheck(
   deps: {
@@ -246,14 +251,27 @@ export async function runTeamSessionCheck(
     reportSubscriptionAlert("native-signup.team-sessions.no-stripe");
     return { kind: "skipped", reason: "no-stripe" } as const;
   }
-  const { sessionIds, capped } = await deps.list(getMembershipDatabase(), deps.now());
+  const startedAt = deps.now().getTime();
+  const { sessionIds, capped } = await deps.list(getMembershipDatabase(), new Date(startedAt));
   const pages = Array.from({ length: Math.ceil(sessionIds.length / RELEASE_PAGE) }, (_, n) =>
     sessionIds.slice(n * RELEASE_PAGE, (n + 1) * RELEASE_PAGE),
   );
+  let notStarted = 0;
   const read = (
-    await mapInOrder(pages, (page) =>
-      Promise.allSettled(page.map((sessionId) => withinReadLimit(status(sessionId)))),
-    )
+    await mapInOrder(pages, (page) => {
+      if (deps.now().getTime() - startedAt >= TEAM_SESSION_CHECK_BUDGET_MS) {
+        notStarted += page.length;
+        return Promise.resolve(
+          page.map(
+            (): PromiseSettledResult<TeamSessionStatus> => ({
+              status: "rejected",
+              reason: new TeamSessionReadLimit(),
+            }),
+          ),
+        );
+      }
+      return Promise.allSettled(page.map((sessionId) => withinReadLimit(status(sessionId))));
+    })
   ).flat();
   const count = (match: (result: PromiseSettledResult<TeamSessionStatus>) => boolean) =>
     read.filter(match).length;
@@ -272,16 +290,17 @@ export async function runTeamSessionCheck(
   if (paid) reportSubscriptionAlert("native-signup.team-sessions.paid-undelivered", { paid });
   if (open || missing || mismatched)
     reportSubscriptionAlert("native-signup.team-sessions.mismatch", { open, missing, mismatched });
-  if (unread) reportSubscriptionAlert("native-signup.team-sessions.unread", { unread });
+  if (unread) reportSubscriptionAlert("native-signup.team-sessions.unread", { unread, notStarted });
   if (capped)
     reportSubscriptionAlert("native-signup.team-sessions.capped", {
       rows: TEAM_SESSION_CHECK_ROWS,
     });
   reportSubscriptionReceipt("native-signup-team-session-check", {
     ...counts,
+    notStarted,
     capped: capped ? 1 : 0,
   });
-  return { kind: "checked", ...counts, capped } as const;
+  return { kind: "checked", ...counts, notStarted, capped } as const;
 }
 
 /**

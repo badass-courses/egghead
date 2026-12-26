@@ -1448,8 +1448,9 @@ export async function countStuckTeamCreates(database: Database, now: Date) {
 
 /** Team sessions read per daily run, newest first. */
 export const TEAM_SESSION_CHECK_ROWS = 100;
-/** How far back the daily run looks. A paid session older than this has
- * already alerted every day for a week. */
+/** How far back the daily run looks. A paid session older than this has had
+ * a week of daily runs; one pushed past the newest TEAM_SESSION_CHECK_ROWS was
+ * not read on those days, and `capped` said so. */
 export const TEAM_SESSION_CHECK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**

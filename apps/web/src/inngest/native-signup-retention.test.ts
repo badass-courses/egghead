@@ -43,6 +43,7 @@ import {
   runtimeSessionReader,
   runtimeTeamSessionStatus,
   STUCK_TEAM_CREATE_ALERT,
+  TEAM_SESSION_CHECK_BUDGET_MS,
   TEAM_SESSION_READ_TIMEOUT_MS,
   type TeamSessionStatus,
 } from "./native-signup-retention";
@@ -381,6 +382,7 @@ it("the registered daily job sweeps, then releases on the real writer with the r
       missing: 0,
       mismatched: 0,
       unread: 0,
+      notStarted: 0,
       capped: false,
     },
   });
@@ -541,13 +543,14 @@ describe("team sessions still pay_open past expiry", () => {
       missing: 0,
       mismatched: 0,
       unread: 0,
+      notStarted: 0,
       capped: false,
     });
     expect(list).toHaveBeenCalledExactlyOnceWith("writer", NOW);
     expect(log).not.toHaveBeenCalled();
     expect(info.mock.calls).toEqual([
       [
-        '[egghead-subscriptions] receipt=native-signup-team-session-check {"checked":2,"paid":0,"expired":2,"open":0,"missing":0,"mismatched":0,"unread":0,"capped":0}',
+        '[egghead-subscriptions] receipt=native-signup-team-session-check {"checked":2,"paid":0,"expired":2,"open":0,"missing":0,"mismatched":0,"unread":0,"notStarted":0,"capped":0}',
       ],
     ]);
   });
@@ -577,12 +580,13 @@ describe("team sessions still pay_open past expiry", () => {
       missing: 1,
       mismatched: 1,
       unread: 2,
+      notStarted: 0,
       capped: true,
     });
     expect(alerts(log)).toEqual([
       '[egghead-subscriptions] alert=native-signup.team-sessions.paid-undelivered {"paid":2}',
       '[egghead-subscriptions] alert=native-signup.team-sessions.mismatch {"open":1,"missing":1,"mismatched":1}',
-      '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":2}',
+      '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":2,"notStarted":0}',
       '[egghead-subscriptions] alert=native-signup.team-sessions.capped {"rows":100}',
     ]);
   });
@@ -605,12 +609,31 @@ describe("team sessions still pay_open past expiry", () => {
       expect(outcome).toMatchObject({ checked: 2, paid: 1, unread: 1 });
       expect(alerts(log)).toEqual([
         '[egghead-subscriptions] alert=native-signup.team-sessions.paid-undelivered {"paid":1}',
-        '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":1}',
+        '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":1,"notStarted":0}',
       ]);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("starts no page once its time budget is gone, and counts those rows unread", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    // The run's start, then one reading before each page.
+    const clock = [0, 0, TEAM_SESSION_CHECK_BUDGET_MS - 1, TEAM_SESSION_CHECK_BUDGET_MS];
+    let reads = 0;
+    const read = vi.fn(async () => "expired" as const);
+    const result = await check({
+      list: teamListed(Array.from({ length: 35 }, (_, n) => `cs_${n}`)),
+      status: () => read,
+      now: () => new Date(NOW.getTime() + (clock[reads++] ?? TEAM_SESSION_CHECK_BUDGET_MS)),
+    });
+    expect(result).toMatchObject({ checked: 35, expired: 20, unread: 15, notStarted: 15 });
+    expect(read).toHaveBeenCalledTimes(20);
+    expect(alerts(log)).toEqual([
+      '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":15,"notStarted":15}',
+    ]);
   });
 
   it("reads at most ten sessions at once", async () => {
