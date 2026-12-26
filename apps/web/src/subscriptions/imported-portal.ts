@@ -81,6 +81,11 @@ export function isStandInPlan(id: string) {
   return /^(?:sub_gift|sub|cus)_not_in_stripe(?:_|$)/.test(id);
 }
 
+/** Of those, a gift: nobody pays for it. */
+export function isGiftPlan(id: string) {
+  return isStandInPlan(id) && id.startsWith("sub_gift_");
+}
+
 /** Stripe plans the import ties to this member as the payer, not as a teammate.
  * For a team's owner any grant of the team counts, a seat's too. One plan with only
  * seat grants names no payer, and has to be refused, not taken for no plan.

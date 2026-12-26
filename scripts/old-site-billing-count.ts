@@ -36,6 +36,7 @@ import { replayGetFetch } from "../apps/web/src/subscriptions/grants/replay-fetc
 import {
   importedPlanOwner,
   importedPortal,
+  isGiftPlan,
   isStandInPlan,
   planPayers,
   type CustomerPlan,
@@ -127,6 +128,31 @@ export async function readCustomerPlans(
   return stripePlans(key, request, customerPlan)({ customer, status: "all" });
 }
 
+const missingPlan = z.object({ error: z.object({ code: z.literal("resource_missing") }) });
+
+/** Whether Stripe has this plan at all. Only its own "no such plan" is a no. */
+export async function knownToStripe(
+  key: string,
+  subscriptionId: string,
+  request: typeof fetch = fetch,
+): Promise<boolean> {
+  const send = scopedStripeFetch(replayGetFetch(request), "projection");
+  const response = await send(`https://api.stripe.com/v1/subscriptions/${subscriptionId}`, {
+    method: "GET",
+    redirect: "error",
+    cache: "no-store",
+    headers: { Authorization: `Bearer ${key}`, "Stripe-Version": "2024-06-20" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (response.ok) {
+    await response.body?.cancel();
+    return true;
+  }
+  if (response.status === 404 && missingPlan.safeParse(await stripeBody(response)).success)
+    return false;
+  throw new Error(`stripe_read_failed_${response.status}`);
+}
+
 const runs = ({ status }: { status: string }) =>
   RUNNING_PLAN_STATUSES.some((running) => running === status);
 
@@ -169,6 +195,9 @@ export type CountReason =
   /** Another plan of the same member is refused, and is named. This one may have
    * a problem of its own, which shows once the other is fixed. */
   | "other_plan_refused"
+  /** The import ties another plan to this member, and Stripe doesn't know it. The page
+   * asks for each of them, so it fails. */
+  | "member_has_unknown_plan"
   /** A row this count reads isn't in the shape the site expects. */
   | "row_unreadable";
 export type Outcome =
@@ -208,6 +237,9 @@ async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R
 }
 
 const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata);
+
+/** What the page's own read does for a plan Stripe doesn't know: it fails. */
+class UnknownPlan extends Error {}
 
 /** A bad row is one plan's answer. A failed read ends the count. */
 const isBadRow = (error: unknown) => error instanceof z.ZodError || error instanceof SyntaxError;
@@ -312,6 +344,8 @@ export async function countOldSiteBilling(input: {
   plans: readonly RunningPlan[];
   /** Every plan on a customer, ended ones too. */
   customerPlans: (customerId: string) => Promise<CustomerPlan[]>;
+  /** False when Stripe has no such plan. */
+  known: (subscriptionId: string) => Promise<boolean>;
   now: number;
   /** Null when no key was given, so nobody was checked. */
   blocked: ((email: string) => Promise<boolean>) | null;
@@ -339,10 +373,31 @@ export async function countOldSiteBilling(input: {
   );
   // Unpaid, paused or ended on Stripe, or on another Stripe account than this key's.
   const live = await liveSources(db, now);
-  const absent = map
-    .filter((row) => live.has(row.sourceId) && !running.has(row.id))
+  const absent = map.filter((row) => !running.has(row.id));
+  // With a closed grant too: the page asks for those as well.
+  const lookedUp = await inLanes(
+    absent.filter((row) => !isStandInPlan(row.id)),
+    async (row) => ({ ...row, known: await input.known(row.id) }),
+  );
+  const unknown = new Set(lookedUp.filter((row) => !row.known).map((row) => row.id));
+  const notOnStripe = lookedUp
+    .filter((row) => row.known && live.has(row.sourceId))
     .map((row) => row.id);
-  const notOnStripe = absent.filter((id) => !isStandInPlan(id));
+  const standIns = absent
+    .filter((row) => isStandInPlan(row.id) && live.has(row.sourceId))
+    .map((row) => row.id);
+  // Someone the old site invoices by hand pays, and the page can't tell. Without
+  // library access it would say Subscribe.
+  const invoiced = standIns.filter((id) => !isGiftPlan(id));
+  const invoicedPayers = [...(await planPayers(db, invoiced))].flatMap(([subscriptionId, payers]) =>
+    payers.map((userId) => ({ subscriptionId, userId })),
+  );
+  const invoicedWithoutAccess = (
+    await inLanes(invoicedPayers, async (payer) => ({
+      ...payer,
+      access: await hasLibraryAccess(db, payer.userId),
+    }))
+  ).filter((payer) => !payer.access);
   const owners = new Map<string, ReturnType<typeof importedPlanOwner>>();
   function ownerOf(plan: RunningPlan) {
     const known = owners.get(plan.id);
@@ -351,13 +406,17 @@ export async function countOldSiteBilling(input: {
     owners.set(plan.id, owner);
     return owner;
   }
-  const portals = new Map<string, Promise<ImportedPortal>>();
+  /** Null when the page can't read one of the member's plans. */
+  const portals = new Map<string, Promise<ImportedPortal | null>>();
   const members = new Map<string, { email: string; billingAddress: unknown }>();
   /** Plans on a customer that name no payer, with a map row or without.
    * Whose they were is not on record here, so somebody has to ask Rails. */
   const nameless: { customerId: string; subscriptionId: string }[] = [];
   const stripe: ReadStripe = {
-    runningPlan: async (id) => running.get(id) ?? null,
+    runningPlan: async (id) => {
+      if (unknown.has(id)) throw new UnknownPlan();
+      return running.get(id) ?? null;
+    },
     customerPlans: async (customerId) => {
       const found = await input.customerPlans(customerId);
       const payers = await planPayers(
@@ -375,7 +434,10 @@ export async function countOldSiteBilling(input: {
   function portalFor(userId: string) {
     const known = portals.get(userId);
     if (known) return known;
-    const portal = importedPortal(db, stripe, userId, now);
+    const portal = importedPortal(db, stripe, userId, now).catch((error: unknown) => {
+      if (error instanceof UnknownPlan) return null;
+      throw error;
+    });
     portals.set(userId, portal);
     return portal;
   }
@@ -398,6 +460,7 @@ export async function countOldSiteBilling(input: {
     if ("refusal" in owner) return { outcome: owner.refusal, userId: null, severalPlans: false };
     const { userId } = owner;
     const portal = await portalFor(userId);
+    if (!portal) return { outcome: "member_has_unknown_plan", userId, severalPlans: false };
     if (portal.state === "refused") {
       const elsewhere = portal.subscriptionId !== null && portal.subscriptionId !== plan.id;
       return {
@@ -484,8 +547,16 @@ export async function countOldSiteBilling(input: {
         /** The import still gives access for these, and Stripe doesn't have them
          * running. Many at once: the key is for another Stripe account. */
         importedButNotRunning: notOnStripe.length,
-        /** The same for gifts and invoiced customers. Stripe never had those. */
-        importedWithoutStripe: absent.length - notOnStripe.length,
+        /** The import names these, and Stripe never heard of them, though the id isn't
+         * one the old site made up. Their members get no page. Has to be 0. */
+        unknownToStripe: unknown.size,
+        /** Plans with an id the old site made up. They still give access. */
+        importedWithoutStripe: {
+          gifts: standIns.length - invoiced.length,
+          invoicedByHand: invoiced.length,
+          /** Their payers who'd be told to subscribe. */
+          invoicedPayersWithoutAccess: new Set(invoicedWithoutAccess.map((row) => row.userId)).size,
+        },
         /** Members with the owner role on a team, or a grant, whose running plan
          * somebody else pays for, or nobody we know. */
         ownersNotPaying: new Set(ownersNotPaying.map((row) => row.userId)).size,
@@ -529,6 +600,11 @@ export async function countOldSiteBilling(input: {
       plans: counted,
       unknownPlans,
       importedButNotRunning: notOnStripe,
+      unknownToStripe: [...unknown],
+      invoicedPayersWithoutAccess: invoicedWithoutAccess.map(({ subscriptionId, userId }) => ({
+        subscriptionId,
+        userId,
+      })),
       ownersNotPaying,
       newSitePlans: moved.map(({ plan, imported, recorded }) => ({
         subscriptionId: plan.id,
@@ -586,6 +662,7 @@ async function main(argv: readonly string[], env: Record<string, string | undefi
       db,
       plans,
       customerPlans: (customerId) => readCustomerPlans(key, customerId),
+      known: (subscriptionId) => knownToStripe(key, subscriptionId),
       now,
       blocked: blockKey
         ? createSuppressionCheck({

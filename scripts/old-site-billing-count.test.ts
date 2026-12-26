@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readCustomerPlans, readRunningPlans } from "./old-site-billing-count";
+import { knownToStripe, readCustomerPlans, readRunningPlans } from "./old-site-billing-count";
 import { privateScratchRoot } from "./private-scratch";
 
 const plan = (id: string, status: string, change: Record<string, unknown> = {}) => ({
@@ -62,6 +62,23 @@ void test("reads one listing page by page, with the customer, using GET only", a
     ["sub_1", "sub_2", "sub_3"],
   );
   assert.deepEqual(notRunning, { incomplete: 1, unpaid: 2 });
+});
+
+void test("a plan is unknown only when Stripe says so itself", async () => {
+  const asked: string[] = [];
+  const answer = (status: number, body: unknown) =>
+    knownToStripe("rk_synthetic", "sub_1", async (input, init) => {
+      asked.push(`${init?.method} ${typeof input === "string" ? new URL(input).pathname : ""}`);
+      return Response.json(body, { status });
+    });
+  assert.equal(await answer(200, plan("sub_1", "canceled")), true);
+  assert.equal(await answer(404, { error: { code: "resource_missing" } }), false);
+  await assert.rejects(answer(404, { error: { code: "other" } }), /stripe_read_failed_404/);
+  await assert.rejects(
+    answer(403, { error: { code: "resource_missing" } }),
+    /stripe_read_failed_403/,
+  );
+  assert.deepEqual([...new Set(asked)], ["GET /v1/subscriptions/sub_1"]);
 });
 
 void test("reads every plan on one customer, ended ones too", async () => {
