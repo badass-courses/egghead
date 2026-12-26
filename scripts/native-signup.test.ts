@@ -551,16 +551,20 @@ function checkoutDeps(
   lost: {
     readonly taken?: string | null;
     readonly sent?: "sent" | "refused" | "throws";
+    /** After a take: is the link still unspent with its offer lost? */
+    readonly stillLost?: boolean;
   } | null = null,
 ) {
   const calls: string[] = [];
+  let took = false;
   const deps: SignupCheckoutDeps = {
     lostOffer: async (token) => {
       if (lost) calls.push(`lost:${token === LINK}`);
-      return lost !== null;
+      return lost !== null && (!took || lost.stillLost === true);
     },
     takeForReissue: async (token) => {
       calls.push(`take:${token === LINK}`);
+      took = true;
       return lost?.taken === undefined ? EMAIL : lost.taken;
     },
     reissue: async (input) => {
@@ -662,7 +666,20 @@ void test("checkout click: when another click spent the lost-offer link first, t
     kind: "refused",
     reason: "checkout-pending",
   });
-  assert.deepEqual(calls, ["lost:true", "team:true", "take:true"]);
+  // Read again: spent by the other click, so it really is pending.
+  assert.deepEqual(calls, ["lost:true", "team:true", "take:true", "lost:true"]);
+});
+
+void test("checkout click: a lost-offer link that can't be taken and nobody spent says try again, not wait", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {
+    taken: null,
+    stillLost: true,
+  });
+  assert.deepEqual(await continueSignupCheckout(lostClick(), deps), {
+    kind: "refused",
+    reason: "checkout-retry",
+  });
+  assert.deepEqual(calls, ["lost:true", "team:true", "take:true", "lost:true"]);
 });
 
 void test("checkout click: a new link that wasn't sent never says check your email", async () => {
