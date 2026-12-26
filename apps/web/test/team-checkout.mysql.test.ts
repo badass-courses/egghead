@@ -3250,11 +3250,14 @@ for (const guest of [true, false]) {
 
 /** The email a start sends for this address, planned by the real dependencies.
  * Only the route is given: this database has no account lookup table. */
-const startEmail = (checkout: Checkout, kind: "cb_new" | "existing_cb_account") =>
-  planSignupStartEmail(
+async function startEmail(checkout: Checkout, kind: "cb_new" | "existing_cb_account") {
+  const planned = await planSignupStartEmail(
     { emailNormalized: checkout.email, plan: "annual", origin: MEMBERSHIP_ORIGIN },
     { ...runtimeSignupStartDeps(), route: async () => ({ kind }) },
   );
+  assert.ok(planned);
+  return planned;
+}
 /** Close a held order with the operator's own script, as after its refund. */
 async function closeOrder({ order, opened, email }: Checkout) {
   const connection = await getEggheadMysqlPool().getConnection();

@@ -7,10 +7,12 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
+import { reserveSend } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
+import { runtimeSignupStartDeps } from "../src/signup/native-signup-runtime";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import type { SubscriptionState } from "../src/subscriptions/lifecycle";
@@ -440,11 +442,59 @@ describe("invitee send window", () => {
     expect(await reserveTeamInviteSend(auth(), `other-${email}`, now)).toBe(true);
     const later = new Date(now.getTime() + 5 * 60 * 1000 + 1000);
     expect(await reserveTeamInviteSend(auth(), email, later)).toBe(true);
+    // A held sign-up has a window of its own, so neither mail blocks the other.
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(true);
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(false);
+    // The window is five minutes, not less.
+    const almost = new Date(now.getTime() + 5 * 60 * 1000 - 1000);
+    expect(await reserveSend(auth(), "signup-held-send", email, almost)).toBe(false);
+    expect(await reserveSend(auth(), "signup-held-send", email, later)).toBe(true);
     // The marker names no address.
     const marks = await rows(
-      "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%'",
+      "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%' OR identifier LIKE 'signup-held-send:%'",
     );
+    expect(marks.length).toBeGreaterThanOrEqual(3);
     expect(JSON.stringify(marks)).not.toContain(email);
+  });
+
+  it("two held sign-ups at once, as production wires them: exactly one sends", async () => {
+    const email = `held-${RUN}@example.invalid`;
+    const { reserveSend: reserve } = runtimeSignupStartDeps();
+    const now = new Date();
+    const both = await Promise.all([reserve(email, now), reserve(email, now)]);
+    expect(both.filter(Boolean)).toHaveLength(1);
+    // It is the sign-up window, and it is still taken.
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(false);
+    expect(await reserveTeamInviteSend(auth(), email, now)).toBe(true);
+  });
+
+  it("only a taken window means already sent: a failed save alarms, and names nobody", async () => {
+    const email = `lost-${RUN}@example.invalid`;
+    const base = auth();
+    const real = base.execute.bind(base);
+    const client = new Proxy(base, {
+      get: (target, property) =>
+        property === "execute"
+          ? async (...args: Parameters<typeof real>) => {
+              const statement: unknown = args[0];
+              if (statement === AUTH_QUERY_FINGERPRINTS.createToken)
+                throw Object.assign(new Error(`lost ${email}`), { code: "ECONNRESET" });
+              return real(...args);
+            }
+          : Reflect.get(target, property),
+    });
+    const now = new Date();
+    const lost = reserveSend(client, "signup-held-send", email, now);
+    await expect(lost).rejects.toThrow(/^Send window: store failed$/);
+    // An invite is refused as before, and now says so.
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await reserveTeamInviteSend(client, email, now)).toBe(false);
+    expect(logged.mock.calls).toEqual([
+      ["[team] Invitee send limit could not be saved alert=team-invite-window-failed"],
+    ]);
+    logged.mockRestore();
+    // Nothing was saved, so the next request can send.
+    expect(await reserveSend(auth(), "signup-held-send", email, now)).toBe(true);
   });
 
   // Opus and Astra r2 N1: renewing an expired window must have one winner.
