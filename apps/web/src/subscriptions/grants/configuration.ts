@@ -6,6 +6,7 @@ import type { GrantDependencies } from "./handler";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
 import { getEggheadRuntime } from "../../runtime";
 import { createTeamPeriodReader } from "./team-period";
+import { createConfirmationReader } from "./confirmation";
 
 /** Construct per verified request; never cache these deadline-bearing dependencies.
  * No reader/admin/auth credential fallback.
@@ -40,6 +41,7 @@ function buildGrantDependencies(
     pauseWaivers,
     stripe: createShadowStripeReader(key, read),
     readTeamPeriod: createTeamPeriodReader(key, read),
+    readConfirmation: createConfirmationReader(key, read),
     log: (summary) => {
       const unknown = summary.counts["payer_evidence_unknown"] ?? 0;
       if (unknown > 0)

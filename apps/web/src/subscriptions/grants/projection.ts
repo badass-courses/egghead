@@ -4,6 +4,7 @@ import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import { getGrantPeriodStart } from "./provider-period";
+import { CONFIRMATION_WINDOW_SECONDS, type ConfirmationReader } from "./confirmation";
 
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
@@ -23,6 +24,7 @@ const invoice = z.object({
   auto_advance: z.boolean().optional(),
   created: z.number().int().nonnegative().optional(),
   next_payment_attempt: z.number().int().nonnegative().nullable().optional(),
+  payment_intent: reference,
   status: z.enum(["draft", "open", "paid", "uncollectible", "void"]).nullable(),
   subscription: reference,
   parent: z
@@ -50,6 +52,8 @@ export type PaidEvidence =
       invoiceStatus: "draft" | "open";
       nextPaymentAttempt: number | null;
       extensionLimit: number;
+      /** When the bank's confirmation was asked for, if that is what Stripe waits for. */
+      confirmationRequestedAt?: number;
     }
   | { kind: "retries_exhausted"; invoiceId: string; invoiceStatus: "open"; periodStart: number }
   | { kind: "pause_waiver"; invoiceId: string; manifestSha256: string; invoiceStatus: "void" }
@@ -61,11 +65,15 @@ export type PaidEvidence =
         | "latest_invoice_missing"
         | "invoice_not_paid"
         | "renewal_not_collecting"
+        | "payment_state_unclear"
         | "invoice_subscription_mismatch"
         | "paid_line_does_not_cover_period"
         | "status_ineligible";
       invoiceStatus?: z.infer<typeof invoice>["status"];
     };
+
+/** How long an unclear payment is worth another delivery before the grant is left alone. */
+export const UNCLEAR_PAYMENT_RETRY_SECONDS = 86400;
 
 /** Preserve shadow's tenant/ownership/access projection. Unlike observation-only
  * shadow, the writer re-fetches even subscription deletion payloads from Stripe.
@@ -77,6 +85,7 @@ export async function projectFreshGrantEvent(
   observedAt: number,
   catalogue?: TenantCatalogue,
   pauseWaivers?: PauseWaiverPolicy,
+  readConfirmation?: ConfirmationReader,
 ) {
   const subscriptions = new Map<string, z.infer<typeof details>>();
   const periodStarts = new Map<string, number | null>();
@@ -184,7 +193,32 @@ export async function projectFreshGrantEvent(
         return { kind: "refused", reason: "paid_line_does_not_cover_period" };
       if (current.status === "open" && current.next_payment_attempt === undefined)
         throw new Error("Fresh invoice retry state missing");
-      if (current.status === "open" && current.next_payment_attempt === null)
+      if (current.status === "open" && current.next_payment_attempt === null) {
+        // No next attempt can also mean that the bank waits for the member. Never guess:
+        // without a reader this event is retried instead of closing access.
+        if (!readConfirmation) throw new Error("Payment confirmation reader missing");
+        const now = Math.floor(observedAt / 1000);
+        const confirmation = await readConfirmation(
+          { id: latest, paymentIntentId: referenceId(current.payment_intent) ?? null },
+          now,
+        );
+        if (confirmation.kind === "requested")
+          return {
+            kind: "renewal_in_progress",
+            invoiceId: latest,
+            invoiceStatus: "open",
+            nextPaymentAttempt: null,
+            confirmationRequestedAt: confirmation.requestedAt,
+            extensionLimit: Math.min(
+              periodEnd,
+              confirmation.requestedAt + CONFIRMATION_WINDOW_SECONDS,
+            ),
+          };
+        if (confirmation.kind === "unclear") {
+          if (now - event.created <= UNCLEAR_PAYMENT_RETRY_SECONDS)
+            throw new Error("Payment may still wait for a confirmation; retry");
+          return { kind: "refused", reason: "payment_state_unclear", invoiceStatus: "open" };
+        }
         return {
           kind: "retries_exhausted",
           invoiceId: latest,
@@ -195,6 +229,7 @@ export async function projectFreshGrantEvent(
               .map((line) => line.period.start),
           ),
         };
+      }
       if (current.status === "draft") {
         if (current.auto_advance !== true || subscriptions.get(id)?.pause_collection !== null)
           return { kind: "refused", reason: "renewal_not_collecting", invoiceStatus: "draft" };
