@@ -5547,7 +5547,6 @@ void test("BLOBs commit as hash/length and real FK children delete before alphab
           z.object({
             table: z.string(),
             column: z.string(),
-            estimatedRows: z.union([z.number(), z.string(), z.null()]),
           }),
         ),
         foreignKeys: z.array(z.object({ child: z.string(), parent: z.string() })),
