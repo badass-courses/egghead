@@ -443,18 +443,21 @@ export function packageImports(files: string[]): string[] {
   return [...new Set(folders)].toSorted((a, b) => a.localeCompare(b));
 }
 
-/** The package names a package.json takes from the workspace: `workspace:` dependencies and peer dependencies. */
-export function workspaceNames(manifest: unknown): string[] {
+/**
+ * Every package name a package.json needs: its dependencies and peer
+ * dependencies, whatever the version says. Which of them are ours is up to
+ * the folders: see workspaceDependencies.
+ */
+export function dependencyNames(manifest: unknown): string[] {
   const { dependencies, peerDependencies } = workspaceManifest.parse(manifest);
-  return Object.entries({ ...dependencies, ...peerDependencies })
-    .filter(([, version]) => version.startsWith("workspace:"))
-    .map(([name]) => name);
+  const names = [...Object.keys(dependencies ?? {}), ...Object.keys(peerDependencies ?? {})];
+  return [...new Set(names)].toSorted((a, b) => a.localeCompare(b));
 }
 
 /** The workspace packages one package needs. */
 export function workspaceDependencies(folder: string): string[] {
   if (!isFile(`${folder}/package.json`)) return [];
-  return workspaceNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
+  return dependencyNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
     const found = packageDirectory(name);
     return found?.startsWith("packages/") ? [found] : [];
   });

@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   databaseSuites,
+  dependencyNames,
   directImports,
   globPattern,
   isDatabaseSuite,
@@ -21,7 +22,6 @@ import {
   unrunSuites,
   withPackageDependencies,
   workspaceDependencies,
-  workspaceNames,
   workflowFiles,
 } from "./merge-ready-paths";
 
@@ -157,20 +157,23 @@ for (const { name, file } of workflows) {
 
 void test("a package that an imported package needs counts too, and so on until nothing new comes", () => {
   // The catalog store names @egghead/workshop-catalog; workshops comes only through its package.json.
-  assert.deepEqual(workspaceDependencies("packages/workshop-catalog"), ["packages/workshops"]);
-  assert.deepEqual(workspaceDependencies("packages/discounts"), ["packages/core"]);
-  assert.deepEqual(withPackageDependencies(["packages/workshop-catalog"]), [
-    "packages/workshop-catalog",
-    "packages/workshops",
-  ]);
-  // Peer dependencies count; versions not from the workspace and dev dependencies don't.
+  // The real packages: what's expected must be there; more may come later.
+  assert.ok(workspaceDependencies("packages/workshop-catalog").includes("packages/workshops"));
+  assert.ok(workspaceDependencies("packages/discounts").includes("packages/core"));
+  assert.ok(withPackageDependencies(["packages/workshop-catalog"]).includes("packages/workshops"));
+  // Names that aren't ours don't become folders.
+  assert.ok(
+    workspaceDependencies("packages/discounts").every((folder) => folder.startsWith("packages/")),
+  );
+  // Dependencies and peer dependencies count whatever their version says, a
+  // name in both counts once, and dev dependencies don't count.
   assert.deepEqual(
-    workspaceNames({
+    dependencyNames({
       dependencies: { "@egghead/a": "workspace:*", zod: "^4.0.0" },
-      peerDependencies: { "@egghead/b": "workspace:^" },
+      peerDependencies: { "@egghead/a": "^1.0.0", "@egghead/b": "^1.0.0" },
       devDependencies: { "@egghead/c": "workspace:*" },
     }),
-    ["@egghead/a", "@egghead/b"],
+    ["@egghead/a", "@egghead/b", "zod"],
   );
   // Further steps and loops, on a made-up graph.
   const graph = new Map([
