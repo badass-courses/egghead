@@ -490,7 +490,12 @@ void describe("managed team grants end after the paid-to day", () => {
     const removals = [
       { key: "k", kind: "membership_revoke", railsUserIds: [PERSON], to: null },
       { key: "l", kind: "membership_update", railsUserIds: [PERSON], to: { ...to, seat: false } },
-      { key: "m", kind: "entitlement_update", railsUserIds: [], to: { ...to, expiresAt: null } },
+      {
+        key: "m",
+        kind: "entitlement_update",
+        railsUserIds: [],
+        to: { ...to, entitlementType: "t", expiresAt: null },
+      },
     ];
     const text = serializePlan({
       managedOtherRemovals: removals,
@@ -559,6 +564,7 @@ void describe("managed team grants end after the paid-to day", () => {
     const { ops } = approved.otherRemovals;
     assert.ok(ops.length > 0);
     assert.ok(ops.every((op) => op.kind === "entitlement_update" && op.to?.expiresAt === at(30)));
+    assert.ok(ops.every((op) => op.to?.entitlementType === "egghead_all_access_subscription"));
     // The same rows, shortened further.
     const further = listOf(shorter(20));
     assert.deepEqual(

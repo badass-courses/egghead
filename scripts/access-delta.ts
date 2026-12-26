@@ -506,6 +506,7 @@ async function main() {
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
     writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
+    maxExportAgeMs,
   };
   const db = getEggheadDatabase();
 
@@ -581,6 +582,7 @@ async function main() {
           ...(onlyUsers ? { onlyUsers } : {}),
           runtime: safety.runtime,
           managedOtherRemovals: built.backingGrants.managedEnds.otherRemovals.ops,
+          keptForWriterSha256: built.writerPlans.kept.sha256,
         }),
       );
       outcome = { planFile: planPath };
@@ -608,6 +610,10 @@ async function main() {
         maxExportAgeMs,
         exhaustedCapturedAtMs: exhausted === null ? null : Date.parse(exhausted.list.capturedAt),
         freshPlanSha256: planSha256(selectedOps),
+        keptForWriter:
+          plan.keptForWriterSha256 === null
+            ? null
+            : { reviewed: plan.keptForWriterSha256, now: built.writerPlans.kept.sha256 },
         ...(mode === "resume"
           ? {
               resume: {

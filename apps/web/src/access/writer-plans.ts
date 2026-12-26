@@ -118,6 +118,9 @@ export interface WriterDatesInput {
   readonly entitlements: ReadonlyMap<string, ExpectedEntitlement>;
   /** Rows Rails would give if it still showed their plan as paid: the person has the seat. */
   readonly notPaidIds: ReadonlySet<string>;
+  /** The person still has a seat on a plan Rails doesn't show as paid, maybe under another id. */
+  readonly seatedUnpaid: (row: CbEntitlement) => boolean;
+  /** The export's plans that have an account. */
   readonly subscriptions: ReadonlyMap<string, Pick<RailsSubscription, "status">>;
   /** Rails' own period end per plan, as ISO. */
   readonly railsEnd: (planId: string) => string | null;
@@ -133,6 +136,8 @@ export interface WriterDates {
   readonly entitlements: Map<string, ExpectedEntitlement>;
   /** Grants Rails would give that are not given. */
   readonly notGiven: readonly ExpectedEntitlement[];
+  /** Grants that aren't given, or that end before Rails says they do: Rails' version of each. */
+  readonly lessThanRails: readonly ExpectedEntitlement[];
   /** Rows Rails no longer backs that stay, and whether they still give access. */
   readonly kept: ReadonlyMap<string, "open" | "ended">;
   readonly differences: readonly PlanDifference[];
@@ -155,6 +160,11 @@ export function writerDates(input: WriterDatesInput): WriterDates {
   const rowById = new Map(rows.map((row) => [row.id, row]));
   const entitlements = new Map(input.entitlements);
   const notGiven: ExpectedEntitlement[] = [];
+  const lessThanRails: ExpectedEntitlement[] = [];
+  const noteEarlier = (row: ExpectedEntitlement, end: string | null) => {
+    if (end !== null && (row.expiresAt === null || Date.parse(end) < Date.parse(row.expiresAt)))
+      lessThanRails.push(row);
+  };
   const kept = new Map<string, "open" | "ended">();
   const differences: PlanDifference[] = [];
   const differs = (
@@ -194,6 +204,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
         row.id,
         withEnd(row, existing.expiresAt, existing.metadata["currentPeriodEnd"] ?? null),
       );
+      noteEarlier(row, existing.expiresAt);
       differs(planId, row.id, "grant_date_kept", existing.expiresAt);
       continue;
     }
@@ -201,12 +212,14 @@ export function writerDates(input: WriterDatesInput): WriterDates {
     if (end === null) {
       entitlements.delete(row.id);
       notGiven.push(row);
+      lessThanRails.push(row);
       if (existing?.deletedAt === null) kept.set(row.id, "ended");
       differs(planId, row.id, "not_given", null);
       continue;
     }
     if (sameMoment(row.expiresAt, end)) continue;
     entitlements.set(row.id, withEnd(row, end, end));
+    noteEarlier(row, end);
     differs(planId, row.id, "given_plan_date", end);
   }
 
@@ -222,7 +235,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
       continue;
     const inExport = input.subscriptions.has(planId);
     // In the export and paid, or the person's seat is gone: Rails decides who sits in a team.
-    if (inExport && !input.notPaidIds.has(row.id)) continue;
+    if (inExport && !input.notPaidIds.has(row.id) && !input.seatedUnpaid(row)) continue;
     if (!plans.isOpen(row)) {
       // Never delete it: the writer can only move the end of a row that is there.
       kept.set(row.id, "ended");
@@ -240,6 +253,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
   return {
     entitlements,
     notGiven,
+    lessThanRails,
     kept,
     differences: differences.toSorted(
       (a, b) =>

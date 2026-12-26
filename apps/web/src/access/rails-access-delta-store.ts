@@ -76,6 +76,16 @@ export const DEFAULT_READ_OPTIONS: SnapshotReadOptions = {
   consistent: true,
 };
 
+/** The plans with a `GrantSubscriptionMap` row. Fails closed: "none" would let Rails' dates win. */
+export function mappedPlanIds(rows: unknown): string[] {
+  if (!Array.isArray(rows)) throw new Error("GrantSubscriptionMap did not return rows");
+  return rows.map((row: unknown) => {
+    const sourceId = textOrNull(asRecord(row)["sourceId"]);
+    if (sourceId === null) throw new Error("GrantSubscriptionMap has a row without a sourceId");
+    return sourceId;
+  });
+}
+
 export class UserCreateCollisionError extends Error {
   override readonly name = "UserCreateCollisionError";
 }
@@ -371,11 +381,7 @@ async function readAll(
   const [mapRows] = await reader.execute(
     sql`SELECT sourceId FROM GrantSubscriptionMap ORDER BY sourceId`,
   );
-  const mappedSourceIds = (Array.isArray(mapRows) ? mapRows : []).map((row: unknown) => {
-    const sourceId = textOrNull(asRecord(row)["sourceId"]);
-    if (sourceId === null) throw new Error("GrantSubscriptionMap has a row without a sourceId");
-    return sourceId;
-  });
+  const mappedSourceIds = mappedPlanIds(mapRows);
   const membershipRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({

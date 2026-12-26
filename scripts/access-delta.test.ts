@@ -1003,6 +1003,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 2 * 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: null,
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals(base), []);
@@ -1037,6 +1038,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: null,
       gate: { pass: true, failures: [] },
     });
     assert.equal(refusals.length, 1);
@@ -1065,6 +1067,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: null,
       gate: { pass: true, failures: [] },
     });
     assert.deepEqual(refusals, ["the saved plan was computed against a different database host"]);
@@ -1090,6 +1093,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       maxExportAgeMs: 2 * 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: null,
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals({ ...base, nowMs: NOW_MS + 119 * 60_000 }), []);
@@ -2007,6 +2011,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       maxExportAgeMs: 3_600_000,
       exhaustedCapturedAtMs: null,
       freshPlanSha256: "anything: resume compares ops, not the sha",
+      keptForWriter: null,
       resume: { freshOpsOutsidePlan: 0 },
       gate: { pass: true, failures: [] },
     });
@@ -5502,6 +5507,46 @@ void describe(
         const settled = await images();
         await load("again", behind, ["--exhausted", list]);
         assert.deepEqual(await images(), settled, "a second run writes nothing");
+
+        const setEnd = (person: string, hours: number) =>
+          query(
+            "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
+            [new Date(at(hours)), writerPlanOf(person)],
+          );
+        // The writer missed a renewal Rails knows about. The apply can run hours
+        // after the export, so the grant has to last past that and a day more.
+        const ahead = await exportOf("ahead.jsonl", [
+          line(endsSoon, "active", at(1), [added]),
+          line(over, "active", at(600)),
+          line(retrying, "past_due", at(700)),
+          line(gaveUp, "past_due", at(700)),
+          line(unmapped, "past_due", at(700)),
+        ]);
+        const gateOf = async (name: string, extra: readonly string[] = []) =>
+          (await runCli(ahead, path.join(dir, name), ["--exhausted", list, ...extra])).stderr;
+        await setEnd(over, 0.3);
+        assert.match(
+          await gateOf("missed"),
+          /gate FAIL[^]*1 people Rails calls paid would have no/,
+        );
+        await setEnd(over, 27);
+        assert.match(await gateOf("lasts"), /gate pass/);
+        assert.match(await gateOf("longer", ["--max-export-age", "4h"]), /gate FAIL/);
+        await setEnd(over, 8760);
+
+        // The writer ends a plan between the review and the apply. It is no op, but it was reviewed.
+        const kept = path.join(dir, "kept");
+        await runCli(behind, kept, ["--exhausted", list]);
+        await setEnd(missing, -1);
+        const moved = await runCli(behind, kept, [
+          "--exhausted",
+          list,
+          ...write,
+          await planShaIn(kept),
+        ]);
+        assert.equal(moved.code, 1);
+        assert.match(moved.stderr, /left to the grant writer changed since the reviewed dry run/);
+        await setEnd(missing, 4800);
 
         // Somebody checked Stripe: that plan did end.
         const ruling = ["--mapped-plan", `${writerPlanOf(missing)}=rails`];

@@ -198,6 +198,7 @@ const planFile = z.object({
           .object({
             userId: z.string().nullable(),
             organizationId: z.string().nullable(),
+            entitlementType: z.string().optional(),
             /** An entitlement's new end; null is no end. */
             expiresAt: iso.optional(),
             /** Whether a membership still has its seat. */
@@ -207,6 +208,8 @@ const planFile = z.object({
       }),
     )
     .default([]),
+  /** sha256 of the rows and seats left to the grant writer. Null in older plans. */
+  keptForWriterSha256: z.string().nullable().default(null),
 });
 
 const cursorFile = z.object({
@@ -255,6 +258,7 @@ export function serializePlan(input: {
   onlyUsers?: string[];
   runtime?: string;
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
+  keptForWriterSha256?: string;
 }): string {
   const file: DeltaPlanFile = {
     format: PLAN_FORMAT,
@@ -271,6 +275,7 @@ export function serializePlan(input: {
     ...(input.onlyUsers ? { onlyUsers: input.onlyUsers } : {}),
     ...(input.runtime ? { runtime: input.runtime } : {}),
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
+    keptForWriterSha256: input.keptForWriterSha256 ?? null,
   };
   return `${JSON.stringify(file)}\n`;
 }
