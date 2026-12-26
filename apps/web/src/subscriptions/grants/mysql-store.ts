@@ -139,6 +139,15 @@ const customerMappings = z.tuple([
   z.array(z.object({ id: z.string(), customerId: z.string(), userId: z.string().nullable() })),
   z.unknown(),
 ]);
+async function readMembers(db: GrantConnection, wanted: string[], lock: "" | " FOR SHARE") {
+  if (!wanted.length) return [];
+  return membershipRows.parse(
+    await db.execute(
+      `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id IN (${wanted.map(() => "?").join(",")})${lock}`,
+      wanted,
+    ),
+  )[0];
+}
 async function sentinelCustomers(db: GrantConnection, customerIds: string[], lock: boolean) {
   const ids = [...new Set(customerIds)].toSorted();
   if (!ids.length) return [];
@@ -506,6 +515,7 @@ export function createMysqlGrantStore(
                 return await duplicateReceipt(db, completed);
               }
             const locked = new Map<string, GrantBoundary>();
+            const lockedRows = new Map<string, z.infer<typeof grantRow>>();
             const transaction: GrantTransaction = {
               sentinelCustomers: async (ids) => sentinelCustomers(db, ids, true),
               mappings: async (id) =>
@@ -548,17 +558,8 @@ export function createMysqlGrantStore(
                       ),
                   ),
                 ];
-                const readMembers = async (wanted: string[], lock: "" | " FOR SHARE") =>
-                  wanted.length
-                    ? membershipRows.parse(
-                        await db.execute(
-                          `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id IN (${wanted.map(() => "?").join(",")})${lock}`,
-                          wanted,
-                        ),
-                      )[0]
-                    : [];
                 const byMembership = new Map(
-                  (await readMembers(ids, "")).map((member) => [member.id, member]),
+                  (await readMembers(db, ids, "")).map((member) => [member.id, member]),
                 );
                 // The grants above are the latest rows, but this plain read sees the
                 // snapshot from before the wait for their locks. A membership that came
@@ -566,7 +567,7 @@ export function createMysqlGrantStore(
                 // "unknown". Only a locking read sees it. Not for every row: a team
                 // change locks memberships before grants, and could deadlock with this.
                 const unseen = ids.filter((id) => !byMembership.has(id));
-                for (const member of await readMembers(unseen, " FOR SHARE"))
+                for (const member of await readMembers(db, unseen, " FOR SHARE"))
                   byMembership.set(member.id, member);
                 const grants = await mapInOrder(
                   selectedRows,
@@ -599,6 +600,7 @@ export function createMysqlGrantStore(
                         : await readPayerEvidence(row, async (id) => byMembership.get(id)),
                   }),
                 );
+                for (const row of selectedRows) lockedRows.set(row.id, row);
                 for (const grant of grants) {
                   const sourceRows = result.get(grant.sourceId);
                   if (!sourceRows) throw new Error("Grant mapping mismatch");
@@ -606,6 +608,28 @@ export function createMysqlGrantStore(
                   sourceRows.push(grant);
                 }
                 return result;
+              },
+              latestOwners: async (grants) => {
+                const asked = grants.map((grant) => {
+                  const row = lockedRows.get(grant.id);
+                  if (!row || locked.get(grant.id) !== grant)
+                    throw new Error("Payer read without matching locked row");
+                  return row;
+                });
+                const ids = asked.flatMap((row) =>
+                  row.organizationMembershipId ? [row.organizationMembershipId] : [],
+                );
+                const latest = new Map(
+                  (await readMembers(db, [...new Set(ids)].toSorted(), " FOR SHARE")).map(
+                    (member) => [member.id, member],
+                  ),
+                );
+                const owners = await mapInOrder(asked, async (row) =>
+                  (await readPayerEvidence(row, async (id) => latest.get(id))) === "owner"
+                    ? [row.id]
+                    : [],
+                );
+                return new Set(owners.flat());
               },
               update: async (grant, expiresAt) => {
                 if (
