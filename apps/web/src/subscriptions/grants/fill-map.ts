@@ -1,5 +1,7 @@
+import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
+import { NotCompared, prepareComparison, reportNotCompared } from "./compare-stripe";
 import { planGrantMapping } from "./mapping";
 import { fillGrantMapTransaction } from "./fill-map-transaction";
 import { assertSameGrantDatabase, grantDatabaseOptions } from "./mysql-store";
@@ -43,11 +45,28 @@ export async function fillGrantMap(env: Record<string, string | undefined>, appl
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const mode = process.argv[2];
-    if (process.argv.length !== 3 || !["--dry-run", "--apply"].includes(mode ?? ""))
+    const { values } = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        "dry-run": { type: "boolean" },
+        apply: { type: "boolean" },
+        out: { type: "string" },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+    if (Boolean(values.apply) === Boolean(values["dry-run"]))
       throw new Error("Expected explicit mapping mode");
-    console.info(JSON.stringify(await fillGrantMap(process.env, mode === "--apply")));
-  } catch {
+    if (values.apply) {
+      // Settings and file first: a fill that nobody can compare must not start.
+      const comparison = await prepareComparison(process.env, values.out);
+      console.info(JSON.stringify(await fillGrantMap(process.env, true)));
+      // After the insert, not before it: from here on the grant writer handles a
+      // new payment, and one that came earlier shows up as a plan that is behind.
+      process.exitCode = await comparison.run();
+    } else console.info(JSON.stringify(await fillGrantMap(process.env, false)));
+  } catch (error) {
+    if (error instanceof NotCompared) reportNotCompared(error);
     console.error(
       JSON.stringify({
         name: "subscription.grants.map.failed",

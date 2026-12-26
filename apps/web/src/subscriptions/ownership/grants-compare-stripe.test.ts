@@ -1,0 +1,335 @@
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import mysql from "mysql2/promise";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  compareGrantEnds,
+  compareWithStripe,
+  prepareComparison,
+  readCompareRows,
+  readRunningPlans,
+  type RunningPlan,
+} from "../grants/compare-stripe";
+import * as snapshots from "../grants/read-snapshot";
+import { createShadowStripeReader } from "../shadow/stripe-reader";
+
+const NOW = 1_800_000_000;
+const HOUR = 3600;
+const END = NOW + 300 * 24 * HOUR;
+
+const plan = (id: string, change: Partial<RunningPlan> = {}): RunningPlan => ({
+  id: `sub_${id}`,
+  status: "active",
+  current_period_end: END,
+  latest_invoice: { status: "paid" },
+  ...change,
+});
+const grant = (sourceId: string, expiresAt: number | null, id = `grant-${sourceId}`) => ({
+  id,
+  sourceId,
+  expiresAt,
+  deleted: false,
+});
+const noRows = async () => ({
+  map: new Map<string, string>(),
+  grants: [],
+  adoptedSourceIds: new Set<string>(),
+});
+/** The reader only sends strings. */
+const queryOf = (input: unknown) => {
+  if (typeof input !== "string") throw new Error("Expected a string URL");
+  return new URL(input).searchParams;
+};
+const compareOne = (
+  running: RunningPlan,
+  grants: ReturnType<typeof grant>[],
+  adopted: string[] = [],
+) =>
+  compareGrantEnds({
+    running: [running],
+    map: new Map([[running.id, "1"]]),
+    grants,
+    adoptedSourceIds: new Set(adopted),
+    now: NOW,
+  }).plans[0];
+
+describe("comparing one mapped plan", () => {
+  it.each([
+    { name: "the same end", ours: END, group: "upToDate" },
+    { name: "a later end", ours: END + HOUR, group: "upToDate" },
+    { name: "exactly an hour earlier", ours: END - HOUR, group: "upToDate" },
+    { name: "more than an hour earlier", ours: END - HOUR - 1, group: "behind" },
+    { name: "a grant without an end", ours: null, group: "upToDate" },
+    { name: "a grant that has ended", ours: NOW, group: "behind" },
+  ])("$name: $group", ({ ours, group }) => {
+    expect(compareOne(plan("a"), [grant("1", ours)])?.group).toBe(group);
+  });
+
+  it("a plan without a grant, or with a deleted one, is behind", () => {
+    expect(compareOne(plan("a"), [])).toMatchObject({ group: "behind", ourEnd: "none" });
+    expect(compareOne(plan("a"), [{ ...grant("1", END), deleted: true }])).toMatchObject({
+      group: "behind",
+      ourEnd: "none",
+    });
+    expect(compareOne(plan("a"), [grant("2", END)])).toMatchObject({ group: "behind" });
+  });
+
+  it("past due plans, trials, unpaid invoices and adopted teams have their own group", () => {
+    const early = [grant("1", NOW + HOUR)];
+    expect(compareOne(plan("a", { status: "past_due" }), early)?.group).toBe("pastDue");
+    expect(compareOne(plan("a", { status: "trialing" }), early)?.group).toBe("trialing");
+    for (const status of ["open", "draft", "void", null])
+      expect(compareOne(plan("a", { latest_invoice: { status } }), early)?.group).toBe(
+        "invoiceNotPaid",
+      );
+    expect(compareOne(plan("a"), [], ["1"])?.group).toBe("adoptedTeam");
+    expect(compareOne(plan("a"), [], ["2"])?.group).toBe("behind");
+    expect(compareOne(plan("a", { latest_invoice: null }), early)?.group).toBe("behind");
+  });
+
+  it("the latest grant decides, and an earlier one beside it is only listed", () => {
+    const grants = [grant("1", NOW + HOUR, "early"), grant("1", END, "right")];
+    expect(compareOne(plan("a"), grants)).toMatchObject({
+      group: "upToDate",
+      ourEnd: END,
+      earlierGrantIds: ["early"],
+    });
+    expect(compareOne(plan("a"), [grant("1", NOW + HOUR), grant("1", null, "x")])).toMatchObject({
+      group: "upToDate",
+      ourEnd: "no end",
+    });
+  });
+});
+
+it("counts each group, and leaves out plans without a map row", () => {
+  const { counts, plans } = compareGrantEnds({
+    running: [
+      plan("right"),
+      plan("short"),
+      plan("none"),
+      plan("retry", { status: "past_due" }),
+      plan("unmapped"),
+    ],
+    map: new Map([
+      ["sub_right", "1"],
+      ["sub_short", "2"],
+      ["sub_none", "3"],
+      ["sub_retry", "4"],
+      ["sub_ended", "5"],
+    ]),
+    grants: [grant("1", END), grant("2", NOW + HOUR), grant("4", NOW + HOUR)],
+    adoptedSourceIds: new Set(),
+    now: NOW,
+  });
+  expect(counts).toEqual({
+    mapped: 5,
+    running: 4,
+    groups: { upToDate: 1, behind: 2, pastDue: 1, trialing: 0, invoiceNotPaid: 0, adoptedTeam: 0 },
+    behindWithoutOpenGrant: 1,
+    plansWithEarlierGrants: 0,
+  });
+  expect(plans.map((row) => row.stripeSubscriptionId)).not.toContain("sub_unmapped");
+});
+
+describe("reading Stripe", () => {
+  it("asks for each running status with the invoice, page by page", async () => {
+    const asked: string[] = [];
+    const request: typeof fetch = async (input) => {
+      const query = queryOf(input);
+      expect(query.get("expand[]")).toBe("data.latest_invoice");
+      const after = query.get("starting_after");
+      asked.push(`${query.get("status")}${after ? ` after ${after}` : ""}`);
+      const first = query.get("status") === "active" && !after;
+      return Response.json({ data: [plan(first ? "a" : `${asked.length}`)], has_more: first });
+    };
+    const running = await readRunningPlans(createShadowStripeReader("synthetic", request));
+    expect(asked).toEqual(["past_due", "trialing", "active", "active after sub_a", "past_due"]);
+    expect(running).toHaveLength(5);
+  });
+
+  it("a plan that changes between two lists counts once, as last seen", async () => {
+    let pastDueReads = 0;
+    const running = await readRunningPlans({
+      subscriptions: async (_customer, filter) => {
+        if (filter?.status === "active") return [plan("a")];
+        if (filter?.status !== "past_due") return [];
+        pastDueReads += 1;
+        return pastDueReads === 2 ? [plan("a", { status: "past_due" })] : [];
+      },
+    });
+    expect(running).toEqual([plan("a", { status: "past_due" })]);
+  });
+
+  it.each([
+    ["the request fails", async () => Promise.reject(new Error("sub_private 500"))],
+    ["an invoice isn't expanded", async () => [{ ...plan("a"), latest_invoice: "in_1" }]],
+    ["the period is missing", async () => [{ ...plan("a"), current_period_end: null }]],
+  ])("not compared when %s", async (_name, subscriptions) => {
+    const rows = vi.fn();
+    await expect(compareWithStripe({ stripe: { subscriptions }, rows })).rejects.toMatchObject({
+      name: "NotCompared",
+      stage: "stripe",
+      message: "Grants were not compared with Stripe: stripe",
+    });
+    expect(rows).not.toHaveBeenCalled();
+  });
+
+  it("not compared when the last page fails", async () => {
+    const request: typeof fetch = async (input) =>
+      queryOf(input).has("starting_after")
+        ? new Response("sub_private", { status: 400 })
+        : Response.json({ data: [plan("a")], has_more: true });
+    await expect(
+      compareWithStripe({
+        stripe: createShadowStripeReader("synthetic", request),
+        rows: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ stage: "stripe" });
+  });
+
+  it("not compared when no mapped plan runs, or our rows can't be read", async () => {
+    const stripe = { subscriptions: async () => [plan("a")] };
+    await expect(compareWithStripe({ stripe, rows: noRows })).rejects.toMatchObject({
+      stage: "no_running_plans",
+    });
+    await expect(
+      compareWithStripe({ stripe, rows: async () => Promise.reject(new Error("private")) }),
+    ).rejects.toMatchObject({ stage: "database" });
+  });
+});
+
+describe("the command", () => {
+  const reader = "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead";
+  const env = { STRIPE_SHADOW_READ_KEY: "synthetic", GRANT_REPLAY_CB_READER_URL: reader };
+  let directory = "";
+  let stripePlans: RunningPlan[] = [];
+  let marked: unknown[] = [];
+  const sql: string[] = [];
+  beforeEach(async () => {
+    directory = await mkdtemp(
+      join(process.env["TMPDIR"] || join(homedir(), ".cache"), "grant-compare-"),
+    );
+    stripePlans = [plan("a"), plan("b")];
+    marked = [];
+    sql.length = 0;
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    vi.stubGlobal("fetch", async (input: string) =>
+      Response.json({
+        data: stripePlans.filter((row) => row.status === new URL(input).searchParams.get("status")),
+        has_more: false,
+      }),
+    );
+    const connection = {
+      query: async (text: string) => {
+        sql.push(text);
+        return [
+          text.includes("GrantSubscriptionMap")
+            ? [
+                { stripeSubscriptionId: "sub_a", sourceId: "1" },
+                { stripeSubscriptionId: "sub_b", sourceId: "2" },
+              ]
+            : marked,
+          [],
+        ];
+      },
+      end: vi.fn(async () => undefined),
+    };
+    vi.spyOn(mysql, "createConnection").mockResolvedValue(
+      Object.assign(Object.create(null), connection),
+    );
+    vi.spyOn(snapshots, "readImportedGrants").mockResolvedValue([
+      {
+        ...grant("1", END),
+        beneficiary: "synthetic",
+        organizationGrant: false,
+        teamBilling: false,
+      },
+    ]);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const run = async (name: string) => {
+    const out = join(directory, name);
+    const code = await (await prepareComparison(env, out)).run();
+    return { code, out, printed: vi.mocked(console.info).mock.calls.flat().join("\n") };
+  };
+
+  it("exits 2 for a plan that is behind, prints counts only and saves the ids privately", async () => {
+    const { code, out, printed } = await run("behind.json");
+    expect(code).toBe(2);
+    expect(JSON.parse(printed)).toMatchObject({
+      name: "subscription.grants.compared",
+      running: 2,
+      groups: { upToDate: 1, behind: 1 },
+    });
+    expect(printed).not.toContain("sub_");
+    const saved: unknown = JSON.parse(await readFile(out, "utf8"));
+    expect(saved).toMatchObject({
+      plans: [
+        {
+          stripeSubscriptionId: "sub_b",
+          sourceId: "2",
+          ourEnd: "none",
+          stripeEnd: new Date(END * 1000).toISOString(),
+        },
+      ],
+    });
+    expect((await stat(out)).mode & 0o777).toBe(0o600);
+    expect(sql.every((text) => text.startsWith("SELECT "))).toBe(true);
+  });
+
+  it("exits 0 when only known reasons are left, and still lists them", async () => {
+    stripePlans = [plan("a"), plan("b", { status: "past_due" })];
+    const { code, out } = await run("fine.json");
+    expect(code).toBe(0);
+    expect(JSON.parse(await readFile(out, "utf8"))).toMatchObject({
+      counts: { groups: { pastDue: 1 } },
+      plans: [{ stripeSubscriptionId: "sub_b", group: "pastDue" }],
+    });
+  });
+
+  it("reads an adopted team by its marker, and a broken marker means not compared", async () => {
+    const handover = { state: "adopted", sourceId: "2", organizationId: "org" };
+    marked = [{ organizationId: "org", fields: JSON.stringify({ handover }) }];
+    expect((await readCompareRows(reader)).adoptedSourceIds).toEqual(new Set(["2"]));
+    expect((await run("adopted.json")).code).toBe(0);
+    marked = [{ organizationId: "other", fields: { handover } }];
+    expect((await run("broken.json")).code).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(
+      JSON.stringify({ name: "subscription.grants.not_compared", stage: "database" }),
+    );
+  });
+
+  it("exits 1 when Stripe refuses, and prints none of its answer", async () => {
+    vi.stubGlobal("fetch", async () => new Response("sub_private", { status: 401 }));
+    const { code, printed } = await run("refused.json");
+    expect(code).toBe(1);
+    expect(printed).toBe("");
+    expect(vi.mocked(console.error).mock.calls).toEqual([
+      [JSON.stringify({ name: "subscription.grants.not_compared", stage: "stripe" })],
+    ]);
+  });
+
+  it("refuses a missing setting or an existing file before it reads anything", async () => {
+    await run("once.json");
+    const before = await readFile(join(directory, "once.json"), "utf8");
+    vi.mocked(mysql.createConnection).mockClear();
+    const refused = { name: "NotCompared", stage: "configuration" };
+    await expect(prepareComparison(env, join(directory, "once.json"))).rejects.toMatchObject(
+      refused,
+    );
+    await expect(prepareComparison(env, undefined)).rejects.toMatchObject(refused);
+    await expect(
+      prepareComparison({ ...env, STRIPE_SHADOW_READ_KEY: undefined }, join(directory, "new.json")),
+    ).rejects.toMatchObject(refused);
+    expect(await readFile(join(directory, "once.json"), "utf8")).toBe(before);
+    expect(mysql.createConnection).not.toHaveBeenCalled();
+  });
+});
