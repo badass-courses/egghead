@@ -324,6 +324,26 @@ void describe("a missing grant on a mapped plan", () => {
     assert.deepEqual(beside(5, written(at(HOUR))).analysis.paidWithoutAccess, []);
   });
 
+  void test("the writer never moves a kept grant on a plan that isn't mapped", () => {
+    // Stripe gave up, and they paid just after the list was made.
+    const paidSince = (mapped: boolean, extra: Line[] = [], rulings = {}) =>
+      run([plan("active", at(330)), ...extra], written(at(5), { mapped }), {
+        exhausted: [PLAN],
+        rulings,
+      });
+    const short = paidSince(false);
+    assert.equal(endOf(short.after, seatRow()), at(5));
+    assert.deepEqual(short.plan.writerPlans.notGiven, []);
+    assert.deepEqual(short.analysis.paidWithoutAccess, [
+      { railsUserId: PERSON, railsAccountSubscriptionIds: [PLAN], exhausted: true },
+    ]);
+    assert.match(failures(short).join(), /if they paid, capture the list again/);
+    assert.deepEqual(failures(paidSince(false, [], { [PLAN]: "writer" })), []);
+    assert.deepEqual(paidSince(false, [giftFor(331)]).analysis.paidWithoutAccess, []);
+    assert.equal(paidSince(false, [giftFor(329)]).analysis.paidWithoutAccess.length, 1);
+    assert.deepEqual(paidSince(true).analysis.paidWithoutAccess, [], "the writer moves this one");
+  });
+
   void test("the writer missed a renewal: access must last until the latest apply, and a day more", () => {
     // An apply can run two hours after the export.
     const latest = 1 + 2 * HOUR;
@@ -368,16 +388,18 @@ void describe("a missing grant on a mapped plan", () => {
     assert.deepEqual(later.analysis.paidWithoutAccess, []);
   });
 
-  void test("a grant that names no Rails user stops the run instead of passing unseen", () => {
+  void test("a grant without a Rails user or an end stops the run instead of passing unseen", () => {
     const { source, plan: made, after } = run([plan("active", at(27))], written(at(-3)), quiet);
     const row = made.writerPlans.lessThanRails.find((entry) => entry.userId !== null);
     assert.ok(row);
-    const nameless = { ...row, metadata: {} };
-    const writerPlans = { ...made.writerPlans, lessThanRails: [nameless] };
-    assert.throws(
-      () => paidWithoutAccess(source, { writerPlans }, after, NOW, NO_WRITER_PLAN_OPTIONS),
-      /names no Rails user/,
-    );
+    const check = (change: Partial<typeof row>) => {
+      const writerPlans = { ...made.writerPlans, lessThanRails: [{ ...row, ...change }] };
+      return paidWithoutAccess(source, { writerPlans }, after, NOW, NO_WRITER_PLAN_OPTIONS);
+    };
+    assert.throws(() => check({ metadata: {} }), /names no Rails user/);
+    // Rails' side never gives a plan without a paid-to date, so this can't be right either.
+    assert.throws(() => check({ expiresAt: null }), /has no end in Rails/);
+    assert.equal(check({}).length, 1);
   });
 
   void test("a trial or a cancelled plan gives nothing on Rails' side, so nothing is missing", () => {
@@ -646,6 +668,46 @@ void describe("a seat removed in Rails", () => {
     assert.equal(isLive(result.after, seatRow("8502")), false);
   });
 
+  void test("a grant under a new seat id that ends sooner needs a ruling", () => {
+    const SOONER = /would make way for one of the same person that ends sooner: 9501;/;
+    const renamed = [plan("active", at(27), [["8509", PERSON], second])];
+    /** Their open grant under the old id, and maybe one under the new id. */
+    const before = (oldEnd: string | null, newEnd?: string): CbSnapshot => {
+      const base = edit(written(at(10), { seats }), (row) =>
+        row.id === seatRow() ? { expiresAt: oldEnd } : {},
+      );
+      const old = base.entitlements.find((row) => row.id === seatRow());
+      assert.ok(old);
+      const newRow = Object.assign({}, old, { id: seatRow("8509"), expiresAt: newEnd });
+      return newEnd === undefined
+        ? base
+        : { ...base, entitlements: [...base.entitlements, newRow] };
+    };
+    const change = (start: CbSnapshot, rulings = {}) =>
+      run(renamed, start, { people, pro: [], rulings });
+    const asks = (result: Run, rulings = {}) =>
+      failures(result, { mappedPlanRulings: rulings }).join();
+
+    // No end before, and now the colleague's.
+    const result = change(before(null));
+    assert.equal(isLive(result.after, seatRow()), false);
+    assert.equal(endOf(result.after, seatRow("8509")), at(10));
+    assert.match(asks(result), SOONER);
+    const chosen = { ...result, analysis: analysisForUsers(result.analysis, [THIRD]) };
+    assert.doesNotMatch(asks(chosen), SOONER);
+    for (const ruling of ["rails", "writer"] as const) {
+      const rulings = { [PLAN]: ruling };
+      assert.doesNotMatch(asks(change(before(null), rulings), rulings), SOONER);
+    }
+    // Both open: only a later one that closes counts.
+    assert.match(asks(change(before(at(20), at(10)))), SOONER);
+    assert.doesNotMatch(asks(change(before(at(10), at(20)))), SOONER);
+    assert.doesNotMatch(asks(change(before(at(10), at(10)))), SOONER);
+    // The usual case: the plan's date comes along.
+    assert.doesNotMatch(asks(change(before(at(10)))), SOONER);
+    assert.doesNotMatch(asks(change(before(at(-1)))), SOONER);
+  });
+
   void test("the owner's open grant closes only after a ruling, a removed member's as before", () => {
     const CLOSES = /owner of a mapped plan has no seat on it in Rails.*: 9501;/;
     const inTeam = (first: ReturnType<typeof member>[], ends = at(30)) =>
@@ -707,6 +769,7 @@ void describe("a seat removed in Rails", () => {
           railsUserId: SECOND,
           openAndDeletedInRails: false,
           openAndOwner: false,
+          openAndReplacedSooner: false,
         },
       ]);
     }
@@ -890,6 +953,31 @@ void describe("who covers an old legacy grant on a mapped plan", () => {
     const stays = importOver(renamed, team([]), { exhausted: [PLAN] });
     assert.equal(isLive(stays.after, seatRow()), true);
     assert.equal(isLive(stays.after, legacyRow), false);
+  });
+
+  void test("the grant of their current seat, before one under an old seat id", () => {
+    // Both are open and Stripe gave up: the old one closes.
+    const renamed = plan("active", at(30), [["8509", PERSON], second]);
+    const start = team([]);
+    const old = start.entitlements.find((row) => row.id === seatRow());
+    assert.ok(old);
+    const both = (current: string) => {
+      const now = Object.assign({}, old, { id: seatRow("8509"), expiresAt: current });
+      return [
+        { ...start, entitlements: [now, ...start.entitlements] },
+        { ...start, entitlements: [...start.entitlements, now] },
+      ];
+    };
+    for (const before of both(at(HOUR))) {
+      const result = importOver(renamed, before, { exhausted: [PLAN] });
+      assert.equal(isLive(result.after, seatRow()), false);
+      assert.equal(isLive(result.after, legacyRow), true);
+      assert.deepEqual(result.plan.coveredLegacy, []);
+    }
+    for (const before of both(at(9))) {
+      const result = importOver(renamed, before, { exhausted: [PLAN] });
+      assert.equal(result.plan.coveredLegacy[0]?.accountGrantEndsAt, at(9));
+    }
   });
 
   void test("nor the plan's date once Stripe gave up, because nobody gets it", () => {

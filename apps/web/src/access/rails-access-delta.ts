@@ -2029,6 +2029,8 @@ export interface WriterPlanReport {
     readonly openAndDeletedInRails: boolean;
     /** Open, and its person owns the plan but has no seat on it in Rails: they may be the payer. */
     readonly openAndOwner: boolean;
+    /** Open, and the same person's grant that takes its place ends sooner. */
+    readonly openAndReplacedSooner: boolean;
   }[];
   /** Exhausted plans that neither the export (with an account) nor any row knows. */
   readonly unknownExhausted: readonly string[];
@@ -2440,7 +2442,7 @@ export function computeDeltaPlan(
           projectionIds.entitlement(accountSeatKey(planId, memberMembershipId(accountId, member))),
         ),
     );
-    const own = openPlanRows.find(
+    const ownRows = openPlanRows.filter(
       (row) =>
         row.sourceId === planId &&
         row.userId !== null &&
@@ -2448,6 +2450,8 @@ export function computeDeltaPlan(
         // Under another id it stays only while Rails has no newer grant to replace it.
         ((paid && seatIds.has(row.id)) || (plans.writerWins(planId) && (!paid || exhausted))),
     );
+    // One under an older seat id can close while the current seat's is open.
+    const own = ownRows.find((row) => seatIds.has(row.id)) ?? ownRows[0];
     // This import gives them a missing grant with the date of the plan's open one.
     if (own === undefined) return paid && !exhausted ? plans.planEnd(planId) : null;
     const railsEnd = railsTimestampToIso(sub.currentPeriodEnd);
@@ -2538,6 +2542,23 @@ export function computeDeltaPlan(
             (membership.userId === row.userId ||
               membership.fields["legacyRailsUserId"] === railsUserId),
         );
+  };
+  /** Everything this import leaves the same user (or the team itself) on that plan ends sooner. */
+  const replacedSooner = (row: CbEntitlement) => {
+    const left = [...expected.entitlements.values()].filter(
+      (next) =>
+        next.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
+        next.sourceId === row.sourceId &&
+        next.userId === row.userId,
+    );
+    return (
+      left.length > 0 &&
+      left.every(
+        (next) =>
+          next.expiresAt !== null &&
+          (row.expiresAt === null || Date.parse(next.expiresAt) < Date.parse(row.expiresAt)),
+      )
+    );
   };
   const ops: DeltaOp[] = [];
   const unresolvedRailsUserIds = new Set(
@@ -2877,6 +2898,7 @@ export function computeDeltaPlan(
           typeof railsUserId === "string" &&
           !isOrphan(railsUserId) &&
           ownsWithoutSeat(row, railsUserId),
+        openAndReplacedSooner: kind === "entitlement_revoke" && replacedSooner(row),
       });
     }
     const coveredRow = kind === "entitlement_revoke" ? coveredById.get(row.id) : undefined;

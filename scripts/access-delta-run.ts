@@ -855,7 +855,8 @@ export function analysisForUsers(
  *
  * Open retries (`past_due`) don't count: there the writer's cap is the rule. A
  * trial or a cancelled plan never gets this far, because Rails' side gives it no
- * grant either (`subscriptionPaidThrough`).
+ * grant either (`subscriptionPaidThrough`). For the same reason each of these
+ * grants has an end in Rails.
  */
 export function paidWithoutAccess(
   railsExport: RailsAccessExport,
@@ -869,6 +870,7 @@ export function paidWithoutAccess(
   );
   const linked = usersByRailsId(after);
   const notGiven = new Set(plan.writerPlans.notGiven.map((row) => row.id));
+  const mapped = new Set(after.mappedSourceIds);
   const wanted = [
     ...plan.writerPlans.lessThanRails.flatMap((row) => {
       // The team's own row: every member with a seat has a row of their own here.
@@ -877,10 +879,11 @@ export function paidWithoutAccess(
       if (typeof railsUserId !== "string") {
         throw new Error(`account grant ${row.id} names no Rails user`);
       }
-      // The writer can move the end of a kept grant. It never opens one that isn't given,
-      // so whatever else they have must last as long as Rails says they paid.
-      const paidUntilMs =
-        !notGiven.has(row.id) || row.expiresAt === null ? 0 : Date.parse(row.expiresAt) - 1;
+      if (row.expiresAt === null) throw new Error(`account grant ${row.id} has no end in Rails`);
+      // The writer moves the end of an open grant, on a mapped plan only. It never opens
+      // one that isn't given. Otherwise their access must last as long as Rails says they paid.
+      const writerMovesIt = !notGiven.has(row.id) && mapped.has(row.sourceId);
+      const paidUntilMs = writerMovesIt ? 0 : Date.parse(row.expiresAt) - 1;
       const untilMs = Math.max(servedAtMs, paidUntilMs);
       return [{ railsUserId, planIds: [row.sourceId], userIds: [row.userId], untilMs }];
     }),
@@ -1945,6 +1948,22 @@ export function buildReceipt(
       failures.push(
         `the owner of a mapped plan has no seat on it in Rails, so this would close their open grant: ${ownersClosed.join(", ")}; ` +
           "check in Rails and Stripe whether they are the one paying, then pass --mapped-plan <railsAccountSubscriptionId>=rails to close it",
+      );
+    }
+    const replacedSooner = [
+      ...new Set(
+        plan.writerPlans.closed
+          .filter((grant) => grant.openAndReplacedSooner)
+          .map((grant) => grant.railsAccountSubscriptionId),
+      ),
+    ]
+      // Either ruling settles it: somebody knows until when they paid.
+      .filter((planId) => gate.mappedPlanRulings[planId] === undefined)
+      .toSorted();
+    if (replacedSooner.length > 0) {
+      failures.push(
+        `an open grant on a mapped plan would make way for one of the same person that ends sooner: ${replacedSooner.join(", ")}; ` +
+          "check in Stripe until when they paid, then pass --mapped-plan <railsAccountSubscriptionId>=writer to accept the plan's own end, or =rails to take Rails' end",
       );
     }
     if (plan.writerPlans.unusedRulings.length > 0) {
