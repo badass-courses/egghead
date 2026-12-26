@@ -107,7 +107,7 @@ Anything else still holds with `OAUTH_ACCOUNT_CREATION_UNKNOWN`. Everything else
 
 **Made is not the same as used.** Signing in through a link that is already there writes nothing to the link. It stores a session, and signing out deletes that again. So a link without a token doesn't show that nobody signed in through it. Two things cover that:
 
-- **Before the change that added this rule was deployed:** GitHub sign-in must never have been on while it could reach this database. Our code, reports and settings lists say it wasn't. **This rule has no switch. Don't run an apply from a checkout that contains it until Vercel's record of settings confirms this.** Write the answer and its date here.
+- **Before the change that added this rule was deployed:** GitHub sign-in must not have been on while it could reach this database. Checked on December 25, 2026, against Vercel's record of settings and the code of each site: it wasn't, from June 8, 2026, 6:55 AM Pacific on. **This rule has no switch, so don't run an apply for someone deleted before that time from a checkout that contains it.** Nothing shows what an earlier sign-in would have left.
 - **Since that change was deployed:** a GitHub sign-in in login-only mode also stores its time in the member's own `egghead_User.fields`, as `githubSignedInAt`, in the same transaction as the session. Signing out leaves it. A time after the deletion there is a return, like any other date in those fields.
 
 **Rolling back:** turn GitHub sign-in off before any rollback of the site or of this change. If it ran without storing the time, use a checkout without this rule for deletions from before that period ended: someone could have come back without a trace.
