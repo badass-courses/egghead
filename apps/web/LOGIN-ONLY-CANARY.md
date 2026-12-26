@@ -101,7 +101,7 @@ If any step fails, nothing changes and the page says so. If only the database's 
 
 The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected".
 
-**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error.
+**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error. The old user import (`migrate-users.ts` in migrate-egghead) does exactly that, and could erase `githubSignedInAt` the same way. It is retired and refuses the live database. It must not run again once GitHub sign-in has been on.
 
 **Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
 

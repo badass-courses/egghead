@@ -2412,7 +2412,9 @@ void test("CLI holds a person who signed in through such a link after the deleti
     // Back between the dry run and the apply: the apply reads it again.
     const apply = await f.applyArgs();
     await signIn(1);
-    await assert.rejects(runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }));
+    await assert.rejects(runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), {
+      code: "NOTHING_DELETABLE",
+    });
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
     assert.equal(
       (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
