@@ -16,6 +16,7 @@ Type/lint discipline:
 
 - Use pnpm for all package operations and scripts.
 - Run `pnpm check` before commit unless the user explicitly narrows the verification scope.
+- **`merge-ready` is the check that counts on a pull request into `main`.** It works out from the changed files which test workflows are needed, runs only those, and goes green once each of them has passed. A change to text needs none. Vercel's builds report by themselves. A pull request from before #310 gets this check with its next push.
 - **Vitest inner loop (5.1+).** For root workshop tests, append `--changed` to `pnpm exec vitest run packages/workshops/test packages/workshop-catalog/test` for uncommitted changes, `--changed origin/main` for branch changes, or `--since-last-run` for tests whose recorded dependencies changed plus last run's failures. For `@egghead/web`, append the same flags to a targeted command such as `pnpm --filter @egghead/web exec vitest run src/feeds`. Vitest keeps the record under `node_modules/.vite/vitest/`. Run the full suite before committing or shipping. Never add these flags to CI, hooks or the gate.
 - Do not weaken `tsconfig.base.json`, `.oxlintrc.json`, `.oxfmtrc.json`, or `lefthook.yml` to get a change through.
 - Do not add `any`, `as any`, non-null assertions, `@ts-ignore`, `@ts-expect-error`, Oxlint suppressions, skipped hooks, or disabled rules for convenience.
