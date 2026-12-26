@@ -76,7 +76,8 @@ export function createConfirmationReader(key: string, request: typeof fetch): Co
     if (!has_more) return null;
     const cursor = data.at(-1)?.id;
     if (!cursor || cursor === after || page >= MAX_PAGES) {
-      // The next delivery reads the same list, so this doesn't pass by itself.
+      // The next delivery reads almost the same list: only the 16 days move with it.
+      // So this can pass by itself, but rarely soon.
       reportSubscriptionAlert("grant-confirmation-unclear", { reason: "page_limit" });
       throw new Error("Payment confirmation requests could not be read to the end");
     }

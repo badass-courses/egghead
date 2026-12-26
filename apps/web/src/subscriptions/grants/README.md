@@ -70,8 +70,8 @@ One invoice can have several requests. In Stripe's test mode, a refused confirma
 
 `alert=grant-confirmation-unclear` needs a person too. Its `reason` says which case it is:
 
-- **`payment_state`:** the payment was still unclear after a day, and the grant was left alone. It runs out at its old end. Look in Stripe for open invoices without a next attempt, and check whether the plan still waits for the member.
-- **`page_limit`:** the list of requests is longer than the five pages the reader takes, so it couldn't be read to the end. Those events answer 503 until the reader takes more pages.
+- **`payment_state`:** the payment was still unclear after a day, and the grant was left alone. It runs out at its old end. Look in Stripe for open invoices without a next attempt, and check whether the plan still waits for the member. If the process dies between saving the receipt and writing the log, this line is lost, because the next delivery is a duplicate.
+- **`page_limit`:** the list of requests is longer than the five pages the reader takes, so it couldn't be read to the end. Those events answer 503 until the list is short enough or the reader takes more pages. Stripe stops after three days; send missed events again by hand.
 
 The event's invoice payload is not renewal evidence: even an older delivery inspects the current bound invoice and current subscription state after locks. Receipts distinguish `stripe_paid_invoice` (`paid`), `renewal_in_progress` (`draft`/`open`) and `approved_pause_void` (`void`), and include the actual invoice status. Counters distinguish `paid_extension`, `renewal_in_progress_extension` and `pause_void_extension`; none labels a draft/open invoice as cash paid. A later canceled/unpaid/incomplete-expired/deleted state ends access at the terminal boundary. `charge.*` never extends, trialing never grants, and cancel-at-period-end never extends past the evidenced current period. Terminal or exact exhausted-past-due shortening closes every live eligible source row, including member, org and NULL rows. Ambiguous source mappings still refuse; shared beneficiaries across source rows are not an ambiguity.
 
