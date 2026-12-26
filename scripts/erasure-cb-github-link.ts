@@ -19,9 +19,9 @@ const SIGN_IN = [
 /**
  * Only for deletions from June 9, 2026, 00:00 UTC on. From then on, nobody could
  * sign in with GitHub against this database without leaving a trace. Vercel's
- * record of settings and the code of each site show it. Before that they don't:
- * the builder offered GitHub in 2024, and beta's first database setting was
- * replaced on June 8.
+ * record of settings, the code of each site and beta's test records show it. The
+ * time before wasn't checked as far: the builder offered GitHub in 2024, and
+ * beta's settings changed until June 8.
  */
 export const GITHUB_LINK_RULE_FROM = Date.parse("2026-06-09T00:00:00.000Z");
 
