@@ -2257,6 +2257,11 @@ void test("fresh v2 authority through the real Ruby exporter and native CB pass 
         AccountSubscription: [],
         SellablePurchase: [],
         Gift: [],
+        LessonView: [],
+        SeriesProgress: [],
+        SessionActivation: [],
+        "Doorkeeper::AccessToken": [],
+        "Doorkeeper::AccessGrant": [],
       }),
     );
     const result = await promisify(execFile)(
@@ -6087,6 +6092,11 @@ async function custodyRailsFixture(
       AccountSubscription: [],
       SellablePurchase: [],
       Gift: [],
+      LessonView: [],
+      SeriesProgress: [],
+      SessionActivation: [],
+      "Doorkeeper::AccessToken": [],
+      "Doorkeeper::AccessGrant": [],
     }),
   );
   const result = await promisify(execFile)(
@@ -6660,6 +6670,11 @@ async function productionEvidence(
       AccountSubscription: [],
       SellablePurchase: [],
       Gift: [],
+      LessonView: [],
+      SeriesProgress: [],
+      SessionActivation: [],
+      "Doorkeeper::AccessToken": [],
+      "Doorkeeper::AccessGrant": [],
     }),
   );
   const result = await promisify(execFile)(

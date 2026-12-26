@@ -18,7 +18,7 @@
     },
     "matchedEvents": 0,
     "no_email": 0,
-    "policy": "completed-deletion-start-v4",
+    "policy": "completed-deletion-start-v5",
     "querySha256": "82208d63007df77fdee9f3eee45b33a2edae234fee02d5f8a77efb4ed4578d66",
     "rowCount": 0,
     "startTime": "2026-02-04T00:00:00.000Z",

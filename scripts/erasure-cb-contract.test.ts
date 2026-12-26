@@ -318,6 +318,7 @@ async function identity(): Promise<BillingIdentity> {
     customerIds: ["cus_changed"],
     rails: {
       erasureAt: "1970-01-01T00:05:00.000Z",
+      activityAfterDeletion: 0,
       userCreatedAt: "1970-01-01T00:00:00.000Z",
       lastSignInAt: null,
       customerIds: [],

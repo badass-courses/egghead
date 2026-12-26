@@ -39,11 +39,17 @@ export function patchedFiles(diff: string, name: string): PatchedFile[] {
       }
       if (left.old > 0 || left.new > 0) continue;
       const block = after.join("\n");
-      if (has(before.join("\n"), block))
+      if (after.length === 0 || has(before.join("\n"), block))
         throw new Error(
           `${name} has a hunk that only removes lines, so the check can't tell it from the original. Leave a comment where they were.`,
         );
-      files.at(-1)?.blocks.push(block);
+      const blocks = files.at(-1)?.blocks;
+      // One copy of the longer text would satisfy both hunks.
+      if (blocks?.some((other) => has(other, block) || has(block, other)))
+        throw new Error(
+          `${name} has two hunks in one file, and one reads the same afterwards as the other or a part of it. So the check can't tell if both are there. Give each one more context.`,
+        );
+      blocks?.push(block);
       continue;
     }
     const target = /^\+\+\+ (.+)$/.exec(line)?.[1];

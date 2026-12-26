@@ -598,11 +598,10 @@ Then:
   the code, below. If this alert is a renewal more than 7 days after the hold,
   the buyer was charged again: cancel and refund every payment, as above.
 - **The reason is `retries-exhausted`:** the delivery arrived and its run
-  failed. Fix what failed it, then rerun the run from the Inngest dashboard. A
-  resend from Stripe within 24 hours of the first delivery does nothing, because
-  Inngest ignores the repeated event for that long. Nobody has yet tested
-  whether a rerun gets past that, so if no new run starts, wait until 24 hours
-  after the first delivery and resend.
+  failed. Fix what failed it, then rerun the run, as in
+  [Resend a delivery](#resend-a-delivery) ("It reached Inngest and the run
+  failed"). A resend from Stripe within 24 hours of the first delivery does
+  nothing.
 - **Neither:** go on to the Checkout session, below.
 
 Where each hold code goes:
@@ -680,8 +679,9 @@ The alerts:
 `signup-sessions-paid-twice` means one intent has two paid sessions, so a buyer
 was charged twice. It names the intent and the sessions. The daily run raises it
 for an intent still in `opening`, so neither payment has been delivered. Resend
-both deliveries: the first gives access, and the second parks as
-`signup-park-overlap`. Cancel and refund that one.
+both deliveries, as in [Resend a delivery](#resend-a-delivery): the first gives
+access, and the second parks as `signup-park-overlap`. Cancel and refund that
+one.
 
 **That alert does not cover every double payment:**
 
@@ -1494,11 +1494,94 @@ Follow every page to the end. This is the walk `findSignupSession` does.
 1. **A payment stands.** Resend the `checkout.session.completed` delivery of every
    paid session that is not refunded. The first gives access, or a
    `signup-park-*` hold says why not. Any other parks as `signup-park-overlap`:
-   cancel and refund it.
+   cancel and refund it. How: "Resend a delivery" below.
 2. **The delivery parked.** The intent is then `parked`, not open, so clicks stop
-   saying this. Follow the hold code above.
+   saying this. Follow its hold code in
+   [What a held signup raises](#what-a-held-signup-raises).
 3. **It was refunded.** Free the address, as below. Left alone, an individual's
    frees itself 37 days after the session expired, and a team's never does.
+
+##### Resend a delivery
+
+Lockjaw does this, with a write-capable key from custody, because it is a live
+Stripe action. Piston or Yolk names the session. Work on one session at a time.
+
+**Find the event.** List Stripe events of type `checkout.session.completed`
+created around the session's completion time, and keep the one whose
+`data.object.id` is the session. Stripe returns only events from the last 30
+days.
+
+**See what our endpoint said.** In Workbench, select the live membership
+endpoint (`/api/stripe/subscriptions`, above), then **Event deliveries**. Each
+event shows `Delivered`, `Pending` or `Failed`, and each attempt shows the HTTP
+status we returned:
+
+- **200 with a `receipt=checkout-delivered` line** for the session's support
+  reference: the delivery reached Inngest. Go to "It reached Inngest" below.
+- **200 with no such line:** the endpoint read the session as not ours (not a
+  subscription, or without our checkout metadata) and dropped it. A resend gets
+  the same answer. Bring it to Piston.
+- **503:** the membership writer is off, its configuration is missing, or
+  handing the event to Inngest failed. Stripe keeps retrying. Fix the cause
+  first; until then a resend gets 503 too.
+- **400:** the signature, the mode (live or test) or the body didn't check out,
+  which usually means the wrong endpoint or signing secret. Fix that first.
+
+**It never reached Inngest: resend it from Stripe.** Stripe's limits, from
+[its webhook docs](https://docs.stripe.com/webhooks#manual-retries):
+
+> In the Stripe Dashboard, click **Resend** when looking at a specific event.
+> This works for up to 15 days after the event creation.
+>
+> With the Stripe CLI, run the
+> `stripe events resend <event_id> --webhook-endpoint=<endpoint_id>` command.
+> This works for up to 30 days after the event creation.
+
+Use the CLI: it covers the longer window, and its command and output are the
+receipt. Keep the Dashboard button as the fallback. For a live event, add
+`--live`, and name the live membership endpoint by its id, read from Workbench
+at the time, never from this doc or another endpoint. Stripe also says a manual
+resend "doesn't cancel Stripe's automatic retry behavior, even if it results in
+a `2xx` status code", so the same event can arrive again. That is safe (below).
+
+**It reached Inngest and the run failed: rerun the run.** For 24 hours a resend
+does nothing. The webhook sends the event to Inngest under the Stripe event's
+id, and
+[Inngest ignores](https://www.inngest.com/docs/guides/handling-idempotency) a
+repeated id for 24 hours: the duplicate "will be visible in your event history,
+but it will _not_ trigger any functions". The checkout function
+(`stripe-subscription-checkout-session-completed`) also allows one run per
+session in that window. So within that day the resend answers 200 and logs
+`checkout-delivered`, and nothing runs. Fix what failed the run, then rerun it
+from the Inngest dashboard. Nobody has yet tested whether a rerun gets past the
+per-session limit, so if no new run starts, wait until 24 hours after the first
+delivery and resend from Stripe. After 24 hours a resend starts a new run.
+
+**How to tell it worked.** Within minutes the buyer has access, or a
+`paid-checkout-without-access` alert names a hold code: a `signup-park-*` park
+also marks the intent `parked`. A resend that answers 200 and changes neither did
+nothing: check the 24-hour case above.
+
+**Resending twice is safe, and so is resending one that already landed.**
+Fulfilment knows the session that fulfilled an intent:
+
+- a redelivery of it returns the same rows, with no new park, alarm or receipt;
+- duplicate deliveries, one after another or at the same time, write the rows
+  once;
+- a redelivered park keeps the first park's 30-day expiry;
+- the welcome is announced once per session.
+
+So if the first delivery did arrive, a resend changes nothing: the buyer keeps
+access, or the hold stays as it was. Within 24 hours of the first, it
+doesn't run at all.
+
+**When Stripe can no longer resend it.** After 30 days neither the Dashboard nor
+the CLI can resend the event, and the event list no longer returns it. If the
+event reached Inngest, its run may still be there to rerun. Otherwise nothing
+here replays a session: bring it to Piston. Don't write rows by hand, and don't
+create a new Checkout Session for the buyer. An individual's intent is deleted
+37 days after the session expired, and a delivery after that is held for buyer
+review.
 
 ##### Free a refunded buyer's address
 

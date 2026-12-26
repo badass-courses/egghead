@@ -459,6 +459,7 @@ before(async () => {
     facts: {
       ...unknownToRails(),
       erasureAt: "2026-12-01T00:00:00.000Z",
+      activityAfterDeletion: 0,
       resolvedRailsUserId: "1001",
       userCreatedAt: "2020-01-01T00:00:00.000Z",
     },

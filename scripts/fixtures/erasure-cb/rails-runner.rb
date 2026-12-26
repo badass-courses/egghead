@@ -23,7 +23,13 @@ end
 class FixtureRelation
   def initialize(rows); @rows = rows; end
   def select(*_fields); self; end
-  def where(conditions); self.class.new(@rows.select { |row| conditions.all? { |key, value| value.is_a?(Array) ? value.include?(row[key.to_s]) : row[key.to_s] == value } }); end
+  def where(conditions); self.class.new(@rows.select { |row| conditions.all? { |key, value| matches?(row[key.to_s], value) } }); end
+  def matches?(cell, value)
+    return value.include?(cell) if value.is_a?(Array)
+    return !cell.nil? && value.cover?(Time.iso8601(cell)) if value.is_a?(Range)
+    cell == value
+  end
+  def count(&block); block ? to_a.count(&block) : @rows.length; end
   def find_each; @rows.each { |row| yield FixtureRow.new(row) }; end
   def to_a; @rows.map { |row| FixtureRow.new(row) }; end
   def each(&block); to_a.each(&block); end
@@ -65,5 +71,9 @@ end
 class AccountSubscription < FixtureModel; end
 class SellablePurchase < FixtureModel; end
 class Gift < FixtureModel; end
+class LessonView < FixtureModel; end
+class SeriesProgress < FixtureModel; end
+class SessionActivation < FixtureModel; end
+module Doorkeeper; class AccessToken < FixtureModel; end; class AccessGrant < FixtureModel; end; end
 at_exit { raise 'logger_not_restored' unless ActiveRecord::Base.logger == :fixture_logger }
 load File.expand_path('../../rails-erasure-cb-evidence.rb', __dir__) unless ENV['ERASURE_FIXTURE_MODELS_ONLY'] == '1'

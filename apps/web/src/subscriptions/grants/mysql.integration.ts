@@ -609,6 +609,116 @@ void test("team lineage preflight failure creates no transaction claim or date w
     now,
   );
 });
+void test(
+  "a renewal that waited for a new member's grant also sees the membership that came with it",
+  { timeout: 10000 },
+  async () => {
+    await seedNonOwner("grant_synthetic");
+    const importer = await mysql.createConnection(options),
+      attempting = deferred();
+    await importer.beginTransaction();
+    await importer.execute("SELECT id FROM egghead_Entitlement WHERE sourceId = ? FOR UPDATE", [
+      "7",
+    ]);
+    const running = dispatchGrantEvent(
+      {
+        id: "evt_new_member",
+        created: now,
+        type: "invoice.paid",
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        erasureSupportKey: "synthetic_key",
+        store: store(() => attempting.resolve()),
+        stripe: {
+          ...stripe,
+          retrieve: async (resource, id) => {
+            const raw = await stripe.retrieve(resource, id);
+            if (resource !== "subscriptions") return raw;
+            return {
+              ...z.object({}).passthrough().parse(raw),
+              items: {
+                data: [
+                  { quantity: 2, price: { id: "price_synthetic", product: "prod_synthetic" } },
+                ],
+              },
+            };
+          },
+        },
+        catalogue,
+        log: () => {},
+        // The owner is extended without this proof, anybody else on the team isn't.
+        readTeamPeriod: async () => ({ kind: "refused", reason: "team_period_lineage_missing" }),
+      },
+      now * 1000,
+    );
+    try {
+      // The writer has read the map by now, so its snapshot is older than these rows.
+      await Promise.race([
+        attempting.promise,
+        running.then(() => {
+          throw new Error("Delivery completed before the grant lock");
+        }),
+      ]);
+      await importer.execute(
+        "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
+        [
+          "member_new",
+          "user_new",
+          "org_synthetic",
+          JSON.stringify({
+            legacyRailsUserId: "19",
+            legacyRailsAccountId: "23",
+            hasAccountOwnerRole: true,
+          }),
+        ],
+      );
+      // The second row names a membership that doesn't exist: still no reason to fail.
+      await mapInOrder(
+        [
+          { id: "grant_synthetic_new", userId: "user_new", member: "member_new" },
+          { id: "grant_synthetic_none", userId: "user_none", member: "member_none" },
+        ],
+        (row) =>
+          importer.execute(
+            "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,organizationId,organizationMembershipId,expiresAt,metadata) VALUES (?,?,?,?,?,?,?,FROM_UNIXTIME(?),?)",
+            [
+              row.id,
+              "rails_account_subscription",
+              "7",
+              "egghead_all_access_subscription",
+              row.userId,
+              "org_synthetic",
+              row.member,
+              now,
+              JSON.stringify({ railsUserId: "19", railsAccountId: "23" }),
+            ],
+          ),
+      );
+      await importer.commit();
+      const result = await running;
+      assert.ok(result.status === "complete");
+      assert.deepEqual(
+        result.receipt.outcomes.map((row) => [row.grantId, row.payerEvidence, row.reason]),
+        [
+          ["grant_synthetic", "not-owner", "team_period_lineage_missing"],
+          ["grant_synthetic_new", "owner", "paid_extension"],
+          ["grant_synthetic_none", "unknown", "team_period_lineage_missing"],
+        ],
+      );
+      assert.equal(
+        await scalar(
+          "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+          ["grant_synthetic_new"],
+        ),
+        end,
+      );
+    } finally {
+      await importer.rollback();
+      await importer.end();
+    }
+  },
+);
 void test("failure after real transactional work rolls back claim and changed dates", async () => {
   let rollbacks = 0;
   const connect = connection();
