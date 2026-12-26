@@ -44,7 +44,9 @@ One exception, only for a lift from a sign-in: a deletion that finished before `
 
 **A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
 
-Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another. If the comparison lists opt-outs anyway, leave out one that the deleted account itself wrote (`user_type = 'User'` and its own id), and nothing else.
+Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`.
+
+A new opt-out alone isn't a match: an ordinary unsubscribe writes one too. A deletion may not write one at all, because the earlier one is still active. The comparison can list a new one for somebody to look at. Leave out only the one the deleted account itself wrote (`user_type = 'User'` and its own id).
 
 Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
 

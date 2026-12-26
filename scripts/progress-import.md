@@ -65,6 +65,15 @@ Rows counted in `topUp.wouldUpdate` don't stop the import. Each is a line in the
 
 **When a member finishes a lesson while the import runs,** the row can appear between the read and the insert. The transaction rolls back, the import reads its rows again and tries it once more without that row. `topUp.appearedDuringRun` counts these; each is also in one of the counts above. If the second try meets another new row, the import stops. Run the same apply command again: it continues from the cursor and keeps the member's row.
 
+**Comparing the apply with the dry run:**
+
+- Without a resume, compare the sum of `toInsert`, the three kept counts and `topUp.wouldUpdate`. Rows can move from `toInsert` to the others when a member finishes a lesson in between. Don't add `appearedDuringRun`: those rows are already counted. The sum itself can change too, for example when an account was created or deleted in between.
+- After a resume, the receipt covers only what that process handled. For the whole run, count the rows stamped with its id. A rollback without `--apply` changes nothing and shows them: `insertedRows`, plus `changedSinceImport` for the ones a member has changed since.
+
+```sh
+pnpm progress:import:rollback --run <runId> --manifest top-up.cursor.json.manifest.jsonl
+```
+
 **Rollback** is the same command as before, with this run's id and manifest. It removes only the rows this run added.
 
 ## SQL and side effects

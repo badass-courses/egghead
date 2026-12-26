@@ -69,6 +69,7 @@ mutate $P/import.ts 's/if \(input\.apply && receipt\.topUp\) assertTopUpReceipt/
 mutate $P/import.ts 's/retry && rolledBack && isDuplicateKeyError\(error\)/retry \&\& rolledBack/' "top-up: any error is tried again"
 mutate $P/import.ts 's/retry && rolledBack && isDuplicateKeyError\(error\)/retry \&\& isDuplicateKeyError(error)/' "top-up: tried again without a confirmed rollback"
 mutate $P/import.ts 's/await writeGroup\(group, receipt\.topUp !== undefined\)/await writeGroup(group, false)/' "top-up: a new row isn't kept"
+mutate $P/import.ts 's/await confirm\(\);/if (retry || !receipt.topUp) await confirm();/' "top-up: the second try skips the block list"
 mutate $P/import-cli.ts 's/\(parsed\.data\.receipt\.topUp !== undefined\) !== topUp/false/' "top-up: the receipt's flag isn't checked"
 mutate $P/import-cli.ts 's/\(parsed\.data\.receipt\.topUp !== undefined\) !== topUp/!topUp \&\& parsed.data.receipt.topUp !== undefined/' "top-up: accepts a first import's dry run"
 mutate $P/import-cli.ts 's/\(parsed\.data\.receipt\.topUp !== undefined\) !== topUp/topUp \&\& parsed.data.receipt.topUp === undefined/' "top-up: its dry run opens a first import"

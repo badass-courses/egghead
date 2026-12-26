@@ -611,6 +611,18 @@ function keysOf(rows: Awaited<ReturnType<typeof snapshot>>) {
   return rows.map((row): [string, string] => [row.userId, row.resourceId]);
 }
 
+/** The rows that still carry a run's stamp, in table order. */
+function addedBy(rows: Awaited<ReturnType<typeof snapshot>>, runId: string) {
+  return rows
+    .filter((row) => row.fields?.includes(`"${runId}"`))
+    .map((row) => `${row.userId}/${row.resourceId} ${row.completedAt?.slice(0, 10)}`);
+}
+
+/** A line of `--would-update-out`. */
+function listLine(runId: string, railsUserId: number, resourceId: string) {
+  return `${JSON.stringify({ runId, railsUserId, resourceId })}\n`;
+}
+
 /** A member finishing a lesson on the site. */
 function finish(userId: string, resourceId: string) {
   return () => completeResourceForUser({ userId, resourceId, source: "lesson_player_ended" });
@@ -2033,14 +2045,13 @@ describe.skipIf(!testDatabaseUrl)(
 
       it("refuses a batch where two Rails lessons land on one row", async () => {
         const old = await firstImportThenMembers();
-        await expect(
-          runProgressImport({
-            db,
-            source: memoryRailsProgressSource([alpha]),
-            apply: true,
-            topUp: true,
-          }),
-        ).rejects.toThrow("collapsedDuplicates");
+        const input = { db, source: memoryRailsProgressSource([alpha]), topUp: true };
+        const dry = await runProgressImport({ ...input, apply: false });
+        expect(dry.rows).toMatchObject({ toUpdate: 0, collapsedDuplicates: 1 });
+        expect(dry.users).toMatchObject({ unmatchedEmailConflict: 0, unmatchedSharedEmail: 0 });
+        await expect(runProgressImport({ ...input, apply: true })).rejects.toThrow(
+          "top-up needs toUpdate, collapsedDuplicates",
+        );
         expect(await snapshot(db)).toEqual(old);
       });
 
@@ -2115,6 +2126,49 @@ describe.skipIf(!testDatabaseUrl)(
         expect(only(await snapshot(db), keysOf(memberRows))).toEqual(memberRows);
       });
 
+      it.each([
+        { lift: "stays", added: ["cb_delta/lesson_a 2024-01-08", "cb_delta/lesson_b 2024-01-20"] },
+        { lift: "ends", added: [] },
+      ])(
+        "checks the block list again on the second try: the lift $lift",
+        async ({ lift, added }) => {
+          const old = await firstImportThenMembers();
+          await db.execute(
+            "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02', '2025-12-01', '105')",
+            [await suppressionHmac("delta@example.test", "synthetic-progress-fixture-key")],
+          );
+          const run = runProgressImport({
+            db: withMembersActing([
+              // One transaction holds all five rows: alpha's appears, then delta is erased again.
+              finish("cb_alpha", "lesson_c"),
+              async () => {
+                if (lift === "ends") {
+                  await db.execute("UPDATE egghead_ErasureSuppression SET liftedAt = NULL");
+                }
+              },
+            ]),
+            source: memoryRailsProgressSource(secondExport),
+            apply: true,
+            topUp: true,
+            runId: "run-lift",
+          });
+          if (lift === "ends") {
+            await expect(run).rejects.toMatchObject({
+              message: expect.stringContaining("transaction rolled back"),
+              cause: { message: expect.stringContaining("A lift ended during this import") },
+            });
+          } else {
+            expect((await run).topUp?.appearedDuringRun).toBe(1);
+          }
+          const after = await snapshot(db);
+          expect(addedBy(after, "run-lift").filter((row) => row.startsWith("cb_delta"))).toEqual(
+            added,
+          );
+          expect(after).toHaveLength(old.length + (lift === "ends" ? 1 : 5));
+          expect(only(after, keysOf(old))).toEqual(old);
+        },
+      );
+
       it("stops at a second conflict, and a resume of the same run keeps both members' rows", async () => {
         const old = await firstImportThenMembers();
         const input = {
@@ -2167,7 +2221,8 @@ describe.skipIf(!testDatabaseUrl)(
         expect(only(left, members)).toEqual(only(stopped, members));
       });
 
-      it("the CLI ties the apply to a top-up's dry run and keeps the list private", async () => {
+      /** A first import through the CLI, two rows a first import would complete, and a dry run. */
+      async function cliTopUp() {
         await db.query("DELETE FROM egghead_ResourceProgress");
         const dir = mkdtempSync(join(tmpdir(), "progress-top-up-"));
         exportDirs.push(dir);
@@ -2194,15 +2249,39 @@ describe.skipIf(!testDatabaseUrl)(
           courseId: "course_x",
           lessonIds: ["lesson_a", "lesson_b", "lesson_missing"],
         });
-        const old = await snapshot(db);
-
-        cli("progress:import", [...second, "--receipt", path("plain-dry.json")]);
+        await db.execute(
+          "UPDATE egghead_ResourceProgress SET completedAt = NULL, fields = NULL WHERE userId = 'cb_theta'",
+        );
         cli("progress:import", [
           ...second,
           ...list("dry-list.jsonl"),
           "--receipt",
           path("dry.json"),
         ]);
+        return {
+          path,
+          second,
+          applyWith,
+          list,
+          alphaLine: (runId: string) => listLine(runId, 101, "course_x"),
+          thetaLine: (runId: string) => listLine(runId, 109, "lesson_a"),
+          savedRunId: () => parseImportCursor(readFileSync(path("cursor.json"), "utf8")).runId,
+          old: await snapshot(db),
+        };
+      }
+      const cliAdded = [
+        "cb_alpha/lesson_c 2024-01-06",
+        "cb_beta/lesson_b 2024-01-07",
+        "cb_delta/lesson_a 2024-01-08",
+        "cb_delta/lesson_b 2024-01-20",
+        "cb_iota/lesson_a 2024-01-09",
+        "cb_iota/lesson_b 2024-01-10",
+        "cb_iota/lesson_c 2024-01-11",
+      ];
+
+      it("the CLI ties the apply to a top-up's dry run and keeps the list private", async () => {
+        const { path, second, applyWith, list, old, ...run } = await cliTopUp();
+        cli("progress:import", [...second, "--receipt", path("plain-dry.json")]);
         expect(readFileSync(path("plain-dry.json"), "utf8")).not.toContain("topUp");
         expect(statSync(path("dry-list.jsonl")).mode & 0o777).toBe(0o600);
 
@@ -2221,24 +2300,23 @@ describe.skipIf(!testDatabaseUrl)(
         expect(existsSync(path("x.jsonl"))).toBe(false);
         expect(await snapshot(db)).toEqual(old);
 
-        const apply = [
-          ...second,
-          ...applyWith("dry.json", "cursor.json"),
-          ...list("list.jsonl"),
-          "--receipt",
-          path("apply.json"),
-        ];
+        const apply = [...second, ...applyWith("dry.json", "cursor.json"), ...list("list.jsonl")];
         cli("progress:import", [...apply, "--max-users", "1"]);
-        // A resume keeps adding to its own list.
+        const runId = run.savedRunId();
+        expect(addedBy(await snapshot(db), runId)).toEqual(cliAdded.slice(0, 1));
+        expect(readFileSync(path("list.jsonl"), "utf8")).toBe(run.alphaLine(runId));
+
         cli("progress:import", apply);
-        const { runId } = parseImportCursor(readFileSync(path("cursor.json"), "utf8"));
+        expect(run.savedRunId()).toBe(runId);
+        const after = await snapshot(db);
+        expect(addedBy(after, runId)).toEqual(cliAdded);
+        expect(after).toHaveLength(old.length + cliAdded.length);
+        expect(only(after, keysOf(old))).toEqual(old);
+        // One line from each command.
         expect(readFileSync(path("list.jsonl"), "utf8")).toBe(
-          `${JSON.stringify({ runId, railsUserId: 101, resourceId: "course_x" })}\n`,
+          run.alphaLine(runId) + run.thetaLine(runId),
         );
         expect(statSync(path("list.jsonl")).mode & 0o777).toBe(0o600);
-        const after = await snapshot(db);
-        expect(after.length).toBeGreaterThan(old.length);
-        expect(only(after, keysOf(old))).toEqual(old);
 
         cli("progress:import:rollback", [
           "--run",
@@ -2248,6 +2326,54 @@ describe.skipIf(!testDatabaseUrl)(
           "--apply",
         ]);
         expect(await snapshot(db)).toEqual(old);
+      }, 180_000);
+
+      it("the CLI continues with the same command after a stop in the first batch", async () => {
+        const { path, second, applyWith, list, old, ...run } = await cliTopUp();
+        const apply = [
+          ...second,
+          ...applyWith("dry.json", "cursor.json"),
+          ...list("list.jsonl"),
+          "--max-rows-per-transaction",
+          "2",
+        ];
+        // The first transaction holds alpha and beta. The second, delta's, fails.
+        await db.query(
+          "CREATE TRIGGER top_up_stop BEFORE INSERT ON egghead_ResourceProgress FOR EACH ROW IF NEW.userId = 'cb_delta' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture stop'; END IF",
+        );
+        try {
+          expect(() => cli("progress:import", apply)).toThrow("transaction rolled back");
+        } finally {
+          await db.query("DROP TRIGGER top_up_stop");
+        }
+        const runId = run.savedRunId();
+        const cursor = parseImportCursor(readFileSync(path("cursor.json"), "utf8"));
+        expect(cursor.lastRailsUserId).toBe(0);
+        expect(addedBy(await snapshot(db), runId)).toEqual(cliAdded.slice(0, 2));
+
+        cli("progress:import", apply);
+        expect(run.savedRunId()).toBe(runId);
+        const after = await snapshot(db);
+        expect(addedBy(after, runId)).toEqual(cliAdded);
+        expect(after).toHaveLength(old.length + cliAdded.length);
+        expect(only(after, keysOf(old))).toEqual(old);
+        // The batch was planned twice, so its lines are there twice.
+        expect(readFileSync(path("list.jsonl"), "utf8")).toBe(
+          (run.alphaLine(runId) + run.thetaLine(runId)).repeat(2),
+        );
+
+        const rollback = ["--run", runId, "--manifest", path("cursor.json.manifest.jsonl")];
+        // The run's total, as the runbook counts it. The resume's own receipt has only five.
+        await finish("cb_alpha", "lesson_c")();
+        const total: unknown = JSON.parse(cli("progress:import:rollback", rollback));
+        expect(total).toMatchObject({ receipt: { insertedRows: 6, changedSinceImport: 1 } });
+        const members: Array<[string, string]> = [["cb_alpha", "lesson_c"]];
+        const memberRow = only(await snapshot(db), members);
+        cli("progress:import:rollback", [...rollback, "--apply"]);
+        const left = await snapshot(db);
+        expect(left).toHaveLength(old.length + 1);
+        expect(only(left, keysOf(old))).toEqual(old);
+        expect(only(left, members)).toEqual(memberRow);
       }, 180_000);
     });
   },
