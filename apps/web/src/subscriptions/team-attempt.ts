@@ -151,11 +151,11 @@ export function paymentKeys({ userId, intentId, attempt, pin }: PaymentAttempt) 
 
 // Allow a margin inside Stripe's minimum 24-hour idempotency retention.
 // Outside it, only reconciliation can advance the original attempt.
-const replayWindowMs = 23 * 60 * 60 * 1000;
+export const CREATE_REPLAY_WINDOW_MS = 23 * 60 * 60 * 1000;
 export function canReplayCreate(started: Date | null, now: Date) {
   if (!started) return false;
   const age = now.getTime() - started.getTime();
-  return age >= 0 && age < replayWindowMs;
+  return age >= 0 && age < CREATE_REPLAY_WINDOW_MS;
 }
 
 /** Verified server readback, never browser input. The provider adapter must
@@ -229,7 +229,7 @@ export function reviewedPaymentState(
       row.sessionId === null &&
       proof.checkoutKey === checkoutKey &&
       proof.verifiedAt <= now &&
-      proof.verifiedAt.getTime() - row.attemptStartedAt.getTime() >= replayWindowMs
+      proof.verifiedAt.getTime() - row.attemptStartedAt.getTime() >= CREATE_REPLAY_WINDOW_MS
       ? "pay_expired"
       : null;
   }
