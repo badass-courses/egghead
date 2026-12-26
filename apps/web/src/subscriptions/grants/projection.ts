@@ -197,6 +197,8 @@ export async function projectFreshGrantEvent(
         // No next attempt can also mean that the bank waits for the member. Never guess:
         // without a reader this event is retried instead of closing access.
         if (!readConfirmation) throw new Error("Payment confirmation reader missing");
+        if (current.payment_intent === undefined)
+          throw new Error("Fresh invoice payment reference missing");
         const now = Math.floor(observedAt / 1000);
         const confirmation = await readConfirmation(
           {

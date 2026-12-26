@@ -41,6 +41,7 @@ function setup() {
     invoiceStatus: "open",
     nextAttempt: null as number | null,
     intent: "requires_action",
+    paymentIntent: "pi_1" as string | null | undefined,
     requests: [{ id: "evt_ask", created: CHARGED, invoice: "in_1" }] as Request[],
     refused: {} as Partial<Record<string, number>>,
     reads: [] as string[],
@@ -53,7 +54,7 @@ function setup() {
     auto_advance: true,
     created: START,
     next_payment_attempt: state.nextAttempt,
-    payment_intent: "pi_1",
+    payment_intent: state.paymentIntent,
     lines: {
       data: [
         {
@@ -248,6 +249,9 @@ describe("a renewal that waits for the bank's confirmation", () => {
     f.state.requests.push({ id: "evt_ask_again", created: retry, invoice: "in_1" });
     await f.deliver("invoice.payment_failed", "evt_asked_again", retry + 2);
     expect(f.ends()).toEqual(both(retry + 16 * DAY));
+    f.state.status = "canceled";
+    await f.deliver("customer.subscription.deleted", "evt_deleted", retry + 15 * DAY);
+    expect(f.ends()).toEqual(both(retry + 15 * DAY));
   });
 
   it("waits for the retry's own request instead of using the first one", async () => {
@@ -256,6 +260,9 @@ describe("a renewal that waits for the bank's confirmation", () => {
     const retry = CHARGED + 2 * DAY;
     f.state.now = retry + 2;
     expect((await f.post("invoice.payment_failed", "evt_asked_again", retry)).status).toBe(503);
+    // Another event may use the first request. That moves nothing.
+    expect((await f.post("customer.subscription.updated", "evt_updated", retry)).status).toBe(200);
+    expect(f.ends()).toEqual(both(CHARGED + 16 * DAY));
     f.state.requests.push({ id: "evt_ask_again", created: retry - 3, invoice: "in_1" });
     expect((await f.post("invoice.payment_failed", "evt_asked_again", retry)).status).toBe(200);
     expect(f.ends()).toEqual(both(retry - 3 + 16 * DAY));
@@ -331,6 +338,39 @@ describe("no request in the list", () => {
       reason: "paid_evidence_missing",
       evidenceReason: "payment_state_unclear",
     });
+    expect(f.deps.log).toHaveBeenCalledExactlyOnceWith({
+      name: "subscription.grants.complete",
+      counts: expect.objectContaining({ payment_state_unclear: 2 }),
+    });
+  });
+
+  it("an invoice without a payment intent closes nothing", async () => {
+    const f = setup();
+    f.state.requests = [];
+    f.state.paymentIntent = null;
+    expect((await f.post("invoice.payment_failed", "evt_failed", CHARGED)).status).toBe(503);
+    expect(f.ends()).toEqual(both(DRAFT_END));
+    f.state.now = CHARGED + DAY + 1;
+    expect((await f.post("invoice.payment_failed", "evt_failed", CHARGED)).status).toBe(200);
+    expect(f.ends()).toEqual(both(DRAFT_END));
+  });
+
+  it("an invoice without a payment intent still uses this charge's request, not an older one", async () => {
+    const f = setup();
+    f.state.paymentIntent = null;
+    expect((await f.post("invoice.payment_failed", "evt_failed", CHARGED)).status).toBe(200);
+    expect(f.ends()).toEqual(both(CHARGED + 16 * DAY));
+    f.state.now = CHARGED + 2 * DAY;
+    expect((await f.post("invoice.payment_failed", "evt_again", f.state.now)).status).toBe(503);
+  });
+
+  it("answers 503 when Stripe leaves the payment intent out", async () => {
+    const f = setup();
+    f.state.paymentIntent = undefined;
+    await expect(f.deliver("invoice.payment_failed", "evt_failed")).rejects.toThrow(
+      "payment reference missing",
+    );
+    expect(f.ends()).toEqual(both(DRAFT_END));
   });
 
   it("closes nothing without a reader", async () => {
@@ -388,7 +428,10 @@ describe("reading Stripe", () => {
   /** `pages` lists of one other invoice each; the wanted one is on page `match`. */
   const paged = (pages: number, match: number) =>
     vi.fn<typeof fetch>(async (input) => {
-      const query = new URL(typeof input === "string" ? input : "").searchParams;
+      const url = new URL(typeof input === "string" ? input : "");
+      if (url.pathname.endsWith("/payment_intents/pi_1"))
+        return Response.json({ id: "pi_1", status: "requires_payment_method" });
+      const query = url.searchParams;
       const page = Number((query.get("starting_after") ?? "evt_0").slice(4)) + 1;
       return Response.json({
         data: [
@@ -401,7 +444,7 @@ describe("reading Stripe", () => {
         has_more: page < pages,
       });
     });
-  const invoice = { id: "in_1", paymentIntentId: null };
+  const invoice = { id: "in_1", paymentIntentId: "pi_1" };
 
   it("reads page by page, stops at the request, and never takes a cut list for a no", async () => {
     const found = paged(9, 3);
@@ -419,9 +462,12 @@ describe("reading Stripe", () => {
       "to the end",
     );
     expect(tooLong).toHaveBeenCalledTimes(5);
+    expect(alerts()).toEqual([
+      '[egghead-subscriptions] alert=grant-confirmation-unclear {"reason":"page_limit"}',
+    ]);
   });
 
-  it("the live writer has the reader", async () => {
+  it("the live writer has the reader and raises the alarm for an unclear payment", async () => {
     const env = {
       EGGHEAD_GRANT_WRITER_ENABLED: "1",
       VERCEL_ENV: "production",
@@ -436,9 +482,17 @@ describe("reading Stripe", () => {
     Object.entries(env).forEach(([key, value]) => vi.stubEnv(key, value));
     vi.stubGlobal("fetch", paged(1, 1));
     const { grantDependencies } = await import("../grants/configuration");
-    expect(await grantDependencies().readConfirmation?.(invoice, CHARGED)).toEqual({
+    const live = grantDependencies();
+    expect(await live.readConfirmation?.(invoice, CHARGED)).toEqual({
       kind: "requested",
       requestedAt: CHARGED - 1,
     });
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    live.log({ name: "subscription.grants.complete", counts: { payment_state_unclear: 0 } });
+    expect(alerts()).toEqual([]);
+    live.log({ name: "subscription.grants.complete", counts: { payment_state_unclear: 2 } });
+    expect(alerts()).toEqual([
+      '[egghead-subscriptions] alert=grant-confirmation-unclear {"reason":"payment_state"}',
+    ]);
   });
 });

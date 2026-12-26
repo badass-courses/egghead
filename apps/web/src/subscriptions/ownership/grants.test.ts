@@ -113,6 +113,7 @@ function setup(changes: Record<string, unknown> = {}) {
           auto_advance: state.autoAdvance,
           created: state.invoiceCreated,
           next_payment_attempt: state.nextPaymentAttempt,
+          payment_intent: "pi_synthetic",
           status:
             state.invoiceStatus ||
             (state.voidInvoice ? "void" : state.invoicePaid ? "paid" : "open"),

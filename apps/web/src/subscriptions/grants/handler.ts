@@ -496,6 +496,9 @@ export async function dispatchGrantEvent(
           outcome.reason !== "deleted_grant" &&
           outcome.payerEvidence === "unknown",
       ).length,
+      payment_state_unclear: result.receipt.outcomes.filter(
+        (outcome) => outcome.evidenceReason === "payment_state_unclear",
+      ).length,
       tenant_skipped: result.receipt.skippedSubscriptions,
       ownership_skipped: result.receipt.ownershipSkips,
       tenant_metadata_conflict: result.receipt.tenantMetadataConflicts,
