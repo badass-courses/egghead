@@ -370,22 +370,47 @@ function resolveImport(from: string, specifier: string): string | null {
   return candidates.find(isFile) ?? null;
 }
 
-/** Files under `scripts/` or `apps/web/src/` that one of these files imports by a relative path. */
-export function directImports(files: string[]): string[] {
+/**
+ * The `@/` alias of the app or package a file is in, from its tsconfig.json:
+ * `"@/*": ["./src/*"]` gives "<folder>/src/". Undefined when it has none.
+ */
+function aliasRoot(file: string): string | undefined {
+  const folder = /^(?:apps|packages)\/[^/]+/.exec(file)?.[0];
+  if (!folder || !isFile(`${folder}/tsconfig.json`)) return undefined;
+  const target = /"@\/\*"\s*:\s*\[\s*"\.\/([^"*]*)\*"/.exec(read(`${folder}/tsconfig.json`))?.[1];
+  return target === undefined ? undefined : path.join(folder, target);
+}
+
+/**
+ * Files these files import by a relative path or their folder's `@/` alias,
+ * wherever they are: the first step of the import graph, not counting the
+ * files themselves.
+ */
+export function localImports(files: string[]): string[] {
   const imported = files.flatMap((file) => {
-    if (!SCRIPT.test(file)) return [];
+    if (!SCRIPT.test(file) || !isFile(file)) return [];
     const specifiers = [
-      ...read(file).matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g),
+      ...read(file).matchAll(/(?:from|import)\s*\(?\s*["']((?:\.{1,2}|@)\/[^"']+)["']/g),
     ].map(([, specifier = ""]) => specifier);
+    const alias = aliasRoot(file);
     return specifiers.flatMap((specifier) => {
+      if (specifier.startsWith("@/")) {
+        if (alias === undefined) return [];
+        const found = resolveImport(path.join(alias, "x"), `./${specifier.slice(2)}`);
+        return found ? [found] : [];
+      }
       const found = resolveImport(file, specifier);
       return found ? [found] : [];
     });
   });
-  return [...new Set(imported)]
-    .filter((file) => file.startsWith("scripts/") || file.startsWith("apps/web/src/"))
-    .filter((file) => !files.includes(file))
-    .toSorted();
+  return [...new Set(imported)].filter((file) => !files.includes(file)).toSorted();
+}
+
+/** Files under `scripts/` or `apps/web/src/` that one of these files imports directly. */
+export function directImports(files: string[]): string[] {
+  return localImports(files).filter(
+    (file) => file.startsWith("scripts/") || file.startsWith("apps/web/src/"),
+  );
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   globPattern,
   isDatabaseSuite,
   launchedTests,
+  localImports,
   mergeReadyPaths,
   NOT_RUN,
   packageImports,
@@ -140,7 +141,7 @@ for (const { name, file } of workflows) {
   void test(`merge-ready runs ${name} for a change to any workspace package those files import`, () => {
     const files = workflowFiles(file);
     const missing = uncoveredPackages(
-      packageImports([...files, ...directImports(files)]),
+      packageImports([...files, ...localImports(files)]),
       mergeReadyPaths(name),
     );
     assert.deepEqual(
@@ -150,6 +151,21 @@ for (const { name, file } of workflows) {
     );
   });
 }
+
+void test("a package only an imported file outside scripts/ and apps/web/src/ names still counts", () => {
+  // Relative: the suite names no discounts import; the builder's stripe.ts does.
+  const admin = "scripts/team-administrator-change.mysql.test.ts";
+  assert.ok(!packageImports([admin, ...directImports([admin])]).includes("packages/discounts"));
+  assert.ok(localImports([admin]).includes("apps/builder-egghead/src/server/membership/stripe.ts"));
+  assert.ok(packageImports([admin, ...localImports([admin])]).includes("packages/discounts"));
+  // The builder's @/ alias: the suite reaches packages/core only through it.
+  const staff = "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts";
+  assert.ok(!packageImports([staff]).includes("packages/core"));
+  assert.ok(localImports([staff]).includes("apps/builder-egghead/src/server/staff-sign-in.ts"));
+  assert.ok(packageImports([staff, ...localImports([staff])]).includes("packages/core"));
+  // directImports keeps its own filter for the path lists.
+  assert.ok(!directImports([admin]).some((file) => file.startsWith("apps/builder-egghead/")));
+});
 
 void test("a workspace package counts by name, by subpath, and by a relative path into packages/", () => {
   // By name (@egghead/core) and by a relative path into packages/discounts.
