@@ -90,11 +90,16 @@ and check the plan and the card in Stripe two hours after it.
    [the table](#refusals). `"alreadyMoved":true` means the new person runs the team
    already. If an earlier change stopped, finish that one instead of starting another.
 
-4. **Open `plan.json` and read it.** Nothing else catches the wrong team or person.
-   - `customer.email` has the address before and after. Compare both, character by
-     character, with what Support verified. If they are the same, the team has a
-     billing address of its own, or the old administrator's address in Stripe is out
-     of date. Ask Support which, before you go on.
+4. **Open `plan.json` and compare it with what Support verified,** character by
+   character. Nothing else catches the wrong team or person.
+   - `from.email` and `to.email` are the addresses the two accounts have today: the
+     old administrator's and the new one's.
+   - `subscriptionId` is our id of the plan, and `organizationId` is the team's.
+   - `seats` says how many the team pays for and how many are taken. If they don't fit
+     the team Support described, stop.
+   - `customer.email` is the address in Stripe, before and after. If both are the
+     same, the team has a billing address of its own, or the old administrator's
+     address in Stripe is out of date. Ask Support which, before you go on.
    - `customer.emailIsTheirs` says whether that address is the old administrator's own.
    - `customer.id` must be the team's customer in Stripe.
    - `oldKeepsSeat` says whether the old administrator has a seat now.
@@ -108,6 +113,9 @@ and check the plan and the card in Stripe two hours after it.
      --database "$DATABASE" --branch "$BRANCH" --apply \
      --expect-plan "$PLAN_SHA" --receipt "$PRIVATE/receipt.json"
    ```
+
+   If somebody joined or left the team since the dry run, or one of the two has a new
+   address, it refuses with `PLAN_MISMATCH`. Do a new dry run and read it again.
 
    `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
    If it isn't, see [below](#if-foundsince-isnt-empty).
@@ -215,10 +223,12 @@ Don't refund it.
 
 ## What to keep, and when to delete it
 
-**`plan.json` and `receipt.json` have both addresses in clear.** Delete whole folders,
-never single files, and cross them off the list.
+**`plan.json` and `receipt.json` always have both people's addresses in clear,** also
+for a team with a billing address of its own. They stay in the private folder. Delete
+whole folders, never single files, and cross them off the list.
 
-- **A finished change or undo:** keep the folder for 30 days, then delete it.
+- **A finished change or undo:** keep the folder for 30 days after `done` or `undone`,
+  then delete it. Until an undo says `undone`, keep its folder and the original one.
 - **A refused dry run:** delete it. It changed nothing.
 - **A refused apply:** keep it until a new dry run shows who runs the team now.
 - **Either person is erased:** delete every folder that names their account id as soon

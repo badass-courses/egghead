@@ -73,9 +73,10 @@ export type AdministratorRequest = z.infer<typeof administratorRequestSchema>;
 /** A value in Stripe, before and after. The same twice: it is left alone. */
 const moved = z.strictObject({ before: z.string().nullable(), after: z.string().nullable() });
 type Moved = z.infer<typeof moved>;
+const person = z.strictObject({ userId: id, email: z.string().nullable() });
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 
-export const PLAN_FORMAT = "egghead-team-administrator-change/v1";
+export const PLAN_FORMAT = "egghead-team-administrator-change/v2";
 /** An approval is for the facts someone just read, so it doesn't keep. */
 export const PLAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const planSchema = z.strictObject({
@@ -86,10 +87,15 @@ const planSchema = z.strictObject({
   undo: z.boolean(),
   target: hash,
   live: z.boolean(),
-  fromUserId: id,
-  toUserId: id,
+  /** Our own id of the plan, as in the request. */
+  subscriptionId: id,
+  /** The two people, with the address each account has today. A team billed to an
+   * address of its own shows them nowhere else, and an id tells a reader nothing. */
+  from: person,
+  to: person,
   organizationId: id,
   customerRowId: id,
+  seats: z.strictObject({ paid: z.number().int(), taken: z.number().int() }),
   /** The old administrator stays on the team as an ordinary member. */
   oldKeepsSeat: z.boolean(),
   /** Only a team moved over from Rails has the owner flag on its members. */
@@ -113,13 +119,14 @@ export const planText = (plan: AdministratorPlan) => `${canonicalBridge(plan)}\n
 
 export function parsePlanText(text: string, expected: string | undefined): AdministratorPlan {
   if (!expected || bridgeHash(text) !== expected) return refuse("PLAN_MISMATCH");
-  return planSchema.parse(JSON.parse(text));
+  // A plan of an older version is refused: a new dry run makes a new one.
+  return planSchema.safeParse(JSON.parse(text)).data ?? refuse("PLAN_MISMATCH");
 }
 
 /** Written before anything changes. With it, an undo can put everything back. */
 export const administratorReceiptSchema = z
   .strictObject({
-    format: z.literal("egghead-team-administrator-change-receipt/v1"),
+    format: z.literal("egghead-team-administrator-change-receipt/v2"),
     planSha256: hash,
     request: administratorRequestSchema,
     plan: planSchema,
@@ -226,14 +233,19 @@ export const sameAddress = (a: string | null, b: string | null) =>
 /** The address and the id move only where they are the old administrator's. A
  * billing address of its own stays, and nobody gets an id who had none. */
 export function draftPlan(
-  input: Pick<AdministratorPlan, "createdAt" | "requestSha256" | "target" | "live">,
+  input: Pick<
+    AdministratorPlan,
+    "createdAt" | "requestSha256" | "target" | "live" | "subscriptionId"
+  >,
   move: Move,
   team: NonNullable<TeamFacts>,
   stripe: StripeFacts,
   receipt: AdministratorReceipt | null,
 ): AdministratorPlan {
   const { customer, subscription } = stripe;
+  const { state } = team;
   if (!customer || !subscription) return refuse("STRIPE_CUSTOMER_UNCLEAR");
+  if (!state) return refuse("TEAM_RECORDS_DISAGREE");
   const tag = (now: string | null): Moved => ({
     before: now,
     after: now === move.from ? move.to : now,
@@ -252,13 +264,12 @@ export function draftPlan(
     format: PLAN_FORMAT,
     ...input,
     undo: move.undo,
-    fromUserId: move.from,
-    toUserId: move.to,
+    from: { userId: move.from, email: team.oldEmail },
+    to: { userId: move.to, email: team.newEmail },
     organizationId: team.organizationId,
     customerRowId: team.customerRowId,
-    oldKeepsSeat: Boolean(
-      team.state?.assignments.some((assignment) => assignment.userId === move.from),
-    ),
+    seats: { paid: state.seats, taken: state.assignments.length },
+    oldKeepsSeat: state.assignments.some((assignment) => assignment.userId === move.from),
     movesOwnerFlag: team.members.some((member) => member.owner),
     customer: { id: team.stripeCustomerId, email, emailIsTheirs, userId: tag(customer.userId) },
     cards: [...stripe.cards],
