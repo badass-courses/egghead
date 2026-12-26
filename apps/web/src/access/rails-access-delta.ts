@@ -2313,9 +2313,20 @@ export interface DeltaPlanOptions {
   readonly writerPlans?: WriterPlanOptions;
 }
 
-/** One user, or the team itself, on one source. */
-function holderOf(row: Pick<CbEntitlement, "sourceType" | "sourceId" | "userId">): string {
-  return JSON.stringify([row.sourceType, row.sourceId, row.userId]);
+/**
+ * Who holds a grant on one source: the user, or the team itself, and the Rails
+ * person. After a changed account link the same person is another user here.
+ */
+function holdersOf(
+  row: Pick<CbEntitlement, "sourceType" | "sourceId" | "userId" | "metadata">,
+): string[] {
+  const railsUserId = row.metadata["railsUserId"];
+  return [
+    JSON.stringify([row.sourceType, row.sourceId, "user", row.userId]),
+    ...(typeof railsUserId === "string"
+      ? [JSON.stringify([row.sourceType, row.sourceId, "rails", railsUserId])]
+      : []),
+  ];
 }
 
 /** The bridge leaves `organizationId` empty on a new member's grant, and keeps the team here. */
@@ -2831,7 +2842,7 @@ export function computeDeltaPlan(
       (existing !== undefined && inAdoptedTeam(existing.organizationId, existing))
     ) {
       if (change) handedOverEntitlementOps++;
-      withheld.add(holderOf(entitlement));
+      for (const holder of holdersOf(entitlement)) withheld.add(holder);
       continue;
     }
     if (change) {
@@ -2866,7 +2877,7 @@ export function computeDeltaPlan(
     }
     activeOwnedEntitlements++;
     if (expected.entitlements.has(row.id)) continue;
-    if (withheld.has(holderOf(row))) {
+    if (holdersOf(row).some((holder) => withheld.has(holder))) {
       handedOverEntitlementOps++;
       continue;
     }

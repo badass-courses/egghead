@@ -164,7 +164,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    jq '[.writerPlans.differences.grants[] | select(.railsStatus == "active" and .railsEndsAt > (.grantEndsAt // ""))]' "$WORK/after-map/receipt.json"
    ```
 
-   Check each one in Stripe. If it was paid, dry-run again with `--mapped-plan <railsAccountSubscriptionId>=rails`, review and apply. The list must be empty after that, except for plans somebody ruled `=writer`.
+   Check each one in Stripe. If it was paid, dry-run again with `--mapped-plan <railsAccountSubscriptionId>=rails`, review and apply. Repeat the list after every apply with a `=rails` ruling, with a new export and dry run: the apply doesn't notice a renewal that moved such a plan after the dry run, so a new member can get the older end. The list must be empty at the end, except for plans somebody ruled `=writer`.
 
 5. Count. No running plan may be without a map row, and no mapped plan without a grant the writer can find. Look into anything above zero before going on.
 

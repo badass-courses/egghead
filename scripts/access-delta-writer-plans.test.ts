@@ -755,6 +755,16 @@ void describe("a seat removed in Rails", () => {
     assert.equal(isLive(result.after, seatRow()), true);
     assert.equal(endOf(result.after, seatRow("8509")), undefined);
     assert.equal(result.plan.handedOver.entitlementOps, 3);
+    // The old row is on another user here than the one their account links to now.
+    const otherUser = edit(before, (row) =>
+      row.id === seatRow() ? { userId: "eh_user_other" } : {},
+    );
+    const moved = [plan("active", at(27), [["8509", PERSON]])];
+    const relinked = run(moved, otherUser, quiet);
+    assert.equal(isLive(relinked.after, seatRow()), true);
+    assert.equal(endOf(relinked.after, seatRow("8509")), undefined);
+    const nameless = edit(otherUser, (row) => (row.id === seatRow() ? { metadata: {} } : {}));
+    assert.equal(isLive(run(moved, nameless, quiet).after, seatRow()), false, "nothing links them");
     const removed = run([plan("active", at(27), [second])], before, { people, pro: [] });
     assert.equal(isLive(removed.after, seatRow()), false);
   });
