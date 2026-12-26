@@ -140,9 +140,10 @@ It needs `GRANT_REPLAY_CB_READER_URL` and `STRIPE_SHADOW_READ_KEY` (subscription
 These are listed but don't fail the run:
 
 - **`invoiceNotPaid`:** look at each one before the switch. The writer limits the end while the latest invoice is open, so an earlier end is usually right. But that invoice can be for an extra seat and hide a renewal that was paid and skipped. `billingReason` in the file says what it was for; `subscription_cycle` is the renewal itself.
-- **`plansWithoutMapRow.otherProduct`:** the rule uses a saved list of products, so look for an egghead product that is missing from it.
+- **`plansWithoutMapRow.otherProduct`:** look at each one before the switch. The rule says "not egghead" for a product missing from its saved list, for another `site` in the plan's metadata, for a plan where only some items are egghead's, and for items it can't read. The file has the `site` and each item's price and product id under `soldAs`; `items: null` means they weren't readable.
 - **`sourcesWithoutMapRow`:** imported grants whose Rails subscription has no map row. Managed plans have no Stripe plan, so they belong here. If the plan runs in Stripe, it is in `unexplained` too.
-- **`pastDue`** (the writer caps the end while Stripe retries), **`trialing`** and **`adoptedTeam`** (CourseBuilder owns that team's access).
+- **`pastDue`:** the writer caps the end while Stripe retries. Look at each one whose `billingReason` isn't `subscription_cycle`: a failed charge for an extra seat can hide a renewal that was paid and skipped.
+- **`trialing`** and **`adoptedTeam`** (CourseBuilder owns that team's access).
 - **`plansWithEarlierGrants`:** the plan's latest grant is right, but somebody else's ends earlier or has ended. That can be correct for a team member who isn't the owner.
 
 **What it can't see:** an owner whose only grant is deleted, or who never had one, while a colleague's is right. They may have given up their seat, so the plan counts as up to date.

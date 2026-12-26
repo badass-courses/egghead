@@ -33,8 +33,9 @@ export type RunningPlan = z.infer<typeof runningPlanSchema>;
  * Only `behind` is a fault. The others are also earlier than Stripe, for a likely
  * reason: the writer caps a past due plan, a trial isn't paid, the writer limits the
  * end while the latest invoice is unpaid, and CourseBuilder owns an adopted team's
- * access. `invoiceNotPaid` can still hide a paid renewal behind a newer invoice, for
- * an extra seat say, so somebody looks at each of those.
+ * access. A newer unpaid invoice, for an extra seat say, can still hide a renewal that
+ * was paid and skipped. So somebody looks at each `invoiceNotPaid` plan, and at each
+ * `pastDue` one whose `billingReason` isn't `subscription_cycle`.
  */
 export const COMPARE_GROUPS = [
   "upToDate",
@@ -71,6 +72,12 @@ export type UnmappedPlan = {
   reason: "newSite" | "otherProduct" | "unexplained";
   status: RunningPlan["status"];
   stripeEnd: number;
+  /** Only for `otherProduct`: what the rule looked at. Ids only; null items weren't readable. */
+  soldAs: SoldAs | null;
+};
+type SoldAs = {
+  site: string | null;
+  items: { price: string; product: string | null }[] | null;
 };
 /** Imported grants whose Rails subscription has no map row. A managed plan has none. */
 export type UnmappedSource = { sourceId: string; open: boolean; grantIds: string[] };
@@ -204,14 +211,16 @@ export function compareGrantEnds(input: {
   });
   const unmappedPlans = input.running
     .filter((plan) => !input.map.has(plan.id))
-    .map(
-      (plan): UnmappedPlan => ({
+    .map((plan): UnmappedPlan => {
+      const reason = unmappedReason(plan, input.newSitePlanIds);
+      return {
         stripeSubscriptionId: plan.id,
-        reason: unmappedReason(plan, input.newSitePlanIds),
+        reason,
         status: plan.status,
         stripeEnd: plan.current_period_end,
-      }),
-    );
+        soldAs: reason === "otherProduct" ? soldAs(plan) : null,
+      };
+    });
   const unmappedSources = sourcesWithoutMapRow(input.grants, input.map, input.now);
   const count = (group: CompareGroup) => plans.filter((plan) => plan.group === group).length;
   const behindBesideRight = (owner: ComparedPlan["ownerBehind"]) =>
@@ -261,6 +270,19 @@ function unmappedReason(
 ): UnmappedPlan["reason"] {
   if (newSitePlanIds.has(plan.id)) return "newSite";
   return isEggheadSubscription(plan, plan.metadata) ? "unexplained" : "otherProduct";
+}
+
+const soldItemsSchema = z.object({
+  data: z.array(z.object({ price: z.object({ id: z.string(), product: z.string().nullish() }) })),
+});
+function soldAs(plan: RunningPlan): SoldAs {
+  const items = soldItemsSchema.safeParse(plan.items);
+  return {
+    site: plan.metadata["site"] ?? null,
+    items: items.success
+      ? items.data.data.map(({ price }) => ({ price: price.id, product: price.product ?? null }))
+      : null,
+  };
 }
 
 function groupOf(plan: RunningPlan, invoiceStatus: string | null, adopted: boolean): CompareGroup {

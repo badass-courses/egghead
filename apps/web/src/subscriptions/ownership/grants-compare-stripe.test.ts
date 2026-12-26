@@ -241,7 +241,8 @@ it("counts each group, and plans and grants without a map row", () => {
       plan("unmappedLate", { status: "past_due" }),
       plan("sold"),
       plan("foreign", { items: itemsOf("prod_other") }),
-      plan("elsewhere", { metadata: { site: "other.example.test" } }),
+      plan("elsewhere", { metadata: { site: "other.example.test", note: "private" } }),
+      plan("unreadable", { items: { data: [{}] } }),
     ],
     map: new Map([
       ["sub_right", "1"],
@@ -278,16 +279,22 @@ it("counts each group, and plans and grants without a map row", () => {
     behindOwnerOnly: 1,
     behindOwnerUnknown: 1,
     plansWithEarlierGrants: 2,
-    plansWithoutMapRow: { newSite: 1, otherProduct: 2, unexplained: 2 },
+    plansWithoutMapRow: { newSite: 1, otherProduct: 3, unexplained: 2 },
     sourcesWithoutMapRow: { all: 3, withOpenGrant: 2 },
   });
   expect(plans.map((row) => row.stripeSubscriptionId)).not.toContain("sub_unmapped");
-  expect(unmappedPlans.map((row) => [row.stripeSubscriptionId, row.reason])).toEqual([
-    ["sub_unmapped", "unexplained"],
-    ["sub_unmappedLate", "unexplained"],
-    ["sub_sold", "newSite"],
-    ["sub_foreign", "otherProduct"],
-    ["sub_elsewhere", "otherProduct"],
+  const price = "price_fixture";
+  expect(unmappedPlans.map((row) => [row.stripeSubscriptionId, row.reason, row.soldAs])).toEqual([
+    ["sub_unmapped", "unexplained", null],
+    ["sub_unmappedLate", "unexplained", null],
+    ["sub_sold", "newSite", null],
+    ["sub_foreign", "otherProduct", { site: null, items: [{ price, product: "prod_other" }] }],
+    [
+      "sub_elsewhere",
+      "otherProduct",
+      { site: "other.example.test", items: [{ price, product: eggheadProduct }] },
+    ],
+    ["sub_unreadable", "otherProduct", { site: null, items: null }],
   ]);
   expect(unmappedSources).toEqual([
     { sourceId: "8", open: true, grantIds: ["open", "over"] },
