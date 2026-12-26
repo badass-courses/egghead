@@ -706,6 +706,10 @@ void describe("a seat removed in Rails", () => {
     // The usual case: the plan's date comes along.
     assert.doesNotMatch(asks(change(before(at(10)))), SOONER);
     assert.doesNotMatch(asks(change(before(at(-1)))), SOONER);
+    // A colleague's grant takes nobody's place: this person was removed.
+    const removed = run([plan("active", at(27), [second])], before(at(20)), { people, pro: [] });
+    assert.equal(isLive(removed.after, seatRow()), false);
+    assert.doesNotMatch(asks(removed), SOONER);
   });
 
   void test("the owner's open grant closes only after a ruling, a removed member's as before", () => {

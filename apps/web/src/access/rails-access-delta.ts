@@ -2543,7 +2543,10 @@ export function computeDeltaPlan(
               membership.fields["legacyRailsUserId"] === railsUserId),
         );
   };
-  /** Everything this import leaves the same user (or the team itself) on that plan ends sooner. */
+  /**
+   * Everything this import leaves the same user (or the team itself) on that plan ends sooner.
+   * Never true for an ended row: whatever takes its place is open.
+   */
   const replacedSooner = (row: CbEntitlement) => {
     const left = [...expected.entitlements.values()].filter(
       (next) =>
@@ -2898,7 +2901,7 @@ export function computeDeltaPlan(
           typeof railsUserId === "string" &&
           !isOrphan(railsUserId) &&
           ownsWithoutSeat(row, railsUserId),
-        openAndReplacedSooner: kind === "entitlement_revoke" && replacedSooner(row),
+        openAndReplacedSooner: replacedSooner(row),
       });
     }
     const coveredRow = kind === "entitlement_revoke" ? coveredById.get(row.id) : undefined;
