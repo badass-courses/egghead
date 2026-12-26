@@ -203,7 +203,7 @@ it.each<[string, object]>([
 	expect(given && (await f.send(given(f, failed), env)).status).toBe(200)
 	expect(f.openPortal.mock.calls.map(([asked]) => asked.configuration)).toEqual([profile.id])
 	expect(f.openPortal.mock.calls[0]?.[1]).toEqual({ idempotencyKey: 'egghead-rails-portal-' + id })
-	expect(alert.mock.calls).toEqual([[PAST_DUE_PROFILE_ALERT]])
+	expect(alert.mock.calls).toEqual([[PAST_DUE_PROFILE_ALERT + ' type=none code=none']])
 })
 
 it.each(['bpc_x;y', 'cus_other'])('a setting that reads %s is never sent to Stripe', async (setting) => {
@@ -212,7 +212,22 @@ it.each(['bpc_x;y', 'cus_other'])('a setting that reads %s is never sent to Stri
 	const wrong = { ...env, SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION: setting }
 	expect(given && (await f.send(given(f, failed), wrong)).status).toBe(200)
 	expect(f.getProfile.mock.calls).toEqual([[profile.id]])
-	expect(alert.mock.calls).toEqual([[PAST_DUE_PROFILE_ALERT]])
+	expect(alert.mock.calls).toEqual([[PAST_DUE_PROFILE_ALERT + ' type=none code=none']])
+})
+
+it("says why when Stripe doesn't know the profile, and nothing else", async () => {
+	const f = pages()
+	const gone = Object.assign(new Error('No such configuration: synthetic'), {
+		type: 'StripeInvalidRequestError',
+		code: 'resource_missing',
+	})
+	f.getProfile.mockResolvedValueOnce(profile).mockRejectedValueOnce(gone)
+	const [, , given] = kinds[3] ?? []
+	expect(given && (await f.send(given(f, failed), env)).status).toBe(200)
+	expect(f.openPortal.mock.calls.map(([asked]) => asked.configuration)).toEqual([profile.id])
+	expect(alert.mock.calls).toEqual([
+		[PAST_DUE_PROFILE_ALERT + ' type=StripeInvalidRequestError code=resource_missing'],
+	])
 })
 
 it('a regular page that is wrong still refuses, past due or not', async () => {

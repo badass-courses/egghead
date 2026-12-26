@@ -1,5 +1,6 @@
 import type { MembershipDestination } from '@egghead/core/membership-offer'
 import type { Client } from './requests'
+import { errorField } from './session-billing'
 
 type Profile = Awaited<
 	ReturnType<Client['billingPortal']['configurations']['list']>
@@ -117,8 +118,11 @@ export async function profileFor(
 		if (!/^bpc_[a-zA-Z0-9]+$/.test(pastDueId)) refuse()
 		const row = await stripe.billingPortal.configurations.retrieve(pastDueId)
 		return checkProfile(row, pastDueId, destination, 'past-due')
-	} catch {
-		console.error(PAST_DUE_PROFILE_ALERT)
+	} catch (error) {
+		// Both are `none` when the setting or the profile is wrong, else Stripe's.
+		console.error(
+			`${PAST_DUE_PROFILE_ALERT} type=${errorField(error, 'type')} code=${errorField(error, 'code')}`
+		)
 		return pinned
 	}
 }

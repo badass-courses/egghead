@@ -153,6 +153,8 @@ it("a past-due member who has lost library access gets the buttons the notice na
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(true);
   expect(html).toContain(PAYMENT_PROBLEM);
+  // The date of the renewal after this one: true once they pay.
+  expect(html).toMatch(/Renews<.*2027/);
   expect(html).not.toContain("Subscribe for full library access.");
   expect(subscribe(html)).toBe(false);
 });

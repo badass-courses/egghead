@@ -165,7 +165,8 @@ it. So for a `past_due` plan with no cancel scheduled:
   needs `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION`. Until it is set,
   everyone gets the regular Manage page. A profile that is set but fails its
   check does the same and logs `alert=past-due-portal-unusable` in the builder
-  project: fix the setting or the profile.
+  project. With `type=none` the setting or the profile is wrong. Anything else is
+  Stripe's error; `code=resource_missing` is an id it doesn't know.
 - **Our own Cancel** ends the plan at once, as below.
 - **With several plans** on one customer the page hides cancel for all of them.
   The profile sends those members to Support.
