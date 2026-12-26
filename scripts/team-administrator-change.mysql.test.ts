@@ -817,15 +817,26 @@ void test("an event that waits for the change writes its billing and keeps the n
 async function behind(fake: Fake, team: Team, sql: string, values: unknown[]) {
   const run = await change(fake, team);
   const held = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
-  await held.beginTransaction();
-  await held.query("SELECT id FROM egghead_Subscription WHERE id = ? FOR UPDATE", [
-    team.subscriptionId,
-  ]);
-  const applying = Promise.allSettled([run.apply()]);
-  await untilBlocked();
-  await held.query(sql, [...values, team.subscriptionId]);
-  await held.commit();
-  await held.end();
+  let applying;
+  try {
+    await held.beginTransaction();
+    await held.query("SELECT id FROM egghead_Subscription WHERE id = ? FOR UPDATE", [
+      team.subscriptionId,
+    ]);
+    applying = Promise.allSettled([run.apply()]);
+    await untilBlocked();
+    // It waits for the plan and holds nothing else yet. With the customer already
+    // locked, someone who has the plan and needs the customer would deadlock with it.
+    await held.query(
+      "SELECT id FROM egghead_MerchantCustomer WHERE identifier = ? FOR UPDATE NOWAIT",
+      [team.customerId],
+    );
+    await held.query(sql, [...values, team.subscriptionId]);
+    await held.commit();
+  } finally {
+    // An open connection would keep the change waiting, and the test run with it.
+    await held.end();
+  }
   const [result] = await applying;
   return result;
 }
