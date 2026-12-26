@@ -1,0 +1,162 @@
+# One check for every pull request: merge-ready.
+#
+# It works out which of our test workflows a pull request needs, runs them, and is
+# green only if each one it needs passed. GitHub's rule for main requires it by
+# name, so it runs on every pull request and never on a path filter: a workflow
+# skipped by a path filter reports nothing, and the rule would wait forever.
+#
+# Only a pull request into main gets a check with that name. One into another
+# branch is compared with that branch, so its result doesn't count for main. If its
+# base changes to main later, the rule waits until a push, or closing and
+# reopening it, starts a new run.
+#
+# A new test workflow gets three lines here: its paths, its job, and its result.
+# Vercel's builds report by themselves, so the rule names them directly.
+name: merge-ready
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-ready-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      db-tests: ${{ steps.paths.outputs.db-tests }}
+      builder-schema: ${{ steps.paths.outputs.builder-schema }}
+      inngest-sync: ${{ steps.paths.outputs.inngest-sync }}
+    steps:
+      # The pull request merged into main, and the main it was merged into.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: paths
+        env:
+          # * stops at a slash and ** doesn't, as in GitHub's own path filters.
+          GIT_GLOB_PATHSPECS: "1"
+        run: |
+          # What was compared, for the log: main or the other base, and the pull request.
+          git rev-parse --verify HEAD^1
+          git rev-parse --verify HEAD^2
+          # A moved file counts at both its paths. If git fails, the tests run.
+          changed() { git diff --quiet --no-renames HEAD^1 HEAD -- "$@" && echo false || echo true; }
+          {
+            echo "db-tests=$(changed \
+              "apps/web/src/progress/**" \
+              "apps/web/src/db/**" \
+              "apps/web/test/auth/erasure-production-*" \
+              "apps/web/test/auth/kept-account-lift.ts" \
+              "apps/web/vitest.auth.config.ts" \
+              "scripts/progress-import*" \
+              "scripts/sql/rails-progress-export*" \
+              "apps/web/src/access/**" \
+              "apps/web/src/signup/**" \
+              "scripts/legacy-identity-index*" \
+              "scripts/native-signup*.mysql.test.ts" \
+              "scripts/team-checkout-fixture.ts" \
+              "scripts/close-refunded-order*" \
+              "scripts/refunded-order-fixture.ts" \
+              "apps/web/test/team-checkout.mysql.test.ts" \
+              "apps/builder-egghead/src/server/membership/**" \
+              "scripts/access-delta*" \
+              "scripts/access-bridge*" \
+              "scripts/returned-payer-*" \
+              "scripts/lifted-plan-mail*" \
+              "scripts/sql/returned-payer-lift.sql" \
+              "scripts/rails-returned-payer-proof.rb" \
+              "scripts/erasure-cb-*" \
+              "packages/core/**" \
+              "apps/web/src/subscriptions/**" \
+              "apps/web/src/inngest/**" \
+              "apps/web/src/coursebuilder/stripe-provider.ts" \
+              "scripts/subscription-*" \
+              "scripts/stripe-subscription-contract.ts" \
+              "scripts/team-handover*" \
+              "apps/web/src/workshops/checkout.ts" \
+              "tsconfig.scripts.json" \
+              "tsconfig.base.json" \
+              "scripts/rails-erasure-cb-*.rb" \
+              "scripts/fixtures/erasure-cb/**" \
+              "scripts/sql/erasure-suppression.sql" \
+              "apps/builder-egghead/test/fixtures/live-schema.sql" \
+              "scripts/sql/rails-access-*" \
+              "scripts/github-links*" \
+              "scripts/sql/rails-github-links-export.sql" \
+              "apps/web/src/coursebuilder/github-disconnected.ts" \
+              ".github/workflows/db-tests.yml" \
+              "package.json" \
+              "pnpm-lock.yaml" \
+              ".github/workflows/merge-ready.yml")"
+            echo "builder-schema=$(changed \
+              "apps/builder-egghead/**" \
+              "apps/web/src/db/**" \
+              "packages/core/**" \
+              "package.json" \
+              "pnpm-lock.yaml" \
+              ".github/workflows/builder-schema.yml" \
+              ".github/workflows/merge-ready.yml")"
+            echo "inngest-sync=$(changed \
+              "scripts/inngest-sync*" \
+              ".github/workflows/inngest-sync.yml" \
+              ".github/workflows/merge-ready.yml")"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  db-tests:
+    needs: changes
+    if: needs.changes.outputs.db-tests == 'true'
+    uses: ./.github/workflows/db-tests.yml
+
+  builder-schema:
+    needs: changes
+    if: needs.changes.outputs.builder-schema == 'true'
+    uses: ./.github/workflows/builder-schema.yml
+
+  inngest-sync:
+    needs: changes
+    if: needs.changes.outputs.inngest-sync == 'true'
+    uses: ./.github/workflows/inngest-sync.yml
+
+  # Without always() it would be skipped after a failure, and GitHub counts a
+  # skipped check as passed.
+  result:
+    name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
+    if: always()
+    needs: [changes, db-tests, builder-schema, inngest-sync]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every workflow this pull request needs has passed
+        env:
+          BASE: ${{ github.base_ref }}
+          CHANGES: ${{ needs.changes.result }}
+          RESULTS: |
+            db-tests ${{ needs.changes.outputs.db-tests }} ${{ needs.db-tests.result }}
+            builder-schema ${{ needs.changes.outputs.builder-schema }} ${{ needs.builder-schema.result }}
+            inngest-sync ${{ needs.changes.outputs.inngest-sync }} ${{ needs.inngest-sync.result }}
+        run: |
+          ready=true
+          if [ "$CHANGES" != success ]; then
+            echo "::error::Couldn't work out which tests this pull request needs (changes: $CHANGES)."
+            ready=false
+          fi
+          while read -r name needed result; do
+            case "$needed $result" in
+              "true success") echo "$name passed" ;;
+              "false skipped") echo "$name isn't needed: none of its paths changed" ;;
+              *)
+                echo "::error::$name didn't pass (needed: $needed, result: $result)."
+                ready=false
+                ;;
+            esac
+          done <<< "${RESULTS%$'\n'}"
+          # GitHub's == ignores case, so a branch called Main would get the name too.
+          if [ "${BASE,,}" = main ] && [ "$BASE" != main ]; then ready=false; fi
+          "$ready"

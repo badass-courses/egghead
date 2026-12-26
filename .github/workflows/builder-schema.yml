@@ -1,13 +1,7 @@
 name: builder-schema
 on:
-  pull_request:
-    paths:
-      - "apps/builder-egghead/**"
-      - "apps/web/src/db/**"
-      - "packages/core/**"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - ".github/workflows/builder-schema.yml"
+  # merge-ready.yml calls this on a pull request that changes one of its paths.
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
