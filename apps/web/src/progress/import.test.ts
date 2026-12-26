@@ -2538,7 +2538,10 @@ describe("production progress write discipline", () => {
       expect(() => assertDryRunReceiptMatches(text(plain), "abc", identity)).toThrow(
         "inserts-only",
       );
-      const firstImport = text({ ...plain, ...clean });
+      const firstImport = text({
+        ...plain,
+        rows: { ...plain.rows, keptCbCompleted: 0, keptCbNewer: 0, keptFieldsNotObject: 0 },
+      });
       expect(() => assertDryRunReceiptMatches(firstImport, "abc", identity)).not.toThrow();
       expect(() => assertDryRunReceiptMatches(firstImport, "abc", identity, true)).toThrow(
         "without --top-up",
