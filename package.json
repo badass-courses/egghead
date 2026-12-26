@@ -6,6 +6,8 @@
     "dev": "turbo dev --filter=@egghead/web",
     "member:email-change": "tsx --tsconfig apps/web/tsconfig.json scripts/member-email-change.ts",
     "member:email-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/member-email-change.mysql.test.ts",
+    "team:administrator-change": "tsx --tsconfig apps/web/tsconfig.json scripts/team-administrator-change.ts",
+    "team:administrator-change:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/team-administrator-change.mysql.test.ts",
     "github:links": "tsx --tsconfig apps/web/tsconfig.json scripts/github-links.ts",
     "github:links:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links.mysql.test.ts",
     "github:links:pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/github-links-export.pg.test.ts",

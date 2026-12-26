@@ -133,6 +133,13 @@ jobs:
           # Private test files go outside the checkout (scripts/private-scratch.ts).
           TMPDIR: ${{ runner.temp }}
         run: pnpm member:email-change:mysql-test
+      # Creates and drops its own *_test schema on this throwaway server.
+      - name: Team administrator change (native MySQL)
+        env:
+          TEAM_ADMINISTRATOR_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
+        run: pnpm team:administrator-change:mysql-test
       - name: GitHub links (native MySQL)
         env:
           GITHUB_LINKS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
