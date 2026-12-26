@@ -151,6 +151,9 @@ const membershipStatements = new Set([
   // The daily count of team creates stuck past their replay window
   // (countStuckTeamCreates): counts only, no row leaves the query.
   "select COALESCE(SUM(`userId` IS NULL), 0), COALESCE(SUM(`userId` IS NOT NULL), 0) from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and (`egghead_NativeSignupIntent`.`attemptStartedAt` is null or `egghead_NativeSignupIntent`.`attemptStartedAt` <= ? or `egghead_NativeSignupIntent`.`sessionExpiresAt` <= ?))",
+  // The daily read of team sessions still pay_open past expiry
+  // (openTeamSessionsPastExpiry): session ids only, newest first, capped.
+  "select `sessionId` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionId` is not null and `egghead_NativeSignupIntent`.`sessionExpiresAt` <= ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` > ?) order by `egghead_NativeSignupIntent`.`sessionExpiresAt` desc limit ?",
   // PR 172 H6: the recorded session never shortens the intent's expiry.
   "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = GREATEST(`egghead_NativeSignupIntent`.`expiresAt`, ?), `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
   "update `egghead_NativeSignupIntent` set `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` is null)",

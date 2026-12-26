@@ -1,5 +1,19 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -1430,4 +1444,41 @@ export async function countStuckTeamCreates(database: Database, now: Date) {
       ),
     );
   return stuckCounts.parse(rows[0] ?? { guest: 0, signedIn: 0 });
+}
+
+/** Team sessions read per daily run, newest first. */
+export const TEAM_SESSION_CHECK_ROWS = 100;
+/** How far back the daily run looks. A paid session older than this has
+ * already alerted every day for a week. */
+export const TEAM_SESSION_CHECK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Team checkouts, guest or signed in, still `pay_open` though their session
+ * expired between RELEASE_SETTLE_MS and a week ago. Nothing else reads these:
+ * a paid one whose delivery never came alerts only if its buyer clicks, and an
+ * abandoned one stays `pay_open`, so they pile up. Newest first, so old
+ * abandoned rows never hide a new paid one. Session ids only.
+ */
+export async function openTeamSessionsPastExpiry(database: Database, now: Date) {
+  const rows = await database
+    .select({ sessionId: nativeSignupIntents.sessionId })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.state, "pay_open"),
+        isNotNull(nativeSignupIntents.sessionId),
+        lte(nativeSignupIntents.sessionExpiresAt, new Date(now.getTime() - RELEASE_SETTLE_MS)),
+        gt(
+          nativeSignupIntents.sessionExpiresAt,
+          new Date(now.getTime() - TEAM_SESSION_CHECK_WINDOW_MS),
+        ),
+      ),
+    )
+    .orderBy(desc(nativeSignupIntents.sessionExpiresAt))
+    .limit(TEAM_SESSION_CHECK_ROWS + 1);
+  const sessionIds = rows.flatMap((row) => (row.sessionId === null ? [] : [row.sessionId]));
+  return {
+    sessionIds: sessionIds.slice(0, TEAM_SESSION_CHECK_ROWS),
+    capped: sessionIds.length > TEAM_SESSION_CHECK_ROWS,
+  };
 }

@@ -1405,7 +1405,7 @@ exhausts its retries, that day's release is skipped too, under the sweep's own
 `native-signup-retention-retries-exhausted` alert. A failed release never undoes
 a sweep.
 
-Last, the run counts team creates, guest or signed-in, still `pay_opening` 5
+Then the run counts team creates, guest or signed-in, still `pay_opening` 5
 minutes after their pinned session expiry, 23 hours after the attempt began,
 or with no start time. By then no create can make a session, every click
 answers `checkout-pending`, and nothing moves the attempt on. The manual
@@ -1418,6 +1418,34 @@ A row with no start time can't be resolved that way: pass it to the
 engineers. Resolve each through the audited manual resolution under
 "Paid team delivery and production team writes" (a lost create). The count is
 a read only, and runs only after the release step succeeds.
+
+Last, the run reads Stripe for team checkouts, guest or signed-in, still
+`pay_open` though their session expired between 5 minutes and 7 days ago:
+newest first, at most 100 a run. Nothing else reads these rows, and nothing
+here writes. Each read has an 8-second limit and no retry, ten run at once,
+and a read that fails never stops the rest. These alerts carry counts alone:
+
+- `native-signup.team-sessions.paid-undelivered`: Stripe says the team
+  session is `complete`, and no delivery moved the row on. A buyer paid for a
+  team and has no seats. Find the `pay_open` rows whose `sessionExpiresAt` is
+  in that window, read each session, and for a `complete` one replay its
+  delivery as under "Paid team delivery and production team writes". It
+  repeats daily until the delivery lands, for up to a week after the session
+  expired.
+- `native-signup.team-sessions.mismatch`: a session still open past its
+  expiry (`open`), one Stripe doesn't have (`missing`), or another session or
+  the other Stripe mode (`mismatched`). Pass it to the engineers.
+- `native-signup.team-sessions.unread`: a read failed or took more than 8
+  seconds. Those rows are read again the next day, so it is not a sign that
+  they are fine.
+- `native-signup.team-sessions.capped`: more than 100 rows fell in the week,
+  and the oldest were not read.
+- `native-signup.team-sessions.no-stripe`: writes are on but Stripe is not
+  configured, so nothing was read.
+
+Each run logs every count, and `capped`, in a
+`native-signup-team-session-check` receipt. The check runs only after the
+steps before it succeed, and a failure in it never undoes them.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:

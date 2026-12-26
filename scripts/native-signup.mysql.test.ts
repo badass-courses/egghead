@@ -2884,3 +2884,55 @@ void test("stuck team creates: counts pay_opening rows past 23 hours or past the
     ]);
   }
 });
+
+void test("team sessions past expiry: pay_open with a session, settled, inside a week, newest first, capped", async () => {
+  const MINUTE = 60 * 1000;
+  const insert = (rows: [number, string, string | null, Date][]) =>
+    mapInOrder(rows, ([n, state, sessionId, expiry]) =>
+      db.query(
+        "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, sessionId, sessionExpiresAt, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+        [hmac(n), randomUUID(), state, expiry, sessionId, expiry, new Date(expiry.getTime() + DAY)],
+      ),
+    );
+  // Far past every other test's rows, so only these fall in the week.
+  const at = new Date("2027-06-01T12:00:00.000Z");
+  const ago = (ms: number) => new Date(at.getTime() - ms);
+  const rows: [number, string, string | null, Date][] = [
+    [0xf1000001, "pay_open", "cs_test_team_open_a", ago(5 * MINUTE)],
+    [0xf1000002, "pay_open", "cs_test_team_open_b", ago(6 * DAY)],
+    // Not read: still settling, a week old, no session, or another state.
+    [0xf1000003, "pay_open", "cs_test_team_open_c", ago(5 * MINUTE - 1)],
+    [0xf1000004, "pay_open", "cs_test_team_open_d", ago(7 * DAY)],
+    [0xf1000005, "pay_open", null, ago(60 * MINUTE)],
+    [0xf1000006, "pay_opening", "cs_test_team_open_f", ago(60 * MINUTE)],
+    [0xf1000007, "pay_expired", "cs_test_team_open_g", ago(60 * MINUTE)],
+    [0xf1000008, "paid_pending", "cs_test_team_open_h", ago(60 * MINUTE)],
+  ];
+  // A second week, later still, with one row more than a run reads.
+  const later = new Date(at.getTime() + 30 * DAY);
+  const many: [number, string, string | null, Date][] = Array.from(
+    { length: store.TEAM_SESSION_CHECK_ROWS + 1 },
+    (_, n) => [
+      0xf2000000 + n,
+      "pay_open",
+      `cs_test_team_many_${n}`,
+      new Date(later.getTime() - 10 * MINUTE - n * 1000),
+    ],
+  );
+  await insert([...rows, ...many]);
+  try {
+    assert.deepEqual(await store.openTeamSessionsPastExpiry(writer, at), {
+      sessionIds: ["cs_test_team_open_a", "cs_test_team_open_b"],
+      capped: false,
+    });
+    const capped = await store.openTeamSessionsPastExpiry(writer, later);
+    assert.equal(capped.capped, true);
+    assert.equal(capped.sessionIds.length, store.TEAM_SESSION_CHECK_ROWS);
+    assert.equal(capped.sessionIds[0], "cs_test_team_many_0");
+    assert.ok(!capped.sessionIds.includes(`cs_test_team_many_${store.TEAM_SESSION_CHECK_ROWS}`));
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      [...rows, ...many].map(([n]) => hmac(n)),
+    ]);
+  }
+});
