@@ -158,7 +158,8 @@ export function simpleCommands(command: string): SimpleCommand[] {
         while (start < words.length) {
           const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
           if (!assignment) break;
-          env[assignment[1] ?? ""] = assignment[2] ?? "";
+          // The shell drops the quotes: X="" sets X to nothing.
+          env[assignment[1] ?? ""] = (assignment[2] ?? "").replace(/^(["'])(.*)\1$/, "$2");
           start += 1;
         }
         return { env, words: words.slice(start) };
@@ -401,51 +402,105 @@ export function workflowFiles(workflowFile: string, given: Given = {}): string[]
   return [...new Set(workflowRuns(workflowFile, given).map(({ file }) => file))].toSorted();
 }
 
-/** The environment settings a variable's definition reads, following other variables it names. */
-function settingsOf(text: string, name: string, seen: Set<string>): string[] {
-  if (seen.has(name)) return [];
+/**
+ * What a guard needs: one setting, any one of several (`??`, `||`), or all
+ * of several (`&&`, `a ? b : undefined`). `undefined` when the reader can't
+ * tell: no setting, operators of both kinds, or a shape it doesn't know.
+ */
+export type Needs = { readonly all: boolean; readonly names: string[] } | undefined;
+
+/** What a variable's definition needs, following other variables it names. */
+function needsOf(text: string, name: string, seen: Set<string>): Needs {
+  if (seen.has(name)) return undefined;
   seen.add(name);
   const value = new RegExp(`(?:const|let|var)\\s+${name}\\s*=\\s*([^;\\n]+)`).exec(text)?.[1] ?? "";
   const direct = [
     ...value.matchAll(/process\.env(?:\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]|\.([A-Z][A-Z0-9_]*))/g),
-  ].map(([, quoted, dotted]) => quoted ?? dotted ?? "");
+  ].map(([, quoted, dotted]): Needs => ({ all: false, names: [quoted ?? dotted ?? ""] }));
   const named = [...value.matchAll(/\b([A-Za-z_]\w*)\b/g)]
     .map(([, word = ""]) => word)
-    .filter((word) => new RegExp(`(?:const|let|var)\\s+${word}\\s*=`).test(text));
-  return [...new Set([...direct, ...named.flatMap((word) => settingsOf(text, word, seen))])];
+    .filter((word) => new RegExp(`(?:const|let|var)\\s+${word}\\s*=`).test(text))
+    .map((word) => needsOf(text, word, seen));
+  const parts = [...direct, ...named];
+  if (parts.length === 0 || parts.some((part) => part === undefined)) return undefined;
+  const names = [...new Set(parts.flatMap((part) => part?.names ?? []))].toSorted();
+  const any = /\?\?|\|\|/.test(value);
+  // A ternary needs its condition and its value only when the other branch is empty.
+  const ternary = /\?(?![?.])/.test(value.replace(/\?\?/g, ""));
+  const emptyTernary = /\?(?![?.])[^:]*:\s*(?:undefined|null|""|false)\s*$/.test(value);
+  const all = value.includes("&&") || emptyTernary;
+  if ((ternary && !emptyTernary) || (any && all)) return undefined;
+  if (parts.length === 1) return parts[0];
+  // Several parts with no operator between them, such as f(a, b): unknown.
+  if (!any && !all) return undefined;
+  // Each part must agree with this definition's operator, or be a single setting.
+  if (parts.some((part) => part && part.names.length > 1 && part.all !== all)) return undefined;
+  return { all, names };
 }
 
-/** One skip guard in a test: its text, and the settings it reads if the reader knows its form. */
-export type SkipGuard = { readonly guard: string; readonly settings: string[] | undefined };
+/** One skip guard in a test: its text, and what it needs if the reader knows its form. */
+export type SkipGuard = { readonly guard: string; readonly needs: Needs };
 
 /**
  * Every conditional skip in a test: `skipIf(…)`, `runIf(…)`, a `skip:` option
- * that isn't `true` or `false`, and `.skip(…)`. The reader knows three forms,
- * where `x` comes from `process.env`: `skipIf(!x)`, `skip: x === undefined …`
- * and `skip: x ? false : …`. Setting any one of the settings keeps the guarded
- * tests running. Any other form, or one whose `x` reads no setting, has
- * `settings: undefined` and must stand in UNREAD_GUARDS.
+ * or `{ skip }`, `.skip(…)`, and `.skip` passed on without a call. The reader
+ * knows three forms, where `x` comes from `process.env`: `skipIf(!x)`,
+ * `skip: x === undefined …` and `skip: x ? false : …`. Any other form, or one
+ * whose `x` it can't follow, has `needs: undefined` and must stand in
+ * UNREAD_GUARDS. Constant options (`skip: true`, `skip: 20`) and type
+ * annotations (`skip: boolean`) aren't guards.
  */
 export function skipGuards(text: string): SkipGuard[] {
   const found = [
     ...text.matchAll(
-      /\.(?:skipIf|runIf)\(((?:[^()]|\([^()]*\))*)\)|\bskip:\s*([^,}\n]+)|\.skip\(([^)]*)\)/g,
+      /\.(?:skipIf|runIf)\(((?:[^()]|\([^()]*\))*)\)|\bskip:\s*([^,}\n]+)|\.skip\(([^)]*)\)|\.skip\b(?!\s*\()|[{,]\s*skip\s*(?=[,}])/g,
     ),
   ];
-  return found.flatMap(([whole, , option]) => {
-    if (option !== undefined && /^(?:true|false)$/.test(option.trim())) return [];
-    const guard = whole.replace(/\s+/g, " ").trim();
+  const matched = found.flatMap((match): SkipGuard[] => {
+    const [whole, , option] = match;
+    if (option !== undefined && /^(?:true|false|\d+|boolean|number|string)\b/.test(option.trim()))
+      return [];
+    const guard = whole
+      .replace(/^[{,]\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
     const variable =
       /^\.skipIf\(\s*!\s*([A-Za-z_]\w*)\s*\)$/.exec(whole)?.[1] ??
       /^skip:\s*([A-Za-z_]\w*)\s*(?:===\s*undefined\b|\?\s*false\s*:)/.exec(whole)?.[1];
-    const settings = variable === undefined ? [] : settingsOf(text, variable, new Set()).toSorted();
-    return [{ guard, settings: settings.length > 0 ? settings : undefined }];
+    return [
+      { guard, needs: variable === undefined ? undefined : needsOf(text, variable, new Set()) },
+    ];
   });
+  // A skipIf( or runIf( whose brackets the pattern above couldn't close.
+  const closed = new Set(found.map((match) => match.index));
+  const open = [...text.matchAll(/\.(?:skipIf|runIf)\(/g)]
+    .filter((match) => !closed.has(match.index))
+    .map(
+      (match): SkipGuard => ({
+        guard: text
+          .slice(match.index, match.index + 40)
+          .replace(/\s+/g, " ")
+          .trim(),
+        needs: undefined,
+      }),
+    );
+  return [...matched, ...open];
 }
 
 /** The settings of each guard the reader knows, one list per guard. */
 export function skipSettings(text: string): string[][] {
-  return skipGuards(text).flatMap(({ settings }) => (settings ? [settings] : []));
+  return skipGuards(text).flatMap(({ needs }) => (needs ? [needs.names] : []));
+}
+
+/** Whether a config or runner assigns a setting: `NAME:` or `NAME =`, outside comments. */
+export function assignsSetting(source: string, name: string): boolean {
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("//"))
+    .map((line) => line.replace(/\s\/\/\s.*$/, ""))
+    .join("\n");
+  return new RegExp(`(?<![\\w.])["'\\[]*${name}["'\\]]*\\s*(?::|=(?!=))`).test(code);
 }
 
 /** Skip guards in tests a workflow runs that the reader can't follow, and why each is fine. */
@@ -472,7 +527,7 @@ export function unlistedGuards(files: readonly string[]): Array<{ file: string; 
     .filter((file) => TEST.test(file))
     .flatMap((file) =>
       skipGuards(read(file))
-        .filter(({ settings }) => settings === undefined)
+        .filter(({ needs }) => needs === undefined)
         .filter(
           ({ guard }) =>
             !UNREAD_GUARDS.some((entry) => entry.file === file && entry.guard === guard),
@@ -482,25 +537,29 @@ export function unlistedGuards(files: readonly string[]): Array<{ file: string; 
 }
 
 /**
- * Tests a workflow runs whose skip guard no run of theirs gets past: no
- * setting the guard reads is set, and non-empty, in the run's environment or
- * named in a config or runner it passes through. Those tests skip quietly.
+ * Tests a workflow runs whose skip guard no run of theirs gets past: the
+ * settings it needs (one, any one, or all) aren't each set, and non-empty, in
+ * the run's environment or assigned in a config or runner it passes through.
+ * Those tests skip quietly.
  */
-export function quietSkips(runs: readonly RunFile[]): Array<{ file: string; settings: string[] }> {
+export function quietSkips(
+  runs: readonly RunFile[],
+  readFile: (file: string) => string = read,
+): Array<{ file: string; settings: string[] }> {
   const files = [...new Set(runs.map(({ file }) => file))].filter((file) => TEST.test(file));
   return files.flatMap((file) =>
-    skipSettings(read(file))
+    skipGuards(readFile(file))
+      .flatMap(({ needs }) => (needs ? [needs] : []))
       .filter(
-        (settings) =>
-          !runs.some(
-            (run) =>
-              run.file === file &&
-              settings.some(
-                (name) => Boolean(run.env[name]) || run.via.some((via) => read(via).includes(name)),
-              ),
-          ),
+        (needs) =>
+          !runs.some((run) => {
+            if (run.file !== file) return false;
+            const set = (name: string) =>
+              Boolean(run.env[name]) || run.via.some((via) => assignsSetting(readFile(via), name));
+            return needs.all ? needs.names.every(set) : needs.names.some(set);
+          }),
       )
-      .map((settings) => ({ file, settings })),
+      .map((needs) => ({ file, settings: needs.names })),
   );
 }
 

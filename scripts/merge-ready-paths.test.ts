@@ -181,6 +181,78 @@ for (const { name, file } of workflows) {
   });
 }
 
+void test("forms the reader doesn't know are reported, not passed over", () => {
+  const text = [
+    "const url = process.env.A_URL;",
+    "const suite = url ? describe : describe.skip;",
+    'test("shorthand", { skip }, () => {});',
+    'it.skipIf(!ready(check(url)))("deep", () => {});',
+    'test("count", { skip: 20 });',
+    "type Options = { skip: boolean };",
+  ].join("\n");
+  assert.deepEqual(
+    skipGuards(text).map(({ guard, needs }) => [guard, needs]),
+    [
+      [".skip", undefined],
+      ["skip", undefined],
+      ['.skipIf(!ready(check(url)))("deep", () =', undefined],
+    ],
+  );
+});
+
+void test("with && or a ? b : undefined every setting is needed; with ?? or || one is enough", () => {
+  const text = [
+    'const db = process.env["DB_URL"];',
+    'const pg = db ? process.env["PG_URL"] : undefined;',
+    'const both = process.env["X_URL"] && process.env["Y_URL"];',
+    'const either = process.env["X_URL"] ?? process.env["Y_URL"];',
+    'const mixed = process.env["X_URL"] ?? process.env["Y_URL"] && process.env["Z_URL"];',
+    'describe.skipIf(!pg)("pg", () => {});',
+    'describe.skipIf(!both)("both", () => {});',
+    'describe.skipIf(!either)("either", () => {});',
+    'describe.skipIf(!mixed)("mixed", () => {});',
+  ].join("\n");
+  assert.deepEqual(
+    skipGuards(text).map(({ needs }) => needs),
+    [
+      { all: true, names: ["DB_URL", "PG_URL"] },
+      { all: true, names: ["X_URL", "Y_URL"] },
+      { all: false, names: ["X_URL", "Y_URL"] },
+      undefined,
+    ],
+  );
+  const files: Record<string, string> = { "a.test.ts": text };
+  const readFile = (file: string) => files[file] ?? "";
+  const run = { file: "a.test.ts", via: [] };
+  const quiet = (env: Record<string, string>) =>
+    quietSkips([{ ...run, env }], readFile).map(({ settings }) => settings.join("+"));
+  assert.deepEqual(quiet({ DB_URL: "x", X_URL: "x", Y_URL: "x" }), ["DB_URL+PG_URL"]);
+  assert.deepEqual(quiet({ DB_URL: "x", PG_URL: "x", X_URL: "x" }), ["X_URL+Y_URL"]);
+});
+
+void test("a runner or config sets a setting only by assigning it, not in a comment", () => {
+  const files: Record<string, string> = {
+    "a.test.ts":
+      'const url = process.env["FEEDS_URL"];\ndescribe.skipIf(!url)("on MySQL", () => {});',
+    "comment.ts":
+      "// Sets FEEDS_URL for the suite.\n/* FEEDS_URL = later */\nrun(env); // FEEDS_URL",
+    "object.ts": "run({ FEEDS_URL: url });",
+    "quoted.ts": 'env["FEEDS_URL"] = url;',
+    "compare.ts": 'if (env.FEEDS_URL === "") run();',
+    "longer.ts": "run({ OLD_FEEDS_URL: url });",
+  };
+  const readFile = (file: string) => files[file] ?? "";
+  const quiet = (via: string) =>
+    quietSkips([{ file: "a.test.ts", env: {}, via: [via] }], readFile).length;
+  assert.equal(quiet("comment.ts"), 1);
+  assert.equal(quiet("compare.ts"), 1);
+  assert.equal(quiet("longer.ts"), 1);
+  assert.equal(quiet("object.ts"), 0);
+  assert.equal(quiet("quoted.ts"), 0);
+  // X="" in a command sets X to nothing.
+  assert.deepEqual(simpleCommands('FEEDS_URL="" pnpm feeds')[0]?.env, { FEEDS_URL: "" });
+});
+
 void test("every UNREAD_GUARDS entry is still in a test a workflow runs", () => {
   const run = new Set(workflows.flatMap(({ file }) => workflowFiles(file)));
   for (const entry of UNREAD_GUARDS) {
@@ -213,7 +285,7 @@ void test("a skip guard's settings come from process.env, through the variables 
   // Forms the reader doesn't know, and a guard that reads no setting, come back unread.
   assert.deepEqual(
     skipGuards(text)
-      .filter(({ settings }) => settings === undefined)
+      .filter(({ needs }) => needs === undefined)
       .map(({ guard }) => guard),
     [".skipIf(!other)", '.runIf(process.platform === "linux")', '.skip("local only")'],
   );
