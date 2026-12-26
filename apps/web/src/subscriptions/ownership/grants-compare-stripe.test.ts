@@ -75,6 +75,14 @@ describe("comparing one mapped plan", () => {
     expect(compareOne(plan("a"), [grant("2", END)])).toMatchObject({ group: "behind" });
   });
 
+  it("a grant that has ended counts as none", () => {
+    expect(compareOne(plan("a"), [grant("1", NOW)])).toMatchObject({ ourEnd: "none" });
+    expect(compareOne(plan("a"), [grant("1", NOW, "ended"), grant("1", END)])).toMatchObject({
+      group: "upToDate",
+      earlierGrantIds: [],
+    });
+  });
+
   it("past due plans, trials, unpaid invoices and adopted teams have their own group", () => {
     const early = [grant("1", NOW + HOUR)];
     expect(compareOne(plan("a", { status: "past_due" }), early)?.group).toBe("pastDue");
