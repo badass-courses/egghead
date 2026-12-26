@@ -126,15 +126,15 @@ The writer skips a payment for a plan without a map row, and records that event 
 pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'
 ```
 
-It needs `GRANT_REPLAY_CB_READER_URL` and `STRIPE_SHADOW_READ_KEY` (subscriptions and invoices, read only). It takes every mapped plan that Stripe calls `active`, `past_due` or `trialing`, not only the new rows, and compares Stripe's period end with the latest open grant. It writes nothing to the database or Stripe. Counts go to stdout. The ids go to the file, which is created with mode 0600 and never overwritten.
+It needs `GRANT_REPLAY_CB_READER_URL` and `STRIPE_SHADOW_READ_KEY` (subscriptions and invoices, read only). It takes every mapped plan that Stripe calls `active`, `past_due` or `trialing`, not only the new rows, and compares Stripe's period end with the latest open grant, and separately with the owner's own latest grant, also if that one has ended. It writes nothing to the database or Stripe. Counts go to stdout. The ids go to the file, which is created with mode 0600 and never overwritten.
 
 | Exit | Meaning                                                                                                                                                                                                                                                 |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0    | Every plan was compared and none is behind.                                                                                                                                                                                                             |
-| 2    | `behind`: these plans are paid in Stripe, but our end is more than an hour earlier, or no grant is open. Somebody has to look at each one.                                                                                                              |
+| 2    | `behind`: these plans are paid in Stripe, but our end is more than an hour earlier, no grant is open, or the owner's own grant ends earlier while somebody else's is right (`behindOwnerOnly`). Somebody has to look at each one.                       |
 | 1    | Not compared: a setting, a Stripe page or a database read failed, or no mapped plan runs in Stripe (wrong key?). This says nothing about access. After a fill, the map rows are still there. Run the comparison again on its own, with a new file name. |
 
-These are listed but don't fail the run: `pastDue` (the writer caps the end while Stripe retries), `trialing`, `invoiceNotPaid`, `adoptedTeam` (CourseBuilder owns that team's access), and `plansWithEarlierGrants` (the plan's latest grant is right, but another open one ends earlier; that can be correct for a team member).
+These are listed but don't fail the run: `pastDue` (the writer caps the end while Stripe retries), `trialing`, `invoiceNotPaid`, `adoptedTeam` (CourseBuilder owns that team's access), and `plansWithEarlierGrants` (the plan's latest grant is right, but somebody else's ends earlier or has ended; that can be correct for a team member who isn't the owner).
 
 A payment in the last few minutes can show up as `behind` until its event arrives, so run it again before you act. It only means something once the writer is on and the catch-up has run: an exit 2 right after a fill with the writer still off can be a payment the catch-up will bring in. The comparison repairs nothing. A repair is a separate, approved change.
 

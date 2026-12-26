@@ -11,6 +11,7 @@ import {
   readRunningPlans,
   type RunningPlan,
 } from "../grants/compare-stripe";
+import type { PayerEvidence } from "../grants/payer-evidence";
 import * as snapshots from "../grants/read-snapshot";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 
@@ -25,11 +26,18 @@ const plan = (id: string, change: Partial<RunningPlan> = {}): RunningPlan => ({
   latest_invoice: { status: "paid" },
   ...change,
 });
-const grant = (sourceId: string, expiresAt: number | null, id = `grant-${sourceId}`) => ({
+const grant = (
+  sourceId: string,
+  expiresAt: number | null,
+  id = `grant-${sourceId}`,
+  holder: { user?: string | null; payerEvidence?: PayerEvidence } = {},
+) => ({
   id,
   sourceId,
+  beneficiary: JSON.stringify([holder.user === undefined ? id : holder.user, "org", null]),
   expiresAt,
   deleted: false,
+  payerEvidence: holder.payerEvidence ?? ("unknown" as const),
 });
 const noRows = async () => ({
   map: new Map<string, string>(),
@@ -75,11 +83,60 @@ describe("comparing one mapped plan", () => {
     expect(compareOne(plan("a"), [grant("2", END)])).toMatchObject({ group: "behind" });
   });
 
-  it("a grant that has ended counts as none", () => {
+  it("a grant that has ended counts as none, and is listed beside a right one", () => {
     expect(compareOne(plan("a"), [grant("1", NOW)])).toMatchObject({ ourEnd: "none" });
     expect(compareOne(plan("a"), [grant("1", NOW, "ended"), grant("1", END)])).toMatchObject({
       group: "upToDate",
-      earlierGrantIds: [],
+      earlierGrantIds: ["ended"],
+    });
+  });
+
+  it.each([
+    { name: "still open", ends: NOW + HOUR },
+    { name: "already over", ends: NOW - HOUR },
+  ])("the owner's own grant is behind although the team's are right: $name", ({ ends }) => {
+    const grants = [
+      grant("1", END, "team", { user: null }),
+      grant("1", ends, "owner", { payerEvidence: "owner" }),
+      grant("1", END, "colleague", { payerEvidence: "not-owner" }),
+    ];
+    expect(compareOne(plan("a"), grants)).toMatchObject({
+      group: "behind",
+      ownerBehind: true,
+      ourEnd: END,
+      earlierGrantIds: ["owner"],
+    });
+    expect(compareOne(plan("a", { status: "past_due" }), grants)?.group).toBe("pastDue");
+    expect(compareOne(plan("a"), grants, ["1"])?.group).toBe("adoptedTeam");
+  });
+
+  it("an owner's old row under another seat is no fault once their latest one is right", () => {
+    const owner = { user: "u1", payerEvidence: "owner" } as const;
+    const rows = [grant("1", NOW - HOUR, "old", owner), grant("1", END, "new", owner)];
+    for (const grants of [rows, rows.toReversed()])
+      expect(compareOne(plan("a"), grants)).toMatchObject({
+        group: "upToDate",
+        ownerBehind: false,
+        earlierGrantIds: [],
+      });
+    // The proof may be on the old row only: it is still the same person.
+    const unproved = [
+      grant("1", NOW - HOUR, "old", owner),
+      grant("1", NOW + HOUR, "new", { user: "u1" }),
+      grant("1", END, "colleague"),
+    ];
+    for (const grants of [unproved, unproved.toReversed()])
+      expect(compareOne(plan("a"), grants)).toMatchObject({
+        group: "behind",
+        earlierGrantIds: ["new"],
+      });
+  });
+
+  it("an owner without a grant of their own is no fault: they may have no seat", () => {
+    const member = grant("1", END, "member", { payerEvidence: "not-owner" });
+    expect(compareOne(plan("a"), [member])).toMatchObject({
+      group: "upToDate",
+      ownerBehind: false,
     });
   });
 
@@ -117,6 +174,7 @@ it("counts each group, and leaves out plans without a map row", () => {
       plan("short"),
       plan("none"),
       plan("retry", { status: "past_due" }),
+      plan("owner"),
       plan("unmapped"),
     ],
     map: new Map([
@@ -125,17 +183,25 @@ it("counts each group, and leaves out plans without a map row", () => {
       ["sub_none", "3"],
       ["sub_retry", "4"],
       ["sub_ended", "5"],
+      ["sub_owner", "6"],
     ]),
-    grants: [grant("1", END), grant("2", NOW + HOUR), grant("4", NOW + HOUR)],
+    grants: [
+      grant("1", END),
+      grant("2", NOW + HOUR),
+      grant("4", NOW + HOUR),
+      grant("6", END, "colleague"),
+      grant("6", NOW, "owner", { payerEvidence: "owner" }),
+    ],
     adoptedSourceIds: new Set(),
     now: NOW,
   });
   expect(counts).toEqual({
-    mapped: 5,
-    running: 4,
-    groups: { upToDate: 1, behind: 2, pastDue: 1, trialing: 0, invoiceNotPaid: 0, adoptedTeam: 0 },
+    mapped: 6,
+    running: 5,
+    groups: { upToDate: 1, behind: 3, pastDue: 1, trialing: 0, invoiceNotPaid: 0, adoptedTeam: 0 },
     behindWithoutOpenGrant: 1,
-    plansWithEarlierGrants: 0,
+    behindOwnerOnly: 1,
+    plansWithEarlierGrants: 1,
   });
   expect(plans.map((row) => row.stripeSubscriptionId)).not.toContain("sub_unmapped");
 });
@@ -249,7 +315,7 @@ describe("the command", () => {
     vi.spyOn(snapshots, "readImportedGrants").mockResolvedValue([
       {
         ...grant("1", END),
-        beneficiary: "synthetic",
+        beneficiary: JSON.stringify(["user", "org", "seat"]),
         organizationGrant: false,
         teamBilling: false,
       },

@@ -149,7 +149,7 @@ globalThis.fetch = async (url) => {
 mock.module(s.mysql, { defaultExport: { createConnection: async () => db } });
 mock.module(s.snapshot, { namedExports: {
   snapshotMysqlOptions: () => ({}),
-  readImportedGrants: async () => [{ id: "fixture", sourceId: "4242", beneficiary: "fixture", expiresAt: s.ourEnd, deleted: false, organizationGrant: false, teamBilling: false }],
+  readImportedGrants: async () => [{ id: "fixture", sourceId: "4242", beneficiary: JSON.stringify(["user", "org", "seat"]), expiresAt: s.ourEnd, deleted: false, organizationGrant: false, teamBilling: false }],
   readRailsGrantMapping: () => [{ sourceId: "4242", stripeSubscriptionId: s.stripeId, status: "active", periodEnd: null }],
 } });
 process.argv = [process.execPath, s.entry, ...s.args];

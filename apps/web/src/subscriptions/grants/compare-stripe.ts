@@ -44,7 +44,10 @@ export type ComparedPlan = {
   stripeEnd: number;
   /** Latest end among the open grants. "none": no grant is open. "no end": one never ends. */
   ourEnd: number | "none" | "no end";
-  /** Open grants that end earlier while the plan's latest one is right. A list, not a fault. */
+  /** The account's owner has a grant, but it ends earlier than Stripe's period. */
+  ownerBehind: boolean;
+  /** The latest grant of each person who ends earlier, or has ended, while the plan's
+   * latest one is right. The owner's is a fault; the others are only listed. */
   earlierGrantIds: string[];
 };
 export type GrantComparison = {
@@ -53,49 +56,79 @@ export type GrantComparison = {
     running: number;
     groups: Record<CompareGroup, number>;
     behindWithoutOpenGrant: number;
+    /** Somebody else's grant is right, the owner's isn't. */
+    behindOwnerOnly: number;
     plansWithEarlierGrants: number;
   };
   plans: ComparedPlan[];
 };
+
+type ComparedGrant = Pick<
+  GrantBoundary,
+  "id" | "sourceId" | "beneficiary" | "expiresAt" | "deleted" | "payerEvidence"
+>;
+const beneficiarySchema = z.tuple([z.string().nullable(), z.unknown(), z.unknown()]);
+type Holder = { id: string; end: number; owner: boolean };
+
+/**
+ * Per plan, each person's latest grant, also if it has ended: a new seat can leave an
+ * old row behind. The team's own grant has no user and counts as one holder.
+ */
+function latestPerHolder(grants: readonly ComparedGrant[]) {
+  const plans = new Map<string, Map<string | null, Holder>>();
+  for (const grant of grants) {
+    if (grant.deleted) continue;
+    const [userId] = beneficiarySchema.parse(JSON.parse(grant.beneficiary));
+    const people = plans.get(grant.sourceId) ?? new Map<string | null, Holder>();
+    plans.set(grant.sourceId, people);
+    const before = people.get(userId);
+    const end = grant.expiresAt ?? Infinity;
+    const latest = before && before.end >= end ? before : { id: grant.id, end };
+    people.set(userId, {
+      id: latest.id,
+      end: latest.end,
+      owner: before?.owner === true || grant.payerEvidence === "owner",
+    });
+  }
+  return plans;
+}
 
 /** Mapped plans that run in Stripe, against the grants we have. Epoch seconds. */
 export function compareGrantEnds(input: {
   running: readonly RunningPlan[];
   /** Stripe subscription id to Rails account subscription id. */
   map: ReadonlyMap<string, string>;
-  grants: readonly Pick<GrantBoundary, "id" | "sourceId" | "expiresAt" | "deleted">[];
+  grants: readonly ComparedGrant[];
   adoptedSourceIds: ReadonlySet<string>;
   now: number;
 }): GrantComparison {
-  const openGrants = new Map<string, (typeof input.grants)[number][]>();
-  for (const grant of input.grants) {
-    if (grant.deleted || (grant.expiresAt !== null && grant.expiresAt <= input.now)) continue;
-    const rows = openGrants.get(grant.sourceId);
-    if (rows) rows.push(grant);
-    else openGrants.set(grant.sourceId, [grant]);
-  }
+  const holders = latestPerHolder(input.grants);
   const plans = input.running.flatMap((plan): ComparedPlan[] => {
     const sourceId = input.map.get(plan.id);
     if (sourceId === undefined) return [];
-    const open = openGrants.get(sourceId) ?? [];
-    const earliestRight = plan.current_period_end - COMPARE_TOLERANCE;
-    const isEarlier = (end: number | null) => end !== null && end < earliestRight;
-    const earlier = open.filter((grant) => isEarlier(grant.expiresAt));
-    const behind = earlier.length === open.length;
-    const ends = open.flatMap((grant) => (grant.expiresAt === null ? [] : [grant.expiresAt]));
+    const people = [...(holders.get(sourceId)?.values() ?? [])];
+    const open = people.filter((person) => person.end > input.now);
+    const right = open.filter(
+      (person) => person.end >= plan.current_period_end - COMPARE_TOLERANCE,
+    );
+    const early = people.filter((person) => !right.includes(person));
+    // A colleague's right grant says nothing about the owner, who is the one paying.
+    const ownerBehind = early.some((person) => person.owner);
     const invoiceStatus = plan.latest_invoice?.status ?? null;
+    const ourEnd = Math.max(...open.map((person) => person.end));
     return [
       {
         stripeSubscriptionId: plan.id,
         sourceId,
-        group: behind
-          ? groupOf(plan, invoiceStatus, input.adoptedSourceIds.has(sourceId))
-          : "upToDate",
+        group:
+          right.length === 0 || ownerBehind
+            ? groupOf(plan, invoiceStatus, input.adoptedSourceIds.has(sourceId))
+            : "upToDate",
         invoiceStatus,
         stripeEnd: plan.current_period_end,
-        ourEnd:
-          open.length === 0 ? "none" : ends.length < open.length ? "no end" : Math.max(...ends),
-        earlierGrantIds: behind ? [] : earlier.map((grant) => grant.id),
+        ourEnd: open.length === 0 ? "none" : ourEnd === Infinity ? "no end" : ourEnd,
+        ownerBehind,
+        earlierGrantIds: right.length === 0 ? [] : early.map((person) => person.id),
       },
     ];
   });
@@ -114,6 +147,9 @@ export function compareGrantEnds(input: {
       },
       behindWithoutOpenGrant: plans.filter(
         (plan) => plan.group === "behind" && plan.ourEnd === "none",
+      ).length,
+      behindOwnerOnly: plans.filter(
+        (plan) => plan.group === "behind" && plan.earlierGrantIds.length > 0,
       ).length,
       plansWithEarlierGrants: plans.filter((plan) => plan.earlierGrantIds.length > 0).length,
     },
