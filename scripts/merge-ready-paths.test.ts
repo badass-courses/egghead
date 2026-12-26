@@ -19,6 +19,9 @@ import {
   uncovered,
   uncoveredPackages,
   unrunSuites,
+  withPackageDependencies,
+  workspaceDependencies,
+  workspaceNames,
   workflowFiles,
 } from "./merge-ready-paths";
 
@@ -141,7 +144,7 @@ for (const { name, file } of workflows) {
   void test(`merge-ready runs ${name} for a change to any workspace package those files import`, () => {
     const files = workflowFiles(file);
     const missing = uncoveredPackages(
-      packageImports([...files, ...localImports(files)]),
+      withPackageDependencies(packageImports([...files, ...localImports(files)])),
       mergeReadyPaths(name),
     );
     assert.deepEqual(
@@ -151,6 +154,34 @@ for (const { name, file } of workflows) {
     );
   });
 }
+
+void test("a package that an imported package needs counts too, and so on until nothing new comes", () => {
+  // The catalog store names @egghead/workshop-catalog; workshops comes only through its package.json.
+  assert.deepEqual(workspaceDependencies("packages/workshop-catalog"), ["packages/workshops"]);
+  assert.deepEqual(workspaceDependencies("packages/discounts"), ["packages/core"]);
+  assert.deepEqual(withPackageDependencies(["packages/workshop-catalog"]), [
+    "packages/workshop-catalog",
+    "packages/workshops",
+  ]);
+  // Peer dependencies count; versions not from the workspace and dev dependencies don't.
+  assert.deepEqual(
+    workspaceNames({
+      dependencies: { "@egghead/a": "workspace:*", zod: "^4.0.0" },
+      peerDependencies: { "@egghead/b": "workspace:^" },
+      devDependencies: { "@egghead/c": "workspace:*" },
+    }),
+    ["@egghead/a", "@egghead/b"],
+  );
+  // Further steps and loops, on a made-up graph.
+  const graph = new Map([
+    ["packages/a", ["packages/b"]],
+    ["packages/b", ["packages/c", "packages/a"]],
+  ]);
+  assert.deepEqual(
+    withPackageDependencies(["packages/a"], (folder) => graph.get(folder) ?? []),
+    ["packages/a", "packages/b", "packages/c"],
+  );
+});
 
 void test("a package only an imported file outside scripts/ and apps/web/src/ names still counts", () => {
   // Relative: the suite names no discounts import; the builder's stripe.ts does.

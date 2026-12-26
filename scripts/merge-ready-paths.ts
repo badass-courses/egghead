@@ -18,6 +18,10 @@ import { z } from "zod";
 
 const packageScripts = z.object({ scripts: z.record(z.string(), z.string()) });
 const packageName = z.object({ name: z.string() });
+const workspaceManifest = z.object({
+  dependencies: z.record(z.string(), z.string()).optional(),
+  peerDependencies: z.record(z.string(), z.string()).optional(),
+});
 
 /** The repository: this file lives in `scripts/`. */
 export const ROOT = path.resolve(import.meta.dirname, "..");
@@ -437,6 +441,44 @@ export function packageImports(files: string[]): string[] {
     });
   });
   return [...new Set(folders)].toSorted((a, b) => a.localeCompare(b));
+}
+
+/** The package names a package.json takes from the workspace: `workspace:` dependencies and peer dependencies. */
+export function workspaceNames(manifest: unknown): string[] {
+  const { dependencies, peerDependencies } = workspaceManifest.parse(manifest);
+  return Object.entries({ ...dependencies, ...peerDependencies })
+    .filter(([, version]) => version.startsWith("workspace:"))
+    .map(([name]) => name);
+}
+
+/** The workspace packages one package needs. */
+export function workspaceDependencies(folder: string): string[] {
+  if (!isFile(`${folder}/package.json`)) return [];
+  return workspaceNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
+    const found = packageDirectory(name);
+    return found?.startsWith("packages/") ? [found] : [];
+  });
+}
+
+/**
+ * These packages and every workspace package they need, and those need in
+ * turn, until nothing new comes: a change to any of them can change what the
+ * first ones do.
+ */
+export function withPackageDependencies(
+  folders: string[],
+  dependsOn: (folder: string) => string[] = workspaceDependencies,
+): string[] {
+  const found = new Set(folders);
+  const pending = [...folders];
+  for (let folder = pending.pop(); folder !== undefined; folder = pending.pop()) {
+    for (const next of dependsOn(folder)) {
+      if (found.has(next)) continue;
+      found.add(next);
+      pending.push(next);
+    }
+  }
+  return [...found].toSorted((a, b) => a.localeCompare(b));
 }
 
 /** Workspace packages whose files these paths don't all cover. */
