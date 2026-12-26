@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { date, keyed, type Match, type RailsFacts, type Snapshot } from "./erasure-cb-model";
 
-import { preAxiomBindingSchema } from "./erasure-cb-preaxiom";
+import { newerRailsAccountSchema, preAxiomBindingSchema } from "./erasure-cb-preaxiom";
 
 export class ErasureError extends Error {
   constructor(readonly code: string) {
@@ -105,10 +105,27 @@ export const railsFactSchema = z.object({
     .regex(/^[1-9][0-9]*$/)
     .nullable()
     .optional(),
+  /** The account and its contacts have no address left but the account's own scrambled one. */
+  onlyOwnScrambledAddress: z.boolean().optional(),
+  // Set together, only when a deleted account's address is on newer Rails
+  // accounts today. Every other fact here is then the deleted account's alone.
+  ownRailsUserId: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .optional(),
+  newerRailsAccounts: z.array(newerRailsAccountSchema).nonempty().optional(),
   importedAt: z.iso.datetime().nullable().default(null),
   erasureAt: z.iso.datetime().nullable(),
   userCreatedAt: z.iso.datetime().nullable(),
   lastSignInAt: z.iso.datetime().nullable(),
+  /** The older of the two sign-in times Rails keeps, null when it has only one. */
+  previousSignInAt: z.iso.datetime().nullable().optional(),
+  /** Whether both have the same IP address. The address itself never leaves Rails. */
+  sameSignInIp: z.boolean().optional(),
+  /** Lesson views, progress, tokens, grants and sessions after the deletion: since the last
+   * completion (or the custody receipt's own) if that's within ten minutes of the start,
+   * and since the start if not. */
+  activityAfterDeletion: z.number().int().nonnegative().optional(),
   subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
   customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),
   subscriptions: z.array(z.object({ createdAt: z.iso.datetime(), live: z.boolean() })),

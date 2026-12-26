@@ -625,6 +625,7 @@ await test("the existing CB erasure path discovers the new user and handles the 
       importedAt: p.plan.generatedAt,
       userCreatedAt: p.plan.generatedAt,
       lastSignInAt: null,
+      activityAfterDeletion: 0,
       customerIds: [],
       subscriptions: [],
       purchases: [],

@@ -11,7 +11,8 @@ import {
 import { sha } from "../../erasure-cb-model";
 export function fixtureAuthority(input: {
   candidateBytes: string;
-  records: { hmac: string; erasedAt: string }[];
+  /** Without an account, the log names one that Rails doesn't have. */
+  records: { hmac: string; erasedAt: string; account?: string; lastCompletedAt?: string }[];
   candidateCount: number;
   withoutAddress?: {
     account: string;
@@ -55,10 +56,12 @@ export function fixtureAuthority(input: {
         },
       },
       records: input.records.map((record) => ({
+        account: "0".repeat(64),
         ...record,
         completedAt: new Date(Date.parse(record.erasedAt) + 1000).toISOString(),
         firstStartedAt: record.erasedAt,
-        lastCompletedAt: new Date(Date.parse(record.erasedAt) + 1000).toISOString(),
+        lastCompletedAt:
+          record.lastCompletedAt ?? new Date(Date.parse(record.erasedAt) + 1000).toISOString(),
         source: "axiom-completed-deletion-start",
       })),
       withoutAddress: input.withoutAddress ?? [],

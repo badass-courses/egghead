@@ -60,11 +60,13 @@ function anotherWorkerCouldEnd(
   deletions: readonly { time: string; address: string; workers: number }[],
   finished: readonly string[],
 ): boolean {
+  const firstStart = deletions[0]?.time ?? "";
   let workersSoFar = 0;
   for (const [index, { time, address, workers }] of deletions.entries()) {
     const previous = deletions[index - 1];
     if (previous && address !== SCRAMBLED) {
-      const done = finished.filter((at) => at <= time);
+      // One from before the first logged start ended a deletion the log doesn't have.
+      const done = finished.filter((at) => at > firstStart && at <= time);
       if (
         done.length < workersSoFar ||
         done.filter((at) => at > previous.time).length < previous.workers
