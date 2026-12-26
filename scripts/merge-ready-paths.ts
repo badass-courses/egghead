@@ -529,6 +529,16 @@ export const UNREAD_GUARDS: ReadonlyArray<{
     why: "the other way round on purpose: the no-database case runs only without the setting",
   },
   {
+    file: "apps/web/test/auth/github-account-linking.test.ts",
+    guard: 'skip: store.name !== "mysql" && "the in-memory adapter has no repeat-click window"',
+    definition: [
+      'const mysqlUrl = process.env["AUTH_LINKING_MYSQL_URL"];',
+      "const store: AuthStore = mysqlUrl ? await createMysqlAuthStore(mysqlUrl) : createMemoryAuthStore();",
+    ].join("\n"),
+    needs: { all: true, names: ["AUTH_LINKING_MYSQL_URL"] },
+    why: "the store is MySQL only with the setting; the in-memory store has no repeat-click window",
+  },
+  {
     file: "scripts/access-delta.test.ts",
     guard: '.skip("local MySQL only")',
     definition: 'if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {',

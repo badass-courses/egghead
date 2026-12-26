@@ -79,10 +79,13 @@ void test("it reads every suite the workflows run, not an empty list", () => {
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
+    "apps/builder-egghead/test/auth/account-token-refresh.test.ts",
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
     "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
     "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
+    // A schema file the loader script gets as an argument.
+    "apps/builder-egghead/test/fixtures/live-schema.sql",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
     "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
     "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
@@ -91,6 +94,7 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/vitest.workshops.config.ts",
     // `vitest run <file>` from a root package.json script.
     "packages/workshop-catalog/integration/mysql.test.ts",
+    "scripts/mysql-schema-load.ts",
   ]);
 });
 

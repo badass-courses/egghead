@@ -6,9 +6,12 @@
  * provider and auth callbacks. GitHub itself is replaced by a fake `fetch`.
  *
  * Store: in-memory by default. With `AUTH_LINKING_MYSQL_URL` set to a
- * disposable local MySQL (loopback host, database ending `_test`, schema
- * pushed from `apps/web/drizzle.config.ts`), every scenario runs against the
- * shipped `createAuthJsAdapter(getCourseBuilderAdapter())` instead.
+ * disposable local MySQL (loopback host, database ending `_test`, loaded from
+ * `apps/builder-egghead/test/fixtures/live-schema.sql`) and a synthetic
+ * `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`, every scenario runs against the
+ * shipped `createAuthJsAdapter(getCourseBuilderAdapter())` instead:
+ * `pnpm auth:linking:mysql-test` loads the schema. Live has the key and the
+ * suppression table; without either, the erasure guard refuses every token.
  *
  * Every identity here is a throwaway fixture; no real GitHub account is used.
  */

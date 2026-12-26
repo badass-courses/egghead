@@ -282,6 +282,28 @@ jobs:
         run: |
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE listing_test'); await c.end(); })"
           LISTING_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/listing_test pnpm listing:mysql-test
+      # The SQL that decides whether a lesson needs a plan, against the TypeScript.
+      - name: Lesson access SQL twins (MySQL)
+        env:
+          LESSON_ACCESS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/lesson_access_test
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE lesson_access_test'); await c.end(); })"
+          pnpm --filter @egghead/web exec vitest run test/content/lesson-access.test.ts
+      - name: Login canary fixtures (MySQL, live schema)
+        env:
+          CANARY_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/canary_fixtures_test
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE canary_fixtures_test'); await c.end(); })"
+          pnpm canary:fixtures:mysql-test
+      # Magic links need the erasure suppression key and table, as on live:
+      # without either, the guard refuses every token. The key is synthetic.
+      - name: GitHub account linking (MySQL, live schema)
+        env:
+          AUTH_LINKING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/auth_linking_test
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: synthetic-auth-linking-suppression-key-0123456789abcdef
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE auth_linking_test'); await c.end(); })"
+          pnpm auth:linking:mysql-test
 
   # The login-only canary sets the server's time zone to -07:00 for its proof,
   # so it gets a server of its own: suites sharing one would read NOW() in it.

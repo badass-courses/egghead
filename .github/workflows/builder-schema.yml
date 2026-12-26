@@ -55,7 +55,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Test databases
-        run: node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE staff_test'); await c.query('CREATE DATABASE invite_test'); await c.query('CREATE DATABASE post_version_test'); await c.query('CREATE DATABASE workshop_test'); await c.query('CREATE DATABASE egghead_workshop_test'); await c.end(); })"
+        run: node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE staff_test'); await c.query('CREATE DATABASE invite_test'); await c.query('CREATE DATABASE post_version_test'); await c.query('CREATE DATABASE workshop_test'); await c.query('CREATE DATABASE egghead_workshop_test'); await c.query('CREATE DATABASE token_refresh_test'); await c.end(); })"
       - name: Staff sign-in, invite identity and post version race (MySQL)
         working-directory: apps/builder-egghead
         env:
@@ -69,6 +69,10 @@ jobs:
           WORKSHOP_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/workshop_test
           EGGHEAD_RUNTIME: local
         run: pnpm exec vitest run --config vitest.workshops-mysql.config.ts test/workshops-mysql
+      - name: Account token refresh (MySQL, live schema)
+        env:
+          AUTH_LINKING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/token_refresh_test
+        run: pnpm builder:token-refresh:mysql-test
       - name: Workshop catalog adapter (MySQL)
         env:
           WORKSHOP_CATALOG_MYSQL_URL: mysql://root:root@127.0.0.1:3306/egghead_workshop_test
