@@ -261,13 +261,14 @@ export function keyed(value: unknown, key: string): string {
     .digest("hex");
 }
 const DAY_MS = 86400000;
-/** Rails can run a deletion again. Runs further apart may have a return between them. */
+/** Rails can run a deletion again. Runs further apart may have a return between them.
+ * The same ten minutes as deletion_runs_seconds in rails-erasure-cb-evidence.rb, which
+ * decides from when Rails counts what the account did. */
 const DELETION_RUNS_MS = 10 * 60_000;
 /** Rails can note a sign-in or two from the browser someone deleted their account in.
  * That isn't a return: no address leads to the account any more, all of it was within
- * a day of the first start, from one IP address, and the account did nothing after its
- * last deletion completed. What it did before that isn't counted, so all runs have to be
- * over within ten minutes. The erasure date itself is the start, so that everything
+ * a day of the first start, from one IP address, and the account did nothing after the
+ * deletion. Its runs were over within ten minutes. The erasure date itself is the start, so that everything
  * else after it counts as activity. Anything missing here still holds. */
 function signInFromDeletion(rail: RailsFacts): boolean {
   const signedInAt = date(rail.lastSignInAt);
@@ -763,10 +764,8 @@ export async function buildPlan(input: {
     if (rail && afterErasure(date(rail.lastSignInAt)) && !signInFromDeletion(rail)) returned = true;
     // A browser or an app that was still signed in needs no new sign-in.
     if ((rail?.activityAfterDeletion ?? 0) > 0) returned = true;
-    if (
-      rail?.activityAfterDeletion === undefined &&
-      (rail?.lastDeletionCompletedAt || rail?.authoritySource === "custody-erase-receipt")
-    )
+    // Rails never knew a native subject, so there's nothing to count for one.
+    if (!native && !timeUnknown && rail?.activityAfterDeletion === undefined)
       candidate.blockers.push("RAILS_ACTIVITY_NOT_READ");
     if (
       rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||

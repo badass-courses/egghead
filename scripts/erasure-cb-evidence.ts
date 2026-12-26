@@ -122,8 +122,9 @@ export const railsFactSchema = z.object({
   previousSignInAt: z.iso.datetime().nullable().optional(),
   /** Whether both have the same IP address. The address itself never leaves Rails. */
   sameSignInIp: z.boolean().optional(),
-  /** Lesson views, progress, tokens, grants and sessions since `lastDeletionCompletedAt`,
-   * or since the custody receipt's own completion. */
+  /** Lesson views, progress, tokens, grants and sessions after the deletion: since the last
+   * completion (or the custody receipt's own) if that's within ten minutes of the start,
+   * and since the start if not. */
   activityAfterDeletion: z.number().int().nonnegative().optional(),
   subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
   customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),

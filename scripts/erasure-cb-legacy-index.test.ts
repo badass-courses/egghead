@@ -1570,7 +1570,6 @@ async function withNewerRailsAccount(f: IndexFixture, createdAt = "2024-01-01T00
             authoritySource: "axiom-completed-deletion-start",
             firstDeletionStartedAt: fact.evidence.erasureAt,
             lastDeletionCompletedAt: fact.evidence.erasureAt,
-            activityAfterDeletion: 0,
             preAxiomReadComplete: true,
             preAxiomUnresolvedBindings: 0,
             preAxiomLiveSubscriptions: 0,

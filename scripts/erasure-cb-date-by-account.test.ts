@@ -48,9 +48,11 @@ type Models = Record<string, Record<string, unknown>[]>;
 type Case = {
   models?: (models: Models) => void;
   account?: string;
+  /** Other times for the deletion that names no address. */
+  runs?: Partial<typeof deletion>;
   heldByAddress?: string[];
   /** The log named the address, so the date comes from there. */
-  dated?: { hmac: string; erasedAt: string; account?: string }[];
+  dated?: Parameters<typeof fixtureAuthority>[0]["records"];
   custody?: Parameters<typeof fixtureCustodyRecord>[1];
 };
 
@@ -76,7 +78,7 @@ async function evidenceFor(input: Case) {
     records: input.dated ?? [],
     withoutAddress: input.dated
       ? []
-      : [{ account: railsAccountHmac(input.account ?? "2", key), ...deletion }],
+      : [{ account: railsAccountHmac(input.account ?? "2", key), ...deletion, ...input.runs }],
     heldByAddress: input.heldByAddress ?? [],
   });
   if (input.custody) {
@@ -534,8 +536,8 @@ void test("what Rails says about sign-ins and activity after the deletion", asyn
     assert.equal(evidence.sameSignInIp, same, name);
     assert.equal(JSON.stringify(evidence).includes("192.0.2"), false, name);
   });
-  // Counted from the last completion on, and only the account's own.
-  const before = "2026-11-30T10:00:01.999Z";
+  // Only the account's own, from the last completion if that's within ten minutes of
+  // the first start, and otherwise from the start. The model has the same ten minutes.
   const owners = {
     LessonView: "user_id",
     SeriesProgress: "user_id",
@@ -543,18 +545,40 @@ void test("what Rails says about sign-ins and activity after the deletion", asyn
     "Doorkeeper::AccessToken": "resource_owner_id",
     "Doorkeeper::AccessGrant": "resource_owner_id",
   };
-  await sequence(Object.entries(owners), async ([model, column]) => {
-    const { activityAfterDeletion } = await evidenceFor({
-      models: (models) => {
-        models[model] = [
-          { [column]: 2, ...at(deletion.lastCompletedAt) },
-          { [column]: 2, ...at(before) },
-          { [column]: 1, ...at(deletion.lastCompletedAt) },
-        ];
-      },
+  const tenMinutes = "2026-11-28T10:10:00.000Z";
+  const starts = [
+    { lastCompletedAt: tenMinutes, from: tenMinutes, before: "2026-11-28T10:09:59.999Z" },
+    {
+      lastCompletedAt: "2026-11-28T10:10:00.001Z",
+      from: deletion.firstStartedAt,
+      before: "2026-11-28T09:59:59.999Z",
+    },
+  ];
+  await sequence(starts, async ({ lastCompletedAt, from, before }) => {
+    await sequence(Object.entries(owners), async ([model, column]) => {
+      const { activityAfterDeletion } = await evidenceFor({
+        runs: { lastCompletedAt },
+        models: (models) => {
+          models[model] = [
+            { [column]: 2, ...at(from) },
+            { [column]: 2, ...at(before) },
+            { [column]: 1, ...at(from) },
+          ];
+        },
+      });
+      assert.equal(activityAfterDeletion, 1, `${model}, last run over at ${lastCompletedAt}`);
     });
-    assert.equal(activityAfterDeletion, 1, model);
   });
+  // The account was used between two runs that are days apart.
+  const between = (models: Models) => {
+    models["LessonView"] = [{ user_id: 2, ...at("2026-11-29T10:00:00.000Z") }];
+  };
+  assert.equal((await evidenceFor({ models: between })).activityAfterDeletion, 1);
+  const named = { hmac, erasedAt: deletion.firstStartedAt, account: railsAccountHmac("2", key) };
+  const { lastCompletedAt } = deletion;
+  const twice = [{ ...named, lastCompletedAt }];
+  assert.equal((await evidenceFor({ dated: twice })).activityAfterDeletion, 0);
+  assert.equal((await evidenceFor({ dated: twice, models: between })).activityAfterDeletion, 1);
   // Someone who goes on with an old lesson makes no new row.
   const resumed = await evidenceFor({
     models: (models) => {
@@ -577,4 +601,34 @@ void test("what Rails says about sign-ins and activity after the deletion", asyn
     },
   });
   assert.equal(afterReceipt.activityAfterDeletion, 1);
+  // A receipt can know only that its run hadn't started before a certain time.
+  const lateReceipt = (completedAt: string | null, viewedAt: string) =>
+    evidenceFor({
+      custody: {
+        completionBasis: "run-start-lower-bound",
+        erasedAt: "2026-02-06T00:59:00.000Z",
+        completedAt,
+        timeEvidence: [
+          {
+            source: "issued-command",
+            recordedAt: "2026-02-06T01:00:00.000Z",
+            receiptSha256: "a".repeat(64),
+          },
+        ],
+      },
+      models: (models) => {
+        models["LessonView"] = [{ user_id: 2, ...at(viewedAt) }];
+      },
+    });
+  const receipts: [string | null, string, number][] = [
+    ["2026-02-06T01:09:00.000Z", "2026-02-06T01:05:00.000Z", 0],
+    ["2026-02-06T01:09:00.000Z", "2026-02-06T01:09:00.000Z", 1],
+    ["2026-02-06T02:30:00.000Z", "2026-02-06T01:05:00.000Z", 1],
+    ["2026-02-06T02:30:00.000Z", "2026-02-06T00:58:59.999Z", 0],
+    [null, "2026-02-06T01:05:00.000Z", 1],
+  ];
+  await sequence(receipts, async ([completedAt, viewedAt, count]) => {
+    const evidence = await lateReceipt(completedAt, viewedAt);
+    assert.equal(evidence.activityAfterDeletion, count, `${completedAt}, viewed at ${viewedAt}`);
+  });
 });

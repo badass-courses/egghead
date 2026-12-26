@@ -79,11 +79,23 @@ begin
     contacts.any? { |contact| contact[:email] == user.email } &&
       contacts.all? { |contact| [user.email, user.email.sub('@', "_contact_#{contact.id}@")].include?(contact[:email]) }
   end
-  # What the account did in Rails since its deletion completed. A failed read
+  # Rails can run a deletion again. If its runs end within ten minutes of the first
+  # start, activity counts from the end, because a client can still get a token while
+  # the deletion runs. Otherwise the person can have come back in between, and it
+  # counts from the start. The same ten minutes as DELETION_RUNS_MS in erasure-cb-model.ts.
+  deletion_runs_seconds = 10 * 60
+  count_from = lambda do |record|
+    next nil unless record
+    started_at = record['firstStartedAt'] || record.fetch('erasedAt')
+    # A receipt has one completion, or only the time its run can't have started before.
+    ended_at = record['lastCompletedAt'] || record['completedAt'] || started_at
+    Time.iso8601(ended_at) - Time.iso8601(started_at) <= deletion_runs_seconds ? ended_at : started_at
+  end
+  # What the account did in Rails after its deletion. A failed read
   # stops the whole export, so a zero here was read. No session row proves little:
   # Rails removes it when somebody signs out.
-  activity_since = lambda do |user, completed_at|
-    from = Time.iso8601(completed_at)
+  activity_since = lambda do |user, since|
+    from = Time.iso8601(since)
     ErasureCbSupport.fact_family('activity')
     [LessonView, SeriesProgress].sum { |model| model.where(user_id: user.id, updated_at: from..).count } +
       [Doorkeeper::AccessToken, Doorkeeper::AccessGrant].sum { |model| model.where(resource_owner_id: user.id, created_at: from..).count } +
@@ -252,9 +264,8 @@ begin
       extra[:previousSignInAt] = sign_ins.length > 1 ? iso.call(sign_ins.sort[-2]) : nil
       ips = users.flat_map { |u| %i[current_sign_in_ip last_sign_in_ip].map { |name| u.has_attribute?(name) ? u[name].to_s : '' } }
       extra[:sameSignInIp] = users.length == 1 && ips.uniq.length == 1 && !ips.first.empty?
-      # A receipt has one completion, or only the time its run can't have started before.
-      ended_at = source_record && (source_record['lastCompletedAt'] || source_record['completedAt'] || source_record['erasedAt'])
-      extra[:activityAfterDeletion] = activity_since.call(users.first, ended_at) if ended_at && users.length == 1 && identified
+      since = count_from.call(source_record)
+      extra[:activityAfterDeletion] = activity_since.call(users.first, since) if since && users.length == 1 && identified
       erasure_at = source_record&.fetch('erasedAt')
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
       ErasureCbSupport.fact_family('facts')

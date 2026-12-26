@@ -112,11 +112,13 @@ Rails can note a sign-in or two from the browser someone deleted their account i
 
 - No address leads to the account any more: the account and its contacts have only its own scrambled address (`onlyOwnScrambledAddress`).
 - Every sign-in was at most 24 hours after the **first** logged start, `firstDeletionStartedAt`.
-- The last logged completion, `lastDeletionCompletedAt`, was at most 10 minutes after that start. Runs further apart hold, because what the account did between them isn't counted.
+- The last logged completion, `lastDeletionCompletedAt`, was at most 10 minutes after that start.
 - Rails keeps the latest sign-in and the one before it. If both are after the start, both have an IP address and it's the same one (`sameSignInIp`). The export says only yes or no, never the address.
-- The account did nothing in Rails after the last completion (`activityAfterDeletion` is 0). That counts lesson views and progress by `updated_at`, and access tokens, access grants and rows in `session_activations` by `created_at`. It counts from the completion because a client can still get a token while the deletion runs. With a custody receipt it counts from the receipt's own completion, or from its `erasedAt` if it has none.
+- The account did nothing in Rails after the deletion (`activityAfterDeletion` is 0). That counts lesson views and progress by `updated_at`, and access tokens, access grants and rows in `session_activations` by `created_at`.
 
-Activity after the deletion is a return even without a new sign-in: a browser or an app can still be signed in from before. If the count is missing, the person holds with `RAILS_ACTIVITY_NOT_READ`. No row in `session_activations` proves nothing by itself, because Rails removes it when somebody signs out.
+**Where the count starts.** Rails can run a deletion again, and a client can still get a token while it runs. So if the last completion is at most 10 minutes after the first logged start, the count starts at that completion. If it's later, the person can have come back between the runs, and the count starts at the first start. A custody receipt works the same way with its `erasedAt` and `completedAt`. Without a `completedAt`, it starts at `erasedAt`.
+
+Activity after the deletion is a return even without a new sign-in: a browser or an app can still be signed in from before. If there's an erasure date and the count is missing, the person holds with `RAILS_ACTIVITY_NOT_READ`. Only a reviewed CourseBuilder-native request needs no count, because Rails never knew that person. No row in `session_activations` proves nothing by itself, because Rails removes it when somebody signs out.
 
 Anything else is a return: a later sign-in, or anything dated after the erasure, such as a session, progress, a purchase or a subscription. If one of these facts is missing, the person holds. If one of the reads fails, the export stops and writes nothing. A custody receipt has no logged start, so there every later sign-in is a return.
 

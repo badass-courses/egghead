@@ -1133,7 +1133,9 @@ void test("activity in Rails after the deletion is a return, with or without a n
     authoritySource: "axiom-completed-deletion-start" as const,
   };
   const receipt = { authoritySource: "custody-erase-receipt" as const };
-  await sequence([log, receipt], async (source) => {
+  // Evidence from before the export wrote either of the log's two times.
+  const older = { authoritySource: "axiom-completed-deletion-start" as const };
+  await sequence([log, receipt, older], async (source) => {
     await sequence([null, "2025-12-31T00:00:00.000Z"], async (lastSignInAt) => {
       const candidate = async (activityAfterDeletion: number | undefined) => {
         const input = await fixture();
