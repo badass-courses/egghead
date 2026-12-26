@@ -187,7 +187,7 @@ describe("a renewal that waits for the bank's confirmation", () => {
       extensionLimit: CHARGED + 16 * DAY,
     });
     await f.deliver("customer.subscription.updated", "evt_updated", CHARGED + 5 * DAY);
-    await f.deliver("invoice.payment_failed", "evt_again", CHARGED + 14 * DAY);
+    await f.deliver("invoice.payment_failed", "evt_late", CHARGED + 14 * DAY, CHARGED);
     expect(f.ends()).toEqual(both(CHARGED + 16 * DAY));
   });
 
@@ -234,11 +234,41 @@ describe("a renewal that waits for the bank's confirmation", () => {
     expect(f.ends()).toEqual(both(CHARGED + 15 * DAY));
   });
 
-  it("a confirmation that failed stays open until the same day", async () => {
+  /** As Stripe's test mode did it: a refusal sets a next attempt, and that one asks again. */
+  it("a refused confirmation loses nothing, and the next request starts its own 16 days", async () => {
+    const f = setup();
+    await f.deliver("invoice.payment_failed", "evt_asked");
+    const retry = CHARGED + 2 * DAY;
+    f.state.intent = "requires_payment_method";
+    f.state.nextAttempt = retry;
+    await f.deliver("invoice.payment_failed", "evt_refused", CHARGED + 600);
+    expect(f.ends()).toEqual(both(CHARGED + 16 * DAY));
+    f.state.intent = "requires_action";
+    f.state.nextAttempt = null;
+    f.state.requests.push({ id: "evt_ask_again", created: retry, invoice: "in_1" });
+    await f.deliver("invoice.payment_failed", "evt_asked_again", retry + 2);
+    expect(f.ends()).toEqual(both(retry + 16 * DAY));
+  });
+
+  it("waits for the retry's own request instead of using the first one", async () => {
+    const f = setup();
+    await f.deliver("invoice.payment_failed", "evt_asked");
+    const retry = CHARGED + 2 * DAY;
+    f.state.now = retry + 2;
+    expect((await f.post("invoice.payment_failed", "evt_asked_again", retry)).status).toBe(503);
+    f.state.requests.push({ id: "evt_ask_again", created: retry - 3, invoice: "in_1" });
+    expect((await f.post("invoice.payment_failed", "evt_asked_again", retry)).status).toBe(200);
+    expect(f.ends()).toEqual(both(retry - 3 + 16 * DAY));
+  });
+
+  it("a refused confirmation without a next attempt waits for Stripe's cancellation", async () => {
     const f = setup();
     f.state.intent = "requires_payment_method";
-    await f.deliver("invoice.payment_failed", "evt_failed");
+    await f.deliver("invoice.payment_failed", "evt_failed", CHARGED + 600);
     expect(f.ends()).toEqual(both(CHARGED + 16 * DAY));
+    f.state.status = "canceled";
+    await f.deliver("customer.subscription.deleted", "evt_deleted", CHARGED + 660);
+    expect(f.ends()).toEqual(both(CHARGED + 660));
   });
 
   it("doesn't shorten a grant that already has the whole period", async () => {
@@ -334,6 +364,14 @@ describe("reading Stripe", () => {
     f.state.refused = { events: 500 };
     expect((await f.post("invoice.payment_failed", "evt_failed", CHARGED)).status).toBe(503);
     expect(alerts()).toEqual([]);
+  });
+
+  it("reads the payment only when the list alone can't tell", async () => {
+    const f = setup();
+    await f.deliver("invoice.payment_failed", "evt_failed");
+    await f.deliver("customer.subscription.updated", "evt_updated", CHARGED + 5 * DAY);
+    expect(f.state.reads).toContain("events");
+    expect(f.state.reads).not.toContain("payment_intents");
   });
 
   it("asks nothing for a declined card with a next attempt, or a paid invoice", async () => {

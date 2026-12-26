@@ -61,10 +61,10 @@ Extension evidence is always the freshly fetched subscription's latest invoice, 
 If the bank wants the member to confirm the payment, Stripe shows the same as for used up attempts: the invoice is `open` and `next_payment_attempt` is null. But Stripe hasn't given up. It waits 15 days and then cancels the plan. `confirmation.ts` tells the two apart, and only reads for an open invoice without a next attempt:
 
 1. **It looks for the latest `invoice.payment_action_required` event** for this invoice in the last 16 days. If there is one, access runs until that event plus 16 days (Stripe's 15 plus one), never past the period end. The event's own time counts, so another delivery moves nothing. The request can also come on a later retry, so the payment intent's `created` isn't used.
-2. **Without a request it reads the payment intent.** `requires_payment_method` and `canceled` mean used up: access closes at once.
+2. **Without a request it reads the payment intent.** `requires_payment_method` and `canceled` mean used up: access closes at once. It also reads it when a failed charge is newer than the latest request, because its own request may not be listed yet. Then those two statuses mean that the earlier request still counts.
 3. **Any other status means the list may be behind,** for example when `invoice.payment_failed` arrives in the same second as the request. The answer is 503, and Stripe delivers again. If it is still unclear once the event is a day old, the grant stays as it is (`payment_state_unclear`).
 
-If the member tries to confirm and the bank refuses, we expect the payment to go back to `requires_payment_method` while Stripe still waits. The request in the list keeps access open then. We haven't seen that case live.
+One invoice can have several requests. In Stripe's test mode, a refused confirmation put the payment back to `requires_payment_method` with a next attempt two days later, that attempt asked again, and the cancellation came 15 days after the **latest** request. Test mode can have other settings than live, and we haven't seen a second request live.
 
 `STRIPE_SHADOW_READ_KEY` needs **read rights for Events and PaymentIntents** for this. If Stripe refuses one of them (401 or 403), the answer is 503 and the log has `alert=grant-confirmation-read-refused` with the name of the read. Fix the key within three days: after that Stripe stops delivering, and the member's access ends too early.
 

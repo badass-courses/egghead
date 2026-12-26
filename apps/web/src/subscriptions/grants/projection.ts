@@ -199,7 +199,13 @@ export async function projectFreshGrantEvent(
         if (!readConfirmation) throw new Error("Payment confirmation reader missing");
         const now = Math.floor(observedAt / 1000);
         const confirmation = await readConfirmation(
-          { id: latest, paymentIntentId: referenceId(current.payment_intent) ?? null },
+          {
+            id: latest,
+            paymentIntentId: referenceId(current.payment_intent) ?? null,
+            ...(event.type === "invoice.payment_failed" && event.data.object.id === latest
+              ? { failedAt: event.created }
+              : {}),
+          },
           now,
         );
         if (confirmation.kind === "requested")

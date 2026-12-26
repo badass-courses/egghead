@@ -8,16 +8,24 @@ import { reportSubscriptionAlert } from "../alerts";
  */
 export const CONFIRMATION_WINDOW_SECONDS = 16 * 86400;
 const MAX_PAGES = 5;
+/** Stripe creates a failed charge and its request together; this allows for seconds between. */
+const SAME_CHARGE_SECONDS = 60;
 
 export type ConfirmationEvidence =
   /** The latest request for this invoice. The event's own time, so a repeat can't move it. */
   | { kind: "requested"; requestedAt: number }
   /** Stripe has no more attempts for this payment. */
   | { kind: "used_up" }
-  /** No request in the list, but the payment isn't used up: the list may be behind. */
+  /** This charge has no request in the list, but the payment isn't used up either: the
+   * list may be behind. */
   | { kind: "unclear" };
 export type ConfirmationReader = (
-  invoice: { id: string; paymentIntentId: string | null },
+  invoice: {
+    id: string;
+    paymentIntentId: string | null;
+    /** Set while handling a failed charge of this invoice: its request can't be older. */
+    failedAt?: number;
+  },
   now: number,
 ) => Promise<ConfirmationEvidence>;
 
@@ -73,8 +81,11 @@ export function createConfirmationReader(key: string, request: typeof fetch): Co
   };
   return async (invoice, now) => {
     const requestedAt = await latestRequest(invoice.id, now - CONFIRMATION_WINDOW_SECONDS);
-    if (requestedAt !== null) return { kind: "requested", requestedAt };
-    if (invoice.paymentIntentId === null) return { kind: "used_up" };
+    const earliest = (invoice.failedAt ?? 0) - SAME_CHARGE_SECONDS;
+    if (requestedAt !== null && requestedAt >= earliest) return { kind: "requested", requestedAt };
+    const known: ConfirmationEvidence =
+      requestedAt === null ? { kind: "used_up" } : { kind: "requested", requestedAt };
+    if (invoice.paymentIntentId === null) return known;
     const intent = paymentIntentSchema.parse(
       await get(
         "payment_intents",
@@ -82,7 +93,7 @@ export function createConfirmationReader(key: string, request: typeof fetch): Co
       ),
     );
     if (intent.id !== invoice.paymentIntentId) throw new Error("Payment intent identity mismatch");
-    return { kind: closed.has(intent.status) ? "used_up" : "unclear" };
+    return closed.has(intent.status) ? known : { kind: "unclear" };
   };
 }
 const closed = new Set(["requires_payment_method", "canceled"]);
