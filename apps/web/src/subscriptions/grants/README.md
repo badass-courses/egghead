@@ -104,7 +104,7 @@ Compensating code checks, each under regression tests: `multipleStatements: fals
 
 Imported `sourceId` is the Rails account-subscription ID; metadata does not carry Stripe subscription identity. The one-to-one map is therefore a separately provisioned cutover artifact, not an email lookup.
 
-Order: close Rails checkout → create the signed Stripe endpoint while the writer is off (503 queues retries) → desk's exhausted-retry exclusion gate → final access-delta top-up and stop overwrite-capable scheduled writers → review/fill/read back the map → enable the fully configured production writer → run the ordinary catch-up from the top-up snapshot time and the historical pause-credit catch-up below. Reconcile both before gating access. **Desk-owned top-up exclusion gate:** immediately before the final top-up, generate a read-only Stripe list of egghead `past_due` subscriptions whose exact latest invoice is `open` with null `next_payment_attempt`. Exclude them from boundary advances so their existing grant expiry is held; the top-up receipt lists the exclusions by suffix. Otherwise the Rails-derived projection can install a fresh unpaid period while the mirror is still off. Once enabled, the new exact exhausted-past-due decision can shorten it without waiting for terminal status. This packet does not change the access-delta writer. After top-up the mirror owns subsequent reconciliation, including terminal and exact exhausted-past-due closes.
+Order: close Rails checkout → create the signed Stripe endpoint while the writer is off (503 queues retries) → desk's exhausted-retry exclusion gate → final access-delta top-up and stop overwrite-capable scheduled writers → review/fill/read back the map → enable the fully configured production writer → run the ordinary catch-up from the top-up snapshot time and the historical pause-credit catch-up below → run the comparison with Stripe below until it exits 0. Reconcile all three before gating access. **Desk-owned top-up exclusion gate:** immediately before the final top-up, generate a read-only Stripe list of egghead `past_due` subscriptions whose exact latest invoice is `open` with null `next_payment_attempt`. Exclude them from boundary advances so their existing grant expiry is held; the top-up receipt lists the exclusions by suffix. Otherwise the Rails-derived projection can install a fresh unpaid period while the mirror is still off. Once enabled, the new exact exhausted-past-due decision can shorten it without waiting for terminal status. This packet does not change the access-delta writer. After top-up the mirror owns subsequent reconciliation, including terminal and exact exhausted-past-due closes.
 
 A later Rails-derived top-up must not overwrite the mirror's cancellation dates. Lockjaw owns the fill and credential; this packet does not execute it.
 
@@ -115,6 +115,40 @@ pnpm exec tsx apps/web/src/subscriptions/grants/fill-map.ts --dry-run
 Inject `GRANT_REPLAY_CB_READER_URL`, `GRANT_REPLAY_RAILS_READER_URL`, and `GRANT_REPLAY_RAILS_CA` by the secret-manager/environment boundary, never URL arguments. Dry run prints only rows/sources/mapped/unmapped/duplicate counts, allocates no map writer and changes nothing. Multiple entitlement rows per source are normal. Missing Stripe references remain counted; duplicate Stripe/source mappings block application rather than choosing a winner.
 
 Explicit `--apply` additionally needs `GRANT_MAP_APPLY_APPROVED=1`, `GRANT_MAP_PROVISION_DATABASE_URL`, `GRANT_MAP_PROVISION_USERNAME` and `GRANT_MAP_PROVISION_DATABASE_NAME`, with a separately custodied operator readwriter lease. PlanetScale cannot restrict that password to the map either; this script's fixed SELECT/INSERT-only SQL is a code control, not an enforceable database privilege. It inserts missing identities in a transaction, accepts identical existing identities, and refuses every conflicting or extra existing mapping. It never updates/deletes a map row or touches Entitlement. The reader and writer must have identical host, port and database, in addition to the independent writer database-name pin. Host/path checks cannot distinguish PlanetScale branches; record separately attested branch credential usernames for BOTH reader and writer on the cutover card. This mode requires separate operator approval; do not run it as a test.
+
+`--apply` also needs `--out <private file>` and `STRIPE_SHADOW_READ_KEY`, for the comparison that follows the insert. Before it inserts, it checks that the key is set, not that it works, and creates the file. **Every try needs a new file name**, also after a fill that failed: the file from the last try stays, and an existing one is refused.
+
+### Comparison with Stripe, after every fill
+
+The writer skips a payment for a plan without a map row, and records that event as done. Adding the row later moves no end, and the catch-up sees a duplicate. So a renewal shortly before the fill would leave a member with their old end date. The comparison finds those plans. It also runs on its own, without a fill:
+
+```sh
+pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'
+```
+
+It needs `GRANT_REPLAY_CB_READER_URL` and `STRIPE_SHADOW_READ_KEY` (subscriptions and invoices, read only). It reads every plan that Stripe calls `active`, `past_due` or `trialing`. For each one with a map row, not only the new rows, it compares Stripe's period end with the plan's latest open grant, and with the owner's own latest grant, also if that one has ended. Plans without a map row are counted by reason. It writes nothing to the database or Stripe. Counts go to stdout. The ids go to the file, which is created with mode 0600 and never overwritten.
+
+| Exit | Meaning                                                                                                                                                                                                                                                 |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Every mapped plan that is active, past due or on trial was compared and none is behind, and no running plan without a map row is unexplained.                                                                                                           |
+| 2    | Somebody has to look at each plan in `behind` or `plansWithoutMapRow.unexplained`.                                                                                                                                                                      |
+| 1    | Not compared: a setting, a Stripe page or a database read failed, or no mapped plan runs in Stripe (wrong key?). This says nothing about access. After a fill, the map rows are still there. Run the comparison again on its own, with a new file name. |
+
+- **`behind`:** our end is more than an hour earlier than Stripe's, or no grant is open, and the plan's latest invoice is paid or there is none. Two kinds have a count of their own, because somebody else's grant on the plan is right: `behindOwnerOnly` (the owner's isn't) and `behindOwnerUnknown` (somebody ends earlier, their membership doesn't say whether they are the owner, and nobody else on the plan is a proven owner).
+- **`plansWithoutMapRow.unexplained`:** an egghead plan that runs in Stripe, but the writer skips all its payments. Plans that CourseBuilder sold or adopted (`newSite`) and products that aren't egghead's by the writer's own rule (`otherProduct`) are left out of it.
+
+These are listed but don't fail the run:
+
+- **`invoiceNotPaid`:** look at each one before the switch. The writer limits the end while the latest invoice is open, so an earlier end is usually right. But that invoice can be for an extra seat and hide a renewal that was paid and skipped. `billingReason` in the file says what it was for; `subscription_cycle` is the renewal itself.
+- **`plansWithoutMapRow.otherProduct`:** look at each one before the switch. The rule says "not egghead" for a product missing from its saved list, for another `site` in the plan's metadata, for a plan where only some items are egghead's, and for items it can't read. The file has the `site` and each item's price and product id under `soldAs`; `items: null` means they weren't readable.
+- **`sourcesWithoutMapRow`:** imported grants whose Rails subscription has no map row. Managed plans have no Stripe plan, so they belong here. If the plan runs in Stripe, it is in `unexplained` too.
+- **`pastDue`:** the writer caps the end while Stripe retries. Look at each one whose `billingReason` isn't `subscription_cycle`: a failed charge for an extra seat can hide a renewal that was paid and skipped.
+- **`trialing`** and **`adoptedTeam`** (CourseBuilder owns that team's access).
+- **`plansWithEarlierGrants`:** the plan's latest grant is right, but somebody else's ends earlier or has ended. That can be correct for a team member who isn't the owner.
+
+**What it can't see:** an owner whose only grant is deleted, or who never had one, while a colleague's is right. They may have given up their seat, so the plan counts as up to date.
+
+A payment in the last few minutes can show up as `behind` until its event arrives, and a plan just bought on the new site as `unexplained` until its row is there, so run it again before you act. It only means something once the writer is on and the catch-up has run: an exit 2 right after a fill with the writer still off can be a payment the catch-up will bring in. The comparison repairs nothing. A repair is a separate, approved change.
 
 ## GET-only catch-up and pause-credit application
 
