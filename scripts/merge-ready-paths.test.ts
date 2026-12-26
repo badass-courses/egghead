@@ -4,13 +4,18 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  databaseSuites,
   directImports,
   globPattern,
+  isDatabaseSuite,
+  launchedTests,
   mergeReadyPaths,
+  NOT_RUN,
   ROOT,
   runCommands,
   simpleCommands,
   uncovered,
+  unrunSuites,
   workflowFiles,
 } from "./merge-ready-paths";
 
@@ -55,13 +60,88 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     // `tsx <script>`, and the tsconfig TSX_TSCONFIG_PATH or --tsconfig loads.
     "scripts/stripe-subscription-contract.ts",
     "apps/web/tsconfig.json",
+    // A test run that a runner script starts itself.
+    "apps/web/src/feeds/mysql.integration.test.ts",
+    "apps/web/test/content/free-mode-readers.mysql.test.ts",
+    // A file a `node` script is given to load.
+    "apps/builder-egghead/test/fixtures/live-schema.sql",
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
+    "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
+    "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
+    "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
+    "apps/builder-egghead/test/workshops-mysql/store.test.ts",
+    "apps/builder-egghead/vitest.workshops-mysql.config.ts",
     "apps/builder-egghead/vitest.workshops.config.ts",
+    // `vitest run <file>` from a root package.json script.
+    "packages/workshop-catalog/integration/mysql.test.ts",
   ]);
+});
+
+void test("every database suite is run by db-tests or builder-schema, or says why not", () => {
+  const run = [
+    ...workflowFiles(".github/workflows/db-tests.yml"),
+    ...workflowFiles(".github/workflows/builder-schema.yml"),
+  ];
+  assert.deepEqual(
+    unrunSuites(run),
+    [],
+    "no workflow runs these: add each to db-tests.yml or builder-schema.yml, or to NOT_RUN with the reason",
+  );
+  const suites = databaseSuites();
+  for (const { suite, why } of NOT_RUN) {
+    assert.ok(
+      existsSync(path.join(ROOT, suite)),
+      `${suite} is in NOT_RUN but is gone: take it out`,
+    );
+    assert.ok(suites.includes(suite), `${suite} is in NOT_RUN but isn't a database suite`);
+    assert.ok(!run.includes(suite), `${suite} is in NOT_RUN but a workflow runs it: take it out`);
+    assert.match(why, /^[A-Z][^.]*(?:\.[a-z][^.]*)*\.$/, `${suite}: one sentence, please`);
+  }
+  // A suite is a test or integration file with a mysql or pg part in its path.
+  assert.deepEqual(
+    unrunSuites(
+      [],
+      [
+        "scripts/new.mysql.test.ts",
+        "apps/web/src/x/mysql.integration.ts",
+        "apps/builder-egghead/test/workshops-mysql/new.test.ts",
+        ...NOT_RUN.map(({ suite }) => suite),
+      ],
+    ),
+    [
+      "scripts/new.mysql.test.ts",
+      "apps/web/src/x/mysql.integration.ts",
+      "apps/builder-egghead/test/workshops-mysql/new.test.ts",
+    ],
+  );
+  for (const [file, suite] of [
+    ["scripts/a.mysql.test.ts", true],
+    ["apps/web/src/feeds/mysql.integration.test.ts", true],
+    ["scripts/team-handover-rails.pg.test.ts", true],
+    ["apps/web/test/auth/login-only-canary.mysql.ts", true],
+    ["scripts/feeds-mysql-test.ts", true],
+    ["apps/web/test/auth/mysql-auth-store.ts", false],
+    ["apps/web/vitest.login-canary-mysql.config.ts", false],
+    ["scripts/subscription-store.test.ts", false],
+    ["scripts/mysqlish.test.ts", false],
+  ] as const)
+    assert.equal(isDatabaseSuite(file), suite, file);
+});
+
+void test("a runner script's own test run counts; a test file's quoted paths don't", () => {
+  assert.deepEqual(launchedTests("scripts/feeds-mysql-test.ts"), [
+    "apps/web/src/feeds/mysql.integration.test.ts",
+    "apps/web/test/content/free-mode-readers.mysql.test.ts",
+  ]);
+  assert.deepEqual(launchedTests("scripts/merge-ready-paths.test.ts"), []);
+  // A script that starts no test run names no tests.
+  assert.deepEqual(launchedTests("scripts/mysql-schema-load.ts"), []);
 });
 
 void test("a path taken out of the list names the files it covered", () => {

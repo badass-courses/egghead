@@ -192,16 +192,21 @@ function vitestFiles(args: string[], cwd: string): string[] {
   ];
 }
 
-/** The folder of a workspace package named by `--filter`. */
-function filterDirectory(name: string): string {
+/** The folder of the workspace package with this name, if there is one. */
+function packageDirectory(name: string): string | undefined {
   const folders = ["apps", "packages"].flatMap((parent) =>
     readdirSync(path.join(ROOT, parent)).map((child) => `${parent}/${child}`),
   );
-  const found = folders.find(
+  return folders.find(
     (folder) =>
       isFile(`${folder}/package.json`) &&
       packageName.parse(JSON.parse(read(`${folder}/package.json`))).name === name,
   );
+}
+
+/** The folder of a workspace package named by `--filter`. */
+function filterDirectory(name: string): string {
+  const found = packageDirectory(name);
   if (!found) throw new Error(`--filter ${name}: no workspace package has that name`);
   return found;
 }
@@ -227,6 +232,35 @@ const HARMLESS: ReadonlyArray<{ readonly why: string; readonly is: (words: strin
     },
     { why: "prints a tool's version", is: (words) => words.at(-1) === "--version" },
   ];
+
+/**
+ * Test files a runner script starts itself, such as `pnpm --filter @egghead/web
+ * exec vitest run <file>` from inside the script: each quoted test path, from
+ * the root or from a workspace package the script names in quotes.
+ */
+export function launchedTests(script: string): string[] {
+  if (!isFile(script)) return [];
+  const text = read(script);
+  // Only a script that starts a test run: other files, tests included, quote paths as data.
+  if (!/["'](?:vitest|--test)["']/.test(text)) return [];
+  const folders = [
+    "",
+    ...[...text.matchAll(/["'](@[\w-]+\/[\w-]+)["']/g)].flatMap(([, name = ""]) => {
+      const folder = packageDirectory(name);
+      return folder ? [folder] : [];
+    }),
+  ];
+  const named = [...text.matchAll(/["']([\w./-]+)["']/g)]
+    .map(([, name = ""]) => name)
+    .filter((name) => TEST.test(name));
+  return [
+    ...new Set(
+      named.flatMap((name) =>
+        folders.map((folder) => path.join(folder, name)).filter((file) => isFile(file)),
+      ),
+    ),
+  ].toSorted((a, b) => a.localeCompare(b));
+}
 
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
@@ -264,8 +298,20 @@ function commandFiles(
   if (tool === "node") {
     const files = args.filter((arg) => !arg.startsWith("-") && SCRIPT.test(arg));
     if (files.length === 0) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...files.map((file) => path.join(cwd, file))];
+    // Arguments that name a repository file, such as a schema a script loads.
+    const data = args.filter(
+      (arg) => !arg.startsWith("-") && !SCRIPT.test(arg) && isFile(path.join(cwd, arg)),
+    );
+    const run = files.map((file) => path.join(cwd, file));
+    return [
+      ...loaded,
+      ...run,
+      ...data.map((file) => path.join(cwd, file)),
+      ...run.flatMap(launchedTests),
+    ];
   }
+  if (tool === "vitest" && args[0] === "run")
+    return [...loaded, ...vitestFiles(args.slice(1), cwd)];
   if (tool === "tsx") {
     const at = args.indexOf("--tsconfig");
     const tsconfig = at === -1 ? [] : [path.join(cwd, args[at + 1] ?? "")];
@@ -273,7 +319,7 @@ function commandFiles(
       (arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tsconfig",
     );
     if (!file) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...tsconfig, path.join(cwd, file)];
+    return [...loaded, ...tsconfig, path.join(cwd, file), ...launchedTests(path.join(cwd, file))];
   }
   throw new Error(
     `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
@@ -396,4 +442,48 @@ export function globPattern(glob: string): RegExp {
 export function uncovered(files: string[], paths: string[]): string[] {
   const patterns = paths.map(globPattern);
   return files.filter((file) => !patterns.some((pattern) => pattern.test(file)));
+}
+
+/** A database suite: a test or integration file with a `mysql` or `pg` part in its path. */
+const DATABASE_SUITE = /(?:^|[./-])(?:mysql|pg)[./-]/;
+const SUITE_FILE = /(?:[.-]test|\.integration|\.mysql)\.[cm]?[jt]sx?$/;
+
+/** Whether a path names a database suite. */
+export function isDatabaseSuite(file: string): boolean {
+  return DATABASE_SUITE.test(file) && SUITE_FILE.test(file);
+}
+
+/** Every database suite in the repository, outside node_modules. */
+export function databaseSuites(): string[] {
+  return ["apps", "packages", "scripts"].flatMap(filesUnder).filter(isDatabaseSuite).toSorted();
+}
+
+/**
+ * Database suites that no workflow runs on purpose, each with its reason in
+ * one sentence. The test fails when one of these files is gone, or when a
+ * workflow starts running it.
+ */
+export const NOT_RUN: ReadonlyArray<{ readonly suite: string; readonly why: string }> = [
+  {
+    suite: "apps/builder-egghead/test/workshops/egghead-pg-sql.test.ts",
+    why: "It only builds Postgres query text and needs no database; pnpm check runs it with the builder's tests.",
+  },
+  {
+    suite: "scripts/subscription-shadow-mysql-test.ts",
+    why: "It leases a PlanetScale fixture credential from this machine's secret store, and CI has no secrets.",
+  },
+  {
+    suite: "apps/web/src/subscriptions/ownership/grants-mysql.test.ts",
+    why: "It stubs mysql2 and needs no database; pnpm check runs it with the rest of the ownership folder.",
+  },
+  {
+    suite: "apps/web/src/subscriptions/ownership/shadow-mysql.test.ts",
+    why: "It stubs mysql2 and needs no database; pnpm check runs it with the rest of the ownership folder.",
+  },
+];
+
+/** Database suites that no workflow runs and that NOT_RUN doesn't explain. */
+export function unrunSuites(run: string[], suites = databaseSuites()): string[] {
+  const excused = new Set(NOT_RUN.map(({ suite }) => suite));
+  return suites.filter((suite) => !run.includes(suite) && !excused.has(suite));
 }

@@ -69,7 +69,16 @@ async function main() {
   }
   run(
     "pnpm",
-    ["--filter", "@egghead/web", "exec", "vitest", "run", "src/feeds/mysql.integration.test.ts"],
+    [
+      "--filter",
+      "@egghead/web",
+      "exec",
+      "vitest",
+      "run",
+      "src/feeds/mysql.integration.test.ts",
+      // Free mode's real readers and routes, on the same stamped fixture.
+      "test/content/free-mode-readers.mysql.test.ts",
+    ],
     env,
   );
 }
