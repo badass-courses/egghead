@@ -194,8 +194,9 @@ describe("a renewal that waits for the bank's confirmation", () => {
   it("never gives more than the period", async () => {
     const f = setup();
     f.state.periodEnd = START + 7 * DAY;
-    await f.deliver("invoice.payment_failed", "evt_failed");
+    const result = await f.deliver("invoice.payment_failed", "evt_failed");
     expect(f.ends()).toEqual(both(START + 7 * DAY));
+    expect(firstOutcome(result)).toMatchObject({ extensionLimit: START + 7 * DAY });
   });
 
   it("counts from the request on a later retry, not from the first charge", async () => {
