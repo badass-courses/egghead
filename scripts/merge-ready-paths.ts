@@ -266,6 +266,27 @@ export function launchedTests(script: string): string[] {
   ].toSorted((a, b) => a.localeCompare(b));
 }
 
+/** A file a command runs or loads, with the environment it gets. */
+export type RunFile = {
+  readonly file: string;
+  readonly env: Record<string, string>;
+  /** A vitest config or runner script between the command and the file: either can set more. */
+  readonly via: readonly string[];
+};
+
+const plain = (files: string[], env: Record<string, string>, via: string[] = []): RunFile[] =>
+  files.map((file) => ({ file, env, via }));
+
+/** A `vitest run`'s files, each test passing through the config it loads. */
+function vitestRuns(args: string[], cwd: string, env: Record<string, string>): RunFile[] {
+  const config = vitestConfig(args, cwd);
+  return vitestFiles(args, cwd).map((file) => ({
+    file,
+    env,
+    via: config && file !== config ? [config] : [],
+  }));
+}
+
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
   command: SimpleCommand,
@@ -273,30 +294,34 @@ function commandFiles(
   inherited: Record<string, string>,
   scripts: Record<string, string>,
   seen: Set<string>,
-): string[] {
+): RunFile[] {
   const { words } = command;
   const env = { ...inherited, ...command.env };
-  const loaded = env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [];
+  const loaded = plain(
+    env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [],
+    env,
+  );
   if (HARMLESS.some(({ is }) => is(words))) return loaded;
   const [tool = "", ...args] = words;
   if (tool === "pnpm") {
     const [first = "", ...rest] = args;
     if (first === "exec" && rest[0] === "vitest" && rest[1] === "run")
-      return [...loaded, ...vitestFiles(rest.slice(2), cwd)];
+      return [...loaded, ...vitestRuns(rest.slice(2), cwd, env)];
     if (first === "--filter" && rest[1] === "exec" && rest[2] === "vitest" && rest[3] === "run")
-      return [...loaded, ...vitestFiles(rest.slice(4), filterDirectory(rest[0] ?? ""))];
+      return [...loaded, ...vitestRuns(rest.slice(4), filterDirectory(rest[0] ?? ""), env)];
     if (first.startsWith("-") || first === "exec")
       throw new Error(`can't read: ${words.join(" ")}`);
     const name = first === "run" ? (rest[0] ?? "") : first;
     const script = scripts[name];
     if (script === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
-    if (seen.has(name)) return loaded;
-    seen.add(name);
-    // Root package.json scripts run at the root.
+    // The same script with other settings runs its files with those settings.
+    const key = `${name} ${JSON.stringify(env)}`;
+    if (seen.has(key)) return loaded;
+    seen.add(key);
+    // Root package.json scripts run at the root, with the caller's environment.
     return [
       ...loaded,
-      // The caller's env was counted at this pnpm call already.
-      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", {}, scripts, seen)),
+      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", env, scripts, seen)),
     ];
   }
   if (tool === "node") {
@@ -309,13 +334,16 @@ function commandFiles(
     const run = files.map((file) => path.join(cwd, file));
     return [
       ...loaded,
-      ...run,
-      ...data.map((file) => path.join(cwd, file)),
-      ...run.flatMap(launchedTests),
+      ...plain(run, env),
+      ...plain(
+        data.map((file) => path.join(cwd, file)),
+        env,
+      ),
+      ...run.flatMap((runner) => plain(launchedTests(runner), env, [runner])),
     ];
   }
   if (tool === "vitest" && args[0] === "run")
-    return [...loaded, ...vitestFiles(args.slice(1), cwd)];
+    return [...loaded, ...vitestRuns(args.slice(1), cwd, env)];
   if (tool === "tsx") {
     const at = args.indexOf("--tsconfig");
     const tsconfig = at === -1 ? [] : [path.join(cwd, args[at + 1] ?? "")];
@@ -323,7 +351,12 @@ function commandFiles(
       (arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tsconfig",
     );
     if (!file) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...tsconfig, path.join(cwd, file), ...launchedTests(path.join(cwd, file))];
+    const runner = path.join(cwd, file);
+    return [
+      ...loaded,
+      ...plain([...tsconfig, runner], env),
+      ...plain(launchedTests(runner), env, [runner]),
+    ];
   }
   throw new Error(
     `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
@@ -348,17 +381,75 @@ function expand(entry: string): string[] {
   return [entry];
 }
 
-/** Every file a test workflow runs or loads: test files, scripts, configs and tsconfigs. */
-export function workflowFiles(
-  workflowFile: string,
-  given: { readonly workflow?: string; readonly scripts?: Record<string, string> } = {},
-): string[] {
+type Given = { readonly workflow?: string; readonly scripts?: Record<string, string> };
+
+/** Every file a test workflow runs or loads, once per run, with that run's environment. */
+export function workflowRuns(workflowFile: string, given: Given = {}): RunFile[] {
   const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
   const seen = new Set<string>();
-  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd, env }) =>
-    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
+  return runCommands(given.workflow ?? read(workflowFile))
+    .flatMap(({ command, cwd, env }) =>
+      simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
+    )
+    .flatMap((run) =>
+      expand(path.normalize(run.file)).map((file) => ({ file, env: run.env, via: run.via })),
+    );
+}
+
+/** Every file a test workflow runs or loads: test files, scripts, configs and tsconfigs. */
+export function workflowFiles(workflowFile: string, given: Given = {}): string[] {
+  return [...new Set(workflowRuns(workflowFile, given).map(({ file }) => file))].toSorted();
+}
+
+/** The environment settings a variable's definition reads, following other variables it names. */
+function settingsOf(text: string, name: string, seen: Set<string>): string[] {
+  if (seen.has(name)) return [];
+  seen.add(name);
+  const value = new RegExp(`(?:const|let|var)\\s+${name}\\s*=\\s*([^;\\n]+)`).exec(text)?.[1] ?? "";
+  const direct = [
+    ...value.matchAll(/process\.env(?:\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]|\.([A-Z][A-Z0-9_]*))/g),
+  ].map(([, quoted, dotted]) => quoted ?? dotted ?? "");
+  const named = [...value.matchAll(/\b([A-Za-z_]\w*)\b/g)]
+    .map(([, word = ""]) => word)
+    .filter((word) => new RegExp(`(?:const|let|var)\\s+${word}\\s*=`).test(text));
+  return [...new Set([...direct, ...named.flatMap((word) => settingsOf(text, word, seen))])];
+}
+
+/**
+ * The settings each skip guard in a test reads, one list per guard: setting
+ * any one of them keeps the guarded tests running. Reads `skipIf(!x)` and
+ * node's `skip: x === undefined`, where `x` comes from `process.env`.
+ */
+export function skipSettings(text: string): string[][] {
+  const guarded = [
+    ...text.matchAll(
+      /skipIf\(\s*!\s*([A-Za-z_]\w*)\s*\)|skip:\s*([A-Za-z_]\w*)\s*===\s*undefined/g,
+    ),
+  ].map(([, vitest, node]) => vitest ?? node ?? "");
+  return [...new Set(guarded)].map((name) => settingsOf(text, name, new Set()).toSorted());
+}
+
+/**
+ * Tests a workflow runs whose skip guard no run of theirs gets past: no
+ * setting the guard reads is set, and non-empty, in the run's environment or
+ * named in a config or runner it passes through. Those tests skip quietly.
+ */
+export function quietSkips(runs: readonly RunFile[]): Array<{ file: string; settings: string[] }> {
+  const files = [...new Set(runs.map(({ file }) => file))].filter((file) => TEST.test(file));
+  return files.flatMap((file) =>
+    skipSettings(read(file))
+      .filter(
+        (settings) =>
+          !runs.some(
+            (run) =>
+              run.file === file &&
+              settings.some(
+                (name) => Boolean(run.env[name]) || run.via.some((via) => read(via).includes(name)),
+              ),
+          ),
+      )
+      .map((settings) => ({ file, settings })),
   );
-  return [...new Set(named.flatMap((entry) => expand(path.normalize(entry))))].toSorted();
 }
 
 /** A relative import's file: the name as written, or with a TypeScript extension. */

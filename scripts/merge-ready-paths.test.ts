@@ -14,15 +14,18 @@ import {
   mergeReadyPaths,
   NOT_RUN,
   packageImports,
+  quietSkips,
   ROOT,
   runCommands,
   simpleCommands,
+  skipSettings,
   uncovered,
   uncoveredPackages,
   unrunSuites,
   withPackageDependencies,
   workspaceDependencies,
   workflowFiles,
+  workflowRuns,
 } from "./merge-ready-paths";
 
 const workflows = [
@@ -154,6 +157,62 @@ for (const { name, file } of workflows) {
     );
   });
 }
+
+for (const { name, file } of workflows) {
+  void test(`every skip guard in a test ${name} runs reads a setting that run sets`, () => {
+    assert.deepEqual(
+      quietSkips(workflowRuns(file)),
+      [],
+      `these ${name} tests skip quietly: set one of the settings in the step that runs them, or in its runner`,
+    );
+  });
+}
+
+void test("a skip guard's settings come from process.env, through the variables it names", () => {
+  const text = [
+    'const explicit = process.env["A_URL"];',
+    "const url = pick(explicit ?? process.env.B_URL)",
+    'const raw = process.env["C_URL"];',
+    "const other = 1;",
+    'describe.skipIf(!url)("on MySQL", () => {});',
+    'test("pg", { skip: raw === undefined ? "C_URL is not set" : false }, () => {});',
+    'it.skipIf(!other)("no setting", () => {});',
+  ].join("\n");
+  assert.deepEqual(skipSettings(text), [["A_URL", "B_URL"], ["C_URL"], []]);
+});
+
+void test("a run's settings carry through package.json scripts, and a runner or config may set them", () => {
+  const suite = "scripts/access-delta-export.pg.test.ts";
+  const workflow = [
+    "jobs:",
+    "  one:",
+    "    env:",
+    "      JOB: job",
+    "    steps:",
+    "      - name: a",
+    "        env:",
+    "          STEP: step",
+    "        run: OUTER=outer pnpm outer",
+  ].join("\n");
+  const scripts = { outer: "INNER=inner pnpm inner", inner: `node --test ${suite}` };
+  const run = workflowRuns("x.yml", { workflow, scripts }).find(({ file }) => file === suite);
+  assert.deepEqual(run?.env, { JOB: "job", STEP: "step", OUTER: "outer", INNER: "inner" });
+  // Without the setting it skips quietly; with it anywhere on the way, it runs.
+  const settings = ["ACCESS_EXPORT_TEST_PG_URL"];
+  const bare = { file: suite, env: {}, via: [] };
+  assert.deepEqual(quietSkips([bare]), [{ file: suite, settings }]);
+  assert.deepEqual(quietSkips([{ ...bare, env: { ACCESS_EXPORT_TEST_PG_URL: "" } }]), [
+    { file: suite, settings },
+  ]);
+  assert.deepEqual(quietSkips([bare, { ...bare, env: { ACCESS_EXPORT_TEST_PG_URL: "x" } }]), []);
+  // The feeds runner names the setting itself.
+  const feeds = "apps/web/src/feeds/mysql.integration.test.ts";
+  assert.deepEqual(
+    quietSkips([{ file: feeds, env: {}, via: ["scripts/feeds-mysql-test.ts"] }]),
+    [],
+  );
+  assert.equal(quietSkips([{ file: feeds, env: {}, via: [] }]).length, 1);
+});
 
 void test("a package that an imported package needs counts too, and so on until nothing new comes", () => {
   // The catalog store names @egghead/workshop-catalog; workshops comes only through its package.json.
