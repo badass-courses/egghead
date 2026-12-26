@@ -415,18 +415,70 @@ function settingsOf(text: string, name: string, seen: Set<string>): string[] {
   return [...new Set([...direct, ...named.flatMap((word) => settingsOf(text, word, seen))])];
 }
 
+/** One skip guard in a test: its text, and the settings it reads if the reader knows its form. */
+export type SkipGuard = { readonly guard: string; readonly settings: string[] | undefined };
+
 /**
- * The settings each skip guard in a test reads, one list per guard: setting
- * any one of them keeps the guarded tests running. Reads `skipIf(!x)` and
- * node's `skip: x === undefined`, where `x` comes from `process.env`.
+ * Every conditional skip in a test: `skipIf(…)`, `runIf(…)`, a `skip:` option
+ * that isn't `true` or `false`, and `.skip(…)`. The reader knows three forms,
+ * where `x` comes from `process.env`: `skipIf(!x)`, `skip: x === undefined …`
+ * and `skip: x ? false : …`. Setting any one of the settings keeps the guarded
+ * tests running. Any other form, or one whose `x` reads no setting, has
+ * `settings: undefined` and must stand in UNREAD_GUARDS.
  */
-export function skipSettings(text: string): string[][] {
-  const guarded = [
+export function skipGuards(text: string): SkipGuard[] {
+  const found = [
     ...text.matchAll(
-      /skipIf\(\s*!\s*([A-Za-z_]\w*)\s*\)|skip:\s*([A-Za-z_]\w*)\s*===\s*undefined/g,
+      /\.(?:skipIf|runIf)\(((?:[^()]|\([^()]*\))*)\)|\bskip:\s*([^,}\n]+)|\.skip\(([^)]*)\)/g,
     ),
-  ].map(([, vitest, node]) => vitest ?? node ?? "");
-  return [...new Set(guarded)].map((name) => settingsOf(text, name, new Set()).toSorted());
+  ];
+  return found.flatMap(([whole, , option]) => {
+    if (option !== undefined && /^(?:true|false)$/.test(option.trim())) return [];
+    const guard = whole.replace(/\s+/g, " ").trim();
+    const variable =
+      /^\.skipIf\(\s*!\s*([A-Za-z_]\w*)\s*\)$/.exec(whole)?.[1] ??
+      /^skip:\s*([A-Za-z_]\w*)\s*(?:===\s*undefined\b|\?\s*false\s*:)/.exec(whole)?.[1];
+    const settings = variable === undefined ? [] : settingsOf(text, variable, new Set()).toSorted();
+    return [{ guard, settings: settings.length > 0 ? settings : undefined }];
+  });
+}
+
+/** The settings of each guard the reader knows, one list per guard. */
+export function skipSettings(text: string): string[][] {
+  return skipGuards(text).flatMap(({ settings }) => (settings ? [settings] : []));
+}
+
+/** Skip guards in tests a workflow runs that the reader can't follow, and why each is fine. */
+export const UNREAD_GUARDS: ReadonlyArray<{
+  readonly file: string;
+  readonly guard: string;
+  readonly why: string;
+}> = [
+  {
+    file: "apps/web/test/auth/erasure-production-wiring.test.ts",
+    guard: ".skipIf(Boolean(mysqlUrl))",
+    why: "the other way round on purpose: the no-database case runs only without the setting",
+  },
+  {
+    file: "scripts/access-delta.test.ts",
+    guard: '.skip("local MySQL only")',
+    why: "the shared fixture branch can't take SET GLOBAL; CI sets no fixture checksum, so it runs",
+  },
+];
+
+/** Guards in these tests that the reader can't follow and UNREAD_GUARDS doesn't list. */
+export function unlistedGuards(files: readonly string[]): Array<{ file: string; guard: string }> {
+  return [...new Set(files)]
+    .filter((file) => TEST.test(file))
+    .flatMap((file) =>
+      skipGuards(read(file))
+        .filter(({ settings }) => settings === undefined)
+        .filter(
+          ({ guard }) =>
+            !UNREAD_GUARDS.some((entry) => entry.file === file && entry.guard === guard),
+        )
+        .map(({ guard }) => ({ file, guard })),
+    );
 }
 
 /**

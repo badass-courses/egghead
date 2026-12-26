@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
@@ -18,9 +18,12 @@ import {
   ROOT,
   runCommands,
   simpleCommands,
+  skipGuards,
   skipSettings,
   uncovered,
   uncoveredPackages,
+  UNREAD_GUARDS,
+  unlistedGuards,
   unrunSuites,
   withPackageDependencies,
   workspaceDependencies,
@@ -168,17 +171,52 @@ for (const { name, file } of workflows) {
   });
 }
 
+for (const { name, file } of workflows) {
+  void test(`every skip guard in a test ${name} runs is read, or listed in UNREAD_GUARDS with why`, () => {
+    assert.deepEqual(
+      unlistedGuards(workflowFiles(file)),
+      [],
+      `the path check can't read these ${name} skip guards: use skipIf(!x) or skip: x ? false : "…" with x from process.env, or add them to UNREAD_GUARDS with the reason`,
+    );
+  });
+}
+
+void test("every UNREAD_GUARDS entry is still in a test a workflow runs", () => {
+  const run = new Set(workflows.flatMap(({ file }) => workflowFiles(file)));
+  for (const entry of UNREAD_GUARDS) {
+    assert.ok(run.has(entry.file), `${entry.file}: no workflow runs it, so it needs no entry`);
+    assert.ok(
+      skipGuards(readFileSync(path.join(ROOT, entry.file), "utf8")).some(
+        ({ guard }) => guard === entry.guard,
+      ),
+      `${entry.file} no longer has ${entry.guard}`,
+    );
+  }
+});
+
 void test("a skip guard's settings come from process.env, through the variables it names", () => {
   const text = [
     'const explicit = process.env["A_URL"];',
     "const url = pick(explicit ?? process.env.B_URL)",
     'const raw = process.env["C_URL"];',
+    'const d = process.env["D_URL"];',
     "const other = 1;",
     'describe.skipIf(!url)("on MySQL", () => {});',
     'test("pg", { skip: raw === undefined ? "C_URL is not set" : false }, () => {});',
+    'test("mysql", { skip: d ? false : "set D_URL" }, () => {});',
     'it.skipIf(!other)("no setting", () => {});',
+    'it.runIf(process.platform === "linux")("linux", () => {});',
+    'test("data", { skip: true });',
+    'context.skip("local only");',
   ].join("\n");
-  assert.deepEqual(skipSettings(text), [["A_URL", "B_URL"], ["C_URL"], []]);
+  assert.deepEqual(skipSettings(text), [["A_URL", "B_URL"], ["C_URL"], ["D_URL"]]);
+  // Forms the reader doesn't know, and a guard that reads no setting, come back unread.
+  assert.deepEqual(
+    skipGuards(text)
+      .filter(({ settings }) => settings === undefined)
+      .map(({ guard }) => guard),
+    [".skipIf(!other)", '.runIf(process.platform === "linux")', '.skip("local only")'],
+  );
 });
 
 void test("a run's settings carry through package.json scripts, and a runner or config may set them", () => {
