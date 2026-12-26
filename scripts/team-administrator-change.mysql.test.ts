@@ -784,6 +784,9 @@ void test("a plan canceled between the two steps still finishes, and frees the o
 });
 
 async function untilBlocked(deadline = Date.now() + 10_000): Promise<void> {
+  // MySQL refreshes this table only when nobody has read it for 100 ms. Without the
+  // pause, the first look can still show the wait of the test before.
+  await delay(200);
   const waiting = await readRows(
     `SELECT 1 FROM information_schema.innodb_trx t JOIN information_schema.processlist p
        ON p.ID = t.trx_mysql_thread_id WHERE t.trx_state = 'LOCK WAIT' AND p.DB = ?`,
@@ -791,8 +794,6 @@ async function untilBlocked(deadline = Date.now() + 10_000): Promise<void> {
   );
   if (waiting.length) return;
   if (Date.now() > deadline) throw new Error("Nobody waited for the lock");
-  // MySQL refreshes this table only when nobody has read it for 100 ms.
-  await delay(200);
   return untilBlocked(deadline);
 }
 
