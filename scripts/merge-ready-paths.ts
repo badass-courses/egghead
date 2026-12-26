@@ -388,6 +388,37 @@ export function directImports(files: string[]): string[] {
     .toSorted();
 }
 
+/**
+ * Workspace packages these files import: by name (`@egghead/<name>`, with or
+ * without a subpath) or by a relative path into `packages/<name>/`. Each is
+ * the package's folder.
+ */
+export function packageImports(files: string[]): string[] {
+  const folders = files.flatMap((file) => {
+    if (!SCRIPT.test(file) || !isFile(file)) return [];
+    const specifiers = [...read(file).matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map(
+      ([, specifier = ""]) => specifier,
+    );
+    return specifiers.flatMap((specifier) => {
+      const named = /^(@[\w-]+\/[\w-]+)/.exec(specifier)?.[1];
+      if (named) {
+        const folder = packageDirectory(named);
+        return folder?.startsWith("packages/") ? [folder] : [];
+      }
+      if (!specifier.startsWith(".")) return [];
+      const target = path.join(path.dirname(file), specifier);
+      const folder = /^packages\/[^/]+/.exec(target)?.[0];
+      return folder ? [folder] : [];
+    });
+  });
+  return [...new Set(folders)].toSorted((a, b) => a.localeCompare(b));
+}
+
+/** Workspace packages whose files these paths don't all cover. */
+export function uncoveredPackages(folders: string[], paths: string[]): string[] {
+  return folders.filter((folder) => uncovered(filesUnder(folder), paths).length > 0);
+}
+
 /** The paths merge-ready.yml lists for one workflow. */
 export function mergeReadyPaths(
   name: string,

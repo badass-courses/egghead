@@ -84,6 +84,8 @@ jobs:
               "scripts/rails-returned-payer-proof.rb" \
               "scripts/erasure-cb-*" \
               "packages/core/**" \
+              "packages/discounts/**" \
+              "packages/ui/**" \
               "apps/web/src/subscriptions/**" \
               "apps/web/src/inngest/**" \
               "apps/web/src/coursebuilder/**" \
@@ -134,6 +136,7 @@ jobs:
             echo "builder-schema=$(changed \
               "apps/builder-egghead/**" \
               "packages/workshop-catalog/**" \
+              "packages/workshops/**" \
               "apps/web/src/db/**" \
               "packages/core/**" \
               "package.json" \

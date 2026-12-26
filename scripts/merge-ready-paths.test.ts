@@ -11,10 +11,12 @@ import {
   launchedTests,
   mergeReadyPaths,
   NOT_RUN,
+  packageImports,
   ROOT,
   runCommands,
   simpleCommands,
   uncovered,
+  uncoveredPackages,
   unrunSuites,
   workflowFiles,
 } from "./merge-ready-paths";
@@ -132,6 +134,40 @@ void test("every database suite is run by db-tests or builder-schema, or says wh
     ["scripts/mysqlish.test.ts", false],
   ] as const)
     assert.equal(isDatabaseSuite(file), suite, file);
+});
+
+for (const { name, file } of workflows) {
+  void test(`merge-ready runs ${name} for a change to any workspace package those files import`, () => {
+    const files = workflowFiles(file);
+    const missing = uncoveredPackages(
+      packageImports([...files, ...directImports(files)]),
+      mergeReadyPaths(name),
+    );
+    assert.deepEqual(
+      missing,
+      [],
+      `merge-ready.yml's ${name} paths don't cover these imported packages: add <folder>/** for each`,
+    );
+  });
+}
+
+void test("a workspace package counts by name, by subpath, and by a relative path into packages/", () => {
+  // By name (@egghead/core) and by a relative path into packages/discounts.
+  assert.deepEqual(packageImports(["scripts/discounted-pro-switchon.mysql.test.ts"]), [
+    "packages/core",
+    "packages/discounts",
+  ]);
+  assert.deepEqual(packageImports(["packages/workshop-catalog/integration/mysql.test.ts"]), [
+    "packages/workshop-catalog",
+    "packages/workshops",
+  ]);
+  // An app is not a package here, and a file with no package imports names none.
+  assert.deepEqual(packageImports(["scripts/mysql-schema-load.ts"]), []);
+  // A package only partly covered still counts as missing.
+  assert.deepEqual(uncoveredPackages(["packages/discounts"], ["packages/discounts/src/**"]), [
+    "packages/discounts",
+  ]);
+  assert.deepEqual(uncoveredPackages(["packages/discounts"], ["packages/discounts/**"]), []);
 });
 
 void test("a runner script's own test run counts; a test file's quoted paths don't", () => {
