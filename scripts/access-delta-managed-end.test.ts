@@ -8,6 +8,7 @@ import {
   MANAGED_GRACE_DAYS,
   managedAccessEnd,
   MANAGED_TEAM_NOT_PAID,
+  membershipGrants,
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
@@ -16,7 +17,10 @@ import {
   parsePlan,
   serializePlan,
 } from "../apps/web/src/access/rails-access-delta-plan";
+import { openManagedRows } from "./access-delta-managed-rows";
 import {
+  analysisForUsers,
+  analyze,
   defaultGateInputs,
   managedOtherRemovals,
   MANAGED_TEAM_DATED,
@@ -113,6 +117,8 @@ const listOf = (...args: Parameters<typeof receipt>) => receipt(...args).backing
 /** What the approval list says about each grant. */
 const listed = (result: Run) =>
   listOf(result).grants.map((grant) => [grant.railsUserId, grant.reason, grant.end]);
+const heldIn = (result: Run) => receipt(result).heldManagedSubscriptions;
+const accounts = (built: ReturnType<typeof receipt>) => built.backingGrants.openManagedRows;
 const APPROVE = /--accept-managed-ends/;
 const asks = (result: Run, inputs = {}, applied: Run["plan"]["ops"] = []) =>
   APPROVE.test(receipt(result, inputs, applied).gate.failures.join());
@@ -434,7 +440,7 @@ void describe("managed team grants end after the paid-to day", () => {
       /--accept-stale-managed/.test(receipt(result, inputs).gate.failures.join());
     assert.equal(stale(), true);
     assert.equal(stale({ acceptStaleManaged: held.sha256 }), false);
-    // Their own plan goes: that row ends as usual, and the managed one still gives access.
+    // Their own plan goes from Rails: the managed row still gives access.
     const later = run([team(null, "no_period_end")], result.after);
     assert.equal(hasPro(later.after, NOW + 400 * DAY), true);
     // A second team that cancelled ends as usual, because they aren't held.
@@ -480,7 +486,17 @@ void describe("managed team grants end after the paid-to day", () => {
   void test("the plan file keeps the approval, and an older plan file still reads", () => {
     const { plan } = run([team(day(-10), "cancelled")], openRow());
     const gateInputs = defaultGateInputs({ acceptManagedEnds: "a" });
-    const removals = [{ key: "k", kind: "membership_revoke", railsUserIds: [PERSON] }];
+    const to = { userId: "u", organizationId: null };
+    const removals = [
+      { key: "k", kind: "membership_revoke", railsUserIds: [PERSON], to: null },
+      { key: "l", kind: "membership_update", railsUserIds: [PERSON], to: { ...to, seat: false } },
+      {
+        key: "m",
+        kind: "entitlement_update",
+        railsUserIds: [],
+        to: { ...to, entitlementType: "t", expiresAt: null },
+      },
+    ];
     const text = serializePlan({
       managedOtherRemovals: removals,
       exportSha256: "e",
@@ -531,8 +547,231 @@ void describe("managed team grants end after the paid-to day", () => {
     // One the review didn't have asks again.
     const fewer = approved.otherRemovals.ops.slice(1);
     assert.equal(listOf(whole, inputs, [], fewer).sha256, approved.sha256);
-    const odd = { key: "6:entitlement_revoke:x", kind: "entitlement_revoke", railsUserIds: ["9"] };
+    const odd = {
+      key: "6:entitlement_revoke:x",
+      kind: "entitlement_revoke",
+      railsUserIds: ["9"],
+      to: null,
+    };
     assert.notEqual(listOf(whole, inputs, [], [odd]).sha256, approved.sha256);
+  });
+
+  void test("the approval of other removals names the people and what the row becomes", () => {
+    const before = openRow([team(day(20)), ownPlan()]);
+    const shorter = (days: number) => run([team(day(-10), "cancelled"), ownPlan(at(days))], before);
+    const result = shorter(30);
+    const approved = listOf(result);
+    const { ops } = approved.otherRemovals;
+    assert.ok(ops.length > 0);
+    assert.ok(ops.every((op) => op.kind === "entitlement_update" && op.to?.expiresAt === at(30)));
+    assert.ok(ops.every((op) => op.to?.entitlementType === "egghead_all_access_subscription"));
+    // The same rows, shortened further.
+    const further = listOf(shorter(20));
+    assert.deepEqual(
+      further.otherRemovals.ops.map((op) => op.key),
+      ops.map((op) => op.key),
+    );
+    assert.notEqual(further.sha256, approved.sha256);
+
+    // On a resume a removal can reach fewer people than were reviewed, never more or other ends.
+    const [first, ...rest] = ops;
+    assert.ok(first?.to);
+    const resumed = (reviewed: typeof first) => listOf(result, {}, [], [reviewed, ...rest]);
+    const wider = resumed({ ...first, railsUserIds: [...first.railsUserIds, "9"] });
+    assert.ok(wider.otherRemovals.ops.some((op) => op.railsUserIds.includes("9")));
+    assert.notEqual(wider.sha256, approved.sha256, "the people are in the hash");
+    assert.equal(resumed({ ...first, railsUserIds: [] }).sha256, approved.sha256);
+    const otherEnd = resumed({ ...first, to: { ...first.to, expiresAt: at(40) } });
+    assert.equal(otherEnd.sha256, approved.sha256);
+
+    // A seat that goes shows as one.
+    const seat = before.memberships.find((row) => membershipGrants(row));
+    assert.ok(seat?.organizationId);
+    const membership = {
+      ...seat,
+      fields: { ...seat.fields, hasAccountMemberRole: false },
+      organizationId: seat.organizationId,
+      invitedById: seat.userId,
+      createdAt: at(0),
+    };
+    const op = { kind: "membership_update", key: "k", membership, reasons: ["fields"] } as const;
+    assert.deepEqual(managedOtherRemovals({ ...result.plan, ops: [op] }, before), [
+      {
+        key: "k",
+        kind: "membership_update",
+        railsUserIds: [PERSON],
+        to: { userId: seat.userId, organizationId: seat.organizationId, seat: false },
+      },
+    ]);
+  });
+
+  void test("a kept grant shows what it is worth, and a change needs a new approval", () => {
+    const undated = [team(null, "no_period_end"), ownPlan()];
+    const worth = (result: Run) =>
+      heldIn(result).subscriptions.map((held) => [
+        held.reason,
+        held.liveRow,
+        held.expiresAt,
+        held.proElsewhere,
+      ]);
+    const beside = run(undated, openRow([team(day(20)), ownPlan()]));
+    assert.deepEqual(worth(beside), [["no_period_end", true, null, true]]);
+    assert.equal(heldIn(beside).subscriptions[0]?.entitlementId, managedRow());
+    const same = run(undated, beside.after, { atMs: NOW + DAY });
+    assert.equal(heldIn(same).sha256, heldIn(beside).sha256, "nothing changed");
+
+    // Their own plan runs out: the managed row is all that is left, and nobody approved that.
+    const alone = run(undated, beside.after, { atMs: NOW + 70 * DAY });
+    assert.deepEqual(worth(alone), [["no_period_end", true, null, false]]);
+    // The team cancels, still without a date.
+    const cancelled = run([team(null, "cancelled"), ownPlan()], beside.after);
+    // Rails loses the date of a team whose row has an end already.
+    const dated = run(undated, run([team(day(20)), ownPlan()], openRow()).after);
+    assert.deepEqual(worth(dated), [["no_period_end", true, graceEnd(20), true]]);
+    // No live row at all: nothing is kept, and the person is held.
+    const none = run([team(null, "no_period_end")], EMPTY);
+    assert.deepEqual(worth(none), [["no_period_end", false, null, false]]);
+    // A closed row is no live row, whatever end it had.
+    const closed = {
+      ...dated.after,
+      entitlements: dated.after.entitlements.map((row) =>
+        Object.assign({}, row, { deletedAt: at(-1) }),
+      ),
+    };
+    const undatedOnly = [team(null, "no_period_end")];
+    assert.deepEqual(worth(run(undatedOnly, closed)), [["no_period_end", false, null, false]]);
+    // A plan of their own that arrives with this import counts already.
+    const arrives = run(undated, openRow());
+    assert.deepEqual(worth(arrives), [["no_period_end", true, null, true]]);
+    // Two kept grants don't count as Pro elsewhere for each other.
+    const two = [team(null, "no_period_end"), team(null, "no_period_end", PERSON, "7703")];
+    const both = run(two, openRow([team(day(20)), team(day(20), null, PERSON, "7703")]));
+    assert.deepEqual(
+      worth(both).map((entry) => entry[3]),
+      [false, false],
+    );
+    const hashes = [beside, alone, cancelled, dated, none, both].map(
+      (result) => heldIn(result).sha256,
+    );
+    assert.equal(new Set(hashes).size, hashes.length);
+    for (const result of [alone, cancelled, dated]) {
+      const { failures } = receipt(result, { acceptStaleManaged: heldIn(beside).sha256 }).gate;
+      assert.match(failures.join(), /--accept-stale-managed/);
+    }
+  });
+
+  void test("a paid-to date too late to store is refused instead of meaning no end", () => {
+    const people = [PERSON, "302"];
+    // The last day whose end still fits, and the one after it.
+    const fits = run([team("2037-12-18")], openRow());
+    assert.equal(endOf(fits.after), "2038-01-18T00:00:00.000Z");
+    assert.equal(receipt(fits).backingGrants.endlessManagedGrants.count, 0);
+    for (const before of [openRow([team(day(20))], people), EMPTY]) {
+      const result = run([team("2037-12-19")], before, { people });
+      const built = receipt(result, { allowLargeRevoke: true });
+      assert.deepEqual(
+        built.backingGrants.endlessManagedGrants.grants.map((grant) => [
+          grant.entitlementId,
+          grant.currentPeriodEnd,
+        ]),
+        [[managedRow(), "2037-12-19T00:00:00.000Z"]],
+      );
+      assert.match(
+        built.gate.failures.join(),
+        /1 managed grants would never end.*correct the date/,
+      );
+      // Somebody else's wrong date doesn't stop a run for chosen people.
+      const chosen = (id: string) =>
+        receipt({ ...result, analysis: analysisForUsers(result.analysis, [id]) }).gate.failures;
+      assert.match(chosen(PERSON).join(), /would never end/);
+      assert.doesNotMatch(chosen("302").join(), /would never end/);
+    }
+    // A cancelled team with such a date keeps its row and is listed, like one without a date.
+    const cancelled = receipt(run([team("2039-01-01", "cancelled")], openRow()));
+    assert.equal(cancelled.backingGrants.endlessManagedGrants.count, 0);
+    assert.equal(cancelled.heldManagedSubscriptions.count, 1);
+    // Deleted in Rails: nothing is given, so nothing is refused.
+    const gone = run([team("2037-12-19")], openRow(), { people: [], pro: [PERSON] });
+    assert.equal(receipt(gone).backingGrants.endlessManagedGrants.count, 0);
+  });
+
+  void test("every managed row without an end is accounted for by its id", () => {
+    const OTHER = "7703";
+    const people = [PERSON, "302", "303", "304", "305", "306", "307"];
+    const before = openRow(
+      people.map((person) => team(day(20), null, person)),
+      people,
+    );
+    const lines = [
+      team(day(20)),
+      team(day(-10), "cancelled", "302"),
+      team(null, "no_period_end", "303"),
+      team("2037-12-19", null, "304"),
+      team(day(20), null, "305"),
+      team(day(20), null, "307", OTHER),
+    ];
+    const result = run(lines, before, {
+      people: people.filter((person) => person !== "305"),
+      pro: people.filter((person) => person !== "306"),
+    });
+    const built = receipt(result);
+    assert.equal(accounts(built).count, people.length);
+    assert.deepEqual(
+      new Map(accounts(built).rows.map((row) => [row.entitlementId, row.outcome])),
+      new Map([
+        [managedRow(), "gets_an_end"],
+        [managedRow(TEAM, "302"), "gets_an_end"],
+        [managedRow(TEAM, "303"), "kept"],
+        [managedRow(TEAM, "304"), "date_too_late"],
+        [managedRow(TEAM, "305"), "removed_deleted_in_rails"],
+        [managedRow(TEAM, "306"), "removed_not_pro_in_rails"],
+        [managedRow(TEAM, "307"), "removed_not_on_an_active_team"],
+      ]),
+    );
+    assert.doesNotMatch(built.gate.failures.join(), /not accounted for/);
+    // Rows with an end and closed rows aren't part of it.
+    const settled = run([team(day(20))], run([team(day(20))], openRow()).after);
+    assert.equal(accounts(receipt(settled)).count, 0);
+    const closed = openRow();
+    const gone = {
+      ...closed,
+      entitlements: closed.entitlements.map((row) => Object.assign({}, row, { deletedAt: at(-1) })),
+    };
+    assert.equal(accounts(receipt(run([team(day(20))], gone))).count, 0);
+
+    // A row under another id would miss the lists, whether it would be closed or kept.
+    const open = openRow();
+    const moved = {
+      ...open,
+      entitlements: open.entitlements.map((row) => Object.assign({}, row, { id: "odd-row" })),
+    };
+    for (const line of [team(day(20)), team(null, "no_period_end")]) {
+      const odd = receipt(run([line], moved));
+      assert.deepEqual(accounts(odd).rows, [
+        { entitlementId: "odd-row", sourceId: `${TEAM}:${PERSON}`, outcome: "unexplained" },
+      ]);
+      assert.match(
+        odd.gate.failures.join(),
+        /1 managed grants without an end are not accounted for/,
+      );
+    }
+
+    // Somebody the plan can't match keeps the row. One nothing decided about is unexplained.
+    const { source, plan } = run([team(day(20))], openRow());
+    const undecided = { ...plan, ops: [], managedEnds: [], heldEntitlementIds: new Set<string>() };
+    const outcome = (identities: typeof plan.identities) =>
+      openManagedRows(source, { ...undecided, identities }, openRow())[0]?.outcome;
+    assert.equal(outcome(plan.identities), "unexplained");
+    const unmatched = { kind: "unresolved", reason: "empty_email" } as const;
+    assert.equal(outcome(new Map([[PERSON, unmatched]])), "kept");
+    const closing = {
+      ...undecided,
+      ops: [{ kind: "entitlement_revoke" as const, key: "k", entitlementId: managedRow() }],
+    };
+    const [row] = openManagedRows(source, closing, openRow());
+    assert.equal(row?.outcome, "unexplained", "closed although the team still has them");
+    const identity = analyze(source, openRow(), NOW, { pass: "identity" });
+    assert.deepEqual(identity.openManagedRows, []);
   });
 
   void test("a resume keeps the approval: the rows that got their end before the stop are on the list", () => {
