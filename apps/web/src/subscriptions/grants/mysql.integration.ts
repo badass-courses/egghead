@@ -8,7 +8,7 @@ import { createMysqlGrantStore, grantDatabaseOptions, type GrantConnection } fro
 import type { GrantReceipt } from "./store";
 import { dispatchGrantEvent, handleGrantRequest } from "./handler";
 import { catchUpGrantEvents } from "./catch-up";
-import { createTeamPeriodReader } from "./team-period";
+import { createTeamPeriodReader, type TeamPeriodEvidence } from "./team-period";
 import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../../access/evaluate";
 import { mapInOrder } from "./in-order";
 import { reconcileParkedGrant, StripeEventExpired } from "./reconcile-parked";
@@ -717,6 +717,266 @@ void test(
       await importer.rollback();
       await importer.end();
     }
+  },
+);
+/** A paid renewal of a two-seat team, whose previous period Stripe may not prove. */
+function teamRenewal(id: string, provesPeriod: boolean, grants: ReturnType<typeof store>) {
+  const event = {
+    id,
+    created: now,
+    type: "invoice.paid",
+    data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+  };
+  const deps = {
+    erasureSupportKey: "synthetic_key",
+    store: grants,
+    stripe: {
+      ...stripe,
+      retrieve: async (resource: Parameters<ShadowStripeReader["retrieve"]>[0], ref: string) => {
+        const raw = await stripe.retrieve(resource, ref);
+        if (resource !== "subscriptions") return raw;
+        return {
+          ...z.object({}).passthrough().parse(raw),
+          items: {
+            data: [{ quantity: 2, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+          },
+        };
+      },
+    },
+    catalogue,
+    log: () => {},
+    readTeamPeriod: async (): Promise<TeamPeriodEvidence> =>
+      provesPeriod
+        ? { kind: "proved", previousPeriodStart: now - 1000 }
+        : { kind: "refused", reason: "team_period_lineage_missing" },
+  };
+  return { event, deps };
+}
+type Seat = { userId: string; member: boolean; owner: boolean };
+const seatFields = (seat: Seat) =>
+  JSON.stringify({
+    legacyRailsUserId: "19",
+    legacyRailsAccountId: "23",
+    hasAccountMemberRole: seat.member,
+    hasAccountOwnerRole: seat.owner,
+  });
+const seated: Seat = { userId: "user_new", member: true, owner: true };
+const staleSeats: {
+  name: string;
+  proved: boolean;
+  before: Seat;
+  after: Seat;
+  evidence: string;
+}[] = [
+  {
+    name: "a member gets a seat, proved period",
+    proved: true,
+    before: { ...seated, member: false, owner: false },
+    after: { ...seated, owner: false },
+    evidence: "not-owner",
+  },
+  {
+    name: "somebody becomes the owner, proved period",
+    proved: true,
+    before: { ...seated, member: false, owner: false },
+    after: seated,
+    evidence: "not-owner",
+  },
+  {
+    name: "the owner is linked to another user, proved period",
+    proved: true,
+    before: { ...seated, userId: "user_before" },
+    after: seated,
+    evidence: "unknown",
+  },
+  {
+    name: "the owner gets a seat, unproved period",
+    proved: false,
+    before: { ...seated, member: false },
+    after: seated,
+    evidence: "owner",
+  },
+  {
+    name: "somebody becomes the owner, unproved period",
+    proved: false,
+    before: { ...seated, member: false, owner: false },
+    after: seated,
+    evidence: "owner",
+  },
+  {
+    name: "the owner is linked to another user, unproved period",
+    proved: false,
+    before: { ...seated, userId: "user_before" },
+    after: seated,
+    evidence: "owner",
+  },
+];
+for (const seat of staleSeats)
+  void test(
+    `a renewal that waited isn't misled by the membership from before: ${seat.name}`,
+    { timeout: 10000 },
+    async () => {
+      await seedNonOwner("grant_synthetic");
+      await db().execute(
+        "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
+        ["member_new", seat.before.userId, "org_synthetic", seatFields(seat.before)],
+      );
+      const importer = await mysql.createConnection(options),
+        attempting = deferred();
+      await importer.beginTransaction();
+      await importer.execute("SELECT id FROM egghead_Entitlement WHERE sourceId = ? FOR UPDATE", [
+        "7",
+      ]);
+      const { event, deps } = teamRenewal(
+        "evt_stale_seat",
+        seat.proved,
+        store(() => attempting.resolve()),
+      );
+      const running = dispatchGrantEvent(event, deps, now * 1000);
+      try {
+        // The writer has read the map by now, so its snapshot has the old membership.
+        await Promise.race([
+          attempting.promise,
+          running.then(() => {
+            throw new Error("Delivery completed before the grant lock");
+          }),
+        ]);
+        await importer.execute(
+          "UPDATE egghead_OrganizationMembership SET userId = ?, fields = ? WHERE id = ?",
+          [seat.after.userId, seatFields(seat.after), "member_new"],
+        );
+        await importer.execute(
+          "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,organizationId,organizationMembershipId,expiresAt,metadata) VALUES (?,?,?,?,?,?,?,FROM_UNIXTIME(?),?)",
+          [
+            "grant_synthetic_new",
+            "rails_account_subscription",
+            "7",
+            "egghead_all_access_subscription",
+            seat.after.userId,
+            "org_synthetic",
+            "member_new",
+            now,
+            JSON.stringify({ railsUserId: "19", railsAccountId: "23" }),
+          ],
+        );
+        await importer.commit();
+        const result = await running;
+        assert.ok(result.status === "complete");
+        assert.deepEqual(
+          result.receipt.outcomes.map((row) => [row.grantId, row.payerEvidence, row.reason]),
+          [
+            [
+              "grant_synthetic",
+              "not-owner",
+              seat.proved ? "paid_extension" : "team_period_lineage_missing",
+            ],
+            ["grant_synthetic_new", seat.evidence, "paid_extension"],
+          ],
+        );
+        assert.equal(
+          await scalar(
+            "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+            ["grant_synthetic_new"],
+          ),
+          end,
+        );
+      } finally {
+        await importer.rollback();
+        await importer.end();
+      }
+    },
+  );
+void test(
+  "a deadlock with a team change rolls the event back; the next delivery extends the new owner",
+  { timeout: 10000 },
+  async () => {
+    await seedNonOwner("grant_synthetic");
+    const asking = deferred(),
+      codes: string[] = [];
+    const connect = connection();
+    const deadlocking = createMysqlGrantStore(
+      testDatabaseUrl ?? "",
+      decodeURIComponent(url.username),
+      database ?? "",
+      async () => {
+        const sql = await connect();
+        return {
+          ...sql,
+          execute: async (statement, values) => {
+            const pending = sql.execute(statement, values);
+            if (statement.includes("FOR SHARE")) asking.resolve();
+            try {
+              return await pending;
+            } catch (error) {
+              codes.push(z.object({ code: z.string() }).parse(error).code);
+              throw error;
+            }
+          },
+        };
+      },
+    );
+    const { event, deps } = teamRenewal("evt_deadlock", false, deadlocking);
+    const body = JSON.stringify(event),
+      secret = "synthetic",
+      signature = createHmac("sha256", secret).update(`${now}.${body}`).digest("hex");
+    const deliver = () =>
+      handleGrantRequest(
+        new Request("https://synthetic.invalid", {
+          method: "POST",
+          body,
+          headers: { "stripe-signature": `t=${now},v1=${signature}` },
+        }),
+        secret,
+        () => deps,
+        now * 1000,
+        true,
+      );
+    const change = await mysql.createConnection(options);
+    try {
+      // Memberships first, then grants, as a team change does. MySQL stops the side
+      // that wrote less, so this one writes more than the event.
+      await change.beginTransaction();
+      await change.execute(
+        "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountOwnerRole', TRUE) WHERE id = ?",
+        ["member_grant_synthetic"],
+      );
+      await mapInOrder(
+        Array.from({ length: 40 }, (_, index) => `member_other_${index}`),
+        (id) =>
+          change.execute(
+            "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
+            [id, `user_${id}`, "org_other", "{}"],
+          ),
+      );
+      const delivery = deliver();
+      await Promise.race([
+        asking.promise,
+        delivery.then(() => {
+          throw new Error("Delivery completed without asking for the membership");
+        }),
+      ]);
+      await change.execute("SELECT id FROM egghead_Entitlement WHERE sourceId = ? FOR UPDATE", [
+        "7",
+      ]);
+      const response = await delivery;
+      assert.equal(response.status, 503);
+      assert.deepEqual(codes, ["ER_LOCK_DEADLOCK"]);
+      await change.commit();
+    } finally {
+      await change.rollback();
+      await change.end();
+    }
+    const grantEnd = () =>
+      scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?", [
+        "grant_synthetic",
+      ]);
+    assert.equal(await grantEnd(), now);
+    await mapInOrder(
+      ["GrantEventClaim", "GrantEventReceipt", "GrantEventParked", "GrantEventResolution"],
+      async (table) => assert.equal(await scalar(`SELECT COUNT(*) AS n FROM ${table}`), 0),
+    );
+    assert.equal((await deliver()).status, 200);
+    assert.equal(await grantEnd(), end);
   },
 );
 void test("failure after real transactional work rolls back claim and changed dates", async () => {

@@ -9,10 +9,12 @@ import {
   grantWriterEnabled,
   terminalGrantEvent,
   type GrantBoundary,
+  type GrantDecision,
   type GrantRoster,
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
+import type { PayerEvidence } from "./payer-evidence";
 import { GrantIdentityDrift } from "./store";
 import { identityDriftFault, configurationParkedFault } from "./parked-fault";
 import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
@@ -78,6 +80,10 @@ function extensionCandidates(rows: GrantBoundary[]) {
     (row) => !row.deleted && !row.erasureSentinel && counts.get(row.beneficiary) === 1,
   );
 }
+const periodRefused = (decision: GrantDecision) =>
+  decision.reason === "team_period_lineage_missing" ||
+  decision.reason === "team_period_lineage_ambiguous" ||
+  decision.reason === "team_period_lineage_limit";
 function sourceRoster(
   rows: GrantBoundary[],
   sub: ShadowSubscription,
@@ -298,6 +304,14 @@ export async function dispatchGrantEvent(
         if (needsPeriod && (!prepared.needed || prepared.start !== fresh.currentPeriodStart(id)))
           throw new Error("Grant roster or billing period changed after preflight; retry");
         const duplicates = beneficiaryCounts(rows);
+        // Without a proved previous period only the owner is extended, and an import can
+        // make somebody the owner while this event waits for the grant locks. The
+        // membership in this transaction's snapshot is then out of date, so nobody is
+        // left behind on its word alone.
+        const leftBehind = candidates.filter((row) => periodRefused(decide(row, evidence)));
+        const latestPayers = leftBehind.length
+          ? await transaction.latestPayers(leftBehind)
+          : new Map<string, PayerEvidence>();
         await mapInOrder(rows, async (row) => {
           if (
             !row.deleted &&
@@ -315,7 +329,8 @@ export async function dispatchGrantEvent(
             return;
           }
           const before = row.expiresAt;
-          const decision = decide(row, evidence);
+          const payerEvidence = latestPayers.get(row.id) ?? row.payerEvidence ?? "unknown";
+          const decision = decide({ ...row, payerEvidence }, evidence);
           if (decision.action === "update") await transaction.update(row, decision.expiresAt);
           outcomes.push({
             subscriptionId: id,
@@ -327,7 +342,7 @@ export async function dispatchGrantEvent(
                 ? extensionReasons[evidence.kind]
                 : decision.reason,
             before,
-            payerEvidence: row.payerEvidence ?? "unknown",
+            payerEvidence,
             organizationGrant: row.organizationGrant,
             sourceSeats: sub.seats,
             ...(roster.period.kind === "proved"
