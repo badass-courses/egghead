@@ -145,25 +145,98 @@ void test("commands split at && ; and newlines only outside quotes, with env pre
   );
 });
 
-void test("run commands keep their step's working directory, one-line or block", () => {
+void test("run commands keep their step's working directory and their job's and step's env", () => {
   const workflow = [
     "jobs:",
     "  one:",
+    "    runs-on: ubuntu-24.04",
+    "    env:",
+    "      SHARED: job",
+    "      KEPT: job",
     "    steps:",
     "      - run: pnpm install",
     "      - name: In a folder",
     "        working-directory: apps/builder-egghead",
+    "        env:",
+    "          # A comment line.",
+    "          SHARED: step",
+    '          QUOTED: "a b"',
     "        run: |",
     "          first",
     "          second",
     "      - run: last",
     "        working-directory: packages/core",
+    "  two:",
+    "    steps:",
+    "      - run: alone",
   ].join("\n");
   assert.deepEqual(runCommands(workflow), [
-    { command: "pnpm install", cwd: "" },
-    { command: "first\nsecond", cwd: "apps/builder-egghead" },
-    { command: "last", cwd: "packages/core" },
+    { command: "pnpm install", cwd: "", env: { SHARED: "job", KEPT: "job" } },
+    {
+      command: "first\nsecond",
+      cwd: "apps/builder-egghead",
+      env: { SHARED: "step", KEPT: "job", QUOTED: "a b" },
+    },
+    { command: "last", cwd: "packages/core", env: { SHARED: "job", KEPT: "job" } },
+    { command: "alone", cwd: "", env: {} },
   ]);
+});
+
+/** A one-step workflow with TSX_TSCONFIG_PATH set on the job or the step. */
+const withEnv = (where: "job" | "step", command: string) =>
+  [
+    "jobs:",
+    "  one:",
+    ...(where === "job" ? ["    env:", "      TSX_TSCONFIG_PATH: apps/web/tsconfig.json"] : []),
+    "    steps:",
+    "      - name: A step",
+    ...(where === "step"
+      ? ["        env:", "          TSX_TSCONFIG_PATH: apps/web/tsconfig.json"]
+      : []),
+    `        run: ${command}`,
+  ].join("\n");
+
+void test("a step's or job's TSX_TSCONFIG_PATH loads that tsconfig, also for the scripts it calls", () => {
+  for (const where of ["job", "step"] as const) {
+    assert.deepEqual(
+      workflowFiles("given.yml", {
+        workflow: withEnv(where, "node --import tsx --test scripts/merge-ready-paths.test.ts"),
+      }),
+      ["apps/web/tsconfig.json", "scripts/merge-ready-paths.test.ts"],
+      where,
+    );
+    assert.deepEqual(
+      workflowFiles("given.yml", {
+        workflow: withEnv(where, "pnpm suite"),
+        scripts: { suite: "node --import tsx --test scripts/merge-ready-paths.test.ts" },
+      }),
+      ["apps/web/tsconfig.json", "scripts/merge-ready-paths.test.ts"],
+      `${where}, through a script`,
+    );
+  }
+});
+
+void test("|| splits too, a subshell's commands are read, and vitest with nothing to run fails", () => {
+  assert.deepEqual(
+    simpleCommands(
+      "command -v psql >/dev/null || (sudo apt-get update -qq && sudo apt-get install x)",
+    ),
+    [
+      { env: {}, words: ["command", "-v", "psql", ">/dev/null"] },
+      { env: {}, words: ["sudo", "apt-get", "update", "-qq"] },
+      { env: {}, words: ["sudo", "apt-get", "install", "x"] },
+    ],
+  );
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: steps("command -v x || (make everything)") }),
+    /can't read: make everything/,
+  );
+  const inScripts =
+    "jobs:\n  one:\n    steps:\n      - run: pnpm exec vitest run\n        working-directory: scripts\n";
+  assert.throws(
+    () => workflowFiles("given.yml", { workflow: inScripts }),
+    /vitest run in scripts: no config and no files/,
+  );
 });
 
 /** A one-step workflow running one command. */

@@ -31,11 +31,28 @@ const SCRIPT = /\.[cm]?[jt]sx?$/;
 const TEST = /\.test\.[cm]?[jt]sx?$/;
 const indent = (text: string) => text.search(/\S/);
 
-/** One step's command, and the folder it runs in. */
-export type RunCommand = { readonly command: string; readonly cwd: string };
+/** One step's command, the folder it runs in, and the environment its job and step set. */
+export type RunCommand = {
+  readonly command: string;
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+};
 
-/** The step's `working-directory`, or the repository root. */
-function stepDirectory(lines: string[], at: number): string {
+/** The `KEY: value` lines of an `env:` block that starts at `at`. */
+function envBlock(lines: string[], at: number): Record<string, string> {
+  const env: Record<string, string> = {};
+  const column = indent(lines[at] ?? "");
+  for (const next of lines.slice(at + 1)) {
+    if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
+    if (indent(next) <= column) break;
+    const pair = /^\s*([A-Za-z_][A-Za-z0-9_]*):\s*(.*?)\s*$/.exec(next);
+    if (pair) env[pair[1] ?? ""] = (pair[2] ?? "").replace(/^(["'])(.*)\1$/, "$2");
+  }
+  return env;
+}
+
+/** The lines of the step a `run:` line belongs to, and of its job before its steps. */
+function stepContext(lines: string[], at: number): { cwd: string; env: Record<string, string> } {
   const isDash = (text: string, column: number) =>
     indent(text) === column && text.trimStart().startsWith("- ");
   const line = lines[at] ?? "";
@@ -43,13 +60,30 @@ function stepDirectory(lines: string[], at: number): string {
   const dash = line.trimStart().startsWith("- ") ? indent(line) : indent(line) - 2;
   let start = at;
   while (start > 0 && !isDash(lines[start] ?? "", dash)) start -= 1;
-  const step = [lines[start] ?? ""];
-  for (const next of lines.slice(start + 1)) {
-    if (next.trim() !== "" && indent(next) <= dash) break;
-    step.push(next);
-  }
-  const folders = step.map((text) => /^\s*(?:- )?working-directory: *(\S+)/.exec(text)?.[1]);
-  return folders.find((folder) => folder !== undefined) ?? "";
+  let end = start + 1;
+  while (end < lines.length && !(lines[end]?.trim() !== "" && indent(lines[end] ?? "") <= dash))
+    end += 1;
+  // The job: the nearest line above the step at the job key's column (`  name:`).
+  let job = start;
+  while (job > 0 && !/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[job] ?? "")) job -= 1;
+  const jobEnv = lines
+    .slice(job + 1, start)
+    .map((text, offset) => ({ text, index: job + 1 + offset }))
+    .find(({ text }) => /^ {4}env:\s*$/.test(text));
+  const stepEnvAt = lines
+    .slice(start, end)
+    .map((text, offset) => ({ text, index: start + offset }))
+    .find(({ text }) => /^\s*(?:- )?env:\s*$/.test(text));
+  const folders = lines
+    .slice(start, end)
+    .map((text) => /^\s*(?:- )?working-directory: *(\S+)/.exec(text)?.[1]);
+  return {
+    cwd: folders.find((folder) => folder !== undefined) ?? "",
+    env: {
+      ...(jobEnv ? envBlock(lines, jobEnv.index) : {}),
+      ...(stepEnvAt ? envBlock(lines, stepEnvAt.index) : {}),
+    },
+  };
 }
 
 /** Every command in a workflow's `run:` keys, one-line or block. */
@@ -60,9 +94,9 @@ export function runCommands(workflow: string): RunCommand[] {
     const match = /^(\s*)(?:- )?run: ?(.*)$/.exec(line);
     if (!match) return;
     const [, keyIndent = "", rest = ""] = match;
-    const cwd = stepDirectory(lines, at);
+    const { cwd, env } = stepContext(lines, at);
     if (rest !== "|" && rest !== ">") {
-      commands.push({ command: rest, cwd });
+      commands.push({ command: rest, cwd, env });
       return;
     }
     const block: string[] = [];
@@ -70,7 +104,7 @@ export function runCommands(workflow: string): RunCommand[] {
       if (next.trim() !== "" && indent(next) <= keyIndent.length) break;
       block.push(next.trim());
     }
-    commands.push({ command: block.join("\n"), cwd });
+    commands.push({ command: block.join("\n"), cwd, env });
   });
   return commands;
 }
@@ -78,7 +112,7 @@ export function runCommands(workflow: string): RunCommand[] {
 /** One simple command: its `VAR=value` prefixes, then its words. */
 export type SimpleCommand = { readonly env: Record<string, string>; readonly words: string[] };
 
-/** Split at `&&`, `;` and newlines outside quotes, then into words, quotes kept whole. */
+/** Split at `&&`, `||`, `;` and newlines outside quotes, then into words, quotes kept whole. */
 export function simpleCommands(command: string): SimpleCommand[] {
   const parts: string[] = [];
   let quote = "";
@@ -91,29 +125,42 @@ export function simpleCommands(command: string): SimpleCommand[] {
     } else if (char === '"' || char === "'") {
       quote = char;
       current += char;
-    } else if (char === "\n" || char === ";" || (char === "&" && command[at + 1] === "&")) {
+    } else if (
+      char === "\n" ||
+      char === ";" ||
+      ((char === "&" || char === "|") && command[at + 1] === char)
+    ) {
       parts.push(current);
       current = "";
-      if (char === "&") at += 1;
+      if (char !== "\n" && char !== ";") at += 1;
     } else current += char;
   }
   if (quote) throw new Error(`unclosed quote in: ${command}`);
   parts.push(current);
-  return parts
-    .map((part) => [...part.trim().matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word))
-    .filter((words) => words.length > 0)
-    .map((words) => {
-      const env: Record<string, string> = {};
-      let start = 0;
-      while (start < words.length) {
-        const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
-        if (!assignment) break;
-        env[assignment[1] ?? ""] = assignment[2] ?? "";
-        start += 1;
-      }
-      return { env, words: words.slice(start) };
-    })
-    .filter(({ words }) => words.length > 0);
+  return (
+    parts
+      // A subshell's ( ) only groups commands: read what is inside.
+      .map((part) =>
+        part
+          .trim()
+          .replace(/^\(\s*/, "")
+          .replace(/\s*\)$/, ""),
+      )
+      .map((part) => [...part.matchAll(/"[^"]*"|'[^']*'|\S+/g)].map(([word]) => word))
+      .filter((words) => words.length > 0)
+      .map((words) => {
+        const env: Record<string, string> = {};
+        let start = 0;
+        while (start < words.length) {
+          const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
+          if (!assignment) break;
+          env[assignment[1] ?? ""] = assignment[2] ?? "";
+          start += 1;
+        }
+        return { env, words: words.slice(start) };
+      })
+      .filter(({ words }) => words.length > 0)
+  );
 }
 
 /** The vitest config a run loads: the named one, or the folder's default. */
@@ -131,7 +178,10 @@ function vitestFiles(args: string[], cwd: string): string[] {
     .filter((arg, at) => !arg.startsWith("-") && args[at - 1] !== "--config")
     .map((arg) => path.join(cwd, arg));
   const config = vitestConfig(args, cwd);
-  if (!config) return named;
+  if (!config) {
+    if (named.length === 0) throw new Error(`vitest run in ${cwd || "."}: no config and no files`);
+    return named;
+  }
   if (named.length > 0) return [config, ...named];
   const include = /include:\s*\[([^\]]*)\]/.exec(read(config))?.[1];
   if (include === undefined)
@@ -180,11 +230,14 @@ const HARMLESS: ReadonlyArray<{ readonly why: string; readonly is: (words: strin
 
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
-  { env, words }: SimpleCommand,
+  command: SimpleCommand,
   cwd: string,
+  inherited: Record<string, string>,
   scripts: Record<string, string>,
   seen: Set<string>,
 ): string[] {
+  const { words } = command;
+  const env = { ...inherited, ...command.env };
   const loaded = env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [];
   if (HARMLESS.some(({ is }) => is(words))) return loaded;
   const [tool = "", ...args] = words;
@@ -204,7 +257,8 @@ function commandFiles(
     // Root package.json scripts run at the root.
     return [
       ...loaded,
-      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", scripts, seen)),
+      // The caller's env was counted at this pnpm call already.
+      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", {}, scripts, seen)),
     ];
   }
   if (tool === "node") {
@@ -251,8 +305,8 @@ export function workflowFiles(
 ): string[] {
   const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
   const seen = new Set<string>();
-  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd }) =>
-    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, scripts, seen)),
+  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd, env }) =>
+    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
   );
   return [...new Set(named.flatMap((entry) => expand(path.normalize(entry))))].toSorted();
 }
