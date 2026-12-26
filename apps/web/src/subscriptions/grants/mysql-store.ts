@@ -548,15 +548,26 @@ export function createMysqlGrantStore(
                       ),
                   ),
                 ];
-                const members = ids.length
-                  ? membershipRows.parse(
-                      await db.execute(
-                        `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id IN (${ids.map(() => "?").join(",")})`,
-                        ids,
-                      ),
-                    )[0]
-                  : [];
-                const byMembership = new Map(members.map((member) => [member.id, member]));
+                const readMembers = async (wanted: string[], lock: "" | " FOR SHARE") =>
+                  wanted.length
+                    ? membershipRows.parse(
+                        await db.execute(
+                          `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id IN (${wanted.map(() => "?").join(",")})${lock}`,
+                          wanted,
+                        ),
+                      )[0]
+                    : [];
+                const byMembership = new Map(
+                  (await readMembers(ids, "")).map((member) => [member.id, member]),
+                );
+                // The grants above are the latest rows, but this plain read sees the
+                // snapshot from before the wait for their locks. A membership that came
+                // with a new grant is missing from it, so its owner would count as
+                // "unknown". Only a locking read sees it. Not for every row: a team
+                // change locks memberships before grants, and could deadlock with this.
+                const unseen = ids.filter((id) => !byMembership.has(id));
+                for (const member of await readMembers(unseen, " FOR SHARE"))
+                  byMembership.set(member.id, member);
                 const grants = await mapInOrder(
                   selectedRows,
                   async (row): Promise<GrantBoundary> => ({
