@@ -42,6 +42,7 @@ import {
   walk,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
+import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
 import { signupCheckoutIdentifier } from "../apps/web/src/signup/native-signup-identifiers";
 import { applyFixtureReadIndexes } from "./fixtures/erasure-cb/read-indexes";
 import { fixture as clocklessFixture } from "./erasure-cb-preaxiom.fixtures";
@@ -2137,17 +2138,18 @@ void test("paid charges after erasure on a canceled subscription are held, never
       1,
     );
   }));
-async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>) {
+async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>, erasureAt?: string) {
   const discovery = await discover(f.db, await inventory(f.db), key);
   const hmacs = [...new Set([...discovery.matches.values()].map((match) => match.hmac))].toSorted();
   const template = f.evidence.facts[0];
   assert.ok(template);
+  const evidence = { ...template.evidence, ...(erasureAt === undefined ? {} : { erasureAt }) };
   const bytes = sealPlan(
     {
       ...f.evidence,
       capturedAt: new Date().toISOString(),
       candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
-      facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
+      facts: hmacs.map((hmac) => ({ hmac, evidence })),
     },
     key,
     "rails-evidence",
@@ -2346,6 +2348,85 @@ void test("OAuth holds use Axiom erasure plus Account creation; the production c
     receipt = await receiptData(unknown);
     assert.equal(receipt.groups["held: unresolved coverage"], 1);
     assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+  }));
+void test("CLI deletes a person whose GitHub link holds nothing from a sign-in, and holds one with a token", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
+    // As the user import and the links tool write it.
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
+    );
+    const holds = async (name: string) => {
+      const out = path.join(f.dir, name);
+      assert.equal(
+        await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+        3,
+      );
+      const held = await receiptData(out);
+      assert.equal(held.expectedDeleteCount, 0);
+      assert.equal(held.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+    };
+    // Deleted before the rule's date: the link alone still holds.
+    await refreshEvidence(f, "2026-06-08T23:59:59.000Z");
+    await holds("deleted-before.json");
+    await refreshEvidence(f, "2026-06-09T00:00:00.000Z");
+    await f.db.execute("UPDATE egghead_Account SET access_token='synthetic'");
+    await holds("signed-in.json");
+
+    await f.db.execute("UPDATE egghead_Account SET access_token=NULL");
+    await f.dry();
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], undefined);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
+void test("CLI holds a person who signed in through such a link after the deletion, not before it", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','4242')",
+    );
+    const erasureAt = "2026-06-10T00:05:00.000Z";
+    await refreshEvidence(f, erasureAt);
+    // The site's own statement writes the time, and the command reads it back.
+    const signIn = async (minutes: number) =>
+      f.db.execute(AUTH_QUERY_FINGERPRINTS.noteGithubSignIn, [
+        new Date(Date.parse(erasureAt) + minutes * 60_000).toISOString(),
+        "target",
+      ]);
+    await signIn(1);
+    const later = path.join(f.dir, "signed-in-later.json");
+    assert.equal(
+      await runCli([...f.args, "--out", later], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const held = await receiptData(later);
+    assert.equal(held.expectedDeleteCount, 0);
+    assert.equal(held.groups["returned"], 1);
+
+    await signIn(-1);
+    await f.dry();
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.groups["returned"], 0);
+
+    // Back between the dry run and the apply: the apply reads it again.
+    const apply = await f.applyArgs();
+    await signIn(1);
+    await assert.rejects(runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), {
+      code: "NOTHING_DELETABLE",
+    });
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
   }));
 void test("shared tombstone holds both CB users and keeps candidate-specific Stripe evidence", async () =>
   fixture(async (f) => {

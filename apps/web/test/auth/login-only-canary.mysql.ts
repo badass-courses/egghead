@@ -668,6 +668,34 @@ it("a GitHub link decides when the verified address belongs to another member", 
   });
   expect(await count("Account")).toBe(1);
 });
+it("a GitHub sign-in leaves its time on the member, and signing out doesn't take it away", async () => {
+  await admin.execute("UPDATE egghead_User SET fields=? WHERE id='physical-member'", [
+    '{"legacyRailsUserId":"42","nested":{"kept":[1]}}',
+  ]);
+  await seedGithubLink("physical-member");
+  expect(await githubSignIn()).toMatchObject({ session: { user: { id: "physical-member" } } });
+  const json: unknown = await (await request("csrf")).json();
+  const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
+  await request("signout", new URLSearchParams({ csrfToken: String(csrf) }));
+  expect(await count("Session")).toBe(0);
+  const [accounts] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT userId, access_token FROM egghead_Account",
+  );
+  expect(accounts).toEqual([{ userId: "physical-member", access_token: null }]);
+  const [users] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT fields, legacyRailsUserId FROM egghead_User",
+  );
+  expect(users).toEqual([
+    {
+      fields: {
+        legacyRailsUserId: "42",
+        nested: { kept: [1] },
+        githubSignedInAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+      },
+      legacyRailsUserId: "42",
+    },
+  ]);
+});
 async function disconnectGithub(sessionToken: string) {
   const { disconnectMemberGithub } = await import("../../src/server/login-only-github");
   const { withLoginOnlyRequestPhase } =
