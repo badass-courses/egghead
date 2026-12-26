@@ -136,6 +136,8 @@ export interface WriterDates {
   readonly entitlements: Map<string, ExpectedEntitlement>;
   /** Grants Rails would give that are not given. */
   readonly notGiven: readonly ExpectedEntitlement[];
+  /** Grants to give with the end of the plan's open grants, by row id. */
+  readonly planDated: ReadonlySet<string>;
   /** Grants that aren't given, or that end before Rails says they do: Rails' version of each. */
   readonly lessThanRails: readonly ExpectedEntitlement[];
   /** Rows Rails no longer backs that stay, and whether they still give access. */
@@ -165,6 +167,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
   const rowById = new Map(rows.map((row) => [row.id, row]));
   const entitlements = new Map(input.entitlements);
   const notGiven: ExpectedEntitlement[] = [];
+  const planDated = new Set<string>();
   const lessThanRails: ExpectedEntitlement[] = [];
   const noteEarlier = (row: ExpectedEntitlement, end: string | null) => {
     if (end !== null && (row.expiresAt === null || Date.parse(end) < Date.parse(row.expiresAt)))
@@ -222,6 +225,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
       differs(planId, row.id, "not_given", null);
       continue;
     }
+    planDated.add(row.id);
     if (sameMoment(row.expiresAt, end)) continue;
     entitlements.set(row.id, withEnd(row, end, end));
     noteEarlier(row, end);
@@ -264,6 +268,7 @@ export function writerDates(input: WriterDatesInput): WriterDates {
   return {
     entitlements,
     notGiven,
+    planDated,
     lessThanRails,
     kept,
     differences: differences.toSorted(

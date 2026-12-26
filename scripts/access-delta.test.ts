@@ -5484,6 +5484,42 @@ void describe(
         );
         assert.deepEqual(await images(), asWritten, "nothing was written by any of these");
 
+        // A renewal lands while the apply is about to give the new member the plan's
+        // end. The writer locks the plan's grants, and the batch writes none of them.
+        const raced = path.join(dir, "raced");
+        await runCli(behind, raced, ["--exhausted", list]);
+        const writer = await adoptionSession();
+        const moveEnd = (hours: number) =>
+          writer.run(
+            "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
+            [new Date(at(hours)), writerPlanOf(endsSoon)],
+          );
+        try {
+          await moveEnd(9000);
+          const applying = runCli(behind, raced, [
+            "--exhausted",
+            list,
+            ...write,
+            await planShaIn(raced),
+          ]);
+          try {
+            await waitFor(
+              () => lockWaiting("select `expiresAt`, `deletedAt`%for update"),
+              Date.now() + 60_000,
+            );
+          } finally {
+            // Commit even on a failed wait: the apply behind it must not hang.
+            await writer.connection.commit();
+          }
+          const lost = await applying;
+          assert.equal(lost.code, 1, lost.stderr);
+          assert.match(lost.stderr, /The grant writer moved the end of plan/);
+          await moveEnd(8760);
+          assert.deepEqual(await images(), asWritten, "the batch wrote nothing");
+        } finally {
+          writer.connection.release();
+        }
+
         const stderr = await load("behind", behind, ["--exhausted", list]);
         assert.match(
           stderr,

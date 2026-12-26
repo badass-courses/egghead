@@ -675,6 +675,13 @@ const PHASE: Record<DeltaOpKind, number> = {
   entitlement_expire: 6,
 };
 
+/**
+ * The reason on a grant that ends when the plan's open grants end. The apply reads
+ * those again under a lock: a renewal may have moved them, and this row with them
+ * only if it was there.
+ */
+export const PLAN_END = "plan_end";
+
 function opKey(kind: DeltaOpKind, id: string) {
   return `${PHASE[kind]}:${kind}:${id}`;
 }
@@ -2306,6 +2313,11 @@ export interface DeltaPlanOptions {
   readonly writerPlans?: WriterPlanOptions;
 }
 
+/** One user, or the team itself, on one source. */
+function holderOf(row: Pick<CbEntitlement, "sourceType" | "sourceId" | "userId">): string {
+  return JSON.stringify([row.sourceType, row.sourceId, row.userId]);
+}
+
 /** The bridge leaves `organizationId` empty on a new member's grant, and keeps the team here. */
 function teamOf(row: CbEntitlement): string | null {
   const bridged = row.metadata["bridgeOrganizationId"];
@@ -2557,7 +2569,7 @@ export function computeDeltaPlan(
     );
   };
   /**
-   * Everything this import leaves the same user (or the team itself) on that plan ends sooner.
+   * Everything this import leaves the same person (or the team itself) on that plan ends sooner.
    * Never true for an ended row: whatever takes its place is open.
    */
   const replacedSooner = (row: CbEntitlement) => {
@@ -2565,7 +2577,10 @@ export function computeDeltaPlan(
       (next) =>
         next.sourceType === SUBSCRIPTION_SOURCE_TYPE &&
         next.sourceId === row.sourceId &&
-        next.userId === row.userId,
+        // The person's Rails account can be linked to another user here by now.
+        (next.userId === row.userId ||
+          (typeof row.metadata["railsUserId"] === "string" &&
+            next.metadata["railsUserId"] === row.metadata["railsUserId"])),
     );
     return (
       left.length > 0 &&
@@ -2805,6 +2820,8 @@ export function computeDeltaPlan(
 
   const paidManagedById = new Map(scope.paidManaged.map((paid) => [paid.entitlementId, paid]));
   const managedEnds: ManagedEnd[] = [];
+  /** Grants not given because CourseBuilder owns the team: what they would replace stays. */
+  const withheld = new Set<string>();
   for (const entitlement of expected.entitlements.values()) {
     const existing = entitlementsById.get(entitlement.id);
     const change = classifyEntitlement(entitlement, existing);
@@ -2814,6 +2831,7 @@ export function computeDeltaPlan(
       (existing !== undefined && inAdoptedTeam(existing.organizationId, existing))
     ) {
       if (change) handedOverEntitlementOps++;
+      withheld.add(holderOf(entitlement));
       continue;
     }
     if (change) {
@@ -2824,7 +2842,11 @@ export function computeDeltaPlan(
         kind: change.kind,
         key: opKey(change.kind, entitlement.id),
         entitlement,
-        reasons: [...endReasons, ...change.reasons],
+        reasons: [
+          ...endReasons,
+          ...(dates.planDated.has(entitlement.id) ? [PLAN_END] : []),
+          ...change.reasons,
+        ],
       });
     }
   }
@@ -2844,6 +2866,10 @@ export function computeDeltaPlan(
     }
     activeOwnedEntitlements++;
     if (expected.entitlements.has(row.id)) continue;
+    if (withheld.has(holderOf(row))) {
+      handedOverEntitlementOps++;
+      continue;
+    }
     const ended = endedManagedById.get(row.id);
     if (ended !== undefined && row.userId !== null) {
       const entitlement = backingEntitlement(

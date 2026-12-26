@@ -26,6 +26,7 @@ import { adoptedTeam, type HandedOverTeam } from "./handed-over";
 import {
   DELTA_OWNED_SOURCE_TYPES,
   normalizeEmail,
+  PLAN_END,
   SUBSCRIPTION_SOURCE_TYPE,
   projectionIds,
   revokedStamp,
@@ -98,6 +99,11 @@ export class UserWriteConflictError extends Error {
 /** An op reached a team CourseBuilder adopted after the plan (R5); the batch rolls back. */
 export class HandedOverConflictError extends Error {
   override readonly name = "HandedOverConflictError";
+}
+
+/** The grant writer moved a plan's end after the plan was read; the batch rolls back. */
+export class PlanEndMovedError extends Error {
+  override readonly name = "PlanEndMovedError";
 }
 
 function chunks<T>(values: readonly T[], size: number): T[][] {
@@ -802,14 +808,57 @@ async function assertOrganizationNotAdopted(writer: Writer, organizationId: stri
 }
 
 /**
+ * A new grant on a mapped plan takes its end from the plan's open grants. The batch
+ * doesn't write those, so its row checks don't see a renewal that moved them. The
+ * writer only reads the map row; what it locks FOR UPDATE is every grant of the
+ * plan, so this takes the same rows. Ended grants never hold the latest end while
+ * one is open, so all that aren't deleted count.
+ */
+async function assertPlanEnds(writer: Writer, batch: readonly DeltaOp[]) {
+  const ends = new Map<string, Set<number>>();
+  for (const op of batch) {
+    if (!("entitlement" in op) || !op.reasons.includes(PLAN_END)) continue;
+    const { sourceId, expiresAt } = op.entitlement;
+    const wanted = ends.get(sourceId) ?? new Set<number>();
+    ends.set(sourceId, wanted.add(expiresAt === null ? Number.NaN : Date.parse(expiresAt)));
+  }
+  await inOrder(
+    [...ends].toSorted(([a], [b]) => (a < b ? -1 : 1)),
+    async ([sourceId, wanted]) => {
+      const rows = await writer
+        .select({ expiresAt: entitlements.expiresAt, deletedAt: entitlements.deletedAt })
+        .from(entitlements)
+        .where(
+          and(
+            eq(entitlements.sourceType, SUBSCRIPTION_SOURCE_TYPE),
+            eq(entitlements.sourceId, sourceId),
+          ),
+        )
+        .orderBy(asc(entitlements.id))
+        .for("update");
+      const now = Math.max(
+        ...rows.flatMap((row) =>
+          row.deletedAt === null && row.expiresAt !== null ? [row.expiresAt.getTime()] : [],
+        ),
+      );
+      if ([...wanted].some((end) => end !== now))
+        throw new PlanEndMovedError(
+          `The grant writer moved the end of plan ${sourceId} after the plan was read. ` +
+            "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
+        );
+    },
+  );
+}
+
+/**
  * R5: an adoption that committed after the plan was read must stop this batch,
  * before anything in it is written. The batch checks every organization and
  * Rails source it writes into, for the row it proposes and the row it
  * overwrites (r1 B2).
  *
  * Locks follow S5 adoption's order (r2 B3), so the two never wait on each other
- * in a cycle: (1) every Rails source, through the map row; (2) the rows the
- * batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
+ * in a cycle: (1) every Rails source, through the map row; (2) the grants of the
+ * plans whose end it gives, then the rows the batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
  * where adoption writes its marker last. A row that the locked read shows on a
  * source the batch did not lock in (1) moved after the plan and stops the batch.
  */
@@ -819,6 +868,7 @@ async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[
   await inOrder([...checked.sources].toSorted(), (sourceId) =>
     assertSourceNotAdopted(writer, sourceId),
   );
+  await assertPlanEnds(writer, batch);
   const locked = await touchExisting(writer, batch, true);
   await inOrder(
     [...new Set([...checked.organizations, ...locked.organizations])].toSorted(),

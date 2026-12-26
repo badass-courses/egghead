@@ -85,7 +85,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - the exhausted list names a plan that CourseBuilder doesn't know and the export lacks, or has without an account (`writerPlans.unknownExhausted`), so nothing can tell whose it is. Look it up in Stripe, check that its owner doesn't get access another way, then pass `--mapped-plan <railsAccountSubscriptionId>=writer`;
    - an account deleted in Rails still has an open grant on a mapped plan (`openAndDeletedInRails` in `writerPlans.closed`). A deletion cancels the plan, so somebody may still be paying. Check it in Stripe, then pass `--mapped-plan <railsAccountSubscriptionId>=rails` to close the grant;
    - the owner of a mapped plan has no seat on it in Rails, so the import would close their open grant (`openAndOwner` in `writerPlans.closed`). They may be the one paying. If neither Rails nor CourseBuilder names an owner, anybody's open grant on that plan counts. Check, then pass `--mapped-plan <railsAccountSubscriptionId>=rails` to close it. A removed member who isn't the owner needs no ruling;
-   - somebody's seat has a new id, and the grant for it ends sooner than their open one under the old id (`openAndReplacedSooner` in `writerPlans.closed`). Check in Stripe until when they paid, then pass `=writer` to accept the plan's own end or `=rails` to take Rails' end;
+   - somebody's seat has a new id, and the grant for it ends sooner than their open one under the old id (`openAndReplacedSooner` in `writerPlans.closed`). Check in Stripe until when they paid, then pass `=writer` to accept the plan's own end or `=rails` to take Rails' end. For a plan on the exhausted list neither gives a later end: if they paid, capture the list again, export again and dry-run again;
    - non-held users keep all access only through an organization row held for a held member's seat (`heldOrganizationReach`: over-granted after the simulated apply through that row). Rule on them, then pass `--accept-held-org-reach <heldOrganizationReach.sha256>`;
    - a first run has a granted source type without a matching `--accept-first-backing`;
    - a held seat flag (`heldSeatFlags`) has no ruling. A seat flag on an organization with CourseBuilder-native grants (a Stripe team) is held because clearing it also cuts the native grant. Rule on each by membership id with `--held-seat-flag <membershipId>=clear` (revoke the seat; the member loses the native grant too) or `=keep` (leave it; that member's over-grant is accepted). A held seat keeps its flag and the role it implies; every other change Rails made to the membership still applies. A ruling for a membership that is not held fails the gate;
@@ -156,11 +156,21 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
 1. Close the old checkout, so no new plan starts in Rails.
 2. Run the last full import (steps 2 to 8), with a fresh exhausted list and export.
 3. Fill the `GrantSubscriptionMap`, so the grant writer keeps every plan from then on.
-4. Count. No running plan may be without a map row, and no mapped plan without a grant the writer can find. Look into anything above zero before going on.
+4. Look for payments that fell in between. The grant writer skips a plan without a map row, and marks that event as done, so a catch-up doesn't bring it back. Filling the map only adds map rows: it moves no end. And the daily bridge leaves mapped plans alone. So nobody else repairs a renewal that came after the export of step 2 and before the plan was mapped.
+
+   Rails must still be receiving Stripe's events here. Capture a new exhausted list, export again, dry-run into a new folder, and list the mapped plans that Rails calls paid for longer:
+
+   ```sh
+   jq '[.writerPlans.differences.grants[] | select(.railsStatus == "active" and .railsEndsAt > (.grantEndsAt // ""))]' "$WORK/after-map/receipt.json"
+   ```
+
+   Check each one in Stripe. If it was paid, dry-run again with `--mapped-plan <railsAccountSubscriptionId>=rails`, review and apply. The list must be empty after that, except for plans somebody ruled `=writer`.
+
+5. Count. No running plan may be without a map row, and no mapped plan without a grant the writer can find. Look into anything above zero before going on.
 
 ### When a run is refused
 
-**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
+**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), a `PlanEndMovedError` (the grant writer moved a plan's end, for example for a renewal, while the apply was about to give a new member that end; that batch rolled back), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
 
 ## Canary and rollback
 

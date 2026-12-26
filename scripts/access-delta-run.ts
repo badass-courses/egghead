@@ -1963,7 +1963,8 @@ export function buildReceipt(
     if (replacedSooner.length > 0) {
       failures.push(
         `an open grant on a mapped plan would make way for one of the same person that ends sooner: ${replacedSooner.join(", ")}; ` +
-          "check in Stripe until when they paid, then pass --mapped-plan <railsAccountSubscriptionId>=writer to accept the plan's own end, or =rails to take Rails' end",
+          "check in Stripe until when they paid, then pass --mapped-plan <railsAccountSubscriptionId>=writer to accept the plan's own end, or =rails to take Rails' end. " +
+          "For a plan on the exhausted list neither gives a later end: if they paid, capture the list again, export again and dry-run again",
       );
     }
     if (plan.writerPlans.unusedRulings.length > 0) {

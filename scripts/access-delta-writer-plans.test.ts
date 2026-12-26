@@ -3,7 +3,11 @@
 // the MySQL suite in access-delta.test.ts applies the same four cases.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { CbEntitlement, CbSnapshot } from "../apps/web/src/access/rails-access-delta";
+import {
+  PLAN_END,
+  type CbEntitlement,
+  type CbSnapshot,
+} from "../apps/web/src/access/rails-access-delta";
 import {
   gateInputsDiff,
   parsePlan,
@@ -130,6 +134,11 @@ const bridged = (row: CbEntitlement): Partial<CbEntitlement> =>
         organizationId: null,
         metadata: { ...row.metadata, bridgeOrganizationId: row.organizationId },
       };
+/** The grants the apply checks against the plan's open ones. */
+const marked = (result: Run) =>
+  result.plan.ops.flatMap((op) =>
+    "entitlement" in op && op.reasons.includes(PLAN_END) ? [op.entitlement.id] : [],
+  );
 const quiet = { pro: [] };
 const noSeat = (seat: string, person: string, isOwner: boolean) =>
   member(seat, person, { member: false, owner: isOwner });
@@ -707,6 +716,7 @@ void describe("a seat removed in Rails", () => {
     assert.equal(isLive(result.after, seatRow()), false);
     assert.equal(endOf(result.after, seatRow("8509")), at(10));
     assert.match(asks(result), SOONER);
+    assert.match(asks(result), /exhausted list neither gives a later end: .*capture the list/);
     const chosen = { ...result, analysis: analysisForUsers(result.analysis, [THIRD]) };
     assert.doesNotMatch(asks(chosen), SOONER);
     for (const ruling of ["rails", "writer"] as const) {
@@ -717,6 +727,15 @@ void describe("a seat removed in Rails", () => {
     assert.match(asks(change(before(at(20), at(10)))), SOONER);
     assert.doesNotMatch(asks(change(before(at(10), at(20)))), SOONER);
     assert.doesNotMatch(asks(change(before(at(10), at(10)))), SOONER);
+    // The old row is on another user here than the one their account links to now.
+    const elsewhereHere = edit(before(null), (row) =>
+      row.id === seatRow() ? { userId: "eh_user_other" } : {},
+    );
+    const relinked = change(elsewhereHere);
+    assert.equal(isLive(relinked.after, seatRow()), false);
+    assert.match(asks(relinked), SOONER);
+    const nameless = edit(elsewhereHere, (row) => (row.id === seatRow() ? { metadata: {} } : {}));
+    assert.doesNotMatch(asks(change(nameless)), SOONER, "nothing links the two");
     // The usual case: the plan's date comes along.
     assert.doesNotMatch(asks(change(before(at(10)))), SOONER);
     assert.doesNotMatch(asks(change(before(at(-1)))), SOONER);
@@ -724,6 +743,41 @@ void describe("a seat removed in Rails", () => {
     const removed = run([plan("active", at(27), [second])], before(at(20)), { people, pro: [] });
     assert.equal(isLive(removed.after, seatRow()), false);
     assert.doesNotMatch(asks(removed), SOONER);
+  });
+
+  void test("stays when CourseBuilder owns the team and the new one isn't given", () => {
+    // The adopted plan is another one of the same team, and the bridge made the old row.
+    const before: CbSnapshot = {
+      ...edit(written(at(10)), (row) => (row.id === teamRow ? null : bridged(row))),
+      handedOver: [{ organizationId: ids.org(ACCOUNT), sourceId: "9999" }],
+    };
+    const result = run([plan("active", at(27), [["8509", PERSON]])], before, quiet);
+    assert.equal(isLive(result.after, seatRow()), true);
+    assert.equal(endOf(result.after, seatRow("8509")), undefined);
+    assert.equal(result.plan.handedOver.entitlementOps, 3);
+    const removed = run([plan("active", at(27), [second])], before, { people, pro: [] });
+    assert.equal(isLive(removed.after, seatRow()), false);
+  });
+
+  void test("a grant with the plan's date says so, for the check under the lock", () => {
+    const both = [plan("active", at(27), seats)];
+    const only = { people, pro: [] };
+    assert.deepEqual(marked(run(both, written(at(10)), only)), [seatRow("8502")]);
+    assert.deepEqual(
+      marked(run(both, written(at(27)), only)),
+      [seatRow("8502")],
+      "also Rails' own",
+    );
+    const ended = edit(written(at(10), { seats }), (row) =>
+      row.id === seatRow("8502") ? { expiresAt: at(-3) } : {},
+    );
+    assert.deepEqual(marked(run(both, ended, only)), [seatRow("8502")], "an ended one");
+    for (const other of [
+      run(both, written(at(10), { seats }), only),
+      run(both, written(at(10), { mapped: false }), only),
+      run(both, written(at(10)), { ...only, rulings: { [PLAN]: "rails" } }),
+    ])
+      assert.deepEqual(marked(other), []);
   });
 
   void test("the owner's open grant closes only after a ruling, a removed member's as before", () => {
