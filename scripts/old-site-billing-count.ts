@@ -36,6 +36,7 @@ import { replayGetFetch } from "../apps/web/src/subscriptions/grants/replay-fetc
 import {
   importedPlanOwner,
   importedPortal,
+  isStandInPlan,
   planPayers,
   type CustomerPlan,
   type ImportedPortal,
@@ -206,9 +207,6 @@ async function inLanes<T, R>(values: readonly T[], work: (value: T) => Promise<R
   return [...results].toSorted(([a], [b]) => a - b).map(([, result]) => result);
 }
 
-/** Ids the old site made up for gifts and invoiced customers, whom Stripe never had. */
-const STAND_IN_PLAN = /^(sub|cus)_(gift_)?not_in_stripe/;
-
 const egghead = (plan: RunningPlan) => isEggheadSubscription(plan, plan.metadata);
 
 /** A bad row is one plan's answer. A failed read ends the count. */
@@ -344,7 +342,7 @@ export async function countOldSiteBilling(input: {
   const absent = map
     .filter((row) => live.has(row.sourceId) && !running.has(row.id))
     .map((row) => row.id);
-  const notOnStripe = absent.filter((id) => !STAND_IN_PLAN.test(id));
+  const notOnStripe = absent.filter((id) => !isStandInPlan(id));
   const owners = new Map<string, ReturnType<typeof importedPlanOwner>>();
   function ownerOf(plan: RunningPlan) {
     const known = owners.get(plan.id);

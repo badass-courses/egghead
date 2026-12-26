@@ -1,5 +1,4 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { z } from "zod";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { stripeSubscriptionGrantsAccess } from "./access";
@@ -11,27 +10,15 @@ import { productionWriterRequested } from "./production";
 
 type Subscription = Awaited<ReturnType<StripePaymentAdapter["getSubscription"]>>;
 
-const noSuchPlan = z.object({ code: z.literal("resource_missing"), statusCode: z.literal(404) });
-
-/** The import names some plans Stripe never had: the old site gave gifts and invoiced
- * customers an id of its own. "No such plan" is an answer, and only that one is.
- * Any other failure throws.
+/** "No such plan" throws too. Stripe says that about every plan when the key is for
+ * another account, and then every paying member would seem to have none.
  */
-async function readPlan(payments: StripePaymentAdapter, subscriptionId: string) {
-  try {
-    return await payments.getSubscription(subscriptionId);
-  } catch (error) {
-    if (noSuchPlan.safeParse(error).success) return null;
-    throw error;
-  }
-}
-
 async function readRunningPlan(
   payments: StripePaymentAdapter,
   subscriptionId: string,
 ): Promise<StripePlan<Subscription> | null> {
-  const plan = await readPlan(payments, subscriptionId);
-  if (!plan || !stripeSubscriptionGrantsAccess(plan.status)) return null;
+  const plan = await payments.getSubscription(subscriptionId);
+  if (!stripeSubscriptionGrantsAccess(plan.status)) return null;
   const customerId = typeof plan.customer === "string" ? plan.customer : plan.customer.id;
   const customer = await payments.stripe.customers.retrieve(customerId);
   return { id: subscriptionId, customerId, customer, plan };

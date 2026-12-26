@@ -11,6 +11,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
   importedPortal,
+  isStandInPlan,
   type CustomerPlan,
   type StripePlan,
 } from "../apps/web/src/subscriptions/imported-portal";
@@ -801,6 +802,49 @@ void test("an import that gives access for a plan Stripe doesn't have running is
   assert.equal(new Set(ids.importedButNotRunning).size, ids.importedButNotRunning.length);
 });
 
+void test("a gift's made-up id never reaches Stripe, and doesn't hide a plan they pay for", async () => {
+  const [both, giftOnly] = [await person(), await person()];
+  const paid = await account([both]);
+  await account([both], { named: "sub_gift_not_in_stripe_" });
+  await account([both], { named: "cus_not_in_stripe_" });
+  await account([giftOnly], { named: "sub_gift_not_in_stripe_" });
+  // Ends the way a real gift does, or was given long ago.
+  await account([giftOnly], { named: "sub_gift_not_in_stripe_", closed: true });
+  const asked: string[] = [];
+  const running = stripePlan(paid.plan);
+  const stripe = {
+    runningPlan: async (id: string) => {
+      asked.push(id);
+      return id === paid.plan ? asStripe(running) : null;
+    },
+    customerPlans: plansOn([running]),
+  };
+  assert.equal((await importedPortal(db, stripe, both.id, NOW)).state, "open");
+  assert.deepEqual(await importedPortal(db, stripe, giftOnly.id, NOW), { state: "none" });
+  assert.deepEqual(asked, [paid.plan]);
+});
+
+void test("only the old site's own made-up ids are left out", () => {
+  assert.deepEqual(
+    [
+      "sub_gift_not_in_stripe",
+      "sub_gift_not_in_stripe_0a1b",
+      "sub_not_in_stripe_0a1b",
+      "cus_not_in_stripe_0a1b",
+      "sub_1AbCdEfGh",
+      "sub_not_in_stripes",
+      "xsub_gift_not_in_stripe_0a1b",
+      "sub_gift_1",
+    ].filter(isStandInPlan),
+    [
+      "sub_gift_not_in_stripe",
+      "sub_gift_not_in_stripe_0a1b",
+      "sub_not_in_stripe_0a1b",
+      "cus_not_in_stripe_0a1b",
+    ],
+  );
+});
+
 void test("one refused plan takes the member's other plan with it, under its own name", async () => {
   const owner = await person();
   const [bad, fine] = [await account([owner]), await account([owner])];
@@ -881,22 +925,28 @@ void test("the printed report and the private file hold what they should, and no
 
 void test("a failed database read ends the count instead of becoming an answer", async () => {
   const { plan } = await account([await person()]);
-  const broken = {
-    execute: (sql: string, values: (string | number | null)[]) =>
-      sql.includes("egghead_MerchantCustomer mc")
-        ? Promise.reject(Object.assign(new Error("gone"), { code: "ECONNRESET" }))
-        : db.execute(sql, values),
-  };
-  await assert.rejects(
-    countOldSiteBilling({
-      db: broken,
-      plans: [stripePlan(plan)],
-      customerPlans: async () => [{ id: plan, userId: null }],
-      now: NOW,
-      blocked: null,
-    }),
-    /gone/,
-  );
+  // The owner's check, and one that only the button's lookup makes.
+  await mapInOrder(["egghead_MerchantCustomer mc", "WHERE m.userId = ?"], async (part) => {
+    let failed = 0;
+    const broken = {
+      execute: (sql: string, values: (string | number | null)[]) => {
+        if (!sql.includes(part)) return db.execute(sql, values);
+        failed += 1;
+        return Promise.reject(Object.assign(new Error("gone"), { code: "ECONNRESET" }));
+      },
+    };
+    await assert.rejects(
+      countOldSiteBilling({
+        db: broken,
+        plans: [stripePlan(plan)],
+        customerPlans: async () => [{ id: plan, userId: null }],
+        now: NOW,
+        blocked: null,
+      }),
+      /gone/,
+    );
+    assert.ok(failed > 0);
+  });
 });
 
 void test("both reads of the grants use an index, whatever the table's size", async () => {
