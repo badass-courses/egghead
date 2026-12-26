@@ -18,11 +18,19 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { railsPortal } from './rails-portal'
 import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 import { canCloseSession } from '@egghead/core/session-billing'
-import { assertSettled, readAfterFailedClose, readBilling } from './session-billing'
+import {
+	assertSettled,
+	assertTimeToClose,
+	CLOSE_REQUEST,
+	closeWithinLimit,
+	readAfterFailedClose,
+	readBilling,
+} from './session-billing'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -144,6 +152,7 @@ function verifyExpire(session: Session, input: Expire, env: Environment) {
  * paid (assertSettled). A finished session reports its status untouched.
  */
 async function expire(stripe: Client, input: Expire, env: Environment) {
+	const started = performance.now()
 	const read = async () =>
 		verifyExpire(
 			await stripe.checkout.sessions.retrieve(input.sessionId, { expand: ['line_items'] }),
@@ -166,9 +175,8 @@ async function expire(stripe: Client, input: Expire, env: Environment) {
 	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
 	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
 	// close is refused by Stripe and read again below.
-	const closed = await stripe.checkout.sessions
-		.expire(session.id)
-		.catch(async (error: unknown) => {
+	assertTimeToClose(started)
+	const closed = await closeWithinLimit(stripe.checkout.sessions.expire(session.id, {}, CLOSE_REQUEST)).catch(async (error: unknown) => {
 			// The buyer may pay between the read and the expire, and Stripe then
 			// refuses it. A finished session reports its status; anything else
 			// stays an error.
@@ -207,6 +215,9 @@ export async function runPayment(
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
+	// Rails still bills this customer, so it carries no CB tag either.
+	if (input.action === 'rails-portal')
+		return railsPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
 	// A signed-out buyer's customer carries the signup intent, not a user id.
 	if (input.action === 'guest-portal')
 		return guestPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)

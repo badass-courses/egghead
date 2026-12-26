@@ -137,6 +137,8 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
               "resolvedRailsUserId",
               "railsUserCount",
               "authoritySource",
+              "firstDeletionStartedAt",
+              "lastDeletionCompletedAt",
               "authorityConflict",
               "custodyUnresolvedUpperBound",
             ].includes(name),
@@ -146,7 +148,11 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
     committed.facts,
   );
   assert.equal(committed.candidateSha256, fresh.candidateSha256);
-  assert.equal(committed.erasureAuthoritySha256, fresh.erasureAuthoritySha256);
+  // The committed bytes were sealed with the date file of their own time.
+  assert.equal(
+    committed.erasureAuthoritySha256,
+    sha(await readFile(file("authority-v2.json"), "utf8")),
+  );
   assert.equal(fresh.candidateSha256, sha(await readFile(file("candidates.json"), "utf8")));
   assert.equal(fresh.facts.length, 3);
   assert.equal(fresh.facts.filter((fact) => fact.evidence.coverage === "complete").length, 2);

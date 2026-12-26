@@ -4,15 +4,49 @@ Implementation and synthetic tests do not authorize a live query, lift, erasure,
 
 ## Permission boundaries
 
-An account lift restores requested sign-in and eligible bridge access. It does not remove the tombstone or permit marketing, ordinary mail, imports, invitations or Customer.io identify. Generic adapters remain send-strict. The named Auth.js sender retains the provider's validated nonce-bound self-service permission; ordinary requested links use account-access suppression. Generic delivery, SDK and producer/import guards remain separate from account access.
+An account lift restores requested sign-in and eligible bridge access. It does not remove the tombstone or permit marketing, ordinary mail, invitations or Customer.io identify. A lift that names a Rails account also lets [the progress and feed-token imports](./erasure-suppression.md#sign-in-and-re-registration) take that account's rows; every other import still refuses. Generic adapters remain send-strict. The named Auth.js sender retains the provider's validated nonce-bound self-service permission; ordinary requested links use account-access suppression. Generic delivery, SDK and producer/import guards remain separate from account access.
 
-The named renewal notice is separate. Its fixed renewal template can deliver only when the subscription was created strictly after an effective lift. A re-erasure, missing key, unreadable state, invalid clock, or an older/equal subscription suppresses it. This exception never reaches generic mail or a caller-supplied template. Its capability manifest is `scripts/contracts/renewal-capabilities.json`: only the named renewal runtime job may directly call `sendRenewalNotice` and its contained transport. The send-capable factory `renewalDependencies` is restricted to the Inngest renewal job. The dry-run command can acquire only `renewalReadDependencies`, which exposes read ports, a suppression predicate and close, never a sender, journal or raw database. Each caller needs a review reason. `pnpm renewal:fence` uses PR 123's shared AST fence to reject acquisition by other production modules, aliasing, forwarding, re-exports, returned capabilities, dynamic/namespace access and `.call`/`.apply`/`.bind`. Returning an ordinary delivery receipt is not returning the capability.
+The named renewal notice is separate. Its fixed renewal template can deliver only when the subscription was created strictly after an effective lift, or when the lift names the Rails account that owns the subscription. Receipts follow the same rule. A re-erasure, missing key, unreadable state, invalid clock, or an older/equal subscription of any other account suppresses it. This exception never reaches generic mail or a caller-supplied template. Its capability manifest is `scripts/contracts/renewal-capabilities.json`: only the named renewal runtime job may directly call `sendRenewalNotice` and its contained transport. The send-capable factory `renewalDependencies` is restricted to the Inngest renewal job. The dry-run command can acquire only `renewalReadDependencies`, which exposes read ports, a suppression predicate and close, never a sender, journal or raw database. Each caller needs a review reason. `pnpm renewal:fence` uses PR 123's shared AST fence to reject acquisition by other production modules, aliasing, forwarding, re-exports, returned capabilities, dynamic/namespace access and `.call`/`.apply`/`.bind`. Returning an ordinary delivery receipt is not returning the capability.
 
 ## Reviewed manual schema
 
 Apply `scripts/sql/returned-payer-lift.sql` only after checking the target's existing columns and obtaining DDL approval. It adds nullable `railsReturnedAt`, `railsReturnedUserId`, `reErasedAt` and the audit table. Do not rerun an ALTER already applied. Builds and CLIs never apply DDL. For a new suppression table, the existing base/self-service schema must exist first.
 
-Before applying **any lift**, the operator erase script from Dummy's migrate-egghead packet must be integrated and verified to call the read-only `lift-check`, stop on active/unreadable state, and require explicit approved re-arm before erasing. Until that dependency is deployed and checked, no lift is applied. This prevents a later confirmed erasure from leaving restored access active; merging this code is not proof the dependency is ready.
+## Once a lift is active: every later deletion
+
+A lift gives an address its access back. If that person is deleted later, the lift must end first, or their access stays. These rules hold **from the first lift on**. The tool can't enforce them.
+
+**Don't apply any lift until one named person owns the check before each deletion, and one named person owns the comparison below.** Both names must be in the lift's approval.
+
+**Before any deletion by hand, in Rails or here:**
+
+1. Run the [lift check](#before-any-new-erasure-read-only-lift-check) on exactly those people's hashes, at most 30 minutes before the deletion.
+2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it. In Rails, start from the operator's erase template: it refuses to run without that result.
+3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete.
+
+**Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
+
+So **compare every lifted row with Rails: once right after every apply, before an import or anything else uses the lift, and then once a day.** The daily access bridge is the only import on a schedule. Don't apply a lift shortly before it runs.
+
+For each row, look up these Rails accounts:
+
+- the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
+- the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
+
+For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
+
+**It's a match if either account is deleted, or its deletion has ever started:**
+
+- Rails has replaced its address with `user_<its own id>_…`, or
+- there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
+
+One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
+
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+
+Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another.
+
+Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
 
 ## Two kinds of lift
 
@@ -49,6 +83,8 @@ These always need `read_by_person`. The held list shows the reason until someone
 | `kept_address_spelling`       | The live address has capitals or outer spaces, so the two may match by spelling alone. An alias such as `+news` is a different address and never matches.        |
 
 The plan keeps that reason as `readFor`, next to the case reference. Apply refuses if the reason is a different one by then.
+
+**Someone who asked never to be contacted is always held,** as `asked_never_to_be_contacted`, before any other check and even when they are on the approved list. Their row's `source` is `support_do_not_contact`. An address that was already on the list keeps its old `source`, so check that the row says so.
 
 A person can't approve past anything else: a ban, a second live account, a second deleted account, `kept_re_erased`, `kept_not_active_since` or `open_deletion_request`. Page Piston about those.
 
@@ -96,12 +132,12 @@ The operator configures separate reader/writer username pins and an approved `RE
      --plan "$PRIVATE/lift-plan.json" --held "$PRIVATE/held.json"
    ```
 
-   `--payers-only` holds everyone without a running plan, as `not_a_payer`.
+   `--payers-only` holds everyone without a running plan, as `not_a_payer`. That includes someone who bought lifetime access and has no plan, so leave it out when you give a list.
 
    Kept accounts need four more files. The two deletion files are the ones [the access bridge reads](../../scripts/access-bridge.md), at most five minutes old. Without them a kept account is held as `deletion_requests_not_read`.
 
    ```sh
-   pnpm returned:lift --payers-only --proof "$PRIVATE/proof.json" \
+   pnpm returned:lift --proof "$PRIVATE/proof.json" \
      --pending "$PRIVATE/pending.json" --open "$PRIVATE/open-erasure.json" \
      --approved "$PRIVATE/approved.json" --approvals "$PRIVATE/approvals.json" \
      --plan "$PRIVATE/lift-plan.json" --held "$PRIVATE/held.json"
@@ -119,7 +155,7 @@ The operator configures separate reader/writer username pins and an approved `RE
    }
    ```
 
-   When a list is given, it covers every paying account of either kind, and anyone not on it is held as `not_approved`.
+   **When you give a list, only the accounts on it can be lifted.** Everyone else is held, whether they pay or not. The reason is `not_approved`, unless an earlier check already holds them with its own.
 
    **Use the account's id on the new site, not its Rails id.** The tool refuses a Rails id. The person who reads the cases gives Rails ids to Lockjaw, who looks each one up with a read-only login and writes the list:
 
@@ -133,7 +169,7 @@ The operator configures separate reader/writer username pins and an approved `RE
 
    The report separates current Rails payer counts, and counts each kind and `moveProof`. The private held list contains source IDs and bounded reasons, not addresses. No users, grants or consent are created. Plans include at most 100 reviewed operations, paying subjects first; overflow is held with a reason and can be reviewed in a later plan. Historical counts are never hard-coded acceptance criteria.
 
-4. Switchboard reads the private plan and held set. Approval names its exact hash and target. `--command apply` without `--apply` is a reader-only report of the frozen plan, not fresh source validation.
+4. Switchboard reads the private plan and held set. Approval names its exact hash and target, and the two people who own [the check and the comparison](#once-a-lift-is-active-every-later-deletion). `--command apply` without `--apply` is a reader-only report of the frozen plan, not fresh source validation.
 
 5. With the separately approved writer capability, apply that exact plan:
 
@@ -149,6 +185,8 @@ The operator configures separate reader/writer username pins and an approved `RE
 
    The reader wrapper receives a fresh random challenge. It must collect new source proof, not replay the plan's file. The target writer URL is removed from its environment. Capture precedes target locks; proof freshness is checked again after locking. Source facts, target identity and row state must still match. The transaction writes only lift/provenance metadata plus audit, reads back exactly and preserves earlier verified self-sign-in time/source. `railsReturnedAt` records the proved Rails account creation time, or the deletion's upper bound for a kept account, never proof capture time. The audit row names the kind, and for a kept account its `moveProof`. A repeated committed plan is an audited no-op; changed/re-armed rows refuse replay.
 
+   Then run [the comparison](#once-a-lift-is-active-every-later-deletion) before an import or anything else uses the lift.
+
    Receipt output is reserved before writes. A commit acknowledgment or receipt I/O failure can leave an uncertain outcome. Do not assume rollback: independently read the approved subject state and audit before retrying. Refused runs can leave an empty reserved receipt file; use a new receipt path rather than overwriting it.
 
 ## Historical replay is not a new erasure
@@ -160,7 +198,7 @@ Bootstrap and top-up add missing HMACs only. They never clear a lift, replace pr
 - **Between plan and apply,** the plan is still good if it is still fresh. Everyone in it is on the list already, apply reads only their rows, and a top-up never changes a row that is there.
 - **Between the candidates file and the plan,** new rows make the plan refuse, because the proof doesn't cover them. Export the candidates and collect the proof again.
 
-A new erasure produces the **same HMAC**. A full ledger capture and its capture time cannot distinguish it from an old request. There is no runtime Rails open-ask feed. Unconfirmed asks remain invisible; the operational lift check and explicit confirmed-erasure step below are required. The desk's external script is owned by Yolk/Lockjaw; this repo does not edit or install it.
+A new erasure produces the **same HMAC**. A full ledger capture and its capture time cannot distinguish it from an old request. There is no runtime Rails open-ask feed, so an ask nobody has confirmed stays invisible here. That is why the [check before a deletion and the daily comparison](#once-a-lift-is-active-every-later-deletion) are required.
 
 ## Before any new erasure: read-only lift check
 
@@ -170,14 +208,14 @@ Use the HMACs of the newly confirmed subject, not the full historical ledger:
 pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
 ```
 
-The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. The desk must call this check from its external erase wrapper; the CB pass operator must run it before erase apply.
+The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. Run it before every deletion by hand, and before the CB pass applies an erasure.
 
 ## Explicit approved re-arm
 
 Only two authority adapters are accepted:
 
-- Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start.
-- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
+- Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start. It finds the subject by the address on the start event. Rails no longer writes one there, so newer deletions need the custodian's receipt.
+- A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. For a match in the comparison, the authority event is the custodian's own recorded confirmation that this erasure was requested and still stands. `confirmedAt` is the time of that confirmation, which must be after `liftedAt`. Issue it only for the account that matched, never for the earlier deletion the person came back from. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
 
 With the reader capability, pin the authority bytes and generate the private scope plan:
 
@@ -199,4 +237,4 @@ Re-arm locks the scope, validates the current lift, clears lift/returned/self-si
 
 `reErasedAt` prevents a later new lift plan from reusing return proof older than that confirmed erasure. Merely clearing `liftedAt` would not provide this protection. Future CB-native erasure must use the same reviewed re-arm transaction, not a no-op suppression upsert.
 
-This repo supplies the read-only check, explicit re-arm and runbook guard. Until the desk's external erase wrapper calls them, a missed re-arm remains an operational residual. Neither a top-up nor a successful old lift certifies that no later ask exists.
+This repo supplies the read-only check and the explicit re-arm. It doesn't run either before a deletion made elsewhere, and it doesn't run the daily comparison. If one is missed, the lift stays active. Neither a top-up nor a successful old lift certifies that no later ask exists.

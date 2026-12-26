@@ -145,10 +145,20 @@ The named `sendRenewalNotice` transport is separate from generic delivery.
 The desk superseded the original shared-transport requirement: generic sendEmail
 must never allow this exception. The small Postmark-wiring duplication is intentional.
 Purpose: **subscription-renewal**, not marketing and not a sign-in link.
-Fresh tombstone lookup, no cache. A tombstone suppresses unless liftedAt is valid,
-not in the future, and the actual renewing subscription.created is strictly later
-than that lift. Equal timestamps are denied. Missing key/identity/clock, malformed
-timestamps, and lookup failure all suppress. No tombstone mutation or consent inference.
+Fresh tombstone lookup, no cache, by the owner's address today. A tombstone suppresses
+unless liftedAt is valid, not in the future and not followed by a new erasure. Then one of
+these must hold too:
+
+- The renewing subscription.created is strictly later than the lift. Equal is denied.
+- The lift names the Rails account that owns the plan (`railsReturnedUserId`). This is the
+  access bridge's rule (`access/account-lift.ts`). It covers a member who already had the
+  plan when their address was lifted.
+
+A lift for another account opens no older plan, so one the erased account owned stays
+suppressed. So does an older plan whose owner has no known Rails id, or whose address was
+lifted by a sign-in, which names no account.
+Missing key/identity/clock, malformed timestamps, and lookup failure all suppress.
+No tombstone mutation or consent inference.
 
 The transport applies the fresh subscription-bound check itself. It independently
 checks the default-off flag, SEND_EMAILS, runtime and suppression key before rendering

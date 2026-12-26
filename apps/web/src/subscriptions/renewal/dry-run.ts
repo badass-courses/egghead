@@ -1,6 +1,7 @@
 import { mapInOrder } from "../grants/in-order";
 import type { RenewalReadDeps } from "./handler";
 import { renewalCandidates } from "./handler";
+import type { RenewalRecipient } from "./recipient";
 
 export type RenewalDryRow = {
   subscriptionSuffix: string;
@@ -14,7 +15,7 @@ export type RenewalDryRow = {
 export async function dryRunRenewals(
   deps: RenewalReadDeps,
   day: string,
-  suppressed: (email: string, created: number) => Promise<boolean>,
+  suppressed: (recipient: RenewalRecipient, created: number) => Promise<boolean>,
 ): Promise<RenewalDryRow[]> {
   const candidates = await renewalCandidates(deps, day);
   return mapInOrder(candidates, async (candidate): Promise<RenewalDryRow> => {
@@ -29,7 +30,7 @@ export async function dryRunRenewals(
         status: "owner-unavailable",
       };
     }
-    const erased = recipient ? await suppressed(recipient.email, candidate.created) : false;
+    const erased = recipient ? await suppressed(recipient, candidate.created) : false;
     return {
       subscriptionSuffix: candidate.subscriptionId.slice(-8),
       ownerUserId: recipient?.legacyUserId ?? null,

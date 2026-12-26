@@ -21,6 +21,7 @@ import {
   renewalEmail,
   sendRenewalNotice,
 } from "../apps/web/src/subscriptions/renewal/delivery";
+import { mysqlSuppressionLookup } from "../apps/web/src/access/erasure-suppression";
 import { sendEmail } from "../apps/web/src/coursebuilder/email-delivery";
 import { getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
 import {
@@ -251,7 +252,7 @@ await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry,
       },
     );
     await t.test(
-      "a genuinely lifted payer cannot receive generic mail or be imported; only the fixed renewal path sends",
+      "a genuinely lifted payer gets no generic mail; only their own Rails account is imported, and the fixed renewal path sends",
       async () => {
         const noticeDb = await mysql.createConnection({ ...options, database: schema });
         const names = [
@@ -322,38 +323,53 @@ await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry,
               courseRowsWithRailsPlaylistId: 0,
             },
           };
-          const receipt = emptyProgressImportReceipt({
-            mode: "apply",
-            runId: "synthetic",
-            source: "fixture",
-            afterRailsUserId: 0,
-            catalog,
-            startedAt: new Date(now),
-          });
           const before = canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User"));
-          await importProgressBatch({
-            db,
-            catalog,
-            receipt,
-            unmapped: new UnmappedContentTally(),
-            apply: true,
-            now: new Date(now),
-            users: [
-              {
-                railsUserId: 20,
-                email: recipient.email,
-                lastActiveAt: new Date(now),
-                lessons: [],
-                series: [],
-              },
-            ],
+          const imported = async (railsUserId: number, at: number) => {
+            const receipt = emptyProgressImportReceipt({
+              mode: "apply",
+              runId: "synthetic",
+              source: "fixture",
+              afterRailsUserId: 0,
+              catalog,
+              startedAt: new Date(at),
+            });
+            await importProgressBatch({
+              db,
+              catalog,
+              receipt,
+              unmapped: new UnmappedContentTally(),
+              apply: true,
+              now: new Date(at),
+              users: [
+                {
+                  railsUserId,
+                  email: recipient.email,
+                  lastActiveAt: new Date(at),
+                  lessons: [],
+                  series: [],
+                },
+              ],
+            });
+            assert.equal(receipt.transactions, 0);
+            const { suppressedByErasure, matchedByLegacyRailsUserId } = receipt.users;
+            return { suppressedByErasure, matchedByLegacyRailsUserId };
+          };
+          const held = { suppressedByErasure: 1, matchedByLegacyRailsUserId: 0 };
+          assert.deepEqual(await imported(20, now), {
+            suppressedByErasure: 0,
+            matchedByLegacyRailsUserId: 1,
           });
-          assert.equal(receipt.users.suppressedByErasure, 1);
-          assert.equal(receipt.users.matchedByLegacyRailsUserId, 0);
-          assert.equal(receipt.users.matchedByEmail, 0);
-          assert.equal(receipt.transactions, 0);
-          assert.equal(receipt.rows.inserted, 0);
-          assert.equal(receipt.rows.updated, 0);
+          // The deleted account's own history, and a run from before the lift.
+          assert.deepEqual(await imported(10, now), held);
+          assert.deepEqual(await imported(20, Date.parse("2026-12-01T12:00:00.000Z")), held);
+          // The stored times mean the same whatever zone the session is in.
+          await sequenceBridge(["+05:30", "-08:00", "+00:00"], async (zone) => {
+            await db.query("SET time_zone = ?", [zone]);
+            const lookup = mysqlSuppressionLookup(db, () => Date.parse("2026-12-02T00:00:00.000Z"));
+            assert.equal(await lookup.forAccount("20").check(recipient.email), false, zone);
+            const early = mysqlSuppressionLookup(db, () => Date.parse("2026-12-01T23:59:59.999Z"));
+            assert.equal(await early.forAccount("20").check(recipient.email), true, zone);
+          });
           assert.equal(canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")), before);
           const callerInput = {
             recipient,
@@ -393,6 +409,8 @@ await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry,
     const checkRenewal = renewalSuppression({
       db: renewalDb,
       key: f.key,
+      // The plan is newer than the lift, so nobody needs to know who owns it.
+      ownerRailsUserId: null,
       subscriptionCreated: Math.floor((now + 1000) / 1000),
       now: () => now + 10_000,
     });

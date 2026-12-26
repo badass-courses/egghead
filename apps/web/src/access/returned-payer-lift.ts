@@ -1,3 +1,4 @@
+import { DO_NOT_CONTACT_SOURCE } from "../db/erasure-suppression";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -118,6 +119,7 @@ export type LiftHeld = {
   kind: ReturnedClassification["kind"] | "identity_held";
   reason:
     | ReturnedClassification["reason"]
+    | "asked_never_to_be_contacted"
     | "current_cb_source_binding_unproven"
     | "not_a_payer"
     | "deletion_requests_not_read"
@@ -237,8 +239,8 @@ export async function planReturnedLifts(input: {
   maxAgeMs?: number;
   /** Plan only accounts with a running plan. */
   payersOnly?: boolean;
-  /** Accounts a person has read. Always needed for a kept account. When given,
-   * it covers every paying subject of either kind. */
+  /** Accounts a person has read. Always needed for a kept account. When given, it is
+   * the whole scope: nobody else is planned, whether they pay or not. */
   approved?: LiftApproved;
   deletionRequests?: DeletionRequests;
 }) {
@@ -312,6 +314,11 @@ export async function planReturnedLifts(input: {
       counts.held++;
       if (subject.paid) counts.paidHeld++;
     };
+    // No proof and no approval overrides this: the person asked for no contact at all.
+    if (before.source === DO_NOT_CONTACT_SOURCE) {
+      hold("asked_never_to_be_contacted", "identity_held");
+      return;
+    }
     if (payersOnly && !subject.paid) {
       hold("not_a_payer");
       return;
@@ -372,7 +379,7 @@ export async function planReturnedLifts(input: {
       hold("approval_needs_case_reference");
       return;
     }
-    if (!approval && (facts.kind === "kept_account" || (approved && subject.paid))) {
+    if (!approval && (approved || facts.kind === "kept_account")) {
       hold("not_approved");
       return;
     }

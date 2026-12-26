@@ -48,6 +48,7 @@ vi.mock("mysql2/promise", async (importOriginal) => {
     )
       throw new Error(`synthetic connection reset during ${sql} with ${JSON.stringify(params)}`);
     if (sql.startsWith("update `egghead_ErasureSuppression`")) return [{ affectedRows: 0 }, []];
+    if (sql.includes("AS railsReturnedAt")) return [[], []];
     if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
     if (sql.includes("from `egghead_ErasureSuppression`"))
       return [params.includes(boundary.digest) ? [[boundary.digest]] : [], []];

@@ -34,6 +34,14 @@ export async function prepareErasureWiringDatabase(rawUrl: string, hmac: string)
         "utf8",
       ),
     );
+    // The progress import and the lift tests read the lift columns and the audit table.
+    const lift = readFileSync(
+      new URL("../../../../scripts/sql/returned-payer-lift.sql", import.meta.url),
+      "utf8",
+    );
+    const auditTable = lift.indexOf("CREATE TABLE");
+    await db.query(lift.slice(0, auditTable));
+    await db.query(lift.slice(auditTable));
     await db.query(
       "INSERT INTO egghead_ErasureSuppression (hmac, source, selfSignInRequestedAt) VALUES (?, 'wiring_fixture', CURRENT_TIMESTAMP(3))",
       [hmac],

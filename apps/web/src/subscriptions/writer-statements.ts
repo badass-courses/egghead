@@ -126,6 +126,9 @@ const membershipStatements = new Set([
   // itself bound to that identity. Sol r3 pay p4: the same read names a
   // fulfilling session's replay. Sol r3 pay p7: a park never restarts a park.
   "select `identityHmac`, `state`, `sessionId`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
+  // The checkout page's read for a discounted link that lost its offer
+  // (quotedLinkLostOffer): no lock, no write.
+  "select `identityHmac`, `state`, `userId`, `attemptOrder` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` not in (?))",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
@@ -145,6 +148,9 @@ const membershipStatements = new Set([
   "select `token`, `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
+  // The daily count of team creates stuck past their replay window
+  // (countStuckTeamCreates): counts only, no row leaves the query.
+  "select COALESCE(SUM(`userId` IS NULL), 0), COALESCE(SUM(`userId` IS NOT NULL), 0) from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and (`egghead_NativeSignupIntent`.`attemptStartedAt` is null or `egghead_NativeSignupIntent`.`attemptStartedAt` <= ?))",
   // PR 172 H6: the recorded session never shortens the intent's expiry.
   "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = GREATEST(`egghead_NativeSignupIntent`.`expiresAt`, ?), `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
   "update `egghead_NativeSignupIntent` set `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` is null)",

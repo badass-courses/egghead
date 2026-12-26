@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
@@ -11,7 +11,7 @@ import {
 } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
-import { readPaymentPin } from "../subscriptions/team-attempt";
+import { CREATE_REPLAY_WINDOW_MS, readPaymentPin } from "../subscriptions/team-attempt";
 import {
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -390,6 +390,82 @@ export async function reviewSignupQuote(database: Database, token: string, now: 
   if (!intent) return null;
   const pending = readOfferOrder(intent.attemptOrder);
   return pending.linkHash === link.secretHash ? pending.quote : null;
+}
+
+/**
+ * A discounted link whose offer was never stored: it was issued while the
+ * guest's team attempt held the row (`pay_open`, or `pay_expired` with that
+ * attempt's pin still there), so the row has the team pin, not this link's
+ * quote. The link is still unspent. Read only, for the page's GET: no lock and
+ * no write, since mail scanners open these links.
+ */
+export async function quotedLinkLostOffer(database: Database, token: string, now: Date) {
+  const link = parseSignupLinkToken(token);
+  if (!link || !hasSignupQuote(token)) return false;
+  const [intent] = await database
+    .select({
+      identityHmac: nativeSignupIntents.identityHmac,
+      state: nativeSignupIntents.state,
+      userId: nativeSignupIntents.userId,
+      attemptOrder: nativeSignupIntents.attemptOrder,
+    })
+    .from(nativeSignupIntents)
+    .where(eq(nativeSignupIntents.intentId, link.intentId))
+    .limit(1);
+  if (!intent || !lostOffer(intent, link.secretHash)) return false;
+  // The same reviewed read as signupLinkExpiry.
+  const [live] = await database
+    .select({ token: verificationTokens.token, expires: verificationTokens.expires })
+    .from(verificationTokens)
+    .where(
+      and(
+        eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
+        eq(verificationTokens.token, link.secretHash),
+        gt(verificationTokens.expires, now),
+      ),
+    )
+    .limit(1);
+  return live !== undefined;
+}
+
+function lostOffer(
+  intent: {
+    readonly state: string;
+    readonly userId: string | null;
+    readonly attemptOrder: string | null;
+  },
+  secretHash: string,
+) {
+  return (
+    intent.userId === null &&
+    (intent.state === "pay_open" || intent.state === "pay_expired") &&
+    readOfferOrder(intent.attemptOrder).linkHash !== secretHash
+  );
+}
+
+/**
+ * After the settle closed this guest's team attempt, spend the discounted link
+ * that lost its offer, so exactly one click sends the buyer a new one. Under
+ * the intent lock: the row must be a guest's `pay_expired` without this link's
+ * offer, with its email, and the link still unspent. Returns the address for
+ * the new link, or null when another click took it first or anything moved.
+ */
+export async function takeLinkForReissue(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+) {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return null;
+  return retryIdentityWrite(() =>
+    database.transaction(async (tx) => {
+      const intent = await lockSignupLinkIntent(tx, parsed.intentId);
+      if (!intent?.email || intent.state !== "pay_expired" || !lostOffer(intent, parsed.secretHash))
+        return null;
+      if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, input.now)))
+        return null;
+      return intent.email;
+    }),
+  );
 }
 
 /** What a click may do with Stripe, decided under the intent row lock. At most
@@ -1318,4 +1394,37 @@ async function releaseSignupAttempt(database: Database, lapsed: LapsedAttempt, n
       );
     return true;
   });
+}
+
+const stuckCounts = z.object({
+  guest: z.coerce.number().int().nonnegative(),
+  signedIn: z.coerce.number().int().nonnegative(),
+});
+
+/**
+ * Team creates still `pay_opening` once their create can no longer be
+ * replayed: 23 hours after the attempt began, or with no start time at all.
+ * Every click on one answers pending, and only the audited manual resolution
+ * moves it on (CHECKOUT.md). Retention keeps these rows, so the same ones are
+ * counted every day until they are resolved. Counts only: no identity, buyer
+ * or session leaves this read. Guests have no `userId`.
+ */
+export async function countStuckTeamCreates(database: Database, now: Date) {
+  const cutoff = new Date(now.getTime() - CREATE_REPLAY_WINDOW_MS);
+  const rows = await database
+    .select({
+      guest: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NULL), 0)`,
+      signedIn: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NOT NULL), 0)`,
+    })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.state, "pay_opening"),
+        or(
+          isNull(nativeSignupIntents.attemptStartedAt),
+          lte(nativeSignupIntents.attemptStartedAt, cutoff),
+        ),
+      ),
+    );
+  return stuckCounts.parse(rows[0] ?? { guest: 0, signedIn: 0 });
 }

@@ -8,7 +8,9 @@
 //   revocation, never a manual one;
 // - active rows not stamped by this run are revoked as absent from the
 //   export, unless that would revoke more than MASS_REVOKE_FRACTION of active
-//   rows without --allow-mass-revoke.
+//   rows without --allow-mass-revoke. A member held by the suppression list isn't
+//   stamped either, so their active token is revoked. That is right for someone
+//   erased. `liftedButHeld` counts those with a lift, for whom it may be wrong.
 
 import { isImportIdentitySuppressed } from "@egghead/core/erasure-suppression";
 import { mysqlSuppressionLookup } from "../access/erasure-suppression";
@@ -19,6 +21,7 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2";
 
 import { assertDatabaseUrlForRuntime, createEggheadMysqlConnection } from "../db/local-docker";
 import { getEnv } from "../env";
+import { mapInOrder } from "../subscriptions/grants/in-order";
 import {
   ABSENT_FROM_EXPORT_REASON,
   legacyFeedTokenId,
@@ -31,7 +34,15 @@ import {
 type UserMatchRow = RowDataPacket & { id: string; email: string; legacyRailsUserId: unknown };
 type CountRow = RowDataPacket & { count: number | string };
 type MysqlConnection = Awaited<ReturnType<typeof createEggheadMysqlConnection>>;
-type BatchOutcome = { matched: number; matchedRailsIds: string[]; affectedRows: number };
+type BatchOutcome = {
+  matched: number;
+  matchedRailsIds: string[];
+  /** Members here whom the suppression list keeps out. */
+  held: number;
+  /** Of those, the ones with a lift on at least one of their two addresses. */
+  liftedButHeldRailsIds: string[];
+  affectedRows: number;
+};
 
 const BATCH = 500;
 const RAILS_SOURCE = "rails_authentication_token";
@@ -79,27 +90,48 @@ export async function importBatch(
     const key = railsUserIdKey(user.legacyRailsUserId);
     if (key) userByRailsId.set(key, user);
   }
-  const { check, contains } = mysqlSuppressionLookup(connection);
+  const lookup = mysqlSuppressionLookup(connection);
   const decisions = await Promise.all(
     batch.map(async (row) => {
       const user = userByRailsId.get(row.railsUserId);
-      if (
-        !user ||
-        (await isImportIdentitySuppressed({
-          identities: [{ hmac: row.emailHmac, contains }, { email: user.email }],
-          check,
-        }))
-      )
-        return null;
-      return { ...row, userId: user.id };
+      if (!user) return null;
+      const { check, contains, lifted } = lookup.forAccount(row.railsUserId);
+      const held = await isImportIdentitySuppressed({
+        identities: [{ hmac: row.emailHmac, contains }, { email: user.email }],
+        check,
+      });
+      return { ...row, userId: user.id, held, lifted: lifted() };
     }),
   );
-  const matches = decisions.filter((row) => row !== null);
-  const matchedRailsIds = matches.map((row) => row.railsUserId);
-  if (!input.apply || matches.length === 0) {
-    return { matched: matches.length, matchedRailsIds, affectedRows: 0 };
+  const members = decisions.filter((row) => row !== null);
+  const matches = members.filter((row) => !row.held);
+  const outcome = {
+    matched: matches.length,
+    matchedRailsIds: matches.map((row) => row.railsUserId),
+    held: members.length - matches.length,
+    liftedButHeldRailsIds: members
+      .filter((row) => row.held && row.lifted)
+      .map((row) => row.railsUserId),
+  };
+  if (!input.apply || matches.length === 0) return { ...outcome, affectedRows: 0 };
+  await connection.beginTransaction();
+  try {
+    await lookup.confirmLifts();
+    const affectedRows = await upsertTokens(connection, matches, input.importId);
+    await connection.commit();
+    return { ...outcome, affectedRows };
+  } catch (error) {
+    // A lost connection rolls back by itself; the first error is the one to report.
+    await connection.rollback().catch(() => undefined);
+    throw error;
   }
+}
 
+async function upsertTokens(
+  connection: MysqlConnection,
+  matches: readonly (LegacyFeedTokenExportRow & { userId: string })[],
+  importId: string,
+) {
   // MySQL applies ON DUPLICATE KEY assignments left to right, so the
   // revocation checks must run before tokenSha256 is overwritten.
   const [result] = await connection.query<ResultSetHeader>(
@@ -131,7 +163,7 @@ export async function importBatch(
         row.railsUserId,
         row.tokenSha256,
         RAILS_SOURCE,
-        input.importId,
+        importId,
         row.emailSha256,
       ]),
       ABSENT_FROM_EXPORT_REASON,
@@ -139,7 +171,21 @@ export async function importBatch(
     ],
   );
 
-  return { matched: matches.length, matchedRailsIds, affectedRows: result.affectedRows };
+  return result.affectedRows;
+}
+
+/** Active imported rows that belong to these Rails users. */
+async function countActive(connection: MysqlConnection, railsIds: readonly string[]) {
+  const counts = await Promise.all(
+    chunk(railsIds).map((ids) =>
+      count(
+        connection,
+        `SELECT COUNT(*) AS count FROM egghead_LegacyFeedToken WHERE source = ? AND revokedAt IS NULL AND legacyRailsUserId IN (${ids.map(() => "?").join(", ")})`,
+        [RAILS_SOURCE, ...ids],
+      ),
+    ),
+  );
+  return counts.reduce((total, value) => total + value, 0);
 }
 
 /** Active imported rows whose Rails user is not among `presentRailsIds` (dry run). */
@@ -149,16 +195,7 @@ async function countAbsentActive(connection: MysqlConnection, presentRailsIds: r
     "SELECT COUNT(*) AS count FROM egghead_LegacyFeedToken WHERE source = ? AND revokedAt IS NULL",
     [RAILS_SOURCE],
   );
-  const presentCounts = await Promise.all(
-    chunk(presentRailsIds).map((ids) =>
-      count(
-        connection,
-        `SELECT COUNT(*) AS count FROM egghead_LegacyFeedToken WHERE source = ? AND revokedAt IS NULL AND legacyRailsUserId IN (${ids.map(() => "?").join(", ")})`,
-        [RAILS_SOURCE, ...ids],
-      ),
-    ),
-  );
-  return { active, absent: active - presentCounts.reduce((total, value) => total + value, 0) };
+  return { active, absent: active - (await countActive(connection, presentRailsIds)) };
 }
 
 export type LegacyFeedTokenImportSummary = {
@@ -169,6 +206,12 @@ export type LegacyFeedTokenImportSummary = {
   rejected: Record<string, number>;
   matchedCbUsers: number;
   unmatchedRailsUsers: number;
+  /** Members here whom the suppression list keeps out. */
+  suppressedByErasure: number;
+  /** Of those, members with a lift that isn't enough for the import: it covers only one of
+   * their two addresses, or it came from a sign-in and names no Rails account.
+   * `activeTokens` counts the ones who have a working feed today. The sync revokes it. */
+  liftedButHeld: { members: number; activeTokens: number };
   affectedRows: number;
   activeBeforeRevocation: number;
   absentFromExport: number;
@@ -214,11 +257,15 @@ export async function runLegacyFeedTokenImport(input: {
   const connection = await createEggheadMysqlConnection();
 
   try {
-    // mysql2 runs commands on one connection in order, so this stays serial.
-    const outcomes = await Promise.all(
-      chunk(rows).map((batch) => importBatch(connection, batch, { apply, importId })),
+    // One connection, and each batch is a transaction, so they take turns.
+    const outcomes = await mapInOrder(chunk(rows), (batch) =>
+      importBatch(connection, batch, { apply, importId }),
     );
     const matched = outcomes.reduce((total, outcome) => total + outcome.matched, 0);
+    const held = outcomes.reduce((total, outcome) => total + outcome.held, 0);
+    const liftedButHeld = outcomes.flatMap((outcome) => outcome.liftedButHeldRailsIds);
+    // Counted before the revocation below.
+    const liftedButHeldActive = await countActive(connection, liftedButHeld);
     const written = outcomes.reduce((total, outcome) => total + outcome.affectedRows, 0);
 
     let activeBeforeRevocation: number;
@@ -271,7 +318,9 @@ export async function runLegacyFeedTokenImport(input: {
       parsed: rows.length,
       rejected: rejectedByReason,
       matchedCbUsers: matched,
-      unmatchedRailsUsers: rows.length - matched,
+      unmatchedRailsUsers: rows.length - matched - held,
+      suppressedByErasure: held,
+      liftedButHeld: { members: liftedButHeld.length, activeTokens: liftedButHeldActive },
       affectedRows: written,
       activeBeforeRevocation,
       absentFromExport,

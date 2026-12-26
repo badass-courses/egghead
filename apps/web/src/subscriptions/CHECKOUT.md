@@ -57,8 +57,9 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
-The portal cancel flow, the adopted team owner's portal and the guest owner's
-portal add request fields (`flow`, `adopted-portal`, `guest-portal`). Deploy
+The portal cancel flow, the adopted team owner's portal, the guest owner's
+portal and the portal for plans bought on the old site add request fields
+(`flow`, `adopted-portal`, `guest-portal`, `rails-portal`). Deploy
 builder before web: builder's strict request schema answers an unknown field
 with 400, which web shows as the billing unavailable notice. Pausing sales never
 closes a portal.
@@ -76,7 +77,17 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
-The guest owner's and adopted team owner's portals accept only an `active`,
+A plan bought on the old site stays with Rails. Web proves the imported owner
+and sends `rails-portal`. Builder opens the same pages only while Rails owns the
+Stripe customer and no handover is scheduled, and writes nothing to Stripe. Each
+event still goes to whoever owned the customer when it happened.
+
+The Manage page for `https://egghead.io` must show past invoices, and the one
+for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
+apex Manage profile before the domain moves.** Until it reads back on, builder
+opens no Manage page there. The cancel-only profile keeps it off at both.
+
+The guest owner's, adopted team owner's and old-site portals accept only an `active`,
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
 being set to cancel a plan after its last failed retry, never to mark it unpaid.
 
@@ -241,8 +252,8 @@ a second payment route. Keep server headers and replies out of logs.
    The create-only operation requires an existing live default, reuses the
    tagged profile on retry and refuses duplicates. Verify the default stayed
    unchanged. The individual profile allows payment-method changes and
-   cancellation at period end without proration. It disables plan switching,
-   buyer changes and invoice history. The member's latest invoice is on
+   cancellation at period end without proration. It disables plan switching
+   and buyer changes, and shows past invoices only at the apex. The member's latest invoice is on
    `/profile`. The separate cancel-only profile is created by the billing
    operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
@@ -757,11 +768,17 @@ same name.
 - **`signup-closed-unchecked`: act now.** Builder closed the session, or may
   have: its close failed and so did the read after it. Or it found the session
   just closed by another click. Either way the read failed or took more than
-  3 s, so nothing says whether money can still come in. The line carries only
-  `reference`, the session's support reference (the first 12 characters of the
-  SHA-256 of its id), and never the buyer. When the close itself failed, it also
-  carries Stripe's `closeType` and `closeCode` for that failure (`none` when
-  Stripe gave none). Web logs only the failed request, never the session:
+  3 s, so nothing says whether money can still come in. It also alerts when the
+  close lost its connection, got a 500 from Stripe, or took more than 5 s
+  (builder then gives up on it), and the read after it still found the session
+  `open`: Stripe may finish that close later. The line carries only `reference`, the session's support
+  reference (the first 12 characters of the SHA-256 of its id), and never the
+  buyer. When the close failed and the read after it failed or found it
+  `open`, the line also carries `closeType` and `closeCode` for the close:
+  Stripe's, `CloseLimit` when builder gave up after 5 s, and `none` when there
+  was none. A later billing read that fails leaves them out, so their absence
+  doesn't mean the close worked.
+  Web logs only the failed request, never the session:
   - a signup click alerts `signup-checkout-failed`;
   - a team click logs `[team] Kept a refused checkout attempt`;
   - a signed-in individual checkout logs its kept-reservation line with
@@ -770,9 +787,11 @@ same name.
   Find the session on the buyer's `NativeSignupIntent` row (its `sessionId`), on
   their organization's checkout reservation, or as the newest Checkout Session on
   their Stripe customer, and check that its reference matches. Look the session
-  up first. If it is still `open`, the close did not land, and the buyer's next
-  click will try again. Otherwise read its subscription and invoices fresh, and
-  follow the `still-payable` steps above.
+  up first. If it is still `open`, the close did not land: there is nothing to
+  repair, and the buyer's next click will try again. While Stripe is failing,
+  each click can raise this line again: repeats with the same `reference` are
+  one case. If it is `complete`, the buyer paid: cancel and void nothing. Otherwise read its subscription and invoices fresh, and follow the
+  `still-payable` steps above.
 
 Rotate the Pro prices only with native signup off (unset
 `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
@@ -861,9 +880,21 @@ says who acts:
 - `plan-running`: a running or just-paid plan. Normal; the buyer is a member.
 - `unpaid-invoice`: Stripe can still take a payment. Support chases it.
 - `not-this-reservation` or `unknown-state`: a bug. Tell the engineers.
+- `declined-open`: a card was tried on the open session and the close failed,
+  so its plan may still take money. Builder may have refused it: look for
+  `individual-expired-still-payable` or `individual-closed-unchecked` at the
+  same time and follow it. That line may be missing, because a network failure
+  gets this label too. Then read the session in Stripe. A retry settles it only
+  once Stripe has ended the plan and voided its invoice. If the close did land,
+  the retry finds the session `expired` and logs `unpaid-invoice` while the
+  plan is still `incomplete`.
+- `no-merchant-account`: the Pro product has no merchant account, so a lost
+  session can't be looked up. A configuration fault: tell the engineers.
 - `unreadable-history` (more than one page of sessions, or two for one token),
-  `changed` (a newer reservation arrived), and `stripe-error`, `close-error` or
-  `database-error` for whichever step failed. A retry may settle it.
+  `changed` (a newer reservation arrived), and `stripe-error` or `close-error`
+  for whichever step failed. A retry may settle it.
+- `unexpected-error`: anything else, a database read or write or a bug. A retry
+  may settle a passing database fault; if it repeats, tell the engineers.
 
 The other way round, a team attempt mirrors itself onto the personal
 organization, and that mirror never expires on its own. In a signed-in
@@ -894,9 +925,10 @@ Both carry only the error's fixed fields.
 Signed-in buyers who still wait, with no automatic way out (none is new: before
 this change they waited too):
 
-- **A team create pinned with no session** (`pay_opening`): after 23 hours, once
-  Stripe confirms no session for that checkout key, Lockjaw records
-  `no_session_created` through the audited manual resolution (below).
+- **A team create pinned with no session** (`pay_opening`): after 23 hours,
+  `native-signup.team-create.stuck` counts it daily. Once Stripe confirms no
+  session for that checkout key, Lockjaw records `no_session_created` through
+  the audited manual resolution (below).
 - **No saved customer** for a `pay_open` attempt,
 - **an email changed since the team attempt** (the identity lookup finds no
   row for the new address), and
@@ -957,24 +989,49 @@ any other attempt doesn't count. So a `plan-ending` answer on a recorded close
 should end by itself within a day. If it doesn't, that's a bug: Support passes
 the account and the time of the team attempt to the engineers.
 
+**Engineers: a `pay_expired` row found paid with no audit row.** The click
+answers `already-paid` and alerts `guest-team-expired-paid`, every time, so the
+buyer can't buy again. Repair it by hand only once all of this is true:
+
+1. In Stripe, every payment on the team session's subscription was refunded in
+   full, and each refund shows `succeeded`, not `pending`. The subscription has
+   ended (`canceled` or `incomplete_expired`). No invoice on it is `draft`,
+   `open` or `uncollectible`, because a canceled subscription can keep an open
+   invoice that someone can still pay. Void an `open` or `uncollectible` one.
+   Stripe can't void a draft, and can't delete one that belongs to a
+   subscription: finalize it with `auto_advance` off, so Stripe doesn't try to
+   collect it, then void it.
+2. In one transaction, lock the buyer's `egghead_NativeSignupIntent` row
+   (`SELECT ... FOR UPDATE`). Check it is still `pay_expired`, with the same
+   identity, attempt and `sessionId` as the session you checked. If anything
+   differs, stop: another click or tool moved it.
+3. Still in that transaction, clear `sessionId` and `sessionExpiresAt`, and
+   commit. The row is now a released attempt, so the next link starts a fresh
+   individual attempt.
+4. Issue a new link: the buyer confirms their email again on the pricing page.
+   Yolk tells them, with the refund already on its way.
+
 Web logs `[signup] Cleared an abandoned team checkout` with `outcome` and
 `reopened`, or `[signup] Kept a team checkout attempt` with `reason` and, for a
 refused or failed close, only the error's fixed fields.
 
 For Support:
 
-- **A discounted link sent while a guest's team checkout is still open** never
-  reaches the click: the team attempt holds the row, so the discount isn't
-  stored with the link, and the page sends the buyer to pricing with
-  `error=offer-changed`. Every new discounted link does the same while that team
-  checkout stays open (this predates the settle). A full-price link works: its
-  click closes the team checkout, but at full price. Until that is fixed,
-  Support passes it to the engineers, who close the team attempt by hand. The
-  buyer's next discounted link then works, since issue stores the discount on
-  a closed team attempt.
+- **A discounted link sent while a guest's team checkout is still open** can't
+  store its discount: the team attempt holds the row. Its page shows the
+  current offer for the link's discount instead. The click checks that offer
+  again first: if it changed (a coupon withdrawn or expired, another country, a
+  new amount), the buyer goes to pricing with `error=offer-changed` and the team
+  checkout is left alone. Otherwise the click closes the team checkout, as any
+  link's click does, and emails a new link with the discount stored, sent during
+  the click. The buyer sees the check-email page only once that email went. If
+  it couldn't be sent, they see `error=checkout-retry`; the team checkout is
+  closed by then, so a new start from pricing stores the discount and works.
+  Two clicks at once send one email; the other sees `checkout-pending`.
 - **A guest team create that never answered** (`pay_opening`) answers
-  `checkout-pending` on every click, and nothing alerts on it. After 23 hours,
-  Lockjaw resolves it as above.
+  `checkout-pending` on every click. After 23 hours
+  `native-signup.team-create.stuck` counts it daily, and Lockjaw resolves it
+  as above.
 - **`alert=guest-team-expired-paid`** with `reference` is a bug. A signed-out
   buyer's link found their team session complete or paid, on a row recorded as
   closed with no refund close for that attempt. They were sent to the thanks
@@ -1058,6 +1115,20 @@ apps refuse one longer than 35 minutes plus 15 seconds.
   That doesn't help buyers who already have an unpaid attempt, so also list every
   attempt still `pay_opening` or `pay_open` before rolling back. Piston uses the
   list to get those buyers unstuck afterwards.
+
+A signed-in individual session closes 35 minutes after its reservation, too. Web
+pins the time when it reserves the attempt (`checkoutExpiresAt`) and sends that
+same value on every create of the attempt, because Stripe's create key depends
+only on the attempt. A reservation made before this has no pin and never gets
+one: its create replays exactly as it was first sent, and that session lasts 24
+hours. Builder refuses a session that would close at any other time.
+
+- **Builder had to be live first.** It parses requests strictly, and one from
+  before the pin refuses the field, so every signed-in individual checkout fails.
+- **To roll back, roll web back first,** then builder if needed. An older web
+  replays an attempt still inside its two pending minutes without the pin, under
+  the same key, and Stripe refuses the changed request: that buyer sees a
+  checkout error until the two minutes pass. Nobody is charged twice.
 
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
@@ -1326,6 +1397,17 @@ The release step runs only after the retention sweep succeeds. If the sweep
 exhausts its retries, that day's release is skipped too, under the sweep's own
 `native-signup-retention-retries-exhausted` alert. A failed release never undoes
 a sweep.
+
+Last, the run counts team creates, guest or signed-in, still `pay_opening` 23
+hours after the attempt began, or with no start time. By then the create can't
+be replayed, every click answers `checkout-pending`, and nothing moves the
+attempt on. `native-signup.team-create.stuck` carries only the `guest` and
+`signedIn` counts. Retention keeps these rows, so it alerts daily until each
+one is resolved. Find them as `pay_opening` rows on `NativeSignupIntent` whose
+`attemptStartedAt` is more than 23 hours old or null; a row with a `userId` is
+a signed-in buyer's. Resolve each through the audited manual resolution under
+"Paid team delivery and production team writes" (a lost create). The count is
+a read only, and runs only after the release step succeeds.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:
