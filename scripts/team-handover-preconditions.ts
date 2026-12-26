@@ -116,7 +116,7 @@ export function syntheticExport(): RailsAccessExport {
   const proHolders = ["1", "2"].map((railsUserId) => ({ kind: "pro_holder", railsUserId }));
   const manifest = {
     kind: "manifest",
-    format: "egghead-rails-access-export/v3",
+    format: "egghead-rails-access-export/v4",
     exportedAt: "2026-11-19T11:00:00.000Z",
     counts: {
       user: users.length,
@@ -142,6 +142,7 @@ export const EMPTY_SNAPSHOT: CbSnapshot = {
   memberships: [],
   organizationIds: [],
   handedOver: [],
+  movedOffExportEmail: [],
 };
 
 /** True when an op writes into the team (its organization, source or rows). */

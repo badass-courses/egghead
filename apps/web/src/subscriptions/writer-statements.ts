@@ -14,6 +14,8 @@ const membershipStatements = new Set([
   "select `egghead_OrganizationMembership`.`userId`, `egghead_OrganizationMembership`.`invitedById`, `egghead_OrganizationMembership`.`fields`, `egghead_Role`.`name`, `egghead_Role`.`active`, `egghead_Role`.`deletedAt`, `egghead_OrganizationMembershipRole`.`active`, `egghead_OrganizationMembershipRole`.`deletedAt` from `egghead_OrganizationMembership` inner join `egghead_OrganizationMembershipRole` on (`egghead_OrganizationMembershipRole`.`organizationMembershipId` = `egghead_OrganizationMembership`.`id` and `egghead_OrganizationMembershipRole`.`organizationId` = ?) inner join `egghead_Role` on (`egghead_Role`.`id` = `egghead_OrganizationMembershipRole`.`roleId` and `egghead_Role`.`organizationId` = ? and `egghead_Role`.`name` = ?) where `egghead_OrganizationMembership`.`organizationId` = ? limit ? for update",
   "select `organizationId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`userId` = ? limit ? for update",
   "update `egghead_NativeSignupIntent` set `sessionExpiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // The guest settle: did the refund tool close this exact attempt?
+  "select `id` from `egghead_PaymentResolution` where (`egghead_PaymentResolution`.`attemptId` = ? and `egghead_PaymentResolution`.`outcome` = ?) limit ?",
   // Versioned buyer lock. Every update follows the identity primary-key lock.
   "insert into `egghead_PaymentResolution` (`id`, `attemptId`, `outcome`, `reviewer`, `reason`, `resolvedAt`) values (?, ?, ?, ?, ?, ?)",
   "select `intentId`, `state`, `userId`, `email`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
@@ -83,9 +85,11 @@ const membershipStatements = new Set([
   "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
   "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
-  "select `attemptOrder` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` > ?) limit ?",
+  "select `attemptOrder` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` in (?) and (`egghead_NativeSignupIntent`.`state` <> ? or `egghead_NativeSignupIntent`.`userId` is null) and `egghead_NativeSignupIntent`.`expiresAt` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attemptOrder` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Issue, after the refund tool closed this guest's team attempt.
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // M7: the start reads the bound account with the intent.
   "select `intentId`, `attemptOrder`, `state`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
@@ -122,6 +126,9 @@ const membershipStatements = new Set([
   // itself bound to that identity. Sol r3 pay p4: the same read names a
   // fulfilling session's replay. Sol r3 pay p7: a park never restarts a park.
   "select `identityHmac`, `state`, `sessionId`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
+  // The checkout page's read for a discounted link that lost its offer
+  // (quotedLinkLostOffer): no lock, no write.
+  "select `identityHmac`, `state`, `userId`, `attemptOrder` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` not in (?))",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
@@ -129,9 +136,23 @@ const membershipStatements = new Set([
   // on attempt and `opening` (p1), and the current-session read after a lost record.
   "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, ?, default, default, default, ?, ?, ?)",
   "select `attempt`, `sessionId` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
-  "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt`, `attemptOrder` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
-  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt`, `attemptOrder`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
+  // A guest's closed team attempt: the claim starts a fresh individual attempt
+  // and clears the team session.
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // The link holder's settled team close gives back the offer they hold
+  // (reopenGuestOffer), under the intent lock, after the link and suppression reads.
+  "update `egghead_NativeSignupIntent` set `email` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
+  // The link holder's team attempt (guestTeamAttemptForLink): the link is read, never spent.
+  "select `token`, `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
+  // The daily count of team creates stuck past their replay window
+  // (countStuckTeamCreates): counts only, no row leaves the query.
+  "select COALESCE(SUM(`userId` IS NULL), 0), COALESCE(SUM(`userId` IS NOT NULL), 0) from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and (`egghead_NativeSignupIntent`.`attemptStartedAt` is null or `egghead_NativeSignupIntent`.`attemptStartedAt` <= ? or `egghead_NativeSignupIntent`.`sessionExpiresAt` <= ?))",
+  // The daily read of team sessions still pay_open past expiry
+  // (openTeamSessionsPastExpiry): session ids only, newest first, capped.
+  "select `sessionId` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionId` is not null and `egghead_NativeSignupIntent`.`sessionExpiresAt` <= ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` > ?) order by `egghead_NativeSignupIntent`.`sessionExpiresAt` desc limit ?",
   // PR 172 H6: the recorded session never shortens the intent's expiry.
   "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = GREATEST(`egghead_NativeSignupIntent`.`expiresAt`, ?), `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
   "update `egghead_NativeSignupIntent` set `sessionExpiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`sessionExpiresAt` is null)",
@@ -146,8 +167,13 @@ const membershipStatements = new Set([
   "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
   "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+  // An address an operator moved a member off never starts a second account.
+  "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
   // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
   "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
+  // A buyer whose payment arrived is never sent to pay again. The session is
+  // read too, so Stripe can say whether an open order was paid.
+  "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
 ]);
 
 export function statementTemplate(sql: string) {
@@ -183,6 +209,10 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
   ],
   [
     "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
+    () => [0],
+  ],
+  [
+    "select `token`, `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ?",
     () => [0],
   ],
 ]);

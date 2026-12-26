@@ -84,6 +84,7 @@ const payment = z.discriminatedUnion('action', [
 		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional(),
 		apex: z.literal(true).optional(),
 		lapsedReturner: z.literal(true).optional(),
+		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
@@ -127,6 +128,21 @@ const payment = z.discriminatedUnion('action', [
 		apex: z.literal(true).optional(),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('rails-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('guest-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		signupIntentId: z.uuidv4(),
 		flow: z.literal('cancel').optional(),
 	}),
 ])
@@ -199,7 +215,11 @@ export async function handleMembershipRequest(
 		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
 		// Pausing new sales keeps every existing member's portal open.
-		const portal = operation.action === 'portal' || operation.action === 'adopted-portal'
+		const portal =
+			operation.action === 'portal' ||
+			operation.action === 'adopted-portal' ||
+			operation.action === 'rails-portal' ||
+			operation.action === 'guest-portal'
 		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (
 			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || portal) &&

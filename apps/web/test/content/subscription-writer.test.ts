@@ -674,7 +674,7 @@ describe("Payments from the production membership writer", () => {
       });
       const services = {
         configuration: { live: true },
-        adapter: { getMerchantCustomerForUserId: mapping },
+        db: {},
         payments: {
           stripe: {
             checkout: { sessions: { retrieve } },
@@ -708,6 +708,9 @@ describe("Payments from the production membership writer", () => {
       }));
       vi.doMock("../../src/subscriptions/checkout", () => ({
         verifyHostedMembershipPrice: async () => ({}),
+        // The account-scoped lookup the writer allows, for this merchant only.
+        findMembershipCustomer: async (_db: unknown, userId: string, account: string) =>
+          account === "merchant" ? mapping(userId) : null,
       }));
       vi.doMock("../../src/signup/native-signup-runtime", () => ({
         nativeSignupStartAvailable: () => process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] === "1",
@@ -865,13 +868,20 @@ describe("Payments from the production membership writer", () => {
   it("signs the expected apex for checkout and portal without supplying a URL", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
     const adopted = { ...portal, action: "adopted-portal", flow: "cancel" } as const;
+    const guest = {
+      ...portal,
+      action: "guest-portal",
+      signupIntentId: "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+    } as const;
     send
       .mockImplementationOnce(reply(hosted))
+      .mockImplementationOnce(reply({ url: portalUrl }))
       .mockImplementationOnce(reply({ url: portalUrl }))
       .mockImplementationOnce(reply({ url: portalUrl }));
     await builderCheckout(checkout);
     await builderPortal(portal);
     await builderPortal(adopted);
+    await builderPortal(guest);
     const verified = await Promise.all(
       send.mock.calls.map(([url, init]) =>
         verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
@@ -881,6 +891,7 @@ describe("Payments from the production membership writer", () => {
       { ...checkout, apex: true },
       { ...portal, apex: true },
       { ...adopted, apex: true },
+      { ...guest, apex: true },
     ]);
   });
 

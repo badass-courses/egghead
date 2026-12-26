@@ -16,6 +16,7 @@ import SignupCheckout from "../../src/app/signup/checkout/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import Thanks from "../../src/app/thanks/subscription/page";
 import GuestThanks from "../../src/app/signup/thanks/page";
+import CheckoutSupport from "../../src/app/checkout/support/page";
 
 const f = vi.hoisted(() => ({
   writes: vi.fn(),
@@ -30,6 +31,7 @@ const f = vi.hoisted(() => ({
   route: vi.fn(),
   reserve: vi.fn(),
   advance: vi.fn(),
+  settle: vi.fn(),
   open: vi.fn(),
   expire: vi.fn(),
   retrieve: vi.fn<(id: string, ...args: unknown[]) => Promise<Record<string, unknown>>>(),
@@ -71,7 +73,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProduct: async () => ({ prices: [{ id: "egghead-pro-annual" }] }),
   getMembershipServices: () => ({
     configuration: { live: true },
-    adapter: { getMerchantCustomerForUserId: async () => null, getProduct: async () => null },
+    adapter: { getProduct: async () => null },
     payments: {
       stripe: {
         checkout: {
@@ -110,6 +112,7 @@ vi.mock("../../src/subscriptions/database", () => ({
   getMembershipSqlClient: vi.fn(),
 }));
 vi.mock("../../src/subscriptions/checkout", () => ({
+  findMembershipCustomer: async () => null,
   membershipBuyerRefusal: async () => null,
   membershipCheckoutCustomer: async () => "cus_synthetic",
   verifyHostedMembershipPrice: vi.fn(),
@@ -126,6 +129,11 @@ vi.mock("../../src/subscriptions/volume-price", () => ({
 vi.mock("../../src/subscriptions/pilot", () => ({
   hasOverlappingBilling: async () => false,
   membershipPortalConfiguration: vi.fn(),
+}));
+// Settling an old individual reservation is proven on the real writer in
+// team-checkout.mysql.test.ts; here only its answer matters.
+vi.mock("../../src/subscriptions/individual-settle", () => ({
+  settleIndividualReservation: f.settle,
 }));
 vi.mock("../../src/subscriptions/team-attempt-store", () => ({
   reservePaymentAttempt: f.reserve,
@@ -222,6 +230,7 @@ beforeEach(() => {
   f.subscription.mockResolvedValue(null);
   f.products.mockResolvedValue([{ id: "egghead-pro", name: "Pro", fields: {}, prices }]);
   f.route.mockResolvedValue({ kind: "existing_cb_account" });
+  f.settle.mockResolvedValue("proceed");
   f.reserve.mockResolvedValue({ kind: "create", attempt: attempt() });
   f.open.mockResolvedValue({
     url: "https://checkout.stripe.com/synthetic",
@@ -361,6 +370,23 @@ it("carries the selection through lost login and signed-in resume", async () => 
   });
   expect(f.advance).toHaveBeenCalledOnce();
 });
+it("settles an old individual checkout before reserving a signed-in team", async () => {
+  f.settle.mockResolvedValue("pending");
+  const pending = teamPricing(choice) + "&error=checkout-pending";
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:" + pending);
+  expect(f.settle.mock.calls[0]?.[1]).toEqual({
+    kind: "signed",
+    userId: owner.id,
+    organizationId: "org",
+  });
+  // The individual flow's own words. As for any pending checkout, no form is offered.
+  const html = await page(Object.fromEntries(new URL(pending, origin).searchParams));
+  expect(html).toContain("Another checkout is still open or being processed. Try again shortly.");
+  expect(html).not.toContain("Subscribe for");
+  f.settle.mockResolvedValue("support");
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
 it("does not expose a hosted URL when the lock is lost or billing is ambiguous", async () => {
   f.advance.mockResolvedValue(null);
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
@@ -391,6 +417,36 @@ it("resumes only the recorded session and waits for expiry before a replacement"
   );
   expect(f.open).toHaveBeenCalledOnce();
 });
+it.each(["guest", "signed-in"])(
+  "sends a %s buyer who has already paid to Support when the old checkout can't be closed",
+  async (buyer) => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const guest = buyer === "guest";
+    const old = { attempt: attempt(guest), sessionId: "cs_synthetic" };
+    f.retrieve.mockResolvedValue({ customer: "cus_synthetic", status: "complete" });
+    f.reserve.mockResolvedValue({ kind: "inspect", ...old });
+    f.expire.mockRejectedValue(new Error("No answer about owner@example.test"));
+    const fields = form();
+    if (guest) {
+      f.user.mockResolvedValue(null);
+      f.route.mockResolvedValue({ kind: "cb_new" });
+      f.inbox.mockResolvedValue(owner.email);
+      fields.set("t", "synthetic");
+    }
+    await expect(
+      (guest ? continueNativeSignupCheckout : startSubscriptionCheckout)(fields),
+    ).rejects.toThrow(new Error("redirect:/checkout/support"));
+    expect(f.expire.mock.calls[0]?.[0]).toMatchObject({
+      action: guest ? "expire-team-signup-checkout" : "expire-team-checkout",
+      sessionId: old.sessionId,
+    });
+    expect(f.open).not.toHaveBeenCalled();
+    // Nothing about the buyer or the cause.
+    expect(errors.mock.calls).toEqual([["Team checkout needs review"]]);
+    errors.mockRestore();
+    expect(await render(<CheckoutSupport />)).toContain('href="mailto:support@egghead.io"');
+  },
+);
 it("refuses a guest team checkout in a signed-in account before reading the guest inbox", async () => {
   const guest = form();
   guest.set("t", "synthetic");
@@ -423,6 +479,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     route: f.route,
     intentStoreReady: async () => true,
     identityHmac: async () => "synthetic",
+    hasHeldPayment: async () => false,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",
@@ -457,6 +514,9 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
   expect(await planSignupStartEmail(input, deps)).toEqual({
     kind: "team_support",
     url: origin + "/checkout/support",
+  });
+  expect(await planSignupStartEmail(input, { ...deps, hasHeldPayment: async () => true })).toEqual({
+    kind: "payment_received",
   });
 });
 it("uses a fixed welcome destination and keeps guest thanks anonymous during a pause", async () => {

@@ -13,6 +13,15 @@ export const PAYMENT_STATES = [
   "pay_fulfilled",
   "pay_expired",
 ] as const;
+/** The buyer paid, and Support or a retry still has to finish it. */
+export const HELD_PAYMENT_STATES = ["parked", "paid_pending", "pay_parked"] as const;
+export function isHeldPayment(state: string) {
+  return HELD_PAYMENT_STATES.some((value) => value === state);
+}
+/** A checkout this buyer can still pay, or has just paid: only Stripe knows. */
+export function isOpenPayment(state: string) {
+  return state === "session_open" || state === "pay_open";
+}
 export function isPaymentState(state: string) {
   return PAYMENT_STATES.some((value) => value === state);
 }

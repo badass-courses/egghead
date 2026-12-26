@@ -1,5 +1,6 @@
-import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
+import { createSuppressionCheck, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { isMissingTableError } from "../db/missing-table";
 import { reportSubscriptionAlert } from "../subscriptions/alerts";
 import {
   legacyIdentityHmac,
@@ -40,7 +41,9 @@ export type RailsRouteReason =
   | "ambiguous_index"
   | "live_rails_subscription"
   /** The single Rails id already belongs to a CB user under another email. */
-  | "rails_id_already_linked";
+  | "rails_id_already_linked"
+  /** An operator moved a member off this address (db/member-email-changes.ts). */
+  | "former_address";
 
 /**
  * Where a checkout-start email goes. Every variant must produce the same
@@ -58,6 +61,8 @@ export type SignupRouteReaders = {
   /** Lifted or not, any suppression row routes to Rails until slice 2. */
   readonly isSuppressed: (emailNormalized: string) => Promise<boolean>;
   readonly cbUserExists: (emailNormalized: string) => Promise<boolean>;
+  /** True when a recorded email change moved a member off this address. */
+  readonly isFormerAddress: (emailNormalized: string) => Promise<boolean>;
   /** True when a CB user with a different email already holds this Rails id. */
   readonly railsIdHeldByOtherCbUser: (
     railsUserId: RailsUserId,
@@ -78,6 +83,7 @@ export type SignupRouteReaders = {
 export type SignupRouteReadCode =
   | "suppression_read_failed"
   | "cb_user_read_failed"
+  | "former_address_read_failed"
   | "index_read_failed";
 
 /** A routing read failed. Carries a fixed code only: no message text, no
@@ -112,7 +118,7 @@ type IndexResult =
     }
   | { readonly kind: "hits"; readonly hits: readonly LegacyIdentityHit[] };
 
-async function readIndex(
+export async function readIndex(
   readers: SignupRouteReaders,
   emailNormalized: string,
   now: number,
@@ -177,15 +183,19 @@ export async function resolveMembershipIdentity(
     return rails("rails_id_already_linked");
   if (await guarded("cb_user_read_failed", () => readers.cbUserExists(emailNormalized)))
     return { kind: "existing_cb_account" };
+  // After the account check: a member who holds this address now keeps it. With
+  // no holder, a sign-up here would start a second account beside the member's.
+  if (await guarded("former_address_read_failed", () => readers.isFormerAddress(emailNormalized)))
+    return rails("former_address");
   return only === undefined ? { kind: "cb_new" } : { kind: "cb_link", railsUserId: only };
 }
 
 /**
  * Read-only start-time routing. The flag is read from `process.env` on every
  * call; there is no parameter or factory that can turn it on. Off unless the
- * environment says exactly "1". Writes nothing, sends nothing. Suppression and
- * CB user read failures throw SignupRouteReadFailed (never evidence of
- * permission); index failures degrade to Rails.
+ * environment says exactly "1". Writes nothing, sends nothing. Suppression,
+ * CB user and former-address read failures throw SignupRouteReadFailed (never
+ * evidence of permission); index failures degrade to Rails.
  */
 export async function resolveSignupRoute(
   input: { readonly emailNormalized: string; readonly now: number },
@@ -243,6 +253,24 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
           [emailNormalized],
         );
         return storedEmails.parse(rows).some((row) => storedEmailIs(row.email, emailNormalized));
+      }),
+    isFormerAddress: (emailNormalized) =>
+      guarded("former_address_read_failed", async () => {
+        const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+        if (!key) throw new Error("Suppression key is missing");
+        const hmac = await suppressionHmac(emailNormalized, key);
+        // The states are FORMER_ADDRESS_STATES.
+        const [rows] = await client
+          .query(
+            "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
+            [hmac],
+          )
+          .catch((error: unknown) => {
+            // Before the reviewed DDL there are no recorded changes.
+            if (isMissingTableError(error)) return [[]];
+            throw error;
+          });
+        return presence.parse(rows).length > 0;
       }),
     railsIdHeldByOtherCbUser: (railsUserId, emailNormalized) =>
       guarded("cb_user_read_failed", async () => {

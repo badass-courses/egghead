@@ -1,4 +1,6 @@
 import { fulfillTeamCheckout } from "../subscriptions/team-checkout-store";
+import { recordHeldTeamOrder, reportTeamHoldUnrecorded } from "../subscriptions/team-hold";
+import { getMembershipDatabase } from "../subscriptions/database";
 import { teamCheckoutReady } from "../subscriptions/team-checkout-readback";
 import { holdTeam } from "../subscriptions/team-fulfillment";
 import { membershipTopic } from "../subscriptions/membership-events";
@@ -12,6 +14,7 @@ import { z } from "zod";
 import {
   checkoutFailureSession,
   reportSubscriptionSkip,
+  safeErrorSummary,
   SUBSCRIPTION_DATA_ERROR_CODES,
 } from "../subscriptions/alerts";
 import {
@@ -100,6 +103,8 @@ export type CheckoutCompletedDeps = {
   writesAllowed: () => boolean;
   reportFailure?: typeof reportCheckoutFailure;
   recordCollision?: (stripeSubscriptionId: string) => Promise<unknown>;
+  /** Marks a held team order as paid and held. Never throws. */
+  recordTeamHold?: (sessionId: string) => Promise<string>;
   routeEvent: (input: {
     eventId: string;
     eventCreated: number;
@@ -215,10 +220,24 @@ export async function handleCheckoutSessionCompleted(
       createdAt: stripeEvent.created,
       kind: "checkout",
     });
+  // The alert comes first, so nothing about the record can cost us the hold.
+  // A record step that runs out of retries says so, and the run still ends held.
+  const hold = async (reason: string) => {
+    await reportFailure(reason, stripeCheckoutSession.subscription);
+    const { recordTeamHold } = deps;
+    if (!recordTeamHold || !stripeCheckoutSession.metadata?.["egghead_team_evidence"]) return;
+    try {
+      await run("record held team order", async () => ({
+        outcome: await recordTeamHold(stripeCheckoutSession.id),
+      }));
+    } catch (error) {
+      const { name, type, code } = safeErrorSummary(error);
+      reportTeamHoldUnrecorded(stripeCheckoutSession.id, "failed", { name, type, code });
+    }
+  };
   const { snapshot, skipped } = await loadSnapshotStep(run, loadBilling, detail);
   if (!snapshot) {
-    if (skipped.reason !== "not-egghead")
-      await reportFailure(skipped.reason, stripeCheckoutSession.subscription);
+    if (skipped.reason !== "not-egghead") await hold(skipped.reason);
     return skipped;
   }
   // Capture permanent data errors *inside* a durable step. A thrown error
@@ -238,7 +257,7 @@ export async function handleCheckoutSessionCompleted(
         return { recorded: true };
       });
     }
-    await reportFailure(result.code, stripeCheckoutSession.subscription);
+    await hold(result.code);
     reportSubscriptionSkip(result.code, detail);
     return { status: "skipped", reason: result.code } as const;
   }
@@ -436,6 +455,12 @@ export async function runCheckoutCreation(
   return handleCheckoutSessionCompleted(stripeEventInput, (name, work) => step.run(name, work), {
     writesAllowed: membershipDeliveryAllowed,
     routeEvent: (input) => decideEventOwnership(input),
+    recordTeamHold: (sessionId) =>
+      recordHeldTeamOrder(sessionId, {
+        db: getMembershipDatabase,
+        readSession: (id) => retrieveTeamCheckoutSession(requireProvider(), id),
+        now: () => new Date(),
+      }),
     createRows: async (session, snapshot) => {
       const provider = requireProvider();
       if (session.metadata?.["egghead_team_evidence"]) {

@@ -16,7 +16,14 @@ import {
 	readTriedTeamSession,
 } from '@egghead/core/team-session'
 import type { Client, Environment } from './requests'
-import { assertSettled, readBilling } from './session-billing'
+import {
+	assertSettled,
+	assertTimeToClose,
+	CLOSE_REQUEST,
+	closeWithinLimit,
+	readAfterFailedClose,
+	readBilling,
+} from './session-billing'
 import { signupCustomer } from './signup'
 
 function refuse(): never {
@@ -82,28 +89,36 @@ const expand = { expand: ['line_items'] }
  * `incomplete` subscription on it, which Stripe ends with the session.
  */
 async function expire(stripe: Client, input: TeamExpiryRequest, product: string) {
+	const started = performance.now()
 	await teamCustomer(stripe, input, input.customerId)
 	const verify = (raw: unknown) =>
 		readTriedTeamSession(raw, input, input.customerId, product) ?? refuse()
 	const read = async () =>
 		verify(await stripe.checkout.sessions.retrieve(input.sessionId, expand))
-	const finished = async (row: ReturnType<typeof verify>) => {
+	// `justClosed`: see assertSettled.
+	const finished = async (row: ReturnType<typeof verify>, justClosed: boolean) => {
 		if (row.status === 'open') refuse()
-		if (row.status === 'expired') await assertSettled(stripe, row, 'team')
+		if (row.status === 'expired') await assertSettled(stripe, row, 'team', justClosed)
 		return { status: row.status }
 	}
 	const session = await read()
-	if (session.status !== 'open') return finished(session)
+	if (session.status !== 'open') return finished(session, false)
 	// Paid, or closed by another click, since the session was read.
-	if (!canCloseSession(await readBilling(stripe, session, 'team'))) return finished(await read())
+	if (!canCloseSession(await readBilling(stripe, session, 'team'))) return finished(await read(), true)
 	// The buyer can finish while expire is in flight. Only a fresh, fully
 	// verified terminal session resolves an ambiguous Stripe response.
-	const raw = await stripe.checkout.sessions
-		.expire(session.id, expand, {
-			idempotencyKey: 'egghead-team-expire:' + session.id,
-		})
-		.catch(() => null)
-	return finished(raw === null ? await read() : verify(raw))
+	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
+	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
+	// close is refused by Stripe and read again here.
+	assertTimeToClose(started)
+	const closed = await closeWithinLimit(stripe.checkout.sessions.expire(session.id, expand, CLOSE_REQUEST)).then(
+		(row) => ({ row }),
+		(error: unknown) => ({ error })
+	)
+	return finished(
+		'row' in closed ? verify(closed.row) : await readAfterFailedClose(read(), 'team', session.id, closed.error),
+		true
+	)
 }
 
 export async function teamPayment(

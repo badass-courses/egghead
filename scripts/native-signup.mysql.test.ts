@@ -73,7 +73,7 @@ after(async () => {
 });
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
-const { intentStoreReady, signupIdentityHmac } =
+const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
@@ -485,6 +485,8 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   try {
     // Same statement, on a schema without the table: not ready, never an error.
     assert.equal(await intentStoreReady(plain), false);
+    // Nobody has paid here yet, so a start still gets its Rails link.
+    assert.equal(await hasHeldPayment(plain, hmac(1)), false);
     // Sol r2 (data, unverified): MySQL 1146 through the retention path. The
     // runner skips and never sweeps; with its own defaults it sweeps the writer.
     const { runNativeSignupRetention } =
@@ -572,6 +574,45 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       await signupIdentityHmac(erased),
     ]);
     assert.deepEqual(await route(erased), { kind: "rails", reason: "suppressed" });
+    // An operator moved a member off this address. Every route above ran before
+    // the reviewed DDL, so a missing table recorded no changes.
+    await mapInOrder(await migration("0004-member-email-change.sql"), (statement) =>
+      db.query(statement),
+    );
+    const former = "former@example.invalid";
+    const formerHmac = await signupIdentityHmac(former);
+    // An unfinished sign-up left its intent. Retention deletes that row, and
+    // the recorded change still refuses the address.
+    issued(await issue(formerHmac, NOW, former));
+    assert.deepEqual(await route(former), { kind: "cb_new" });
+    await db.query(
+      "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, 'cb-user-1', ?, ?, 'stripe_pending')",
+      [randomUUID(), formerHmac, await signupIdentityHmac("member@example.invalid")],
+    );
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    await store.sweepNativeSignupIntents(
+      writer,
+      new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1),
+    );
+    assert.equal(await intent(formerHmac), null);
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    // The member's own address, and a later account on the old one, are accounts.
+    assert.deepEqual(await route("member@example.invalid"), { kind: "existing_cb_account" });
+    const stated = (state: string) =>
+      db.query("UPDATE egghead_MemberEmailChange SET state = ?", [state]);
+    await stated("done");
+    assert.deepEqual(await route(former), { kind: "rails", reason: "former_address" });
+    // An undo gives the address back, so the row no longer says it is former.
+    await mapInOrder(["undo_pending", "undone"], async (state) => {
+      await stated(state);
+      assert.deepEqual(await route(former), { kind: "cb_new" }, state);
+    });
+    await stated("done");
+    await db.query(
+      "INSERT INTO egghead_User (id, email, name) VALUES ('cb-user-2', ?, 'Synthetic')",
+      [former],
+    );
+    assert.deepEqual(await route(former), { kind: "existing_cb_account" });
     // With the flag off the paid route still reads fresh: a paid session finishes.
     Reflect.deleteProperty(process.env, "EGGHEAD_NATIVE_SIGNUP_ENABLED");
     assert.deepEqual(
@@ -653,6 +694,267 @@ void test("claim: a parked or fulfilled intent never opens a session", async () 
   assert.equal(await claim(parkedLink), null);
   assert.equal(await claim(fulfilledLink), null);
   assert.equal((await tokens(parked)).length, 1);
+});
+
+// A team attempt on the same identity row, as the team store leaves it: its
+// own attempt number, session and pin. The pin is not an individual order.
+const TEAM_PIN = JSON.stringify({ paymentVersion: 1, id: "team-pin", order: { kind: "team" } });
+async function asTeam(identityHmac: string, state: string, userId: string | null = null) {
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = ?, attempt = 3, attemptOrder = ?, sessionId = 'cs_live_team', sessionExpiresAt = ?, userId = ? WHERE identityHmac = ?",
+    [state, TEAM_PIN, new Date(NOW.getTime() + 3600_000), userId, identityHmac],
+  );
+}
+const SIGNUP_QUOTE = {
+  selection: "coupon:NEW",
+  key: "c".repeat(64),
+  interval: "monthly",
+  total: 2000,
+} as const;
+
+void test("claim: a guest's closed team attempt starts a fresh individual attempt, even from an older link", async () => {
+  const id = hmac(7101);
+  // Sent before the team attempt closed: the row still holds the team pin.
+  const link = issued(await issue(id));
+  await asTeam(id, "pay_expired");
+  const claimed = await claim(link);
+  assert.equal(claimed?.attempt, 4);
+  assert.deepEqual(claimed?.step, { kind: "open" });
+  assert.deepEqual(await tokens(id), []);
+  assert.deepEqual(await attemptOf(id), {
+    ...(await attemptOf(id)),
+    state: "opening",
+    attempt: 4,
+    sessionId: null,
+  });
+  assert.equal(await orderOf(id), null);
+  assert.equal(await claim(link), null);
+});
+
+void test("issue: a guest's closed team attempt takes a discounted offer, and the claim keeps it", async () => {
+  const id = hmac(7102);
+  issued(await issue(id));
+  await asTeam(id, "pay_expired");
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+      now: NOW,
+      quote: SIGNUP_QUOTE,
+    }),
+  );
+  assert.equal((await attemptOf(id))?.state, "pay_expired");
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), SIGNUP_QUOTE);
+  const claimed = await claim(link);
+  assert.deepEqual(claimed?.quote, SIGNUP_QUOTE);
+  assert.equal(claimed?.attempt, 4);
+});
+
+void test("claim: open, opening, held or signed-in team attempts never open an individual checkout", async () => {
+  const cases: Array<[number, string, string | null]> = [
+    [7103, "pay_open", null],
+    [7104, "pay_opening", null],
+    [7105, "paid_pending", null],
+    [7106, "pay_parked", null],
+    [7107, "pay_expired", "signed-in-owner"],
+  ];
+  await mapInOrder(cases, async ([n, state, userId]) => {
+    const id = hmac(n);
+    const link = issued(await issue(id));
+    await asTeam(id, state, userId);
+    assert.equal(await claim(link), null, state);
+    assert.equal((await tokens(id)).length, 1, state);
+    assert.equal((await attemptOf(id))?.state, state);
+  });
+  // The team pin of a signed-in buyer's row is never replaced by a guest offer.
+  const signed = hmac(7107);
+  issued(await issue(signed));
+  assert.equal(await orderOf(signed), TEAM_PIN);
+});
+
+void test("guest team attempt for a link: only a valid, unused link finds it, and nothing is spent", async () => {
+  const find = (linkToken: unknown, at = NOW) =>
+    store.guestTeamAttemptForLink(writer, { linkToken, now: at });
+  const cases: Array<[number, string, string]> = [
+    [7111, "pay_open", "open"],
+    [7112, "pay_opening", "opening"],
+    [7113, "paid_pending", "held"],
+    [7114, "pay_parked", "held"],
+    [7115, "pay_expired", "expired"],
+    [7116, "started", "none"],
+  ];
+  await mapInOrder(cases, async ([n, state, kind]) => {
+    const id = hmac(n);
+    const link = issued(await issue(id));
+    if (state !== "started") await asTeam(id, state);
+    const found = await find(link);
+    assert.equal(found.kind, kind, state);
+    if (found.kind === "open" || found.kind === "expired") {
+      assert.deepEqual(found, {
+        kind,
+        identityHmac: id,
+        intentId: link.split(".")[0],
+        attempt: 3,
+        sessionId: "cs_live_team",
+        email: `buyer-${id.slice(-4)}@example.invalid`,
+      });
+    }
+    assert.equal((await tokens(id)).length, 1, state);
+  });
+  const id = hmac(7117);
+  const link = issued(await issue(id));
+  await asTeam(id, "pay_open");
+  const [intentId] = link.split(".");
+  // Typing the address proves nothing: a forged, expired or spent link finds nothing.
+  assert.equal((await find(`${intentId}.${"A".repeat(43)}`)).kind, "none");
+  assert.equal((await find("not-a-link")).kind, "none");
+  assert.equal((await find(link, new Date(NOW.getTime() + 2 * DAY))).kind, "none");
+  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
+    signupCheckoutIdentifier(id),
+  ]);
+  assert.equal((await find(link)).kind, "none");
+  // A signed-in buyer's team attempt is settled by the signed-in flow, never here.
+  const signed = hmac(7118);
+  const signedLink = issued(await issue(signed));
+  await asTeam(signed, "pay_open", "signed-in-owner");
+  assert.equal((await find(signedLink)).kind, "none");
+});
+
+/** How recording a team expiry leaves a guest row: no email, ended now, the
+ * session kept. */
+async function asRecordedExpiry(identityHmac: string) {
+  await asTeam(identityHmac, "pay_expired");
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET email = NULL, expiresAt = ? WHERE identityHmac = ?",
+    [NOW, identityHmac],
+  );
+}
+async function rowOf(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT email, expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [identityHmac],
+  );
+  return z.array(z.object({ email: z.string().nullable(), expiresAt: z.date() })).parse(rows)[0];
+}
+const reopen = (identityHmac: string, linkToken: string, attempt = 3) =>
+  store.reopenGuestOffer(writer, {
+    linkToken,
+    identityHmac,
+    intentId: linkToken.split(".")[0] ?? "",
+    attempt,
+    email: `buyer-${identityHmac.slice(-4)}@example.invalid`,
+    now: NOW,
+  });
+
+void test("guest team attempt for a link: a recorded expiry still finds its closed session, for the link alone", async () => {
+  const id = hmac(7121);
+  const link = issued(await issue(id));
+  await asRecordedExpiry(id);
+  const found = await store.guestTeamAttemptForLink(writer, { linkToken: link, now: NOW });
+  assert.equal(found.kind, "expired");
+  assert.equal(found.kind === "expired" ? found.email : "missing", null);
+  // Not the row's state alone: the link must still be unspent.
+  const [intentId] = link.split(".");
+  const forged = `${intentId}.${"A".repeat(43)}`;
+  assert.equal(
+    (await store.guestTeamAttemptForLink(writer, { linkToken: forged, now: NOW })).kind,
+    "none",
+  );
+  assert.equal((await tokens(id)).length, 1);
+});
+
+void test("reopen: the link holder's offer comes back for as long as the link lives, and the claim then opens attempt 4", async () => {
+  const id = hmac(7122);
+  const link = issued(await issue(id));
+  await asRecordedExpiry(id);
+  assert.equal(await reopen(id, link), true);
+  const row = await rowOf(id);
+  assert.equal(row?.email, `buyer-${id.slice(-4)}@example.invalid`);
+  assert.equal(row?.expiresAt.getTime(), NOW.getTime() + store.SIGNUP_CHECKOUT_TOKEN_TTL_MS);
+  assert.equal((await claim(link))?.attempt, 4);
+});
+
+void test("reopen: never for a newer, spent or other attempt's link, a signed-in row, or an address erased meanwhile", async () => {
+  // A newer link replaced this one.
+  const replaced = hmac(7123);
+  const old = issued(await issue(replaced));
+  await asRecordedExpiry(replaced);
+  issued(await issue(replaced, new Date(NOW.getTime() + 60_000)));
+  await db.query("UPDATE egghead_NativeSignupIntent SET email = NULL WHERE identityHmac = ?", [
+    replaced,
+  ]);
+  assert.equal(await reopen(replaced, old), false);
+  assert.equal((await rowOf(replaced))?.email, null);
+  // Spent, or another attempt's.
+  const spent = hmac(7124);
+  const spentLink = issued(await issue(spent));
+  await asRecordedExpiry(spent);
+  assert.equal(await reopen(spent, spentLink, 2), false);
+  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
+    signupCheckoutIdentifier(spent),
+  ]);
+  assert.equal(await reopen(spent, spentLink), false);
+  // A signed-in buyer's row.
+  const signed = hmac(7125);
+  const signedLink = issued(await issue(signed));
+  await asRecordedExpiry(signed);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET userId = 'signed-in-owner' WHERE identityHmac = ?",
+    [signed],
+  );
+  assert.equal(await reopen(signed, signedLink), false);
+  // Erased during the close: the address never comes back. A lifted
+  // suppression doesn't stop it.
+  const erased = hmac(7126);
+  const erasedLink = issued(await issue(erased));
+  await asRecordedExpiry(erased);
+  await db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, createdAt) VALUES (?, 'test', ?)",
+    [erased, NOW],
+  );
+  assert.equal(await reopen(erased, erasedLink), false);
+  assert.equal((await rowOf(erased))?.email, null);
+  assert.equal(await claim(erasedLink), null);
+  await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = ? WHERE hmac = ?", [
+    NOW,
+    erased,
+  ]);
+  assert.equal(await reopen(erased, erasedLink), true);
+});
+
+void test("reopen: keeps the row's own address and never shortens its life", async () => {
+  const id = hmac(7127);
+  const link = issued(await issue(id));
+  await asTeam(id, "pay_expired");
+  const later = new Date(NOW.getTime() + 3 * DAY);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET email = 'current@example.invalid', expiresAt = ? WHERE identityHmac = ?",
+    [later, id],
+  );
+  assert.equal(await reopen(id, link), true);
+  assert.deepEqual(await rowOf(id), { email: "current@example.invalid", expiresAt: later });
+});
+
+void test("review: a quote on a signed-in buyer's open individual row still shows; only a closed team row needs a guest", async () => {
+  const id = hmac(7128);
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+      now: NOW,
+      quote: SIGNUP_QUOTE,
+    }),
+  );
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET userId = 'someone' WHERE identityHmac = ?",
+    [id],
+  );
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), SIGNUP_QUOTE);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ?",
+    [id],
+  );
+  assert.equal(await store.reviewSignupQuote(writer, link, NOW), null);
 });
 
 const MONTHLY = { priceId: "egghead-pro-monthly", stripePriceId: "price_monthly", country: "US" };
@@ -905,7 +1207,12 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
         },
       },
       {
+        settleTeam: async () => "proceed",
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
+        lostOffer: async (token, now) =>
+          typeof token === "string" && store.quotedLinkLostOffer(writer, token, now),
+        takeForReissue: (token, now) => store.takeLinkForReissue(writer, { linkToken: token, now }),
+        reissue: async () => "refused",
         route: async () => ({ kind: "cb_new" }),
         restart: async () => undefined,
         open: (claimed) =>
@@ -2312,6 +2619,80 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });
 
+void test("a new team attempt after a pinned one holds no expiry, so it is neither stuck nor resolvable early", async () => {
+  const MINUTE = 60 * 1000;
+  const b = await paymentBuyer("repin");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const pinned = await pinTeamExpiry(writer, start.attempt, undefined, () => NOW);
+  assert.equal(pinned, NOW.getTime() / 1000 + 35 * 60);
+  // The pinned create is lost 5 minutes after its expiry.
+  const lostAt = new Date(NOW.getTime() + 40 * MINUTE);
+  const proof = (attempt: typeof start.attempt, verifiedAt: Date) =>
+    ({
+      ...reviewCodes,
+      outcome: "no_session_created",
+      checkoutKey: paymentKeys(attempt).checkout,
+      verifiedAt,
+    }) as const;
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      start.attempt,
+      { kind: "review", proof: proof(start.attempt, lostAt) },
+      lostAt,
+    ),
+    "pay_expired",
+  );
+  const fresh = await b.signed(team(), lostAt);
+  assert.ok(fresh.kind === "create");
+  assert.ok(fresh.attempt.attempt > start.attempt.attempt);
+  const [rows] = await db.query(
+    "SELECT state, attemptStartedAt, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  assert.deepEqual(
+    z
+      .array(
+        z.object({
+          state: z.string(),
+          attemptStartedAt: z.date(),
+          sessionId: z.string().nullable(),
+          sessionExpiresAt: z.date().nullable(),
+        }),
+      )
+      .parse(rows),
+    [{ state: "pay_opening", attemptStartedAt: lostAt, sessionId: null, sessionExpiresAt: null }],
+  );
+  // Well past the old pin, but only 40 minutes into the new attempt: the old
+  // expiry is gone, so the fresh create is neither counted nor resolvable.
+  const check = new Date(lostAt.getTime() + 40 * MINUTE);
+  const before = await store.countStuckTeamCreates(writer, check);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      fresh.attempt,
+      { kind: "review", proof: proof(fresh.attempt, check) },
+      check,
+    ),
+    null,
+  );
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  try {
+    // With the fresh row out of pay_opening, the count is unchanged: it was never counted.
+    assert.deepEqual(await store.countStuckTeamCreates(writer, check), before);
+  } finally {
+    await db.query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'pay_opening' WHERE identityHmac = ?",
+      [fresh.attempt.identityHmac],
+    );
+  }
+});
+
 // PR 230 r2 (Astra B4, Opus B3): the real guest port. signupSessionPorts'
 // billingElsewhere runs the real checkoutBillingRefused, on real routing
 // readers over this schema, with only Stripe stubbed. A lapsed Rails payer's
@@ -2531,5 +2912,101 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     for (const [name, value] of previous)
       if (value === undefined) Reflect.deleteProperty(process.env, name);
       else process.env[name] = value;
+  }
+});
+
+void test("stuck team creates: counts pay_opening rows past 23 hours or past their pinned expiry, guests and signed-in apart", async () => {
+  const at = new Date("2027-03-01T12:00:00.000Z");
+  const HOUR = 60 * 60 * 1000;
+  const MINUTE = 60 * 1000;
+  const recent = new Date(at.getTime() - HOUR);
+  // Earlier tests leave their own rows, so compare against the count before.
+  const before = await store.countStuckTeamCreates(writer, at);
+  const rows: [number, string, Date | null, Date | null, string | null][] = [
+    // Counted: 23 hours or more since the attempt began, 5 minutes or more
+    // past a pinned expiry, or no start at all.
+    [0xf0000001, "pay_opening", new Date(at.getTime() - 23 * HOUR), null, null],
+    [0xf0000002, "pay_opening", new Date(at.getTime() - 40 * DAY), null, null],
+    [0xf0000003, "pay_opening", null, null, null],
+    [0xf0000004, "pay_opening", new Date(at.getTime() - 30 * HOUR), null, "cb-stuck-signed-in"],
+    [0xf000000a, "pay_opening", recent, new Date(at.getTime() - 5 * MINUTE), null],
+    [0xf000000b, "pay_opening", recent, new Date(at.getTime() - 20 * MINUTE), "cb-stuck-pinned"],
+    // Not counted: still replayable, inside the margin, or in another state.
+    [0xf0000005, "pay_opening", new Date(at.getTime() - 23 * HOUR + 1), null, null],
+    [0xf0000006, "pay_opening", new Date(at.getTime() - 22 * HOUR), null, "cb-stuck-recent"],
+    [0xf000000c, "pay_opening", recent, new Date(at.getTime() - 5 * MINUTE + 1), null],
+    [0xf000000d, "pay_opening", recent, new Date(at.getTime() + 30 * MINUTE), "cb-stuck-open"],
+    [0xf0000007, "pay_open", new Date(at.getTime() - 40 * DAY), recent, null],
+    [0xf0000008, "pay_expired", new Date(at.getTime() - 40 * DAY), recent, "cb-stuck-expired"],
+    [0xf0000009, "paid_pending", new Date(at.getTime() - 40 * DAY), recent, null],
+  ];
+  await mapInOrder(rows, ([n, state, started, pinned, userId]) =>
+    db.query(
+      "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, sessionExpiresAt, userId, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+      [hmac(n), randomUUID(), state, started, pinned, userId, new Date(at.getTime() + DAY)],
+    ),
+  );
+  try {
+    const counted = await store.countStuckTeamCreates(writer, at);
+    assert.deepEqual(
+      { guest: counted.guest - before.guest, signedIn: counted.signedIn - before.signedIn },
+      { guest: 4, signedIn: 2 },
+    );
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      rows.map(([n]) => hmac(n)),
+    ]);
+  }
+});
+
+void test("team sessions past expiry: pay_open with a session, settled, inside a week, newest first, capped", async () => {
+  const MINUTE = 60 * 1000;
+  const insert = (rows: [number, string, string | null, Date][]) =>
+    mapInOrder(rows, ([n, state, sessionId, expiry]) =>
+      db.query(
+        "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, attemptStartedAt, sessionId, sessionExpiresAt, expiresAt) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+        [hmac(n), randomUUID(), state, expiry, sessionId, expiry, new Date(expiry.getTime() + DAY)],
+      ),
+    );
+  // Far past every other test's rows, so only these fall in the week.
+  const at = new Date("2027-06-01T12:00:00.000Z");
+  const ago = (ms: number) => new Date(at.getTime() - ms);
+  const rows: [number, string, string | null, Date][] = [
+    [0xf1000001, "pay_open", "cs_test_team_open_a", ago(5 * MINUTE)],
+    [0xf1000002, "pay_open", "cs_test_team_open_b", ago(6 * DAY)],
+    // Not read: still settling, a week old, no session, or another state.
+    [0xf1000003, "pay_open", "cs_test_team_open_c", ago(5 * MINUTE - 1)],
+    [0xf1000004, "pay_open", "cs_test_team_open_d", ago(7 * DAY)],
+    [0xf1000005, "pay_open", null, ago(60 * MINUTE)],
+    [0xf1000006, "pay_opening", "cs_test_team_open_f", ago(60 * MINUTE)],
+    [0xf1000007, "pay_expired", "cs_test_team_open_g", ago(60 * MINUTE)],
+    [0xf1000008, "paid_pending", "cs_test_team_open_h", ago(60 * MINUTE)],
+  ];
+  // A second week, later still, with one row more than a run reads.
+  const later = new Date(at.getTime() + 30 * DAY);
+  const many: [number, string, string | null, Date][] = Array.from(
+    { length: store.TEAM_SESSION_CHECK_ROWS + 1 },
+    (_, n) => [
+      0xf2000000 + n,
+      "pay_open",
+      `cs_test_team_many_${n}`,
+      new Date(later.getTime() - 10 * MINUTE - n * 1000),
+    ],
+  );
+  await insert([...rows, ...many]);
+  try {
+    assert.deepEqual(await store.openTeamSessionsPastExpiry(writer, at), {
+      sessionIds: ["cs_test_team_open_a", "cs_test_team_open_b"],
+      capped: false,
+    });
+    const capped = await store.openTeamSessionsPastExpiry(writer, later);
+    assert.equal(capped.capped, true);
+    assert.equal(capped.sessionIds.length, store.TEAM_SESSION_CHECK_ROWS);
+    assert.equal(capped.sessionIds[0], "cs_test_team_many_0");
+    assert.ok(!capped.sessionIds.includes(`cs_test_team_many_${store.TEAM_SESSION_CHECK_ROWS}`));
+  } finally {
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)", [
+      [...rows, ...many].map(([n]) => hmac(n)),
+    ]);
   }
 });

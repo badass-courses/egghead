@@ -10,7 +10,20 @@ import { courseBuilderCoreFunctions } from '@coursebuilder/server'
  */
 export const REPLACED_CORE_FUNCTION_IDS = new Set(['add-srt-mux-asset'])
 
+/**
+ * CourseBuilder's AI jobs. A finished transcript asks for an SEO description,
+ * and `resource-chat` gets one from the model and sends it over the
+ * live-update service. That service has shut down, and the builder never saved
+ * the answer, so running them would only fail a job after each upload.
+ */
+export const LIVE_UPDATE_ONLY_FUNCTION_IDS = new Set([
+	'auto-generate-post-seo-description',
+	'resource-chat',
+])
+
 /** The CourseBuilder core functions the builder registers. */
 export const builderCoreFunctions = courseBuilderCoreFunctions.filter(
-	({ config }) => !REPLACED_CORE_FUNCTION_IDS.has(config.id),
+	({ config }) =>
+		!REPLACED_CORE_FUNCTION_IDS.has(config.id) &&
+		!LIVE_UPDATE_ONLY_FUNCTION_IDS.has(config.id),
 )

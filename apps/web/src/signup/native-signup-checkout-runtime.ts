@@ -39,10 +39,12 @@ import {
   type SignupSessionPorts,
   type SignupStripeSession,
 } from "./native-signup-checkout";
-import { deferSignupStart } from "./native-signup-defer";
+import { deferSignupStart, sendSignupStartNow } from "./native-signup-defer";
 import {
   beginSignupCheckoutAttempt,
   claimSignupCheckoutLink,
+  quotedLinkLostOffer,
+  takeLinkForReissue,
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
@@ -421,7 +423,20 @@ export async function openSignupCheckout(
 export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
   const sql = getMembershipSqlClient();
   return {
+    settleTeam: async (linkToken, now) => {
+      const services = getMembershipServices();
+      // Only live checkout can close a team session through builder.
+      if (!services?.configuration.live) return "proceed";
+      // Imported here: team checkout already imports this module's neighbours.
+      const { settleGuestTeamAttempt } = await import("../subscriptions/team-mirror-settle");
+      return settleGuestTeamAttempt(services, linkToken, now);
+    },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
+    lostOffer: async (linkToken, now) =>
+      typeof linkToken === "string" && quotedLinkLostOffer(getMembershipDatabase(), linkToken, now),
+    takeForReissue: (linkToken, now) =>
+      takeLinkForReissue(getMembershipDatabase(), { linkToken, now }),
+    reissue: (input) => sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps()),
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
     restart: ({ emailNormalized, plan }) =>

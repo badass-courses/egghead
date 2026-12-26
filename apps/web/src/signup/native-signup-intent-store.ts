@@ -1,12 +1,31 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import { discountRequest } from "@egghead/discounts/catalog";
 import { signupQuote, type SignupQuote } from "./signup-discount";
 import { erasureSuppression } from "../db/erasure-suppression";
-import { nativeSignupIntents } from "../db/native-signup-intents";
+import {
+  isHeldPayment,
+  nativeSignupIntents,
+  paymentResolutions,
+} from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
+import { lostCreateCutoffs, readPaymentPin } from "../subscriptions/team-attempt";
 import {
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -19,6 +38,8 @@ type Database = ReturnType<typeof getMembershipDatabase>;
 export const SIGNUP_CHECKOUT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 const OPEN_STATES = ["started", "opening", "session_open"] as const;
+/** A guest's closed team attempt: its next individual link starts afresh. */
+const OFFER_STATES = [...OPEN_STATES, "pay_expired"] as const;
 const HMAC = /^[0-9a-f]{64}$/;
 const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43,44})$/;
 
@@ -160,12 +181,7 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
       .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
       .for("update");
     if (intent?.state === "pay_fulfilled") return { kind: "fulfilled" } as const;
-    if (
-      intent?.state === "parked" ||
-      intent?.state === "paid_pending" ||
-      intent?.state === "pay_parked"
-    )
-      return { kind: "parked" } as const;
+    if (intent && isHeldPayment(intent.state)) return { kind: "parked" } as const;
     // A stale guest route cannot attach an email or a token to a signed-in checkout.
     if (intent?.userId && (intent.state === "pay_opening" || intent.state === "pay_open"))
       return { kind: "fulfilled" } as const;
@@ -182,6 +198,13 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
         .for("update");
       if (account) return { kind: "fulfilled" } as const;
     }
+    // The refund tool closed this guest's team attempt: its session, complete
+    // in Stripe and refunded, is no longer this intent's. Read while the
+    // attempt's pin is still here, since the offer below replaces it.
+    const refundClosed =
+      intent?.state === "pay_expired" &&
+      intent.userId === null &&
+      (await refundClosedAttempt(tx, intent));
     // A fulfilled intent whose account was later removed starts over.
     const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
     // A reissue replaces only the unclicked offer. Never rewrite a pinned
@@ -222,7 +245,13 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
                 intentId,
                 email: input.emailNormalized,
                 state: intent.state,
-                ...(OPEN_STATES.some((state) => state === intent.state) ? { attemptOrder } : {}),
+                // A guest's closed team attempt takes the individual offer too.
+                // refundClosedAttempt read that team pin above, for the last time.
+                ...(OPEN_STATES.some((state) => state === intent.state) ||
+                (intent.state === "pay_expired" && intent.userId === null)
+                  ? { attemptOrder }
+                  : {}),
+                ...(refundClosed ? { sessionId: null, sessionExpiresAt: null } : {}),
                 expiresAt,
                 updatedAt: now,
               },
@@ -249,6 +278,42 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
 }
 
 const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
+
+/**
+ * Whether the refund tool (`pnpm signup:close-refunded`) closed this exact team
+ * attempt. It keys its audit row by the attempt's payment pin, as an operator's
+ * refund review does, and only after proving every payment was returned. A row
+ * whose order isn't a pin, or an audit for any other attempt, never counts. Call
+ * it under the identity lock that read `row`.
+ */
+export async function refundClosedAttempt(
+  tx: Transaction,
+  row: { readonly attemptOrder: string | null },
+) {
+  const attemptId = pinIdOf(row.attemptOrder);
+  if (attemptId === null) return false;
+  const [audit] = await tx
+    .select({ id: paymentResolutions.id })
+    .from(paymentResolutions)
+    .where(
+      and(
+        eq(paymentResolutions.attemptId, attemptId),
+        eq(paymentResolutions.outcome, "refunded_and_cancelled"),
+      ),
+    )
+    .limit(1);
+  return audit !== undefined;
+}
+
+function pinIdOf(attemptOrder: string | null) {
+  if (attemptOrder === null) return null;
+  try {
+    return readPaymentPin(attemptOrder).id;
+  } catch {
+    // Older individual orders keep other terms here.
+    return null;
+  }
+}
 
 /** Call under the identity lock after checking the intent id. */
 export async function burnSignupLink(
@@ -296,6 +361,16 @@ export function readSignupOrder(value: string | null) {
   return { order: checkoutOrder.parse(raw), quote: null, linkHash: null };
 }
 
+/** Like readSignupOrder, but a closed team attempt's leftover pin (from a link
+ * sent before issue stored the individual offer there) reads as no order. */
+function readOfferOrder(value: string | null) {
+  try {
+    return readSignupOrder(value);
+  } catch {
+    return { order: null, quote: null, linkHash: null };
+  }
+}
+
 function encodeSignupOrder(
   pending: { quote: SignupQuote; linkHash: string } | null,
   order: SignupCheckoutOrder | null,
@@ -320,14 +395,91 @@ export async function reviewSignupQuote(database: Database, token: string, now: 
     .where(
       and(
         eq(nativeSignupIntents.intentId, link.intentId),
-        inArray(nativeSignupIntents.state, [...OPEN_STATES]),
+        inArray(nativeSignupIntents.state, [...OFFER_STATES]),
+        or(ne(nativeSignupIntents.state, "pay_expired"), isNull(nativeSignupIntents.userId)),
         gt(nativeSignupIntents.expiresAt, now),
       ),
     )
     .limit(1);
   if (!intent) return null;
-  const pending = readSignupOrder(intent.attemptOrder);
+  const pending = readOfferOrder(intent.attemptOrder);
   return pending.linkHash === link.secretHash ? pending.quote : null;
+}
+
+/**
+ * A discounted link whose offer was never stored: it was issued while the
+ * guest's team attempt held the row (`pay_open`, or `pay_expired` with that
+ * attempt's pin still there), so the row has the team pin, not this link's
+ * quote. The link is still unspent. Read only, for the page's GET: no lock and
+ * no write, since mail scanners open these links.
+ */
+export async function quotedLinkLostOffer(database: Database, token: string, now: Date) {
+  const link = parseSignupLinkToken(token);
+  if (!link || !hasSignupQuote(token)) return false;
+  const [intent] = await database
+    .select({
+      identityHmac: nativeSignupIntents.identityHmac,
+      state: nativeSignupIntents.state,
+      userId: nativeSignupIntents.userId,
+      attemptOrder: nativeSignupIntents.attemptOrder,
+    })
+    .from(nativeSignupIntents)
+    .where(eq(nativeSignupIntents.intentId, link.intentId))
+    .limit(1);
+  if (!intent || !lostOffer(intent, link.secretHash)) return false;
+  // The same reviewed read as signupLinkExpiry.
+  const [live] = await database
+    .select({ token: verificationTokens.token, expires: verificationTokens.expires })
+    .from(verificationTokens)
+    .where(
+      and(
+        eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
+        eq(verificationTokens.token, link.secretHash),
+        gt(verificationTokens.expires, now),
+      ),
+    )
+    .limit(1);
+  return live !== undefined;
+}
+
+function lostOffer(
+  intent: {
+    readonly state: string;
+    readonly userId: string | null;
+    readonly attemptOrder: string | null;
+  },
+  secretHash: string,
+) {
+  return (
+    intent.userId === null &&
+    (intent.state === "pay_open" || intent.state === "pay_expired") &&
+    readOfferOrder(intent.attemptOrder).linkHash !== secretHash
+  );
+}
+
+/**
+ * After the settle closed this guest's team attempt, spend the discounted link
+ * that lost its offer, so exactly one click sends the buyer a new one. Under
+ * the intent lock: the row must be a guest's `pay_expired` without this link's
+ * offer, with its email, and the link still unspent. Returns the address for
+ * the new link, or null when another click took it first or anything moved.
+ */
+export async function takeLinkForReissue(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+) {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return null;
+  return retryIdentityWrite(() =>
+    database.transaction(async (tx) => {
+      const intent = await lockSignupLinkIntent(tx, parsed.intentId);
+      if (!intent?.email || intent.state !== "pay_expired" || !lostOffer(intent, parsed.secretHash))
+        return null;
+      if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, input.now)))
+        return null;
+      return intent.email;
+    }),
+  );
 }
 
 /** What a click may do with Stripe, decided under the intent row lock. At most
@@ -375,11 +527,150 @@ async function lockSignupLinkIntent(tx: Transaction, intentId: string) {
       sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
       expiresAt: nativeSignupIntents.expiresAt,
       attemptOrder: nativeSignupIntents.attemptOrder,
+      userId: nativeSignupIntents.userId,
     })
     .from(nativeSignupIntents)
     .where(eq(nativeSignupIntents.intentId, intentId))
     .for("update");
   return intent;
+}
+
+/** The team attempt a guest link may settle: this intent, attempt and session. */
+export type GuestTeamAttempt = {
+  readonly identityHmac: string;
+  readonly intentId: string;
+  readonly attempt: number;
+  readonly sessionId: string;
+  /** Null once recording the team expiry has cleared it. */
+  readonly email: string | null;
+};
+
+/**
+ * The guest team attempt behind a valid, unused individual link, read under
+ * the intent lock without spending the link. Only the link's holder may close
+ * that team checkout or reopen its offer: the address typed into a form proves
+ * nothing.
+ * - `none`: an invalid link (the claim then refuses it), or nothing to settle;
+ * - `opening`: a team create may still reach Stripe;
+ * - `held`: a team payment arrived and awaits fulfilment or review;
+ * - `open`: a team session to close;
+ * - `expired`: a closed team session still on record. Recording that expiry
+ *   clears the email and ends the row, so this needs only the link itself: the
+ *   expiry webhook can get there before the holder's retry. Its plan must be
+ *   proven ended before any claim.
+ */
+export async function guestTeamAttemptForLink(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+): Promise<
+  | { readonly kind: "none" }
+  | { readonly kind: "opening" }
+  | { readonly kind: "held" }
+  | ({ readonly kind: "open" | "expired" } & GuestTeamAttempt)
+> {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return { kind: "none" };
+  return database.transaction(async (tx) => {
+    const intent = await lockSignupLinkIntent(tx, parsed.intentId);
+    if (!intent || intent.userId !== null) return { kind: "none" } as const;
+    if (!(await signupLinkExpiry(tx, intent.identityHmac, parsed.secretHash, input.now)))
+      return { kind: "none" } as const;
+    const attempt = (kind: "open" | "expired", sessionId: string) =>
+      ({
+        kind,
+        identityHmac: intent.identityHmac,
+        intentId: parsed.intentId,
+        attempt: intent.attempt,
+        sessionId,
+        email: intent.email,
+      }) as const;
+    if (intent.state === "pay_expired" && intent.sessionId)
+      return attempt("expired", intent.sessionId);
+    if (!intent.email || intent.expiresAt <= input.now) return { kind: "none" } as const;
+    if (intent.state === "pay_opening") return { kind: "opening" } as const;
+    if (isHeldPayment(intent.state)) return { kind: "held" } as const;
+    if (intent.state === "pay_open" && intent.sessionId) return attempt("open", intent.sessionId);
+    return { kind: "none" } as const;
+  });
+}
+
+/** When this identity's link, by its secret's hash, stops working; null if it
+ * is spent, replaced or expired. Read under the intent lock. */
+async function signupLinkExpiry(
+  tx: Transaction,
+  identityHmac: string,
+  secretHash: string,
+  now: Date,
+) {
+  const [link] = await tx
+    .select({ token: verificationTokens.token, expires: verificationTokens.expires })
+    .from(verificationTokens)
+    .where(
+      and(
+        eq(verificationTokens.identifier, signupCheckoutIdentifier(identityHmac)),
+        eq(verificationTokens.token, secretHash),
+        gt(verificationTokens.expires, now),
+      ),
+    )
+    .limit(1);
+  return link?.expires ?? null;
+}
+
+/**
+ * Recording a team expiry clears the row's email and ends it, so a stale team
+ * link can't be reused. Once the link holder's team session is closed and
+ * settled, give back the offer they hold: the same intent and attempt, still a
+ * guest's `pay_expired`. All in one transaction, under the intent lock:
+ * - this link must still be the identity's unspent link, so a newer link (which
+ *   replaced it) is never touched;
+ * - an unlifted erasure suppression stops it, so an address erased during the
+ *   close never comes back;
+ * - the row lives as long as the link does, never less than it already has.
+ * The email written is the row's own when it still has one. False if anything
+ * moved on, and the claim then decides.
+ */
+export async function reopenGuestOffer(
+  database: Database,
+  input: {
+    readonly linkToken: unknown;
+    readonly identityHmac: string;
+    readonly intentId: string;
+    readonly attempt: number;
+    readonly email: string;
+    readonly now: Date;
+  },
+) {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed || parsed.intentId !== input.intentId) return false;
+  return database.transaction(async (tx) => {
+    const intent = await lockSignupLinkIntent(tx, input.intentId);
+    if (
+      !intent ||
+      intent.identityHmac !== input.identityHmac ||
+      intent.attempt !== input.attempt ||
+      intent.state !== "pay_expired" ||
+      intent.userId !== null
+    )
+      return false;
+    const linkExpires = await signupLinkExpiry(
+      tx,
+      intent.identityHmac,
+      parsed.secretHash,
+      input.now,
+    );
+    if (!linkExpires) return false;
+    const [erased] = await unliftedSuppression(tx, [intent.identityHmac]).limit(1);
+    if (erased) return false;
+    await tx
+      .update(nativeSignupIntents)
+      .set({
+        email: intent.email ?? input.email,
+        expiresAt: intent.expiresAt > linkExpires ? intent.expiresAt : linkExpires,
+        updatedAt: input.now,
+      })
+      .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
+    return true;
+  });
 }
 
 // Only locates the buyer lock. reservePaymentAttempt rechecks this address
@@ -417,13 +708,15 @@ export async function claimSignupCheckoutLink(
       const intent = await lockSignupLinkIntent(tx, parsed.intentId);
       if (
         !intent?.email ||
-        (intent.state !== "started" &&
-          intent.state !== "opening" &&
-          intent.state !== "session_open") ||
+        !OFFER_STATES.some((state) => state === intent.state) ||
+        (intent.state === "pay_expired" && intent.userId !== null) ||
         intent.expiresAt.getTime() <= now.getTime()
       )
         return null;
-      const { quote, linkHash, order } = readSignupOrder(intent.attemptOrder);
+      const { quote, linkHash, order } =
+        intent.state === "pay_expired"
+          ? readOfferOrder(intent.attemptOrder)
+          : readSignupOrder(intent.attemptOrder);
       if (
         quote
           ? linkHash !== parsed.secretHash
@@ -431,7 +724,7 @@ export async function claimSignupCheckoutLink(
       )
         return null;
       if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
-      if (quote && intent.state !== "started")
+      if (quote && intent.state !== "started" && intent.state !== "pay_expired")
         await tx
           .update(nativeSignupIntents)
           .set({ attemptOrder: order ? JSON.stringify(order) : null, updatedAt: now })
@@ -461,6 +754,9 @@ export async function claimSignupCheckoutLink(
               : {}),
           },
         } as const;
+      // From `started`, or a guest's closed team attempt: the next attempt
+      // number keys new Stripe calls, and the team session is no longer this
+      // intent's.
       const attempt = intent.attempt + 1;
       await tx
         .update(nativeSignupIntents)
@@ -469,6 +765,8 @@ export async function claimSignupCheckoutLink(
           attempt,
           attemptStartedAt: now,
           attemptOrder: null,
+          sessionId: null,
+          sessionExpiresAt: null,
           updatedAt: now,
         })
         .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
@@ -1110,4 +1408,78 @@ async function releaseSignupAttempt(database: Database, lapsed: LapsedAttempt, n
       );
     return true;
   });
+}
+
+const stuckCounts = z.object({
+  guest: z.coerce.number().int().nonnegative(),
+  signedIn: z.coerce.number().int().nonnegative(),
+});
+
+/**
+ * Team creates still `pay_opening` once their create counts as lost
+ * (isLostCreate, by the same cutoffs): 23 hours after the attempt began, or 5
+ * minutes after its pinned session expiry, whichever is first. A row with no
+ * start time is counted too, though the manual resolution refuses it, so
+ * someone looks. Every click on one answers pending, and only the audited manual resolution
+ * moves it on (CHECKOUT.md). Retention keeps these rows, so the same ones are
+ * counted every day until they are resolved. Counts only: no identity, buyer
+ * or session leaves this read. Guests have no `userId`.
+ */
+export async function countStuckTeamCreates(database: Database, now: Date) {
+  const lost = lostCreateCutoffs(now);
+  const rows = await database
+    .select({
+      guest: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NULL), 0)`,
+      signedIn: sql<unknown>`COALESCE(SUM(${nativeSignupIntents.userId} IS NOT NULL), 0)`,
+    })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.state, "pay_opening"),
+        or(
+          isNull(nativeSignupIntents.attemptStartedAt),
+          lte(nativeSignupIntents.attemptStartedAt, lost.startedBy),
+          lte(nativeSignupIntents.sessionExpiresAt, lost.expiredBy),
+        ),
+      ),
+    );
+  return stuckCounts.parse(rows[0] ?? { guest: 0, signedIn: 0 });
+}
+
+/** Team sessions read per daily run, newest first. */
+export const TEAM_SESSION_CHECK_ROWS = 100;
+/** How far back the daily run looks. A paid session older than this has had
+ * a week of daily runs; one pushed past the newest TEAM_SESSION_CHECK_ROWS was
+ * not read on those days, and `capped` said so. */
+export const TEAM_SESSION_CHECK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Team checkouts, guest or signed in, still `pay_open` though their session
+ * expired between RELEASE_SETTLE_MS and a week ago. Nothing else reads these:
+ * a paid one whose delivery never came alerts only if its buyer clicks, and an
+ * abandoned one stays `pay_open`, so they pile up. Newest first, so old
+ * abandoned rows never hide a new paid one. Session ids only.
+ */
+export async function openTeamSessionsPastExpiry(database: Database, now: Date) {
+  const rows = await database
+    .select({ sessionId: nativeSignupIntents.sessionId })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.state, "pay_open"),
+        isNotNull(nativeSignupIntents.sessionId),
+        lte(nativeSignupIntents.sessionExpiresAt, new Date(now.getTime() - RELEASE_SETTLE_MS)),
+        gt(
+          nativeSignupIntents.sessionExpiresAt,
+          new Date(now.getTime() - TEAM_SESSION_CHECK_WINDOW_MS),
+        ),
+      ),
+    )
+    .orderBy(desc(nativeSignupIntents.sessionExpiresAt))
+    .limit(TEAM_SESSION_CHECK_ROWS + 1);
+  const sessionIds = rows.flatMap((row) => (row.sessionId === null ? [] : [row.sessionId]));
+  return {
+    sessionIds: sessionIds.slice(0, TEAM_SESSION_CHECK_ROWS),
+    capped: sessionIds.length > TEAM_SESSION_CHECK_ROWS,
+  };
 }

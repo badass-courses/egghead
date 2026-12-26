@@ -14,6 +14,15 @@ if (noindex !== "" && noindex !== "1") {
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  experimental: {
+    // Next 16.5 joins every course or podcast that has a prebuilt page into one
+    // route pattern when it builds for Vercel. Vercel refuses a pattern over
+    // 4,096 characters, which is about 90 of them. Turned off, each course or
+    // podcast gets its own routes, as on 16.2. Next 16.6 removes this setting
+    // and always joins them, so that upgrade needs another answer first.
+    // scripts/check-vercel-routes.ts measures the result after each build.
+    collapseAdapterRoutes: false,
+  },
   // Recovery redirects need both _rsc and the RSC header. Next strips both
   // before proxy.ts when it normalizes the request.
   skipProxyUrlNormalize: true,

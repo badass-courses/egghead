@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { checkoutSupportReference } from "../../src/subscriptions/alerts";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const fixture = vi.hoisted(() => {
   let fields: Record<string, unknown> = {};
@@ -15,6 +19,9 @@ const fixture = vi.hoisted(() => {
   const current = vi.fn(async () => null);
   const imported = vi.fn(async () => false);
   const suppressed = vi.fn(async () => false);
+  const readSession = vi.fn();
+  // The buyer's row in the signup intent table, for the held-payment check.
+  const intent = vi.fn<(sql: string, values: unknown[]) => Promise<unknown[]>>(async () => []);
   const services = vi.fn(() => ({
     configuration: { live: false, localPreview: false },
     adapter: { createMerchantCustomer: vi.fn() },
@@ -22,7 +29,7 @@ const fixture = vi.hoisted(() => {
       stripe: {
         customers: {},
         products: { retrieve: readProduct },
-        checkout: { sessions: { create: createSession } },
+        checkout: { sessions: { create: createSession, retrieve: readSession } },
       },
     },
     db: { query: { merchantAccount: { findFirst: async () => ({ id: "merchant", status: 1 }) } } },
@@ -42,6 +49,8 @@ const fixture = vi.hoisted(() => {
   const activeProduct = vi.fn(async () => ({ prices: [{ id: "monthly" }, { id: "annual" }] }));
   return {
     createSession,
+    readSession,
+    intent,
     readProduct,
     resolvePrice,
     current,
@@ -57,6 +66,9 @@ const fixture = vi.hoisted(() => {
 });
 vi.mock("../../src/subscriptions/database", () => ({
   getMembershipDatabase: () => ({ transaction: fixture.transaction }),
+  getMembershipSqlClient: () => ({
+    query: async (sql: string, values: unknown[]) => [await fixture.intent(sql, values), []],
+  }),
 }));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: () => ({ transaction: fixture.transaction }),
@@ -172,6 +184,172 @@ it("holds a suppressed identity for support before any checkout writes", async (
   expect(fixture.transaction).not.toHaveBeenCalled();
   expect(fixture.createSession).not.toHaveBeenCalled();
 });
+const intentKey = () => suppressionHmac("buyer@example.test", "synthetic-key");
+const checkFailed = new Error("Native signup payment check failed");
+const line = (kind: string, detail: object) =>
+  `[egghead-subscriptions] ${kind} ${JSON.stringify(detail)}`;
+const nothingSold = () => {
+  expect(fixture.transaction).not.toHaveBeenCalled();
+  expect(fixture.createSession).not.toHaveBeenCalled();
+};
+it.each(["parked", "paid_pending", "pay_parked"])(
+  "sends a buyer whose earlier order is %s to Support instead of selling again",
+  async (state) => {
+    fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+    const user = { ...input.user, email: "Buyer@Example.test" };
+    expect(await createMembershipCheckout({ ...input, user })).toEqual({
+      status: "refused",
+      reason: "contact-support",
+    });
+    // The record is found by the member's own address, however it's typed.
+    expect(fixture.intent.mock.calls).toEqual([
+      [
+        "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+        [await intentKey()],
+      ],
+    ]);
+    expect(fixture.readSession).not.toHaveBeenCalled();
+    nothingSold();
+  },
+);
+it.each(["session_open", "pay_open"])(
+  "asks Stripe about an earlier %s order before selling",
+  async (state) => {
+    const earlier = { id: "cs_earlier", livemode: false };
+    const read = (session: object) => {
+      fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+      fixture.readSession.mockResolvedValueOnce(session);
+      return createMembershipCheckout(input);
+    };
+    await mapInOrder(["paid", "no_payment_required"], async (payment_status) =>
+      expect(await read({ ...earlier, status: "complete", payment_status })).toEqual({
+        status: "refused",
+        reason: "contact-support",
+      }),
+    );
+    // A buyer is waiting, so the read is short.
+    expect(fixture.readSession.mock.calls[0]).toEqual([
+      "cs_earlier",
+      {},
+      { timeout: 5000, maxNetworkRetries: 1 },
+    ]);
+    nothingSold();
+    // Anything we can't trust or read is not "hasn't paid", and isn't "has paid".
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const reference = checkoutSupportReference("cs_earlier");
+    const missing = line("alert=earlier-payment-missing", { reference });
+    const unpaid = (status: string | null, payment: string) =>
+      line("alert=earlier-payment-unpaid", { reference, status, payment });
+    await mapInOrder(
+      [
+        [{ id: "cs_other", status: "open" }, missing],
+        [{ livemode: true, status: "open" }, missing],
+        [{ status: "complete", payment_status: "unpaid" }, unpaid("complete", "unpaid")],
+        [{ status: null, payment_status: "paid" }, unpaid(null, "paid")],
+      ] as const,
+      async ([session, alert]) => {
+        errors.mockClear();
+        await expect(read({ ...earlier, ...session })).rejects.toThrow(checkFailed);
+        expect(errors.mock.calls).toEqual([[alert]]);
+      },
+    );
+    const failing = async (error: Error) => {
+      errors.mockClear();
+      fixture.intent.mockResolvedValueOnce([{ state, sessionId: "cs_earlier" }]);
+      fixture.readSession.mockRejectedValueOnce(error);
+      await expect(createMembershipCheckout(input)).rejects.toThrow(checkFailed);
+    };
+    const type = "StripeInvalidRequestError";
+    await failing(
+      Object.assign(new Error("No such session: cs_earlier"), { type, code: "resource_missing" }),
+    );
+    // Trying again can't help this buyer, so it's an alert.
+    expect(errors.mock.calls).toEqual([[missing]]);
+    expect(warnings).not.toHaveBeenCalled();
+    await failing(Object.assign(new Error("timed out on cs_earlier"), { type: "StripeAPIError" }));
+    expect(errors).not.toHaveBeenCalled();
+    const detail = {
+      source: "stripe",
+      reference,
+      name: "Error",
+      type: "StripeAPIError",
+      code: null,
+    };
+    expect(warnings.mock.calls).toEqual([[line("warning=earlier-payment-unreadable", detail)]]);
+    // A busy Stripe passes. A key that's wrong or lacks a permission doesn't.
+    await mapInOrder(
+      [
+        ["StripeRateLimitError", "warning"],
+        ["StripeConnectionError", "warning"],
+        ["StripeAuthenticationError", "alert"],
+        ["StripePermissionError", "alert"],
+      ] as const,
+      async ([fault, kind]) => {
+        warnings.mockClear();
+        await failing(Object.assign(new Error("no answer for cs_earlier"), { type: fault }));
+        const said = line(`${kind}=earlier-payment-unreadable`, { ...detail, type: fault });
+        expect([warnings.mock.calls, errors.mock.calls]).toEqual(
+          kind === "alert" ? [[], [[said]]] : [[[said]], []],
+        );
+      },
+    );
+    nothingSold();
+    // Never paid: they can buy.
+    await mapInOrder(["open", "expired"], async (status) =>
+      expect(await read({ ...earlier, status })).toMatchObject({ status: "ready" }),
+    );
+  },
+);
+it.each([0, 1, 2, 3])(
+  "sells nothing when the earlier order is delivered after %i of the reads",
+  async (after) => {
+    let reads = 0;
+    const delivered = () => reads++ >= after;
+    fixture.intent.mockImplementationOnce(async () => [
+      { state: delivered() ? "pay_fulfilled" : "pay_open", sessionId: "cs_earlier" },
+    ]);
+    fixture.readSession.mockResolvedValueOnce({
+      id: "cs_earlier",
+      livemode: false,
+      status: "complete",
+      payment_status: "paid",
+    });
+    // The delivery gives access as it closes the order.
+    fixture.current.mockImplementationOnce(async () => {
+      reads++;
+      return null;
+    });
+    fixture.imported.mockImplementationOnce(async () => delivered());
+    expect(await createMembershipCheckout(input)).toEqual({
+      status: "refused",
+      reason: after === 0 ? "already-covered" : "contact-support",
+    });
+    nothingSold();
+    // A refusal leaves the later answers unused.
+    for (const read of [fixture.readSession, fixture.current, fixture.imported]) read.mockReset();
+  },
+);
+it.each(["opening", "pay_opening"])(
+  "an earlier order that is still %s hasn't reached Stripe's page, so it doesn't stop a sale",
+  async (state) => {
+    fixture.intent.mockResolvedValueOnce([{ state, sessionId: null }]);
+    expect(await createMembershipCheckout(input)).toMatchObject({ status: "ready" });
+    expect(fixture.readSession).not.toHaveBeenCalled();
+  },
+);
+it("sells nothing while the earlier order can't be read", async () => {
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const lost = Object.assign(new Error("lost buyer@example.test"), { code: "ECONNRESET" });
+  fixture.intent.mockRejectedValueOnce(lost);
+  await expect(createMembershipCheckout(input)).rejects.toThrow(checkFailed);
+  expect(warnings.mock.calls).toEqual([
+    [
+      '[egghead-subscriptions] warning=earlier-payment-unreadable {"source":"database","name":"Error","type":null,"code":"ECONNRESET"}',
+    ],
+  ]);
+  nothingSold();
+});
 it("the synthetic catalogue object needs items, not a customer field", () => {
   expect(
     isEggheadSubscription(
@@ -229,6 +407,35 @@ it("the named local-preview test catalogue can start a test-mode checkout", asyn
     expect.objectContaining({ line_items: [{ price: "price_local_test", quantity: 5 }] }),
     expect.any(Object),
   );
+});
+
+it("a preview checkout asks Stripe for the expiry its new reservation pinned", async () => {
+  const { CHECKOUT_SESSION_SECONDS } = await import("@egghead/core/checkout-session");
+  const services = fixture.services();
+  fixture.services.mockReturnValueOnce({
+    ...services,
+    configuration: { live: false, localPreview: true },
+  });
+  fixture.resolvePrice.mockResolvedValue({
+    stripePrice: {
+      id: "price_local_test",
+      product: "prod_local_test",
+      livemode: false,
+      recurring: { interval: "month" },
+    },
+    merchantProduct: {
+      id: "local-mapping",
+      identifier: "prod_local_test",
+      merchantAccountId: "merchant",
+    },
+  });
+  const before = Math.floor(Date.now() / 1000);
+  expect(await createMembershipCheckout(input)).toMatchObject({ status: "ready" });
+  const after = Math.floor(Date.now() / 1000);
+  const calls: unknown[][] = fixture.createSession.mock.calls;
+  const asked = z.object({ expires_at: z.number() }).parse(calls.at(-1)?.[0]).expires_at;
+  expect(asked).toBeGreaterThanOrEqual(before + CHECKOUT_SESSION_SECONDS);
+  expect(asked).toBeLessThanOrEqual(after + CHECKOUT_SESSION_SECONDS);
 });
 
 it("local preview refuses a Stripe price whose own product differs from the merchant mapping", async () => {

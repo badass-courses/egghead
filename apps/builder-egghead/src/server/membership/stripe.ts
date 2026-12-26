@@ -18,8 +18,19 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { railsPortal } from './rails-portal'
+import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
+import { canCloseSession } from '@egghead/core/session-billing'
+import {
+	assertSettled,
+	assertTimeToClose,
+	CLOSE_REQUEST,
+	closeWithinLimit,
+	readAfterFailedClose,
+	readBilling,
+} from './session-billing'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -36,19 +47,23 @@ export function priceFor(id: string, env: Environment) {
 	if (!price || !/^price_[a-zA-Z0-9]+$/.test(price)) refuse()
 	return { interval, price }
 }
-function sameOrder(tags: Record<string, string> | null, userId: string) {
-	return (
+/** A CourseBuilder membership order this user placed: individual, or (`team`)
+ * a native team order. */
+function sameOrder(tags: Record<string, string> | null, userId: string, team = false) {
+	return Boolean(
 		tags &&
-		tags['site'] === 'egghead.io' &&
-		tags['egghead_checkout'] === 'membership-v1' &&
-		tags['egghead_owner'] === 'cb' &&
-		!tags['client_id'] &&
-		tags['userId'] === userId &&
-		tags['organizationId'] &&
-		tags['bulk'] === 'false' &&
-		tags['productId'] === PRO_PRODUCT &&
-		tags['priceId'] &&
-		tags['egghead_checkout_id']
+			tags['site'] === 'egghead.io' &&
+			tags['egghead_checkout'] === 'membership-v1' &&
+			tags['egghead_owner'] === 'cb' &&
+			!tags['client_id'] &&
+			tags['userId'] === userId &&
+			tags['organizationId'] &&
+			tags['bulk'] === (team ? 'true' : 'false') &&
+			// Only a team order carries the team tag.
+			tags['egghead_team'] === (team ? 'team-volume-v1' : undefined) &&
+			tags['productId'] === PRO_PRODUCT &&
+			tags['priceId'] &&
+			tags['egghead_checkout_id']
 	)
 }
 /** The pinned profile for one flow; never Stripe's account default. */
@@ -103,14 +118,11 @@ async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	)
 		refuse()
 }
-async function expire(
-	stripe: Client,
-	input: Extract<MembershipRequest, { action: 'expire' }>,
-	env: Environment
-) {
-	const session = await stripe.checkout.sessions.retrieve(input.sessionId, {
-		expand: ['line_items'],
-	})
+type Expire = Extract<MembershipRequest, { action: 'expire' }>
+type Session = Awaited<ReturnType<Client['checkout']['sessions']['retrieve']>>
+
+/** This user's own individual session for this attempt, or a refusal. */
+function verifyExpire(session: Session, input: Expire, env: Environment) {
 	const tags = session.metadata
 	const lines = session.line_items
 	if (
@@ -130,24 +142,50 @@ async function expire(
 		lines.data[0].price?.id !== priceFor(tags['priceId'] ?? '', env).price
 	)
 		refuse()
-	if (session.status === 'complete' || session.status === 'expired')
+	return session
+}
+
+/** Close one of this user's individual sessions, under the same rules as a
+ * signup or team one (runSignupExpire). A declined card, or a bank prompt still
+ * waiting, leaves an `incomplete` subscription on the open session, which
+ * Stripe ends with it. An expired session counts only once nothing of it can be
+ * paid (assertSettled). A finished session reports its status untouched.
+ */
+async function expire(stripe: Client, input: Expire, env: Environment) {
+	const started = performance.now()
+	const read = async () =>
+		verifyExpire(
+			await stripe.checkout.sessions.retrieve(input.sessionId, { expand: ['line_items'] }),
+			input,
+			env
+		)
+	// `justClosed`: see assertSettled.
+	const finished = async (session: Session, justClosed: boolean) => {
+		if (session.status === 'complete') return { status: session.status }
+		if (session.status !== 'expired') refuse()
+		await assertSettled(stripe, session, 'individual', justClosed)
 		return { status: session.status }
-	if (
-		session.status !== 'open' ||
-		session.payment_status !== 'unpaid' ||
-		session.payment_intent ||
-		session.subscription
-	)
-		refuse()
-	const closed = await stripe.checkout.sessions.expire(
-		session.id,
-		{},
-		{
-			idempotencyKey: 'egghead-expire-' + input.attempt,
-		}
-	)
-	if (closed.id !== session.id || closed.status !== 'expired' || !closed.livemode) refuse()
-	return { status: closed.status }
+	}
+	const session = await read()
+	if (session.status !== 'open') return finished(session, false)
+	if (session.payment_status !== 'unpaid' || session.payment_intent) refuse()
+	// Paid, or closed by another click, since the session was read.
+	if (!canCloseSession(await readBilling(stripe, session, 'individual')))
+		return finished(await read(), true)
+	// No idempotency key: Stripe replays a stored failure, even a 500, for a key
+	// for 24 hours, which would hold this buyer behind one bad answer. A repeated
+	// close is refused by Stripe and read again below.
+	assertTimeToClose(started)
+	const closed = await closeWithinLimit(stripe.checkout.sessions.expire(session.id, {}, CLOSE_REQUEST)).catch(async (error: unknown) => {
+			// The buyer may pay between the read and the expire, and Stripe then
+			// refuses it. A finished session reports its status; anything else
+			// stays an error.
+			const again = await readAfterFailedClose(read(), 'individual', session.id, error)
+			if (again.status === 'open') throw error
+			return again
+		})
+	if (closed.id !== session.id || !closed.livemode) refuse()
+	return finished(closed, true)
 }
 
 /** No arbitrary Stripe methods, parameters, redirects, quantities or updates.
@@ -177,6 +215,12 @@ export async function runPayment(
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
+	// Rails still bills this customer, so it carries no CB tag either.
+	if (input.action === 'rails-portal')
+		return railsPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
+	// A signed-out buyer's customer carries the signup intent, not a user id.
+	if (input.action === 'guest-portal')
+		return guestPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
@@ -202,18 +246,27 @@ export async function runPayment(
 	if (subscriptions.has_more) refuse()
 	const pinned = await profile(stripe, env, destination, input.action === 'portal' ? input.flow : undefined)
 	for (const row of subscriptions.data) {
-		if (
-			!row.livemode ||
-			row.customer !== input.customerId ||
-			!sameOrder(row.metadata, input.userId)
-		)
-			refuse()
-		if (input.action === 'portal' && row.id === input.subscriptionId) continue
+		if (!row.livemode || row.customer !== input.customerId) refuse()
+		if (input.action === 'portal' && row.id === input.subscriptionId) {
+			// The plan being managed: this user's own individual or native team
+			// order, checked before any skip, and never an attempt that expired.
+			if (
+				row.status === 'incomplete_expired' ||
+				(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+			)
+				refuse()
+			continue
+		}
+		// An expired incomplete attempt never became a plan, whatever order
+		// made it: a declined team card or signup leaves one on this customer.
+		if (row.status === 'incomplete_expired') continue
 		// A previous subscription is outside the new-buyer pilot, even if
-		// it has ended. An expired incomplete attempt never became a plan.
+		// it has ended. Only the portal tolerates this user's own ended plan,
+		// individual or native team.
 		if (
-			row.status !== 'incomplete_expired' &&
-			(input.action !== 'portal' || row.status !== 'canceled')
+			input.action !== 'portal' ||
+			row.status !== 'canceled' ||
+			(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
 		)
 			refuse()
 	}
@@ -250,6 +303,7 @@ export async function runPayment(
 		live: true,
 		origin: destination.origin,
 		lapsedReturner: input.lapsedReturner === true,
+		expiresAt: input.expiresAt,
 	})
 	const session = await stripe.checkout.sessions.create(params, {
 		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
@@ -261,6 +315,7 @@ export async function runPayment(
 		session.customer !== input.customerId ||
 		session.metadata?.['egghead_checkout_id'] !== input.attempt ||
 		session.metadata?.[LAPSED_RETURNER_MARK] !== (input.lapsedReturner ? '1' : undefined) ||
+		(input.expiresAt !== undefined && session.expires_at !== input.expiresAt) ||
 		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||

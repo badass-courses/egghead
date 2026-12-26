@@ -9,6 +9,9 @@ import {
   paymentMirror,
   reviewedPaymentState,
   canReplayCreate,
+  isLostCreate,
+  lostCreateCutoffs,
+  PINNED_EXPIRY_MARGIN_MS,
   observedState,
   pinPaymentOrder,
   readPaymentPin,
@@ -95,7 +98,12 @@ it("requires the exact order, line, amount and stamps even for expiry", () => {
     { paymentStatus: "no_payment_required" as const },
   ])
     expect(observedState(pin, { ...proof, ...change })).toBeNull();
-  expect(observedState(pin, { ...proof, status: "complete" })).toBe("paid_pending");
+  expect(observedState(pin, { ...proof, status: "complete", paymentStatus: "paid" })).toBe(
+    "paid_pending",
+  );
+  // A finished session that nobody has paid for is not a payment.
+  for (const paymentStatus of ["unpaid", "no_payment_required"] as const)
+    expect(observedState(pin, { ...proof, status: "complete", paymentStatus })).toBeNull();
 });
 
 it("leaves even a legacy signed-in reader pending until the mirror is removed", () => {
@@ -125,7 +133,12 @@ it("refuses extraneous quantity or discount input instead of discarding it", () 
 });
 
 it("requires post-window Stripe proof for this exact checkout key", () => {
-  const row = { state: "pay_opening", sessionId: null, attemptStartedAt: new Date(0) };
+  const row = {
+    state: "pay_opening",
+    sessionId: null,
+    attemptStartedAt: new Date(0),
+    sessionExpiresAt: null,
+  };
   const now = new Date(23 * 3600000);
   const proof = {
     outcome: "no_session_created",
@@ -148,8 +161,56 @@ it("requires post-window Stripe proof for this exact checkout key", () => {
   ])
     expect(reviewedPaymentState({ ...row, ...change }, "key", proof, now)).toBeNull();
 });
+it("resolves a pinned create with no session 5 minutes after its pinned expiry, not before", () => {
+  const pinnedAt = new Date("2026-12-25T12:00:00.000Z");
+  const expiry = new Date(pinnedAt.getTime() + 35 * 60_000);
+  const row = {
+    state: "pay_opening",
+    sessionId: null,
+    attemptStartedAt: pinnedAt,
+    sessionExpiresAt: expiry,
+  };
+  const due = new Date(expiry.getTime() + PINNED_EXPIRY_MARGIN_MS);
+  const proof = {
+    outcome: "no_session_created",
+    reviewer: "ops",
+    reason: "case_43",
+    checkoutKey: "key",
+    verifiedAt: due,
+  } as const;
+  expect(PINNED_EXPIRY_MARGIN_MS).toBe(5 * 60_000);
+  expect(reviewedPaymentState(row, "key", proof, due)).toBe("pay_expired");
+  // A list taken a millisecond early proves nothing, even if checked later.
+  const early = new Date(due.getTime() - 1);
+  expect(reviewedPaymentState(row, "key", { ...proof, verifiedAt: early }, due)).toBeNull();
+  // Without a pinned expiry, the same row still waits the 23 hours.
+  expect(reviewedPaymentState({ ...row, sessionExpiresAt: null }, "key", proof, due)).toBeNull();
+  for (const change of [{ sessionId: "session" }, { state: "pay_open" }])
+    expect(reviewedPaymentState({ ...row, ...change }, "key", proof, due)).toBeNull();
+});
+const late = (ms: number) => new Date(ms + 1);
+it("counts a create as lost at whichever cutoff comes first", () => {
+  const at = new Date("2026-12-26T12:00:00.000Z");
+  const { startedBy, expiredBy } = lostCreateCutoffs(at);
+  expect(at.getTime() - startedBy.getTime()).toBe(23 * 3600000);
+  expect(at.getTime() - expiredBy.getTime()).toBe(5 * 60_000);
+  expect(isLostCreate({ attemptStartedAt: startedBy, sessionExpiresAt: null }, at)).toBe(true);
+  expect(
+    isLostCreate({ attemptStartedAt: late(startedBy.getTime()), sessionExpiresAt: null }, at),
+  ).toBe(false);
+  expect(isLostCreate({ attemptStartedAt: at, sessionExpiresAt: expiredBy }, at)).toBe(true);
+  expect(
+    isLostCreate({ attemptStartedAt: at, sessionExpiresAt: late(expiredBy.getTime()) }, at),
+  ).toBe(false);
+  expect(isLostCreate({ attemptStartedAt: null, sessionExpiresAt: null }, at)).toBe(false);
+});
 it("resumes only the reviewed parked session and rejects missing audit codes", () => {
-  const row = { state: "pay_parked", sessionId: "session", attemptStartedAt: new Date(0) };
+  const row = {
+    state: "pay_parked",
+    sessionId: "session",
+    attemptStartedAt: new Date(0),
+    sessionExpiresAt: null,
+  };
   const proof = {
     outcome: "resume_fulfillment",
     sessionId: "session",

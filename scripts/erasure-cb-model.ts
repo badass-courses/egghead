@@ -27,6 +27,7 @@ import {
   isSignupLinkRowFor,
   signupCheckoutIdentifier,
 } from "../apps/web/src/signup/native-signup-identifiers";
+import { date } from "./erasure-cb-date";
 import {
   boundRailsId,
   preAxiomHold,
@@ -52,6 +53,7 @@ export const scalar = z.preprocess(
   z.union([z.string(), z.number(), z.boolean(), z.null(), binaryCell]),
 );
 export type Cell = z.infer<typeof scalar>;
+export { date };
 export type Row = Record<string, Cell>;
 export type Snapshot = Record<string, Row[]>;
 export type Column = { table: string; column: string; dataType: string; primary: boolean };
@@ -139,6 +141,7 @@ export const deleteTables = [
   "PurchaseUserTransfer",
   "Invite",
   "NativeSignupIntent",
+  "MemberEmailChange",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -243,14 +246,6 @@ export function keyed(value: unknown, key: string): string {
   return createHmac("sha256", key)
     .update(JSON.stringify(canonical(value)))
     .digest("hex");
-}
-export function date(value: Cell | undefined): number | null {
-  if (typeof value !== "string") return null;
-  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(value)) return null;
-  const parsed = Date.parse(
-    /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value.replace(" ", "T")}Z`,
-  );
-  return Number.isFinite(parsed) ? parsed : null;
 }
 function rows(snapshot: Snapshot, table: string): Row[] {
   return snapshot[`egghead_${table}`] ?? [];
@@ -1116,6 +1111,17 @@ export function mergePlans(
   });
 }
 
+/** This person's email changes that stopped partway. The pass deletes the rows,
+ * and a Stripe customer can still have the other address. */
+const unfinishedEmailChanges = (candidate: Candidate) =>
+  candidate.group === "delete"
+    ? candidate.changes.filter(
+        ({ table, before }) =>
+          table === "egghead_MemberEmailChange" &&
+          (before["state"] === "stripe_pending" || before["state"] === "undo_pending"),
+      ).length
+    : 0;
+
 export function publicReceipt(input: {
   plan: Awaited<ReturnType<typeof buildPlan>>;
   key: string;
@@ -1213,6 +1219,7 @@ export function publicReceipt(input: {
     legacyIndexMarkers: plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
+    unfinishedEmailChanges: plan.candidates.reduce((sum, c) => sum + unfinishedEmailChanges(c), 0),
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
     tables,
@@ -1224,6 +1231,7 @@ export function publicReceipt(input: {
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
+      unfinishedEmailChanges: unfinishedEmailChanges(c),
       tables: Object.fromEntries(
         c.group === "delete"
           ? [...new Set(c.changes.map((change) => change.table))].toSorted().map((table) => [

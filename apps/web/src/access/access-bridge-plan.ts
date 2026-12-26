@@ -2,9 +2,12 @@ import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasur
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import {
   buildExpectedProjection,
+  legacyEntitlementId,
+  legacyRowState,
   DELTA_OWNED_SOURCE_TYPES,
   partitionBackingGrants,
   railsProEligible,
+  splitLegacyByAccountGrant,
   subscriptionPaidThrough,
   membershipGrants,
   type IdentityOutcome,
@@ -12,6 +15,7 @@ import {
   type RailsUser,
   type ExpectedEntitlement,
 } from "./rails-access-delta";
+import { liftedForAccount } from "./account-lift";
 import {
   assertBridgeFresh,
   bridgeHash,
@@ -30,6 +34,7 @@ import {
   type BridgeGrant,
   type BridgeHeld,
   type BridgeInputs,
+  type BridgeLegacyReview,
   type BridgeSnapshot,
   type BridgeUser,
 } from "./access-bridge-model";
@@ -138,17 +143,7 @@ export async function bridgeExclusion(
     const lifted =
       railsUserId &&
       snapshot.accountLifts?.some(
-        (row) =>
-          row.hmac === hmac &&
-          row.railsReturnedUserId === railsUserId &&
-          Number.isFinite(Date.parse(row.liftedAt)) &&
-          Date.parse(row.liftedAt) <= inputs.now &&
-          Number.isFinite(Date.parse(row.railsReturnedAt)) &&
-          Date.parse(row.railsReturnedAt) <= inputs.now &&
-          (row.reErasedAt === null ||
-            (Number.isFinite(Date.parse(row.reErasedAt)) &&
-              Date.parse(row.reErasedAt) < Date.parse(row.liftedAt) &&
-              Date.parse(row.reErasedAt) < Date.parse(row.railsReturnedAt))),
+        (row) => row.hmac === hmac && liftedForAccount(row, railsUserId, inputs.now),
       );
     if (!lifted) return "excluded-suppressed";
   }
@@ -187,15 +182,39 @@ function bridgeProjection(
   rails: RailsAccessExport,
   identities: ReadonlyMap<string, IdentityOutcome>,
   now: number,
+  existing: ReadonlyMap<string, readonly BridgeGrant[]>,
+  handedOver: BridgeSnapshot["handedOver"],
 ) {
-  const backing = partitionBackingGrants(rails.backingGrants, railsProEligible(rails), now);
-  return buildExpectedProjection(
+  // The import's rule: one grant per plan. A covered grant that is still live is
+  // the import's to close. The others are written only if the plan finds no
+  // account grant for the person (`buildBridgePlan`).
+  const rowState = (entitlementId: string) => legacyRowState(existing.get(entitlementId) ?? []);
+  const legacy = splitLegacyByAccountGrant(rails, now, { rowState, handedOver });
+  const backing = partitionBackingGrants(
+    [...legacy.rest, ...legacy.covered.map(({ grant }) => grant)],
+    railsProEligible(rails),
+    now,
+  );
+  const projection = buildExpectedProjection(
     { ...rails, backingGrants: backing.live },
     identities,
     [],
     new Map(),
     now,
   );
+  return {
+    projection,
+    covered: new Map(
+      legacy.covered.flatMap(({ entry }) =>
+        rowState(entry.entitlementId) === "live" ? [] : [[entry.entitlementId, entry] as const],
+      ),
+    ),
+    // A stale one is not granted here, so there is nothing to look at.
+    review: legacy.review.filter(
+      (entry) =>
+        entry.row === "not_given" || projection.entitlements.has(legacyEntitlementId(entry)),
+    ),
+  };
 }
 export function directGrant(
   row: ExpectedEntitlement,
@@ -221,6 +240,8 @@ export function directGrant(
     deletedAt: null,
   };
 }
+/** The team of a seat's grant. A new one keeps it in its metadata (`directGrant`). */
+const teamOf = (row: BridgeGrant) => row.organizationId ?? row.metadata["bridgeOrganizationId"];
 export function exactMembership(
   row: BridgeGrant,
   index: {
@@ -230,7 +251,7 @@ export function exactMembership(
   },
 ) {
   if (row.organizationMembershipId === null) return row.organizationId === null;
-  const organizationId = row.organizationId ?? row.metadata["bridgeOrganizationId"];
+  const organizationId = teamOf(row);
   if (typeof organizationId !== "string" || !index.organizationIds.has(organizationId))
     return false;
   const members = index.memberships.get(row.organizationMembershipId) ?? [];
@@ -331,7 +352,14 @@ export async function analyzeBridge(
     counts[reason]++;
     held.push({ userId: null, railsUserId: source.railsUserId, email: source.email, reason });
   }
-  const projection = bridgeProjection(rails, outcomes, inputs.now);
+  const existing = indexBridgeRows(snapshot.entitlements, (row) => row.id);
+  const { projection, covered, review } = bridgeProjection(
+    rails,
+    outcomes,
+    inputs.now,
+    existing,
+    snapshot.handedOver,
+  );
   const exhaustedSources = new Set(
     inputs.exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId),
   );
@@ -352,10 +380,18 @@ export async function analyzeBridge(
   const exhaustedOutsideScope = [...exhaustedSources].filter(
     (source) => !candidateSources.has(source),
   ).length;
-  const existing = indexBridgeRows(snapshot.entitlements, (row) => row.id);
-  const desired = [...projection.entitlements.values()]
+  const wanted = [...projection.entitlements.values()]
     .filter((row) => row.userId !== null)
     .map((row) => directGrant(row, existing));
+  const desired = wanted.filter((row) => !covered.has(row.id));
+  const coveredLegacy = wanted.flatMap((grant) => {
+    const entry = covered.get(grant.id);
+    return entry === undefined ? [] : [{ grant, entry }];
+  });
+  const legacyReview = review.flatMap((entry): BridgeLegacyReview[] => {
+    const user = (byRails.get(entry.railsUserId) ?? []).find((row) => eligible.has(row.id));
+    return user === undefined ? [] : [{ ...entry, userId: user.id }];
+  });
   const payingSeats = new Set(
     desired
       .filter(
@@ -419,6 +455,8 @@ export async function analyzeBridge(
     eligible,
     excluded,
     desired,
+    coveredLegacy,
+    legacyReview,
     mappedExpiringWriterOff,
     exclusions,
     sharedUnsafe,
@@ -428,6 +466,20 @@ export async function analyzeBridge(
     exhaustedOutsideScope,
     paidRailsUsers,
   };
+}
+
+const accountGrantKey = (row: BridgeGrant) => JSON.stringify([row.userId, row.sourceId]);
+const isAccountGrant = (row: BridgeGrant) => row.sourceType === "rails_account_subscription";
+
+/**
+ * Every dated grant is one that can't be made yet. With no dated grant at all we
+ * don't know why, so the old one, which has no end, is not written in its place.
+ */
+export function noneCanBeMade(
+  dated: readonly BridgeGrant[],
+  cannotBeMade: (row: BridgeGrant) => boolean,
+) {
+  return dated.length > 0 && dated.every(cannotBeMade);
 }
 
 export async function buildBridgePlan(input: {
@@ -458,12 +510,12 @@ export async function buildBridgePlan(input: {
       reason: "ambiguous",
     });
   };
-  for (const expected of desired) {
+  const consider = (expected: BridgeGrant) => {
     const user = eligible.get(expected.userId ?? "");
     if (!user || !user.legacyRailsUserId) throw new Error("bridge subject invariant");
     if (bridgeWriterOwned(expected, snapshot)) {
       skipped.add(expected.id);
-      continue;
+      return;
     }
     if (
       expected.sourceType === "rails_account_subscription" &&
@@ -476,11 +528,11 @@ export async function buildBridgePlan(input: {
         email: user.email,
         reason: "excluded-exhausted",
       });
-      continue;
+      return;
     }
     if (!exactMembership(expected, membershipIndex)) {
       ambiguous(user);
-      continue;
+      return;
     }
     const matches = grantsById.get(expected.id) ?? [];
     const current = matches[0] ?? null;
@@ -490,11 +542,11 @@ export async function buildBridgePlan(input: {
       (current && (!sameIdentity(expected, current) || current.deletedAt !== null))
     ) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (current && !sameAccessScope(expected, current)) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (
       current &&
@@ -508,7 +560,7 @@ export async function buildBridgePlan(input: {
         before: current,
         proposedExpiresAt: expected.expiresAt,
       });
-      continue;
+      return;
     }
     if (current && current.expiresAt !== null && expected.expiresAt === null) {
       counts.would_become_open_ended++;
@@ -518,15 +570,15 @@ export async function buildBridgePlan(input: {
         email: user.email,
         reason: "would_become_open_ended",
       });
-      continue;
+      return;
     }
     if (current && analysis.sharedUnsafe(current)) {
       ambiguous(user);
-      continue;
+      return;
     }
     if (current && sameBridgeExpiry(current.expiresAt, expected.expiresAt)) {
       counts.unchanged++;
-      continue;
+      return;
     }
     // Only finite-to-strictly-later finite updates. NULL is never replaced.
     const kind = current === null ? "add" : "extend";
@@ -536,6 +588,56 @@ export async function buildBridgePlan(input: {
       subject: { userId: user.id, railsUserId: user.legacyRailsUserId, email: user.email },
       before: current,
       after: current ? { ...current, expiresAt: expected.expiresAt } : expected,
+    });
+  };
+  for (const expected of desired) consider(expected);
+  // An old grant is left out only while the account grant for the same plan is
+  // live or in this plan. Otherwise the person would get neither.
+  const accountGrants = new Set([
+    ...snapshot.entitlements
+      .filter((row) => isAccountGrant(row) && bridgeLive(row, inputs.now))
+      .map(accountGrantKey),
+    ...ops.filter((op) => isAccountGrant(op.after)).map((op) => accountGrantKey(op.after)),
+  ]);
+  const datedGrants = indexBridgeRows(desired.filter(isAccountGrant), accountGrantKey);
+  const teamMembers = new Set(
+    snapshot.memberships.map((row) => JSON.stringify([row.userId, row.organizationId])),
+  );
+  const legacyReview = [...analysis.legacyReview];
+  for (const { grant, entry } of analysis.coveredLegacy) {
+    const key = accountGrantKey({ ...grant, sourceId: entry.railsAccountSubscriptionId });
+    if (accountGrants.has(key)) continue;
+    // The person's dated grants, as this plan looked at them above.
+    const dated = datedGrants.get(key) ?? [];
+    // Only a grant that can't be made yet is replaced by the old one: the person
+    // has no membership of that team in CourseBuilder, under any id. Any other
+    // dated grant was held on purpose, by the grant writer, the exhausted list,
+    // or a row or membership that doesn't match.
+    const plan = {
+      sourceType: "rails_account_subscription",
+      sourceId: entry.railsAccountSubscriptionId,
+    };
+    const missing =
+      !bridgeWriterOwned(plan, snapshot) &&
+      !analysis.exhaustedSources.has(plan.sourceId) &&
+      noneCanBeMade(
+        dated,
+        (row) =>
+          !membershipIndex.memberships.has(row.organizationMembershipId ?? "") &&
+          !teamMembers.has(JSON.stringify([row.userId, teamOf(row)])) &&
+          (grantsById.get(row.id) ?? []).every(
+            (current) => current.deletedAt === null && sameIdentity(row, current),
+          ),
+      );
+    if (missing) consider(grant);
+    legacyReview.push({
+      railsSourceId: entry.railsSourceId,
+      railsUserId: entry.railsUserId,
+      userId: grant.userId ?? "",
+      reason: missing ? "account_grant_missing" : "account_grant_held",
+      row: ops.some((op) => op.after.id === grant.id) ? "granted" : "not_given",
+      railsAccountSubscriptionIds: [entry.railsAccountSubscriptionId],
+      alsoCheck: [],
     });
   }
   for (const current of snapshot.entitlements) {
@@ -604,6 +706,7 @@ export async function buildBridgePlan(input: {
     ).size,
     ops,
     would,
+    legacyReview,
     held: held.map((row) =>
       Object.assign({}, row, {
         paidSubscription: row.railsUserId !== null && analysis.paidRailsUsers.has(row.railsUserId),

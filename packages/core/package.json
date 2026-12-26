@@ -26,6 +26,7 @@
     "./workshops": "./src/workshops.ts",
     "./owner-timeline": "./src/owner-timeline.ts",
     "./egghead-tenant": "./src/egghead-tenant.ts",
+    "./rails-portal": "./src/rails-portal.ts",
     "./egghead-catalogue": "./src/egghead-catalogue.ts"
   },
   "scripts": {

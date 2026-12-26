@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { z } from "zod";
+import { ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import { sealPlan, openPlan, inspectSentinel, type CliDependencies } from "./erasure-cb-pass";
@@ -18,6 +19,7 @@ import {
   canonicalNativeRequests,
   checkNativePreflight,
   nativeRequestSha,
+  parseNativeRequests,
 } from "./erasure-cb-native-request";
 import {
   inventory,
@@ -2159,9 +2161,11 @@ const receiptData = async (file: string) =>
       expectedDeleteCount: z.number(),
       blockerCounts: z.record(z.string(), z.number()),
       paidChargesAfterErasure: z.number(),
+      unfinishedEmailChanges: z.number(),
       groups: z.record(z.string(), z.number()),
       targets: z.array(
         z.object({
+          unfinishedEmailChanges: z.number(),
           subject: z.string(),
           group: z.string(),
           liveSubscriptions: z.number(),
@@ -2459,8 +2463,8 @@ void test("partial commit refuses old receipt and recovers only the remainder un
     const apply = await f.applyArgs();
     let attempts = 0;
     let failedId = "";
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (candidate, db) => {
@@ -2471,7 +2475,7 @@ void test("partial commit refuses old receipt and recovers only the remainder un
           }
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = z
       .array(
@@ -2774,7 +2778,7 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
         [{ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH"],
         [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "BACKUP_PROOF_EXPIRED"],
         [{ createdAt: new Date(Date.now() - 25 * 3600000).toISOString() }, "BACKUP_TOO_OLD"],
-        [{ createdAt: new Date(Date.now() + 1000).toISOString() }, "BACKUP_PROOF_EXPIRED"],
+        [{ createdAt: new Date(Date.now() + 3600000).toISOString() }, "BACKUP_PROOF_EXPIRED"],
         [
           { createdAt: new Date(Date.now() - 1).toISOString() },
           "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
@@ -2793,21 +2797,23 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
       1,
     );
   }));
-void test("native CLI detects locked per-user drift and journals cause before rollback", async () =>
+void test("native CLI holds a person whose rows drifted and journals cause before rollback", async () =>
   fixture(async (f) => {
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: f.http,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
           await db.execute("UPDATE egghead_User SET name='changed' WHERE id='target'");
         },
       }),
-      /PER_USER_DELETE_DRIFT/,
+      2,
     );
     const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.equal(journal.includes("clean_readback"), false);
+    assert.ok(journal.includes('"event":"held_data_changed"'));
     assert.ok(journal.includes('"code":"PER_USER_DELETE_DRIFT"'));
     assert.ok(journal.includes('"rollbackRequested":true'));
     assert.equal(
@@ -3672,9 +3678,11 @@ async function writerTables(
 }
 // --- Native signup (CB sign-up slice 2): the intent table and its sign-in tokens ---
 /** Applies the reviewed intent migration and re-pins the fixture's schema file to it. */
-async function addNativeSignup(f: Awaited<ReturnType<typeof setup>>) {
+const addNativeSignup = (f: Awaited<ReturnType<typeof setup>>) =>
+  applyMigration(f, "0002-native-signup-intent.sql");
+async function applyMigration(f: Awaited<ReturnType<typeof setup>>, name: string) {
   const sql = await readFile(
-    new URL("../apps/web/src/signup/migrations/0002-native-signup-intent.sql", import.meta.url),
+    new URL(`../apps/web/src/signup/migrations/${name}`, import.meta.url),
     "utf8",
   );
   await sequence(
@@ -4523,8 +4531,8 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
     f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
     await f.dry();
     const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, f.env, {
+    assert.equal(
+      await runCli(apply.argv, f.env, {
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
@@ -4533,7 +4541,7 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
           );
         },
       }),
-      { code: "PER_USER_DELETE_DRIFT" },
+      2,
     );
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
     assert.equal(
@@ -4896,40 +4904,62 @@ void test("apply projection refuses before any write when remaining custody vali
       1,
     );
   }));
-void test("commit-requested response loss and rollback_failed require recount, never replay or clean_readback", async () => {
-  await sequence([false, true], async (rollbackFails) =>
+void test("a COMMIT without an answer is never followed by a ROLLBACK, and the saved readback says how it ended", async () => {
+  await sequence([true, false], async (landed) =>
     fixture(async (f) => {
       await f.dry();
-      const apply = await f.applyArgs(),
-        events: unknown[] = [];
+      const apply = await f.applyArgs();
+      let rollbacks = 0;
       await assert.rejects(
         runCli(apply.argv, f.env, {
           http: emptyHttp,
-          emit: (event) => events.push(event),
+          emit,
           commit: async (db) => {
-            await db.query("COMMIT");
+            if (landed) await db.query("COMMIT");
             throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
           },
-          rollback: async (db) => {
-            const stopped = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-            assert.ok(stopped.includes("commit-requested"));
-            if (rollbackFails) throw new ErasureError("ROLLBACK_TRANSPORT_FAILED");
-            await db.rollback();
+          rollback: () => {
+            rollbacks++;
+            return Promise.resolve();
           },
         }),
         /COMMIT_TRANSPORT_TIMEOUT/,
       );
+      assert.equal(rollbacks, 0);
       const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
-      assert.ok(journal.includes("commit-requested"));
+      assert.ok(
+        journal.includes('"transactionState":"commit-requested","rollbackRequested":false'),
+      );
       assert.equal(journal.includes("clean_readback"), false);
       assert.equal(journal.includes("user_committed"), false);
-      assert.equal(
-        events.some((event) => JSON.stringify(event).includes("rollback_failed")),
-        rollbackFails,
+      const sealed = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const resumed = path.join(f.dir, "resume.jsonl");
+      const resume = runCli(
+        [
+          ...f.args.slice(0, 6),
+          "--readback-only",
+          sealed,
+          "--readback-sha",
+          sha(await readFile(sealed, "utf8")),
+          "--out",
+          resumed,
+        ],
+        f.env,
+        { http: emptyHttp, emit },
       );
+      // If it landed, every check a deleted person gets is made for them now.
+      // If it didn't, they are simply still to do.
+      assert.equal(await resume, landed ? 0 : 2);
+      const read = await readFile(resumed, "utf8");
+      assert.ok(read.includes(`"deleted":${landed}`));
+      assert.equal(read.includes('"event":"clean_readback"'), landed);
+      assert.equal(read.includes('"event":"readback_incomplete"'), !landed);
+      assert.ok(read.includes(`"remainingDeleteUsers":${landed ? 0 : 1}`));
+      assert.equal(read.includes("not_deleted"), !landed);
+      assert.ok(!read.includes("held_data_changed"));
       assert.equal(
         (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
-        0,
+        landed ? 0 : 1,
       );
     }),
   );
@@ -5490,9 +5520,12 @@ void test("apply repeats email Search and durably records a newly found post-era
         });
       return Response.json({ data: [], has_more: false });
     };
-    await assert.rejects(
-      runCli(apply.argv, f.env, { http: fresh, emit: f.emit }),
-      /PER_USER_DELETE_DRIFT/,
+    // Held, and the support fault for the charge gives the exit code.
+    assert.equal(await runCli(apply.argv, f.env, { http: fresh, emit: f.emit }), 4);
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes(
+        '"event":"user_held","classification":"retry","code":"PER_USER_DELETE_DRIFT"',
+      ),
     );
     assert.ok(searches >= 2);
     assert.ok(
@@ -5508,22 +5541,18 @@ void test("apply repeats email Search and durably records a newly found post-era
       1,
     );
   }));
-void test("writer-pause attestation is mandatory and a native deadlock error rolls back one user as retry", async () =>
+void test("a malformed writer-pause reference refuses and a native deadlock error rolls back one user as retry", async () =>
   fixture(async (f) => {
     await addCleanSubject(f);
     await refreshEvidence(f);
     await f.dry();
     const apply = await f.applyArgs();
     await assert.rejects(
-      runCli(
-        apply.argv.filter(
-          (arg) =>
-            !["--grant-writer-paused", "lockjaw-env-readback:synthetic-writer-off"].includes(arg),
-        ),
-        f.env,
-        { http: f.http, emit: f.emit },
-      ),
-      /GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED/,
+      runCli([...apply.argv, "--grant-writer-paused", "off"], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      /GRANT_WRITER_PAUSE_REFERENCE_INVALID/,
     );
     assert.equal(
       await runCli(apply.argv, f.env, {
@@ -6224,7 +6253,7 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   const request = {
     hmac: f.hmac,
-    requestedAt: "2023-01-02T00:00:00.000Z",
+    requestedAt: "2023-01-02T09:30:00.000Z",
     reviewer: "fixture-reviewer",
     supportReference: "case-fixture",
   };
@@ -6239,6 +6268,9 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
 void test("CLI native request: a CourseBuilder-native subject is planned, sealed and erased under its pinned request", async () =>
   fixture(async (f) => {
     const native = await nativeTarget(f);
+    // Also the whole pass before the email change table exists.
+    const tables = await inventory(f.db);
+    assert.ok(!tables.some((column) => column.table === "egghead_MemberEmailChange"));
     await f.dry();
     const receipt = z
       .object({
@@ -6274,6 +6306,249 @@ void test("CLI native request: a CourseBuilder-native subject is planned, sealed
       [{ source: "cb_native_request", liftedAt: null }],
     );
   }));
+
+void test("CLI native request: an address a member has left stops the run by name; filed by account, it erases only them", async () =>
+  fixture(async (f) => {
+    await applyMigration(f, "0004-member-email-change.sql");
+    const native = await nativeTarget(f);
+    const former = await suppressionHmac("former@example.invalid", key);
+    await f.db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'target',?,?,'done')",
+      [randomUUID(), former, f.hmac],
+    );
+    type Named = { hmac?: string; userId?: string; askedHmac?: string; requestedAt?: string };
+    const file = async (request: Named) => {
+      const bytes = canonicalNativeRequests({
+        ...native.reviewed,
+        requests: [{ ...native.request, ...request }],
+      });
+      await writeFile(native.file, bytes);
+      f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+    };
+    const refuses = async (request: Named, code: string) => {
+      await file(request);
+      await assert.rejects(
+        runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+        { code },
+      );
+    };
+    await refuses({ hmac: former }, "NATIVE_REQUEST_FORMER_ADDRESS");
+    // The target has the address now, but another member left it after the request.
+    await f.db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,'other',?,?,'done')",
+      [randomUUID(), f.hmac, sha("elsewhere")],
+    );
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    await refuses({ userId: "other", askedHmac: f.hmac }, "NATIVE_REQUEST_ACCOUNT_MISMATCH");
+    // Nor does naming the new owner turn that old request into theirs.
+    await refuses({ userId: "target", askedHmac: f.hmac }, "NATIVE_REQUEST_FORMER_ADDRESS");
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // The other member left long before the request, but the target was moved
+    // onto the address after it, so the target can't be who asked.
+    await f.db.execute(
+      "UPDATE egghead_MemberEmailChange SET createdAt = '2022-01-01' WHERE userId = 'other'",
+    );
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    // Nor when nobody ever left it.
+    await f.db.execute("UPDATE egghead_MemberEmailChange SET oldHmac = ? WHERE userId = 'other'", [
+      sha("unrelated"),
+    ]);
+    await refuses({}, "NATIVE_REQUEST_FORMER_ADDRESS");
+    await f.db.execute("UPDATE egghead_MemberEmailChange SET oldHmac = ? WHERE userId = 'other'", [
+      f.hmac,
+    ]);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // Naming the target doesn't make it theirs: they never had the address asked
+    // about until later. An account alone, or an address alone, isn't a request.
+    const others = { userId: "target", askedHmac: f.hmac };
+    await refuses(others, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    // The preflight says so too, before anything suppresses the address.
+    const suppressedAs = (to: string, from: string) =>
+      f.db.execute("UPDATE egghead_ErasureSuppression SET hmac = ? WHERE hmac = ?", [to, from]);
+    await suppressedAs(sha("not yet"), f.hmac);
+    const preflight = path.join(f.dir, "preflight.json");
+    const refusesFirst = async (request: Named, code: string) => {
+      await file(request);
+      await assert.rejects(
+        runCli([...f.args, "--native-preflight", "--out", preflight], f.env, {
+          http: emptyHttp,
+          emit: f.emit,
+        }),
+        { code },
+      );
+      await assert.rejects(readFile(preflight), { code: "ENOENT" });
+    };
+    await refusesFirst(others, "NATIVE_REQUEST_ACCOUNT_UNPROVEN");
+    await refusesFirst({ ...others, requestedAt: "2023-01-02" }, "NATIVE_REQUEST_TIME_REQUIRED");
+    await suppressedAs(f.hmac, sha("not yet"));
+    await refuses({ userId: "target" }, "NATIVE_REQUEST_FILE_INVALID");
+    await refuses({ askedHmac: former }, "NATIVE_REQUEST_FILE_INVALID");
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+    // The target's own request, first filed under the address they left. It is
+    // filed again under their address now, with their id and the address they
+    // asked about. The other member's record stays.
+    await file({ hmac: f.hmac, userId: "target", askedHmac: former });
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+    assert.deepEqual(await queryRows(f.db, "SELECT userId FROM egghead_MemberEmailChange"), [
+      { userId: "other" },
+    ]);
+  }));
+
+// The member asked while an operator's change waited on Stripe. The change can't
+// go on once their address is suppressed, so only the pass can finish.
+for (const state of ["stripe_pending", "undo_pending"])
+  void test(`CLI native request: a member whose email change stopped at ${state} is still erased, and their billing still holds`, async () =>
+    fixture(async (f) => {
+      await applyMigration(f, "0004-member-email-change.sql");
+      await nativeTarget(f);
+      // The address the account isn't on. Their Stripe customer still has it.
+      const stale = "stale@example.invalid";
+      const staleHmac = await suppressionHmac(stale, key);
+      const plant = (from: string, to: string, recorded: string, day: number) =>
+        f.db.execute(
+          "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'target',?,?,?,?)",
+          [randomUUID(), from, to, recorded, `2022-01-0${day}`],
+        );
+      if (state === "stripe_pending") await plant(staleHmac, f.hmac, state, 2);
+      else {
+        await plant(f.hmac, staleHmac, state, 2);
+        await plant(staleHmac, f.hmac, "moved_back", 3);
+      }
+      // An earlier change that finished. It leaves nothing behind in Stripe.
+      const start = state === "stripe_pending" ? staleHmac : f.hmac;
+      await plant(await suppressionHmac("first@example.invalid", key), start, "done", 1);
+      await f.db.execute(
+        "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
+      );
+      const billing = (status: string) => {
+        const read: string[] = [];
+        const http: typeof fetch = async (raw) => {
+          const url = new URL(raw instanceof Request ? raw.url : raw);
+          read.push(url.pathname);
+          const customer = { id: "cus_saved", email: stale };
+          const subscription = { id: "sub_saved", created: 100, status };
+          const data = url.search.includes(encodeURIComponent(stale))
+            ? [customer]
+            : url.pathname === "/v1/subscriptions" &&
+                url.searchParams.get("customer") === customer.id
+              ? [subscription]
+              : [];
+          return Response.json({ data, has_more: false });
+        };
+        return { http, read };
+      };
+      // By the saved customer, not by its address: a live plan is still seen.
+      await runCli([...f.args, "--out", `${f.out}.live`], f.env, {
+        http: billing("active").http,
+        emit: f.emit,
+      });
+      const held = await receiptData(`${f.out}.live`);
+      assert.equal(held.expectedDeleteCount, 0);
+      assert.equal(held.groups["paid"], 1);
+
+      const { http, read } = billing("canceled");
+      assert.equal(await runCli([...f.args, "--out", f.out], f.env, { http, emit: f.emit }), 0);
+      assert.ok(read.includes("/v1/subscriptions"));
+      // The row goes, so the receipt says whose other address is left in Stripe.
+      const receipt = await receiptData(f.out);
+      assert.equal(receipt.unfinishedEmailChanges, 1);
+      assert.deepEqual(
+        receipt.targets.map((target) => target.unfinishedEmailChanges),
+        [1],
+      );
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http, emit: f.emit }), 0);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_User WHERE id = 'target'"),
+        [],
+      );
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_MemberEmailChange"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT identifier, userId FROM egghead_MerchantCustomer"),
+        [{ identifier: "cus_saved", userId: ERASURE_SENTINEL_USER_ID }],
+      );
+    }));
+
+for (const userId of [undefined, "target"])
+  void test(`CLI native request ${userId ? "filed by account" : "by address"}: stopped after the account is gone, a restart refuses and the readback finishes`, async () =>
+    fixture(async (f) => {
+      await applyMigration(f, "0004-member-email-change.sql");
+      const native = await nativeTarget(f);
+      // Another member's record of the same address outlives the erasure.
+      await f.db.execute(
+        "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (?,'other',?,?,'done','2022-01-01')",
+        [randomUUID(), f.hmac, sha("elsewhere")],
+      );
+      // Filed by account, it needs the target's own move off the address asked about.
+      const askedHmac = userId && sha("asked about");
+      if (askedHmac)
+        await f.db.execute(
+          "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (?,?,?,?,'done')",
+          [randomUUID(), userId, askedHmac, f.hmac],
+        );
+      const bytes = canonicalNativeRequests({
+        ...native.reviewed,
+        requests: [{ ...native.request, userId, askedHmac }],
+      });
+      await writeFile(native.file, bytes);
+      f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+      await f.dry();
+      const apply = await f.applyArgs();
+      let stopped = false;
+      const slow: CliDependencies = {
+        http: emptyHttp,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (stage, _id, db) => {
+          if (stopped || stage !== "deleted-readback") return;
+          stopped = true;
+          await db.query("SELECT SLEEP(1.05)");
+        },
+      };
+      assert.equal(await runCli(apply.argv, f.env, slow), 2);
+      assert.ok(stopped);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+
+      const again = [...apply.argv];
+      again[again.indexOf("--out") + 1] = path.join(f.dir, "again.jsonl");
+      await sequence(
+        [again, [...f.args, "--out", path.join(f.dir, "again.json")]],
+        async (argv) => {
+          await assert.rejects(runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), {
+            code: "RAILS_CANDIDATE_SET_MISMATCH",
+          });
+        },
+      );
+
+      const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const readback = path.join(f.dir, "readback.jsonl");
+      assert.equal(
+        await runCli(
+          [
+            "--readback-only",
+            pending,
+            "--readback-sha",
+            sha(await readFile(pending, "utf8")),
+            "--source-proof",
+            f.sourcePath,
+            "--source-sha",
+            sha(await readFile(f.sourcePath, "utf8")),
+            "--out",
+            readback,
+          ],
+          f.env,
+          { http: emptyHttp, emit: f.emit },
+        ),
+        0,
+      );
+      assert.ok((await readFile(readback, "utf8")).includes("clean_readback"));
+      assert.deepEqual(await queryRows(f.db, "SELECT userId FROM egghead_MemberEmailChange"), [
+        { userId: "other" },
+      ]);
+    }));
 
 void test("CLI native request: a changed, reformatted, unpinned or removed request file refuses apply", async () =>
   fixture(async (f) => {
@@ -6612,7 +6887,11 @@ void test("CLI native preflight, production evidence: a native subject passes, t
     });
     // A second preflight refuses once the row exists.
     await f.db.beginTransaction();
-    await appendNativeSuppressions(f.db, [f.hmac]);
+    await appendNativeSuppressions(
+      f.db,
+      parseNativeRequests(await readFile(native.file, "utf8")).requests,
+      key,
+    );
     await f.db.commit();
     await assert.rejects(
       runCli([...f.args, "--native-preflight", "--out", path.join(f.dir, "again.json")], f.env, {

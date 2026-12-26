@@ -5,11 +5,12 @@ import { getMembershipStripeProvider, getSiteUrl } from "../coursebuilder/stripe
 import { getEggheadDatabase } from "../db/adapter";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { adoptedOwnerPortal } from "./adopted-portal";
+import { guestOwnerPortal, isGuestPlan } from "./guest-portal";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
 import { membershipPortal, type PortalFlow } from "./pilot";
-import { handoverState } from "./team-contracts";
+import { handoverState, isHandedBack, isTeamSubscription } from "./team-contracts";
 import { productionWriterRequested } from "./production";
 import { verifiedVolumePrice } from "./volume-price";
 import { proSeatCents } from "./public-offer";
@@ -22,6 +23,8 @@ export type MembershipBillingSummary = {
   cancelAtPeriodEnd: boolean;
   /** Stripe's portal shows no cancel button for a past_due plan; offer the cancel flow. */
   pastDue: boolean;
+  /** This same plan is a team's: signed-in, guest or adopted from Rails. */
+  team: boolean;
   invoicePdfUrl: string | null;
 };
 
@@ -158,7 +161,8 @@ export async function getMembershipBillingSummary(
 ): Promise<MembershipBillingSummary | null> {
   try {
     const membership = await getStripeMembershipForUser(userId);
-    if (!membership) return null;
+    // A team handed back to Rails is billed there: its buttons here would refuse.
+    if (!membership || isHandedBack(membership.fields)) return null;
 
     const subscriptionItem = membership.stripeSubscription.items.data[0];
     const price = subscriptionItem?.price;
@@ -196,6 +200,7 @@ export async function getMembershipBillingSummary(
       renewsAt: new Date(periodEnd * 1000),
       cancelAtPeriodEnd: membership.stripeSubscription.cancel_at_period_end,
       pastDue: membership.stripeSubscription.status === "past_due",
+      team: isTeamSubscription(membership.fields),
       invoicePdfUrl,
     };
   } catch {
@@ -226,6 +231,18 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
       if (handoverState(membership.fields) === "adopted")
         return await adoptedOwnerPortal(
           { userId, customerId, subscriptionId, fields: membership.fields, flow },
+          getEggheadMysqlPool(),
+        );
+      // Bought while signed out: the customer and plan carry the signup intent.
+      if (isGuestPlan(membership.stripeSubscription.metadata))
+        return await guestOwnerPortal(
+          {
+            userId,
+            customerId,
+            subscriptionId,
+            planMetadata: membership.stripeSubscription.metadata,
+            ...(flow ? { flow } : {}),
+          },
           getEggheadMysqlPool(),
         );
       return flow

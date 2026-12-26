@@ -61,6 +61,8 @@ export type MembershipRequest =
       discount?: { selection: string; key: string } | undefined;
       /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
       lapsedReturner?: true | undefined;
+      /** Pinned per attempt, so a replayed create sends the same parameters. */
+      expiresAt?: number | undefined;
     }
   | {
       action: "expire";
@@ -87,6 +89,28 @@ export type MembershipRequest =
       userId: string;
       customerId: string;
       subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** The owner of a plan bought on the old site, which Rails still bills. Web
+   * proves the imported owner; the builder proves the Stripe facts and writes no
+   * metadata. */
+  | {
+      action: "rails-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** Someone who bought while signed out: the customer and plan carry the signup
+   * intent, not a user id. Web proves from its own records that this user owns
+   * the intent, customer and plan; the builder proves the Stripe facts and
+   * writes no metadata. */
+  | {
+      action: "guest-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      signupIntentId: string;
       flow?: "cancel" | undefined;
     }
   /** Native signup (CB signup slice 2): a guest with no CB user. The intent

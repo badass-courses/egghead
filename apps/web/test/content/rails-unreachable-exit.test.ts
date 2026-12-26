@@ -174,6 +174,7 @@ vi.mock("../../src/progress/resource-progress", () => ({
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
   ANONYMOUS_LESSON_LIMIT: 3,
   readAnonymousCompletedLessonIds: async () => [],
+  hasLessonsToSaveFor: async () => false,
   anonymousLessonAccess: async () => ({ canWatch: true }),
 }));
 vi.mock("../../src/progress/lesson-progress-action", () => ({ setLessonCompletion: vi.fn() }));
@@ -200,6 +201,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 }));
 vi.mock("../../src/signup/native-signup-runtime", () => ({
   nativeSignupStartAvailable: () => true,
+  buyerHasHeldPayment: async () => false,
   signupIdentityHmac: async () => "fixture",
   runtimeSignupStartDeps: ports.signup,
 }));
@@ -543,6 +545,7 @@ function readers(completedAt: number, existing = false): SignupRouteReaders {
   return {
     isSuppressed: async () => false,
     cbUserExists: async () => existing,
+    isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,
     legacyIndex: {
       newestCompletedRun: async () => ({ seq: 1, completedAt, keyFingerprint: "fixture" }),
@@ -564,6 +567,7 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       route: () => resolveSignupRoute(input, data),
       intentStoreReady: async () => true,
       identityHmac: async () => "fixture",
+      hasHeldPayment: async () => false,
       issueCheckoutLink,
       existingUserId: async () => null,
       issueSignInLink: vi.fn(),

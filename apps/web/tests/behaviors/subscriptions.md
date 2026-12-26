@@ -54,6 +54,16 @@ changes ownership at checkout.
   as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the
   Stripe customer now and finally, no CB membership tag, an egghead plan on that customer in
   `active`, `past_due` or `trialing`, and no tag naming anyone else. It writes no metadata.
+- Someone who bought while signed out opens billing through the builder's `guest-portal`
+  action, for an individual or a team plan, in both the normal and the cancel flow. Web
+  requires the renewal resolver to name this user as the plan's one native owner, an active
+  user who is not banned or erased, and an intent id stamped on the plan, which it sends on.
+  It does not read the signup intent row: retention deletes fulfilled rows. The builder
+  requires the
+  guest customer for exactly that intent, the managed plan live, on that customer, stamped
+  for the same intent with no user id and in `active`, `past_due` or `trialing`, and every
+  other plan on the customer to be that guest's canceled or expired attempt. It writes no
+  metadata. An older builder refuses the action, and web shows the billing unavailable notice.
 
 ## Capacity reductions
 
@@ -233,6 +243,13 @@ refuse after payment for the customer it added.
 
 Team checkout, team fulfilment and every other caller keep `hasOverlappingBilling` strict: any
 egghead subscription but an expired attempt, ended or not, conflicts, and no invoice is read.
+
+A paid team order that fulfilment holds is marked `paid_pending`, in its own step after the hold's
+alert. The step reads the session from Stripe again, needs it complete and paid, and changes only an
+open order that names it. Its buyer is then told the payment arrived and gets no link, and a
+signed-in buyer's organization keeps its reservation. A later delivery finishes the order once, and
+a hold recorded after that changes nothing. If the step fails it logs `team-hold-unrecorded`; the
+hold and its alert stand.
 
 Deleted customers (ADR §14 L2). Deleting a Stripe customer cancels its subscriptions, so their
 `customer.subscription.deleted` events arrive for a customer Stripe reports as deleted. The

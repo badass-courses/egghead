@@ -82,6 +82,20 @@ export function summarizeGithubConnection(
   };
 }
 
+export type MemberGithubState = "connected" | "not-connected" | "disconnected";
+
+/** Existing-member mode: a member who disconnected GitHub stays disconnected,
+ * even if a link is stored later. Without a link, GitHub can still sign them in
+ * by a verified address, so they can turn that off too.
+ */
+export function memberGithubState(member: {
+  accounts: readonly { provider: string }[];
+  disconnected: boolean;
+}): MemberGithubState {
+  if (member.disconnected) return "disconnected";
+  return firstGithubAccountIndex(member.accounts) === -1 ? "not-connected" : "connected";
+}
+
 export function planOwnerGithubDisconnect(input: {
   actorUserId: string | null;
   profileUserId: string;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,8 +133,52 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // 17: SubscriptionReceiptClaim (CB payment receipts), one row per Stripe invoice id with
   // only a state; retained like RenewalNoticeClaim (keyed-claim), never an identity.
   // 18: egghead_PaymentResolution retains only attempt UUIDs and staff decision codes.
-  assert.equal(result.tables, 18);
+  // 19: egghead_MemberEmailChange (operator email changes), deleted per subject by userId.
+  assert.equal(result.tables, 19);
   assert.ok(result.files >= 10);
+});
+/** Every place a source file adds an email change, up to the end of the statement. */
+const emailChangeWrites = (source: string) =>
+  source.match(
+    /INTO\s+`?egghead_MemberEmailChange\b[^;]*|\.insert\(\s*memberEmailChanges\b[^;]*/gi,
+  ) ?? [];
+const recordsUtc = (write: string) =>
+  /^INTO/i.test(write)
+    ? /\([^)]*\bcreatedAt\b[^)]*\)[^"]*\bUTC_TIMESTAMP\(3\)/.test(write)
+    : /\bcreatedAt:/.test(write);
+void test("every email change writer sets createdAt itself: the column's default is the connection's local time", async () => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const folders = ["apps/web/src", "apps/builder-egghead/src", "packages", "scripts"];
+  const files = (
+    await Promise.all(folders.map((folder) => readdir(join(root, folder), { recursive: true })))
+  ).flatMap((names, n) => names.map((name) => join(folders[n] ?? "", name)));
+  const sources = files.filter(
+    (file) =>
+      /\.(?:m?[jt]s|tsx)$/.test(file) &&
+      !/\.test\.tsx?$|(?:^|\/)(?:node_modules|dist|\.next)\//.test(file),
+  );
+  const found = await Promise.all(
+    sources.map(async (file) => ({
+      file,
+      writes: emailChangeWrites(await readFile(join(root, file), "utf8")),
+    })),
+  );
+  const writers = found.filter((entry) => entry.writes.length);
+  assert.deepEqual(
+    writers.map((entry) => entry.file),
+    ["scripts/member-email-change.ts"],
+    "a new writer: check that it stores UTC, then add it here",
+  );
+  for (const { file, writes } of writers) assert.ok(writes.every(recordsUtc), file);
+  // The check itself: a writer that leaves the time out, or uses local time.
+  const verdicts = [
+    'q("INSERT INTO egghead_MemberEmailChange (id, state) VALUES (?, ?)");',
+    'q("INSERT INTO egghead_MemberEmailChange (id, createdAt) VALUES (?, NOW(3))");',
+    "db.insert(memberEmailChanges).values({ id, state });",
+    'q("INSERT INTO egghead_MemberEmailChange (id, createdAt) VALUES (?, UTC_TIMESTAMP(3))");',
+    "db.insert(memberEmailChanges).values({ id, createdAt: new Date() });",
+  ].map((source) => emailChangeWrites(source).map(recordsUtc));
+  assert.deepEqual(verdicts, [[false], [false], [false], [true], [true]]);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {
   assert.deepEqual(

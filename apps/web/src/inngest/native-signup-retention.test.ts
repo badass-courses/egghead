@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SignupSessionReader } from "../signup/native-signup-intent-store";
 const io = vi.hoisted(() => ({
   create: vi.fn(),
@@ -8,6 +8,10 @@ const io = vi.hoisted(() => ({
   services: vi.fn((): object | null => null),
   sweep: vi.fn(),
   release: vi.fn<(database: unknown, now: Date, stripe: SignupSessionReader) => Promise<object>>(),
+  count: vi.fn<(database: unknown, now: Date) => Promise<{ guest: number; signedIn: number }>>(),
+  list: vi.fn<
+    (database: unknown, now: Date) => Promise<{ sessionIds: string[]; capped: boolean }>
+  >(),
 }));
 vi.mock("./client", () => ({ inngest: { createFunction: io.create } }));
 vi.mock("../subscriptions/database", () => ({
@@ -24,6 +28,8 @@ vi.mock("../signup/native-signup-intent-store", async (original) => ({
   ...(await original<object>()),
   sweepNativeSignupIntents: io.sweep,
   releaseExpiredSignupSessions: io.release,
+  countStuckTeamCreates: io.count,
+  openTeamSessionsPastExpiry: io.list,
 }));
 import { signupGuestCustomerMetadata } from "@egghead/core/membership-offer";
 import {
@@ -32,7 +38,14 @@ import {
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
   runSignupSessionRelease,
+  runStuckTeamCreateCount,
+  runTeamSessionCheck,
   runtimeSessionReader,
+  runtimeTeamSessionStatus,
+  STUCK_TEAM_CREATE_ALERT,
+  TEAM_SESSION_CHECK_BUDGET_MS,
+  TEAM_SESSION_READ_TIMEOUT_MS,
+  type TeamSessionStatus,
 } from "./native-signup-retention";
 import { FixedMessageError } from "../subscriptions/alerts";
 
@@ -347,6 +360,8 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   io.services.mockReturnValue(stripeServices);
   io.sweep.mockResolvedValueOnce(sweepResult(true));
   io.release.mockResolvedValueOnce(quiet);
+  io.count.mockResolvedValueOnce({ guest: 0, signedIn: 0 });
+  io.list.mockResolvedValueOnce({ sessionIds: [], capped: false });
   const steps: string[] = [];
   const step = {
     run: async (name: string, work: () => Promise<unknown>) => {
@@ -357,8 +372,28 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   await expect(handler({ step })).resolves.toEqual({
     swept: { kind: "swept", ...sweepResult(true) },
     released: { kind: "released", ...quiet },
+    stuck: { kind: "counted", guest: 0, signedIn: 0 },
+    teamSessions: {
+      kind: "checked",
+      checked: 0,
+      paid: 0,
+      expired: 0,
+      open: 0,
+      missing: 0,
+      mismatched: 0,
+      unread: 0,
+      notStarted: 0,
+      capped: false,
+    },
   });
-  expect(steps).toEqual(["sweep-native-signup-intents", "release-expired-signup-sessions"]);
+  expect(steps).toEqual([
+    "sweep-native-signup-intents",
+    "release-expired-signup-sessions",
+    "count-stuck-team-creates",
+    "check-open-team-sessions",
+  ]);
+  expect(io.list).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
+  expect(io.count).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
   expect(io.release).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date), {
     status: expect.any(Function),
     find: expect.any(Function),
@@ -410,4 +445,261 @@ it("logs fixed messages on retries exhausted while stripping plain Error text", 
     ],
   ]);
   expect(JSON.stringify(log.mock.calls)).not.toContain("owner@example.invalid");
+});
+
+const intentTable = async () => true;
+describe("stuck team creates", () => {
+  it("counts on the writer at the run's time and stays quiet at zero", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const count = vi.fn(async () => ({ guest: 0, signedIn: 0 }));
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => true,
+        ready: intentTable,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "counted", guest: 0, signedIn: 0 });
+    expect(count).toHaveBeenCalledExactlyOnceWith("writer", NOW);
+    expect(log).not.toHaveBeenCalled();
+  });
+  it.each([[{ guest: 2, signedIn: 0 }], [{ guest: 0, signedIn: 1 }], [{ guest: 3, signedIn: 4 }]])(
+    "alerts with counts only when any are stuck: %o",
+    async (counts) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      await expect(
+        runStuckTeamCreateCount({
+          writesAllowed: () => true,
+          ready: intentTable,
+          count: async () => counts,
+          now: () => NOW,
+        }),
+      ).resolves.toEqual({ kind: "counted", ...counts });
+      expect(log.mock.calls).toEqual([
+        [`[egghead-subscriptions] alert=${STUCK_TEAM_CREATE_ALERT} ${JSON.stringify(counts)}`],
+      ]);
+      expect(STUCK_TEAM_CREATE_ALERT).toBe("native-signup.team-create.stuck");
+    },
+  );
+  it("reads nothing without the writer or the intent table", async () => {
+    const count = vi.fn(async () => ({ guest: 1, signedIn: 1 }));
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => false,
+        ready: intentTable,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "skipped", reason: "writes-blocked" });
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => true,
+        ready: async () => false,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
+    expect(count).not.toHaveBeenCalled();
+  });
+});
+
+/** Let settled work reach the test without moving the clock. */
+const flushed = (left = 50): Promise<void> =>
+  left === 0
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => setImmediate(resolve)).then(() => flushed(left - 1));
+const teamListed =
+  (sessionIds: string[], capped = false) =>
+  async () => ({ sessionIds, capped });
+const statuses =
+  (map: Record<string, TeamSessionStatus | Error>) => () => async (sessionId: string) => {
+    const value = map[sessionId];
+    if (value instanceof Error) throw value;
+    return value === undefined ? "expired" : value;
+  };
+const alerts = (log: { mock: { calls: unknown[][] } }) =>
+  log.mock.calls.map(([line]) => String(line));
+describe("team sessions still pay_open past expiry", () => {
+  const check = (patch: Partial<Parameters<typeof runTeamSessionCheck>[0]>) =>
+    runTeamSessionCheck({
+      writesAllowed: () => true,
+      ready: intentTable,
+      list: teamListed([]),
+      status: statuses({}),
+      now: () => NOW,
+      ...patch,
+    });
+
+  it("reads on the writer at the run's time; expired sessions are quiet, with a receipt", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const list = vi.fn(teamListed(["cs_live_a", "cs_live_b"]));
+    await expect(check({ list })).resolves.toEqual({
+      kind: "checked",
+      checked: 2,
+      paid: 0,
+      expired: 2,
+      open: 0,
+      missing: 0,
+      mismatched: 0,
+      unread: 0,
+      notStarted: 0,
+      capped: false,
+    });
+    expect(list).toHaveBeenCalledExactlyOnceWith("writer", NOW);
+    expect(log).not.toHaveBeenCalled();
+    expect(info.mock.calls).toEqual([
+      [
+        '[egghead-subscriptions] receipt=native-signup-team-session-check {"checked":2,"paid":0,"expired":2,"open":0,"missing":0,"mismatched":0,"unread":0,"notStarted":0,"capped":0}',
+      ],
+    ]);
+  });
+
+  it("counts each outcome apart, alerts with counts only, and a failed read never stops the rest", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const ids = ["cs_1", "cs_2", "cs_3", "cs_4", "cs_5", "cs_6", "cs_7", "cs_8"];
+    const result = await check({
+      list: teamListed(ids, true),
+      status: statuses({
+        cs_1: "complete",
+        cs_2: new Error("Stripe is unavailable"),
+        cs_3: "complete",
+        cs_4: "open",
+        cs_5: "missing",
+        cs_6: null,
+        cs_7: new Error("Stripe is unavailable"),
+      }),
+    });
+    expect(result).toEqual({
+      kind: "checked",
+      checked: 8,
+      paid: 2,
+      expired: 1,
+      open: 1,
+      missing: 1,
+      mismatched: 1,
+      unread: 2,
+      notStarted: 0,
+      capped: true,
+    });
+    expect(alerts(log)).toEqual([
+      '[egghead-subscriptions] alert=native-signup.team-sessions.paid-undelivered {"paid":2}',
+      '[egghead-subscriptions] alert=native-signup.team-sessions.mismatch {"open":1,"missing":1,"mismatched":1}',
+      '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":2,"notStarted":0}',
+      '[egghead-subscriptions] alert=native-signup.team-sessions.capped {"rows":100}',
+    ]);
+  });
+
+  it("gives up on a read that never answers, counts it unread, and finishes the rest", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+      let outcome: unknown = "waiting";
+      void check({
+        list: teamListed(["cs_hang", "cs_paid"]),
+        status: () => async (sessionId) =>
+          sessionId === "cs_hang" ? new Promise<never>(() => undefined) : "complete",
+      }).then((value) => (outcome = value));
+      await vi.advanceTimersByTimeAsync(TEAM_SESSION_READ_TIMEOUT_MS - 1);
+      expect(outcome).toBe("waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      await flushed();
+      expect(outcome).toMatchObject({ checked: 2, paid: 1, unread: 1 });
+      expect(alerts(log)).toEqual([
+        '[egghead-subscriptions] alert=native-signup.team-sessions.paid-undelivered {"paid":1}',
+        '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":1,"notStarted":0}',
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts no page once its time budget is gone, and counts those rows unread", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    // The run's start, then one reading before each page.
+    const clock = [0, 0, TEAM_SESSION_CHECK_BUDGET_MS - 1, TEAM_SESSION_CHECK_BUDGET_MS];
+    let reads = 0;
+    const read = vi.fn(async () => "expired" as const);
+    const result = await check({
+      list: teamListed(Array.from({ length: 35 }, (_, n) => `cs_${n}`)),
+      status: () => read,
+      now: () => new Date(NOW.getTime() + (clock[reads++] ?? TEAM_SESSION_CHECK_BUDGET_MS)),
+    });
+    expect(result).toMatchObject({ checked: 35, expired: 20, unread: 15, notStarted: 15 });
+    expect(read).toHaveBeenCalledTimes(20);
+    expect(alerts(log)).toEqual([
+      '[egghead-subscriptions] alert=native-signup.team-sessions.unread {"unread":15,"notStarted":15}',
+    ]);
+  });
+
+  it("reads at most ten sessions at once", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    let active = 0;
+    let most = 0;
+    const ids = Array.from({ length: 25 }, (_, n) => `cs_${n}`);
+    const result = await check({
+      list: teamListed(ids),
+      status: () => async () => {
+        active += 1;
+        most = Math.max(most, active);
+        await new Promise((resolve) => setImmediate(resolve));
+        active -= 1;
+        return "expired" as const;
+      },
+    });
+    expect(result).toMatchObject({ checked: 25, expired: 25 });
+    expect(most).toBe(10);
+  });
+
+  it("reads nothing without the writer, the intent table or Stripe", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const list = vi.fn(teamListed(["cs_live_a"]));
+    await expect(check({ writesAllowed: () => false, list })).resolves.toEqual({
+      kind: "skipped",
+      reason: "writes-blocked",
+    });
+    await expect(check({ ready: async () => false, list })).resolves.toEqual({
+      kind: "skipped",
+      reason: "no-intent-table",
+    });
+    expect(log).not.toHaveBeenCalled();
+    await expect(check({ status: () => null, list })).resolves.toEqual({
+      kind: "skipped",
+      reason: "no-stripe",
+    });
+    expect(alerts(log)).toEqual([
+      "[egghead-subscriptions] alert=native-signup.team-sessions.no-stripe {}",
+    ]);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("reads one session with our time limit and no retry, null for another session or mode", async () => {
+    io.services.mockReturnValueOnce(null);
+    expect(runtimeTeamSessionStatus()).toBeNull();
+    io.services.mockReturnValueOnce(stripeServices);
+    const read = runtimeTeamSessionStatus();
+    if (!read) throw new Error("Missing Stripe");
+    const session = { id: "cs_live_1", livemode: true, status: "complete" };
+    io.retrieve.mockResolvedValueOnce(session);
+    await expect(read("cs_live_1")).resolves.toBe("complete");
+    expect(io.retrieve).toHaveBeenCalledExactlyOnceWith(
+      "cs_live_1",
+      {},
+      { timeout: TEAM_SESSION_READ_TIMEOUT_MS, maxNetworkRetries: 0 },
+    );
+    io.retrieve.mockResolvedValueOnce({ ...session, id: "cs_live_2" });
+    await expect(read("cs_live_1")).resolves.toBeNull();
+    io.retrieve.mockResolvedValueOnce({ ...session, livemode: false });
+    await expect(read("cs_live_1")).resolves.toBeNull();
+    io.retrieve.mockRejectedValueOnce(
+      Object.assign(new Error("No such session"), { code: "resource_missing" }),
+    );
+    await expect(read("cs_live_1")).resolves.toBe("missing");
+    io.retrieve.mockRejectedValueOnce(new Error("Stripe is unavailable"));
+    await expect(read("cs_live_1")).rejects.toThrow("Stripe is unavailable");
+  });
 });

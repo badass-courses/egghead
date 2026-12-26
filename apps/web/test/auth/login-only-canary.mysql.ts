@@ -15,6 +15,8 @@ const links: string[] = [];
 let admin: mysql.Connection;
 let fetches = 0;
 let mailFails = false;
+const GITHUB_ID = 42_000_003;
+let githubEmails = new Array<string>();
 const safeLogs: unknown[][] = [];
 const platform = vi.hoisted(() => ({ afterTasks: new Array<() => Promise<void>>() }));
 vi.mock("next/server", async (importOriginal) => ({
@@ -75,7 +77,7 @@ beforeAll(async () => {
   await admin.query("CREATE USER 'canary_auth'@'%' IDENTIFIED BY ''");
   await admin.query("GRANT SELECT ON login_canary_test.* TO 'canary_reader'@'%'");
   await admin.query(
-    "GRANT SELECT, UPDATE (id, emailVerified) ON login_canary_test.egghead_User TO 'canary_auth'@'%'",
+    "GRANT SELECT, UPDATE (id, emailVerified, fields, name) ON login_canary_test.egghead_User TO 'canary_auth'@'%'",
   );
   await admin.query(
     "GRANT SELECT, INSERT, UPDATE, DELETE ON login_canary_test.egghead_Session TO 'canary_auth'@'%'",
@@ -85,6 +87,10 @@ beforeAll(async () => {
   );
   await admin.query(
     "GRANT SELECT ON login_canary_test.egghead_ErasureSuppression TO 'canary_auth'@'%'",
+  );
+  // GitHub sign-in finds a stored link, Disconnect deletes it, nothing writes one.
+  await admin.query(
+    "GRANT SELECT, DELETE ON login_canary_test.egghead_Account TO 'canary_auth'@'%'",
   );
   await admin.query(
     "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
@@ -115,6 +121,14 @@ beforeAll(async () => {
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url === "https://github.com/login/oauth/access_token")
+      return Response.json({ access_token: "synthetic", token_type: "bearer", scope: "" });
+    if (url === "https://api.github.com/user")
+      return Response.json({ id: GITHUB_ID, login: "octo", name: null, email: null });
+    if (url.startsWith("https://api.github.com/user/emails"))
+      return Response.json(
+        githubEmails.map((email, index) => ({ email, primary: index === 0, verified: true })),
+      );
     if (url !== "https://api.postmarkapp.com/email")
       throw new Error("Unexpected physical-proof network");
     if (typeof init?.body !== "string") throw new Error("Missing synthetic mail");
@@ -140,10 +154,11 @@ beforeEach(async () => {
   links.length = 0;
   fetches = 0;
   mailFails = false;
+  githubEmails = [EMAIL];
   safeLogs.length = 0;
   platform.afterTasks.length = 0;
   await Promise.all(
-    ["Session", "VerificationToken", "ErasureSuppression", "User"].map((table) =>
+    ["Session", "VerificationToken", "ErasureSuppression", "Account", "User"].map((table) =>
       admin.query(`DELETE FROM egghead_${table}`),
     ),
   );
@@ -203,7 +218,7 @@ async function signIn(email: string, runAfter = true) {
     runAfter,
   );
 }
-async function count(table: "User" | "Session" | "VerificationToken") {
+async function count(table: "User" | "Session" | "VerificationToken" | "Account") {
   const [rows] = await admin.query<Array<mysql.RowDataPacket & { n: number }>>(
     `SELECT COUNT(*) AS n FROM egghead_${table}`,
   );
@@ -424,7 +439,7 @@ it("unknown and preissued-then-suppressed identities produce no session/mail", a
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(0);
   expect(await count("User")).toBe(1);
-  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
   const output = JSON.stringify(safeLogs);
   expect(output).not.toContain(EMAIL);
   for (const url of links) expect(output).not.toContain(url);
@@ -601,6 +616,291 @@ it("an unbound token is refused and burned", async () => {
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(0);
 });
+async function githubSignIn() {
+  const json: unknown = await (await request("csrf")).json();
+  const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
+  if (typeof csrf !== "string") throw new Error("Missing physical CSRF");
+  const start = await request(
+    "signin/github",
+    new URLSearchParams({ csrfToken: csrf, callbackUrl: `${BASE}/profile` }),
+  );
+  const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+  const answer = await request(`callback/github?${new URLSearchParams({ code: "c", state })}`);
+  const session: unknown = await (await request("session")).json();
+  return { location: answer.headers.get("location"), session };
+}
+async function seedSecondMember(email: string) {
+  await admin.execute(
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-second',?,'{}','2026-12-01 00:00:00')",
+    [email],
+  );
+}
+function seedGithubLink(userId: string) {
+  return admin.execute(
+    "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES (?,'oauth','github',?)",
+    [userId, String(GITHUB_ID)],
+  );
+}
+const NO_MEMBER = `${BASE}/login?error=GithubNoMember`;
+it.each([1, 2])("GitHub matches a verified address and writes no link (sign-in %i)", async () => {
+  githubEmails = ["physical-unknown@example.test", EMAIL.toUpperCase()];
+  expect(await githubSignIn()).toMatchObject({
+    location: `${BASE}/profile`,
+    session: { user: { id: "physical-member", email: EMAIL } },
+  });
+  expect(await count("Account")).toBe(0);
+  expect(await count("User")).toBe(1);
+  expect(await count("Session")).toBe(1);
+});
+it("a GitHub sign-in ends the session it replaces in that browser", async () => {
+  await githubSignIn();
+  await seedSecondMember("physical-second@example.test");
+  githubEmails = ["physical-second@example.test"];
+  expect(await githubSignIn()).toMatchObject({ session: { user: { id: "physical-second" } } });
+  expect(await count("Session")).toBe(1);
+});
+it("a GitHub link decides when the verified address belongs to another member", async () => {
+  await seedSecondMember("physical-second@example.test");
+  await seedGithubLink("physical-second");
+  expect(await githubSignIn()).toMatchObject({
+    location: `${BASE}/profile`,
+    session: { user: { id: "physical-second" } },
+  });
+  expect(await count("Account")).toBe(1);
+});
+async function disconnectGithub(sessionToken: string) {
+  const { disconnectMemberGithub } = await import("../../src/server/login-only-github");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  return withLoginOnlyRequestPhase(async () =>
+    disconnectMemberGithub({
+      actorUserId: "physical-member",
+      profileUserId: "physical-member",
+      emailSignInAvailable: true,
+      sessionToken,
+    }),
+  );
+}
+async function githubBox() {
+  const { getPrivateAccountProfile } = await import("../../src/profile/data");
+  const profile = await getPrivateAccountProfile({
+    actorUserId: "physical-member",
+    profileUserId: "physical-member",
+    requestCountry: null,
+    emailAuthConfigured: true,
+  });
+  return profile?.memberGithub;
+}
+it.each([
+  ["an empty object", "{}", {}],
+  ["no value", null, {}],
+  ["other keys", '{"legacyRailsUserId":"42","nested":{"kept":[1]}}', undefined],
+])("Disconnect keeps the member's other fields: %s", async (_kind, fields, kept) => {
+  await admin.execute("UPDATE egghead_User SET fields=? WHERE id='physical-member'", [fields]);
+  await seedSecondMember("physical-second@example.test");
+  await seedGithubLink("physical-member");
+  await admin.execute(
+    "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('physical-member','oauth','egghead','1'),('physical-second','oauth','github','1')",
+  );
+  await admin.execute(
+    "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','physical-member','2037-01-01'),('elsewhere','physical-member','2037-01-01'),('theirs','physical-second','2037-01-01')",
+  );
+  expect(await githubBox()).toBe("connected");
+  expect(await disconnectGithub("here")).toEqual({ status: "disconnected" });
+  expect(await githubBox()).toBe("disconnected");
+  const [users] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT id, fields, legacyRailsUserId FROM egghead_User ORDER BY id",
+  );
+  expect(users).toEqual([
+    {
+      id: "physical-member",
+      fields: {
+        ...(kept ?? JSON.parse(fields ?? "{}")),
+        githubDisconnectedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/),
+      },
+      legacyRailsUserId: kept ? null : "42",
+    },
+    { id: "physical-second", fields: {}, legacyRailsUserId: null },
+  ]);
+  const [accounts] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT userId, provider FROM egghead_Account ORDER BY userId",
+  );
+  expect(accounts).toEqual([
+    { userId: "physical-member", provider: "egghead" },
+    { userId: "physical-second", provider: "github" },
+  ]);
+  const [sessions] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT sessionToken FROM egghead_Session ORDER BY sessionToken",
+  );
+  expect(sessions.map((row): unknown => row["sessionToken"])).toEqual(["here", "theirs"]);
+  // GitHub no longer signs them in, even with a link stored later. Email does.
+  await seedGithubLink("physical-member");
+  expect(await githubSignIn()).toEqual({ location: NO_MEMBER, session: null });
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+});
+/** Wait until one statement is held up by another transaction's lock. */
+async function oneLockWait() {
+  await vi.waitFor(
+    async () => {
+      const [rows] = await admin.query<Array<mysql.RowDataPacket & { waiting: number }>>(
+        "SELECT COUNT(*) AS waiting FROM performance_schema.data_lock_waits",
+      );
+      expect(Number(rows[0]?.waiting)).toBe(1);
+    },
+    { timeout: 5000 },
+  );
+}
+it("a GitHub sign-in waits for a Disconnect already under way, then is refused", async () => {
+  // Hold the member's row as an unfinished Disconnect does, then let it finish.
+  await admin.beginTransaction();
+  await admin.execute(
+    "UPDATE egghead_User SET fields=JSON_SET(fields,'$.githubDisconnectedAt','x') WHERE id='physical-member'",
+  );
+  const answer = githubSignIn();
+  try {
+    await oneLockWait();
+  } finally {
+    await admin.commit();
+  }
+  expect(await answer).toEqual({
+    location: `${BASE}/login?error=OAuthCallbackError`,
+    session: null,
+  });
+  expect(await count("Session")).toBe(0);
+});
+it("a Disconnect waits for a sign-in already under way, then ends its session", async () => {
+  const store = (token: string) =>
+    admin.execute(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES (?,'physical-member','2037-01-01')",
+      [token],
+    );
+  await store("here");
+  // As a sign-in does: lock the member's row, then store a session. The session
+  // comes after the Disconnect has started, so it must take that lock first too.
+  await admin.beginTransaction();
+  await admin.query("SELECT id FROM egghead_User WHERE id='physical-member' FOR UPDATE");
+  const answer = disconnectGithub("here");
+  try {
+    await oneLockWait();
+    await store("late");
+  } finally {
+    await admin.commit();
+  }
+  expect(await answer).toEqual({ status: "disconnected" });
+  const [sessions] = await admin.query<mysql.RowDataPacket[]>(
+    "SELECT sessionToken FROM egghead_Session",
+  );
+  expect(sessions).toEqual([{ sessionToken: "here" }]);
+});
+it.each(["SELECT", "DELETE"])(
+  "a Disconnect without %s on the links changes nothing",
+  async (privilege) => {
+    const table = "login_canary_test.egghead_Account";
+    await seedGithubLink("physical-member");
+    await admin.execute(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','physical-member','2037-01-01'),('elsewhere','physical-member','2037-01-01')",
+    );
+    await admin.query(`REVOKE ${privilege} ON ${table} FROM 'canary_auth'@'%'`);
+    try {
+      await expect(disconnectGithub("here")).rejects.toMatchObject({
+        code: expect.stringMatching(/ACCESS_DENIED/),
+      });
+    } finally {
+      await admin.query(`GRANT ${privilege} ON ${table} TO 'canary_auth'@'%'`);
+    }
+    expect(await githubBox()).toBe("connected");
+    expect([await count("Account"), await count("Session")]).toEqual([1, 2]);
+  },
+);
+it("saves a display name on the auth login, or changes nothing", async () => {
+  await seedSecondMember("physical-second@example.test");
+  await admin.query("UPDATE egghead_User SET name='Before', fields='{\"kept\":[1]}'");
+  const { saveMemberName } = await import("../../src/server/login-only-profile");
+  const { updatePrivateProfileName } = await import("../../src/profile/data");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const owner = { actorUserId: "physical-member", profileUserId: "physical-member" };
+  const save = async (name: string) =>
+    withLoginOnlyRequestPhase(async () => saveMemberName({ ...owner, name }));
+  const refusal = { code: expect.stringMatching(/ACCESS_DENIED/) };
+  const names = async () => {
+    const [rows] = await admin.query<mysql.RowDataPacket[]>(
+      "SELECT name, fields FROM egghead_User ORDER BY id",
+    );
+    return rows.map(({ name, fields }): unknown => [name, fields]);
+  };
+  // The content login cannot do it.
+  await expect(updatePrivateProfileName({ ...owner, name: "After" })).rejects.toMatchObject(
+    refusal,
+  );
+  await save("Åsa 🥚");
+  // The same name again changes no row, and still counts as saved.
+  await save("Åsa 🥚");
+  const stored = [
+    ["Åsa 🥚", { kept: [1] }],
+    ["Before", { kept: [1] }],
+  ];
+  expect(await names()).toEqual(stored);
+  await admin.query("REVOKE UPDATE (name) ON egghead_User FROM 'canary_auth'@'%'");
+  try {
+    await expect(save("After")).rejects.toMatchObject(refusal);
+  } finally {
+    await admin.query("GRANT UPDATE (name) ON egghead_User TO 'canary_auth'@'%'");
+  }
+  expect(await names()).toEqual(stored);
+});
+it("the auth login still cannot write a link or another member column", async () => {
+  const auth = await mysql.createConnection(process.env["AUTH_DATABASE_URL"] ?? "");
+  try {
+    const refused = [
+      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('a','oauth','github','2')",
+      "UPDATE egghead_Account SET userId='a'",
+      "UPDATE egghead_User SET email='a@example.test'",
+      "UPDATE egghead_User SET role='admin'",
+      "DELETE FROM egghead_User",
+    ].map((statement) =>
+      expect(auth.query(statement)).rejects.toMatchObject({
+        code: expect.stringMatching(/ACCESS_DENIED/),
+      }),
+    );
+    await Promise.all(refused);
+  } finally {
+    await auth.end();
+  }
+});
+const REFUSED = ["unknown", "look-alike", "two members", "suppressed", "linked and suppressed"];
+it.each([...REFUSED, "erased, link left behind"])(
+  "GitHub refuses with one answer and writes nothing: %s",
+  async (kind) => {
+    if (kind.startsWith("erased")) await seedGithubLink("physical-erased");
+    if (kind.startsWith("erased")) githubEmails = ["physical-erased@example.test"];
+    if (kind === "unknown") githubEmails = ["physical-unknown@example.test"];
+    // The database's own comparison matches this one to the member.
+    if (kind === "look-alike") githubEmails = ["physical-mémber@example.test"];
+    if (kind === "two members") {
+      await seedSecondMember("physical-second@example.test");
+      githubEmails = [EMAIL, "physical-second@example.test"];
+    }
+    if (kind.includes("suppressed"))
+      await admin.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+        [await suppressionHmac(EMAIL, KEY)],
+      );
+    if (kind === "linked and suppressed") {
+      await seedGithubLink("physical-member");
+      githubEmails = ["physical-unknown@example.test"];
+    }
+    expect(await githubSignIn()).toEqual({ location: NO_MEMBER, session: null });
+    expect(await count("Session")).toBe(0);
+    expect(JSON.stringify(safeLogs)).not.toContain("example.test");
+  },
+);
 it("auth reads UTC instants when the MySQL default and admin session are non-UTC", async () => {
   await admin.execute("UPDATE egghead_User SET emailVerified='2030-01-01 00:00:00' WHERE email=?", [
     EMAIL,

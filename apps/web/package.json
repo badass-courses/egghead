@@ -6,7 +6,7 @@
     "dev": "next dev --turbo --port 3008",
     "dev:inngest": "pnpx inngest-cli@latest dev --no-discovery -u http://localhost:3008/api/inngest",
     "dev:stripe": "stripe listen --events checkout.session.completed,customer.subscription.created,invoice.paid,invoice.payment_succeeded,customer.subscription.updated,customer.subscription.deleted,customer.deleted,invoice.payment_failed,charge.refunded,charge.dispute.created,charge.dispute.updated,charge.dispute.closed,charge.dispute.funds_withdrawn,charge.dispute.funds_reinstated --forward-to http://localhost:3008/api/coursebuilder/webhook/stripe",
-    "build": "next build",
+    "build": "tsx ../../scripts/check-installed-patches.ts && next build && tsx scripts/check-vercel-routes.ts",
     "typegen": "next typegen",
     "typecheck": "pnpm typegen && tsc --noEmit -p tsconfig.json",
     "typecheck:tsgo": "pnpm typegen && tsgo --noEmit -p tsconfig.json"
@@ -32,7 +32,7 @@
     "effect-v3": "npm:effect@3.11.5",
     "inngest": "3.54.2",
     "mysql2": "^3.22.5",
-    "next": "16.2.5",
+    "next": "16.5.3",
     "next-auth": "5.0.0-beta.25",
     "react": "19.2.3",
     "react-dom": "19.2.3",

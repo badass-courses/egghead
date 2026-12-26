@@ -10,6 +10,7 @@ import {
   type BridgeSnapshot,
 } from "./access-bridge-model";
 import type { BridgeStore } from "./access-bridge-apply";
+import { adoptedTeam, type HandedOverTeam } from "./handed-over";
 
 export interface BridgeDb {
   execute(sql: string, values?: (string | number | null)[]): Promise<unknown>;
@@ -83,13 +84,20 @@ const tables = {
   organizations: "egghead_Organization",
   suppression: "egghead_ErasureSuppression",
   map: "GrantSubscriptionMap",
+  subscriptions: "egghead_Subscription",
 } as const;
-async function pages(db: BridgeDb, table: string, columns: string, primary = "id") {
+async function pages(
+  db: BridgeDb,
+  table: string,
+  columns: string,
+  primary = "id",
+  only: string | null = null,
+) {
   const all: Record<string, unknown>[] = [];
   const readPage = async (after: string): Promise<Record<string, unknown>[]> => {
     const page = await bridgeRows(
       db,
-      `SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ ${columns} FROM ${table} WHERE ${primary} > ? ORDER BY ${primary} LIMIT 500`,
+      `SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ ${columns} FROM ${table} WHERE ${primary} > ?${only === null ? "" : ` AND ${only}`} ORDER BY ${primary} LIMIT 500`,
       [after],
     );
     all.push(...page);
@@ -99,6 +107,23 @@ async function pages(db: BridgeDb, table: string, columns: string, primary = "id
     return readPage(next);
   };
   return readPage("");
+}
+/**
+ * Teams CourseBuilder adopted, read exactly as the import reads them: a marker
+ * that doesn't parse refuses the run. A plain read: a batch never writes here.
+ */
+async function readHandedOver(db: BridgeDb): Promise<HandedOverTeam[]> {
+  const marked = await pages(
+    db,
+    tables.subscriptions,
+    "id, organizationId, fields",
+    "id",
+    "(JSON_EXTRACT(fields, '$.handover') IS NOT NULL OR JSON_TYPE(fields) = 'STRING')",
+  );
+  return marked.flatMap((row) => {
+    const team = adoptedTeam(row["fields"], z.string().nullable().parse(row["organizationId"]));
+    return team ? [team] : [];
+  });
 }
 export async function readBridgeSnapshot(
   db: BridgeDb,
@@ -111,6 +136,7 @@ export async function readBridgeSnapshot(
     suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
     accountLifts: accountLifts(suppression),
     mappedSourceIds: mappings.map((row) => mappedSourceId.parse(row["sourceId"])),
+    handedOver: await readHandedOver(db),
     writerEnabled,
     users: z.array(bridgeUserSchema).parse(await pages(db, tables.users, userColumns)),
     entitlements: z.array(dbGrant).parse(await pages(db, tables.entitlements, grantColumns)),
@@ -216,6 +242,7 @@ export function bridgeMysqlStore(
               suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
               accountLifts: accountLifts(suppression),
               mappedSourceIds: mapping.map((row) => mappedSourceId.parse(row["sourceId"])),
+              handedOver: await readHandedOver(db),
               writerEnabled,
             };
           },

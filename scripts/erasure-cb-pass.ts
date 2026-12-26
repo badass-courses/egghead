@@ -5,10 +5,19 @@ import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
 import { basename } from "node:path";
 import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
 import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
-import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { erasedSubject, rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
-import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
+import {
+  readbackSchema,
+  anchorsOnly,
+  finishReadback,
+  isMovingRead,
+  writersFrom,
+  writersSchema,
+} from "./erasure-cb-readback";
+import { commitCheckHolds, createCommitCheck } from "./erasure-cb-commit-check";
+import { heldChanges } from "./erasure-cb-held";
 import {
   legacyIndexMarkers,
   legacyIndexSubject,
@@ -31,9 +40,11 @@ import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
   readNativeRequests,
+  refuseWrongAccount,
 } from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   buildPlan,
@@ -46,6 +57,7 @@ import {
   TOMBSTONE,
   retainedWriterPolicies,
   type Candidate,
+  type Change,
   type Match,
   type Column,
   type RailsFacts,
@@ -64,6 +76,7 @@ import {
   queryRows,
   type Db,
   isReadBudgetError,
+  databaseTime,
 } from "./erasure-cb-store";
 import {
   discover,
@@ -98,6 +111,7 @@ import {
   refuse,
   errorCode,
   ErasureError,
+  ReadTimeoutError,
   sourceFingerprint,
 } from "./erasure-cb-evidence";
 
@@ -111,8 +125,12 @@ const groupSchema = z.enum([
   "held: unresolved coverage",
   "charged after erasure",
 ]);
+// 10 records what the writers were doing. A version-9 receipt was reviewed for a
+// run with the grant writer paused, so it can't approve one with writers on.
+const RECEIPT_VERSION = 10;
 const receiptSchema = z.object({
-  version: z.literal(9),
+  version: z.literal(RECEIPT_VERSION),
+  writers: writersSchema,
   candidateSha256: z.string().regex(/^[a-f0-9]{64}$/),
   subjectSha256: z
     .string()
@@ -442,6 +460,48 @@ async function sentinel(
   }
   return "verified";
 }
+/**
+ * Reasons to leave one person out and carry on. In each, the transaction was
+ * rolled back, the pass's own statements behaved, and someone else's change or
+ * the size of the job is the cause. Anything not listed here stops the run:
+ * a wrong affected-row count or a failed readback of rows the pass has locked
+ * means the pass itself is wrong, and the next person isn't safe either.
+ */
+const holdOnePerson: ReadonlySet<string> = new Set([
+  "PER_USER_DELETE_DRIFT",
+  "LOCKED_PRIMARY_KEY_DRIFT",
+  "TARGET_CLOSURE_DRIFT",
+  "TARGET_REFERENCE_DRIFT",
+  "TOO_LARGE_FOR_ONE_TRANSACTION",
+  "TRANSACTION_WRITE_BUDGET_EXCEEDED",
+  "TRANSACTION_COMMIT_BUDGET_EXCEEDED",
+  ...commitCheckHolds,
+]);
+/**
+ * The number of an error the database itself sent. A broken connection has an
+ * errno too, a negative one from the operating system and without a SQL state.
+ * That one says nothing about the statement, so it isn't counted here.
+ */
+const errnoOf = (error: unknown): number | null =>
+  typeof error === "object" &&
+  error !== null &&
+  "errno" in error &&
+  typeof error.errno === "number" &&
+  error.errno > 0 &&
+  "sqlState" in error &&
+  typeof error.sqlState === "string"
+    ? error.errno
+    : null;
+/**
+ * Our own client timer ended this query. queryRows has already closed the
+ * connection; a timed-out write has left it busy, so a ROLLBACK would queue
+ * behind the stuck statement. Either way we are the ones who drop it.
+ */
+const timedOutHere = (error: unknown) =>
+  error instanceof ReadTimeoutError ||
+  (error instanceof Error && "code" in error && error.code === "PROTOCOL_SEQUENCE_TIMEOUT");
+/** MySQL gives up on a lock after 50 seconds by default; allow a little more. */
+const CLOSED_ROLLBACK_WAIT_MS = 60000;
 export type CliDependencies = {
   http?: typeof fetch;
   wait?: (ms: number) => Promise<void>;
@@ -456,8 +516,18 @@ export type CliDependencies = {
   connect?: typeof connect;
   repoDir?: string;
   readBudgetMs?: number;
+  /** Test seam: how long after an apply a scan counts as the later one. */
+  laterScanMs?: number;
+  /** Test seam: how long to wait for a closed connection's transaction to end. */
+  closedRollbackWaitMs?: number;
   beforeRead?: (
-    phase: "initial" | "preflight" | "held-readback" | "deleted-readback" | "index-readback",
+    phase:
+      | "initial"
+      | "preflight"
+      | "commit-check"
+      | "held-readback"
+      | "deleted-readback"
+      | "index-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
@@ -526,8 +596,7 @@ export async function runCli(
     (args["rails-evidence"] !== undefined || args["rails-sha"] !== undefined)
   )
     refuse("READBACK_RAILS_EVIDENCE_NOT_USED");
-  if (args.apply && !/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(args["grant-writer-paused"] ?? ""))
-    refuse("GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED");
+  const writers = writersFrom(args["grant-writer-paused"]);
   const sentinelGuardLive = args.apply
     ? await verifySentinelGuard(args["sentinel-guard-live"], deps.repoDir)
     : null;
@@ -605,6 +674,8 @@ export async function runCli(
   )
     refuse("PINNED_BATCH_OR_WINDOW_CHANGED");
   if (pinned && pinned.source !== source) refuse("SOURCE_MISMATCH");
+  // The approval was given for a run with the writers in this state.
+  if (pinned && sha(pinned.writers) !== sha(writers)) refuse("WRITERS_STATE_CHANGED");
   const railsBytes = args["rails-evidence"]
     ? await pinnedFile(args["rails-evidence"], args["rails-sha"], "RAILS_EVIDENCE_PIN_REQUIRED")
     : null;
@@ -665,6 +736,46 @@ export async function runCli(
   const reconnect = async () => {
     db.destroy();
     db = await openConnection(raw, writeMode ? "read-write" : "read-only");
+  };
+  const commitCheck = createCommitCheck(() => openConnection(raw, "read-only"));
+  /**
+   * After we close a connection mid-transaction, prove its work is gone.
+   *
+   * COMMIT was never sent on it, and MySQL and Vitess roll back a session that
+   * ends without one, so that transaction can never commit. What isn't known is
+   * when: the server may still be waiting on a lock for it. So take the person's
+   * own row lock on a new connection. The old transaction took that lock before
+   * it wrote anything. So once we hold it, and the row is still there, either its
+   * writes are undone or it never got as far as writing. If that can't be shown,
+   * the run stops.
+   */
+  const rolledBackAfterClose = async (id: string): Promise<boolean> => {
+    const giveUpAt = performance.now() + (deps.closedRollbackWaitMs ?? CLOSED_ROLLBACK_WAIT_MS);
+    const attempt = async (): Promise<boolean> => {
+      await db.beginTransaction();
+      try {
+        const rows = await queryRows(
+          db,
+          "SELECT id FROM egghead_User WHERE id = ? FOR UPDATE NOWAIT",
+          [id],
+        );
+        return rows.length === 1;
+      } catch (error) {
+        // 3572: the lock is still taken, by the old session or by a writer.
+        if (errnoOf(error) !== 3572) throw error;
+      } finally {
+        await db.rollback();
+      }
+      if (performance.now() >= giveUpAt) return false;
+      await delay(250);
+      return attempt();
+    };
+    try {
+      await reconnect();
+      return await attempt();
+    } catch {
+      return false;
+    }
   };
   const faults: BillingFault[] = [];
   let faultFd: number | undefined;
@@ -740,6 +851,7 @@ export async function runCli(
         reconnect,
         journal: append,
         readBudget: Math.min(10000, deps.readBudgetMs ?? 10000),
+        ...(deps.laterScanMs === undefined ? {} : { laterScanMs: deps.laterScanMs }),
         ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
       });
     }
@@ -781,6 +893,9 @@ export async function runCli(
     const fullHmacs = new Set([...discovery.matches.values()].map((match) => match.hmac));
     const fullCandidateBytes =
       JSON.stringify({ version: 2, hmacs: [...fullHmacs].toSorted() }) + "\n";
+    // A request naming an address its member has since left has no candidate, or
+    // the wrong one. Say so before the generic refusals below.
+    await refuseWrongAccount(db, columns, nativeRequests?.file.requests ?? [], discovery.matches);
     const matches = selectSubjects(discovery.matches, subjects);
     const candidateBytes =
       JSON.stringify({
@@ -873,25 +988,20 @@ export async function runCli(
       slowSubjects = new Set<string>();
     const slowReadReasons = new Map<string, string>();
     const readBudget = Math.min(10000, deps.readBudgetMs ?? 10000);
-    const budgetRead = async (
-      phase: "initial" | "preflight" | "held-readback",
-      id: string,
-      match: Match,
-    ) => {
+    // Reads against the final scan, as the resumed readback does. The first scan can
+    // name rows a writer has since removed, which would read as drift every time.
+    const heldRead = async (id: string, match: Match, scan: Discovery) => {
       const deadlineAt = performance.now() + readBudget;
-      await deps.beforeRead?.(phase, id, db);
-      return withProvisional(
-        await targeted({
-          db,
-          columns,
-          id,
-          match,
-          discovery,
-          deadlineAt,
-          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
-        }),
-        match.hmac,
-      );
+      await deps.beforeRead?.("held-readback", id, db);
+      return targeted({
+        db,
+        columns,
+        id,
+        match,
+        discovery: scan,
+        deadlineAt,
+        legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+      });
     };
     const anchors = async (id: string, hmac: string): Promise<Snapshot> =>
       withProvisional(
@@ -1147,9 +1257,9 @@ export async function runCli(
             }
           : {}),
       },
-      version: 9,
+      version: RECEIPT_VERSION,
       sentinelGuardLive,
-      grantWriterPauseReference: args["grant-writer-paused"] ?? null,
+      writers,
       unindexedLookups,
       foreignKeys: dependencies,
       supportFaults: faults,
@@ -1337,6 +1447,7 @@ export async function runCli(
       Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
     )
       refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
+    const preflightHolds = new Map<string, string>();
     // Count EVERY proposed delete again before any transaction/commit, not just when its turn arrives.
     await sequence(deletePlan.candidates, async (candidate) => {
       const match = discovery.matches.get(candidate.id);
@@ -1359,12 +1470,15 @@ export async function runCli(
           },
         });
       } catch (error) {
-        if (!isReadBudgetError(error)) throw error;
+        const slow = isReadBudgetError(error);
+        if (!slow && !isMovingRead(error)) throw error;
+        const code = slow ? "TRANSACTION_READ_BUDGET_EXCEEDED" : errorCode(error);
+        preflightHolds.set(candidate.id, code);
         slowSubjects.add(candidate.id);
         deleteIds.delete(candidate.id);
         candidate.group = "held: unresolved coverage";
-        candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
-        await reconnect();
+        candidate.blockers.push(code);
+        if (slow) await reconnect();
       }
     });
     deletePlan.candidates = deletePlan.candidates.filter(
@@ -1389,7 +1503,7 @@ export async function runCli(
       guestCursorSeconds:
         guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
       sentinelGuardLive,
-      grantWriterPauseReference: args["grant-writer-paused"],
+      writers,
       supportFaults: faults,
       deferredReadSubjects: slowSubjects.size,
       groups: publicReceipt({ plan, key, source, schema, asOf }).groups,
@@ -1420,17 +1534,80 @@ export async function runCli(
       journal({
         event: "user_held",
         subject: keyed(id, key).slice(0, 16),
-        code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+        code: preflightHolds.get(id) ?? "TRANSACTION_READ_BUDGET_EXCEEDED",
       }),
     );
     const readbackPending = new Set<string>(),
       retrySubjects = new Set<string>();
+    // Every change sent in a transaction that didn't commit, for the held readback.
+    const undone: Change[] = [];
+    /** Everyone deleted, and when. Null if the database couldn't say. */
+    const committedIds = new Map<string, string | null>();
+    /** COMMIT was sent for this person and we can't say how it ended. */
+    let unanswered: Candidate | undefined;
     const indexSubjects = new Map<string, LegacyIndexSubject>();
+    const expectedNow = (id: string, before: Snapshot, committed: Change[]) =>
+      heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed);
+    /**
+     * Save what a later, read-only look needs. Every apply leaves one, however it
+     * ended: a writer can add a row about someone after the last scan has passed
+     * its table, so nobody is finished until a later scan finds nothing.
+     */
+    let savedPlan: { readbackPlan: string; readbackSha256: string } | undefined;
+    const saveReadback = async () => {
+      // Once is enough: what stopped the run after this can't have changed it.
+      if (savedPlan) return savedPlan;
+      const sealedPerson = ({ id, hmac, changes }: Candidate) => ({
+        id,
+        hmac,
+        changes,
+        legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
+      });
+      const done = deletePlan.candidates.filter((candidate) => committedIds.has(candidate.id));
+      const committed = done.flatMap((candidate) => candidate.changes);
+      const bytes = sealPlan(
+        readbackSchema.parse({
+          kind: "readback-v3",
+          savedAt: new Date().toISOString(),
+          journal: (await readFile(out, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line)),
+          writers,
+          source,
+          schema,
+          receiptSha: sha(pinnedBytes),
+          sentinelGuardLive,
+          // The index key generation the sealed HMACs and markers were made under.
+          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
+          supportFaults: faults,
+          deleted: done.map(sealedPerson),
+          unanswered: unanswered ? sealedPerson(unanswered) : null,
+          held: [...targetById]
+            .filter(([id]) => !committedIds.has(id))
+            .map(([id, before]) => ({
+              id,
+              hmac: (discovery.matches.get(id) ?? refuse("HELD_MATCH_MISSING")).hmac,
+              anchorOnly: oversizedSubjects.has(id) || slowSubjects.has(id),
+              expected: expectedNow(id, before, committed),
+            })),
+          undone,
+        }),
+        key,
+      );
+      await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
+      savedPlan = {
+        readbackPlan: basename(`${out}.readback-sealed`),
+        readbackSha256: sha(bytes),
+      };
+      return savedPlan;
+    };
     try {
       let sentinelInserts = 0;
       await sequence(deletePlan.candidates, async (candidate) => {
         let state: "not-started" | "open" | "commit-requested" | "commit-acknowledged" =
           "not-started";
+        let sent: Change[] = [];
         try {
           const identity = identities.find((item) => item.id === candidate.id);
           if (!identity) refuse("BILLING_IDENTITY_MISSING");
@@ -1442,6 +1619,7 @@ export async function runCli(
           if (deps.beforeTransaction) await deps.beforeTransaction(candidate, db);
           checkSource(sourceProof, raw, key, true, Date.now());
           checkBackup(backup, sourceProof, Date.now(), newest);
+          await commitCheck.ready();
           const start = monotonicNow();
           await db.beginTransaction();
           state = "open";
@@ -1502,6 +1680,7 @@ export async function runCli(
           const changes = orderChanges(observed.changes, dependencies);
           const batches = changeBatches(changes);
           if (batches.length > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          sent = changes;
           await sequence(batches, async (batch) => {
             if (monotonicNow() - start > 15000) refuse("TRANSACTION_WRITE_BUDGET_EXCEEDED");
             await mutateBatch(db, columns, batch, start + 15000);
@@ -1516,17 +1695,56 @@ export async function runCli(
             start + 18000,
           );
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
-          state = "commit-requested";
+          // The same reads as above, through the same code, on the second connection.
+          // What still gets past: a row added to a table between this read of that table
+          // and COMMIT, or a copy in a column only the full scan covers. The final scan
+          // looks for both.
+          const moved = await commitCheck.compare(
+            fresh,
+            async (witness) => {
+              await deps.beforeRead?.("commit-check", candidate.id, witness);
+              return targeted({
+                db: witness,
+                columns,
+                id: candidate.id,
+                match,
+                discovery,
+                deadlineAt: start + 18000,
+                legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+              });
+            },
+            (cause) =>
+              journal({
+                event: "commit_check_failed",
+                subject: keyed(candidate.id, key).slice(0, 16),
+                cause,
+              }),
+          );
+          if (moved.length) {
+            await journal({
+              event: "rows_changed_before_commit",
+              subject: keyed(candidate.id, key).slice(0, 16),
+              tables: moved,
+            });
+            refuse("ROWS_CHANGED_BEFORE_COMMIT");
+          }
           const commitTimeout = deadlineTimeout(
             start + 19500,
             "TRANSACTION_COMMIT_BUDGET_EXCEEDED",
           );
+          // From here on the server may have the COMMIT. Any error is an uncertain
+          // commit and stops the run, however the connection looks.
+          state = "commit-requested";
           if (deps.commit) await deps.commit(db, commitTimeout);
           else await db.query({ sql: "COMMIT", timeout: commitTimeout });
           state = "commit-acknowledged";
+          // Read after COMMIT, so anything made before it is dated no later than this.
+          const committedAt = await databaseTime(db).catch(() => null);
+          committedIds.set(candidate.id, committedAt);
           if (sentinelEffect === "created") sentinelInserts++;
           await journal({
             event: "user_committed",
+            committedAt,
             sentinelEffect,
             prefix: candidate.hmac.slice(0, 16),
             subject: keyed(candidate.id, key).slice(0, 16),
@@ -1536,9 +1754,12 @@ export async function runCli(
             lockingRoundTrips: transactionLockRoundTrips,
             mutationRoundTrips: batches.length,
           });
+          if (committedAt === null) await reconnect();
         } catch (error) {
           const code = errorCode(error);
-          const rollbackNeeded = state === "open" || state === "commit-requested";
+          // Never after COMMIT was sent: a ROLLBACK can't change how that ended, and
+          // its "yes" would read as proof that nothing was committed.
+          const rollbackNeeded = state === "open";
           // Record the original cause BEFORE rollback; rollback itself may fail.
           try {
             await journal({
@@ -1557,7 +1778,20 @@ export async function runCli(
             });
           }
           let rollbackAcknowledged = !rollbackNeeded;
-          if (rollbackNeeded) {
+          if (state === "open") undone.push(...sent);
+          if (state === "commit-requested") {
+            unanswered = candidate;
+            db.destroy();
+          } else if (rollbackNeeded && timedOutHere(error)) {
+            db.destroy();
+            rollbackAcknowledged = await rolledBackAfterClose(candidate.id);
+            if (rollbackAcknowledged)
+              await journal({
+                event: "closed_connection_rolled_back",
+                subject: keyed(candidate.id, key).slice(0, 16),
+              });
+            else emit({ event: "rollback_unproven", code, prefix: candidate.hmac.slice(0, 16) });
+          } else if (rollbackNeeded) {
             try {
               if (deps.rollback) await deps.rollback(db);
               else await db.rollback();
@@ -1567,14 +1801,10 @@ export async function runCli(
             }
           }
           const lockRetry = ["IO_ER_LOCK_DEADLOCK", "IO_ER_LOCK_WAIT_TIMEOUT"].includes(code);
-          const sqlError =
-            typeof error === "object" &&
-            error !== null &&
-            "errno" in error &&
-            typeof error.errno === "number";
+          const sqlError = errnoOf(error) !== null;
           const localTimeout = code === "STRIPE_READ_TIMEOUT" || isReadBudgetError(error);
           if (
-            (lockRetry || sqlError || localTimeout) &&
+            (lockRetry || sqlError || localTimeout || holdOnePerson.has(code)) &&
             (state === "open" || state === "not-started") &&
             rollbackAcknowledged
           ) {
@@ -1586,7 +1816,7 @@ export async function runCli(
                 ? "DEADLOCK_RETRY"
                 : code === "IO_ER_LOCK_WAIT_TIMEOUT"
                   ? "LOCK_WAIT_RETRY"
-                  : localTimeout
+                  : localTimeout || holdOnePerson.has(code)
                     ? code
                     : "SQL_ERROR_HELD";
             candidate.blockers.push(heldCode);
@@ -1649,22 +1879,22 @@ export async function runCli(
       const rediscoveryStarted = monotonicNow();
       const finalColumns = await inventory(db);
       if (sha(await schemaSql(db, finalColumns)) !== schema) refuse("FINAL_SCHEMA_DRIFT");
-      const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
+      const deletedAt = new Map(
+        deletePlan.candidates.map(({ id, hmac }) => [hmac, committedIds.get(id) ?? null]),
+      );
       const remaining = await discover(db, finalColumns, key, {
-        requiredHashes: [...deletedHashes],
-        requiredSubjects: deletePlan.candidates.map((candidate) => ({
-          id: candidate.id,
-          hmac: candidate.hmac,
-        })),
+        requiredHashes: [...deletedAt.keys()],
+        requiredSubjects: deletePlan.candidates.map(erasedSubject),
       });
-      const finalFindings = rediscoveryFindings(remaining, deletedHashes);
+      const finalFindings = rediscoveryFindings(remaining, deletedAt);
       await journal({
         event: "rediscovery",
         scanMs: monotonicNow() - rediscoveryStarted,
         ...finalFindings,
       });
-      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
 
+      const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
+      let heldDataChanged = 0;
       await sequence([...targetById], async ([id, before]) => {
         if (deleteIds.has(id)) return;
         const match = discovery.matches.get(id);
@@ -1674,26 +1904,34 @@ export async function runCli(
           after =
             oversizedSubjects.has(id) || slowSubjects.has(id)
               ? await anchors(id, match.hmac)
-              : await budgetRead("held-readback", id, match);
+              : await heldRead(id, match, remaining);
         } catch (error) {
-          if (!isReadBudgetError(error)) throw error;
+          const slow = isReadBudgetError(error);
+          if (!slow && !isMovingRead(error)) throw error;
           readbackPending.add(id);
           await journal({
             event: "readback_pending",
             subject: keyed(id, key).slice(0, 16),
-            code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+            code: slow ? "TRANSACTION_READ_BUDGET_EXCEEDED" : errorCode(error),
           });
-          await reconnect();
+          if (slow) await reconnect();
           return;
         }
-        const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
-        if (
-          keyed(
-            heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed),
-            key,
-          ) !== keyed(heldOwnSnapshot(after, id), key)
-        )
-          refuse("HELD_DATA_READBACK_DRIFT");
+        const changed = heldChanges({
+          columns,
+          expected: expectedNow(id, before, committed),
+          now: heldOwnSnapshot(after, id),
+          committed,
+          undone,
+        });
+        if (changed.pass.length) refuse("HELD_DATA_READBACK_DRIFT");
+        if (!changed.others.length) return;
+        heldDataChanged++;
+        await journal({
+          event: "held_data_changed",
+          subject: keyed(id, key).slice(0, 16),
+          tables: changed.others,
+        });
       });
       if (
         deletePlan.candidates.length &&
@@ -1730,74 +1968,45 @@ export async function runCli(
             });
         },
       );
+      // Only now: what the scan found is about erased people, and the held ones
+      // had to be compared either way.
+      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+      const savedReadback = await saveReadback();
       if (readbackPending.size || slowSubjects.size || retrySubjects.size || vanished.length) {
-        const saved = readbackSchema.parse({
-          kind: "readback-v2",
-          journal: (await readFile(out, "utf8"))
-            .trim()
-            .split("\n")
-            .map((line) => JSON.parse(line)),
-          grantWriterPauseReference: args["grant-writer-paused"],
-          source,
-          schema,
-          receiptSha: sha(pinnedBytes),
-          sentinelGuardLive,
-          // The index key generation the sealed HMACs and markers were made under.
-          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
-          supportFaults: faults,
-          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({
-            id,
-            hmac,
-            changes,
-            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
-          })),
-          held: [...targetById]
-            .filter(([id]) => !deleteIds.has(id))
-            .map(([id, before]) => {
-              const match = discovery.matches.get(id);
-              if (!match) refuse("HELD_MATCH_MISSING");
-              const anchorOnly = oversizedSubjects.has(id) || slowSubjects.has(id);
-              return {
-                id,
-                hmac: match.hmac,
-                anchorOnly,
-                expected: heldOwnSnapshot(
-                  anchorOnly ? anchorsOnly(before) : before,
-                  id,
-                  deletePlan.candidates.flatMap((candidate) => candidate.changes),
-                ),
-              };
-            }),
-        });
-        const bytes = sealPlan(saved, key);
-        await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
         await journal({
           event: "readback_pending",
           pending: readbackPending.size,
           deferred: slowSubjects.size,
           retry: retrySubjects.size,
           cleanupAuthorized: false,
-          readbackPlan: basename(`${out}.readback-sealed`),
-          readbackSha256: sha(bytes),
+          ...savedReadback,
         });
         return faults.length ? 4 : 2;
       }
       await journal({
         event: "clean_readback",
         remainingDeleteUsers: 0,
+        writers,
+        heldDataChanged,
         ...guestLedgerDiagnostics(guestLedger),
         heldBillingChecked: heldStripe !== null,
         backupBranch: backup.branch,
+        ...savedReadback,
         destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
       });
       return faults.length ? 4 : 0;
     } catch (error) {
+      const savedReadback = await saveReadback().catch((saveError: unknown) => {
+        emit({ event: "readback_plan_failed", code: errorCode(saveError) });
+        return {};
+      });
       try {
         await journal({
           event: "apply_stopped",
           code: errorCode(error),
           backupBranch: backup.branch,
           cleanupAuthorized: false,
+          ...savedReadback,
         });
       } catch {
         emit({ event: "journal_failed", code: errorCode(error) });
@@ -1821,6 +2030,7 @@ export async function runCli(
     return 3;
   } finally {
     if (faultFd !== undefined) closeSync(faultFd);
+    await commitCheck.close();
     await db.end().catch(() => undefined);
   }
 }

@@ -8,7 +8,7 @@ This is a **default-off, local-proven policy**, not permission to deploy or chan
 
 When selected:
 
-- Auth.js registers only Postmark, even if GitHub credentials exist. The own form uses the same strict provider and never issues reclaim allowances or lifts suppression.
+- Auth.js registers Postmark, and GitHub only when `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are both set (see [GitHub sign-in](#github-sign-in)). With either one missing there is no GitHub provider or button. The own form uses the same strict provider and never issues reclaim allowances or lifts suppression.
 - Initial requests acknowledge member, unknown and suppressed identities with the same status/body/redirect/cookie shape on both the public route and own form. Only an existing exact identity with current suppression clearance gets a persisted token or mail. This holds during mail/storage outages as well. It is response equality, not a constant-time claim; only random CSRF nonce/hash values differ. Verified callbacks and session reads require current clearance; session reads do not revoke stored rows.
 - The constrained auth facade permits exactly these user writes: Auth.js sets `emailVerified` on first sign-in, and creates/maintains session rows. It also writes verification-token rows and their user-id bindings. No user creation, account linking, or other user-field mutation is permitted. These writes use `AUTH_DATABASE_URL`, never the content reader. The existing 15 prepared application SQL shapes and their argument checks are unchanged.
 - Issuance atomically writes the ordinary email/token pair and a sibling row in the existing `VerificationToken` table, through one deferred auth-pool transaction after acknowledgment, using the same prepared INSERT and the same expiry. The sibling's identifier is `login-only-user:` plus a domain-separated hash of the exact email/token pair; its token field holds the issuing CB user id. It contains no additional email or other PII. There is no new table, column or DDL.
@@ -58,9 +58,68 @@ Proposed Vercel Firewall rules for Lockjaw to apply **before public traffic**, n
 
 Include the deployed email-action `Next-Action` identifier on any alternate path Next forwards to that action; refresh the identifier matcher on deployments. Protect progressive form POSTs at `/login` even without that header. These are edge IP rules, not per-address quotas. Run the authorized 80-request fixture probe before enabling the public rules, or use an explicitly approved temporary proof-client exception. No application bypass is introduced. Distributed abuse, scale-out and slow provider tasks still require edge/platform monitoring; the 50-slot gate alone is not that protection.
 
+## GitHub sign-in
+
+For existing members only. GitHub's answer goes to one lookup, `findGithubMember`, which returns one member's own stored address or nothing:
+
+1. **The linked GitHub id comes first and decides.** If its member is refused, the addresses are never tried.
+2. **Without a link, every address GitHub has verified counts**, not only the primary one, and exactly one member must hold them. Unverified and look-alike addresses never match. GitHub is asked for one page of 100 addresses. If the page is full or GitHub names a next one, the sign-in fails instead of deciding on part of the list.
+3. **Suppression refuses either way.** Every verified GitHub address and the member's own address are checked, linked or not. The erasure sentinel is refused by id and by address. Session reads keep checking the member's own address.
+4. **A member who disconnected GitHub is refused**, by link and by address, until the note on them is removed. See [Disconnecting GitHub](#disconnecting-github).
+5. **Only sessions are written, and only for the member chosen.** Auth.js looks the member up again after the lookup. If a link or address changed in between and it finds someone else, no session is stored. The new session goes in one transaction that locks the member's row and reads the note again first. Then the session it replaces in that browser is ended, whoever it belonged to. No user is created and no link row is stored: `linkAccount` does nothing, and the next sign-in matches the same verified address again.
+
+The person has already proved the GitHub account is theirs, so an answer only tells them about their own addresses. Even so, unknown, erased, suppressed, disconnected and ambiguous people get one identical response:
+
+| `/login?error=`         | When                                                                                                                                                                    |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GithubNoMember`        | No single member may sign in.                                                                                                                                           |
+| `GithubEmailUnverified` | No link, and GitHub has verified no address. A refused linked member with no verified address also gets this one.                                                       |
+| `OAuthCallbackError`    | Cancelled at GitHub, GitHub down or too slow, 100 or more addresses, a wrong `state`, a failed database read, a member that changed midway or incomplete configuration. |
+
+Auth.js answers most failures with `Configuration`, which email links share, so the route renames it on GitHub callbacks only. "Connect GitHub" on the profile page stays off in this mode through its own check, `isGithubConnectAvailable`, because connecting would write a link.
+
+The callback also runs on its own terms, so GitHub cannot affect email sign-in:
+
+- **Separate slots.** Each instance holds at most 20 GitHub callbacks, counted apart from the 50 email slots. A slow GitHub cannot refuse an email sign-in. A callback beyond the limit goes to `/login?error=OAuthCallbackError` with no Auth.js work.
+- **Time limits.** One GitHub request may take 5 seconds, body included, and the whole callback 10 seconds. The overall limit redirects to the same `/login` error. Either limit logs exactly `[auth] GitHub sign-in timed out`.
+- **Nothing outlives the callback.** However it ends (answered, timed out, failed, or the browser left), the GitHub request in flight is aborted, no later one is sent, and the request's database authority is withdrawn. A statement the database has already received can still finish. A session being stored is rolled back, unless its commit was already sent. At worst that leaves a session row nobody holds a cookie for, until it expires.
+- **GitHub only.** Requests go to `github.com` and `api.github.com`, and redirects are refused.
+- **Response floor.** The 700 ms bucket still applies. Three GitHub requests often outlast one bucket, so a callback never logs the floor alarm.
+- **No current session.** The callback never sees the browser's session cookie. Otherwise Auth.js would attach the GitHub account to whoever is signed in. The path is matched the way Auth.js matches it, including doubled slashes after `/api/auth`. A new session replaces the old cookie and expires any split `.0`, `.1` parts of it, and the old row is deleted. If the callback ends during that delete, the browser can end up signed out, and signing in again fixes it. If the delete fails the sign-in still stands, the row stays until it expires, and the log says exactly `[auth] GitHub sign-in could not end the replaced session`. A sign-in that fails leaves the current session alone.
+
+In this mode the GitHub provider (`createGithubProvider({ findMember })`) checks `state` as well as PKCE, and treats a failed email request as a failed sign-in, not as "no verified email". Beta and standard sign-in keep their own checks, requests, links and slots. `test/auth/github-callback.test.ts` proves the limits, and `test/auth/github-sign-in.test.ts` proves the member rules and beta's unchanged behaviour through the assembled app, both against a fake GitHub. The physical MySQL suite repeats the main cases.
+
+### Disconnecting GitHub
+
+The profile page's GitHub box has its own version in this mode (`MemberGithubControl`), because there is nothing to connect. A member can turn GitHub off whether they have a stored link or only match by address. `disconnectMemberGithub` does it in one transaction on the auth login:
+
+1. Set `githubDisconnectedAt` in the member's own `egghead_User.fields`, and keep every other key. This locks their row, so a GitHub sign-in under way either sees the note and stores nothing, or stored its session first and loses it in step 3.
+2. Delete each of their stored GitHub links.
+3. End every session of theirs except this browser's. A session does not record how it began, so this is the only way to be sure none came from GitHub. The builder uses the same table, so an instructor is signed out there too.
+
+If any step fails, nothing changes and the page says so. If only the database's answer to the commit is lost, the page also says it failed; pressing the button again is safe. Email links are not affected by the note. It is refused when email sign-in is not configured, because nothing would be left.
+
+The note is only read on the server. The profile page receives "connected", "not connected" or "disconnected".
+
+**Writers of `egghead_User.fields`.** Change only your own key, in one SQL statement: `JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.key', ?)`. If you must read, merge and write back, do it in one transaction that reads the row with `FOR UPDATE` first. Never write back a copy read without that lock: it can erase a note stored in between, and GitHub would sign the member in again with no error.
+
+**Turning GitHub back on for a member.** Nothing in this mode removes the note. Support does, when a member asks:
+
+1. Write to the egghead address on file and wait for the member's reply from it. A sender's address can be forged, so the request alone is not enough.
+2. Clear the note with `pnpm github:links --clear-note`, as in [the runbook](../../docs/runbooks/github-links.md#let-one-member-use-github-again). A second person approves it. It removes the key: any value left there, even `null`, still counts as disconnected.
+3. Tell the member that their egghead address must be verified on GitHub. Disconnecting deleted their link and this mode never stores one, so the address is how GitHub finds them. A username in an email does not prove whose GitHub account it is, so it is not enough to restore a link.
+
+**What the auth login must be able to do.** Beyond the email flow: read and delete rows in `egghead_Account`, and update `egghead_User.fields`. It already deletes rows in `egghead_Session`. With a login that cannot do one of these, Disconnect fails, changes nothing and says so; the physical MySQL suite proves that for the link table.
+
+**The rule for every sign-in mode.** Code that offers GitHub sign-in to members must refuse a member with the note, by link and by address, and read the note again before it stores a session. Check that before leaving this mode or going back to older code. If the code does not do it, GitHub sign-in must be off first.
+
+### Display name
+
+The content login only reads, so the profile page saves a display name on the auth login (`saveMemberName`). That login must be able to update `egghead_User.name`. The name is read back before the commit; if it is not the one stored, nothing changes and the page says it could not be saved.
+
 ## Local proof
 
-`pnpm auth:wiring:contract` runs the actual assembled application route/provider/callback and own-form flow with synthetic identities. Only Next platform context, SQL transport and outgoing HTTP are replaced. It covers existing/unknown/suppressed identities, previously issued links, deletion races, replay, missing configuration, private SQL/provider errors, GitHub absence, standard off-mode and unchanged beta behavior. No live identities or mail services are used.
+`pnpm auth:wiring:contract` runs the actual assembled application route/provider/callback and own-form flow with synthetic identities. Only Next platform context, SQL transport and outgoing HTTP are replaced. It covers existing/unknown/suppressed identities, previously issued links, deletion races, replay, missing configuration, private SQL/provider errors, GitHub sign-in with and without its settings, standard off-mode and unchanged beta behavior. No live identities or mail services are used.
 
 `LOGIN_CANARY_MYSQL_URL=<new-loopback-root-URL>/login_canary_test pnpm auth:canary:mysql` is a separate physical MySQL proof. It refuses a remote host or an existing database. Use only a disposable suite-owned MySQL server. It creates synthetic schema, a SELECT-only reader and a separate narrowly granted auth user; external mail remains replaced. It follows the actual callback/session through real MySQL, proves reader writes fail and tests exact refused-token/binding removal, recreation with app-clock skew in either direction, unbound-token refusal, non-email binding refusal and a different token lifetime. The disposable server's global/session timezone is deliberately non-UTC; the auth pool must still read the correct UTC instant. A held token-row lock keeps both real callback DELETEs waiting; the test observes both lock waiters, releases the lock, and proves one session and an unauthenticated losing browser. This is a physical overlap barrier, not a timed sleep or sequential replay. Destroy the owned disposable server after checking the result. This is not a live permissions, TLS, Vitess or delivery proof.
 
