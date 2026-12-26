@@ -20,6 +20,7 @@ import {
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { runPayment } from "../apps/builder-egghead/src/server/membership/stripe";
+import { bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
 import { billingOverlap, membershipPortal } from "../apps/web/src/subscriptions/pilot";
@@ -575,6 +576,22 @@ async function change(
     receipt,
     apply: (connect = connectTo(fake)) => run(argv, connect),
   };
+}
+/** What somebody compares with the request before they approve a plan. */
+async function reviewed(path: string) {
+  const plan = z
+    .looseObject({
+      subscriptionId: z.string(),
+      organizationId: z.string(),
+      from: z.unknown(),
+      to: z.unknown(),
+      seats: z.unknown(),
+      customer: z.looseObject({ email: z.unknown(), emailIsTheirs: z.boolean() }),
+    })
+    .parse(JSON.parse(await readFile(path, "utf8")));
+  const { subscriptionId, organizationId, from, to, seats, customer } = plan;
+  const { email, emailIsTheirs } = customer;
+  return { subscriptionId, organizationId, from, to, seats, email, emailIsTheirs };
 }
 const refuses = (work: Promise<unknown>, ...codes: AdministratorRefusal[]) =>
   assert.rejects(work, (error: unknown) => {
@@ -1275,6 +1292,21 @@ void test("a billing address of the team's own stays", async () => {
   customer.email = "accounts@example.invalid";
   const run = await change(fake, team);
   assert.equal(run.dry["stripeAddressMoves"], false);
+  // Stripe's address is no help here, so the plan names both people itself. The
+  // helper checks that nothing printed has an address or an id.
+  assert.deepEqual(await reviewed(run.plan), {
+    subscriptionId: team.subscriptionId,
+    organizationId: team.organizationId,
+    from: team.old,
+    to: team.next,
+    seats: { paid: 5, taken: 3 },
+    email: { before: "accounts@example.invalid", after: "accounts@example.invalid" },
+    emailIsTheirs: false,
+  });
+  // Another member's id in the request is refused by nothing. It shows here.
+  const mistaken = await change(fake, team, { to: team.mate.userId });
+  assert.deepEqual(mistaken.dry.refusals, []);
+  assert.deepEqual((await reviewed(mistaken.plan)).to, team.mate);
   await run.apply();
   assert.deepEqual(inStripe(fake, team), {
     ...stripeNames(team, team.next),
@@ -1287,6 +1319,69 @@ void test("a billing address of the team's own stays", async () => {
   second.email = capitals.old.email.toUpperCase();
   await (await change(fake, capitals)).apply();
   assert.equal(second.email, capitals.next.email);
+});
+
+const somebodyJoins = async (team: Team) =>
+  db.query(
+    "UPDATE egghead_Subscription SET fields = JSON_ARRAY_APPEND(fields, '$.membershipState.assignments', CAST(? AS JSON)) WHERE id = ?",
+    [JSON.stringify({ userId: (await person()).userId, assignedAt: 2000 }), team.subscriptionId],
+  );
+
+void test("an address or a seat count that changed since the dry run stops the change", async () => {
+  const fake = fakeStripe();
+  const setEmail = (who: Person) =>
+    db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [`new-${who.email}`, who.userId]);
+  await mapInOrder(
+    [
+      (team: Team) => setEmail(team.old),
+      (team: Team) => setEmail(team.next),
+      somebodyJoins,
+      (team: Team) =>
+        db.query(
+          "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 6) WHERE id = ?",
+          [team.subscriptionId],
+        ),
+    ],
+    async (since) => {
+      const team = await teamOf(fake, "signed");
+      const customer = fake.customers.get(team.customerId);
+      assert.ok(customer);
+      customer.email = "accounts@example.invalid";
+      const run = await change(fake, team);
+      await since(team);
+      await refuses(run.apply(), "PLAN_MISMATCH");
+      assert.deepEqual(await administrators(team), everywhere(team, team.old));
+      // A new dry run has the new facts, and an undo doesn't mind that they changed again.
+      const again = await change(fake, team);
+      assert.equal((await again.apply()).state, "done");
+      await since(team);
+      const undo = await change(fake, team, { undo: again.receipt });
+      assert.deepEqual(undo.dry.refusals, []);
+      assert.equal((await undo.apply()).state, "undone");
+    },
+  );
+});
+
+const older = (text: string) => text.replace('/v2"', '/v1"');
+void test("a plan or a receipt of the first version is refused", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  const run = await change(fake, team);
+  const plan = await readFile(run.plan, "utf8");
+  const first = older(plan);
+  assert.notEqual(first, plan);
+  await writeFile(run.plan, first);
+  const argv = run.argv.map((entry) => (entry === run.dry.planSha256 ? bridgeHash(first) : entry));
+  await refuses(runTeamAdministratorChange(argv, connectTo(fake)), "PLAN_MISMATCH");
+  assert.deepEqual(await administrators(team), everywhere(team, team.old));
+
+  await writeFile(run.plan, plan);
+  await run.apply();
+  const receipt = await readFile(run.receipt, "utf8");
+  await writeFile(run.receipt, older(receipt));
+  await refuses(change(fake, team, { undo: run.receipt }), "INPUT_INVALID");
+  await writeFile(run.receipt, receipt);
+  assert.deepEqual((await change(fake, team, { undo: run.receipt })).dry.refusals, []);
 });
 
 // --- Stops and reruns ----------------------------------------------------------
@@ -1355,6 +1450,17 @@ void test("a stop anywhere is finished by running it again", async () => {
     "TRY_AGAIN",
   );
   await check(team, run);
+});
+
+void test("a change that stopped still finishes when somebody joins in between", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake, "signed");
+  const run = await halfway(fake, team);
+  await somebodyJoins(team);
+  assert.equal((await run.apply()).state, "done");
+  assert.deepEqual(await administrators(team), everywhere(team, team.next));
+  assert.deepEqual(inStripe(fake, team), stripeNames(team, team.next));
+  assert.equal(seats(await storedState(team)).length, 4);
 });
 
 void test("an unfinished change writes nothing more once the team or the person has changed", async () => {
@@ -1788,6 +1894,25 @@ void test("an undo gives a person the address they have today, and a team its ow
   assert.deepEqual(undo.dry.refusals, []);
   await undo.apply();
   assert.deepEqual(inStripe(fake, team), { ...stripeNames(team, team.old), email: today });
+
+  // A new address of the person who hands it back is no obstacle. One the old
+  // administrator gets after the undo's dry run stops it before the first write.
+  const moved = await teamOf(fake, "signed");
+  const second = await change(fake, moved);
+  await second.apply();
+  const leave = async (who: Person, email: string) =>
+    db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [email, who.userId]);
+  await leave(moved.next, `today-${moved.next.email}`);
+  const early = await change(fake, moved, { undo: second.receipt });
+  assert.deepEqual(early.dry.refusals, []);
+  const latest = `latest-${moved.old.email}`;
+  await leave(moved.old, latest);
+  await refuses(early.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(await administrators(moved), everywhere(moved, moved.next));
+  assert.deepEqual(inStripe(fake, moved), stripeNames(moved, moved.next));
+  const again = await change(fake, moved, { undo: second.receipt });
+  assert.equal((await again.apply()).state, "undone");
+  assert.deepEqual(inStripe(fake, moved), { ...stripeNames(moved, moved.old), email: latest });
 
   const shared = await teamOf(fake, "signed");
   const customer = fake.customers.get(shared.customerId);
