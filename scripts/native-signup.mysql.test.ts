@@ -2619,6 +2619,80 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });
 
+void test("a new team attempt after a pinned one holds no expiry, so it is neither stuck nor resolvable early", async () => {
+  const MINUTE = 60 * 1000;
+  const b = await paymentBuyer("repin");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const pinned = await pinTeamExpiry(writer, start.attempt, undefined, () => NOW);
+  assert.equal(pinned, NOW.getTime() / 1000 + 35 * 60);
+  // The pinned create is lost 5 minutes after its expiry.
+  const lostAt = new Date(NOW.getTime() + 40 * MINUTE);
+  const proof = (attempt: typeof start.attempt, verifiedAt: Date) =>
+    ({
+      ...reviewCodes,
+      outcome: "no_session_created",
+      checkoutKey: paymentKeys(attempt).checkout,
+      verifiedAt,
+    }) as const;
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      start.attempt,
+      { kind: "review", proof: proof(start.attempt, lostAt) },
+      lostAt,
+    ),
+    "pay_expired",
+  );
+  const fresh = await b.signed(team(), lostAt);
+  assert.ok(fresh.kind === "create");
+  assert.ok(fresh.attempt.attempt > start.attempt.attempt);
+  const [rows] = await db.query(
+    "SELECT state, attemptStartedAt, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  assert.deepEqual(
+    z
+      .array(
+        z.object({
+          state: z.string(),
+          attemptStartedAt: z.date(),
+          sessionId: z.string().nullable(),
+          sessionExpiresAt: z.date().nullable(),
+        }),
+      )
+      .parse(rows),
+    [{ state: "pay_opening", attemptStartedAt: lostAt, sessionId: null, sessionExpiresAt: null }],
+  );
+  // Well past the old pin, but only 40 minutes into the new attempt: the old
+  // expiry is gone, so the fresh create is neither counted nor resolvable.
+  const check = new Date(lostAt.getTime() + 40 * MINUTE);
+  const before = await store.countStuckTeamCreates(writer, check);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      fresh.attempt,
+      { kind: "review", proof: proof(fresh.attempt, check) },
+      check,
+    ),
+    null,
+  );
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_expired' WHERE identityHmac = ?",
+    [fresh.attempt.identityHmac],
+  );
+  try {
+    // With the fresh row out of pay_opening, the count is unchanged: it was never counted.
+    assert.deepEqual(await store.countStuckTeamCreates(writer, check), before);
+  } finally {
+    await db.query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'pay_opening' WHERE identityHmac = ?",
+      [fresh.attempt.identityHmac],
+    );
+  }
+});
+
 // PR 230 r2 (Astra B4, Opus B3): the real guest port. signupSessionPorts'
 // billingElsewhere runs the real checkoutBillingRefused, on real routing
 // readers over this schema, with only Stripe stubbed. A lapsed Rails payer's
