@@ -239,13 +239,30 @@ it.each([null, { id: "member" }])(
       plan: "quarterly",
       error: "billing-elsewhere",
     });
-    expect(html).toContain('href="/profile"');
+    // Signed out, the membership check is a sign-in (PR 230 follow-up).
+    expect(html).toContain(user ? 'href="/profile"' : 'href="/login?callbackUrl=%2Fprofile"');
     expect(html).toContain('href="/checkout/support"');
     expect(html).not.toContain("checkout=classic");
     expect(html).not.toContain('name="priceId"');
     expect(html).not.toContain("Sign in to subscribe");
   },
 );
+it("tells a signed-out buyer refused for billing elsewhere to sign in first", async () => {
+  mocks.user.mockResolvedValue(null);
+  const html = await page({ checkout: "individual", plan: "monthly", error: "billing-elsewhere" });
+  expect(html).toContain("If you already have an egghead account, sign in first.");
+  expect(html).toContain(">Sign in to check your membership</a>");
+  expect(html).toContain('href="/login?callbackUrl=%2Fprofile"');
+  expect(html).not.toContain(">Check your membership</a>");
+  expect(html).toContain('href="/checkout/support"');
+});
+it("a signed-in buyer refused for billing elsewhere keeps the membership link", async () => {
+  mocks.user.mockResolvedValue({ id: "member" });
+  const html = await page({ checkout: "individual", plan: "monthly", error: "billing-elsewhere" });
+  expect(html).toContain(">Check your membership</a>");
+  expect(html).not.toContain("sign in first");
+  expect(html).not.toContain("Sign in to check your membership");
+});
 it.each([
   { resume: "1" },
   { error: "checkout-pending" },
