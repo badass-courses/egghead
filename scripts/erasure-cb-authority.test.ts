@@ -244,7 +244,8 @@ void test("deleting the scrambled account again doesn't take the first date away
     completed(day("22:56:02.608")),
   ]);
   assert.ok(record);
-  const { hmac: _hmac, ...times } = record;
+  const { hmac: _hmac, account, ...times } = record;
+  assert.equal(account, railsAccountHmac("42", key));
   assert.deepEqual(times, {
     erasedAt: day("22:54:48.121"),
     completedAt: day("22:54:48.483"),
@@ -426,6 +427,7 @@ void test("one completed episode uses its start, not the later completion", asyn
   assert.deepEqual(JSON.parse(result.authorityBytes).records, [
     {
       hmac: await suppressionHmac("erase@example.invalid", key),
+      account: railsAccountHmac("42", key),
       erasedAt: "2026-02-06T00:00:00.000Z",
       completedAt: "2026-02-06T01:00:00.000Z",
       firstStartedAt: "2026-02-06T00:00:00.000Z",

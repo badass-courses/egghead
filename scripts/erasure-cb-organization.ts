@@ -6,8 +6,9 @@
 //
 //   - "alone": the person is its only member and nothing is owned or still open
 //     on it. Their membership goes, and its name is cleared.
-//   - "shared": other people are in it, and this person doesn't own it. Only
-//     this person's membership goes. The organization and everyone else stay.
+//   - "shared": other people are in it, and every record of this person's role
+//     says they don't own it. Only this person's membership goes. The
+//     organization and everyone else stay.
 //
 // Anything else holds the person, as before.
 import { date } from "./erasure-cb-date";
@@ -15,6 +16,9 @@ import type { Row, Snapshot } from "./erasure-cb-model";
 import { jsonObject } from "./erasure-cb-preaxiom";
 
 const MEMBERSHIP_SOURCES = new Set<unknown>(["rails_account_user", "rails_scoped_account_role"]);
+
+/** The roles the import gives someone who doesn't own the account. */
+const OTHER_ROLES = new Set<unknown>(["member", "user"]);
 
 /** Where a plan or a purchase of the organization's own would be. */
 const OWNED_BY_ORGANIZATION = [
@@ -67,6 +71,9 @@ export function importedOrganizations(input: {
       (membership["personalOrganizationUserId"] ?? null) !== null
     )
       continue;
+    const ofMembership = (row: Row) => row["organizationMembershipId"] === membership["id"];
+    // An open seat counts even if it names nobody, or somebody else.
+    if (rows("Entitlement").some((row) => ofMembership(row) && open(row))) continue;
     const grants = rows("Entitlement").filter((row) => row["organizationId"] === organizationId);
     const others = members.filter((row) => row["userId"] !== id);
     if (!others.length) {
@@ -78,8 +85,11 @@ export function importedOrganizations(input: {
       )
         settled.set(organizationId, "alone");
     } else if (
-      membership["role"] !== "owner" &&
-      marks["hasAccountOwnerRole"] !== true &&
+      // The import always writes both. A missing or odd one proves nothing, and it
+      // never writes a separate role, so somebody else gave this person that one.
+      OTHER_ROLES.has(membership["role"]) &&
+      marks["hasAccountOwnerRole"] === false &&
+      !rows("OrganizationMembershipRole").some(ofMembership) &&
       !grants.some((row) => row["userId"] === id && open(row)) &&
       // Someone else's row that names this person would have to change with them.
       !others.some((row) => row["invitedById"] === id)

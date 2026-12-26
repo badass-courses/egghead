@@ -165,6 +165,31 @@ void test("an owner with other people in the organization is held", async () =>
     assert.ok(target?.blockers.includes("NON_PERSONAL_ORGANIZATION"));
   }));
 
+void test("an owner only by the role table, and somebody else's row that names this person, are held", async () => {
+  const asMember = async (f: Fixture) => {
+    await importedAccount(f, "member");
+    await seat(f, "someone", "18", "owner");
+  };
+  const held = async (f: Fixture) => {
+    assert.equal(await runCli([...f.args, "--out", f.out], f.env, { http, emit }), 3);
+    assert.ok((await blockers(f))?.blockers.includes("NON_PERSONAL_ORGANIZATION"));
+  };
+  await fixture(async (f) => {
+    await asMember(f);
+    await f.db.execute(
+      "INSERT INTO egghead_OrganizationMembershipRole (organizationMembershipId,roleId,active,createdAt,updatedAt) VALUES ('seat_target','role-owner',1,'2021-01-01 00:00:00','2021-01-01 00:00:00')",
+    );
+    await held(f);
+  });
+  await fixture(async (f) => {
+    await asMember(f);
+    await f.db.execute(
+      "UPDATE egghead_OrganizationMembership SET personalOrganizationUserId='target' WHERE id='seat_someone'",
+    );
+    await held(f);
+  });
+});
+
 // The pass read an organization with one member. Someone joining makes it theirs too.
 for (const moment of ["before the pass locks the person", "just before COMMIT"] as const)
   void test(`someone joins the organization ${moment}: held, and nothing about it changes`, async () =>
@@ -250,6 +275,20 @@ void test("only the import's own marks, with nothing hanging on it, let someone 
     }),
     "shared",
   );
+  // Nor is somebody else's separate role.
+  assert.equal(
+    look({
+      ...member,
+      seat: { role: "user" },
+      others: [other],
+      rows: {
+        egghead_OrganizationMembershipRole: [
+          { organizationMembershipId: "other", organizationId: ORG, roleId: "role-owner" },
+        ],
+      },
+    }),
+    "shared",
+  );
   const held: [string, Parameters<typeof look>[0]][] = [
     ["no Rails id", { railsUserId: null }],
     ["another Rails id on the membership", { marks: { legacyRailsUserId: "18" } }],
@@ -259,6 +298,42 @@ void test("only the import's own marks, with nothing hanging on it, let someone 
     ["a personal organization", { organization: { personalOrganizationUserId: "someone" } }],
     ["an owner with others", { others: [other] }],
     ["an owner by the import's mark", { seat: { role: "member" }, others: [other] }],
+    ...[undefined, null, "true", "false", 0].map((mark): [string, Parameters<typeof look>[0]] => [
+      `an owner mark of ${JSON.stringify(mark)}`,
+      { ...member, marks: { hasAccountOwnerRole: mark }, others: [other] },
+    ]),
+    ...[undefined, null, "", "owner", "Owner", "admin"].map(
+      (role): [string, Parameters<typeof look>[0]] => [
+        `a role of ${JSON.stringify(role)}`,
+        { ...member, seat: { role: role ?? null }, others: [other] },
+      ],
+    ),
+    [
+      "a role in the role table only",
+      {
+        ...member,
+        others: [other],
+        rows: {
+          egghead_OrganizationMembershipRole: [
+            { organizationMembershipId: "seat", organizationId: ORG, roleId: "role-owner" },
+          ],
+        },
+      },
+    ],
+    ...[null, "someone"].flatMap((userId): [string, Parameters<typeof look>[0]][] => {
+      const rows = {
+        egghead_Entitlement: [{ ...openGrant, userId, organizationMembershipId: "seat" }],
+      };
+      const elsewhere = {
+        egghead_Entitlement: [
+          { ...openGrant, userId, organizationId: null, organizationMembershipId: "seat" },
+        ],
+      };
+      return [
+        [`an open seat that names ${userId}`, { ...member, others: [other], rows }],
+        [`an open seat without an organization that names ${userId}`, { rows: elsewhere }],
+      ];
+    }),
     ["someone this person invited", { ...member, others: [{ ...other, invitedById: "target" }] }],
     ["two memberships", { others: [{ ...own, id: "second", fields: "{}" }] }],
     ["an open grant", { rows: { egghead_Entitlement: [openGrant] } }],

@@ -39,6 +39,10 @@ begin
   unresolved_bindings = Hash.new(0)
   hashed_opt_outs = Hash.new { |h, k| h[k] = [] }
   live_users = Hash.new { |h, k| h[k] = [] }
+  unhashed_bindings = Hash.new { |h, k| h[k] = [] }
+  # Whose address it was, if the log still named both. Custody receipts don't say.
+  logged_accounts = events.each_with_object({}) { |row, all| all[row.fetch('hmac')] = row['account'] if row['account'] }
+  logged_owners = {}
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   own_scrambled = ->(user) { /\Auser_#{user.id}_[0-9a-f]{8}@example\.com\z/.match?(user.email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
@@ -73,12 +77,26 @@ begin
     contacts.any? { |contact| contact[:email] == user.email } &&
       contacts.all? { |contact| [user.email, user.email.sub('@', "_contact_#{contact.id}@")].include?(contact[:email]) }
   end
+  # What the account did in Rails since its last deletion completed. A failed read
+  # stops the whole export, so a zero here was read. No session row proves little:
+  # Rails removes it when somebody signs out.
+  activity_since = lambda do |user, completed_at|
+    from = Time.iso8601(completed_at)
+    ErasureCbSupport.fact_family('activity')
+    [LessonView, SeriesProgress].sum { |model| model.where(user_id: user.id, updated_at: from..).count } +
+      [Doorkeeper::AccessToken, Doorkeeper::AccessGrant].sum { |model| model.where(resource_owner_id: user.id, created_at: from..).count } +
+      SessionActivation.where(user_id: user.id, created_at: from..).count
+  end
   ErasureCbSupport.fact_family('transaction')
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
     ErasureCbSupport.fact_family('users')
     User.select(:id, :email).find_each do |user|
       next if ErasureCbSupport.normalize_email(user.email).empty?
+      if own_scrambled.call(user)
+        account = ErasureCbSupport.rails_account_hmac(user.id, key)
+        logged_accounts.each { |digest, logged| logged_owners[digest] = user.id if logged == account }
+      end
       digest = hash_email.call(user.email)
       if targets.include?(digest)
         user_ids[digest] << user.id
@@ -95,15 +113,18 @@ begin
       digest = stored_hmac.to_s.empty? ? hash_email.call(optout.email) : stored_hmac
       raise 'optout_hmac_invalid' unless /\A[a-f0-9]{64}\z/.match?(digest)
       next unless targets.include?(digest)
+      hashed = !stored_hmac.to_s.empty?
       if optout.user_type == 'User'
         user_ids[digest] << optout.user_id
+        unhashed_bindings[digest] << optout.user_id unless hashed
         optout_bindings[digest] << [optout.user_id, 'login']
-        hashed_opt_outs[digest] << iso.call(optout.created_at) unless stored_hmac.to_s.empty? || optout.created_at.nil?
+        hashed_opt_outs[digest] << iso.call(optout.created_at) if hashed && optout.created_at
       elsif optout.user_type == 'Contact'
         ErasureCbSupport.fact_family('contacts')
         contact = Contact.select(:id, :user_id).find_by(id: optout.user_id)
         if contact&.user_id
           user_ids[digest] << contact.user_id
+          unhashed_bindings[digest] << contact.user_id unless hashed
           optout_bindings[digest] << [contact.user_id, 'contact']
         else
           unresolved_bindings[digest] += 1
@@ -114,15 +135,25 @@ begin
     targets.each do |digest|
       ErasureCbSupport.fact_family('bound_users')
       user_fields = %w[id email first_name last_name can_contact created_at current_sign_in_at last_sign_in_at]
+      user_fields += %w[current_sign_in_ip last_sign_in_ip] & User.column_names
       user_fields << 'stripe_customer_id' if User.column_names.include?('stripe_customer_id')
       bound_ids = optout_bindings[digest].map(&:first).uniq
-      newer_ids = live_users[digest].uniq - bound_ids
-      own = bound_ids.length == 1 && unresolved_bindings[digest].zero? ? User.where(id: bound_ids).select(user_fields).to_a.first : nil
+      # The log says whose address it was, if it names both. Otherwise the opt-outs do.
+      own_id = logged_accounts.key?(digest) ? logged_owners[digest] : (bound_ids.first if bound_ids.length == 1)
+      own = own_id && unresolved_bindings[digest].zero? ? User.where(id: own_id).select(user_fields).to_a.first : nil
+      newer_ids = live_users[digest].uniq - bound_ids - [own_id]
+      # Somebody can have had the address before, and have been deleted too. Rails then
+      # made no new opt-out for the later account. Such an older account counts for
+      # nothing, but only if it's deleted under its own id and its opt-out is hashed.
+      older_ids = bound_ids - [own_id]
+      older_deleted = older_ids.empty? || ((older_ids & unhashed_bindings[digest]).empty? &&
+        User.where(id: older_ids).select(:id, :email).to_a.count { |user| own_scrambled.call(user) } == older_ids.length)
       # A deleted (scrambled) account whose address someone's newer account uses now.
       # Every fact below is then the deleted account's alone. The newer accounts are
       # only named and dated. resolvedRailsUserId stays nil, so a pass that doesn't
-      # know these two fields still holds the person.
-      apart = own && scrambled.call(own.email) && newer_ids.any?
+      # know these two fields still holds the person. So does any other account.
+      others = user_ids[digest].compact.uniq - [own_id] - newer_ids - older_ids
+      apart = own && own_scrambled.call(own) && newer_ids.any? && older_deleted && others.empty?
       newer_accounts = []
       if apart
         users = [own]
@@ -176,7 +207,13 @@ begin
         end
       end
       ErasureCbSupport.fact_family('bindings')
-      bindings = optout_bindings[digest].uniq.map do |bound_id, source|
+      bound = optout_bindings[digest].uniq
+      if apart
+        bound = bound.select { |bound_id, _| bound_id == own_id }
+        # Without an opt-out of the login's own, the log is what binds it.
+        bound << [own_id, 'log'] unless bound.any? { |_, source| source == 'login' } || !logged_accounts.key?(digest)
+      end
+      bindings = bound.map do |bound_id, source|
         owner = users.find { |user| user.id == bound_id }
         unresolved_bindings[digest] += 1 unless owner
         # A dangling identity is unresolved evidence, not permission to discard
@@ -198,7 +235,7 @@ begin
       authority_conflict = !!unresolved_custody && !upper_bound
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
-      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 && !apart ? users.first.id.to_s : nil, railsUserCount: users.length + newer_accounts.length, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 && !apart ? users.first.id.to_s : nil, railsUserCount: users.length + newer_accounts.length + (apart ? older_ids.length : 0), authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
       if source_record
         extra[:authoritySource] = source_record.fetch('source')
         # A custody receipt doesn't say either of these.
@@ -207,10 +244,18 @@ begin
       end
       extra.merge!(ownRailsUserId: own.id.to_s, newerRailsAccounts: newer_accounts) if apart
       extra[:onlyOwnScrambledAddress] = users.length == 1 && only_own_scrambled_address.call(users.first)
+      # Rails keeps the latest sign-in and the one before it, each with its IP address.
+      # The addresses themselves stay here.
+      sign_ins = users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact
+      extra[:previousSignInAt] = sign_ins.length > 1 ? iso.call(sign_ins.sort[-2]) : nil
+      ips = users.flat_map { |u| %i[current_sign_in_ip last_sign_in_ip].map { |name| u.has_attribute?(name) ? u[name].to_s : '' } }
+      extra[:sameSignInIp] = users.length == 1 && ips.uniq.length == 1 && !ips.first.empty?
+      last_completed_at = source_record && source_record['lastCompletedAt']
+      extra[:activityAfterDeletion] = activity_since.call(users.first, last_completed_at) if last_completed_at && users.length == 1
       erasure_at = source_record&.fetch('erasedAt')
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
       ErasureCbSupport.fact_family('facts')
-      facts << { hmac: digest, evidence: extra.merge({ erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' }) }
+      facts << { hmac: digest, evidence: extra.merge({ erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(sign_ins.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' }) }
     end
     ErasureCbSupport.fact_family('transaction')
   end

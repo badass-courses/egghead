@@ -864,6 +864,15 @@ void test("a deleted account goes by its own Rails id when a newer account has i
   assert.equal(JSON.stringify(receipt).includes('"41"'), false, "counted, never named, in public");
 });
 
+void test("an account that only the log binds may go beside a newer one, and not without", async () => {
+  const input = await withNewerAccount();
+  for (const binding of input.facts.preAxiomBindings ?? []) binding.optOutSource = "log";
+  assert.equal((await planFixture(input)).candidates[0]?.group, "delete");
+  const undated = await fixture();
+  for (const binding of undated.facts.preAxiomBindings ?? []) binding.optOutSource = "log";
+  assert.equal((await planFixture(undated)).candidates[0]?.holdReason, "binding_unclear");
+});
+
 void test("anything unclear about the newer account, or any use of the old one, holds", async () => {
   type Input = Awaited<ReturnType<typeof fixture>>;
   const newer = (accounts: NonNullable<Input["facts"]["newerRailsAccounts"]>, live = 1) => {
@@ -892,6 +901,25 @@ void test("anything unclear about the newer account, or any use of the old one, 
       "newer_account_unclear",
       newer([{ railsUserId: "41", createdAt: "2026-01-01T00:00:00.000Z" }]),
     ],
+    ...["User", "Entitlement", "LegacyFeedToken"].map(
+      (table): [string, string, (input: Input) => void] => [
+        `somebody else's ${table}`,
+        "newer_account_unclear",
+        (input) => {
+          const other = { id: "other", createdAt: "2025-12-01T00:00:00Z" };
+          (input.snapshot[`egghead_${table}`] ??= []).push(
+            table === "User"
+              ? { ...other, email: null, fields: '{"sourceUserId":"synthetic"}' }
+              : {
+                  ...other,
+                  userId: "someone",
+                  sourceUserId: "synthetic",
+                  sourceType: "rails_legacy_basic_role",
+                },
+          );
+        },
+      ],
+    ),
     ["no creation date", "newer_account_unclear", newer([{ railsUserId: "41", createdAt: null }])],
     [
       "a log that doesn't say when the first deletion started",
@@ -1019,6 +1047,8 @@ void test("a newer account made between two deletions is compared with the first
     newerRailsAccounts: [{ railsUserId: "41", createdAt: "2026-01-01T00:00:25.000Z" }],
     onlyOwnScrambledAddress: true,
     lastSignInAt: "2026-01-01T01:50:00.000Z",
+    previousSignInAt: null,
+    activityAfterDeletion: 0,
   });
   assert.equal((await planFixture(input)).candidates[0]?.group, "delete");
 });
@@ -1036,18 +1066,39 @@ const groupAfterSignIn = async (
     authoritySource: "axiom-completed-deletion-start",
     onlyOwnScrambledAddress: true,
     lastSignInAt: "2026-01-01T07:55:00.000Z",
+    previousSignInAt: "2025-12-31T23:59:59.999Z",
+    sameSignInIp: false,
+    activityAfterDeletion: 0,
     ...facts,
   });
   Object.assign(input.snapshot, snapshot);
   return (await planFixture(input)).candidates[0]?.group;
 };
 void test("a sign-in within a day of the deletion isn't a return when no address leads to the account", async () => {
-  assert.equal(await groupAfterSignIn({}), "delete");
-  // The day counts from the last completion, not from the start.
-  assert.equal(await groupAfterSignIn({ lastSignInAt: "2026-01-02T06:00:00.000Z" }), "delete");
+  const second = "2026-01-01T07:54:00.000Z";
+  const day = "2026-01-02T00:00:00.000Z";
+  const stays: [string, Partial<EvidenceFacts>][] = [
+    ["one sign-in", {}],
+    ["the only one ever", { previousSignInAt: null }],
+    ["two from one IP address", { previousSignInAt: second, sameSignInIp: true }],
+    ["exactly a day after the first start", { lastSignInAt: day }],
+    ["runs that take a whole day", { lastDeletionCompletedAt: day }],
+  ];
+  await sequence(stays, async ([name, facts]) => {
+    assert.equal(await groupAfterSignIn(facts), "delete", name);
+  });
   const after = { createdAt: "2026-01-01T07:55:00.000Z" };
   const returned: [string, Partial<EvidenceFacts>, Record<string, Record<string, string>[]>?][] = [
-    ["a millisecond more than a day", { lastSignInAt: "2026-01-02T06:00:00.001Z" }],
+    // The day counts from the first start, not from the last completion.
+    ["a millisecond more than a day", { lastSignInAt: "2026-01-02T00:00:00.001Z" }],
+    ["two from different IP addresses", { previousSignInAt: second }],
+    ["two without an IP address", { previousSignInAt: second, sameSignInIp: undefined }],
+    ["two, one at the very start", { previousSignInAt: "2026-01-01T00:00:00.000Z" }],
+    ["a second one nobody read", { previousSignInAt: undefined, sameSignInIp: true }],
+    ["runs more than a day apart", { lastDeletionCompletedAt: "2026-01-02T00:00:00.001Z" }],
+    ["no start in the log", { firstDeletionStartedAt: null }],
+    ["activity in Rails afterwards", { activityAfterDeletion: 1 }],
+    ["activity nobody counted", { activityAfterDeletion: undefined }],
     ["another address on the account", { onlyOwnScrambledAddress: false }],
     ["evidence that doesn't say", { onlyOwnScrambledAddress: undefined }],
     ["no completion in the log", { lastDeletionCompletedAt: null }],

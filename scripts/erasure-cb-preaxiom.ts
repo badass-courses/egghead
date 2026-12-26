@@ -5,7 +5,8 @@ import type { Row, RailsFacts, StripeEvidence, Match } from "./erasure-cb-model"
 export const preAxiomBindingSchema = z
   .object({
     railsUserId: z.string().regex(/^[1-9][0-9]*$/),
-    optOutSource: z.enum(["login", "contact"]),
+    /** "log": no opt-out of its own, but the deletion log names account and address. */
+    optOutSource: z.enum(["login", "contact", "log"]),
     scrambled: z.boolean(),
     namesClear: z.boolean(),
     canContact: z.boolean().nullable(),
@@ -121,7 +122,10 @@ export function preAxiomHold(input: {
   const id = boundRailsId(user);
   const bindings = rails?.preAxiomBindings;
   const binding = bindings?.find(
-    (item) => item.railsUserId === id && item.optOutSource === "login",
+    (item) =>
+      item.railsUserId === id &&
+      (item.optOutSource === "login" ||
+        (input.otherAccountsAreNewer === true && item.optOutSource === "log")),
   );
   if (bindings && new Set(bindings.map((item) => item.railsUserId)).size > 1)
     return "AUTHORITY_SOURCE_CONFLICT";
@@ -264,7 +268,12 @@ export function newerAccountHold(input: {
   const hold = preAxiomHold({ ...input, otherAccountsAreNewer: true });
   if (hold) return hold;
   for (const [table, rows] of selected) {
-    if (!rows.length || importedTables.has(table)) continue;
+    if (importedTables.has(table)) {
+      const owner = table === "egghead_User" ? "id" : "userId";
+      if (rows.some((row) => row[owner] !== user["id"])) return "newer_account_unclear";
+      continue;
+    }
+    if (!rows.length) continue;
     // The sign-up index is found by address too, so a row can be the newer account's.
     if (
       table === "egghead_LegacyIdentityIndex" &&

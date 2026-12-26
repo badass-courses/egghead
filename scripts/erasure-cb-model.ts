@@ -121,6 +121,9 @@ export type RailsFacts = {
   lastDeletionCompletedAt?: string | null | undefined;
   userCreatedAt: string | null;
   lastSignInAt: string | null;
+  previousSignInAt?: string | null | undefined;
+  sameSignInIp?: boolean | undefined;
+  activityAfterDeletion?: number | undefined;
   customerIds: string[];
   subscriptions: { createdAt: string; live: boolean }[];
   purchases: { createdAt: string; unrefunded: boolean; selfInitiated?: boolean }[];
@@ -258,19 +261,26 @@ export function keyed(value: unknown, key: string): string {
     .digest("hex");
 }
 const DAY_MS = 86400000;
-/** Rails can note one more sign-in from the browser someone deleted their account in.
- * That isn't a return: no address leads to the account any more, and it was within a
- * day. The day counts from the last completion, because an earlier run may not have
- * finished. The erasure date itself is the start, so that everything after it counts
- * as activity. A later sign-in, or anything else after that date, still holds. */
+/** Rails can note a sign-in or two from the browser someone deleted their account in.
+ * That isn't a return: no address leads to the account any more, all of it was within
+ * a day of the first start, from one IP address, and the account did nothing after its
+ * last deletion completed. The erasure date itself is the start, so that everything
+ * else after it counts as activity. Anything missing here still holds. */
 function signInFromDeletion(rail: RailsFacts): boolean {
   const signedInAt = date(rail.lastSignInAt);
+  const startedAt = date(rail.firstDeletionStartedAt ?? null);
   const completedAt = date(rail.lastDeletionCompletedAt ?? null);
+  if (signedInAt === null || startedAt === null || completedAt === null) return false;
+  // Rails keeps two times. Null is "only one", undefined is "nobody read it".
+  if (rail.previousSignInAt === undefined) return false;
+  const previousAt = date(rail.previousSignInAt);
+  const dayAfter = startedAt + DAY_MS;
   return (
     rail.onlyOwnScrambledAddress === true &&
-    signedInAt !== null &&
-    completedAt !== null &&
-    signedInAt <= completedAt + DAY_MS
+    completedAt <= dayAfter &&
+    signedInAt <= dayAfter &&
+    (previousAt === null || previousAt < startedAt || rail.sameSignInIp === true) &&
+    rail.activityAfterDeletion === 0
   );
 }
 function rows(snapshot: Snapshot, table: string): Row[] {
@@ -478,9 +488,11 @@ export async function buildPlan(input: {
       snapshot,
       asOf,
     });
-    const leavable = (table: string, organizationId: Cell | undefined) =>
-      typeof organizationId === "string" &&
-      imported.has(organizationId) &&
+    // Only this person's own rows in it, never somebody else's that names them.
+    const leavable = (table: string, row: Row) =>
+      row["userId"] === id &&
+      typeof row["organizationId"] === "string" &&
+      imported.has(row["organizationId"]) &&
       (table === "egghead_OrganizationMembership" || table === "egghead_Entitlement");
     const customers = rows(snapshot, "MerchantCustomer").filter((r) => r["userId"] === id);
     const customerIds = ids(customers);
@@ -506,7 +518,7 @@ export async function buildPlan(input: {
       if (
         orgId !== null &&
         orgId !== undefined &&
-        !(relatedMemberships.includes(row) && leavable("egghead_OrganizationMembership", orgId)) &&
+        !(relatedMemberships.includes(row) && leavable("egghead_OrganizationMembership", row)) &&
         !rows(snapshot, "Organization").some(
           (org) => org["id"] === orgId && org["personalOrganizationUserId"] === id,
         )
@@ -887,7 +899,7 @@ export async function buildPlan(input: {
         if (
           relatedOrg !== null &&
           relatedOrg !== undefined &&
-          !leavable(table, relatedOrg) &&
+          !leavable(table, row) &&
           !rows(snapshot, "Organization").some(
             (org) => org["id"] === relatedOrg && org["personalOrganizationUserId"] === id,
           )

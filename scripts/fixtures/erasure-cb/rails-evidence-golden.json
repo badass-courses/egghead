@@ -1,7 +1,7 @@
 {
   "version": 1,
   "provenance": {
-    "revision": "55bcc98715511eedf0a94b6b2abfc4415efb7c30",
+    "revision": "de1bfc8d49fc0cdf38de3b1692c10b222884a3b9",
     "kind": "review-evidence-parent-differential"
   },
   "clock": "2026-12-10T00:00:00.123Z",
@@ -9,11 +9,11 @@
   "inputs": {
     "normalizationVectorsSha256": "30a502eb1886c7633d13194e7f9443b7ef4f8014bc9e0383053413ba6d10e72d",
     "candidatesSha256": "60c083d64f4916c89a9ece33e2d9e09b8523a2af76ffe6d3ee81bcd0f0766156",
-    "authoritySha256": "0b2364c8ff2358861326684c62ad8625be217f2cd1583f4314508006a276bde1"
+    "authoritySha256": "db69f2ca1f47155e3506d6d06739b4b06bef09570e1262d5165781190814f37e"
   },
   "expected": {
-    "payloadSha256": "a505ac2b15ce69d5fbdba1bbdbd5322e9c8169d0d974ed1df55eed54d5a0d574",
-    "sealedSha256": "0494d7f9b85b913287c93621b109a128cea2a31d3e60de7e40a9b7468f82691f",
-    "sealedBytes": 5456
+    "payloadSha256": "e6c62236b6bd050fe00608fe6901081e0ec22d56a2bfecd21f4cae11e873d531",
+    "sealedSha256": "47e63b88422241961f3d3b6a34620a3ccd6434ac8905541d6f9e78476db0991d",
+    "sealedBytes": 5830
   }
 }

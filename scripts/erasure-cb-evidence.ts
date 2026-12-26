@@ -118,6 +118,12 @@ export const railsFactSchema = z.object({
   erasureAt: z.iso.datetime().nullable(),
   userCreatedAt: z.iso.datetime().nullable(),
   lastSignInAt: z.iso.datetime().nullable(),
+  /** The older of the two sign-in times Rails keeps, null when it has only one. */
+  previousSignInAt: z.iso.datetime().nullable().optional(),
+  /** Whether both have the same IP address. The address itself never leaves Rails. */
+  sameSignInIp: z.boolean().optional(),
+  /** Lesson views, progress, tokens, grants and sessions since `lastDeletionCompletedAt`. */
+  activityAfterDeletion: z.number().int().nonnegative().optional(),
   subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
   customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),
   subscriptions: z.array(z.object({ createdAt: z.iso.datetime(), live: z.boolean() })),

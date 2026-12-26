@@ -104,18 +104,21 @@ There is **no clock** in this predicate: Rails `updated_at`, CB `updatedAt`, imp
 
 The existing sealed Rails v2 evidence adds per-HMAC binding facts: Rails id, login/contact source, scramble/names/contact flags and live-twin count, plus current single resolved Rails id and explicit unresolved-source flags. `preAxiomReadComplete` records successful completion of every read, not temporal/identity certainty; an actual read error emits no evidence. A separate Rails live-subscription count has no date requirement: nonzero holds as `paid`, missing/unreadable as `stripe_unknown`. Legacy temporal `coverage` stays unchanged. Missing billing dates cannot block this clockless route, and a fully read binding collision holds only that person; it does not become a partial-batch failure. The full nested recipient envelope must fit **150,000 bytes including its newline** before file or stdout emission; oversized evidence refuses, never truncates. The transport and inner authentication formats are unchanged. Older evidence has no binding facts and therefore cannot grant this new authority.
 
-Axiom and custody authority still take precedence and their contracts/producers are unchanged. Unresolved custody/Axiom conflict cannot reach the clockless fallback. The desk also conservatively holds unresolved upper-bound-only custody as `custody_unresolved_upper_bound`, counted separately from genuine `AUTHORITY_SOURCE_CONFLICT`. Neither is silently upgraded into authority. If the current known-time capture has missing/ambiguous binding it holds `binding_unclear`; disagreement with CB's binding holds `AUTHORITY_SOURCE_CONFLICT`. The historic authority wire contains no Rails user id: current resolved identity is checked, never fabricated as an event's historic identity. Original authority files and source records remain unchanged. Aggregate receipts count `authoritySources` and `holdReasons`, with no new ids or addresses in those aggregates. The reviewed delete count and receipt SHA still go to Switchboard before apply.
+Axiom and custody authority still take precedence and their contracts/producers are unchanged. Unresolved custody/Axiom conflict cannot reach the clockless fallback. The desk also conservatively holds unresolved upper-bound-only custody as `custody_unresolved_upper_bound`, counted separately from genuine `AUTHORITY_SOURCE_CONFLICT`. Neither is silently upgraded into authority. If the current known-time capture has missing/ambiguous binding it holds `binding_unclear`; disagreement with CB's binding holds `AUTHORITY_SOURCE_CONFLICT`. The authority file contains no Rails user id, only a keyed hash of the one the log names. A custody record has not even that: current resolved identity is checked, never fabricated as an event's historic identity. Original authority files and source records remain unchanged. Aggregate receipts count `authoritySources` and `holdReasons`, with no new ids or addresses in those aggregates. The reviewed delete count and receipt SHA still go to Switchboard before apply.
 
 ### A sign-in in Rails soon after the deletion
 
-Rails can note one more sign-in from the browser someone deleted their account in. It doesn't count as a return when all of this holds:
+Rails can note a sign-in or two from the browser someone deleted their account in. They don't count as a return when all of this holds:
 
-- The Rails account has its own scrambled address, `user_<own id>_<8 hex>@example.com`, its main contact has the same one, and no other contact has a real address. The Rails reader checks this when it takes the evidence, which an apply accepts for 15 minutes. It reports only yes or no, as `onlyOwnScrambledAddress`.
-- The sign-in was at most 24 hours after the **last** logged completion, `lastDeletionCompletedAt`. The erasure date is a start, so that everything after it counts as activity. Here the end counts, because an earlier run may not have finished.
+- No address leads to the account any more: the account and its contacts have only its own scrambled address (`onlyOwnScrambledAddress`).
+- Every sign-in was at most 24 hours after the **first** logged start, `firstDeletionStartedAt`.
+- The last logged completion, `lastDeletionCompletedAt`, was at most 24 hours after that start, too.
+- Rails keeps the latest sign-in and the one before it. If both are after the start, both have an IP address and it's the same one (`sameSignInIp`). The export says only yes or no, never the address.
+- The account did nothing in Rails after the last completion (`activityAfterDeletion` is 0). That counts lesson views and progress by `updated_at`, and access tokens, access grants and rows in `session_activations` by `created_at`. It counts from the completion because a client can still get a token while the deletion runs.
 
-A later sign-in is a return. So is anything else dated after the erasure, such as a session, progress, a purchase or a subscription. A custody receipt has no logged completion, so there every later sign-in is a return.
+A row in `session_activations` holds. No row proves nothing by itself, because Rails removes it when somebody signs out.
 
-The pass doesn't read Rails lesson views or access tokens. Whoever reviews the dry run has to count both in Rails for each person with a sign-in after the deletion. A lesson view after the deletion is a return. A token made in the same 24 hours belongs to the sign-in; a later one is a return.
+Anything else is a return: a later sign-in, or anything dated after the erasure, such as a session, progress, a purchase or a subscription. If one of these facts is missing, the person holds. If one of the reads fails, the export stops and writes nothing. A custody receipt has no logged start, so there every later sign-in is a return.
 
 ### A newer Rails account with the same address
 
@@ -123,19 +126,24 @@ Someone can delete their account and sign up again with the same address. The ad
 
 The deleted person can go only when:
 
-- the opt-outs name that one account, and it passes the four conditions above. The newer accounts are the only live logins on the address. The new site was never used at all. Rows outside our Rails import's own tables hold, too.
+- the log names this account with the address, or, if the log names no address, the opt-outs name only this account. It also passes the [four conditions of the desk policy](#pre-axiom-own-login-binding-authority-desk-policy), where the log can stand in for its own opt-out. The newer accounts are the only live logins on the address. The new site was never used at all. Rows outside our Rails import's own tables hold, too.
+- every row of the account on the new site has its own user id, and no other Rails account has the address.
 - every newer Rails account was created after the **first** logged start, `firstDeletionStartedAt`. One that is older, can't be dated or isn't named holds as `newer_account_unclear`. So does a deletion without a logged start.
 
 `updated_at`, `current_sign_in_at` and the opt-out's own date never stand in for the start of the deletion. Receipts count the newer accounts and never name them.
+
+**An older deleted account on the same address.** Rails makes no new opt-out when a hashed one for the address already exists. So the only opt-out can belong to an account that had the address before and was deleted, too. The log then says whose address it was, and the binding has the source `log`. The older account is left out only if it's scrambled under its own id and its opt-out is hashed. If it's live, gone or anything else, the person holds.
 
 ### Organizations from our Rails import
 
 The import made one organization for each Rails team account, with its marks on the organization and on every membership. Two kinds can be left:
 
 - **Alone:** the person is the only member, no grant on the organization is open, and no subscription, purchase, charge or customer is on it. The membership goes, and the organization keeps its row with its name and `fields` cleared.
-- **Someone else's:** the person is in it but doesn't own it, holds no open seat, and invited none of the others. Only their membership and their own rows go. The organization and everyone else stay as they are.
+- **Someone else's:** the person is in it but doesn't own it, holds no open seat, and invited none of the others. Their role has to be `member` or `user`, `hasAccountOwnerRole` exactly `false`, and there is no row for them in `OrganizationMembershipRole`. Only their membership and their own rows go. The organization and everyone else stay as they are.
 
-An owner with other people in the organization holds as `NON_PERSONAL_ORGANIZATION`. So does any organization or membership without the import's marks. If someone joins while the pass runs, the person is held and nothing changes.
+An open seat is a grant on the person's membership, whoever it names.
+
+An owner with other people in the organization holds as `NON_PERSONAL_ORGANIZATION`. So does any organization or membership without the import's marks. If the last check before the commit sees that someone joined, the person is held and nothing changes.
 
 ## Read pipeline and scale
 
@@ -341,9 +349,9 @@ Axiom-only authority remains **version 2**, byte-for-byte unchanged. Mixed Axiom
 
 - The root contains `version`, `approval`, `receipt` and `records`.
 - Authority and external receipt files use one exact canonical wire form: UTF-8 without a BOM; recursively ascending ASCII object keys; preserved array order; two-space JSON indentation; a colon followed by one space; commas followed by a newline between entries; no trailing commas; empty arrays/objects as `[]`/`{}`; and exactly one trailing LF. Non-empty containers put each entry on its own indented line. Strings use standard JSON escaping; all strings in the validated authority schema are ASCII. Node and Ruby must produce identical bytes. Node sealing, Ruby bootstrap/direct export and the receipt requery reader compare the original file bytes to this serialization after parsing/validation. Duplicate members, reordered keys, extra whitespace and alternate spellings refuse rather than being silently normalized. Generators write this form directly. Regenerate old noncanonical v2 files; do not hand-edit custody bytes. The separate compact fixed-order query-descriptor hash format is unchanged. Legacy v1 authority retains its explicit refusal code before canonical checking.
-- Every record contains HMAC, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. Completion must follow the start and precede the query end. `firstStartedAt` and `lastCompletedAt` cover everything logged for that account: its first start and its last completion. They go into the Rails evidence as `firstDeletionStartedAt` and `lastDeletionCompletedAt`.
+- Every record contains HMAC, `account`, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. `account` is a keyed hash of the Rails id that the log names with the address. Completion must follow the start and precede the query end. `firstStartedAt` and `lastCompletedAt` cover everything logged for that account: its first start and its last completion. They go into the Rails evidence as `firstDeletionStartedAt` and `lastDeletionCompletedAt`.
 - `withoutAddress` lists finished deletions that name no address, and `heldByAddress` the candidate addresses that the log names without one clear date. Both are described below.
-- The embedded completion receipt is version 2 with policy `completed-deletion-start-v4`. A file with an older policy refuses: collect it again. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
+- The embedded completion receipt is version 2 with policy `completed-deletion-start-v5`. A file with an older policy refuses: collect it again. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
 - The Node task sealer, Ruby bootstrap before boot, and direct Ruby exporter validate this contract and its query/candidate bindings. A real v1 start-only file refuses with `AUTHORITY_V1_START_ONLY_REFUSED`; regenerate it through the collector. Adding a label or a completion-looking field to old bytes is not an upgrade.
 
 There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-2 authority bytes with the embedded completion receipt.
