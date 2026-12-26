@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SignupSessionReader } from "../signup/native-signup-intent-store";
 const io = vi.hoisted(() => ({
   create: vi.fn(),
@@ -8,6 +8,7 @@ const io = vi.hoisted(() => ({
   services: vi.fn((): object | null => null),
   sweep: vi.fn(),
   release: vi.fn<(database: unknown, now: Date, stripe: SignupSessionReader) => Promise<object>>(),
+  count: vi.fn<(database: unknown, now: Date) => Promise<{ guest: number; signedIn: number }>>(),
 }));
 vi.mock("./client", () => ({ inngest: { createFunction: io.create } }));
 vi.mock("../subscriptions/database", () => ({
@@ -24,6 +25,7 @@ vi.mock("../signup/native-signup-intent-store", async (original) => ({
   ...(await original<object>()),
   sweepNativeSignupIntents: io.sweep,
   releaseExpiredSignupSessions: io.release,
+  countStuckTeamCreates: io.count,
 }));
 import { signupGuestCustomerMetadata } from "@egghead/core/membership-offer";
 import {
@@ -32,7 +34,9 @@ import {
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
   runSignupSessionRelease,
+  runStuckTeamCreateCount,
   runtimeSessionReader,
+  STUCK_TEAM_CREATE_ALERT,
 } from "./native-signup-retention";
 import { FixedMessageError } from "../subscriptions/alerts";
 
@@ -347,6 +351,7 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   io.services.mockReturnValue(stripeServices);
   io.sweep.mockResolvedValueOnce(sweepResult(true));
   io.release.mockResolvedValueOnce(quiet);
+  io.count.mockResolvedValueOnce({ guest: 0, signedIn: 0 });
   const steps: string[] = [];
   const step = {
     run: async (name: string, work: () => Promise<unknown>) => {
@@ -357,8 +362,14 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   await expect(handler({ step })).resolves.toEqual({
     swept: { kind: "swept", ...sweepResult(true) },
     released: { kind: "released", ...quiet },
+    stuck: { kind: "counted", guest: 0, signedIn: 0 },
   });
-  expect(steps).toEqual(["sweep-native-signup-intents", "release-expired-signup-sessions"]);
+  expect(steps).toEqual([
+    "sweep-native-signup-intents",
+    "release-expired-signup-sessions",
+    "count-stuck-team-creates",
+  ]);
+  expect(io.count).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
   expect(io.release).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date), {
     status: expect.any(Function),
     find: expect.any(Function),
@@ -410,4 +421,60 @@ it("logs fixed messages on retries exhausted while stripping plain Error text", 
     ],
   ]);
   expect(JSON.stringify(log.mock.calls)).not.toContain("owner@example.invalid");
+});
+
+const intentTable = async () => true;
+describe("stuck team creates", () => {
+  it("counts on the writer at the run's time and stays quiet at zero", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const count = vi.fn(async () => ({ guest: 0, signedIn: 0 }));
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => true,
+        ready: intentTable,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "counted", guest: 0, signedIn: 0 });
+    expect(count).toHaveBeenCalledExactlyOnceWith("writer", NOW);
+    expect(log).not.toHaveBeenCalled();
+  });
+  it.each([[{ guest: 2, signedIn: 0 }], [{ guest: 0, signedIn: 1 }], [{ guest: 3, signedIn: 4 }]])(
+    "alerts with counts only when any are stuck: %o",
+    async (counts) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      await expect(
+        runStuckTeamCreateCount({
+          writesAllowed: () => true,
+          ready: intentTable,
+          count: async () => counts,
+          now: () => NOW,
+        }),
+      ).resolves.toEqual({ kind: "counted", ...counts });
+      expect(log.mock.calls).toEqual([
+        [`[egghead-subscriptions] alert=${STUCK_TEAM_CREATE_ALERT} ${JSON.stringify(counts)}`],
+      ]);
+      expect(STUCK_TEAM_CREATE_ALERT).toBe("native-signup.team-create.stuck");
+    },
+  );
+  it("reads nothing without the writer or the intent table", async () => {
+    const count = vi.fn(async () => ({ guest: 1, signedIn: 1 }));
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => false,
+        ready: intentTable,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "skipped", reason: "writes-blocked" });
+    await expect(
+      runStuckTeamCreateCount({
+        writesAllowed: () => true,
+        ready: async () => false,
+        count,
+        now: () => NOW,
+      }),
+    ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
+    expect(count).not.toHaveBeenCalled();
+  });
 });
