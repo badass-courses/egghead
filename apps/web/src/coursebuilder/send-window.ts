@@ -1,15 +1,16 @@
-import { createHmac } from "node:crypto";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
-import { requireAuthSecret } from "./auth-secret";
+import { sendWindowIdentifier, type SendWindowPurpose } from "../signup/native-signup-identifiers";
 
 /** One email per address and purpose in this window. */
 export const SEND_WINDOW_MS = 5 * 60 * 1000;
 const SEND_TOKEN = "sent";
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
-/** The marker couldn't be saved. Value-free: never carries the driver's cause. */
+/** The marker may not have been saved: a lost reply can hide one that was.
+ * Value-free: never carries the driver's cause. */
 export class SendWindowError extends Error {
   constructor() {
     super("Send window: store failed");
@@ -30,28 +31,29 @@ const markRows = z.array(
  * A per-address limit for one kind of mail. Login-only has no per-address
  * bucket (only the global admission slots, queue and response floor), so a
  * repeated request could otherwise mail one inbox without limit. A marker row
- * in the token table, keyed by an HMAC of the address under the auth secret
- * (no address or reversible hash), holds the window. Returns false when a
- * live marker exists or a concurrent request took it first, and throws when the
- * marker can't be saved, because nothing was sent. Uses only the reviewed token
- * statements.
+ * in the token table, under the address's suppression HMAC (no address or
+ * reversible hash), holds the window. The erasure pass finds it by the same HMAC.
+ * Returns false when a live marker exists or a concurrent request took it first,
+ * and throws when the save fails, so nothing is sent. The marker may be there
+ * anyway, and the next request then waits out the window. Uses only the
+ * reviewed token statements.
  *
  * Renewal is atomic per address: an expired marker is removed only by a
  * delete conditioned on `expires <= now`, so a concurrent request can never
  * delete the fresh marker another request just wrote, and the (identifier,
  * token) key lets exactly one insert win. An address's expired marker is
- * cleared on its next request; markers name no address, and the erasure pass
- * can delete `<purpose>:` rows by recomputing this HMAC.
+ * cleared on its next request, or when the person is erased.
  */
 export async function reserveSend(
   client: Pick<AuthSqlPool, "execute">,
-  purpose: "team-invite-send" | "signup-held-send",
+  purpose: SendWindowPurpose,
   email: string,
   now: Date,
 ): Promise<boolean> {
-  const identifier = `${purpose}:${createHmac("sha256", requireAuthSecret())
-    .update(`${purpose}\0${email}`)
-    .digest("hex")}`;
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  // Delivery refuses without the key too, so nothing could be sent.
+  if (!key) throw new SendWindowError();
+  const identifier = sendWindowIdentifier(purpose, await suppressionHmac(email, key));
   const [rows] = await client.execute(
     { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
     [identifier],
