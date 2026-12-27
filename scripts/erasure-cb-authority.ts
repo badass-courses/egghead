@@ -202,6 +202,7 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     deletionHistory(startsByUser.get(userId) ?? [], [...(completions.get(userId) ?? [])]);
   const records: {
     hmac: string;
+    account: string;
     erasedAt: string;
     completedAt: string;
     firstStartedAt: string;
@@ -212,9 +213,10 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
   const recordFor = (hmac: string, events: { userId: string | null }[]) => {
     const [first] = events;
     if (!first) return "noCompletedDeletion";
-    if (events.some((event) => event.userId === null)) return "missingUserId";
-    if (events.some((event) => event.userId !== first.userId)) return "conflictingUserIds";
-    const history = historyOf(first.userId ?? "");
+    const { userId } = first;
+    if (userId === null || events.some((event) => event.userId === null)) return "missingUserId";
+    if (events.some((event) => event.userId !== userId)) return "conflictingUserIds";
+    const history = historyOf(userId);
     // No CB activity is supplied here. CB grouping separately checks all activity
     // after the chosen *start*, not the completion.
     if (history.held !== null) return history.held;
@@ -222,6 +224,7 @@ async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: 
     if (!erased) return "ambiguousStarts";
     records.push({
       hmac,
+      account: railsAccountHmac(userId, input.key),
       erasedAt: erased.startedAt,
       completedAt: erased.completedAt,
       firstStartedAt: history.firstStartedAt,

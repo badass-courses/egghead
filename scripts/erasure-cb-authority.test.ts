@@ -244,7 +244,8 @@ void test("deleting the scrambled account again doesn't take the first date away
     completed(day("22:56:02.608")),
   ]);
   assert.ok(record);
-  const { hmac: _hmac, ...times } = record;
+  const { hmac: _hmac, account, ...times } = record;
+  assert.equal(account, railsAccountHmac("42", key));
   assert.deepEqual(times, {
     erasedAt: day("22:54:48.121"),
     completedAt: day("22:54:48.483"),
@@ -319,6 +320,17 @@ void test("a new deletion that starts before both workers of the last one are do
   ]);
   assert.equal(hidden.record, undefined);
   assert.equal(hidden.held.ambiguousStarts, 1);
+  // Nor does the end of a deletion that started before the log begins.
+  const older = await dated([
+    completed(day("09:00:00.000")),
+    ...first,
+    started(day("10:00:03.000"), scrambled),
+    completed(day("10:00:04.000")),
+    started(day("10:05:00.000"), own),
+    completed(day("10:05:01.000")),
+  ]);
+  assert.equal(older.record, undefined);
+  assert.equal(older.held.ambiguousStarts, 1);
 });
 void test("an account deleted twice without an address says when the first one ended", async () => {
   const { authority } = await dated([
@@ -415,6 +427,7 @@ void test("one completed episode uses its start, not the later completion", asyn
   assert.deepEqual(JSON.parse(result.authorityBytes).records, [
     {
       hmac: await suppressionHmac("erase@example.invalid", key),
+      account: railsAccountHmac("42", key),
       erasedAt: "2026-02-06T00:00:00.000Z",
       completedAt: "2026-02-06T01:00:00.000Z",
       firstStartedAt: "2026-02-06T00:00:00.000Z",

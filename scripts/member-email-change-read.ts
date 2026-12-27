@@ -304,7 +304,7 @@ export async function isMembersCustomer(db: Connection, id: string, move: Move) 
 type Judged = { readonly fact: CustomerFact } | { readonly refusal: RefusalCode } | null;
 
 /** Egghead subscriptions that can still bill or grant, or null if unreadable. */
-async function liveBilling(stripe: StripeClient, customer: string) {
+export async function liveBilling(stripe: StripeClient, customer: string) {
   const page = await stripe.subscriptions.list({ customer, status: "all", limit: 100 });
   if (page.has_more || page.data.some((sub) => sub.items.has_more)) return null;
   return page.data.filter(

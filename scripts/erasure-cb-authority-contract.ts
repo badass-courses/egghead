@@ -3,7 +3,7 @@ import { z } from "zod";
 import { refuse } from "./erasure-cb-evidence";
 
 export const AUTHORITY_START = "2026-02-04T00:00:00.000Z";
-export const AUTHORITY_POLICY = "completed-deletion-start-v4";
+export const AUTHORITY_POLICY = "completed-deletion-start-v5";
 /** Queries run on the address of the organization's own region. */
 export const AUTHORITY_API_HOST = "us-east-1.aws.edge.axiom.co";
 /** Axiom's own maximum, and far more than there are. An answer this long may be cut off. */
@@ -68,11 +68,12 @@ export const completedDeletionReceiptSchema = z
 /**
  * `erasedAt` and `completedAt` are the deletion that erased the address. The other
  * two cover everything logged for the account: when its first deletion started,
- * and when its last one finished.
+ * and when its last one finished. `account` is the keyed hash of its Rails id.
  */
 const axiomRecordSchema = z
   .object({
     hmac: digest,
+    account: digest,
     erasedAt: iso,
     completedAt: iso,
     firstStartedAt: iso,

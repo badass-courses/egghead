@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
 import { paysOnOldSite } from "../../src/subscriptions/imported-billing";
 import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
+import { pastDueNotice } from "../../src/subscriptions/past-due-notice";
 
 // Billing for a plan bought on the old site: which plan the profile shows, and
 // what the buttons ask builder for. Who owns the plan is proven on real MySQL
@@ -15,6 +16,7 @@ const api = vi.hoisted(() => ({
   regular: vi.fn(),
   lookup: vi.fn(),
   pays: vi.fn(),
+  others: vi.fn(),
   pool: { execute: vi.fn() },
 }));
 vi.mock("../../src/subscriptions/status", () => ({ getBillingSubscriptionForUser: api.native }));
@@ -38,6 +40,7 @@ vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: api.
 vi.mock("../../src/subscriptions/imported-portal", () => ({
   importedPortal: api.lookup,
   paysForImportedPlan: api.pays,
+  othersOnAccount: api.others,
 }));
 
 const RENEWS = 1_900_000_000;
@@ -52,6 +55,7 @@ type Plan = {
   /** What our own row says about a plan from here. */
   stored?: { status?: string; fields?: object };
 };
+type ListedPlan = { id: string; metadata: { userId?: string } };
 function stripePlan(id: string, change: Plan = {}) {
   return {
     id,
@@ -103,7 +107,7 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   Object.assign(payments.stripe.customers, { retrieve: customers });
   Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
   const listed = vi.fn((_: { customer: string; status: string; limit: number }) => ({
-    autoPagingToArray: async () => [
+    autoPagingToArray: async (_most: { limit: number }): Promise<ListedPlan[]> => [
       { id: "sub_old", metadata: {} },
       { id: "sub_ended", metadata: { userId: "someone" } },
     ],
@@ -132,6 +136,12 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   return { customers, upcoming, listed };
 }
 
+async function requiredBilling() {
+  const billing = await getMemberBilling("buyer");
+  if (!billing || billing === "unavailable") throw new Error("no billing");
+  return billing;
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.unstubAllEnvs();
@@ -139,6 +149,7 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "1");
   api.builder.mockResolvedValue("https://billing.stripe.com/p/session/old");
   api.regular.mockResolvedValue("https://billing.stripe.com/p/session/new");
+  api.others.mockResolvedValue(false);
 });
 
 describe("what the profile shows", () => {
@@ -233,15 +244,39 @@ describe("what the profile shows", () => {
   });
 
   it("puts a running old-site plan before one that ended here", async () => {
-    member({ new: { status: "canceled" }, old: { sub_old: { status: "past_due", quantity: 5 } } });
+    member({ new: { status: "canceled" }, old: { sub_old: { status: "past_due" } } });
     expect(await getMemberBilling("buyer")).toMatchObject({
       cost: "$150.00",
       running: true,
       pastDue: true,
-      team: true,
     });
     member({ new: { status: "canceled" } });
     expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", running: false });
+  });
+
+  it("says who loses access by the people on the account, not by the seats paid for", async () => {
+    const everyone = "Canceling ends the team membership right away, for everyone on it.";
+    const onlyThem = "Canceling ends this membership right away.";
+    const notice = async (quantity: number) => {
+      member({ old: { sub_old: { status: "past_due", quantity } } });
+      return pastDueNotice(await requiredBilling());
+    };
+    api.others.mockResolvedValue(true);
+    expect(await notice(0)).toContain(everyone);
+    expect(await notice(1)).toContain(everyone);
+    expect(api.others).toHaveBeenLastCalledWith(api.pool, "buyer", ["sub_old"]);
+    api.others.mockResolvedValue(false);
+    expect(await notice(1)).toContain(onlyThem);
+    expect(await notice(5)).toContain(onlyThem);
+  });
+
+  it("warns for everyone when the people on the account can't be read", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    member({ old: { sub_old: { status: "past_due" } } });
+    api.others.mockRejectedValue(new Error("lost: buyer@example.invalid"));
+    expect(await getMemberBilling("buyer")).toMatchObject({ running: true, team: true });
+    expect(inspect(logged.mock.calls)).toContain("People on an old-site plan were not read");
+    expect(inspect(logged.mock.calls)).not.toContain("example.invalid");
   });
 
   it("shows no single price or date for several plans on one customer", async () => {
@@ -438,6 +473,27 @@ describe("what the buttons ask for", () => {
       { id: "sub_ended", userId: "someone" },
     ]);
     expect(listed).toHaveBeenCalledWith({ customer: "cus_old", status: "all", limit: 100 });
+  });
+
+  it("fails the read of a customer whose plans don't all fit, and reads one whose do", async () => {
+    const { listed } = member({ old: { sub_old: {} } });
+    const has = (count: number) =>
+      listed.mockReturnValue({
+        // Stripe's helper stops at the limit without saying that there is more.
+        autoPagingToArray: async ({ limit }) =>
+          Array.from({ length: Math.min(count, limit) }, (_, at) => ({
+            id: `sub_${at}`,
+            metadata: {},
+          })),
+      });
+    await getMembershipBillingPortalUrl("buyer");
+    const stripe: ReadStripe | undefined = api.lookup.mock.calls[0]?.[1];
+    has(1200);
+    await expect(stripe?.customerPlans("cus_old")).rejects.toThrow(
+      "Stripe customer has too many plans to read",
+    );
+    has(999);
+    expect(await stripe?.customerPlans("cus_old")).toHaveLength(999);
   });
 
   it("sends a running new-site plan down its own path", async () => {

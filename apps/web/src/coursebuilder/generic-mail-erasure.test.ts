@@ -159,7 +159,9 @@ it("Customer.io refuses missing keys and permits an ordinary identity only after
     status: "erased",
   });
   expect(identify).toHaveBeenCalledTimes(1);
-  expect(warning.mock.calls).toEqual([["erasure_suppression_key_missing: send_refused count=1"]]);
+  expect(warning.mock.calls).toEqual([
+    ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
+  ]);
 });
 
 it("disabled previews never log recipient, subject, body or bearer link", () => {
@@ -283,7 +285,9 @@ it("a missing key refuses generic mail with one counted, PII-free warning", asyn
   expect(result).toEqual({ status: "erased" });
   expect(fetchEmail).not.toHaveBeenCalled();
   expect(ledger.reads).toBe(0);
-  expect(warning.mock.calls).toEqual([["erasure_suppression_key_missing: send_refused count=1"]]);
+  expect(warning.mock.calls).toEqual([
+    ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
+  ]);
 });
 
 it("a false caller callback cannot permit generic mail to a lifted tombstone", async () => {

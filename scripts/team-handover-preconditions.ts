@@ -142,6 +142,7 @@ export const EMPTY_SNAPSHOT: CbSnapshot = {
   memberships: [],
   organizationIds: [],
   handedOver: [],
+  mappedSourceIds: [],
   movedOffExportEmail: [],
 };
 

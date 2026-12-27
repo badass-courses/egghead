@@ -44,7 +44,9 @@ One exception, only for a lift from a sign-in: a deletion that finished before `
 
 **A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
 
-Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`. Don't look for new opt-outs either: the earlier one is still active, so Rails doesn't write another.
+Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`.
+
+A new opt-out alone isn't a match: an ordinary unsubscribe writes one too. A deletion may not write one at all, because the earlier one is still active. The comparison can list a new one for somebody to look at. Leave out only the one the deleted account itself wrote (`user_type = 'User'` and its own id).
 
 Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
 
@@ -105,7 +107,7 @@ Deploy the schema before enabling code that reads the new columns. A missing col
 
 ## Reader snapshot, proof and frozen lift plan
 
-The operator configures separate reader/writer username pins and an approved `RETURNED_LIFT_DATABASE_URL`. Read commands must use the reader identity; apply must use the writer identity. The target fingerprint binds host, database and both username pins. Keep values in approved credential injection, not shell history. The existing erasure HMAC key must retain its original bytes.
+The operator configures separate reader/writer username pins and an approved `RETURNED_LIFT_DATABASE_URL`. Read commands must use the reader identity; apply must use the writer identity. The target fingerprint binds host, database and both username pins. So the writer login has to exist before the plan is made; its password isn't used before the approval. Keep values in approved credential injection, not shell history. The existing erasure HMAC key must retain its original bytes.
 
 1. With a reader lease, export the listed scope:
 
