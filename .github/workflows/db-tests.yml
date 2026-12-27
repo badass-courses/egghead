@@ -289,6 +289,13 @@ jobs:
         run: |
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE lesson_access_test'); await c.end(); })"
           pnpm --filter @egghead/web exec vitest run test/content/lesson-access.test.ts
+      - name: Lesson import and player access (MySQL, live schema)
+        env:
+          LESSONS_IMPORT_MYSQL_URL: mysql://root:root@127.0.0.1:3306/rails_lessons_test
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE rails_lessons_test'); await c.end(); })"
+          pnpm lessons:import:test
+          pnpm lessons:import:mysql-test
       - name: Login canary fixtures (MySQL, live schema)
         env:
           CANARY_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/canary_fixtures_test
