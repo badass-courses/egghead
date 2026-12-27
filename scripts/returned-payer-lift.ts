@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { z } from "zod";
 import { connectBridge } from "../apps/web/src/access/access-bridge-mysql";
 import {
+  bridgeHash,
   canonicalBridge,
   openSchema,
   pendingSchema,
@@ -21,6 +22,7 @@ import {
   planReturnedLifts,
   applyReturnedLifts,
 } from "../apps/web/src/access/returned-payer-lift";
+import { findLiftMembers } from "../apps/web/src/access/returned-payer-members";
 import {
   readLiftSnapshot,
   readLiftRows,
@@ -90,6 +92,9 @@ export async function custodyReader(
     throw new Error(`Returned ${source} reader emitted unexpected diagnostics`);
   return captured.stdout;
 }
+function proofMaxAgeMs(seconds: string) {
+  return z.coerce.number().int().positive().max(7200).parse(seconds) * 1000;
+}
 export async function runReturnedPayerLift(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
@@ -100,6 +105,7 @@ export async function runReturnedPayerLift(argv: string[]) {
       proof: { type: "string" },
       plan: { type: "string" },
       held: { type: "string" },
+      members: { type: "string" },
       hash: { type: "string" },
       receipt: { type: "string" },
       "proof-reader": { type: "string" },
@@ -120,14 +126,18 @@ export async function runReturnedPayerLift(argv: string[]) {
   for (const [name, value] of Object.entries(values))
     if (value === "") throw new LiftInputError(`--${name} is empty. Is its variable set?`);
   const command = z
-    .enum(["candidates", "plan", "apply", "lift-check", "rearm"])
+    .enum(["candidates", "plan", "apply", "lift-check", "rearm", "members"])
     .parse(values.command);
   if (values.apply && command !== "apply" && command !== "rearm")
     throw new Error("Apply flag requires a write command");
   const key =
-    command === "plan" || command === "apply"
+    command === "plan" || command === "apply" || command === "members"
       ? required(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
       : "";
+  if (command === "members") {
+    required(values.proof);
+    required(values.members);
+  }
   // Validate the complete plan output contract before creating any custody artifact.
   if (command === "plan") {
     required(values.proof);
@@ -286,6 +296,40 @@ export async function runReturnedPayerLift(argv: string[]) {
         await receiptFile.close();
       }
     }
+    if (command === "members") {
+      const proofText = await custodyFile(required(values.proof));
+      const proof = parseReturnedProof(proofText);
+      const maxAgeMs = proofMaxAgeMs(values["max-age-seconds"]);
+      // The transaction covers the read alone, not the hashing of every address.
+      await db.beginTransaction();
+      let snapshot: Awaited<ReturnType<typeof readLiftSnapshot>>;
+      try {
+        snapshot = await readLiftSnapshot(db);
+        await db.commit();
+      } catch (error) {
+        await db.rollback();
+        throw error;
+      }
+      const rows = await findLiftMembers({ proof, snapshot, key, now: Date.now(), maxAgeMs });
+      await writeBridgePrivate(
+        required(values.members),
+        `${canonicalBridge({
+          format: "egghead-lift-members/v1",
+          proofSha256: bridgeHash(proofText),
+          capturedAt: proof.capturedAt,
+          rows,
+        })}\n`,
+      );
+      return {
+        command,
+        dryRun: true,
+        membersRead: snapshot.users.length,
+        lifted: rows.length,
+        withoutMemberAtAddress: rows.filter((row) => row.members.length === 0).length,
+        withoutRailsAccount: rows.filter((row) => row.railsUserIds.length === 0).length,
+        withSeveralRailsAccounts: rows.filter((row) => row.railsUserIds.length > 1).length,
+      };
+    }
     await db.beginTransaction();
     try {
       if (command === "candidates") {
@@ -302,8 +346,7 @@ export async function runReturnedPayerLift(argv: string[]) {
       }
       const snapshot = await readLiftSnapshot(db);
       const proof = parseReturnedProof(await custodyFile(required(values.proof)));
-      const maxAgeMs =
-        z.coerce.number().int().positive().max(7200).parse(values["max-age-seconds"]) * 1000;
+      const maxAgeMs = proofMaxAgeMs(values["max-age-seconds"]);
       const draft = await planReturnedLifts({
         proof,
         snapshot,

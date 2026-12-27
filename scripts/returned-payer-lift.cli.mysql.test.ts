@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, readFile, writeFile, readdir, mkdir, unlink } from "node:fs/promises";
+import { chmod, readFile, writeFile, readdir, mkdir, stat, unlink } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -447,6 +447,21 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             match: /required input/,
           },
           {
+            label: "missing-members-proof",
+            argv: ["--command", "members", "--members", join(inputDir, "refused-members.json")],
+            match: /required input/,
+          },
+          {
+            label: "missing-members-output",
+            argv: ["--command", "members", "--proof", proofPath],
+            match: /required input/,
+          },
+          {
+            label: "members-is-read-only",
+            argv: ["--command", "members", "--apply"],
+            match: /write command/,
+          },
+          {
             label: "empty-lift-check",
             argv: ["--command", "lift-check", "--hashes", empty],
             match: /Empty lift check/,
@@ -629,6 +644,164 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         assert.equal((await bridgeRows(db, "SELECT id FROM egghead_User")).length, 1);
         assert.equal(JSON.stringify(first).includes(f.hash), false);
         assert.equal(JSON.stringify(first).includes("payer@example.invalid"), false);
+      },
+    );
+    await t.test(
+      "members: a SELECT-only login writes a private list of ids and shows only counts",
+      async () => {
+        const state = () =>
+          Promise.all([
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ]).then(canonicalBridge);
+        const before = await state();
+        const membersPath = join(inputDir, "lift-members.json");
+        const run = (
+          path: string,
+          override: Record<string, string> = {},
+          proof = proofPath,
+          age = ["--max-age-seconds", "7200"],
+        ) =>
+          promisify(execFile)(
+            "pnpm",
+            [
+              "--silent",
+              "returned:lift",
+              "--command",
+              "members",
+              "--proof",
+              proof,
+              "--members",
+              path,
+              ...age,
+            ],
+            { env: { ...process.env, ...readEnv, ...override } },
+          );
+        const { stdout, stderr } = await run(membersPath);
+        streamInventory.push("members:stdout", "members:stderr");
+        errorStreams.push(stdout, stderr);
+        assert.deepEqual(JSON.parse(stdout), {
+          command: "members",
+          dryRun: true,
+          membersRead: 1,
+          lifted: 1,
+          withoutMemberAtAddress: 0,
+          withoutRailsAccount: 0,
+          withSeveralRailsAccounts: 0,
+        });
+        const text = await readFile(membersPath, "utf8");
+        const returned = String(sourceCanaries.returnedId);
+        const proofSha256 = bridgeHash(await readFile(proofPath, "utf8"));
+        assert.deepEqual(JSON.parse(text), {
+          format: "egghead-lift-members/v1",
+          proofSha256,
+          capturedAt: parseReturnedProof(captured.stdout).capturedAt,
+          rows: [
+            {
+              row: 1,
+              liftRailsUserId: returned,
+              members: [{ id: sourceCanaries.cbAccount, railsUserId: returned }],
+              railsUserIds: [returned],
+            },
+          ],
+        });
+        // The proof file's own fingerprint is the only hash in it.
+        assert.doesNotMatch(text.replace(proofSha256, ""), /@|[0-9a-f]{64}/);
+        assert.equal((await stat(membersPath)).mode & 0o777, 0o600);
+        const refusedPath = join(inputDir, "wrong-key-members.json");
+        await rejectExpected(
+          "members-wrong-key",
+          run(refusedPath, { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" }),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.equal(Reflect.get(error, "code"), 1);
+            const refused = String(Reflect.get(error, "stderr"));
+            streamInventory.push("members-wrong-key:stdout", "members-wrong-key:stderr");
+            errorStreams.push(String(Reflect.get(error, "stdout")), refused);
+            assert.match(refused, /^RETURNED_LIFT_REFUSED: The key check failed/);
+            return true;
+          },
+        );
+        const captureProof = parseReturnedProof(captured.stdout);
+        const oldPath = join(inputDir, "old-members-proof.json");
+        const old = new Date(Date.now() - 301_000).toISOString();
+        await writeFile(oldPath, `${canonicalBridge({ ...captureProof, capturedAt: old })}\n`, {
+          mode: 0o600,
+        });
+        await rejectExpected(
+          "members-old-proof",
+          // Without the flag, five minutes is the limit.
+          run(refusedPath, {}, oldPath, []),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            const refused = String(Reflect.get(error, "stderr"));
+            streamInventory.push("members-old-proof:stdout", "members-old-proof:stderr");
+            errorStreams.push(String(Reflect.get(error, "stdout")), refused);
+            assert.match(refused, /^RETURNED_LIFT_REFUSED: The Rails proof is too old/);
+            return true;
+          },
+        );
+        await assert.rejects(stat(refusedPath), { code: "ENOENT" });
+        assert.equal(await state(), before);
+        // Three more lifted rows without a member. Two have no Rails account and one has
+        // two, so every count is a different number.
+        const template = captureProof.subjects[0];
+        const live = template?.liveUsers[0];
+        assert.ok(template && live);
+        const nobody = [
+          { hmac: "c".repeat(64), ids: [] },
+          { hmac: "d".repeat(64), ids: ["9100001", "9100002"] },
+          { hmac: "e".repeat(64), ids: [] },
+        ];
+        const extraUsers = ["cb-extra-1", "cb-extra-2", "cb-extra-3", "cb-extra-4"];
+        await sequenceBridge(nobody, ({ hmac }) =>
+          db.execute(
+            "INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt) VALUES (?,'synthetic',NOW(3))",
+            [hmac],
+          ),
+        );
+        await sequenceBridge(extraUsers, (id) =>
+          db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,'{}')", [
+            id,
+            `${id}@example.invalid`,
+          ]),
+        );
+        const countsProof = join(inputDir, "counts-members-proof.json");
+        await writeFile(
+          countsProof,
+          `${canonicalBridge({
+            ...captureProof,
+            subjects: [
+              ...captureProof.subjects,
+              ...nobody.map(({ hmac, ids }) => ({
+                ...template,
+                hmac,
+                bindings: [],
+                liveUsers: ids.map((railsUserId) => ({ ...live, railsUserId, identityHmac: hmac })),
+              })),
+            ],
+          })}\n`,
+          { mode: 0o600 },
+        );
+        const counted = await run(join(inputDir, "counts-members.json"), {}, countsProof);
+        streamInventory.push("members-counts:stdout", "members-counts:stderr");
+        errorStreams.push(counted.stdout, counted.stderr);
+        assert.deepEqual(JSON.parse(counted.stdout), {
+          command: "members",
+          dryRun: true,
+          membersRead: 5,
+          lifted: 4,
+          withoutMemberAtAddress: 3,
+          withoutRailsAccount: 2,
+          withSeveralRailsAccounts: 1,
+        });
+        await sequenceBridge(nobody, ({ hmac }) =>
+          db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac=?", [hmac]),
+        );
+        await sequenceBridge(extraUsers, (id) =>
+          db.execute("DELETE FROM egghead_User WHERE id=?", [id]),
+        );
+        assert.equal(await state(), before);
       },
     );
     await t.test(
@@ -888,6 +1061,11 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "missing-plan-output",
           "missing-held-output",
           "missing-candidates-output",
+          "missing-members-proof",
+          "missing-members-output",
+          "members-is-read-only",
+          "members-wrong-key",
+          "members-old-proof",
           "empty-flag",
           "empty-lift-check",
           "target-drift",
