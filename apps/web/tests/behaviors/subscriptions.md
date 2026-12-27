@@ -69,6 +69,8 @@ changes ownership at checkout.
   asked for it, so it can't hide a plan they do pay for. Any other plan Stripe doesn't know is a
   failed read, never "no plan".
 - An old team that gave up all its seats still renews, for nothing: the profile shows its date.
+- The text about canceling an old plan goes by the people on the account, not by the seats paid
+  for. If they can't be read, it says that canceling ends the plan for everyone on it.
 - A running plan on each site: the new-site plan keeps its buttons, and the profile says they also
   pay for an older egghead plan, and to email Support about it. If that read failed, it says there
   may be one.

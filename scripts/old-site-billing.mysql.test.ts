@@ -11,6 +11,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
   importedPortal,
+  othersOnAccount,
   isGiftPlan,
   isStandInPlan,
   type CustomerPlan,
@@ -276,6 +277,43 @@ void test("a team's owner gets the button with or without a seat; a teammate nev
   const counted = await count(plans);
   assert.equal(counted.outcomes[first.plan], "button_team_with_seat");
   assert.equal(counted.outcomes[second.plan], "button_team_without_seat");
+});
+
+void test("others on the account count, with an open seat, a closed one or none", async () => {
+  const [alone, open, closed, none, moved] = await mapInOrder([1, 2, 3, 4, 5], () => person());
+  assert.ok(alone && open && closed && none && moved);
+  const made = await mapInOrder([alone, open, closed, none], (owner) => account([owner]));
+  const [first, second, third, fourth] = made;
+  assert.ok(first && second && third && fourth);
+  await mapInOrder([second, third, fourth], async ({ sourceId, organizationId }) => {
+    const teammate = await person();
+    const membershipId = await member(organizationId, teammate, false);
+    if (organizationId !== fourth.organizationId)
+      await grant({
+        sourceId,
+        organizationId,
+        userId: teammate.id,
+        membershipId,
+        deleted: organizationId === third.organizationId,
+      });
+  });
+  assert.deepEqual(
+    await mapInOrder(
+      [
+        { owner: alone, plans: [first.plan] },
+        { owner: open, plans: [second.plan] },
+        { owner: closed, plans: [third.plan] },
+        { owner: none, plans: [fourth.plan] },
+        { owner: alone, plans: [first.plan, second.plan] },
+        // A payment that failed long ago can have closed the team's own grant too.
+        { owner: moved, plans: [(await account([moved, open], { closed: true })).plan] },
+        { owner: alone, plans: ["sub_never_mapped"] },
+        { owner: alone, plans: [] },
+      ],
+      ({ owner, plans }) => othersOnAccount(db, owner.id, plans),
+    ),
+    [false, true, true, true, true, true, false, false],
+  );
 });
 
 void test("an ended grant keeps the button, because a failed payment is when it's needed", async () => {
@@ -1025,7 +1063,7 @@ void test("a failed database read ends the count instead of becoming an answer",
   });
 });
 
-void test("both reads of the grants use an index, whatever the table's size", async () => {
+void test("all three reads of the grants use an index, whatever the table's size", async () => {
   const owner = await person();
   const { plan } = await account([owner]);
   // Enough other members' grants for a scan to lose.
@@ -1045,6 +1083,7 @@ void test("both reads of the grants use an index, whatever the table's size", as
   };
   assert.equal((await renewalRecipient(recording, plan, "cus_any"))?.userId, owner.id);
   assert.deepEqual(await importedPlanIds(recording, owner.id), [plan]);
+  assert.equal(await othersOnAccount(recording, owner.id, [plan]), false);
   const explained = z.array(z.object({ table: z.string().nullable(), rows: z.coerce.number() }));
   const plans = await mapInOrder(
     seen.filter(({ sql }) => sql.includes("egghead_Entitlement")),
@@ -1053,6 +1092,6 @@ void test("both reads of the grants use an index, whatever the table's size", as
       return explained.parse(result).filter((row) => row.table === "g");
     },
   );
-  assert.equal(plans.length, 2);
+  assert.equal(plans.length, 3);
   for (const row of plans.flat()) assert.ok(row.rows < 20, `read ${row.rows} grants`);
 });

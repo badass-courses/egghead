@@ -3,6 +3,7 @@ import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
 import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
+import { pastDueNotice } from "../../src/subscriptions/past-due-notice";
 
 // Billing for a plan bought on the old site: which plan the profile shows, and
 // what the buttons ask builder for. Who owns the plan is proven on real MySQL
@@ -13,6 +14,7 @@ const api = vi.hoisted(() => ({
   native: vi.fn(),
   regular: vi.fn(),
   lookup: vi.fn(),
+  others: vi.fn(),
   pool: { execute: vi.fn() },
 }));
 vi.mock("../../src/subscriptions/status", () => ({ getBillingSubscriptionForUser: api.native }));
@@ -33,7 +35,10 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 }));
 vi.mock("../../src/subscriptions/pilot", () => ({ membershipPortal: api.regular }));
 vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: api.builder }));
-vi.mock("../../src/subscriptions/imported-portal", () => ({ importedPortal: api.lookup }));
+vi.mock("../../src/subscriptions/imported-portal", () => ({
+  importedPortal: api.lookup,
+  othersOnAccount: api.others,
+}));
 
 const RENEWS = 1_900_000_000;
 type Plan = {
@@ -128,6 +133,12 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   return { customers, upcoming, listed };
 }
 
+async function requiredBilling() {
+  const billing = await getMemberBilling("buyer");
+  if (!billing || billing === "unavailable") throw new Error("no billing");
+  return billing;
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.unstubAllEnvs();
@@ -135,6 +146,7 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "1");
   api.builder.mockResolvedValue("https://billing.stripe.com/p/session/old");
   api.regular.mockResolvedValue("https://billing.stripe.com/p/session/new");
+  api.others.mockResolvedValue(false);
 });
 
 describe("what the profile shows", () => {
@@ -229,15 +241,39 @@ describe("what the profile shows", () => {
   });
 
   it("puts a running old-site plan before one that ended here", async () => {
-    member({ new: { status: "canceled" }, old: { sub_old: { status: "past_due", quantity: 5 } } });
+    member({ new: { status: "canceled" }, old: { sub_old: { status: "past_due" } } });
     expect(await getMemberBilling("buyer")).toMatchObject({
       cost: "$150.00",
       running: true,
       pastDue: true,
-      team: true,
     });
     member({ new: { status: "canceled" } });
     expect(await getMemberBilling("buyer")).toMatchObject({ cost: "$250.00", running: false });
+  });
+
+  it("says who loses access by the people on the account, not by the seats paid for", async () => {
+    const everyone = "Canceling ends the team membership right away, for everyone on it.";
+    const onlyThem = "Canceling ends this membership right away.";
+    const notice = async (quantity: number) => {
+      member({ old: { sub_old: { status: "past_due", quantity } } });
+      return pastDueNotice(await requiredBilling());
+    };
+    api.others.mockResolvedValue(true);
+    expect(await notice(0)).toContain(everyone);
+    expect(await notice(1)).toContain(everyone);
+    expect(api.others).toHaveBeenLastCalledWith(api.pool, "buyer", ["sub_old"]);
+    api.others.mockResolvedValue(false);
+    expect(await notice(1)).toContain(onlyThem);
+    expect(await notice(5)).toContain(onlyThem);
+  });
+
+  it("warns for everyone when the people on the account can't be read", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    member({ old: { sub_old: { status: "past_due" } } });
+    api.others.mockRejectedValue(new Error("lost: buyer@example.invalid"));
+    expect(await getMemberBilling("buyer")).toMatchObject({ running: true, team: true });
+    expect(inspect(logged.mock.calls)).toContain("People on an old-site plan were not read");
+    expect(inspect(logged.mock.calls)).not.toContain("example.invalid");
   });
 
   it("shows no single price or date for several plans on one customer", async () => {

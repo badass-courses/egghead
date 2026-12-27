@@ -1,9 +1,10 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
+import { knownErrorCode } from "../db/known-error-code";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { stripeSubscriptionGrantsAccess } from "./access";
 import { builderPortal } from "./builder-payments";
-import { importedPortal, type StripePlan } from "./imported-portal";
+import { importedPortal, othersOnAccount, type StripePlan } from "./imported-portal";
 import type { PortalFlow } from "./pilot";
 import { FixedMessageError } from "./alerts";
 import { productionWriterRequested } from "./production";
@@ -83,6 +84,22 @@ export async function getImportedMembership(
     customerId: portal.customerId,
     plans: portal.plans.map(({ plan }) => plan),
   };
+}
+
+/** Whether canceling would end other people's access too. Unread counts as yes, so
+ * nobody ends it for a team without being told.
+ */
+export async function sharesPlan(userId: string, plans: readonly Subscription[]) {
+  try {
+    return await othersOnAccount(
+      getEggheadMysqlPool(),
+      userId,
+      plans.map((plan) => plan.id),
+    );
+  } catch (error) {
+    console.error("[billing] People on an old-site plan were not read", knownErrorCode(error));
+    return true;
+  }
 }
 
 /** Past-due plans Stripe's own page won't cancel. */
