@@ -15,6 +15,10 @@ import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 const fixture = vi.hoisted(() => ({
   users: new Map<string, Record<string, unknown>>(),
   tokens: new Map<string, Record<string, unknown>>(),
+  // The link limit's markers, apart from the tokens: several share an
+  // identifier, so each is kept under the table's own (identifier, token) key.
+  marks: new Map<string, { identifier: string; token: string; expires: Date }>(),
+  failMarks: false,
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
   sql: new Array<{
@@ -118,6 +122,28 @@ vi.mock("mysql2/promise", () => ({
         if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
+        const [identifier, slot, at] = values;
+        if (typeof identifier === "string" && identifier.includes("-link-send:")) {
+          if (fixture.failMarks) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+          const key = `${identifier} ${String(slot)}`;
+          if (sql.startsWith("select "))
+            return [
+              [...fixture.marks.values()]
+                .filter((mark) => mark.identifier === identifier)
+                .map((mark) => ({
+                  token: mark.token,
+                  expires: mark.expires.toISOString().replace("T", " ").replace("Z", ""),
+                })),
+              [],
+            ];
+          if (typeof slot !== "string" || !(at instanceof Date)) throw new Error("Not a marker");
+          const held = fixture.marks.get(key);
+          if (sql.startsWith("delete ")) {
+            if (held && held.expires <= at) fixture.marks.delete(key);
+          } else if (held) throw Object.assign(new Error("duplicate"), { code: "ER_DUP_ENTRY" });
+          else fixture.marks.set(key, { identifier, token: slot, expires: at });
+          return [{ affectedRows: 1 }, []];
+        }
         if (sql.includes("from `egghead_ErasureSuppression`")) {
           if (!(reader && fixture.staleReader) && fixture.suppressed.has(String(values[0])))
             rows = [{ hmac: values[0] }];
@@ -236,6 +262,8 @@ beforeEach(async () => {
   vi.resetModules();
   fixture.users.clear();
   fixture.tokens.clear();
+  fixture.marks.clear();
+  fixture.failMarks = false;
   fixture.sessions.clear();
   fixture.suppressed.clear();
   fixture.sql.length = 0;
@@ -1890,6 +1918,49 @@ it("an abort during the response bucket discards deferred issuance", async () =>
   await flushAfter();
   expect(fixture.tokens.size).toBe(0);
   expect(sent).toHaveLength(0);
+});
+for (const entry of ["public", "own form"] as const)
+  it(`${entry}: a member gets three sign-in links in 15 minutes, the last still works, and the page never changes`, async () => {
+    const ask = async (email = MEMBER) => {
+      const answer =
+        entry === "public" ? (await signIn(email)).headers.get("location") : await ownForm(email);
+      await flushAfter();
+      return answer;
+    };
+    const first = await ask();
+    const others = [await ask(MEMBER.toUpperCase()), await ask()];
+    expect(sent).toHaveLength(3);
+    const link = capturedLink();
+    expect(logs).toEqual([]);
+    // One too many: the same answer, no mail and no new link.
+    const { size } = fixture.tokens;
+    others.push(await ask());
+    expect(sent).toHaveLength(3);
+    expect(fixture.tokens.size).toBe(size);
+    for (const other of others) expect(other).toEqual(first);
+    expect(logs).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+    ]);
+    // An address with no account leaves nothing behind.
+    await ask(UNKNOWN);
+    const identifiers = new Set([...fixture.marks.values()].map((mark) => mark.identifier));
+    expect([...identifiers]).toEqual([`signin-link-send:${await suppressionHmac(MEMBER, KEY)}`]);
+    await request(link);
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
+    // A slot frees up as it expires.
+    for (const mark of fixture.marks.values()) mark.expires = new Date(0);
+    await ask();
+    expect(sent).toHaveLength(4);
+    assertPrivateLogs();
+  });
+it("a sign-in link still goes out when the limit can't be read", async () => {
+  fixture.failMarks = true;
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+  expect(logs).toEqual([
+    ['[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}'],
+  ]);
+  assertPrivateLogs();
 });
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;

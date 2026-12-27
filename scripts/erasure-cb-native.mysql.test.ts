@@ -339,11 +339,19 @@ async function seedNativeLife(id: string, hmac: string) {
     expires: "2027-01-01 00:00:00",
   });
   // Someone typed their address after they asked to be erased. That isn't them
-  // coming back, and both markers go with them.
-  await sequence(["team-invite-send", "signup-held-send"] as const, async (purpose) => {
+  // coming back, and every marker goes with them.
+  const markers = [
+    ["team-invite-send", "sent"],
+    ["signup-held-send", "sent"],
+    ["checkout-link-send", "sent-1"],
+    ["signin-link-send", "sent-1"],
+    ["signin-link-send", "sent-2"],
+    ["payment-note-send", "sent-1"],
+  ] as const;
+  await sequence(markers, async ([purpose, token]) => {
     await insert("VerificationToken", {
       identifier: sendWindowIdentifier(purpose, hmac),
-      token: "sent",
+      token,
       createdAt: "2026-12-01 09:30:00",
       expires: "2026-12-01 09:35:00",
     });

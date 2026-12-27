@@ -3931,19 +3931,27 @@ async function plantCheckoutToken(f: Awaited<ReturnType<typeof setup>>, identity
   );
 }
 
+const MARKERS = [
+  ["team-invite-send", "sent"],
+  ["signup-held-send", "sent"],
+  ["checkout-link-send", "sent-2"],
+  ["signin-link-send", "sent-1"],
+  ["signin-link-send", "sent-3"],
+  ["payment-note-send", "sent-1"],
+] as const;
 const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
-  sequence(["team-invite-send", "signup-held-send"] as const, async (purpose) => {
+  sequence(MARKERS, async ([purpose, token]) => {
     // Newer than the erasure: anyone can start one by typing the address.
     await f.db.execute(
-      "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES (?,'sent','2024-06-01 00:05:00','2024-06-01')",
-      [sendWindowIdentifier(purpose, identityHmac)],
+      "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES (?,?,'2024-06-01 00:05:00','2024-06-01')",
+      [sendWindowIdentifier(purpose, identityHmac), token],
     );
   });
 const markerRows = async (f: Awaited<ReturnType<typeof setup>>) =>
   (
     await queryRows(
       f.db,
-      "SELECT identifier FROM egghead_VerificationToken WHERE token = 'sent' ORDER BY identifier",
+      "SELECT DISTINCT identifier FROM egghead_VerificationToken WHERE token LIKE 'sent%' ORDER BY identifier",
     )
   ).map((row) => z.object({ identifier: z.string() }).parse(row).identifier);
 void test("send limits: an erased member's markers go, for every address a sign-up linked to them, and nobody else's", async () =>
@@ -3962,7 +3970,7 @@ void test("send limits: an erased member's markers go, for every address a sign-
     );
     await f.dry();
     assert.deepEqual((await tableCounts(f.out))["egghead_VerificationToken"], {
-      delete: 4,
+      delete: 2 * MARKERS.length,
       anonymize: 0,
     });
     const apply = await f.applyArgs();

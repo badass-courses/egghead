@@ -3273,10 +3273,11 @@ async function closeOrder({ order, opened, email }: Checkout) {
     connection.release();
   }
 }
-/** Every link this address or account could still use. */
+/** Every link this address or account could still use. The markers of the send limits
+ * are in the same table and open nothing. */
 async function liveLinks(checkout: Checkout) {
   const [rows] = await getEggheadMysqlPool().query(
-    "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE ? OR identifier LIKE ?",
+    "SELECT identifier FROM egghead_VerificationToken WHERE (identifier LIKE ? OR identifier LIKE ?) AND token NOT LIKE 'sent%'",
     [`%${checkout.identityHmac}%`, `%${checkout.userId}%`],
   );
   return z.array(z.object({ identifier: z.string() })).parse(rows);

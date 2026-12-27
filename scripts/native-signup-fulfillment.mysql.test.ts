@@ -1511,6 +1511,7 @@ function racingStart(
         hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionPaid),
       classicSells: () => classicSells,
       reserveSend: async () => true,
+      allowEmail: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {

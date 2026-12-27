@@ -20,7 +20,12 @@ import { checkoutSupportReference } from "../apps/web/src/subscriptions/alerts";
 import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
-import { existingUserId, signInLinkNext } from "../apps/web/src/signup/signin-link";
+import {
+  existingUserId,
+  SIGNIN_LINK_TTL_MS,
+  signInLinkNext,
+} from "../apps/web/src/signup/signin-link";
+import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
 import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signup-route";
@@ -40,6 +45,7 @@ import type {
   ClaimedSignupCheckout,
   SignupCheckoutOrder,
 } from "../apps/web/src/signup/native-signup-intent-store";
+import { SIGNUP_CHECKOUT_TOKEN_TTL_MS } from "../apps/web/src/signup/native-signup-intent-store";
 import { CHECKOUT_SESSION_SECONDS } from "../packages/core/src/checkout-session";
 import {
   hostedSignupCheckout,
@@ -74,6 +80,10 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
     classicSells: () => true,
     reserveSend: async (email) => {
       calls.push(`reserve:${email === EMAIL}`);
+      return true;
+    },
+    allowEmail: async (kind, email) => {
+      calls.push(`limit:${kind}:${email === EMAIL}`);
       return true;
     },
     issueCheckoutLink: async (input) => {
@@ -120,6 +130,7 @@ void test("route table: exactly one email per route, and the email never names t
     "ready",
     "hmac",
     "held:true",
+    "limit:checkout:true",
     "hmac",
     "checkout:true",
   ]);
@@ -127,10 +138,23 @@ void test("route table: exactly one email per route, and the email never names t
   assert.equal(linked.result?.kind, "continue_checkout");
   const existing = await plan({ kind: "existing_cb_account" });
   assert.equal(existing.result?.kind, "sign_in");
-  assert.deepEqual(existing.calls, ["route:true", "user", "hmac", "held:true", "signin:user-1"]);
+  assert.deepEqual(existing.calls, [
+    "route:true",
+    "user",
+    "hmac",
+    "held:true",
+    "limit:signin:true",
+    "signin:user-1",
+  ]);
   await mapInOrder(REASONS, async (reason) => {
     if (reason === "former_address") return;
     const rails = await plan({ kind: "rails", reason });
+    if (reason === "suppressed") {
+      // Delivery refuses an erased address, so nothing about it is read or counted.
+      assert.equal(rails.result, null);
+      assert.deepEqual(rails.calls, ["route:true"]);
+      return;
+    }
     assert.deepEqual(rails.result, { kind: "rails_checkout", url: classicPricing("annual") });
     // A Rails route mints nothing. It only checks for a held payment first.
     assert.deepEqual(rails.calls, ["route:true", "hmac", "held:true"]);
@@ -178,7 +202,7 @@ void test("a held paid order comes before every fallback, on either site, for in
           }).deps,
         );
       const received = { kind: "payment_received" };
-      // An erased address gets no mail at all once this site is egghead.io.
+      // An erased address gets no mail at all, on either site.
       const erased = route.kind === "rails" && route.reason === "suppressed";
       // Paid comes first whether or not they have an account here. With one, an
       // existing-account route signs them in before anything is held.
@@ -186,20 +210,27 @@ void test("a held paid order comes before every fallback, on either site, for in
       await mapInOrder(accounts, async (userId) => {
         const paid = (classicSells: boolean) =>
           send(async () => true, classicSells, { existingUserId: async () => userId });
-        assert.deepEqual(await paid(true), received, `${label} ${userId}`);
-        assert.deepEqual(await paid(false), erased ? null : received, `${label} ${userId}`);
+        await mapInOrder([true, false], async (classicSells) =>
+          assert.deepEqual(
+            await paid(classicSells),
+            erased ? null : received,
+            `${label} ${userId} ${classicSells}`,
+          ),
+        );
       });
       const help = { kind: "checkout_help", url: `${ORIGIN}/login` };
       const unpaid = await send(async () => false);
-      if ("team" in input) assert.equal(unpaid?.kind, "team_support", label);
+      if (erased) assert.equal(unpaid, null, label);
+      else if ("team" in input) assert.equal(unpaid?.kind, "team_support", label);
       else if (movedAway(route, overrides)) assert.deepEqual(unpaid, help, label);
       else assert.equal(unpaid?.kind, "rails_checkout", label);
       const after = await send(async () => false, false);
       if (erased) assert.equal(after, null, label);
       else if ("team" in input) assert.equal(after?.kind, "team_support", label);
       else assert.ok(after?.kind.startsWith("checkout_"), label);
-      // Unreadable is not "hasn't paid": the start fails and nothing is sent.
-      await mapInOrder([true, false], (classicSells) =>
+      // Unreadable is not "hasn't paid": the start fails and nothing is sent. For an
+      // erased address it isn't even read.
+      await mapInOrder(erased ? [] : [true, false], (classicSells) =>
         assert.rejects(
           send(async () => {
             throw new Error("read failed");
@@ -339,6 +370,36 @@ void test("the held-payment read: paid states, or an open order Stripe calls com
   );
 });
 
+void test("past the limit nothing is made or sent, so the last link emailed still works", async () => {
+  const cases: readonly (readonly [
+    SignupRoute,
+    Partial<SignupStartPlanDeps>,
+    "checkout" | "signin",
+  ])[] = [
+    [{ kind: "cb_new" }, {}, "checkout"],
+    [{ kind: "cb_link", railsUserId: parseRailsUserId("42") }, {}, "checkout"],
+    [{ kind: "existing_cb_account" }, {}, "signin"],
+    // Paid and fulfilled since the route read, so the link is a sign-in one.
+    [{ kind: "cb_new" }, { issueCheckoutLink: async () => ({ kind: "fulfilled" }) }, "signin"],
+  ];
+  await mapInOrder(cases, async ([route, overrides, limited]) => {
+    const asked: string[] = [];
+    const { result, calls } = await plan(route, {
+      ...overrides,
+      allowEmail: async (kind) => {
+        asked.push(kind);
+        return kind !== limited;
+      },
+    });
+    assert.equal(result, null, route.kind);
+    assert.equal(asked.at(-1), limited);
+    assert.equal(
+      calls.some((call) => call.startsWith("signin:") || call.startsWith("checkout:")),
+      false,
+    );
+  });
+});
+
 const urlOf = (result: SignupStartPlan | null) =>
   result && "url" in result ? result.url : undefined;
 
@@ -357,10 +418,10 @@ void test("once this site is egghead.io, every held address gets a way forward, 
       await heldAfterSwitch(reason, NO_ACCOUNT),
     ];
     if (reason === "suppressed") {
-      // Delivery refuses an erased address, so nothing is minted or reserved.
+      // Delivery refuses an erased address, so nothing is read, minted or reserved.
       for (const { result, calls } of [member, stranger]) {
         assert.equal(result, null);
-        assert.deepEqual(calls, ["route:true", "hmac", "held:true"]);
+        assert.deepEqual(calls, ["route:true"]);
       }
       return;
     }
@@ -373,8 +434,13 @@ void test("once this site is egghead.io, every held address gets a way forward, 
         : { kind: "checkout_help", url: `${ORIGIN}/login` },
       reason,
     );
-    // The payment is read after the route, so one that lands meanwhile is seen,
-    // and nothing on the way to this email can open a checkout.
+    assert.deepEqual(
+      member.calls,
+      ["route:true", "user", "hmac", "held:true", "limit:signin:true", "signin:user-1"],
+      reason,
+    );
+    // The payment is read after the route and the account, so one that lands
+    // meanwhile is seen, and nothing on the way to this email can open a checkout.
     assert.deepEqual(stranger.calls, ["route:true", "hmac", "held:true", "reserve:true"], reason);
   });
   // The reason is logged for counting, with nothing about the person.
@@ -444,17 +510,173 @@ void test("a failed account read keeps the window open, and a failed log line ke
 
 void test("a held start mails one inbox once per window, and a refusal mints nothing", async (t) => {
   t.mock.method(console, "warn", () => {});
-  const full = { reserveSend: async () => false };
-  const again = [
-    await heldAfterSwitch("live_rails_subscription", full),
-    await heldAfterSwitch("live_rails_subscription", { ...full, hasHeldPayment: async () => true }),
-    // Before the switch too, for an address a member was moved off.
-    await plan({ kind: "rails", reason: "former_address" }, full),
-  ];
-  for (const { result, calls } of again) {
+  const full = { reserveSend: async () => false, ...NO_ACCOUNT };
+  assert.equal((await heldAfterSwitch("live_rails_subscription", full)).result, null);
+  // Before the switch too, for an address a member was moved off.
+  assert.equal((await plan({ kind: "rails", reason: "former_address" }, full)).result, null);
+});
+
+const markersDown = async () => {
+  throw new Error("marker store down");
+};
+void test("a held member's sign-in link counts with their others, and no other window holds it back", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const ask = (overrides: Partial<SignupStartPlanDeps>) =>
+    mapInOrder(
+      [
+        () => heldAfterSwitch("live_rails_subscription", overrides),
+        () => plan({ kind: "rails", reason: "former_address" }, overrides),
+      ],
+      (start) => start(),
+    );
+  for (const { result } of await ask({ reserveSend: markersDown }))
+    assert.equal(result?.kind, "sign_in");
+  for (const { result, calls } of await ask({ allowEmail: async (kind) => kind !== "signin" })) {
     assert.equal(result, null);
-    assert.equal(calls.includes("signin:user-1"), false);
+    assert.deepEqual(linksMinted(calls), []);
   }
+});
+
+void test("when their account can't be read, someone who has paid still hears that we have it", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const unreadable = {
+    existingUserId: async () => {
+      throw new Error("account read failed");
+    },
+  };
+  const starts = [
+    (overrides: Partial<SignupStartPlanDeps>) =>
+      heldAfterSwitch("live_rails_subscription", { ...unreadable, ...overrides }),
+    (overrides: Partial<SignupStartPlanDeps>) =>
+      plan({ kind: "existing_cb_account" }, { ...unreadable, ...overrides }),
+  ];
+  await mapInOrder(starts, async (start) => {
+    const { result } = await start({ hasHeldPayment: async () => true });
+    assert.deepEqual(result, { kind: "payment_received" });
+    // Not paid: the start fails as before, with nothing sent or counted.
+    const counted: string[] = [];
+    await assert.rejects(
+      start({
+        allowEmail: async (kind) => {
+          counted.push(kind);
+          return true;
+        },
+        reserveSend: async () => {
+          counted.push("reserve");
+          return true;
+        },
+      }),
+      /account read failed/,
+    );
+    assert.deepEqual(counted, []);
+  });
+});
+
+void test("someone who paid just before the checkout limit refused them hears that we have it", async () => {
+  let reads = 0;
+  const { result, calls } = await plan(
+    { kind: "cb_new" },
+    {
+      hasHeldPayment: async () => (reads += 1) > 1,
+      allowEmail: async (kind) => kind !== "checkout",
+    },
+  );
+  assert.deepEqual(result, { kind: "payment_received" });
+  assert.deepEqual(linksMinted(calls), []);
+});
+
+void test("every link outlives the window that limits it, so the last one always works", () => {
+  // The login page's is checked on the real row (login-only-canary.mysql.ts).
+  for (const life of [SIGNIN_LINK_TTL_MS, SIGNUP_CHECKOUT_TOKEN_TTL_MS])
+    assert.ok(life > LINK_WINDOW_MS);
+});
+
+void test("the note that we have their payment doesn't wait for another email's window, on any route", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const paid = { hasHeldPayment: async () => true };
+  const used = { ...paid, reserveSend: async () => false };
+  const routes: readonly (readonly [SignupRoute, Partial<SignupStartPlanDeps>])[] = [
+    // They were told we can't open checkout, then paid in one that was still open.
+    [
+      { kind: "rails", reason: "live_rails_subscription" },
+      { ...NO_ACCOUNT, classicSells: () => false },
+    ],
+    [{ kind: "rails", reason: "former_address" }, NO_ACCOUNT],
+    [{ kind: "rails", reason: "flag_off" }, {}],
+    [{ kind: "existing_cb_account" }, NO_ACCOUNT],
+    [{ kind: "existing_cb_account" }, {}],
+    [{ kind: "cb_new" }, {}],
+    // Paid between the check and the link.
+    [
+      { kind: "cb_new" },
+      {
+        hasHeldPayment: async () => false,
+        issueCheckoutLink: async () => ({ kind: "parked" }),
+      },
+    ],
+  ];
+  await mapInOrder(routes, async ([route, overrides]) => {
+    const label = JSON.stringify(route);
+    const asked: string[] = [];
+    const send = (allow: boolean) => {
+      asked.length = 0;
+      return plan(route, {
+        ...used,
+        ...overrides,
+        allowEmail: async (kind) => {
+          asked.push(kind);
+          return kind !== "payment" || allow;
+        },
+      });
+    };
+    assert.deepEqual((await send(true)).result, { kind: "payment_received" }, label);
+    assert.equal(asked.at(-1), "payment", label);
+    // It has a limit of its own, and past that nothing else goes instead.
+    const over = await send(false);
+    assert.equal(over.result, null, label);
+    assert.equal(asked.at(-1), "payment", label);
+    assert.deepEqual(linksMinted(over.calls), [], label);
+    assert.equal(over.calls.includes("reserve:true"), false, label);
+  });
+});
+
+void test("a team's payment note doesn't wait for another email's window either", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await mapInOrder([true, false], async (classicSells) => {
+    const result = await planSignupStartEmail(
+      {
+        emailNormalized: EMAIL,
+        plan: "annual",
+        team: { interval: "annual", quantity: 5 },
+        origin: ORIGIN,
+      },
+      fakeDeps(
+        { kind: "rails", reason: "live_rails_subscription" },
+        {
+          classicSells: () => classicSells,
+          hasHeldPayment: async () => true,
+          reserveSend: async () => false,
+        },
+      ).deps,
+    );
+    assert.deepEqual(result, { kind: "payment_received" });
+  });
+});
+
+void test("a payment that lands while the account is read is seen, before anything is sent", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await mapInOrder(["user-1", null], async (userId) => {
+    let paid = false;
+    const { result, calls } = await heldAfterSwitch("live_rails_subscription", {
+      existingUserId: async () => {
+        paid = true;
+        return userId;
+      },
+      hasHeldPayment: async () => paid,
+    });
+    assert.deepEqual(result, { kind: "payment_received" });
+    assert.deepEqual(linksMinted(calls), []);
+  });
 });
 
 void test("after the switch, a missing store, a moved account and a held team all get a way forward", async (t) => {
@@ -599,7 +821,7 @@ void test("only the sign-in link is built on the sign-in origin", async () => {
 
 void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
   await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {
-    const fake = fakeDeps({ kind: "rails", reason: "suppressed" });
+    const fake = fakeDeps({ kind: "rails", reason: "live_rails_subscription" });
     const rails = await planSignupStartEmail(
       { emailNormalized: EMAIL, plan: choice, origin: ORIGIN },
       fake.deps,
@@ -2335,6 +2557,8 @@ void test("send now: a held address gets neither checkout email from a click, on
     [{ kind: "cb_new" }, { intentStoreReady: async () => false }],
     // The address already had its one email in this window.
     [{ kind: "rails", reason: "former_address" }, { reserveSend: async () => false }],
+    // Or its three checkout links, so this click can't have a discounted one either.
+    [{ kind: "cb_new" }, { allowEmail: async () => false }],
   ];
   await mapInOrder([true, false], (classicSells) =>
     mapInOrder(held, async ([route, overrides]) => {
