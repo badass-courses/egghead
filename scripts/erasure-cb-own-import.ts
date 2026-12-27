@@ -15,7 +15,7 @@ import { jsonObject } from "./erasure-cb-preaxiom";
  * earlier state under `prior` and writes the action `update`. Anything missing or
  * of another shape isn't one.
  */
-export function isUntouchedImport(row: Row): boolean {
+function isUntouchedImport(row: Row): boolean {
   const fields = jsonObject(row["fields"]);
   const stamp = fields?.["railsImport"];
   if (fields?.["source"] !== "rails_progress_import") return false;
@@ -25,9 +25,24 @@ export function isUntouchedImport(row: Row): boolean {
     typeof at === "string" &&
     // Both are UTC with milliseconds and no zone, so the same time is the same text.
     /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/.test(at) &&
-    date(at) !== null &&
     row["updatedAt"] === at &&
     Reflect.get(stamp, "action") === "insert" &&
     !Object.hasOwn(stamp, "prior")
   );
+}
+
+/**
+ * The columns of a row whose time is our import's own, so not the person's.
+ *
+ * The database sets `createdAt` while it runs the import's insert, a moment after
+ * the time the import writes itself. So the two never match exactly. One that is
+ * more than a minute off isn't the import's and counts.
+ */
+export function ownImportTimes(row: Row): readonly ("createdAt" | "updatedAt")[] {
+  if (!isUntouchedImport(row)) return [];
+  const created = date(row["createdAt"]);
+  const written = date(row["updatedAt"]);
+  return created !== null && written !== null && Math.abs(created - written) <= 60000
+    ? ["updatedAt", "createdAt"]
+    : ["updatedAt"];
 }

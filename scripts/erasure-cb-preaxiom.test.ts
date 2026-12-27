@@ -1056,7 +1056,7 @@ void test("a newer account made between two deletions is compared with the first
 });
 
 type EvidenceFacts = Awaited<ReturnType<typeof fixture>>["facts"];
-const groupAfterSignIn = async (
+const personAfterSignIn = async (
   facts: Partial<EvidenceFacts>,
   snapshot: Record<string, Record<string, string>[]> = {},
 ) => {
@@ -1074,8 +1074,10 @@ const groupAfterSignIn = async (
     ...facts,
   });
   Object.assign(input.snapshot, snapshot);
-  return (await planFixture(input)).candidates[0]?.group;
+  return (await planFixture(input)).candidates[0];
 };
+const groupAfterSignIn = async (...input: Parameters<typeof personAfterSignIn>) =>
+  (await personAfterSignIn(...input))?.group;
 void test("a sign-in within a day of the deletion isn't a return when no address leads to the account", async () => {
   const second = "2026-01-01T07:54:00.000Z";
   const day = "2026-01-02T00:00:00.000Z";
@@ -1148,6 +1150,20 @@ void test("only an unchanged row of our own progress import isn't a return", asy
   const group = (row: Record<string, string>, table = "ResourceProgress") =>
     groupAfterSignIn(facts, { [`egghead_${table}`]: [{ ...untouched, ...row }] });
   assert.equal(await group({}), "delete");
+  // The receipt says how many rows after the deletion were left out.
+  const ignored = async (rows: Record<string, string>[]) =>
+    (await personAfterSignIn(facts, { egghead_ResourceProgress: rows }))?.ignoredImportRows;
+  const before = "2025-11-21 21:06:53.433";
+  const old = {
+    ...untouched,
+    resourceId: "old",
+    createdAt: before,
+    updatedAt: before,
+    ...importFields({ ...stamp, at: before }),
+  };
+  assert.equal(await ignored([untouched, { ...untouched, resourceId: "second" }, old]), 2);
+  assert.equal(await ignored([old]), undefined, "none after the deletion");
+  assert.equal(await group({ createdAt: "2026-11-21 21:07:53.433" }), "delete", "a minute later");
   const later = "2026-11-21 21:06:53.434";
   const held: [string, Record<string, string>][] = [
     ["finished after the deletion", { completedAt: "2026-06-01 00:00:00.000" }],
@@ -1176,6 +1192,9 @@ void test("only an unchanged row of our own progress import isn't a return", asy
     ["a stamp that is a list", { fields: '{"source":"rails_progress_import","railsImport":[]}' }],
     ["a stamp that is null", { fields: '{"source":"rails_progress_import","railsImport":null}' }],
     ["fields that aren't JSON", { fields: "{" }],
+    // Not the moment the import wrote the row, so somebody else's.
+    ["added more than a minute later", { createdAt: "2026-11-21 21:07:53.434" }],
+    ["added more than a minute before", { createdAt: "2026-11-21 21:05:53.432" }],
     ["another date on the row", { lastUsedAt: "2026-06-01 00:00:00.000" }],
   ];
   await sequence(held, async ([name, row]) => {

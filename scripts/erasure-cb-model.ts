@@ -37,7 +37,7 @@ import {
   type OlderPurchase,
 } from "./erasure-cb-earlier-payment";
 import { importedOrganizations } from "./erasure-cb-organization";
-import { isUntouchedImport } from "./erasure-cb-own-import";
+import { ownImportTimes } from "./erasure-cb-own-import";
 import {
   boundRailsId,
   newerAccountHold,
@@ -95,6 +95,8 @@ export type Candidate = {
   newerRailsUserIds?: string[];
   /** Only when they'd be `paid` without erasure-cb-earlier-payment.ts. */
   clearedDespiteEarlierPayment?: EarlierPayment;
+  /** Progress rows dated after the deletion that only our import wrote; omitted when none. */
+  ignoredImportRows?: number;
   /** For the reader only: not part of the commitment. Omitted when none. */
   olderPurchases?: OlderPurchase[];
 };
@@ -113,6 +115,8 @@ export type StripeEvidence = Map<
     earlierCharges?: EarlierCharge[];
     /** Anything paid at or after the deletion, refunded or not. */
     paidSinceErasure?: boolean;
+    /** Money on its way: a charge, an invoice or a payment that isn't over. */
+    moneyInFlight?: boolean;
     coverageGaps?: string[];
   }
 >;
@@ -143,7 +147,12 @@ export type RailsFacts = {
   activityAfterDeletion?: number | undefined;
   customerIds: string[];
   subscriptions: { createdAt: string; live: boolean }[];
-  purchases: { createdAt: string; unrefunded: boolean; selfInitiated?: boolean }[];
+  purchases: {
+    createdAt: string;
+    unrefunded: boolean;
+    selfInitiated?: boolean;
+    chargeId?: string | null | undefined;
+  }[];
   coverage: "complete" | "partial";
 };
 export const TOMBSTONE = ERASURE_SENTINEL_USER_ID;
@@ -679,6 +688,7 @@ export async function buildPlan(input: {
     const userCreated = date(user["createdAt"]);
     if (!timeUnknown && userCreated === null) candidate.blockers.push("missing user creation date");
     if (afterErasure(userCreated)) returned = true;
+    let ignoredImportRows = 0;
     for (const table of [
       "LessonProgress",
       "ResourceProgress",
@@ -689,7 +699,8 @@ export async function buildPlan(input: {
       "Account",
     ]) {
       for (const row of selected.get(`egghead_${table}`) ?? []) {
-        const ownImport = table === "ResourceProgress" && isUntouchedImport(row);
+        const ownImport = table === "ResourceProgress" ? ownImportTimes(row) : [];
+        if (ownImport.some((name) => afterErasure(date(row[name])))) ignoredImportRows++;
         for (const name of [
           "createdAt",
           "updatedAt",
@@ -701,7 +712,7 @@ export async function buildPlan(input: {
           // A future expiry (a session or token) is not activity after a request.
           if (native && name === "expires") continue;
           // Our import's own times. When the person finished it still counts.
-          if (ownImport && (name === "createdAt" || name === "updatedAt")) continue;
+          if (ownImport.some((own) => own === name)) continue;
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
@@ -715,6 +726,7 @@ export async function buildPlan(input: {
           candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
       }
     }
+    if (ignoredImportRows) candidate.ignoredImportRows = ignoredImportRows;
     // Identity-bearing JSON may include last sign-in dates or imported timestamps.
     for (const [name, value] of Object.entries(user)) {
       if (/sign.?in|login|emailVerified/i.test(name) && value !== null) {
@@ -795,14 +807,12 @@ export async function buildPlan(input: {
       rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))
     )
       returned = true;
-    const railsPaid =
-      rail?.subscriptions.some((s) => s.live) ||
-      rail?.purchases.some(
-        (p) =>
-          !(p.selfInitiated && afterErasure(date(p.createdAt))) &&
-          p.unrefunded &&
-          (date(p.createdAt) ?? asOf) >= asOf - 365 * 86400000,
-      );
+    const railsRecent = rail?.purchases.some(
+      (p) =>
+        !(p.selfInitiated && afterErasure(date(p.createdAt))) &&
+        p.unrefunded &&
+        (date(p.createdAt) ?? asOf) >= asOf - 365 * 86400000,
+    );
     const activityRows = [
       "Account",
       "Session",
@@ -850,10 +860,10 @@ export async function buildPlan(input: {
         ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"].includes(status)
       );
     });
-    const paid = native
-      ? candidate.liveSubscriptions > 0 || cbLive
-      : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid;
-    const earlierPayment = paid
+    const livePlan = candidate.liveSubscriptions > 0 || rail?.subscriptions.some((s) => s.live);
+    const paidRecently = railsRecent || recent || stripeState?.recentPaid;
+    // It answers for the payments alone, never for a live plan.
+    const earlierPayment = paidRecently
       ? earlierPaymentOnly({
           erasedAt,
           asOf,
@@ -864,12 +874,15 @@ export async function buildPlan(input: {
           subscriptions,
         })
       : null;
+    const paid = native
+      ? candidate.liveSubscriptions > 0 || cbLive
+      : livePlan || (paidRecently && !earlierPayment);
     const older = olderPurchases({ asOf, rails: rail, purchases, charges });
     if (older.length) candidate.olderPurchases = older;
     const reviewedGroup =
       candidate.paidChargesAfterErasure > 0
         ? "charged after erasure"
-        : paid && !earlierPayment
+        : paid
           ? "paid"
           : selfPurchase || returned
             ? "returned"
@@ -1383,11 +1396,14 @@ export function publicReceipt(input: {
       ...(c.group === "delete" && c.clearedDespiteEarlierPayment
         ? {
             clearedDespiteEarlierPayment: {
+              deletedOn: day(c.clearedDespiteEarlierPayment.deletedAt),
+              deletionSource: c.clearedDespiteEarlierPayment.deletionSource,
               lastPaymentOn: day(c.clearedDespiteEarlierPayment.lastPaymentAt),
               kinds: c.clearedDespiteEarlierPayment.kinds,
             },
           }
         : {}),
+      ...(c.ignoredImportRows ? { ignoredImportRows: c.ignoredImportRows } : {}),
       ...(c.olderPurchases
         ? {
             olderPurchases: c.olderPurchases.map(({ at, kind, from }) => ({

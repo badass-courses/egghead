@@ -15,12 +15,16 @@ const DAY = 86400000;
 const now = Date.now();
 const ERASED = now - 30 * DAY;
 const PAID = Math.floor((now - 60 * DAY) / 1000);
-type Billing = { charges: Record<string, unknown>[]; disputes: Record<string, unknown>[] };
+type Rows = Record<string, unknown>[];
+type Billing = { charges: Rows; disputes: Rows; invoices: Rows };
 const charge = (id: string, created: number, subscription: string | null) => ({
   id,
   created,
   paid: true,
+  status: "succeeded",
+  captured: true,
   refunded: false,
+  amount_refunded: 0,
   customer: "cus_payer",
   invoice: subscription ? { subscription, billing_reason: "subscription_create" } : null,
 });
@@ -39,7 +43,9 @@ const stripe =
             ? [{ id: "sub_ended", created: PAID - 1000, status: "canceled" }]
             : url.pathname === "/v1/charges" && mine
               ? billing.charges
-              : [];
+              : url.pathname === "/v1/invoices" && url.searchParams.get("status") === "open" && mine
+                ? billing.invoices
+                : [];
     return Response.json({ data, has_more: false });
   };
 
@@ -51,7 +57,11 @@ async function payer(f: Fixture) {
   const bytes = sealPlan(f.evidence, key, "rails-evidence");
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
-  return { charges: [charge("ch_plan", PAID, "sub_ended")], disputes: [] } satisfies Billing;
+  return {
+    charges: [charge("ch_plan", PAID, "sub_ended")],
+    disputes: [],
+    invoices: [],
+  } satisfies Billing;
 }
 const receiptSchema = z.object({
   targets: z.array(
@@ -92,6 +102,8 @@ void test("an ended plan paid before the deletion: marked in the dry run, delete
     assert.deepEqual(target, {
       group: "delete",
       clearedDespiteEarlierPayment: {
+        deletedOn: new Date(ERASED).toISOString().slice(0, 10),
+        deletionSource: "axiom-completed-deletion-start",
         lastPaymentOn: new Date(PAID * 1000).toISOString().slice(0, 10),
         kinds: ["plan"],
       },
@@ -127,6 +139,20 @@ const changes: Late[] = [
     "a refund of the only one",
     (billing) => void Object.assign(billing.charges[0] ?? {}, { refunded: true }),
   ],
+  [
+    "a refund of a part",
+    (billing) => void Object.assign(billing.charges[0] ?? {}, { amount_refunded: 100 }),
+  ],
+  [
+    "a bank debit that isn't over",
+    (billing) =>
+      billing.charges.push({
+        ...charge("ch_debit", Math.floor(now / 1000) - 60, null),
+        paid: false,
+        status: "pending",
+      }),
+  ],
+  ["an open invoice", (billing) => billing.invoices.push({ id: "in_open", status: "open" })],
   [
     "a dispute",
     (billing) =>

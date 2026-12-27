@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { earlierPaymentOnly } from "./erasure-cb-earlier-payment";
 import { publicReceipt, type RailsFacts, type Row, type StripeEvidence } from "./erasure-cb-model";
 import { fixture, planFixture } from "./erasure-cb-preaxiom.fixtures";
 import { sequence } from "./erasure-cb-sequence";
@@ -12,6 +13,19 @@ const key = "synthetic-pre-axiom-key";
 const ERASED = "2026-06-01T00:00:00.000Z";
 const AS_OF = Date.parse("2026-12-10T18:00:00Z");
 type State = NonNullable<ReturnType<StripeEvidence["get"]>>;
+const time = (iso: string) => Date.parse(iso);
+const PLAN = {
+  id: "ch_plan",
+  at: time("2026-02-01T09:30:00Z"),
+  kind: "plan" as const,
+  amountRefunded: 0,
+};
+const COURSE = {
+  id: "ch_course",
+  at: time("2026-03-14T15:09:26Z"),
+  kind: "bought" as const,
+  amountRefunded: 0,
+};
 /** Undefined on purpose stands for something nobody read. */
 type Unread<T> = { [K in keyof T]?: T[K] | undefined };
 type Case = {
@@ -38,7 +52,8 @@ async function person({ facts, stripe, purchase, charge, subscription }: Case = 
     complete: true,
     openDisputes: 0,
     paidSinceErasure: false,
-    earlierCharges: [{ id: "ch_plan", at: Date.parse("2026-02-01T09:30:00Z"), kind: "plan" }],
+    moneyInFlight: false,
+    earlierCharges: [PLAN, COURSE],
     coverageGaps: [],
   };
   input.stripe.set("synthetic", Object.assign(state, stripe));
@@ -110,65 +125,74 @@ void test("all five shown: the person is cleared, and the receipt says what they
   assert.equal(candidate.group, "delete");
   assert.deepEqual(candidate.blockers, []);
   assert.deepEqual(candidate.clearedDespiteEarlierPayment, {
-    lastPaymentAt: "2026-03-14T15:09:26.535Z",
+    deletedAt: ERASED,
+    deletionSource: "axiom-completed-deletion-start",
+    lastPaymentAt: "2026-03-14T15:09:26.000Z",
     kinds: ["bought", "plan"],
+    charges: [
+      { id: "ch_course", amountRefunded: 0 },
+      { id: "ch_plan", amountRefunded: 0 },
+    ],
   });
-  // The receipt has the day only.
+  // The receipt has days only, and no charge ids.
   assert.deepEqual(target.clearedDespiteEarlierPayment, {
+    deletedOn: "2026-06-01",
+    deletionSource: "axiom-completed-deletion-start",
     lastPaymentOn: "2026-03-14",
     kinds: ["bought", "plan"],
   });
+  const custody = await planned({ facts: { authoritySource: "custody-erase-receipt" } });
+  assert.equal(
+    custody.target.clearedDespiteEarlierPayment?.deletionSource,
+    "custody-erase-receipt",
+  );
 });
 
-void test("each way of paying gets its kind", async () => {
-  const refunded = { purchase: { status: "Refunded" } };
-  const noCharge = { recentPaid: false, earlierCharges: [] };
-  const inRails = (selfInitiated?: boolean): Case => ({
-    ...refunded,
-    stripe: noCharge,
-    facts: {
-      purchases: [
-        {
-          createdAt: "2026-05-31T23:59:59.999Z",
-          unrefunded: true,
-          ...(selfInitiated === undefined ? {} : { selfInitiated }),
-        },
-      ],
-    },
-  });
-  const cases: [string, Case, string[]][] = [
-    ["a plan that ended", refunded, ["plan"]],
-    ["something bought for good", { stripe: noCharge }, ["bought"]],
-    [
-      "a plan's own purchase row",
-      { stripe: noCharge, charge: { merchantSubscriptionId: "plan" } },
-      ["plan"],
-    ],
-    [
-      "a purchase without its charge",
-      { stripe: noCharge, purchase: { merchantChargeId: null } },
-      ["unknown"],
-    ],
-    ["bought in Rails", inRails(true), ["bought"]],
-    ["a gift in Rails", inRails(false), ["gift"]],
-    ["Rails doesn't say", inRails(), ["unknown"]],
-    [
-      "one payment, both here and at Stripe",
+const inRails = (purchase: Partial<RailsFacts["purchases"][number]>): Case => ({
+  purchase: { status: "Refunded" },
+  facts: {
+    purchases: [
       {
-        stripe: {
-          earlierCharges: [
-            { id: "ch_course", at: Date.parse("2026-03-14T15:09:26Z"), kind: "plan" },
-          ],
-        },
+        createdAt: "2026-03-14T15:09:27.000Z",
+        unrefunded: true,
+        selfInitiated: true,
+        ...purchase,
       },
-      ["plan"],
     ],
-  ];
-  await sequence(cases, async ([name, input, kinds]) => {
+  },
+});
+void test("a purchase clears only if Stripe showed its charge", async () => {
+  const kinds = async (input: Case) => {
     const { candidate } = await planned(input);
-    assert.equal(candidate.group, "delete", name);
-    assert.deepEqual(candidate.clearedDespiteEarlierPayment?.kinds, kinds, name);
-  });
+    assert.equal(
+      candidate.group === "delete",
+      candidate.clearedDespiteEarlierPayment !== undefined,
+    );
+    return candidate.clearedDespiteEarlierPayment?.kinds ?? candidate.group;
+  };
+  assert.deepEqual(await kinds({ stripe: { earlierCharges: [COURSE] } }), ["bought"]);
+  assert.deepEqual(await kinds(inRails({ chargeId: "ch_course" })), ["bought", "plan"]);
+  const held: [string, Case][] = [
+    ["not among the charges", { stripe: { earlierCharges: [PLAN] } }],
+    ["without its charge", { purchase: { merchantChargeId: null } }],
+    ["whose charge row is gone", { purchase: { merchantChargeId: "gone" } }],
+    ["in Rails, not among the charges", inRails({ chargeId: "ch_elsewhere" })],
+    ["in Rails without a charge", inRails({ chargeId: null })],
+    ["in Rails, from evidence that doesn't say", inRails({})],
+    ["a gift", inRails({ selfInitiated: false })],
+  ];
+  await sequence(held, async ([name, input]) => assert.equal(await kinds(input), "paid", name));
+  // One that didn't hold anybody before needs no charge: refunded, or over a year old.
+  const cleared: [string, Case][] = [
+    ["refunded here", { purchase: { status: "Refunded", merchantChargeId: null } }],
+    ["refunded in Rails", inRails({ unrefunded: false, chargeId: null })],
+    ["old, here", { purchase: { createdAt: "2019-05-04 10:00:00.000", merchantChargeId: null } }],
+    ["old, in Rails", inRails({ createdAt: "2019-05-04T10:00:00.000Z", chargeId: null })],
+    ["an old gift", inRails({ createdAt: "2017-12-20T10:00:00.000Z", selfInitiated: false })],
+  ];
+  await sequence(cleared, async ([name, input]) =>
+    assert.deepEqual(await kinds(input), ["bought", "plan"], name),
+  );
 });
 
 void test("any one condition not shown keeps the person in paid, without a mark", async () => {
@@ -187,6 +211,12 @@ void test("any one condition not shown keeps the person in paid, without a mark"
     ["disputes nobody read", { stripe: { openDisputes: undefined } }],
     ["a payment at Stripe since the deletion", { stripe: { paidSinceErasure: true } }],
     ["nobody looked for one", { stripe: { paidSinceErasure: undefined } }],
+    ["money on its way", { stripe: { moneyInFlight: true } }],
+    ["nobody looked for that", { stripe: { moneyInFlight: undefined } }],
+    [
+      "a charge from the deletion's own second",
+      { stripe: { earlierCharges: [COURSE, { ...PLAN, at: time(ERASED) - 999 }] } },
+    ],
     ["a purchase here since then", { purchase: { createdAt: "2026-06-01 00:00:00.001" } }],
     ["one at the very moment", { purchase: { createdAt: "2026-06-01 00:00:00.000" } }],
     [
@@ -234,7 +264,31 @@ void test("any one condition not shown keeps the person in paid, without a mark"
   assert.equal(undated.candidate.clearedDespiteEarlierPayment, undefined);
 });
 
+void test("the rule itself has no answer for somebody with a live plan", async () => {
+  const answer = async (input: Case) => {
+    const { facts, stripe } = await person(input);
+    return earlierPaymentOnly({
+      erasedAt: time(ERASED),
+      asOf: AS_OF,
+      rails: facts,
+      stripe: stripe.get("synthetic"),
+      purchases: [],
+      charges: [],
+      subscriptions: [],
+    });
+  };
+  assert.notEqual(await answer({}), null);
+  assert.equal(await answer({ stripe: { live: 1 } }), null);
+  const live = { createdAt: "2024-01-01T00:00:00.000Z", live: true };
+  assert.equal(await answer({ facts: { subscriptions: [live] } }), null);
+});
+
 void test("the rule takes away only the payment: a return or a renewal afterwards still holds", async () => {
+  // A plan started and ended after the deletion, without a payment.
+  const trial = await planned({ stripe: { latest: time("2026-07-01T00:00:00Z") } });
+  assert.equal(trial.candidate.group, "returned");
+  const trialHere = await planned({ subscription: { createdAt: "2026-07-01 00:00:00.000" } });
+  assert.equal(trialHere.candidate.group, "returned");
   const returned = await planned({ facts: { activityAfterDeletion: 1 } });
   assert.equal(returned.candidate.group, "returned");
   assert.equal(returned.candidate.clearedDespiteEarlierPayment, undefined);
@@ -281,7 +335,7 @@ void test("a payment that never held anybody leaves no mark, and older purchases
 
 /** One plan payment at this time. */
 const planPaidAt = (iso: string): Case => ({
-  stripe: { earlierCharges: [{ id: "ch_plan", at: Date.parse(iso), kind: "plan" }] },
+  stripe: { earlierCharges: [COURSE, { ...PLAN, at: time(iso) }] },
 });
 
 void test("the commitment covers the mark to the millisecond, so a changed one can't be applied", async () => {
@@ -289,16 +343,14 @@ void test("the commitment covers the mark to the millisecond, so a changed one c
   const last = await commitment(planPaidAt("2026-04-01T00:00:00.000Z"));
   assert.equal(await commitment(planPaidAt("2026-04-01T00:00:00.000Z")), last);
   assert.notEqual(await commitment(planPaidAt("2026-04-01T00:00:00.001Z")), last);
-  assert.notEqual(
-    await commitment({
-      stripe: {
-        earlierCharges: [
-          { id: "ch_plan", at: Date.parse("2026-04-01T00:00:00Z"), kind: "unknown" },
-        ],
-      },
-    }),
-    last,
-  );
+  const other = async (charges: State["earlierCharges"]) =>
+    commitment({ stripe: { earlierCharges: charges } });
+  const base = await other([PLAN, COURSE]);
+  assert.equal(await other([COURSE, PLAN]), base, "in any order");
+  assert.notEqual(await other([{ ...PLAN, kind: "unknown" }, COURSE]), base);
+  // Neither of these changes the day or the kinds in the receipt.
+  assert.notEqual(await other([{ ...PLAN, amountRefunded: 100 }, COURSE]), base, "a part refunded");
+  assert.notEqual(await other([PLAN, { ...PLAN, id: "ch_second" }, COURSE]), base, "one more");
 });
 
 const page = (data: unknown[], has_more = false) => Response.json({ data, has_more });
@@ -308,6 +360,9 @@ async function askStripe(
   input: {
     charges?: Record<string, unknown>[];
     disputes?: Dispute[] | "fails" | "never ends";
+    /** Rows by path and status filter: "invoices open", "invoices draft", "payment_intents". */
+    unfinished?: Record<string, Record<string, unknown>[] | "fails">;
+    guests?: Record<string, unknown>[];
     subscription?: string;
     identity?: Partial<BillingIdentity>;
     facts?: Partial<RailsFacts>;
@@ -316,6 +371,7 @@ async function askStripe(
   const { facts } = await person(input.facts ? { facts: input.facts } : {});
   const email = "preaxiom@example.invalid";
   let disputeReads = 0;
+  const lateReads: string[] = [];
   const evidence = await readStripe({
     key: "synthetic",
     hmacKey: key,
@@ -355,18 +411,28 @@ async function askStripe(
           })),
         );
       }
+      if (url.pathname === "/v1/invoices" || url.pathname === "/v1/payment_intents") {
+        assert.equal(url.searchParams.get("customer"), "cus_x");
+        const name = [url.pathname.slice(4), url.searchParams.get("status")]
+          .filter((part) => part !== null)
+          .join(" ");
+        lateReads.push(name);
+        const rows = input.unfinished?.[name] ?? [];
+        return rows === "fails" ? new Response("", { status: 403 }) : page(rows);
+      }
       if (url.pathname === "/v1/subscriptions")
         return page([
           { id: "sub_x", created: 1_700_000_000, status: input.subscription ?? "canceled" },
         ]);
       if (url.pathname === "/v1/charges" && url.searchParams.has("customer"))
         return page(input.charges ?? [charge("2026-02-01T09:30:00Z", { subscription: "sub_x" })]);
+      if (url.pathname === "/v1/charges") return page(input.guests ?? []);
       return page([]);
     },
   });
   const state = evidence.get("synthetic");
   assert.ok(state);
-  return { state, disputeReads };
+  return { state, disputeReads, lateReads };
 }
 let charges = 0;
 const charge = (
@@ -377,6 +443,8 @@ const charge = (
   id: `ch_${++charges}`,
   created: Date.parse(at) / 1000,
   paid: true,
+  status: "succeeded",
+  captured: true,
   refunded: false,
   customer: "cus_x",
   ...(invoice === undefined
@@ -397,7 +465,7 @@ void test("Stripe's charges: earlier ones with their kind, and anything since th
       charge("2026-02-04T00:00:00Z", "in_unread"),
       charge("2026-02-05T00:00:00Z"),
       charge("2026-02-06T00:00:00Z", null, { refunded: true }),
-      charge("2026-02-07T00:00:00Z", null, { paid: false }),
+      charge("2026-02-07T00:00:00Z", null, { paid: false, status: "failed" }),
       charge("2026-05-31T23:59:59Z", null),
     ],
   });
@@ -427,7 +495,7 @@ void test("Stripe's charges: earlier ones with their kind, and anything since th
     true,
   );
   assert.equal(await since("2026-07-01T00:00:00Z", { refunded: true }), true);
-  assert.equal(await since("2026-07-01T00:00:00Z", { paid: false }), false);
+  assert.equal(await since("2026-07-01T00:00:00Z", { paid: false, status: "failed" }), false);
 });
 
 void test("open disputes are read once an earlier payment would hold the person, and only then", async () => {
@@ -497,7 +565,112 @@ void test("a dispute list that fails, stops early or hides an owner counts as un
     // So it can't take anybody else out of the group they have today.
     assert.equal(state.complete, true, name);
     assert.deepEqual(state.coverageGaps, [], name);
-    const { candidate } = await planned({ stripe: { ...state, openDisputes: state.openDisputes } });
+    const { candidate } = await planned({
+      purchase: { status: "Refunded" },
+      stripe: { ...state, openDisputes: state.openDisputes, moneyInFlight: false },
+    });
     assert.equal(candidate.group, "paid", name);
   });
+});
+
+void test("a charge that isn't over keeps the person held", async () => {
+  const flight = async (more: Record<string, unknown>, when = "2026-07-01T00:00:00Z") =>
+    (await askStripe({ charges: [charge("2026-02-01T00:00:00Z", null), charge(when, null, more)] }))
+      .state.moneyInFlight;
+  const before = "2026-03-01T00:00:00Z";
+  assert.equal(
+    await flight({ paid: false, status: "pending" }),
+    true,
+    "a debit since the deletion",
+  );
+  assert.equal(await flight({ paid: false, status: "pending" }, before), true, "one from before");
+  assert.equal(await flight({ captured: false }, before), true, "authorized, not captured");
+  assert.equal(await flight({ status: "brand_new" }, before), true, "a state we don't know");
+  assert.equal(await flight({ status: undefined }, before), true, "a state nobody read");
+  assert.equal(await flight({ captured: undefined }, before), true, "a capture nobody read");
+  assert.equal(await flight({ paid: false, status: "failed" }), false, "one that failed");
+  assert.equal(await flight({ captured: false, refunded: true }, before), false, "one let go");
+  const guest = charge("2026-07-01T00:00:00Z", null, {
+    customer: null,
+    paid: false,
+    status: "pending",
+    receipt_email: "preaxiom@example.invalid",
+  });
+  assert.equal((await askStripe({ guests: [guest] })).state.moneyInFlight, true, "as a guest");
+});
+
+const intent = (status: string | null) => ({ payment_intents: [{ id: "pi_x", status }] });
+void test("invoices and payments that aren't over are read for whoever is about to be cleared, and nobody else", async () => {
+  const all = ["invoices open", "invoices draft", "payment_intents"];
+  const clean = await askStripe();
+  assert.deepEqual(clean.lateReads, all);
+  assert.equal(clean.state.moneyInFlight, false);
+  const found: Record<string, Record<string, unknown>[]>[] = [
+    { "invoices open": [{ id: "in_x", status: "open" }] },
+    { "invoices draft": [{ id: "in_x", status: "draft" }] },
+    ...["processing", "requires_capture", "requires_action", "brand_new", null].map(intent),
+  ];
+  await sequence(found, async (unfinished) =>
+    assert.equal(
+      (await askStripe({ unfinished })).state.moneyInFlight,
+      true,
+      JSON.stringify(unfinished),
+    ),
+  );
+  // Over, or left behind at a checkout: the person would have to start again.
+  await sequence(
+    ["succeeded", "canceled", "requires_payment_method", "requires_confirmation"],
+    async (status) =>
+      assert.equal(
+        (await askStripe({ unfinished: intent(status) })).state.moneyInFlight,
+        false,
+        status,
+      ),
+  );
+  await sequence(all, async (name) => {
+    const { state } = await askStripe({ unfinished: { [name]: "fails" } });
+    assert.equal(state.moneyInFlight, undefined, `${name} refused`);
+    assert.equal(state.complete, true, "and nothing else changes");
+    assert.deepEqual(state.coverageGaps, []);
+  });
+  const others: [string, Parameters<typeof askStripe>[0]][] = [
+    ["no payment", { charges: [] }],
+    ["a live plan", { subscription: "active" }],
+    ["a payment since the deletion", { charges: [charge("2026-07-01T00:00:00Z", null)] }],
+    ["an open dispute", { disputes: [{ status: "under_review", customer: "cus_x" }] }],
+    ["disputes nobody could read", { disputes: "fails" }],
+    ["an incomplete answer", { facts: { coverage: "partial" } }],
+  ];
+  await sequence(others, async ([name, input]) =>
+    assert.deepEqual((await askStripe(input)).lateReads, [], name),
+  );
+});
+
+void test("the deletion's time means the same in every time zone, also without a zone in it", async () => {
+  const zone = process.env["TZ"];
+  const paid = async (when: string) =>
+    (
+      await askStripe({
+        facts: { erasureAt: "2026-05-01 10:00:00" },
+        charges: [charge(when, null)],
+      })
+    ).state;
+  try {
+    await sequence(["America/Los_Angeles", "Asia/Kolkata", "UTC"], async (name) => {
+      process.env["TZ"] = name;
+      assert.equal((await paid("2026-05-01T13:00:00Z")).paidSinceErasure, true, name);
+      const earlier = await paid("2026-05-01T07:00:00Z");
+      assert.equal(earlier.paidSinceErasure, false, name);
+      assert.equal(earlier.earlierCharges?.length, 1, name);
+    });
+  } finally {
+    if (zone === undefined) delete process.env["TZ"];
+    else process.env["TZ"] = zone;
+  }
+});
+
+void test("an incomplete answer never says that nothing was paid since", async () => {
+  const { state } = await askStripe({ facts: { coverage: "partial" } });
+  assert.equal(Object.hasOwn(state, "paidSinceErasure"), false);
+  assert.equal(Object.hasOwn(state, "moneyInFlight"), false);
 });

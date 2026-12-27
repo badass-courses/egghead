@@ -83,12 +83,15 @@ const importedRow = async (f: Fixture) =>
         .transform((text) => z.record(z.string(), z.unknown()).parse(JSON.parse(text))),
     })
     .parse((await queryRows(f.db, "SELECT * FROM egghead_ResourceProgress", []))[0]);
+const receiptSchema = z.object({
+  targets: z.array(z.object({ group: z.string(), ignoredImportRows: z.number().optional() })),
+});
+const targetOf = async (f: Fixture) =>
+  receiptSchema.parse(JSON.parse(await readFile(f.out, "utf8"))).targets[0];
 /** The dry run's group for the one person. */
 async function groupOf(f: Fixture) {
   await runCli([...f.args, "--out", f.out], f.env, { http, emit });
-  return z
-    .object({ targets: z.array(z.object({ group: z.string() })) })
-    .parse(JSON.parse(await readFile(f.out, "utf8"))).targets[0]?.group;
+  return (await targetOf(f))?.group;
 }
 
 void test("a row only the import wrote after the deletion doesn't hold the person, and it goes with them", async () =>
@@ -98,6 +101,8 @@ void test("a row only the import wrote after the deletion doesn't hold the perso
     assert.ok(row.createdAt > "2023-01-01" && row.updatedAt > "2023-01-01");
     assert.equal(row.completedAt, "2021-05-04 10:00:00.000");
     await f.dry();
+    // The receipt says that something was left out.
+    assert.equal((await targetOf(f))?.ignoredImportRows, 1);
     assert.equal(await runCli((await f.applyArgs()).argv, f.env, { http, emit }), 0);
     assert.equal(await usersNamed(f, "target"), 0);
     assert.equal(await count(f, "SELECT COUNT(*) AS n FROM egghead_ResourceProgress"), 0);

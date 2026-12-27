@@ -460,6 +460,8 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     returnedChargeIds: [],
     earlierCharges: [],
     paidSinceErasure: true,
+    // The fixture's charge has no status.
+    moneyInFlight: true,
     recentPaid: true,
     complete: true,
     coverageGaps: [],

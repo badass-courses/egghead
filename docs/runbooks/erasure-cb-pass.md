@@ -97,6 +97,10 @@ Every live-subscription, confirmed-renewal, unresolved-paid-charge-origin or rec
 - `fields.railsImport.at`, the time the import wrote, is exactly the row's `updatedAt`, to the millisecond;
 - `fields.railsImport.action` is `insert`, and there is no `prior`. The import writes `prior` when the row was there before.
 
+`createdAt` counts after all if it's more than a minute away from the import's own time. The database sets it while the import inserts the row, so the two are normally a fraction of a second apart.
+
+The receipt has `ignoredImportRows` on the target: how many rows dated after the deletion were left out this way. It's part of the commitment.
+
 **When they finished the lesson always counts.** A `completedAt` after the deletion is a return, whoever wrote the row. The import uses its own time as `completedAt` when Rails has no date at all, so such a row still holds the person.
 
 Finishing a lesson, taking that back and reviewing a course all move `updatedAt`, so the row counts again from then on. The site can also save a lesson only if it isn't saved yet, and that leaves an imported row exactly as it is. That save isn't noticed. A session or a verified address after the deletion still is.
@@ -132,26 +136,32 @@ This rule needs both halves. If a link sign-in ever stops storing the token, or 
 
 ### Paid before the deletion
 
-A payment holds somebody for a year. If all of it is from before their own deletion, it no longer does. All five have to be shown. If one can't be, the person stays `paid`:
+A payment holds somebody for a year. If all of it is from before their own deletion, it no longer does. All six have to be shown. If one can't be, the person stays `paid`:
 
 1. **The deletion has its own date,** from the log or a custody receipt.
 2. **No plan is live** at Stripe, in Rails or here. At Stripe, `active`, `trialing`, `past_due` and `unpaid` are live. Here, only `canceled` and `incomplete_expired` count as ended, and a status in the row's JSON has to be one of them too.
 3. **Open disputes were read, and there is none.** Every state except `won`, `lost` and `warning_closed` counts as open, also one this code doesn't know.
 4. **Nothing was paid or bought since the deletion,** not even something refunded later. A payment without a date counts as after it. So does a Stripe charge from the same second.
-5. **Stripe's answer is complete,** without a gap.
+5. **No money is on its way.** No charge is pending or waiting to be captured, no invoice is open or a draft, and no payment is still running. An attempt left behind at a checkout doesn't count: the person would have to start again.
+6. **Stripe's answer is complete,** without a gap, and it shows the charge for every purchase from the last year that wasn't refunded, here and in Rails. If one is missing, we may be looking at another Stripe customer than the one who paid. A gift, or a purchase that cost nothing, has no charge of theirs, so it holds the person as before.
 
 The rule takes away only the payment. A return or anything else that holds the person still does. It doesn't apply to people without a deletion date, to those with a newer Rails account on the address, or to CourseBuilder-native requests. Those keep their own rules.
 
 **The dispute list** is read once in the dry run, and only if somebody has such a payment and nothing else at Stripe already holds them. It is read again just before each of those people is deleted. It ends after 100 pages of 100. If it's longer, fails, or has an open dispute without an owner, it counts as unread. Then nobody is cleared by this rule, and everyone else keeps their group.
 
+**Open and draft invoices and running payments** are read last, for each Stripe customer of whoever is about to be cleared, and for nobody else. The Stripe key needs read access to invoices and PaymentIntents for that. If a read fails, that person stays `paid`.
+
+**The Rails evidence** carries the Stripe charge of each Rails purchase as `chargeId`. Evidence made before that has none, so everybody with a Rails purchase from the last year stays `paid` with it.
+
 **In the receipt,** whoever is cleared only by this rule has `clearedDespiteEarlierPayment` on their target:
 
+- `deletedOn` and `deletionSource`: the day of the deletion and where the date comes from. Compare it with the next one: a payment shortly before the deletion can mean the date is too late.
 - `lastPaymentOn`: the day of their last payment.
-- `kinds`: what they paid for in the last year. `plan` is a plan that ended, `bought` is something bought once and for good, `gift` is a gift they claimed in Rails, and `unknown` means neither Stripe nor the rows say.
+- `kinds`: what they paid for in the last year. `plan` is a plan that ended, `bought` is something bought once and for good, and `unknown` means Stripe didn't say.
 
-The commitment has the exact time. If a payment, a refund or a dispute comes in after the dry run, the apply refuses with `DELETE_SET_DRIFT`, or holds that person with `PER_USER_DELETE_DRIFT` if it comes in during the run.
+The commitment has the exact times, and the id of each earlier charge with the amount refunded. If a payment, a refund (also of a part), a dispute or an open invoice comes in after the dry run, the apply refuses with `DELETE_SET_DRIFT`, or holds that person with `PER_USER_DELETE_DRIFT` if it comes in during the run.
 
-`olderPurchases` on a target lists purchases here or in Rails that are more than a year old and weren't refunded, with day, kind and place. It is only information: it holds nobody and isn't in the commitment. It isn't complete either, because the pass doesn't ask Stripe about payments that old. Neither list says what the product was.
+`olderPurchases` on a target lists purchases here or in Rails that are more than a year old and weren't refunded, with day, kind and place. Here `gift` is a gift they claimed in Rails. It is only information: it holds nobody and isn't in the commitment. It isn't complete either, because the pass doesn't ask Stripe about payments that old. Neither list says what the product was.
 
 ### Pre-Axiom own-login binding authority (desk policy)
 

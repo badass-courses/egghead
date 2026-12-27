@@ -134,6 +134,12 @@ export const railsFactSchema = z.object({
       createdAt: z.iso.datetime(),
       unrefunded: z.boolean(),
       selfInitiated: z.boolean().default(false),
+      /** The Stripe charge Rails has for it. Absent in older evidence. */
+      chargeId: z
+        .string()
+        .regex(/^(?:ch|py)_[A-Za-z0-9]+$/)
+        .nullable()
+        .optional(),
     }),
   ),
   coverage: z.enum(["complete", "partial"]),

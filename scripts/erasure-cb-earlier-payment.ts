@@ -8,11 +8,23 @@ const YEAR = 365 * 86400000;
 export const isWithinAYear = (at: number | null, asOf: number): boolean =>
   at !== null && at >= asOf - YEAR;
 
-/** What was paid for: a plan, one thing bought for good, a gift they got, or it isn't clear. */
+/** What it was: a plan, one thing bought for good, a gift they got, or it isn't clear. */
 export type PaymentKind = "plan" | "bought" | "gift" | "unknown";
 /** One payment from before the deletion, as Stripe has it. */
-export type EarlierCharge = { id: string; at: number; kind: PaymentKind };
-export type EarlierPayment = { lastPaymentAt: string; kinds: PaymentKind[] };
+export type EarlierCharge = {
+  id: string;
+  at: number;
+  kind: PaymentKind;
+  amountRefunded: number | null;
+};
+export type EarlierPayment = {
+  deletedAt: string;
+  deletionSource: string;
+  lastPaymentAt: string;
+  kinds: PaymentKind[];
+  /** Every earlier charge with what was refunded of it. In the commitment, not in the receipt. */
+  charges: { id: string; amountRefunded: number | null }[];
+};
 export type OlderPurchase = { at: string; kind: PaymentKind; from: "new-site" | "rails" };
 
 /**
@@ -53,8 +65,10 @@ const railsKind = (purchase: RailsFacts["purchases"][number]): PaymentKind =>
  * - the deletion has its own date;
  * - no plan is live at Stripe, in Rails or here;
  * - open disputes were read, and there is none;
- * - nothing was paid or bought since the deletion. A payment without a date
- *   counts as after it;
+ * - nothing was paid or bought since the deletion, and no money is on its way. A
+ *   payment without a date counts as after it;
+ * - Stripe showed the charge for every purchase we know of. If one is missing, we
+ *   may be looking at another customer than the one who paid;
  * - Stripe's answer is complete.
  */
 export function earlierPaymentOnly(input: {
@@ -82,6 +96,8 @@ export function earlierPaymentOnly(input: {
   };
   if (
     stripe.paidSinceErasure !== false ||
+    stripe.moneyInFlight !== false ||
+    !(stripe.earlierCharges ?? []).every((charge) => charge.at + 1000 <= erasedAt) ||
     ![...purchases, ...charges].every((row) => isEarlier(row["createdAt"])) ||
     !rails.purchases.every((purchase) => isEarlier(purchase.createdAt))
   )
@@ -89,28 +105,28 @@ export function earlierPaymentOnly(input: {
   if (stripe.complete !== true || stripe.coverageGaps?.length) return null;
 
   const atStripe = stripe.earlierCharges ?? [];
-  const known = new Set<unknown>(atStripe.map((charge) => charge.id));
-  const payments = [
-    ...atStripe,
+  const shown = new Set<unknown>(atStripe.map((charge) => charge.id));
+  const chargeIds = [
     ...purchases
-      .filter(
-        (row) =>
-          row["status"] !== "Refunded" &&
-          // The same payment, which Stripe describes better.
-          !charges.some(
-            (charge) => charge["id"] === row["merchantChargeId"] && known.has(charge["identifier"]),
-          ),
-      )
-      .map((row) => ({ at: date(row["createdAt"]) ?? NaN, kind: purchaseKind(row, charges) })),
+      .filter((row) => row["status"] !== "Refunded" && isWithinAYear(date(row["createdAt"]), asOf))
+      .map(
+        (row) => charges.find((charge) => charge["id"] === row["merchantChargeId"])?.["identifier"],
+      ),
     ...rails.purchases
-      .filter((purchase) => purchase.unrefunded)
-      .map((purchase) => ({ at: date(purchase.createdAt) ?? NaN, kind: railsKind(purchase) })),
-  ].filter((payment) => isWithinAYear(payment.at, asOf));
-  // Something else made them `paid`, so this rule has nothing to say.
+      .filter((purchase) => purchase.unrefunded && isWithinAYear(date(purchase.createdAt), asOf))
+      .map((purchase) => purchase.chargeId),
+  ];
+  if (!chargeIds.every((id) => shown.has(id))) return null;
+  const payments = atStripe.filter((charge) => isWithinAYear(charge.at, asOf));
   if (!payments.length) return null;
   return {
+    deletedAt: new Date(erasedAt).toISOString(),
+    deletionSource: rails.authoritySource ?? "axiom-completed-deletion-start",
     lastPaymentAt: new Date(Math.max(...payments.map((payment) => payment.at))).toISOString(),
     kinds: [...new Set(payments.map((payment) => payment.kind))].toSorted(),
+    charges: atStripe
+      .map(({ id, amountRefunded }) => ({ id, amountRefunded }))
+      .toSorted((a, b) => a.id.localeCompare(b.id)),
   };
 }
 
