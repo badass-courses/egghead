@@ -33,9 +33,9 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 | Class    | Rows | Meaning                                                                                                                   |
 | -------- | ---: | ------------------------------------------------------------------------------------------------------------------------- |
 | served   |   49 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
-| redirect |  113 | Moved to a CourseBuilder URL.                                                                                             |
+| redirect |  114 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
 | retire   |   60 | 410 on purpose.                                                                                                           |
-| build    |   25 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
+| build    |   24 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
 
 ## Behavior to know before the flip
 
@@ -53,6 +53,7 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 - Browsers cache 308s indefinitely. Reverting a wrong redirect does not reach visitors who already followed it. Retired 410s are cached for one hour.
 - The FAQ still links to `/invoices`. Sign-in returns there. Billing owners can open Stripe through their profile. Support handles older and workshop receipts, gift redemption and team ownership transfers.
 - The public proxy returns a temporary redirect for old invoice, gift and transfer links before rendering. It drops the ID and query and sets `no-referrer`. The landing pages are excluded from indexing. The lifetime sale is closed. `/pricing/forever` and `/confirm/forever` explain how to check access. `/forever` still goes to pricing and `/forever/email` goes home.
+- Mail sent before the move links to `/unsubscribed` and `/confirmed`, with the reader's contact ID in the query. The public proxy sends GET and HEAD to the same path on `https://beta.egghead.io`, where the old app does the work: 307, the query unchanged, `no-store` and `no-referrer`. Other methods get a 405. Don't ship this, or bring it back, while beta.egghead.io sends those paths to egghead.io: the two would redirect to each other forever. The app's own code logs neither the path nor the query.
 - Rolling back: route parity landed as squash merge `4e3af32` (#49). Revert that commit to undo all of it; reverting a later fix commit undoes only that fix.
 - The tests prove a URL reaches a route, not that the route has content. Root slugs such as `/some-course~abc12` always match `/[slug]`, so a redirect to a slug that is not in the database passes and 404s live.
 
@@ -69,5 +70,4 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 | workshop-reference   |    7 | 4–6                | Codex and Software Factory power-user reference pages sold with workshops.                        |
 | integration-webhooks |    3 | 1–2 plus decisions | Re-point or drop Mux, Deepgram and Transloadit callbacks (L10).                                   |
 | short-urls           |    1 | 2–3                | `/s/:id`; needs a Rails short-link export.                                                        |
-| crm-unsubscribe      |    1 | 1–2                | `/unsubscribed` after a Customer.io decision.                                                     |
 | static-pages         |    1 | 1–2                | `/write-for-egghead` uses form components.                                                        |

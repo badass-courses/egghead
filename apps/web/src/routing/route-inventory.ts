@@ -7,14 +7,15 @@
 //
 // - served:   a CourseBuilder route answers the same path ("public" means a
 //             file in apps/web/public, copied from egghead-next public/).
-// - redirect: Next config or the public proxy moves it to a CourseBuilder URL.
+// - redirect: Next config or the public proxy moves it to a CourseBuilder URL,
+//             or, for old mail links, to the same page on the old app.
 // - retire:   a rule in legacy-redirects.ts answers 410; the reason stays in the table.
 // - build:    nothing answers yet; a follow-up lane owns it.
 //
 // test/routing/route-parity.test.ts walks every row against the real Next
 // config and the app route tree, so a route that goes missing fails the test.
 
-import type { LegacyRedirectId, RetiredRouteId } from "./legacy-redirects";
+import { OLD_MAIL_ORIGIN, type LegacyRedirectId, type RetiredRouteId } from "./legacy-redirects";
 
 export const ROUTE_INVENTORY_SOURCE = {
   repo: "skillrecordings/egghead-next",
@@ -39,7 +40,6 @@ export type FollowUpLane =
   | "saml-sso"
   | "downloads"
   | "short-urls"
-  | "crm-unsubscribe"
   | "static-pages"
   | "workshop-reference"
   | "integration-webhooks";
@@ -48,7 +48,7 @@ export type Disposition =
   | { readonly class: "served"; readonly cbRoute: string }
   | {
       readonly class: "redirect";
-      readonly rule: LegacyRedirectId | "proxy";
+      readonly rule: LegacyRedirectId | "proxy" | "old-mail";
       readonly destination: string;
     }
   | { readonly class: "retire"; readonly rule: RetiredRouteId }
@@ -75,6 +75,11 @@ const proxyRedirect = (destination: string): Disposition => ({
   class: "redirect",
   rule: "proxy",
   destination,
+});
+const oldMail = (path: string): Disposition => ({
+  class: "redirect",
+  rule: "old-mail",
+  destination: `${OLD_MAIL_ORIGIN}${path}`,
 });
 const retire = (rule: RetiredRouteId): Disposition => ({ class: "retire", rule });
 const build = (lane: FollowUpLane, note: string): Disposition => ({ class: "build", lane, note });
@@ -643,15 +648,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/account-ownership-transfer/abc123",
     proxyRedirect("/account-ownership-transfer"),
   ),
-  page(
-    "/unsubscribed",
-    "unsubscribed.tsx",
-    "/unsubscribed",
-    build(
-      "crm-unsubscribe",
-      "Customer.io unsubscribe landing that also identifies the subscriber; needs a Customer.io owner decision.",
-    ),
-  ),
+  page("/unsubscribed", "unsubscribed.tsx", "/unsubscribed", oldMail("/unsubscribed")),
 
   // Commerce.
   page("/pricing", "pricing/index.tsx", "/pricing", served("/pricing")),
@@ -665,7 +662,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     },
   ),
   page("/confirm", "confirm.tsx", "/confirm", redirect("confirm", "/profile")),
-  page("/confirmed", "confirmed.tsx", "/confirmed", redirect("confirmed", "/profile")),
+  page("/confirmed", "confirmed.tsx", "/confirmed", oldMail("/confirmed")),
   page(
     "/confirm/membership",
     "confirm/membership.tsx",
