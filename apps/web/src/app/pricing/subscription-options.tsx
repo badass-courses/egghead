@@ -100,7 +100,8 @@ export function SubscriptionOptions({
   const regional = teamPurchase || !checkoutAvailable ? null : selectedOption.regional;
   const picked = regional && useRegional ? regional : selectedOption.discount;
   const unavailable = picked === "unavailable";
-  const discount = picked === "unavailable" ? null : picked;
+  // A discount's total is for one person, and checkout takes none for a team.
+  const discount = picked === "unavailable" || teamPurchase ? null : picked;
   const quotedCents = discount?.total ?? unitCents * quantity;
   const pricePerSeat = selectedOption.volume
     ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(unitCents / 100)

@@ -31,27 +31,37 @@ import { NativeSignupForm } from "../../src/app/pricing/native-signup-form";
 import { SubscriptionOptions } from "../../src/app/pricing/subscription-options";
 import { startSignupQuote } from "../../src/signup/signup-discount";
 import { pricesFor } from "../../src/subscriptions/discount-pricing";
+import { proSeatCents } from "../../src/subscriptions/public-offer";
 
 const percentOff = Math.round(getPPPDiscountPercent("IN") * 100);
 const total = 150 * (100 - percentOff);
+const regionalRow = {
+  selection: "ppp",
+  interval: "annual",
+  coupon: "synthetic_ppp",
+  duration: { kind: "forever" },
+  expiresAt: null,
+  amount: { percentOff },
+};
+const annual = {
+  productId: "egghead-pro",
+  priceId: "egghead-pro-annual",
+  volume: "annual",
+  name: "egghead Pro",
+  description: null,
+  currency: "usd",
+  price: "$150",
+  unitAmount: 150,
+  billingInterval: "year",
+  intervalCount: 1,
+  label: "Yearly",
+} as const;
 const india = new Headers({ "x-vercel-ip-country": "IN" });
 
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  vi.stubEnv(
-    "EGGHEAD_PRO_DISCOUNTS",
-    JSON.stringify([
-      {
-        selection: "ppp",
-        interval: "annual",
-        coupon: "synthetic_ppp",
-        duration: { kind: "forever" },
-        expiresAt: null,
-        amount: { percentOff },
-      },
-    ]),
-  );
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow]));
 });
 afterEach(() => {
   hooks.slots = null;
@@ -101,17 +111,7 @@ function visit(picked: boolean) {
       regionalPicked: picked,
       options: [
         {
-          productId: "egghead-pro",
-          priceId: "egghead-pro-annual",
-          volume: "annual",
-          name: "egghead Pro",
-          description: null,
-          currency: "usd",
-          price: "$150",
-          unitAmount: 150,
-          billingInterval: "year",
-          intervalCount: 1,
-          label: "Yearly",
+          ...annual,
           ...pricesFor(picked ? { ppp: "1" } : {}, "annual", "IN"),
         },
       ],
@@ -176,4 +176,42 @@ it("keeps the pick in the form's sign-in link", () => {
   expect(buyer.signInLink()).toBe(signIn());
   buyer.tick(true);
   expect(buyer.signInLink()).toBe(signIn("&ppp=1"));
+});
+
+// The pricing page has no seats field beside a discount today. If it ever does, one
+// person's total must not stand for a team.
+it.each([
+  ["a regional link and a sale at the same price", { ppp: "1" }, "ppp"],
+  ["an ordinary sale", {}, "sale"],
+])("shows two seats at the team price with %s", (_, query, selection) => {
+  const sale = { ...regionalRow, selection: "sale", coupon: "synthetic_sale" };
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow, sale]));
+  const prices = pricesFor(query, "annual", "IN");
+  expect(prices).toMatchObject({ discount: { selection, total }, regional: null });
+  const page = mount(SubscriptionOptions);
+  const look = () =>
+    page({
+      checkoutAvailable: true,
+      configured: true,
+      defaultPriceId: annual.priceId,
+      signedIn: true,
+      regionalPicked: selection === "ppp",
+      options: [{ ...annual, ...prices }],
+    });
+  const sent = () => {
+    const { all } = look()(({ type }) => type === "form");
+    return Object.fromEntries(
+      all
+        .filter(({ type, props }) => type === "input" && props["type"] === "hidden")
+        .map(({ props }) => [props["name"], props["value"]]),
+    );
+  };
+  expect(sent()).toMatchObject({ quantity: 1, quotedCents: total, discountSelection: selection });
+  call(look()(({ props }) => props["id"] === "subscription-seats").props["onChange"], {
+    currentTarget: { valueAsNumber: 2 },
+  });
+  const team = sent();
+  expect(team).toMatchObject({ quantity: 2, quotedCents: proSeatCents("annual", 2) * 2 });
+  expect(team).not.toHaveProperty("discountSelection");
+  expect(team).not.toHaveProperty("discountKey");
 });

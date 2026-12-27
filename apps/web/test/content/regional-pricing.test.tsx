@@ -22,11 +22,13 @@ const ppp = {
   expiresAt: null,
   amount: { percentOff },
 };
-const sale = (amountOffCents: number) => ({
+const once = { kind: "once" };
+const forever = { kind: "forever" };
+const sale = (amountOffCents: number, duration: object = forever) => ({
   selection: "sale",
   interval: "annual",
   coupon: "synthetic_sale",
-  duration: { kind: "once" },
+  duration,
   expiresAt: null,
   amount: { amountOffCents },
 });
@@ -38,6 +40,7 @@ beforeEach(() => {
   catalog(ppp);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -80,7 +83,7 @@ it("keeps the usual price of a plan without one after picking it for another", (
   expect(pricesFor({ ppp: "2" }, "monthly", "IN").discount).toBe("unavailable");
 });
 
-it("is offered during a sale only when it costs less", () => {
+it("is offered during a lasting sale only when it costs less", () => {
   catalog(ppp, sale(100));
   expect(pricesFor({}, "annual", "IN")).toMatchObject({
     discount: { selection: "sale" },
@@ -93,7 +96,37 @@ it("is offered during a sale only when it costs less", () => {
   });
 });
 
-it("shows a sale that costs less to someone who picked the regional price", () => {
+it.each([
+  ["the first payment", once],
+  ["three months", { kind: "repeating", months: 3 }],
+])("is offered beside a cheaper sale for %s, and stays picked", (_, duration) => {
+  catalog(ppp, sale(14_900, duration));
+  const offered = pricesFor({}, "annual", "IN");
+  expect(offered).toMatchObject({
+    discount: { selection: "sale", total: 100, duration },
+    regional: { selection: "ppp", duration: forever },
+  });
+  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toEqual(offered);
+  // The sale as usual, with the box under it.
+  const page = render({ option: offered });
+  expect(page).toContain('name="discountSelection" value="sale"');
+  expect(page).toContain("Use the regional price");
+  const picked = render({ option: offered, picked: true });
+  expect(picked).toContain('name="discountSelection" value="ppp"');
+  expect(picked).toContain(`name="quotedCents" value="${offered.regional?.total}"`);
+});
+
+it("keeps a picked regional price without a box when a sale is cheaper only at first", () => {
+  // The country has a price but no name to show, so there is no box to go back to.
+  catalog(ppp, sale(14_900, once));
+  vi.spyOn(Intl.DisplayNames.prototype, "of").mockReturnValue(undefined);
+  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+    discount: { selection: "ppp" },
+    regional: null,
+  });
+});
+
+it("shows a lasting sale that costs less to someone who picked the regional price", () => {
   catalog(ppp, sale(14_900));
   expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
     discount: { selection: "sale", total: 100 },

@@ -40,12 +40,13 @@ export function displayDiscount(
 }
 
 /** One plan's price without and with the buyer's regional discount. The regional one
- * is offered only when it costs less than the price already shown, and never beside
- * a coupon, because the two don't add up.
+ * is never offered beside a coupon, because the two don't add up, nor when a sale
+ * that also lasts forever costs the same or less. A sale for the first payments
+ * renews at the regular price, so then the buyer sees both and chooses.
  *
  * Someone who picked it for one plan (`ppp=1`) can still look at the others: a plan
  * without one has its usual price, as long as some plan has one in this country. So
- * does a plan with a sale that costs less.
+ * does a plan with a lasting sale that costs less.
  */
 export function pricesFor(
   query: Record<string, string | string[] | undefined>,
@@ -56,12 +57,14 @@ export function pricesFor(
   if (query["coupon"] !== undefined) return { discount: asked, regional: null };
   const shown = displayDiscount({}, interval, country);
   const regional = shown === "unavailable" ? null : regionalPrice(interval, country);
-  if (!regional || shown === "unavailable" || (shown && shown.total <= regional.total)) {
+  const lasting =
+    shown && shown !== "unavailable" && shown.duration.kind === "forever" ? shown : null;
+  if (!regional || shown === "unavailable" || (lasting && lasting.total <= regional.total)) {
     const usual =
       query["ppp"] === "1" &&
       (asked === "unavailable"
         ? INTERVALS.some((plan) => regionalPrice(plan, country))
-        : asked && shown && shown !== "unavailable" && shown.total < asked.total);
+        : asked && lasting && lasting.total < asked.total);
     return { discount: usual ? shown : asked, regional: null };
   }
   return { discount: shown, regional };
