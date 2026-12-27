@@ -26,7 +26,7 @@ function setup() {
       pause_collection: null,
       items: { data: [{ quantity: 1, price: { id: "price_1", product: "prod_1" } }] },
     },
-    customer: { id: "cus_1", metadata: {} as Record<string, string> },
+    customer: { id: "cus_1", metadata: {} as Record<string, string>, deleted: false },
     site: "egghead.io",
   };
   const retrieve = vi.fn<ShadowStripeReader["retrieve"]>(async (resource) => {
@@ -134,6 +134,21 @@ describe("a payment for a plan that had already ended", () => {
       egghead_owner_generation: "1",
     };
     expect(await f.pay()).toMatchObject({ receipt: { projectionReason: "not-rails-owner" } });
+    expect(alerts()).toEqual([alarm]);
+  });
+
+  it("covers a plan whose customer was deleted in Stripe", async () => {
+    const f = setup();
+    f.state.customer.deleted = true;
+    expect(await f.pay()).toMatchObject({
+      receipt: { projectionReason: "not-rails-owner", unresolvedDeletedCustomers: 1 },
+    });
+    expect(alerts()).toEqual([alarm]);
+  });
+
+  it("raises it when the event doesn't say whether the invoice was marked by hand", async () => {
+    const f = setup();
+    await f.pay({ paid_out_of_band: undefined });
     expect(alerts()).toEqual([alarm]);
   });
 
