@@ -63,6 +63,40 @@ export function courseHomeDestination(pathname: string): string | undefined {
   return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
 }
 
+// Use the final lesson URL here. A root lesson slug can redirect again to its course.
+const movedPages = new Map<string, string>([
+  [
+    "/create-interactive-ai-tools-with-claude-codes-askuserquestion~vlf9f",
+    "/claude-code-is-a-platform-not-an-app~vlf9f",
+  ],
+  [
+    "/create-a-table-component-with-shadcn-and-tanstack-table~tpbzo",
+    "/headless-mobile-friendly-data-tables-with-tanstack-table-and-react~hrp4w/display-tabular-data-in-react-with-tanstack-table~tpbzo",
+  ],
+  [
+    "/grab-and-open-urls~51odm",
+    "/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+  ],
+  [
+    "/write-a-proprety-based-check-with-type-script-and-fast-check~3cxqa",
+    "/write-a-property-based-test-with-type-script-and-fast-check~3cxqa",
+  ],
+  [
+    "/control-ai-claude-skills-output-with-examples~vuns3",
+    "/the-essential-guide-to-claude-code-skills~7349k/control-claude-skills-output-with-references-and-examples~vuns3",
+  ],
+  [
+    "/secure-your-skills-with-custom-pre-tool-hooks~dhqko",
+    "/the-essential-guide-to-claude-code-skills~7349k/secure-your-claude-skills-with-custom-pre-tool-use-hooks~dhqko",
+  ],
+  ["/i/kent-c-dodds/atom.xml", "/i/kent-c-dodds/rss.xml"],
+]);
+
+export function movedPageDestination(pathname: string): string | undefined {
+  const path = pathname.replaceAll(/%7e/gi, "~").toLowerCase();
+  return movedPages.get(path.endsWith("/") ? path.slice(0, -1) : path);
+}
+
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
 
 // beforeFiles rewrites that serve content from another route (no 410). The
@@ -74,6 +108,10 @@ export const CONTENT_REWRITES: readonly ContentRewrite[] = [
   ...FEED_RSS_SUFFIX_REWRITES,
 ];
 
+// Leave these six paths to the proxy so they skip the old workshop slug and drop the query.
+const pastWorkshops = "(?:claude-code(?:/boss)?|cursor(?:/team)?|codex|software-factory)";
+const workshopId = `:id((?!${pastWorkshops}/?$)[^/]+)`;
+
 export const LEGACY_REDIRECTS = [
   // Workshops: egghead-next served /workshop/<id>; CourseBuilder serves /workshops/<id>.
   { id: "live-events", source: "/live-events", destination: "/workshops" },
@@ -81,17 +119,16 @@ export const LEGACY_REDIRECTS = [
   { id: "workshop-email", source: "/workshop/email", destination: "/workshops" },
   {
     id: "workshop-subpage",
-    source: "/workshop/:id/:page(boss|team)",
+    source: `/workshop/${workshopId}/:page(boss|team)`,
     destination: "/workshops/:id",
   },
   { id: "workshop-thanks", source: "/workshop/:id/thanks", destination: "/workshops/:id/thanks" },
-  { id: "workshop", source: "/workshop/:id", destination: "/workshops/:id" },
+  { id: "workshop", source: `/workshop/${workshopId}`, destination: "/workshops/:id" },
   {
     // Any other /workshop/<id>/* path keeps its workshop id. Invoices,
     // power-user reference pages and their keyframe images stay separate.
     id: "workshop-fallback",
-    source:
-      "/workshop/:id((?!invoice(?:/|$))[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)",
+    source: `/workshop/:id((?!invoice(?:/|$)|${pastWorkshops}/?$)[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)`,
     destination: "/workshops/:id",
     temporary: true,
   },
@@ -597,6 +634,12 @@ export function retiredRouteDestination(id: string) {
 // query in its server component payload even when the page ignores params.
 // Only these exact paths are recovery links. Keep other workshops untouched.
 const recoveryLinks = [
+  { source: "(?:terms|privacy-policy|terms-of-service|terms-of-use)", to: "/privacy" },
+  { source: "invoice(?:/.+)?", to: "/invoices" },
+  { source: "transaction_receipt(?:/.+)?", to: "/invoices" },
+  { source: "email-change-request(?:/.+)?", to: "/profile" },
+  { source: "gifts(?:/(?!claim(?:/|$)).+)?", to: "/gifts/claim" },
+  { source: `workshop/${pastWorkshops}`, to: "/workshops" },
   { source: "(?:invoices|workshop/(?:(?:claude-code|cursor)/)?invoice)/[^/]+", to: "/invoices" },
   { source: "gifts/claim/[^/]+", to: "/gifts/claim" },
   { source: "account-ownership-transfer/[^/]+", to: "/account-ownership-transfer" },
@@ -614,7 +657,7 @@ export function recoveryDestination(pathname: string, query: URLSearchParams, is
   for (const { pattern, to } of recoveryLinks) {
     if (pattern.test(pathname)) return to;
   }
-  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1).toLowerCase() : pathname;
+  const normalized = (pathname.endsWith("/") ? pathname.slice(0, -1) : pathname).toLowerCase();
   const page = recoveryPages.find((path) => path === normalized);
   if (!page) return null;
   if (pathname !== page) return page;
@@ -651,6 +694,9 @@ export function oldMailDestination(pathname: string, search: string) {
 const proxySlashPaths = [
   "forever",
   ...oldMailPages,
+  ...Array.from(movedPages.keys(), (path) =>
+    path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),
+  ),
   ...recoveryLinks.map(({ source }) => source),
   ...recoveryPages.map((path) => path.slice(1)),
 ].join("|");

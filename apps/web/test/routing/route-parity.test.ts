@@ -161,7 +161,128 @@ void describe("redirect rows hit their rule and land on an app route", () => {
   }
 });
 
+void describe("renamed posts and instructor feed", () => {
+  for (const spelling of [
+    "/grab-and-open-urls%7E51odm",
+    "/grab-and-open-urls%7e51odm",
+    "/GRAB-AND-OPEN-URLS~51ODM",
+    "/grab-and-open-urls%7E51odm/",
+  ]) {
+    void test(`${spelling} skips slash cleanup and drops the query`, () => {
+      const source = spelling + "?from=mail";
+      assert.equal(firstMatch(redirects, source), undefined);
+      const response = proxy(new NextRequest(`https://egghead.io${source}`));
+      assert.equal(response.status, 308);
+      assert.equal(
+        response.headers.get("location"),
+        "https://egghead.io/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+      );
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    });
+  }
+
+  for (const [path, target] of [
+    [
+      "/create-interactive-ai-tools-with-claude-codes-askuserquestion~vlf9f",
+      "/claude-code-is-a-platform-not-an-app~vlf9f",
+    ],
+    [
+      "/create-a-table-component-with-shadcn-and-tanstack-table~tpbzo",
+      "/headless-mobile-friendly-data-tables-with-tanstack-table-and-react~hrp4w/display-tabular-data-in-react-with-tanstack-table~tpbzo",
+    ],
+    [
+      "/grab-and-open-urls~51odm",
+      "/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+    ],
+    [
+      "/write-a-proprety-based-check-with-type-script-and-fast-check~3cxqa",
+      "/write-a-property-based-test-with-type-script-and-fast-check~3cxqa",
+    ],
+    [
+      "/control-ai-claude-skills-output-with-examples~vuns3",
+      "/the-essential-guide-to-claude-code-skills~7349k/control-claude-skills-output-with-references-and-examples~vuns3",
+    ],
+    [
+      "/secure-your-skills-with-custom-pre-tool-hooks~dhqko",
+      "/the-essential-guide-to-claude-code-skills~7349k/secure-your-claude-skills-with-custom-pre-tool-use-hooks~dhqko",
+    ],
+    ["/i/kent-c-dodds/atom.xml", "/i/kent-c-dodds/rss.xml"],
+  ] as const) {
+    void test(`${path} goes straight to the final address`, () => {
+      for (const suffix of ["", "/", "?from=mail", "/?from=mail"]) {
+        const source = path + suffix;
+        assert.equal(firstMatch(redirects, source), undefined);
+        for (const method of ["GET", "HEAD"]) {
+          const response = proxy(new NextRequest(`https://untrusted.invalid${source}`, { method }));
+          assert.equal(response.status, 308);
+          assert.equal(response.headers.get("location"), `https://egghead.io${target}`);
+          assert.equal(response.headers.get("cache-control"), "no-store");
+          assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+        }
+      }
+      assert.equal(firstMatch(redirects, target), undefined);
+      assert.equal(
+        proxy(new NextRequest(`https://egghead.io${target}`)).headers.get("x-middleware-next"),
+        "1",
+      );
+      assert.ok(resolveAppRoute(target));
+    });
+  }
+});
+
 void describe("customer recovery links", () => {
+  for (const [path, target] of [
+    ["/terms", "/privacy"],
+    ["/privacy-policy", "/privacy"],
+    ["/terms-of-service", "/privacy"],
+    ["/terms-of-use", "/privacy"],
+    ["/invoice", "/invoices"],
+    ["/invoice/other", "/invoices"],
+    ["/transaction_receipt", "/invoices"],
+    ["/transaction_receipt/Sample", "/invoices"],
+    ["/transaction_receipt/one/two", "/invoices"],
+    ["/email-change-request", "/profile"],
+    ["/email-change-request/Mixed%2BCase", "/profile"],
+    ["/email-change-request/one/two", "/profile"],
+    ["/gifts", "/gifts/claim"],
+    ["/gifts/123", "/gifts/claim"],
+    ["/gifts/Sample", "/gifts/claim"],
+    ["/gifts/other/extra", "/gifts/claim"],
+    ["/Gifts/Claim", "/gifts/claim"],
+    ["/gifts/claim/Sample", "/gifts/claim"],
+    ["/workshop/claude-code", "/workshops"],
+    ["/workshop/claude-code/boss", "/workshops"],
+    ["/workshop/cursor", "/workshops"],
+    ["/workshop/cursor/team", "/workshops"],
+    ["/workshop/codex", "/workshops"],
+    ["/workshop/software-factory", "/workshops"],
+  ] as const) {
+    void test(`${path} reaches a clean local page in one hop`, () => {
+      const origin = process.env["NEXT_PUBLIC_APP_URL"] || "https://egghead.io";
+      const destination = new URL(target, origin);
+      for (const source of [path, path + "/", path.toUpperCase() + "/"]) {
+        for (const query of ["", "?guid=synthetic", "?token=synthetic&from=mail"]) {
+          assert.equal(firstMatch(redirects, source + query), undefined);
+          for (const method of ["GET", "HEAD"]) {
+            const response = proxy(
+              new NextRequest(`https://untrusted.invalid${source}${query}`, { method }),
+            );
+            assert.equal(response.status, 307);
+            assert.equal(response.headers.get("location"), destination.href);
+            assert.equal(response.headers.get("cache-control"), "no-store");
+            assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+            assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+            assert.equal(response.body, null);
+          }
+        }
+      }
+      assert.equal(firstMatch(redirects, target), undefined);
+      assert.equal(proxy(new NextRequest(destination)).headers.get("x-middleware-next"), "1");
+      assert.equal(resolveAppRoute(target), target);
+    });
+  }
+
   const links = [
     ["/invoices", "/invoices"],
     ["/Invoices", "/invoices"],
@@ -239,6 +360,7 @@ void describe("customer recovery links", () => {
     for (const path of [
       "/invoices/a/b",
       "/gifts/claim/a/b",
+      "/transaction_receipts",
       "/account-ownership-transfer/a/b",
       "/workshop/other/invoice/a",
       "/pricing?checkout=team",
@@ -502,12 +624,23 @@ void describe("rule table", () => {
     assert.deepEqual(shadowed, []);
   });
 
-  void test("every redirect is explained by an inventory row", () => {
+  void test("every redirect is covered by the inventory or a generic workshop route", () => {
     const used = new Set(
       ROUTE_INVENTORY.flatMap(({ disposition }) =>
         disposition.class === "redirect" ? [disposition.rule] : [],
       ),
     );
+    // All six named workshop pages in the inventory now use the proxy.
+    for (const [path, rule] of [
+      ["/workshop/other", "workshop"],
+      ["/workshop/other/team", "workshop-subpage"],
+    ] as const) {
+      const hit = firstMatch(redirects, path);
+      assert.ok(hit);
+      assert.equal(redirectIdFor(hit.rule), rule);
+      assert.equal(hit.destination, "/workshops/other");
+      used.add(rule);
+    }
     assert.deepEqual(
       LEGACY_REDIRECTS.filter(({ id }) => !used.has(id)).map(({ id }) => id),
       [],
@@ -591,7 +724,9 @@ const EDGE_CASES: readonly (readonly [string, string])[] = [
   ["/topics/", "/q"],
   ["/articles/some-article/", "/blog/some-article"],
   ["/instructors/kent-c-dodds/", "/q?instructor=kent-c-dodds"],
-  ["/workshop/claude-code/", "/workshops/claude-code"],
+  ["/workshop/other/", "/workshops/other"],
+  ["/workshop/claude-code/team", "/workshops/claude-code"],
+  ["/workshop/cursor/boss", "/workshops/cursor"],
   ["/instructors/kent-c-dodds/feed/", "/instructors/kent-c-dodds/feed"],
   ["/courses/some-course/", "/courses/some-course"],
   // An incoming query merges into the destination query; the rule's own
