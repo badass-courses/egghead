@@ -21,8 +21,8 @@ const LIMITED = {
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
-/** The marker may not have been saved: a lost reply can hide one that was.
- * Value-free: never carries the driver's cause. */
+/** The markers couldn't be read or saved. One may be there anyway: a lost reply can
+ * hide a save. Value-free: never carries the driver's cause. */
 export class SendWindowError extends Error {
   constructor() {
     super("Send window: store failed");
@@ -48,9 +48,9 @@ const markRows = z.array(
  * reversible hash), hold the window, one row for each email it allows. The
  * erasure pass finds them by the same HMAC.
  * Returns false when every slot has a live marker or concurrent requests took
- * the rest first, and throws when the save fails. The marker may be there
- * anyway, and then it holds its slot until it expires. Uses only the reviewed
- * token statements.
+ * the rest first, and throws a SendWindowError when any statement fails. The
+ * marker may be there anyway, and then it holds its slot until it expires. Uses
+ * only the reviewed token statements.
  *
  * Renewal is atomic per slot: an expired marker is removed only by a delete
  * conditioned on `expires <= now`, so a concurrent request can never delete the
@@ -58,7 +58,14 @@ const markRows = z.array(
  * exactly one insert win. An address's expired marker is cleared when its slot
  * is next used, or when the person is erased.
  */
-async function takeSlot(
+async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<boolean> {
+  try {
+    return await claimSlot(...request);
+  } catch {
+    throw new SendWindowError();
+  }
+}
+async function claimSlot(
   client: Pick<AuthSqlPool, "execute">,
   purpose: SendWindowPurpose,
   email: string,
@@ -97,7 +104,7 @@ async function takeSlot(
     } catch (error) {
       // The key is (identifier, token): a concurrent request holds this slot.
       if (duplicateKey.safeParse(error).success) return take(rest);
-      throw new SendWindowError();
+      throw error;
     }
     return true;
   };
@@ -135,8 +142,13 @@ export async function allowEmail(
     ms: LINK_WINDOW_MS,
   }).catch(() => null);
   if (allowed) return true;
-  reportSubscriptionWarning(allowed === null ? "email-limit-unavailable" : "email-limit-reached", {
-    kind,
-  });
+  try {
+    reportSubscriptionWarning(
+      allowed === null ? "email-limit-unavailable" : "email-limit-reached",
+      { kind },
+    );
+  } catch {
+    // A logging failure must not decide whether the email goes.
+  }
   return allowed === null;
 }

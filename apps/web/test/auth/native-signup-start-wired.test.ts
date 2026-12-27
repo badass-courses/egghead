@@ -172,10 +172,11 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-const ROUTES: readonly [string, SignupRoute, string][] = [
+const ROUTES: readonly [string, SignupRoute, string | null][] = [
   ["cb_new", { kind: "cb_new" }, "Continue to your egghead membership"],
   ["existing CB account", { kind: "existing_cb_account" }, "Sign in to egghead"],
-  ["suppressed", { kind: "rails", reason: "suppressed" }, "Continue to your egghead membership"],
+  // Delivery would refuse it too, so nothing is planned.
+  ["suppressed", { kind: "rails", reason: "suppressed" }, null],
   [
     "live Rails subscription",
     { kind: "rails", reason: "live_rails_subscription" },
@@ -193,6 +194,11 @@ it("every route gets the same response, closed before any identity work or deliv
     expect(fixture.events).toEqual(["after-scheduled", "response"]);
     await drainAfter();
     expect(fixture.events[2]).toBe("route");
+    if (subject === null) {
+      expect(fixture.events).toHaveLength(3);
+      expect(fixture.sent).toEqual([]);
+      return response;
+    }
     expect(fixture.events.at(-1)).toBe("send");
     expect(fixture.sent).toHaveLength(1);
     expect(fixture.sent[0]?.to).toBe(EMAIL);
@@ -211,7 +217,8 @@ it("past the limit the response is the same, and no link is made or sent", async
     expect(await submit()).toBe("redirect:/pricing/check-email");
     expect(fixture.events).toEqual(["after-scheduled", "response"]);
     await drainAfter();
-    expect(fixture.events.at(-1)).toBe("limit");
+    expect(fixture.events).toContain("limit");
+    for (const event of ["issue", "signin", "send"]) expect(fixture.events).not.toContain(event);
   });
   expect(fixture.sent).toEqual([]);
   expect(errors).not.toHaveBeenCalled();

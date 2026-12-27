@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { LINK_WINDOW_MS } from "../../src/coursebuilder/send-window";
 import { AUTH_QUERY_FINGERPRINTS } from "../../src/db/auth-query-fingerprints";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 // Explicit separate physical proof: no database/application modules mocked.
 // This command requires a new suite-owned DB in a disposable loopback MySQL.
@@ -606,6 +608,12 @@ it("an address gets three links in the window, the last one still works, and lat
   expect(fetches).toBe(3);
   expect(await sendMarks()).toBe(3);
   expect(await linkRows()).toBe(6);
+  // Every link outlives the window, so there is always one that works.
+  expect(
+    await tokenRows(
+      `token NOT LIKE 'sent-%' AND expires <= DATE_ADD(NOW(), INTERVAL ${LINK_WINDOW_MS / 1000} SECOND)`,
+    ),
+  ).toBe(0);
   await request(last);
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: "physical-member" },
@@ -618,6 +626,32 @@ it("an address gets three links in the window, the last one still works, and lat
   await signIn(EMAIL);
   expect(fetches).toBe(4);
   expect(await sendMarks()).toBe(3);
+});
+it("a send limit's marker can't be used as a sign-in link", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  const [rows] = await admin.query<
+    Array<mysql.RowDataPacket & { identifier: string; token: string }>
+  >("SELECT identifier,token FROM egghead_VerificationToken WHERE token LIKE 'sent-%'");
+  const [marker] = rows;
+  if (!marker || rows.length !== 1) throw new Error("Expected one marker");
+  await mapInOrder([marker.identifier, EMAIL], async (email) => {
+    const forged = new URL(link);
+    forged.searchParams.set("email", email);
+    forged.searchParams.set("token", marker.token);
+    await request(forged.href);
+    expect(await (await request("session")).json()).toBeNull();
+  });
+  expect(await sendMarks()).toBe(1);
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  // Even past Auth.js, which looks up only hashed tokens, it names nobody.
+  await expect(authConfig.adapter?.useVerificationToken?.(marker)).resolves.toBeNull();
+  expect(await count("Session")).toBe(0);
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
 });
 it("the physical binding row cannot be used as a sign-in token", async () => {
   await signIn(EMAIL);
