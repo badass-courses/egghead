@@ -24,6 +24,8 @@ import {
   UNREAD_GUARDS,
   unlistedGuards,
   unrunSuites,
+  GUARDED_ELSEWHERE,
+  guardedElsewhere,
   withPackageDependencies,
   workspaceDependencies,
   workflowFiles,
@@ -79,10 +81,13 @@ void test("it reads every suite the workflows run, not an empty list", () => {
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
+    "apps/builder-egghead/test/auth/account-token-refresh.test.ts",
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
     "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
     "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
+    // A schema file the loader script gets as an argument.
+    "apps/builder-egghead/test/fixtures/live-schema.sql",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
     "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
     "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
@@ -91,7 +96,35 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/vitest.workshops.config.ts",
     // `vitest run <file>` from a root package.json script.
     "packages/workshop-catalog/integration/mysql.test.ts",
+    "scripts/mysql-schema-load.ts",
   ]);
+});
+
+void test("a test with a skip guard is run by db-tests or builder-schema, or says why not", () => {
+  const run = workflows.flatMap(({ file }) => workflowFiles(file));
+  assert.deepEqual(
+    guardedElsewhere(run),
+    [],
+    "only db-tests and builder-schema give a test its setting: run each of these there, or add the guard to GUARDED_ELSEWHERE with the reason",
+  );
+  for (const { file, guard, why } of GUARDED_ELSEWHERE) {
+    assert.ok(!run.includes(file), `${file}: a workflow runs it now, so take it out`);
+    assert.ok(
+      skipGuards(readFileSync(path.join(ROOT, file), "utf8")).some((item) => item.guard === guard),
+      `${file} no longer has ${guard}`,
+    );
+    assert.match(why, /^[A-Z][^.]*\.$/, `${file}: one sentence, please`);
+  }
+  // A guarded test that neither workflow runs is found.
+  const text = 'const url = process.env["A_URL"];\ndescribe.skipIf(!url)("x", () => {});';
+  assert.deepEqual(
+    guardedElsewhere([], ["apps/web/test/a.test.ts"], () => text),
+    [{ file: "apps/web/test/a.test.ts", guard: ".skipIf(!url)" }],
+  );
+  assert.deepEqual(
+    guardedElsewhere(["apps/web/test/a.test.ts"], ["apps/web/test/a.test.ts"], () => text),
+    [],
+  );
 });
 
 void test("every database suite is run by db-tests or builder-schema, or says why not", () => {
