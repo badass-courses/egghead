@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { allowEmail, reserveSend } from "../src/coursebuilder/send-window";
@@ -603,6 +604,20 @@ describe("checkout link, sign-in link and payment note limit", () => {
       5,
     );
     expect(JSON.stringify(marks)).not.toContain(email);
+    warned.mockRestore();
+  });
+
+  it("using up one kind leaves the other two whole", async () => {
+    const email = `limit-kinds-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const { allowEmail: allow } = runtimeSignupStartDeps();
+    const kinds = (["signin", "payment", "checkout"] as const).flatMap((kind) =>
+      Array.from({ length: 4 }, () => kind),
+    );
+    const answers = await mapInOrder(kinds, (kind) => allow(kind, email, now));
+    const each = [true, true, true, false];
+    expect(answers).toEqual([...each, ...each, ...each]);
     warned.mockRestore();
   });
 
