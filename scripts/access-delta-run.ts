@@ -1,10 +1,4 @@
 import { createHash } from "node:crypto";
-import {
-  isImportIdentitySuppressed,
-  normalizeSuppressionEmail,
-  type SuppressionCheck,
-} from "@egghead/core/erasure-suppression";
-import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
 
 // Orchestration shared by the access-delta CLI and its tests: read CourseBuilder,
 // compute the plan, simulate it, shadow-compare before and after, build the
@@ -46,6 +40,7 @@ import {
   type RailsProHolder,
   type SeatFlagRuling,
   railsTimestampToIso,
+  withoutPeople,
 } from "../apps/web/src/access/rails-access-delta";
 import {
   planSha256,
@@ -56,6 +51,7 @@ import {
 import { selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
 import {
   applyDeltaOps,
+  assertBlockedAreHeld,
   type BatchTiming,
   DEFAULT_READ_OPTIONS,
   readCbSnapshot,
@@ -79,12 +75,12 @@ import {
   type OpenManagedRow,
 } from "./access-delta-managed-rows";
 import {
-  activeWithoutAccess,
+  activeAccess,
   carriedWithGrant,
   carryProblems,
-  carrySuppressed,
   type ActiveWithoutAccess,
 } from "./access-delta-active-access";
+import { blockedPeople, opsOnBlocked, type BlockedPerson } from "./access-delta-blocked";
 import type { CarryList, CarryProblem } from "../apps/web/src/access/bare-pro-carry";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 
@@ -209,10 +205,14 @@ export interface DeltaAnalysis {
   readonly carryProblems: readonly CarryProblem[];
   /** Who on the list has their grant after this plan. */
   readonly carriedWithGrant: readonly string[];
-  /** Whether the people on the list were checked against erased addresses. Only a read of the database does. */
-  readonly carrySuppressionChecked: boolean;
+  /** People on the block list, whom this plan leaves alone. */
+  readonly blockedPeople: readonly BlockedPerson[];
+  /** Ops that touch one of them anyway. The gate fails on any. */
+  readonly opsOnBlocked: readonly string[];
   /** Active Pro holders without any live grant after this plan, and not on that list. None in an identity pass. */
   readonly activeWithoutAccess: readonly ActiveWithoutAccess[];
+  /** Active Pro holders with access on one account of theirs and none on another. For information. */
+  readonly partlyServed: readonly ActiveWithoutAccess[];
   /** Every managed row without an end, and what this plan does with it. None in an identity pass. */
   readonly openManagedRows: readonly OpenManagedRow[];
   readonly largeRevoke: {
@@ -878,6 +878,10 @@ export function analysisForUsers(
       onlyUsers.includes(entry.railsUserId),
     ),
     activeWithoutAccess: activeForUsers(analysis.activeWithoutAccess, onlyUsers),
+    partlyServed: activeForUsers(analysis.partlyServed, onlyUsers),
+    blockedPeople: analysis.blockedPeople.filter((person) =>
+      onlyUsers.includes(person.railsUserId),
+    ),
   };
 }
 
@@ -1000,6 +1004,8 @@ export function analyze(
   options: AnalyzeOptions = {},
 ): DeltaAnalysis {
   const pass = options.pass ?? "full";
+  // The planner holds them itself; the comparisons below must not miss them either.
+  const unblocked = withoutPeople(railsExport, new Set(snapshot.blocked.railsUserIds));
   const planOptions = {
     ...(options.seatFlagRulings === undefined ? {} : { seatFlagRulings: options.seatFlagRulings }),
     ...(options.legacyStaleDays === undefined ? {} : { legacyStaleDays: options.legacyStaleDays }),
@@ -1050,6 +1056,10 @@ export function analyze(
     };
   }
 
+  const active =
+    pass === "identity"
+      ? { without: [], partly: [] }
+      : activeAccess(unblocked, plan, simulated, nowMs, options.bareProActiveDays);
   const count = (test: (op: DeltaOp) => boolean) => plan.ops.filter(test).length;
   // None in an identity pass, which closes nothing.
   const removals = coveredRemovalIds(plan.ops);
@@ -1104,25 +1114,18 @@ export function analyze(
       pass === "identity"
         ? []
         : coveredWithoutAccountGrant(plan.coveredLegacy, simulated, nowMs, removals),
-    openManagedRows: pass === "identity" ? [] : openManagedRows(railsExport, plan, snapshot),
+    openManagedRows: pass === "identity" ? [] : openManagedRows(unblocked, plan, snapshot),
     carryProblems: pass === "identity" ? [] : carryProblems(railsExport, plan, simulated, nowMs),
     carriedWithGrant: carriedWithGrant(railsExport, plan, simulated, nowMs),
-    carrySuppressionChecked: false,
-    activeWithoutAccess:
-      pass === "identity"
-        ? []
-        : activeWithoutAccess(
-            railsExport,
-            plan.carry.listed,
-            simulated,
-            nowMs,
-            options.bareProActiveDays,
-          ),
+    blockedPeople: blockedPeople(railsExport, snapshot, nowMs, options.bareProActiveDays),
+    opsOnBlocked: opsOnBlocked(railsExport, plan.ops, snapshot),
+    activeWithoutAccess: active.without,
+    partlyServed: active.partly,
     paidWithoutAccess:
       pass === "identity"
         ? []
         : paidWithoutAccess(
-            railsExport,
+            unblocked,
             plan,
             simulated,
             nowMs + (options.maxExportAgeMs ?? DEFAULT_MAX_EXPORT_AGE_MS) + COVER_MARGIN_MS,
@@ -1140,12 +1143,12 @@ export function analyze(
       tripped: revokes > threshold,
     },
     subscriptionBoundaryLoss: subscriptionBoundaryLoss(
-      railsExport,
+      unblocked,
       snapshot,
       simulateApply(snapshot, fullPlan.ops, nowIso),
       nowMs,
     ),
-    proCrossCheck: proCrossCheck(railsExport, fullPlan, nowMs),
+    proCrossCheck: proCrossCheck(unblocked, fullPlan, nowMs),
     identityOps: {
       emailUpdates: count((op) => op.kind === "user_email_update"),
       links: count((op) => op.kind === "user_link"),
@@ -1162,20 +1165,8 @@ export async function analyzeDatabase(
   readOptions: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
   options: AnalyzeOptions = {},
 ): Promise<DeltaAnalysis> {
-  const snapshot = await readCbSnapshot(db, railsExport, readOptions);
-  const analysis = analyze(railsExport, snapshot, nowMs, options);
-  if (analysis.plan.carry.listed.length === 0) return analysis;
-  const check = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
-    ? runtimeSuppressionCheck("import", db)
-    : null;
-  const suppressed = await carrySuppressed(railsExport, analysis.plan, snapshot, check);
-  return {
-    ...analysis,
-    carryProblems: [...analysis.carryProblems, ...suppressed],
-    carrySuppressionChecked: check !== null,
-  };
+  return analyze(railsExport, await readCbSnapshot(db, railsExport, readOptions), nowMs, options);
 }
-
 /**
  * The clock the analysis uses. Rails decided "expired" at export time, so the
  * default is the manifest's `exportedAt`; an explicit override wins.
@@ -1502,6 +1493,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       carryBareProSha256: null,
       carryBareProCount: 0,
       acceptActiveWithoutAccess: null,
+      acceptBlockedPeople: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1849,7 +1841,6 @@ export function buildReceipt(
       byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
       people: analysis.carryProblems,
     },
-    suppressionChecked: analysis.carrySuppressionChecked,
     /** Named as canceled, but neither the export nor any grant knows them. They open nothing. */
     unknownPlans: {
       count: plan.carry.unknownPlans.length,
@@ -1860,6 +1851,36 @@ export function buildReceipt(
     ...activeWithoutAccessList(analysis.activeWithoutAccess),
     acceptedSha256: gate.acceptActiveWithoutAccess,
     people: analysis.activeWithoutAccess,
+  };
+  const partlyServed = {
+    ...activeWithoutAccessList(analysis.partlyServed),
+    people: analysis.partlyServed,
+  };
+  const { blocked: blockList } = analysis.snapshot;
+  const blockedRunning = analysis.blockedPeople.filter((person) => person.runningPlans.length > 0);
+  const blockedOnManaged = analysis.blockedPeople.filter(
+    (person) => person.managedSubscriptionIds.length > 0,
+  );
+  const blocked = {
+    /** False: there was no key to look anybody up with. */
+    checked: blockList.checked,
+    ...heldList(analysis.blockedPeople.map((person) => person.railsUserId)),
+    acceptedSha256: gate.acceptBlockedPeople,
+    withRunningPlan: blockedRunning.length,
+    onPaidManagedTeams: {
+      count: blockedOnManaged.length,
+      people: blockedOnManaged.map(({ railsUserId, managedSubscriptionIds }) => ({
+        railsUserId,
+        managedSubscriptionIds,
+      })),
+    },
+    activePro: analysis.blockedPeople.filter((person) => person.activePro).length,
+    people: analysis.blockedPeople,
+    /** On the block list too, but lifted for exactly their Rails account: treated like anybody else. */
+    lifted: {
+      count: blockList.liftedRailsUserIds.length,
+      railsUserIds: blockList.liftedRailsUserIds,
+    },
   };
   const identityOps = {
     ...analysis.identityOps,
@@ -1891,6 +1912,38 @@ export function buildReceipt(
     failures.push(
       `${heldRevokes.ops} ops revoke, expire or clear a seat for ${heldRevokes.users} held users ` +
         "(revokesOnHeldUsers); held means nothing revoked. This is a bug: do not apply",
+    );
+  }
+  // In an identity pass too: it writes addresses.
+  if (!blocked.checked) {
+    failures.push(
+      "nobody was looked up on the block list, because EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set; set it and dry-run again",
+    );
+  }
+  if (analysis.opsOnBlocked.length > 0) {
+    failures.push(
+      `${analysis.opsOnBlocked.length} ops touch people on the block list. This is a bug: do not apply`,
+    );
+  }
+  if (blocked.withRunningPlan > 0) {
+    failures.push(
+      `${blocked.withRunningPlan} people on the block list have a running plan in Rails (runningPlans in proCrossCheck.blocked.people), and this import would leave them out. ` +
+        "No flag accepts that: find out what they asked for, lift their address or end their plan, then export and dry-run again",
+    );
+  }
+  if (blocked.count > 0 && blocked.sha256 !== blocked.acceptedSha256) {
+    failures.push(
+      `${blocked.count} people have an address on the block list, so the import changes nothing for them ` +
+        `(proCrossCheck.blocked); ${
+          blockedOnManaged.length === 0
+            ? ""
+            : `${blockedOnManaged.length} of them are on managed teams that are paid, and don't get that seat: ${blockedOnManaged
+                .map(
+                  (person) =>
+                    `user ${person.railsUserId} on managed subscription ${person.managedSubscriptionIds.join(" and ")}`,
+                )
+                .join(", ")}; `
+        }check the list, then pass --accept-blocked-people with its sha256`,
     );
   }
   if (identityOps.tripped) {
@@ -1935,11 +1988,6 @@ export function buildReceipt(
         `--carry-bare-pro names ${carried.count} people, but the plan read ${carried.railsUserIds.length}. This is a bug: do not apply`,
       );
     }
-    if (carried.railsUserIds.length > 0 && !carried.suppressionChecked) {
-      failures.push(
-        "nobody on --carry-bare-pro was checked against erased addresses; set EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY and dry-run again",
-      );
-    }
     if (carried.problems.count > 0) {
       failures.push(
         `${carried.problems.count} problems with people on --carry-bare-pro: ${Object.entries(
@@ -1952,7 +2000,7 @@ export function buildReceipt(
     }
     if (withoutAccess.count > 0 && withoutAccess.sha256 !== withoutAccess.acceptedSha256) {
       failures.push(
-        `${withoutAccess.count} people Rails calls pro signed in within ${gate.bareProActiveDays} days and would have no access, or not on every account of theirs ` +
+        `${withoutAccess.count} people Rails calls pro signed in within ${gate.bareProActiveDays} days and would have no access ` +
           "(proCrossCheck.activeWithoutAccess); check each one, put those who keep Pro on --carry-bare-pro, " +
           "then pass --accept-active-without-access with its sha256 for the rest",
       );
@@ -2167,6 +2215,8 @@ export function buildReceipt(
       acceptedBareProSha256: gate.acceptBarePro,
       carried,
       activeWithoutAccess: withoutAccess,
+      partlyServed,
+      blocked,
     },
     backingGrants: {
       ...backing,
@@ -2236,32 +2286,10 @@ export interface ApplyRunOptions {
   readonly maxBatches?: number;
   readonly now: () => Date;
   readonly saveCursor: (cursor: ApplyCursor) => Promise<void>;
+  /** Rails ids on the block list that the reviewed plan holds. Anybody else on it stops the run. */
+  readonly blockedRailsUserIds?: readonly string[];
   /** Passed through to the verification re-read (seat-flag rulings, pass). */
   readonly analyzeOptions?: AnalyzeOptions;
-}
-
-/** Execute ops from a cursor, then re-read CourseBuilder and verify. */
-/** Missing source addresses already produce held identities in the planner. Do
- * not turn an unrelated held member into a whole-run refusal. Existing linked
- * recipients are still checked by current address in each write transaction.
- */
-export async function assertAccessSourceNotSuppressed(input: {
-  emails: readonly (string | null)[];
-  check: SuppressionCheck;
-}) {
-  const addresses = input.emails.filter(
-    (email): email is string => email !== null && normalizeSuppressionEmail(email).length > 0,
-  );
-  if (
-    await isImportIdentitySuppressed({
-      identities: addresses.map((email) => ({ email })),
-      check: input.check,
-    })
-  ) {
-    throw new Error(
-      "Erasure suppression matched or key missing; access import refused before writes",
-    );
-  }
 }
 
 /**
@@ -2324,6 +2352,7 @@ export function lockConflictReport(error: unknown): { exitCode: number; message:
   };
 }
 
+/** Execute ops from a cursor, then re-read CourseBuilder and verify. */
 export async function applyAndVerify(
   db: EggheadDatabase,
   railsExport: RailsAccessExport,
@@ -2332,10 +2361,13 @@ export async function applyAndVerify(
   options: ApplyRunOptions,
 ) {
   // Refuse the reviewed run, rather than silently omit dependent grants or alter its signed plan.
-  await assertAccessSourceNotSuppressed({
-    emails: railsExport.users.map((user) => user.email),
-    check: runtimeSuppressionCheck("import"),
-  });
+  await assertBlockedAreHeld(
+    db,
+    railsExport,
+    ops,
+    new Set(options.blockedRailsUserIds),
+    options.readOptions ?? DEFAULT_READ_OPTIONS,
+  );
   const batchTimings: BatchTiming[] = [];
   const finalCursor = await applyDeltaOps(db, ops, cursor, {
     batchSize: options.batchSize,
@@ -2387,13 +2419,13 @@ export async function applyAndVerify(
   const { carry } = verify.plan;
   const withoutAccess = activeForUsers(
     full
-      ? activeWithoutAccess(
-          railsExport,
-          carry.listed,
+      ? activeAccess(
+          withoutPeople(railsExport, new Set(verify.snapshot.blocked.railsUserIds)),
+          verify.plan,
           verify.snapshot,
           options.analysisNowMs,
           options.analyzeOptions?.bareProActiveDays,
-        )
+        ).without
       : [],
     options.onlyUsers,
   );
@@ -2429,6 +2461,8 @@ export async function applyAndVerify(
       activeWithoutAccess: activeWithoutAccessList(withoutAccess),
       /** People on `--carry-bare-pro` whose grant isn't in the database. */
       carriedWithoutGrant: carriedWithout,
+      /** Why somebody on it couldn't be carried now, for example a purchase during the apply. */
+      carryProblems: verify.carryProblems,
     },
     verifyAnalysis: verify,
   };

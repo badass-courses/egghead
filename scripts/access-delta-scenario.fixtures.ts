@@ -6,6 +6,7 @@ import {
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import type { ManagedOtherRemoval } from "../apps/web/src/access/rails-access-delta-plan";
@@ -63,6 +64,7 @@ export const EMPTY: CbSnapshot = {
   handedOver: [],
   mappedSourceIds: [],
   movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 
 /** One import: the plan, and CourseBuilder after it. */

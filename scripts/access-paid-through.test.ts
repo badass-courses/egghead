@@ -10,6 +10,7 @@ import {
   type CbSnapshot,
   type RailsAccessExport,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import { compareShadow } from "../apps/web/src/access/rails-access-shadow";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 import { novemberExportText, NOW_ISO } from "./access-delta.fixtures";
@@ -24,6 +25,7 @@ const EMPTY: CbSnapshot = {
   handedOver: [],
   mappedSourceIds: [],
   movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 const base = parseRailsAccessExport(novemberExportText());
 function required<T>(value: T | undefined): T {

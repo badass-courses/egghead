@@ -135,6 +135,8 @@ const gateInputsSchema = z.object({
   carryBareProCount: z.number().int().nonnegative().default(0),
   /** sha256 of the accepted list of active Pro holders this plan leaves without access. */
   acceptActiveWithoutAccess: z.string().nullable().default(null),
+  /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
+  acceptBlockedPeople: z.string().nullable().default(null),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */
@@ -215,6 +217,11 @@ const planFile = z.object({
     .default([]),
   /** sha256 of the rows and seats left to the grant writer. Null in older plans. */
   keptForWriterSha256: z.string().nullable().default(null),
+  /**
+   * Rails ids on the block list that this plan leaves alone. An apply refuses when
+   * anybody else is on it by then. Older plans hold nobody.
+   */
+  blockedRailsUserIds: z.array(z.string()).default([]),
 });
 
 const cursorFile = z.object({
@@ -264,6 +271,7 @@ export function serializePlan(input: {
   runtime?: string;
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
   keptForWriterSha256?: string;
+  blockedRailsUserIds?: readonly string[];
 }): string {
   const file: DeltaPlanFile = {
     format: PLAN_FORMAT,
@@ -281,6 +289,7 @@ export function serializePlan(input: {
     ...(input.runtime ? { runtime: input.runtime } : {}),
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
     keptForWriterSha256: input.keptForWriterSha256 ?? null,
+    blockedRailsUserIds: [...(input.blockedRailsUserIds ?? [])],
   };
   return `${JSON.stringify(file)}\n`;
 }

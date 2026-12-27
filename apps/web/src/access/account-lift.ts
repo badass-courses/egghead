@@ -6,6 +6,34 @@ export type AccountLift = {
   reErasedAt: string | null;
 };
 
+/** A block list row's lift, as stored: any part of it can be missing. */
+export type StoredLift = {
+  liftedAt: string | null;
+  railsReturnedAt: string | null;
+  railsReturnedUserId: string | null;
+  reErasedAt: string | null;
+};
+
+/** `liftedForAccount` for a stored row. Without a Rails account on either side it opens nothing. */
+export function storedLiftOpensFor(
+  lift: StoredLift,
+  railsUserId: string | null,
+  now: number,
+): boolean {
+  const { liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt } = lift;
+  return (
+    railsUserId !== null &&
+    liftedAt !== null &&
+    railsReturnedAt !== null &&
+    railsReturnedUserId !== null &&
+    liftedForAccount(
+      { liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt },
+      railsUserId,
+      now,
+    )
+  );
+}
+
 /**
  * Whether a lifted address is open to this Rails account. The access bridge and the
  * mail about a member's own plan ask the same question. A lift for another account

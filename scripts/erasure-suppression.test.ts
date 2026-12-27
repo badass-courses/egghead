@@ -25,7 +25,6 @@ import {
 } from "../apps/web/src/progress/import";
 import type { CbContentCatalog } from "../apps/web/src/progress/import-catalog";
 import { parseSuppressionHashes } from "./erasure-suppression-file";
-import { assertAccessSourceNotSuppressed } from "./access-delta-run";
 
 const key = "synthetic-erasure-fixture-key";
 const address = "erased@example.test";
@@ -138,48 +137,6 @@ void test("import filter skips suppressed addresses", async () => {
       () => check,
     ),
     [{ email: "kept@example.test", id: 2 }],
-  );
-});
-void test("access preflight leaves null or blank held sources alone but refuses a suppressed source", async () => {
-  await assertAccessSourceNotSuppressed({
-    emails: [null, "", " \t\r\n", "kept@example.test"],
-    check: async (email) => {
-      assert.ok(normalizeSuppressionEmail(email).length > 0, "held sources must not be hashed");
-      return check(email);
-    },
-  });
-  await assert.rejects(
-    assertAccessSourceNotSuppressed({ emails: [null, "", address], check }),
-    /Erasure suppression/,
-  );
-  const missingKey = createSuppressionCheck({
-    purpose: "import",
-    key: () => undefined,
-    contains: async () => {
-      throw new Error("must not read");
-    },
-  });
-  await assert.rejects(
-    assertAccessSourceNotSuppressed({ emails: ["kept@example.test"], check: missingKey }),
-    /key missing/,
-  );
-});
-void test("access preflight checks NBSP and BOM identities that Ruby strip preserves", async () => {
-  await Promise.all(
-    ["\u00a0", "\ufeff"].map(async (email) => {
-      const checked: string[] = [];
-      await assert.rejects(
-        assertAccessSourceNotSuppressed({
-          emails: [email],
-          check: async (value) => {
-            checked.push(value);
-            return true;
-          },
-        }),
-        /Erasure suppression/,
-      );
-      assert.deepEqual(checked, [email]);
-    }),
   );
 });
 void test("missing key refuses imports quietly, and sends and access with a counted address-free alert", async () => {

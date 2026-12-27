@@ -32,10 +32,8 @@ export type CarryRefusal =
   | "plan_not_theirs"
   /** The import can't match or make their CourseBuilder user. */
   | "identity_unresolved"
-  /** Their address was erased, or is suppressed. */
+  /** An address of theirs is on the block list, or was erased here. */
   | "erased_or_suppressed"
-  /** No address to check, or the suppression key isn't set. */
-  | "suppression_not_checked"
   /** Something else gives them access after this plan. */
   | "has_other_access"
   /** They would not have the grant after this plan. */
@@ -101,9 +99,10 @@ export function parseCarryBarePro(text: string): CarryList {
 }
 
 /**
- * Whether a plan is behind them for good. An open grant of it, or a renewal
- * Stripe gave up on, says no whatever the list says. Otherwise a person saw it
- * canceled at Stripe, or it is Rails' own to date and its period ended long ago.
+ * Whether a plan is behind them for good. An open grant of it, a renewal Stripe
+ * gave up on, or a period Rails has as running, says no whatever the list says.
+ * Otherwise a person saw it canceled at Stripe, or it is Rails' own to date and its
+ * period ended long ago.
  */
 export function planIsOver(
   plan: {
@@ -118,7 +117,8 @@ export function planIsOver(
   },
   nowMs: number,
 ): boolean {
-  if (plan.hasOpenGrant || plan.exhausted) return false;
+  const isRunning = plan.railsStatus === "active" || plan.railsStatus === "trialing";
+  if (plan.hasOpenGrant || plan.exhausted || (isRunning && plan.endMs > nowMs)) return false;
   if (plan.seenCanceled) return true;
   return (
     plan.railsStatus === "active" &&
@@ -132,6 +132,7 @@ export function checkCarried(input: {
   readonly listed: Iterable<string>;
   readonly userIds: ReadonlySet<string>;
   readonly orphanIds: ReadonlySet<string>;
+  readonly blockedIds: ReadonlySet<string>;
   /** Every `pro` holder, and whether they signed in within the window. */
   readonly signedInLately: ReadonlyMap<string, boolean>;
   readonly plansOf: (railsUserId: string) => CarryPlans;
@@ -139,6 +140,7 @@ export function checkCarried(input: {
   const problemsOf = (id: string): readonly CarryProblem[] => {
     if (input.orphanIds.has(id)) return [carryProblem(id, "deleted_in_rails")];
     if (!input.userIds.has(id)) return [carryProblem(id, "not_in_export")];
+    if (input.blockedIds.has(id)) return [carryProblem(id, "erased_or_suppressed")];
     const lately = input.signedInLately.get(id);
     if (lately === undefined) return [carryProblem(id, "not_pro_in_rails")];
     if (!lately) return [carryProblem(id, "not_signed_in_lately")];
