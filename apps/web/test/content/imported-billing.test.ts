@@ -264,10 +264,21 @@ describe("what the profile shows", () => {
     api.others.mockResolvedValue(true);
     expect(await notice(0)).toContain(everyone);
     expect(await notice(1)).toContain(everyone);
-    expect(api.others).toHaveBeenLastCalledWith(api.pool, "buyer", ["sub_old"]);
+    expect(api.others).toHaveBeenLastCalledWith(api.pool, "buyer", "sub_old");
     api.others.mockResolvedValue(false);
     expect(await notice(1)).toContain(onlyThem);
     expect(await notice(5)).toContain(onlyThem);
+  });
+
+  it("looks for other people only beside our own Cancel button", async () => {
+    api.others.mockResolvedValue(true);
+    member({ old: { sub_old: {} } });
+    await requiredBilling();
+    member({ old: { sub_old: { status: "past_due", cancel_at_period_end: true } } });
+    await requiredBilling();
+    member({ old: { sub_a: { status: "past_due" }, sub_b: {} } });
+    await requiredBilling();
+    expect(api.others).not.toHaveBeenCalled();
   });
 
   it("warns for everyone when the people on the account can't be read", async () => {

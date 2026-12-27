@@ -104,13 +104,9 @@ export async function paysOnOldSite(userId: string): Promise<boolean> {
 /** Whether canceling would end other people's access too. Unread counts as yes, so
  * nobody ends it for a team without being told.
  */
-export async function sharesPlan(userId: string, plans: readonly Subscription[]) {
+export async function sharesPlan(userId: string, plan: Subscription) {
   try {
-    return await othersOnAccount(
-      getEggheadMysqlPool(),
-      userId,
-      plans.map((plan) => plan.id),
-    );
+    return await othersOnAccount(getEggheadMysqlPool(), userId, plan.id);
   } catch (error) {
     console.error("[billing] People on an old-site plan were not read", knownErrorCode(error));
     return true;

@@ -57,6 +57,8 @@ before(async () => {
     ],
     (table) => db.query(liveTable(table)),
   );
+  // Production has this one too: scripts/sql/erasure-read-indexes.sql.
+  await db.query("ALTER TABLE egghead_OrganizationMembership ADD INDEX erasure_user_idx (userId)");
 });
 after(async () => {
   await db.query(`DROP SCHEMA \`${schema}\``);
@@ -301,19 +303,17 @@ void test("others on the account count, with an open seat, a closed one or none"
   assert.deepEqual(
     await mapInOrder(
       [
-        { owner: alone, plans: [first.plan] },
-        { owner: open, plans: [second.plan] },
-        { owner: closed, plans: [third.plan] },
-        { owner: none, plans: [fourth.plan] },
-        { owner: alone, plans: [first.plan, second.plan] },
+        { owner: alone, plan: first.plan },
+        { owner: open, plan: second.plan },
+        { owner: closed, plan: third.plan },
+        { owner: none, plan: fourth.plan },
         // A payment that failed long ago can have closed the team's own grant too.
-        { owner: moved, plans: [(await account([moved, open], { closed: true })).plan] },
-        { owner: alone, plans: ["sub_never_mapped"] },
-        { owner: alone, plans: [] },
+        { owner: moved, plan: (await account([moved, open], { closed: true })).plan },
+        { owner: alone, plan: "sub_never_mapped" },
       ],
-      ({ owner, plans }) => othersOnAccount(db, owner.id, plans),
+      ({ owner, plan }) => othersOnAccount(db, owner.id, plan),
     ),
-    [false, true, true, true, true, true, false, false],
+    [false, true, true, true, true, false],
   );
 });
 
@@ -1064,7 +1064,7 @@ void test("a failed database read ends the count instead of becoming an answer",
   });
 });
 
-void test("all three reads of the grants use an index, whatever the table's size", async () => {
+void test("all three reads of the grants and members use an index, whatever the table's size", async () => {
   const owner = await person();
   const { plan } = await account([owner]);
   // Enough other members' grants for a scan to lose.
@@ -1074,7 +1074,12 @@ void test("all three reads of the grants use an index, whatever the table's size
      SELECT CONCAT('filler_', i), ?, CONCAT('filler_org_', i), ?, CONCAT('5', LPAD(i, 6, '0')) FROM n`,
     [ACCESS, SOURCE],
   );
-  await db.query("ANALYZE TABLE egghead_Entitlement");
+  await db.query(
+    `INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId)
+     WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 900)
+     SELECT CONCAT('filler_', i), CONCAT('filler_org_', i), 'filler', CONCAT('filler_user_', i) FROM n`,
+  );
+  await db.query("ANALYZE TABLE egghead_Entitlement, egghead_OrganizationMembership");
   const seen: { sql: string; values: (string | number | null)[] }[] = [];
   const recording = {
     execute: (sql: string, values: (string | number | null)[]) => {
@@ -1084,17 +1089,17 @@ void test("all three reads of the grants use an index, whatever the table's size
   };
   assert.equal((await renewalRecipient(recording, plan, "cus_any"))?.userId, owner.id);
   assert.deepEqual(await importedPlanIds(recording, owner.id), [plan]);
-  assert.equal(await othersOnAccount(recording, owner.id, [plan]), false);
+  assert.equal(await othersOnAccount(recording, owner.id, plan), false);
   const explained = z.array(z.object({ table: z.string().nullable(), rows: z.coerce.number() }));
   const plans = await mapInOrder(
     seen.filter(({ sql }) => sql.includes("egghead_Entitlement")),
     async ({ sql, values }) => {
       const [result] = await db.query(`EXPLAIN ${sql}`, values);
-      return explained.parse(result).filter((row) => row.table === "g");
+      return explained.parse(result).filter((row) => row.table === "g" || row.table === "m");
     },
   );
   assert.equal(plans.length, 3);
-  for (const row of plans.flat()) assert.ok(row.rows < 20, `read ${row.rows} grants`);
+  for (const row of plans.flat()) assert.ok(row.rows < 20, `read ${row.rows} rows of ${row.table}`);
 });
 
 /** What checkout asks before it sells someone a plan. */

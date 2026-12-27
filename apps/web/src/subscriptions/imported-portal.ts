@@ -260,33 +260,28 @@ export async function planPayers(
   );
 }
 
-/** Whether anybody else is on the account of one of these plans. It goes by the
+/** Whether anybody else is on the account of this plan. It goes by the
  * account's members, not by seats: some old plans are billed for one seat or none and
  * still have other people on them, and a failed payment can close a seat's grant.
  */
 export async function othersOnAccount(
   db: RenewalSql,
   userId: string,
-  planIds: readonly string[],
+  planId: string,
 ): Promise<boolean> {
-  if (planIds.length === 0) return false;
-  const sources = sourceRows
-    .parse(
-      await db.execute(
-        `SELECT sourceId FROM GrantSubscriptionMap
-         WHERE stripeSubscriptionId IN (${marks(planIds)})`,
-        [...planIds],
-      ),
-    )[0]
-    .map((row) => row.sourceId);
-  if (sources.length === 0) return false;
+  const [source] = sourceRows.parse(
+    await db.execute("SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?", [
+      planId,
+    ]),
+  )[0];
+  if (!source) return false;
   const others = memberRows.parse(
     await db.execute(
       `SELECT m.userId
        FROM egghead_Entitlement g
        JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
-       WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)}) AND m.userId <> ? LIMIT 1`,
-      [IMPORTED_GRANT_SOURCE, ...sources, userId],
+       WHERE g.sourceType = ? AND g.sourceId = ? AND m.userId <> ? LIMIT 1`,
+      [IMPORTED_GRANT_SOURCE, source.sourceId, userId],
     ),
   )[0];
   return others.length > 0;
