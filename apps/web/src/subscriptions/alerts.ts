@@ -165,6 +165,7 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
   "Membership payments are unavailable",
   "Membership payment not visible yet",
   "Membership Stripe provider is unavailable",
+  "Stripe customer has too many plans to read",
   "A running membership could not be read",
   "Membership portal is not configured",
   "Unsafe membership portal configuration",

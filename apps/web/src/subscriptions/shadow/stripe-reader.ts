@@ -5,7 +5,8 @@ export interface ShadowStripeReader {
     resource: "subscriptions" | "customers" | "invoices" | "charges" | "products",
     id: string,
   ): Promise<unknown>;
-  subscriptions(customer?: string): Promise<unknown[]>;
+  /** Every status, unless the filter names one. `expand` is a Stripe expand path. */
+  subscriptions(customer?: string, filter?: { status: string; expand: string }): Promise<unknown[]>;
   events(from: number, to: number): AsyncIterable<unknown>;
 }
 
@@ -86,11 +87,12 @@ export function createShadowStripeReader(
   }
   return {
     retrieve: (resource, id) => get(`${resource}/${encodeURIComponent(id)}`),
-    subscriptions: async (customer) => {
+    subscriptions: async (customer, filter) => {
       const result: unknown[] = [];
       for await (const subscription of pages("subscriptions", {
         ...(customer ? { customer } : {}),
-        status: "all",
+        status: filter?.status ?? "all",
+        ...(filter ? { "expand[]": filter.expand } : {}),
       }))
         result.push(subscription);
       return result;

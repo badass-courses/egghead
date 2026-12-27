@@ -241,7 +241,7 @@ it("builder missing-key refusal never reaches SQL or the external sender", async
     expect(ledger.reads).toBe(reads);
     expect(ledger.sends).toBe(sends);
     expect(warning.mock.calls).toEqual([
-      ["erasure_suppression_key_missing: send_refused count=1"],
+      ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
     ]);
   } finally {
     warning.mockRestore();
@@ -272,7 +272,7 @@ it("builder SDK missing-key refusal precedes every SQL statement", async () => {
     expect(ledger.sql).toBe(sql);
     expect(ledger.tokenWrites).toBe(writes);
     expect(warning.mock.calls).toEqual([
-      ["erasure_suppression_key_missing: send_refused count=1"],
+      ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
     ]);
   } finally {
     warning.mockRestore();

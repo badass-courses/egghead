@@ -11,8 +11,10 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
   importedPortal,
+  othersOnAccount,
   isGiftPlan,
   isStandInPlan,
+  paysForImportedPlan,
   type CustomerPlan,
   type StripePlan,
 } from "../apps/web/src/subscriptions/imported-portal";
@@ -276,6 +278,43 @@ void test("a team's owner gets the button with or without a seat; a teammate nev
   const counted = await count(plans);
   assert.equal(counted.outcomes[first.plan], "button_team_with_seat");
   assert.equal(counted.outcomes[second.plan], "button_team_without_seat");
+});
+
+void test("others on the account count, with an open seat, a closed one or none", async () => {
+  const [alone, open, closed, none, moved] = await mapInOrder([1, 2, 3, 4, 5], () => person());
+  assert.ok(alone && open && closed && none && moved);
+  const made = await mapInOrder([alone, open, closed, none], (owner) => account([owner]));
+  const [first, second, third, fourth] = made;
+  assert.ok(first && second && third && fourth);
+  await mapInOrder([second, third, fourth], async ({ sourceId, organizationId }) => {
+    const teammate = await person();
+    const membershipId = await member(organizationId, teammate, false);
+    if (organizationId !== fourth.organizationId)
+      await grant({
+        sourceId,
+        organizationId,
+        userId: teammate.id,
+        membershipId,
+        deleted: organizationId === third.organizationId,
+      });
+  });
+  assert.deepEqual(
+    await mapInOrder(
+      [
+        { owner: alone, plans: [first.plan] },
+        { owner: open, plans: [second.plan] },
+        { owner: closed, plans: [third.plan] },
+        { owner: none, plans: [fourth.plan] },
+        { owner: alone, plans: [first.plan, second.plan] },
+        // A payment that failed long ago can have closed the team's own grant too.
+        { owner: moved, plans: [(await account([moved, open], { closed: true })).plan] },
+        { owner: alone, plans: ["sub_never_mapped"] },
+        { owner: alone, plans: [] },
+      ],
+      ({ owner, plans }) => othersOnAccount(db, owner.id, plans),
+    ),
+    [false, true, true, true, true, true, false, false],
+  );
 });
 
 void test("an ended grant keeps the button, because a failed payment is when it's needed", async () => {
@@ -1025,7 +1064,7 @@ void test("a failed database read ends the count instead of becoming an answer",
   });
 });
 
-void test("both reads of the grants use an index, whatever the table's size", async () => {
+void test("all three reads of the grants use an index, whatever the table's size", async () => {
   const owner = await person();
   const { plan } = await account([owner]);
   // Enough other members' grants for a scan to lose.
@@ -1045,6 +1084,7 @@ void test("both reads of the grants use an index, whatever the table's size", as
   };
   assert.equal((await renewalRecipient(recording, plan, "cus_any"))?.userId, owner.id);
   assert.deepEqual(await importedPlanIds(recording, owner.id), [plan]);
+  assert.equal(await othersOnAccount(recording, owner.id, [plan]), false);
   const explained = z.array(z.object({ table: z.string().nullable(), rows: z.coerce.number() }));
   const plans = await mapInOrder(
     seen.filter(({ sql }) => sql.includes("egghead_Entitlement")),
@@ -1053,6 +1093,86 @@ void test("both reads of the grants use an index, whatever the table's size", as
       return explained.parse(result).filter((row) => row.table === "g");
     },
   );
-  assert.equal(plans.length, 2);
+  assert.equal(plans.length, 3);
   for (const row of plans.flat()) assert.ok(row.rows < 20, `read ${row.rows} grants`);
+});
+
+/** What checkout asks before it sells someone a plan. */
+function pays(userId: string, plans: RunningPlan[]) {
+  const running = new Map(plans.map((plan) => [plan.id, asStripe(plan)]));
+  const asked: string[] = [];
+  const answer = paysForImportedPlan(
+    db,
+    async (id) => {
+      asked.push(id);
+      return running.get(id) ?? null;
+    },
+    userId,
+  );
+  return answer.then((result) => ({ pays: result, asked: asked.toSorted() }));
+}
+
+void test("checkout finds a running old plan by its owner, not by the address in Stripe", async () => {
+  // No seat, so no library access, and Stripe has an address of the company's.
+  const boss = await person();
+  const { plan } = await account([boss], { seat: false });
+  await mapInOrder(["active", "past_due", "trialing"] as const, async (status) => {
+    assert.equal((await pays(boss.id, [stripePlan(plan, { status })])).pays, true);
+  });
+  // A failed payment has ended the grant already.
+  const lapsed = await person();
+  const expired = await account([lapsed], { expired: true });
+  const pastDue = stripePlan(expired.plan, { status: "past_due" });
+  assert.equal((await pays(lapsed.id, [pastDue])).pays, true);
+});
+
+void test("an ended old plan doesn't stop a purchase, and nobody else's does", async () => {
+  const [boss, teammate, stranger] = [await person(), await person(), await person()];
+  const made = await account([boss]);
+  const membershipId = await member(made.organizationId, teammate, false);
+  await grant({
+    sourceId: made.sourceId,
+    organizationId: made.organizationId,
+    userId: teammate.id,
+    membershipId,
+  });
+  assert.deepEqual(await pays(boss.id, []), { pays: false, asked: [made.plan] });
+  const running = [stripePlan(made.plan)];
+  // Neither has an old plan of their own, so Stripe isn't asked at all.
+  assert.deepEqual(await pays(teammate.id, running), { pays: false, asked: [] });
+  assert.deepEqual(await pays(stranger.id, running), { pays: false, asked: [] });
+});
+
+void test("someone with an old gift can buy, and Stripe isn't asked for its made-up id", async () => {
+  const buyer = await person();
+  await account([buyer], { named: "sub_gift_not_in_stripe_" });
+  await account([buyer], { named: "sub_gift_not_in_stripe_", closed: true });
+  const asked = async () => Promise.reject(new Error(`No such subscription for ${buyer.id}`));
+  assert.equal(await paysForImportedPlan(db, asked, buyer.id), false);
+});
+
+void test("a plan somebody else took over is theirs; one without a clear owner still counts", async () => {
+  const [old, now] = [await person(), await person()];
+  const made = await account([now]);
+  // The old owner's own grant, closed when the plan went to somebody else.
+  await grant({ sourceId: made.sourceId, userId: old.id, deleted: true });
+  const running = [stripePlan(made.plan)];
+  assert.deepEqual(await pays(old.id, running), { pays: false, asked: [made.plan] });
+  assert.equal((await pays(now.id, running)).pays, true);
+  const unclear = await person();
+  const closed = await account([unclear], { closed: true });
+  assert.equal((await pays(unclear.id, [stripePlan(closed.plan)])).pays, true);
+});
+
+void test("one running plan among ended ones is enough, and a failed read is no answer", async () => {
+  const owner = await person();
+  const [ended, live] = [await account([owner]), await account([owner])];
+  assert.deepEqual(await pays(owner.id, [stripePlan(live.plan)]), {
+    pays: true,
+    asked: [ended.plan, live.plan].toSorted(),
+  });
+  await assert.rejects(
+    paysForImportedPlan(db, async () => Promise.reject(new Error("stripe is down")), owner.id),
+    /stripe is down/,
+  );
 });

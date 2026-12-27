@@ -161,6 +161,8 @@ vi.mock("../../src/coursebuilder/email-delivery", () => ({ sendEmail: ports.mail
 vi.mock("../../src/server/auth", () => ({ auth: ports.auth }));
 vi.mock("../../src/db/local-docker", () => ({
   getEggheadRuntime: () => "production",
+  // No imported plan for any buyer here.
+  getEggheadMysqlPool: () => ({ execute: async () => [[], []] }),
   createLocalMysqlConnection: async () => ({
     execute: ports.execute,
     query: ports.execute,

@@ -18,7 +18,7 @@
     },
     "matchedEvents": 1,
     "no_email": 1,
-    "policy": "completed-deletion-start-v4",
+    "policy": "completed-deletion-start-v5",
     "querySha256": "a3c5bd28a3daf4cf6322b4261728651a5680a178bd7bf90e1c09c365af9810d1",
     "rowCount": 4,
     "startTime": "2026-02-04T00:00:00.000Z",
@@ -27,6 +27,7 @@
   },
   "records": [
     {
+      "account": "18f953e605edb2d1be36b9ad7217fc531acfdaa7c386af94dce95965b1ef6eb0",
       "completedAt": "2026-02-06T01:00:00.000Z",
       "erasedAt": "2026-02-06T00:00:00.000Z",
       "firstStartedAt": "2026-02-06T00:00:00.000Z",

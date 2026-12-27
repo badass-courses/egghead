@@ -12,6 +12,7 @@ import {
   cancelable,
   getImportedMembership,
   importedPortalUrl,
+  sharesPlan,
   type ImportedMembership,
 } from "./imported-billing";
 import { FixedMessageError } from "./alerts";
@@ -35,7 +36,8 @@ export type MembershipBillingSummary = {
   running: boolean;
   /** The last payment failed. Our own cancel flow is the way to end such a plan. */
   pastDue: boolean;
-  /** This same plan is a team's: signed-in, guest or adopted from Rails. */
+  /** This same plan is a team's: signed-in, guest or adopted from Rails. For one the
+   * old site bills: somebody else is on its account. */
   team: boolean;
   invoicePdfUrl: string | null;
 };
@@ -282,15 +284,13 @@ async function nextInvoiceCost(
   }
 }
 
-function hasSeveralSeats(plan: { items: { data: { quantity?: number | null | undefined }[] } }) {
-  return (plan.items.data[0]?.quantity ?? 1) > 1;
-}
-
 async function importedBilling(
+  userId: string,
   membership: Extract<ImportedMembership, { state: "open" }>,
 ): Promise<MemberBilling | null> {
   const [plan, ...others] = membership.plans;
   if (!plan) return null;
+  const team = await sharesPlan(userId, membership.plans);
   if (others.length > 0) {
     const pastDue = cancelable(membership.plans).length > 0;
     return {
@@ -300,7 +300,7 @@ async function importedBilling(
       cancelAtPeriodEnd: false,
       running: true,
       pastDue,
-      team: membership.plans.some(hasSeveralSeats),
+      team,
       ...(pastDue ? { supportCancels: true } : {}),
     };
   }
@@ -319,7 +319,7 @@ async function importedBilling(
     cancelAtPeriodEnd: plan.cancel_at_period_end,
     running: true,
     pastDue: plan.status === "past_due",
-    team: hasSeveralSeats(plan),
+    team,
   };
 }
 
@@ -352,7 +352,7 @@ export async function getMemberBilling(
       return oldPlan ? { ...native, oldPlan } : native;
     }
     const imported = await getImportedMembership(userId);
-    if (imported.state === "open") return await importedBilling(imported);
+    if (imported.state === "open") return await importedBilling(userId, imported);
     if (imported.state === "refused" || isBilledByRails(membership)) return "unavailable";
     return native;
   } catch (error) {

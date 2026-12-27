@@ -26,6 +26,8 @@ export type AuthStore = {
   tokenIdentifiers: () => Promise<string[]>;
   seedAccount: (userId: string, provider: string, providerAccountId: string) => Promise<void>;
   accountOwner: (provider: string, providerAccountId: string) => Promise<string | null>;
+  /** The access token stored with a link, or null. */
+  accountToken: (provider: string, providerAccountId: string) => Promise<string | null>;
   accountCount: () => Promise<number>;
   userCount: () => Promise<number>;
   userEmail: (userId: string) => Promise<string | null>;
@@ -148,6 +150,11 @@ export function createMemoryAuthStore(): AuthStore {
         (account) =>
           account.provider === provider && account.providerAccountId === providerAccountId,
       )?.userId ?? null,
+    accountToken: async (provider, providerAccountId) =>
+      accounts.find(
+        (account) =>
+          account.provider === provider && account.providerAccountId === providerAccountId,
+      )?.access_token ?? null,
     accountCount: async () => accounts.length,
     userCount: async () => users.size,
     userEmail: async (userId) => users.get(userId)?.email ?? null,

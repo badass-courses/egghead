@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse, errorCode } from "./erasure-cb-evidence";
+import { readsOpenDisputes } from "./erasure-cb-preaxiom";
 export function isRunLevelStripeFailure(error: unknown) {
   const code = errorCode(error);
   return (
@@ -311,11 +312,7 @@ export async function readStripe(input: {
   // Clockless authority needs current open disputes, not a one-year charge
   // window. One bounded, GET-only scan covers both customers and guest charges.
   let disputes: { customer: string | null; hashes: string[] }[] | null = [];
-  if (
-    input.identities.some(
-      (identity) => identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt,
-    )
-  ) {
+  if (input.identities.some((identity) => readsOpenDisputes(identity.rails))) {
     try {
       const open = new Array<{ customer: string | null; hashes: string[] }>();
       const closed = new Set(["won", "lost", "warning_closed"]);
@@ -382,9 +379,7 @@ export async function readStripe(input: {
         identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
           ? identity.rails.preAxiomReadComplete === true
           : identity.rails?.coverage === "complete",
-      ...(identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
-        ? { openDisputes: 0 }
-        : {}),
+      ...(readsOpenDisputes(identity.rails) ? { openDisputes: 0 } : {}),
       paidChargeIdsAfterErasure: new Array<string>(),
       returnedChargeIds: new Array<string>(),
       coverageGaps: [...(identity.coverageGaps ?? [])],
@@ -614,7 +609,7 @@ export async function readStripe(input: {
       state.complete = false;
       state.coverageGaps.push("STRIPE_READ_TIMEOUT");
     }
-    if (identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt) {
+    if (readsOpenDisputes(identity.rails)) {
       if (disputes === null) {
         state.complete = false;
         state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");

@@ -1,6 +1,7 @@
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import {
+  BACKING_SOURCE_TYPES,
   buildExpectedProjection,
   legacyEntitlementId,
   legacyRowState,
@@ -24,7 +25,7 @@ import {
   pendingSchema,
   openSchema,
   canariesSchema,
-  exhaustedSchema,
+  exhaustedPlanIds,
   sequenceBridge,
   sameBridgeExpiry,
   indexBridgeRows,
@@ -98,17 +99,7 @@ export function validateBridgeCustody(inputs: BridgeInputs, exportedAt: string) 
   if (!inputs.key) throw new Error("bridge suppression key missing");
   const pending = pendingSchema.parse(inputs.pending);
   const open = openSchema.parse(inputs.open);
-  const exhausted = exhaustedSchema.parse(inputs.exhausted);
-  assertBridgeFresh(exhausted.capturedAt, inputs.now, inputs.maxAgeMs);
-  if (Date.parse(exhausted.capturedAt) > Date.parse(exportedAt))
-    throw new Error("exhausted retry capture is later than Rails snapshot");
-  if (
-    new Set(exhausted.pairs.map((pair) => pair.stripeSubscriptionId)).size !==
-      exhausted.pairs.length ||
-    new Set(exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId)).size !==
-      exhausted.pairs.length
-  )
-    throw new Error("ambiguous exhausted retry binding");
+  exhaustedPlanIds(inputs.exhausted, exportedAt, inputs.now, inputs.maxAgeMs);
   assertBridgeFresh(pending.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
   assertBridgeFresh(open.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
 }
@@ -562,7 +553,12 @@ export async function buildBridgePlan(input: {
       });
       return;
     }
-    if (current && current.expiresAt !== null && expected.expiresAt === null) {
+    // A managed grant always ends. One without an end has a date too late to store.
+    const wouldOpen =
+      current === null
+        ? expected.sourceType === BACKING_SOURCE_TYPES.managed_subscription
+        : current.expiresAt !== null;
+    if (wouldOpen && expected.expiresAt === null) {
       counts.would_become_open_ended++;
       held.push({
         userId: user.id,
