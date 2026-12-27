@@ -230,6 +230,15 @@ async function count(table: "User" | "Session" | "VerificationToken" | "Account"
   );
   return Number(rows[0]?.n);
 }
+async function tokenRows(where: string) {
+  const [rows] = await admin.query<Array<mysql.RowDataPacket & { n: number }>>(
+    `SELECT COUNT(*) AS n FROM egghead_VerificationToken WHERE ${where}`,
+  );
+  return Number(rows[0]?.n);
+}
+/** Links and their bindings. The send limit's markers sit in the same table and open nothing. */
+const linkRows = () => tokenRows("token NOT LIKE 'sent-%'");
+const sendMarks = () => tokenRows("token LIKE 'sent-%'");
 it("physical reader stays SELECT-only and constrained writer cannot create users", async () => {
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
@@ -255,14 +264,14 @@ it("physical reader stays SELECT-only and constrained writer cannot create users
 it("real MySQL callback consumes one token, verifies existing user and reads its real session", async () => {
   await signIn(EMAIL);
   expect(fetches).toBe(1);
-  expect(await count("VerificationToken")).toBe(2);
+  expect(await linkRows()).toBe(2);
   const link = links.at(-1);
   if (!link) throw new Error("No synthetic link");
   expect((await request(link)).headers.get("location")).toBe(`${BASE}/profile`);
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: "physical-member", email: EMAIL },
   });
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
   expect(await count("Session")).toBe(1);
   expect(await count("User")).toBe(1);
   cookies.clear();
@@ -385,15 +394,23 @@ it("physical pre-ack traces are read-only and identical; member token transactio
         "suppression",
       ]);
       expect(postTransaction).toEqual([
+        // The send limit: read this address's markers, then write one.
+        "EXECUTE PREPARED",
+        "EXECUTE PREPARED",
         expect.stringMatching(/^(START TRANSACTION|BEGIN)/i),
         "EXECUTE PREPARED",
         "EXECUTE PREPARED",
         expect.stringMatching(/^COMMIT/i),
       ]);
-      expect(postExecutions).toEqual([
-        { shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 2 },
-      ]);
-      expect(await count("VerificationToken")).toBe(2);
+      expect(postExecutions).toHaveLength(2);
+      expect(postExecutions).toEqual(
+        expect.arrayContaining([
+          { shape: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, executions: 1 },
+          { shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 3 },
+        ]),
+      );
+      expect(await linkRows()).toBe(2);
+      expect(await sendMarks()).toBe(1);
       expect(fetches).toBe(2); // warm delivery, then the deferred member delivery
     } else {
       expect(postTransaction).toEqual([]);
@@ -422,7 +439,7 @@ it("token and issuing-id binding commit after the response, ahead of mail", asyn
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: "physical-member" },
   });
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
 });
 it("unknown and preissued-then-suppressed identities produce no session/mail", async () => {
   cookies.clear();
@@ -440,10 +457,12 @@ it("unknown and preissued-then-suppressed identities produce no session/mail", a
   );
   await signIn(EMAIL);
   expect(fetches).toBe(baseline + 1);
+  // Only the send before the suppression was counted.
+  expect(await sendMarks()).toBe(1);
   await request(link);
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(0);
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
   expect(await count("User")).toBe(1);
   expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
   const output = JSON.stringify(safeLogs);
@@ -508,7 +527,7 @@ it("two physically overlapping callbacks claim one token and the losing browser 
   );
   expect(winners).toHaveLength(1);
   expect(await count("Session")).toBe(1);
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
   await Promise.all(
     responses.map(async (response, index) => {
       const jar = jars[index];
@@ -548,7 +567,7 @@ it("a refused link burns only its exact pair and cannot revive when suppression 
   await request(link);
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(0);
-  expect(await count("VerificationToken")).toBe(1);
+  expect(await linkRows()).toBe(1);
 });
 it.each([-5000, 5000])(
   "a replacement before first click refuses with %sms app-clock skew",
@@ -568,19 +587,48 @@ it.each([-5000, 5000])(
     expect(refused.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
     expect(await (await request("session")).json()).toBeNull();
     expect(await count("Session")).toBe(0);
-    expect(await count("VerificationToken")).toBe(0);
+    expect(await linkRows()).toBe(0);
     await request(link);
     expect(await (await request("session")).json()).toBeNull();
     expect(await count("Session")).toBe(0);
   },
 );
+it("an address gets three links in the window, the last one still works, and later it can ask again", async () => {
+  await signIn(EMAIL);
+  await signIn(EMAIL);
+  await signIn(EMAIL);
+  expect(fetches).toBe(3);
+  const last = links.at(-1);
+  if (!last) throw new Error("Missing synthetic link");
+  const refused = await signIn(EMAIL);
+  // The browser is told the same; only the mail and the link are missing.
+  expect(refused.status).toBe(302);
+  expect(fetches).toBe(3);
+  expect(await sendMarks()).toBe(3);
+  expect(await linkRows()).toBe(6);
+  await request(last);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  cookies.clear();
+  // By the server's clock: this session isn't in UTC, the app's own is.
+  await admin.execute(
+    "UPDATE egghead_VerificationToken SET expires=DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE token LIKE 'sent-%'",
+  );
+  await signIn(EMAIL);
+  expect(fetches).toBe(4);
+  expect(await sendMarks()).toBe(3);
+});
 it("the physical binding row cannot be used as a sign-in token", async () => {
   await signIn(EMAIL);
   const link = links.at(-1);
   if (!link) throw new Error("Missing synthetic link");
   const [rows] = await admin.execute<
     Array<mysql.RowDataPacket & { identifier: string; token: string }>
-  >("SELECT identifier,token FROM egghead_VerificationToken WHERE identifier <> ?", [EMAIL]);
+  >(
+    "SELECT identifier,token FROM egghead_VerificationToken WHERE identifier <> ? AND token NOT LIKE 'sent-%'",
+    [EMAIL],
+  );
   const binding = rows[0];
   if (!binding) throw new Error("Missing physical binding");
   expect(binding.identifier).not.toContain("@");
@@ -592,12 +640,12 @@ it("the physical binding row cannot be used as a sign-in token", async () => {
   forged.searchParams.set("token", binding.token);
   await request(forged.href);
   expect(await (await request("session")).json()).toBeNull();
-  expect(await count("VerificationToken")).toBe(2);
+  expect(await linkRows()).toBe(2);
   await request(link);
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: "physical-member" },
   });
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
 });
 it("a bound link remains valid with a different token lifetime", async () => {
   await signIn(EMAIL);
@@ -610,7 +658,7 @@ it("a bound link remains valid with a different token lifetime", async () => {
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: "physical-member" },
   });
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
 });
 it("an unbound token is refused and burned", async () => {
   await signIn(EMAIL);
@@ -953,7 +1001,7 @@ it("a link refused for a now-missing user is burned before a replacement identit
   if (!link) throw new Error("Missing synthetic link");
   await admin.execute("DELETE FROM egghead_User");
   await request(link);
-  expect(await count("VerificationToken")).toBe(0);
+  expect(await linkRows()).toBe(0);
   expect(await count("Session")).toBe(0);
   await admin.execute("INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')", [
     EMAIL,
