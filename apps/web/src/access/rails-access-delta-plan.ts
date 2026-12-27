@@ -130,6 +130,11 @@ const gateInputsSchema = z.object({
   exhaustedSha256: z.string().nullable().default(null),
   /** `--mapped-plan` rulings by Rails account subscription id. Older plans: none. */
   mappedPlanRulings: z.record(z.string(), z.enum(["rails", "writer"])).default({}),
+  /** sha256 of the `--carry-bare-pro` file's bytes, and how many people it names. Older plans: none. */
+  carryBareProSha256: z.string().nullable().default(null),
+  carryBareProCount: z.number().int().nonnegative().default(0),
+  /** sha256 of the accepted list of active Pro holders this plan leaves without access. */
+  acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */

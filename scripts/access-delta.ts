@@ -82,6 +82,7 @@ import {
   findCbUsersByEmail,
 } from "../apps/web/src/access/rails-access-delta-store";
 import { exhaustedPlanIds, exhaustedSchema } from "../apps/web/src/access/access-bridge-model";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import { getEggheadDatabase } from "../apps/web/src/db/adapter";
 import {
@@ -124,6 +125,7 @@ function usage(message?: string): never {
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
+      "[--carry-bare-pro <file>] [--accept-active-without-access <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -216,6 +218,15 @@ async function readExhausted(file: string) {
   const text = await readFile(file, "utf8");
   return {
     list: exhaustedSchema.parse(JSON.parse(text)),
+    sha256: createHash("sha256").update(text).digest("hex"),
+  };
+}
+
+/** The people `--carry-bare-pro` names, and the sha256 of the file's bytes. */
+async function readCarryBarePro(file: string) {
+  const text = await readFile(file, "utf8");
+  return {
+    railsUserIds: parseCarryBarePro(text),
     sha256: createHash("sha256").update(text).digest("hex"),
   };
 }
@@ -328,6 +339,8 @@ async function main() {
       "give-legacy-grant": { type: "string", multiple: true },
       exhausted: { type: "string" },
       "mapped-plan": { type: "string", multiple: true },
+      "carry-bare-pro": { type: "string" },
+      "accept-active-without-access": { type: "string" },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -382,6 +395,13 @@ async function main() {
   if (pass === "identity" && (values.exhausted !== undefined || values["mapped-plan"])) {
     usage("--identity-pass writes no grants; drop --exhausted and --mapped-plan");
   }
+  if (pass === "identity" && values["carry-bare-pro"] !== undefined) {
+    usage("--identity-pass writes no grants; drop --carry-bare-pro");
+  }
+  const carry =
+    values["carry-bare-pro"] === undefined
+      ? null
+      : await readCarryBarePro(values["carry-bare-pro"]);
   const exhausted = values.exhausted === undefined ? null : await readExhausted(values.exhausted);
   const planRulings = mappedPlanRulings(values["mapped-plan"] ?? []);
   const previousBacking = await previousBackingCounts(values["previous-receipt"]);
@@ -409,6 +429,9 @@ async function main() {
     giveLegacyGrants,
     exhaustedSha256: exhausted?.sha256 ?? null,
     mappedPlanRulings: Object.fromEntries(planRulings),
+    carryBareProSha256: carry?.sha256 ?? null,
+    carryBareProCount: carry?.railsUserIds.length ?? 0,
+    acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -506,6 +529,7 @@ async function main() {
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
     writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
+    ...(carry === null ? {} : { carryBarePro: new Set(carry.railsUserIds) }),
     maxExportAgeMs,
   };
   const db = getEggheadDatabase();
@@ -695,6 +719,19 @@ async function main() {
         );
         exitCode = 2;
       }
+      const lockedOut = result.verify.activeWithoutAccess;
+      if (
+        pass === "full" &&
+        result.cursor.complete &&
+        lockedOut.count > 0 &&
+        lockedOut.sha256 !== gateInputs.acceptActiveWithoutAccess
+      ) {
+        console.error(
+          `access-delta: ${lockedOut.count} active Pro holders have no access now, and that is not the accepted list ` +
+            "(apply.verify.activeWithoutAccess); dry-run into a NEW --out folder, look at proCrossCheck.activeWithoutAccess there and fix those people now",
+        );
+        exitCode = 2;
+      }
     }
 
     // One serialized shape, shared with the handover runner's check (PR 189 M2).
@@ -734,6 +771,11 @@ async function main() {
       `access-delta: managed_open_rows ${openRows.count} without an end before this plan, ${openRows.byOutcome["unexplained"] ?? 0} of them unexplained; ${endless.count} managed grants would never end`,
     );
     if (pass === "full") {
+      const { carried, activeWithoutAccess: withoutAccess } = built.proCrossCheck;
+      console.error(
+        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems; ` +
+          `active_without_access ${withoutAccess.count} (sha256 ${withoutAccess.sha256})`,
+      );
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;
       console.error(
         `access-delta: writer_wins ${differences.count} grants on ${differences.plans} plans left as they are although Rails says something else; ` +

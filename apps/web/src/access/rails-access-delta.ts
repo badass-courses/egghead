@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { accessGranted, strictPaidThroughRule } from "../subscriptions/ownership/access-rule";
+import { checkCarried, planIsOver, type CarryCheck } from "./bare-pro-carry";
 import type { HandedOverTeam } from "./handed-over";
 import {
   NO_WRITER_PLAN_OPTIONS,
@@ -1408,6 +1409,22 @@ export function exportProEquivalent(
 const byRailsUserId = (a: { railsUserId: string }, b: { railsUserId: string }) =>
   Number(a.railsUserId) - Number(b.railsUserId) || a.railsUserId.localeCompare(b.railsUserId);
 
+/** Which `pro` holders signed in within `activeDays` of `nowMs`. The first line of a person counts. */
+export function proHoldersSignedIn(
+  proHolders: readonly RailsProHolder[],
+  nowMs: number,
+  activeDays: number = DEFAULT_BARE_PRO_ACTIVE_DAYS,
+): ReadonlyMap<string, boolean> {
+  const cutoffMs = nowMs - activeDays * 86_400_000;
+  const lately = new Map<string, boolean>();
+  for (const holder of proHolders) {
+    if (lately.has(holder.railsUserId)) continue;
+    const iso = railsTimestampToIso(holder.lastSignInOn);
+    lately.set(holder.railsUserId, iso !== null && Date.parse(iso) >= cutoffMs);
+  }
+  return lately;
+}
+
 /**
  * Bare `pro`: Rails holds `pro`, and nothing else in the export grants the
  * user (held stale legacy subscriptions and orphans have their own lists).
@@ -1433,15 +1450,11 @@ export function splitBarePro(
       return !granted.has(holder.railsUserId) && !heldRailsUserIds.has(holder.railsUserId);
     })
     .toSorted(byRailsUserId);
-  const cutoffMs = nowMs - activeDays * 86_400_000;
-  const signedInMs = (holder: RailsProHolder) => {
-    const iso = railsTimestampToIso(holder.lastSignInOn);
-    return iso === null ? Number.NaN : Date.parse(iso);
-  };
+  const lately = proHoldersSignedIn(bare, nowMs, activeDays);
   return {
     all: bare,
-    active: bare.filter((holder) => signedInMs(holder) >= cutoffMs),
-    held: bare.filter((holder) => !(signedInMs(holder) >= cutoffMs)),
+    active: bare.filter((holder) => lately.get(holder.railsUserId) === true),
+    held: bare.filter((holder) => lately.get(holder.railsUserId) !== true),
   };
 }
 
@@ -1947,6 +1960,8 @@ export interface DeltaPlan {
     readonly kept: readonly RailsProHolder[];
     readonly held: readonly RailsProHolder[];
   };
+  /** `--carry-bare-pro`: who is on the list, who gets the grant, and why the others don't. */
+  readonly carry: CarryCheck;
   /**
    * The export as this plan reads it: live backing only, and users referenced
    * only by a `pro_holder` line kept only when bare-active. The shadow and
@@ -2088,6 +2103,8 @@ export function deltaScope(
   cover: LegacyCoverContext = { rowState: () => "none", handedOver: [] },
   /** People on a plan that Rails can't date and that gives no access, with those plans. */
   writerPlanPeople: ReadonlyMap<string, readonly string[]> = new Map(),
+  /** People from `--carry-bare-pro` who passed `checkCarried`. */
+  carried: ReadonlySet<string> = new Set(),
 ) {
   const give = options.giveLegacyGrants ?? new Set<string>();
   const legacy = splitLegacyByAccountGrant(railsExport, nowMs, { ...cover, give });
@@ -2156,8 +2173,12 @@ export function deltaScope(
     ];
   });
   const endedManagedIds = new Set(endedManaged.map((ended) => ended.railsUserId));
+  // A live managed row without a date still gives access, so that person stays held.
+  const isCarried = (railsUserId: string) =>
+    carried.has(railsUserId) && !undatedOnlyIds.has(railsUserId);
   const heldManaged = backing.heldManaged.filter(
     (held) =>
+      !isCarried(held.railsUserId) &&
       !endedManagedIds.has(held.railsUserId) &&
       !grantedAnotherWay.has(held.railsUserId) &&
       !orphanIds.has(held.railsUserId),
@@ -2181,15 +2202,22 @@ export function deltaScope(
   // Nor may their own account plan come back as one after the writer ended it.
   const bareProOnWriterPlan = windowed.active.flatMap((holder): BareProOnWriterPlan[] => {
     const planIds = writerPlanPeople.get(holder.railsUserId);
-    return planIds === undefined || existingBareProActive.has(holder.railsUserId)
+    return planIds === undefined ||
+      existingBareProActive.has(holder.railsUserId) ||
+      isCarried(holder.railsUserId)
       ? []
       : [{ railsUserId: holder.railsUserId, railsAccountSubscriptionIds: planIds }];
   });
   const noNewBarePro = new Set(bareProOnWriterPlan.map((holder) => holder.railsUserId));
-  const split = {
-    ...windowed,
-    active: windowed.active.filter((holder) => !noNewBarePro.has(holder.railsUserId)),
-  };
+  const inWindow = windowed.active.filter((holder) => !noNewBarePro.has(holder.railsUserId));
+  // A person checked these. The rules above would leave them without anything.
+  const seenActive = new Set(inWindow.map((holder) => holder.railsUserId));
+  const added = railsExport.proHolders.filter((holder) => {
+    if (!isCarried(holder.railsUserId) || seenActive.has(holder.railsUserId)) return false;
+    seenActive.add(holder.railsUserId);
+    return true;
+  });
+  const split = { ...windowed, active: [...inWindow, ...added] };
   const staleUsers = new Set(backing.held.map((held) => held.railsUserId));
   const isStaleOnly = (holder: RailsProHolder) => staleUsers.has(holder.railsUserId);
   const activeIds = new Set(split.active.map((holder) => holder.railsUserId));
@@ -2211,7 +2239,7 @@ export function deltaScope(
     all: split.all.filter((holder) => !isStaleOnly(holder)),
     /** Holders whose only backing is a stale legacy subscription (granted or held). */
     staleOnly: split.all.filter(isStaleOnly),
-    /** Granted: inside the window now, or keeping a row from an earlier run. */
+    /** Granted: inside the window now, on the carried list, or keeping a row from an earlier run. */
     active,
     /** Outside the window but kept because their row exists and `pro` remains. */
     kept,
@@ -2311,6 +2339,8 @@ export interface DeltaPlanOptions {
   readonly giveLegacyGrants?: ReadonlySet<string>;
   /** Plans Stripe gave up on, and a person's rulings on single plans. */
   readonly writerPlans?: WriterPlanOptions;
+  /** Rails ids from `--carry-bare-pro`: a person checked that each should keep Pro. */
+  readonly carryBarePro?: ReadonlySet<string>;
 }
 
 /**
@@ -2404,6 +2434,55 @@ function peopleOnWriterPlans(
   return people;
 }
 
+/**
+ * For people on `--carry-bare-pro`: their plans that are mapped or on the
+ * exhausted list and not plainly over. Every line in the export counts, with or
+ * without a seat. So does a grant, open or closed, on a plan the export lacks:
+ * there Rails says nothing about how it ended.
+ */
+function runningPlansOf(
+  carried: ReadonlySet<string> | undefined,
+  input: {
+    readonly snapshot: CbSnapshot;
+    readonly plans: WriterPlans;
+    readonly subscriptions: ReadonlyMap<string, RailsSubscription>;
+    readonly planPeople: ReadonlyMap<string, readonly string[]>;
+    readonly nowMs: number;
+  },
+): (railsUserId: string) => readonly string[] {
+  if (carried === undefined || carried.size === 0) return () => [];
+  const { snapshot, plans, subscriptions } = input;
+  const theirs = new Map<string, Set<string>>();
+  const add = (railsUserId: unknown, planId: string) => {
+    if (typeof railsUserId !== "string" || !carried.has(railsUserId)) return;
+    theirs.set(railsUserId, (theirs.get(railsUserId) ?? new Set<string>()).add(planId));
+  };
+  const railsIdByUser = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
+  const withOpenGrant = new Set<string>();
+  for (const [planId, sub] of subscriptions) {
+    if (!plans.special(planId)) continue;
+    for (const member of sub.members) add(member.railsUserId, planId);
+  }
+  for (const row of snapshot.entitlements) {
+    if (row.sourceType !== SUBSCRIPTION_SOURCE_TYPE || !plans.special(row.sourceId)) continue;
+    if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
+    if (subscriptions.has(row.sourceId)) continue;
+    add(row.metadata["railsUserId"], row.sourceId);
+    if (row.userId !== null) add(railsIdByUser.get(row.userId), row.sourceId);
+  }
+  for (const [railsUserId, planIds] of input.planPeople) {
+    for (const planId of planIds) add(railsUserId, planId);
+  }
+  const over = (planId: string) => {
+    const sub = subscriptions.get(planId);
+    const end = railsTimestampToIso(sub?.currentPeriodEnd);
+    const endMs = end === null ? Number.NaN : Date.parse(end);
+    return planIsOver(sub, endMs, withOpenGrant.has(planId), input.nowMs);
+  };
+  return (railsUserId) =>
+    [...(theirs.get(railsUserId) ?? [])].filter((planId) => !over(planId)).toSorted();
+}
+
 export function computeDeltaPlan(
   railsExport: RailsAccessExport,
   snapshot: CbSnapshot,
@@ -2492,6 +2571,26 @@ export function computeDeltaPlan(
       ? railsEnd
       : own.expiresAt;
   };
+  const planPeople = peopleOnWriterPlans(
+    snapshot,
+    plans,
+    subscriptionsById,
+    exportedPlans,
+    decidedElsewhere,
+  );
+  const carry = checkCarried({
+    listed: options.carryBarePro ?? new Set(),
+    userIds: new Set(railsExport.users.map((user) => user.railsUserId)),
+    orphanIds: orphanRailsUserIds,
+    signedInLately: proHoldersSignedIn(railsExport.proHolders, nowMs, options.bareProActiveDays),
+    runningPlans: runningPlansOf(options.carryBarePro, {
+      snapshot,
+      plans,
+      subscriptions: subscriptionsById,
+      planPeople,
+      nowMs,
+    }),
+  });
   const scope = deltaScope(
     railsExport,
     nowMs,
@@ -2505,7 +2604,8 @@ export function computeDeltaPlan(
       handedOver: snapshot.handedOver,
       accountPlanEnd,
     },
-    peopleOnWriterPlans(snapshot, plans, subscriptionsById, exportedPlans, decidedElsewhere),
+    planPeople,
+    carry.given,
   );
   const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
   const identities = resolveIdentities(projectedExport, snapshot);
@@ -3087,6 +3187,7 @@ export function computeDeltaPlan(
     liveBackingGrants: backing.live,
     backingWithoutPro: backing.withoutPro,
     barePro,
+    carry,
     projectedExport,
     heldLegacySubscriptions: heldLegacy,
     heldManagedSubscriptions: heldManaged,

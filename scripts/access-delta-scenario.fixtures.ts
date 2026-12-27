@@ -76,6 +76,8 @@ export function run(
     /** Plans Stripe gave up on. */
     exhausted?: readonly string[];
     rulings?: Readonly<Record<string, PlanRuling>>;
+    /** People on `--carry-bare-pro`. */
+    carry?: readonly string[];
   } = {},
 ) {
   const atMs = options.atMs ?? NOW;
@@ -86,6 +88,7 @@ export function run(
       exhausted: new Set(options.exhausted),
       rulings: new Map(Object.entries(options.rulings ?? {})),
     },
+    ...(options.carry ? { carryBarePro: new Set(options.carry) } : {}),
   });
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
@@ -123,7 +126,11 @@ export function receipt(
     mode: "dry-run",
     generatedAt: new Date(NOW).toISOString(),
     target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "fixture_test" },
-    gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
+    gateInputs: defaultGateInputs({
+      allowBackingGrowth: true,
+      carryBareProCount: result.analysis.plan.carry.listed.length,
+      ...inputs,
+    }),
     previousBackingCounts: {},
     appliedOps,
     reviewedOtherRemovals,

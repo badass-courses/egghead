@@ -78,6 +78,13 @@ import {
   openManagedRows,
   type OpenManagedRow,
 } from "./access-delta-managed-rows";
+import {
+  activeWithoutAccess,
+  carryProblems,
+  carrySuppressed,
+  type ActiveWithoutAccess,
+} from "./access-delta-active-access";
+import type { CarryProblem } from "../apps/web/src/access/bare-pro-carry";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 
 export const RECEIPT_FORMAT = "egghead-access-delta-receipt/v1";
@@ -99,6 +106,8 @@ export interface AnalyzeOptions {
   readonly giveLegacyGrants?: ReadonlySet<string>;
   /** Plans Stripe gave up on, and a person's rulings on single plans. */
   readonly writerPlans?: WriterPlanOptions;
+  /** Rails ids from `--carry-bare-pro`. */
+  readonly carryBarePro?: ReadonlySet<string>;
   /** How long after the export an apply may still run. Default `DEFAULT_MAX_EXPORT_AGE_MS`. */
   readonly maxExportAgeMs?: number;
 }
@@ -195,6 +204,10 @@ export interface DeltaAnalysis {
    * each plan has a `--mapped-plan` ruling.
    */
   readonly paidWithoutAccess: readonly PaidWithoutAccess[];
+  /** Why somebody on `--carry-bare-pro` can't be carried. The gate fails on any. */
+  readonly carryProblems: readonly CarryProblem[];
+  /** Active Pro holders without any live grant after this plan, and not on that list. None in an identity pass. */
+  readonly activeWithoutAccess: readonly ActiveWithoutAccess[];
   /** Every managed row without an end, and what this plan does with it. None in an identity pass. */
   readonly openManagedRows: readonly OpenManagedRow[];
   readonly largeRevoke: {
@@ -814,6 +827,20 @@ function coveredForUsers(
     : plan.coveredLegacy.filter((entry) => onlyUsers.includes(entry.railsUserId));
 }
 
+function activeForUsers(
+  people: readonly ActiveWithoutAccess[],
+  onlyUsers: readonly string[] | undefined,
+): readonly ActiveWithoutAccess[] {
+  return onlyUsers === undefined
+    ? people
+    : people.filter((person) => onlyUsers.includes(person.railsUserId));
+}
+
+/** The list a person accepts: who, and nothing that changes from day to day. */
+function activeWithoutAccessList(people: readonly ActiveWithoutAccess[]) {
+  return heldList(people.map((person) => person.railsUserId));
+}
+
 /**
  * The analysis as a run for chosen people reviews it: their ops, and only their
  * missing account grants. Somebody else's doesn't stop the run.
@@ -845,6 +872,7 @@ export function analysisForUsers(
     paidWithoutAccess: analysis.paidWithoutAccess.filter((entry) =>
       onlyUsers.includes(entry.railsUserId),
     ),
+    activeWithoutAccess: activeForUsers(analysis.activeWithoutAccess, onlyUsers),
   };
 }
 
@@ -977,6 +1005,7 @@ export function analyze(
       ? {}
       : { giveLegacyGrants: options.giveLegacyGrants }),
     ...(options.writerPlans === undefined ? {} : { writerPlans: options.writerPlans }),
+    ...(options.carryBarePro === undefined ? {} : { carryBarePro: options.carryBarePro }),
   };
   const nowIso = new Date(nowMs).toISOString();
   const fullPlan = computeDeltaPlan(railsExport, snapshot, nowMs, planOptions);
@@ -1071,6 +1100,17 @@ export function analyze(
         ? []
         : coveredWithoutAccountGrant(plan.coveredLegacy, simulated, nowMs, removals),
     openManagedRows: pass === "identity" ? [] : openManagedRows(railsExport, plan, snapshot),
+    carryProblems: pass === "identity" ? [] : carryProblems(plan, simulated, nowMs),
+    activeWithoutAccess:
+      pass === "identity"
+        ? []
+        : activeWithoutAccess(
+            railsExport,
+            plan.carry.listed,
+            simulated,
+            nowMs,
+            options.bareProActiveDays,
+          ),
     paidWithoutAccess:
       pass === "identity"
         ? []
@@ -1114,8 +1154,19 @@ export async function analyzeDatabase(
   nowMs: number,
   readOptions: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
   options: AnalyzeOptions = {},
-) {
-  return analyze(railsExport, await readCbSnapshot(db, railsExport, readOptions), nowMs, options);
+): Promise<DeltaAnalysis> {
+  const snapshot = await readCbSnapshot(db, railsExport, readOptions);
+  const analysis = analyze(railsExport, snapshot, nowMs, options);
+  if (analysis.plan.carry.listed.length === 0) return analysis;
+  const suppressed = await carrySuppressed(
+    railsExport,
+    analysis.plan,
+    snapshot,
+    process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
+      ? runtimeSuppressionCheck("import", db)
+      : null,
+  );
+  return { ...analysis, carryProblems: [...analysis.carryProblems, ...suppressed] };
 }
 
 /**
@@ -1441,6 +1492,9 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       giveLegacyGrants: [],
       exhaustedSha256: null,
       mappedPlanRulings: {},
+      carryBareProSha256: null,
+      carryBareProCount: 0,
+      acceptActiveWithoutAccess: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1776,6 +1830,23 @@ export function buildReceipt(
     },
     rulings: gate.mappedPlanRulings,
   };
+  const carried = {
+    /** The file's bytes, and how many people it names. */
+    sha256: gate.carryBareProSha256,
+    count: gate.carryBareProCount,
+    given: plan.carry.given.size,
+    railsUserIds: plan.carry.listed,
+    problems: {
+      count: analysis.carryProblems.length,
+      byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
+      people: analysis.carryProblems,
+    },
+  };
+  const withoutAccess = {
+    ...activeWithoutAccessList(analysis.activeWithoutAccess),
+    acceptedSha256: gate.acceptActiveWithoutAccess,
+    people: analysis.activeWithoutAccess,
+  };
   const identityOps = {
     ...analysis.identityOps,
     max: gate.maxIdentityOps,
@@ -1843,6 +1914,31 @@ export function buildReceipt(
       failures.push(
         `${pro.bareProHolders.count} bare pro holders (pro role, no special role, seat or live backing; ids in proCrossCheck.bareProHolders); ` +
           "rule on them, then pass --accept-bare-pro with proCrossCheck.bareProHolders.sha256",
+      );
+    }
+    if (carried.count !== carried.railsUserIds.length) {
+      failures.push(
+        `--carry-bare-pro names ${carried.count} people, but the plan read ${carried.railsUserIds.length}. This is a bug: do not apply`,
+      );
+    }
+    if (carried.problems.count > 0) {
+      failures.push(
+        `${carried.problems.count} problems with people on --carry-bare-pro: ${Object.entries(
+          carried.problems.byReason,
+        )
+          .map(([reason, count]) => `${reason} ${count}`)
+          .join(", ")} (proCrossCheck.carried.problems); ` +
+          "take them off the list or settle each one, then dry-run again" +
+          (carried.problems.byReason.suppression_not_checked === undefined
+            ? ""
+            : ". Without EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY nobody on the list can be checked for an erased address"),
+      );
+    }
+    if (withoutAccess.count > 0 && withoutAccess.sha256 !== withoutAccess.acceptedSha256) {
+      failures.push(
+        `${withoutAccess.count} people Rails calls pro signed in within ${gate.bareProActiveDays} days and would have no access ` +
+          "(proCrossCheck.activeWithoutAccess); check each one, put those who keep Pro on --carry-bare-pro, " +
+          "then pass --accept-active-without-access with its sha256 for the rest",
       );
     }
     if (orphans.count > 0 && orphans.sha256 !== gate.acceptOrphanGrants) {
@@ -2049,7 +2145,13 @@ export function buildReceipt(
     },
     identityConflicts: conflicts,
     gateInputs: gate,
-    proCrossCheck: { ...pro, acceptedBareProSha256: gate.acceptBarePro },
+    // Inside this block: the team handover checks a receipt's top-level keys.
+    proCrossCheck: {
+      ...pro,
+      acceptedBareProSha256: gate.acceptBarePro,
+      carried,
+      activeWithoutAccess: withoutAccess,
+    },
     backingGrants: {
       ...backing,
       growth,
@@ -2264,6 +2366,7 @@ export async function applyAndVerify(
       new Set(closedAsCovered),
     ),
   );
+  const withoutAccess = activeForUsers(verify.activeWithoutAccess, options.onlyUsers);
   const totalMs = batchTimings.reduce((sum, timing) => sum + timing.ms, 0);
   return {
     cursor: finalCursor,
@@ -2286,6 +2389,8 @@ export async function applyAndVerify(
       coveredWithoutAccountGrant: [...checked].filter(
         (id) => !coveredNow.has(id) || withoutGrant.has(id),
       ),
+      /** Active Pro holders without a live grant, read again from the database. */
+      activeWithoutAccess: activeWithoutAccessList(withoutAccess),
     },
     verifyAnalysis: verify,
   };

@@ -5958,7 +5958,14 @@ void describe(
         await runCli(named, give);
         const { count, sha } = await notGivenIn(named);
         assert.equal(count, 1);
-        const approval = [...give, "--accept-legacy-not-given", sha];
+        // The other one signed in lately and gets nothing: that needs its own answer.
+        const approval = [
+          ...give,
+          "--accept-legacy-not-given",
+          sha,
+          "--accept-active-without-access",
+          run.railsIdListSha256(["141"]),
+        ];
         const out = path.join(dir, "approved");
         const ready = await runCli(out, approval);
         assert.match(ready.stderr, /gate pass/);
@@ -6003,6 +6010,146 @@ void describe(
         const next = await cli(["--export", file, "--out", path.join(dir, "next")]);
         assert.match(next.stderr, /: 0 changes;/);
         assert.match(next.stderr, /1 of them not given/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("--carry-bare-pro: the CLI gives the checked people Pro, and an active one nobody looked at stops the run", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-carry-"));
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      try {
+        // Two people on plans that ended long ago, which Rails still calls active.
+        const lines = ["151", "152"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          subscription(`95${person}`, `75${person}`, "active", 1, "2024-02-01T00:00:00.000Z", [
+            member(`85${person}`, person, { member: true, owner: true }),
+          ]),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "carry.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        // 152 has an old open grant today, which this import closes.
+        await query(
+          "INSERT INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, ?, 'user', ?)",
+          [
+            ids.user("152"),
+            "u152@example.test",
+            "Learner 152",
+            JSON.stringify({ legacyRailsUserId: "152" }),
+          ],
+        );
+        const old = ids.backingEntitlement("rails_legacy_subscription", "78152", "152");
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_legacy_subscription', '78152:152', ?)",
+          [old, ids.user("152"), JSON.stringify({ railsUserId: "152" })],
+        );
+        const list = async (name: string, text: string) => {
+          const at = path.join(dir, name);
+          await writeFile(at, text, { mode: 0o600 });
+          return at;
+        };
+        const both = await list("both.txt", "151\n152\n");
+        const one = await list("one.txt", "152\n");
+        const dry = (out: string, extra: readonly string[], env = {}) =>
+          cliRaw(
+            ["--export", file, "--out", path.join(dir, out), ...FIXTURE_ACCEPT_ARGS, ...extra],
+            env,
+          );
+        const first = ["--accept-first-backing", "rails_bare_pro_active=2"];
+
+        const unseen = await dry("unseen", []);
+        assert.match(unseen.stderr, /gate FAIL/);
+        assert.match(
+          unseen.stderr,
+          /carry_bare_pro 0 on the list, 0 problems; active_without_access 2/,
+        );
+        const left = ["--accept-active-without-access", run.railsIdListSha256(["151"])];
+        const partly = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=1",
+          "--carry-bare-pro",
+          one,
+        ];
+        assert.match((await dry("half", partly)).stderr, /active_without_access 1/);
+        assert.match((await dry("half", [...partly, ...left])).stderr, /gate pass/);
+
+        const blind = await dry("blind", [...first, "--carry-bare-pro", both], {
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "",
+        });
+        assert.match(blind.stderr, /gate FAIL/);
+        assert.match(blind.stderr, /2 on the list \(sha256 [0-9a-f]{64}\), 2 problems/);
+        const pass = await dry("pass", ["--identity-pass", "--carry-bare-pro", both]);
+        assert.equal(pass.code, 64);
+        const broken = await list("broken.txt", "151, 152\n");
+        assert.equal((await dry("broken", ["--carry-bare-pro", broken])).code, 1);
+
+        // An erased address, whichever of the two it is.
+        const hmac = await suppressionHmac("u151@example.test", key);
+        await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+          hmac,
+        ]);
+        const erased = await dry("erased", [...first, "--carry-bare-pro", both]);
+        assert.match(erased.stderr, /gate FAIL/);
+        assert.match(erased.stderr, /, 1 problems/);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+
+        const carry = [...first, "--carry-bare-pro", both];
+        const ready = await dry("out", carry);
+        assert.match(ready.stderr, /gate pass/);
+        const out = path.join(dir, "out");
+        const write = (extra: readonly string[], mode = "--apply") =>
+          planShaIn(out).then((sha) =>
+            dry("out", [
+              mode,
+              "--expect-plan",
+              sha,
+              "--confirm-database",
+              database,
+              "--batch-size",
+              "1",
+              ...extra,
+            ]),
+          );
+        // The same people in another order is another file.
+        const swapped = await list("swapped.txt", "152\n151\n");
+        const refused = await write([...first, "--carry-bare-pro", swapped]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /gate inputs differ .*carryBareProSha256/);
+        const without = await write(first);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /carryBareProSha256, carryBareProCount/);
+
+        // Stop between the new grant and the end of the old one: both are there.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const grant = plan.ops.findIndex(
+          (op) => op.kind === "entitlement_grant" && op.entitlement.sourceId === "152",
+        );
+        const close = plan.ops.findIndex((op) => op.key.endsWith(`:${old}`));
+        assert.ok(grant >= 0 && grant < close);
+        const open = () =>
+          query(
+            "SELECT sourceType FROM egghead_Entitlement WHERE userId = ? AND deletedAt IS NULL ORDER BY sourceType",
+            [ids.user("152")],
+          ).then((rows) => rows.map((row) => row["sourceType"]));
+        const stopped = await write([...carry, "--max-batches", String(close)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        const resumed = await write(carry, "--resume");
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active"]);
+        assert.equal((await runtimeAccess(ids.user("151"), 555, clock)).granted, true);
+        // Once more with the list, and as the next import does it, without.
+        assert.match((await dry("again", carry)).stderr, /: 0 changes;.*gate pass/);
+        assert.match((await dry("next", first)).stderr, /: 0 changes;.*gate pass/);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
