@@ -140,8 +140,16 @@ async function readAgain(
  * stuck read would be killed with no alert. Each settle read gets 3 s. Uses the
  * global timer, not `pause`.
  */
-const withinReadLimit = <T>(read: Promise<T>) =>
-	withinLimit(read, SETTLE_READ_TIMEOUT_MS, () => new Error('Stripe read took too long'))
+export const withinReadLimit = <T>(read: Promise<T>) =>
+	withinLimit(read, SETTLE_READ_TIMEOUT_MS, () => new ReadLimitError())
+
+/** Our own limit on a read, kept apart from Stripe's errors by its `type`. */
+class ReadLimitError extends Error {
+	readonly type = 'ReadLimit'
+	constructor() {
+		super('Stripe read took too long')
+	}
+}
 
 async function withinLimit<T>(work: Promise<T>, ms: number, late: () => Error): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined

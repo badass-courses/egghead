@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+import { MEMBERSHIP_ORIGIN, membershipDestination } from "@egghead/core/membership-offer";
 import { serializeTimeline } from "@egghead/core/owner-timeline";
 import mysql from "mysql2/promise";
 import { z } from "zod";
+import { railsPortal } from "../apps/builder-egghead/src/server/membership/rails-portal";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   importedPlanIds,
@@ -356,6 +358,57 @@ void test("several plans open together on one customer, and never across two", a
   assert.equal(counted.report.button.membersWithSeveralPlans, 1);
   assert.equal(counted.outcomes[c.plan], "several_customers");
   assert.equal(counted.outcomes[d.plan], "several_customers");
+});
+
+void test("builder takes any plan the lookup opens with, the past-due one of several too", async () => {
+  const owner = await person();
+  const [first, second] = [await account([owner]), await account([owner])];
+  const plans = [
+    stripePlan(first.plan, { customer: "cus_two_plans" }),
+    stripePlan(second.plan, { customer: "cus_two_plans", status: "past_due" }),
+  ];
+  const opened = await button(owner.id, plans);
+  assert.ok(opened.state === "open");
+  assert.deepEqual(
+    opened.plans.map((plan) => plan.id),
+    [first.plan, second.plan],
+  );
+  const destination = membershipDestination(MEMBERSHIP_ORIGIN);
+  assert.ok(destination);
+  const other = stripePlan("sub_other", { customer: "cus_two_plans", product: "prod_other" });
+  // Builder's own function, up to where it picks the page: that is past all its checks.
+  const asked = (plan: RunningPlan) => {
+    const stripe = Object.assign(Object.create(null), {
+      customers: { retrieve: async () => plan.customer },
+      subscriptions: { retrieve: async () => plan },
+    });
+    return railsPortal(
+      stripe,
+      {
+        action: "rails-portal",
+        userId: owner.id,
+        customerId: opened.customerId,
+        subscriptionId: plan.id,
+      },
+      "request",
+      async (chosen) => {
+        throw new Error(`accepted ${chosen.status}`);
+      },
+      destination,
+      NOW,
+    );
+  };
+  const answers = await mapInOrder([...plans, other], (plan) =>
+    asked(plan).then(
+      () => "opened",
+      (error: unknown) => (error instanceof Error ? error.message : "unknown"),
+    ),
+  );
+  assert.deepEqual(answers, [
+    "accepted active",
+    "accepted past_due",
+    "Membership portal unavailable",
+  ]);
 });
 
 void test("a plan that ended on Stripe is left out, so it can't spoil the live one", async () => {

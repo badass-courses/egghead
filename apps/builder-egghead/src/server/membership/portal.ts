@@ -1,6 +1,6 @@
 import type { MembershipDestination } from '@egghead/core/membership-offer'
 import type { Client } from './requests'
-import { errorField } from './session-billing'
+import { errorField, withinReadLimit } from './session-billing'
 
 type Profile = Awaited<
 	ReturnType<Client['billingPortal']['configurations']['list']>
@@ -104,7 +104,8 @@ export const PAST_DUE_PROFILE_ALERT =
 /** The page for the plan as Stripe has it at this click. `pinned` is the profile
  * already checked for the flow asked for. Without a past-due profile everyone gets
  * the regular page. One that can't be used does the same and says so: a member who
- * wants to pay must get to a page.
+ * wants to pay must get to a page. A slow read of it counts too: Stripe's client
+ * waits up to 80 s and tries again, and web gives the whole call 15 s.
  */
 export async function profileFor(
 	stripe: Client,
@@ -116,10 +117,11 @@ export async function profileFor(
 	if (!pastDueId || pinned.kind !== undefined || !paymentFailed(plan)) return pinned
 	try {
 		if (!/^bpc_[a-zA-Z0-9]+$/.test(pastDueId)) refuse()
-		const row = await stripe.billingPortal.configurations.retrieve(pastDueId)
+		const row = await withinReadLimit(stripe.billingPortal.configurations.retrieve(pastDueId))
 		return checkProfile(row, pastDueId, destination, 'past-due')
 	} catch (error) {
-		// Both are `none` when the setting or the profile is wrong, else Stripe's.
+		// Both are `none` when the setting or the profile is wrong. `ReadLimit` is our
+		// own limit, and anything else is Stripe's.
 		console.error(
 			`${PAST_DUE_PROFILE_ALERT} type=${errorField(error, 'type')} code=${errorField(error, 'code')}`
 		)

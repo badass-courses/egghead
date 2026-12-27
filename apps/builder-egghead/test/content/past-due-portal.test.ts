@@ -230,6 +230,29 @@ it("says why when Stripe doesn't know the profile, and nothing else", async () =
 	])
 })
 
+it('a profile Stripe is slow to send is not waited for: the regular page opens within 3 seconds', async () => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+	try {
+		const f = pages()
+		f.getProfile.mockResolvedValueOnce(profile).mockReturnValueOnce(new Promise<never>(() => {}))
+		const [, , given] = kinds[3] ?? []
+		const sent = given && f.send(given(f, failed), env)
+		// Real ticks: `vi.waitFor` would move the fake clock.
+		await new Promise<void>((done) => {
+			const look = () => (f.getProfile.mock.calls.length === 2 ? done() : setImmediate(look))
+			look()
+		})
+		await vi.advanceTimersByTimeAsync(2_999)
+		expect(f.openPortal).not.toHaveBeenCalled()
+		await vi.advanceTimersByTimeAsync(1)
+		expect((await sent)?.status).toBe(200)
+		expect(f.openPortal.mock.calls.map(([asked]) => asked.configuration)).toEqual([profile.id])
+		expect(alert.mock.calls).toEqual([[PAST_DUE_PROFILE_ALERT + ' type=ReadLimit code=none']])
+	} finally {
+		vi.useRealTimers()
+	}
+})
+
 it('a regular page that is wrong still refuses, past due or not', async () => {
 	const f = pages(pastDueProfile, { ...profile, is_default: true })
 	const [, , given] = kinds[3] ?? []
