@@ -181,13 +181,18 @@ it("keeps the pick in the form's sign-in link", () => {
 // The pricing page has no seats field beside a discount today. If it ever does, one
 // person's total must not stand for a team.
 it.each([
-  ["a regional link and a sale at the same price", { ppp: "1" }, "ppp"],
-  ["an ordinary sale", {}, "sale"],
-])("shows two seats at the team price with %s", (_, query, selection) => {
-  const sale = { ...regionalRow, selection: "sale", coupon: "synthetic_sale" };
+  ["a regional link and a sale at the same price", { ppp: "1" }, "ppp", "forever", false],
+  ["an ordinary sale", {}, "sale", "forever", false],
+  ["the regional box ticked beside a one-time sale", { ppp: "1" }, "ppp", "once", true],
+])("shows two seats at the team price with %s", (_, query, selection, kind, box) => {
+  const sale = {
+    ...regionalRow,
+    selection: "sale",
+    coupon: "synthetic_sale",
+    duration: { kind },
+  };
   vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow, sale]));
   const prices = pricesFor(query, "annual", "IN");
-  expect(prices).toMatchObject({ discount: { selection, total }, regional: null });
   const page = mount(SubscriptionOptions);
   const look = () =>
     page({
@@ -198,6 +203,10 @@ it.each([
       regionalPicked: selection === "ppp",
       options: [{ ...annual, ...prices }],
     });
+  const hasBox = () =>
+    look()(({ type }) => type === "form").all.some(
+      ({ props }) => props["name"] === "regionalPrice",
+    );
   const sent = () => {
     const { all } = look()(({ type }) => type === "form");
     return Object.fromEntries(
@@ -207,6 +216,7 @@ it.each([
     );
   };
   expect(sent()).toMatchObject({ quantity: 1, quotedCents: total, discountSelection: selection });
+  expect(hasBox()).toBe(box);
   call(look()(({ props }) => props["id"] === "subscription-seats").props["onChange"], {
     currentTarget: { valueAsNumber: 2 },
   });
@@ -214,4 +224,5 @@ it.each([
   expect(team).toMatchObject({ quantity: 2, quotedCents: proSeatCents("annual", 2) * 2 });
   expect(team).not.toHaveProperty("discountSelection");
   expect(team).not.toHaveProperty("discountKey");
+  expect(hasBox()).toBe(false);
 });
