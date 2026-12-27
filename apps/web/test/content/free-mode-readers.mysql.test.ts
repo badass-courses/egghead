@@ -61,7 +61,22 @@ const cases = [
   { name: "json_null", fields: { state: null }, deleted: false },
 ] as const;
 const controlNames = ["published", "missing_state"];
+// Pages the old site also opened at /lessons/<slug>, and where they are now.
+const others = [
+  { name: "article", type: "post", fields: { postType: "article" }, path: null },
+  { name: "talk", type: "talk", fields: {}, path: null },
+  { name: "post_course", type: "post", fields: { postType: "course" }, path: null },
+  {
+    name: "episode",
+    type: "post",
+    fields: { postType: "podcast", podcastShowSlug: "a-show" },
+    path: `/a-show/${prefix}episode`,
+  },
+] as const;
 const ids = [
+  ...others.map(({ name }) => `${prefix}${name}`),
+  ...cases.map(({ name }) => `${prefix}article_${name}`),
+  `${prefix}tip`,
   ...cases.map(({ name }) => `${prefix}${name}`),
   ...controlNames.map((name) => `${prefix}${name}`),
   `${prefix}retired`,
@@ -90,7 +105,16 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
       "SELECT owner FROM feeds_test_owner WHERE owner = 'feeds-mysql-test'",
     );
     if (owners.length !== 1) throw new Error("Fixture ownership marker is missing");
-    const rows = [
+    const rows: { name: string; type?: string; fields: object; deleted: boolean }[] = [
+      ...others.map((other) => ({ ...other, deleted: false })),
+      ...cases.map(({ name, fields, deleted }) => ({
+        name: `article_${name}`,
+        type: "post",
+        fields: { ...fields, postType: "article" },
+        deleted,
+      })),
+      // Published, but nothing the site has a page for.
+      { name: "tip", type: "post", fields: { postType: "note" }, deleted: false },
       { name: "course", fields: { state: "published" }, deleted: false },
       ...cases,
       { name: "retired", fields: { state: "retired" }, deleted: false },
@@ -98,12 +122,12 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
       { name: "missing_state", fields: {}, deleted: false },
     ];
     await Promise.all(
-      rows.map(({ name, fields, deleted }) =>
+      rows.map(({ name, type, fields, deleted }) =>
         db.execute(
           "INSERT INTO egghead_ContentResource (id, type, fields, createdById, createdAt, updatedAt, deletedAt) VALUES (?, ?, ?, 'synthetic_free_mode_author', NOW(), NOW(), ?)",
           [
             `${prefix}${name}`,
-            name === "course" ? "course" : "lesson",
+            type ?? (name === "course" ? "course" : "lesson"),
             JSON.stringify({
               slug: `${prefix}${name}`,
               title: `Synthetic ${name}`,
@@ -170,6 +194,31 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
       expect(await response.text()).not.toContain(`synthetic_${name}`);
     });
   }
+
+  it.each(others)(
+    "the old lesson address of the $name leads to its page",
+    async ({ name, path }) => {
+      const slug = `${prefix}${name}`;
+      await expect(
+        LessonLegacyRedirectPage({ params: Promise.resolve({ slug }) }),
+      ).rejects.toMatchObject({ digest: `NEXT_REDIRECT;replace;${path ?? `/${slug}`};308;` });
+    },
+  );
+
+  it("the old lesson address of a course leads to it, though its lessons are linked", async () => {
+    await expect(
+      LessonLegacyRedirectPage({ params: Promise.resolve({ slug: courseSlug }) }),
+    ).rejects.toMatchObject({ digest: `NEXT_REDIRECT;replace;/${courseSlug};308;` });
+  });
+
+  it.each([...cases.map(({ name }) => `article_${name}`), "tip", "unknown"])(
+    "the old lesson address of %s is a 404",
+    async (name) => {
+      await expect(
+        LessonLegacyRedirectPage({ params: Promise.resolve({ slug: `${prefix}${name}` }) }),
+      ).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
+    },
+  );
 
   it("retired metadata stays routeable but real playback and member downloads are excluded", async () => {
     const slug = `${prefix}retired`;
