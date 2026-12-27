@@ -267,11 +267,14 @@ it("requires the dedicated apex profile and exact return URL together", async ()
     ...config,
     default_return_url: "https://egghead.io/profile",
     metadata: { egghead_portal: "egghead-individual-apex-v1" },
+    features: { ...config.features, invoice_history: { enabled: true } },
   };
   const invalid = [
     config,
     { ...apex, metadata: config.metadata },
     { ...apex, default_return_url: config.default_return_url },
+    // The apex page shows past invoices; one that doesn't isn't the right page.
+    { ...apex, features: config.features },
   ];
   await Promise.all(
     invalid.map(async (bad) => {
@@ -323,6 +326,23 @@ it("opens the cancel deep link for a past_due plan on the cancel profile and rea
       after_completion: { type: "redirect", redirect: { return_url: returnUrl } },
     },
   });
+});
+it("opens the cancel page at the apex, where only Manage shows past invoices", async () => {
+  const { stripe, open, settings } = fixture("https://egghead.io");
+  const apexCancel = {
+    ...cancelConfig,
+    default_return_url: "https://egghead.io/profile",
+    metadata: { egghead_portal: "egghead-individual-apex-cancel-v1" },
+  };
+  settings.mockResolvedValue(apexCancel);
+  open.mockResolvedValue(cancelSession);
+  const cancel = () => membershipPortal(stripe, customer.id, plan.id, "account", "cancel");
+  expect(await cancel()).toBe(portalSession.url);
+  settings.mockResolvedValue({
+    ...apexCancel,
+    features: { ...cancelConfig.features, invoice_history: { enabled: true } },
+  });
+  await expect(cancel()).rejects.toThrow("Unsafe membership portal configuration");
 });
 it.each([
   ["no cancel flow", "cancel" as const, { ...cancelSession, flow: null }],

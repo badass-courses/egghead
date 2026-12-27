@@ -194,6 +194,7 @@ export async function setup() {
         hmac,
         evidence: {
           erasureAt: "2023-01-01T00:00:00.000Z",
+          authoritySource: "axiom-completed-deletion-start" as const,
           activityAfterDeletion: 0,
           userCreatedAt: "2020-01-02T00:00:00.000Z",
           lastSignInAt: null,

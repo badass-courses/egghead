@@ -117,6 +117,7 @@ jobs:
               "scripts/erasure-sdk-token*" \
               "scripts/erasure-suppression*" \
               "scripts/erasure-writer-schema-guard.ts" \
+              "scripts/old-site-billing*" \
               "scripts/private-scratch.ts" \
               "scripts/member-email-change*" \
               "scripts/team-administrator-change*" \

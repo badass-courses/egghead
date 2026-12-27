@@ -46,7 +46,7 @@
   },
   {
     "source": "/workshop/claude-code",
-    "destination": "/q/claude-code",
+    "destination": "/workshops",
     "rank": 10
   },
   {
