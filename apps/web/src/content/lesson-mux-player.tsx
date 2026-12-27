@@ -7,6 +7,8 @@ import { useLessonProgress } from "../progress/lesson-progress-provider";
 import { useMuxPlayer } from "./mux-player-context";
 import { usePauseWhenHidden } from "./use-pause-when-hidden";
 
+/* Give it a key per video. mux-player keeps the old stream's audio running when
+   its source changes, and the pause hook only knows the element it started with. */
 export function LessonMuxPlayer({
   lessonResourceId,
   poster,
@@ -16,7 +18,8 @@ export function LessonMuxPlayer({
 }: {
   lessonResourceId: string;
   poster: string | null;
-  // A stream on another host has no playback id. Mux gets no viewing data for it.
+  // `src` is a stream without a playback id. If it isn't on Mux, the player reports
+  // nothing to Mux about it.
   source: { playbackId: string } | { src: string };
   title: string;
   videoId: string;
@@ -32,10 +35,6 @@ export function LessonMuxPlayer({
   return (
     <MuxPlayer
       ref={playerRef}
-      // Remount per video: client-side navigation between lessons can
-      // reuse this component instance, and mux-player keeps the old
-      // stream's audio running when playback-id changes mid-playback.
-      key={"src" in source ? source.src : source.playbackId}
       aria-label={`${title} video`}
       className="egghead-video breakout"
       data-video-state="allowed"

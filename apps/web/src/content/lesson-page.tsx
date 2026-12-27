@@ -190,6 +190,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
     <>
       {canWatch && playerSource ? (
         <LessonMuxPlayer
+          key={playbackId ?? videoUrl}
           lessonResourceId={lesson.id}
           poster={playback?.posterUrl ?? lesson.videoPosterUrl}
           source={playerSource}

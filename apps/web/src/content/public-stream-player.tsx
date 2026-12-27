@@ -6,7 +6,8 @@ import { useRef, type ComponentRef } from "react";
 import { usePauseWhenHidden } from "./use-pause-when-hidden";
 
 /* A stream on a public page, such as a talk. Nobody's viewing is measured here,
-   so the player's own reporting to Mux stays off. */
+   so the player's own reporting to Mux stays off. Give it a key per video, like
+   LessonMuxPlayer. */
 export function PublicStreamPlayer({
   poster,
   src,
@@ -23,7 +24,6 @@ export function PublicStreamPlayer({
   return (
     <MuxPlayer
       ref={playerRef}
-      key={src}
       aria-label={`${title} video`}
       className="egghead-video breakout"
       defaultHiddenCaptions

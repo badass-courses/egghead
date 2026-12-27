@@ -24,7 +24,7 @@ export async function PublicContentPage({
     <Container as="main" size="narrow">
       <SectionHeader description={resource.description} eyebrow={eyebrow} title={resource.title} />
       {videoUrl && isHlsStream(videoUrl) ? (
-        <PublicStreamPlayer poster={poster} src={videoUrl} title={resource.title} />
+        <PublicStreamPlayer key={videoUrl} poster={poster} src={videoUrl} title={resource.title} />
       ) : videoUrl ? (
         <video
           aria-label={`${resource.title} video`}
