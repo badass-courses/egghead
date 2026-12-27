@@ -640,6 +640,29 @@ void test("the note that we have their payment doesn't wait for another email's 
   });
 });
 
+void test("a team's payment note doesn't wait for another email's window either", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await mapInOrder([true, false], async (classicSells) => {
+    const result = await planSignupStartEmail(
+      {
+        emailNormalized: EMAIL,
+        plan: "annual",
+        team: { interval: "annual", quantity: 5 },
+        origin: ORIGIN,
+      },
+      fakeDeps(
+        { kind: "rails", reason: "live_rails_subscription" },
+        {
+          classicSells: () => classicSells,
+          hasHeldPayment: async () => true,
+          reserveSend: async () => false,
+        },
+      ).deps,
+    );
+    assert.deepEqual(result, { kind: "payment_received" });
+  });
+});
+
 void test("a payment that lands while the account is read is seen, before anything is sent", async (t) => {
   t.mock.method(console, "warn", () => {});
   await mapInOrder(["user-1", null], async (userId) => {
