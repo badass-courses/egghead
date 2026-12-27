@@ -11,7 +11,13 @@
 # reopening it, starts a new run.
 #
 # A new test workflow gets three lines here: its paths, its job, and its result.
-# Vercel's builds report by themselves, so the rule names them directly.
+# `pnpm ci:paths:test` (in `pnpm check`) fails when a file db-tests or
+# builder-schema runs or loads (test files, scripts, Vitest configs and
+# tsconfigs), or a file under scripts/ or apps/web/src/ one of those imports
+# by a relative path, matches none of its paths; it names each such file. A
+# command it can't read fails it too. Give a new test workflow a case there.
+# Vercel's builds report by themselves, so the rule can name them directly. Not
+# egghead-web's: Vercel doesn't build it for a pull request, so web-build.yml does.
 name: merge-ready
 
 on:
@@ -32,6 +38,8 @@ jobs:
       db-tests: ${{ steps.paths.outputs.db-tests }}
       builder-schema: ${{ steps.paths.outputs.builder-schema }}
       inngest-sync: ${{ steps.paths.outputs.inngest-sync }}
+      web-build: ${{ steps.paths.outputs.web-build }}
+      types: ${{ steps.paths.outputs.types }}
     steps:
       # The pull request merged into main, and the main it was merged into.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,13 +56,15 @@ jobs:
           git rev-parse --verify HEAD^2
           # A moved file counts at both its paths. If git fails, the tests run.
           changed() { git diff --quiet --no-renames HEAD^1 HEAD -- "$@" && echo false || echo true; }
+          # ?slug? matches the [slug] folder: in a glob, [slug] is one character.
           {
             echo "db-tests=$(changed \
               "apps/web/src/progress/**" \
               "apps/web/src/db/**" \
-              "apps/web/test/auth/erasure-production-*" \
-              "apps/web/test/auth/kept-account-lift.ts" \
+              "apps/web/test/auth/**" \
               "apps/web/vitest.auth.config.ts" \
+              "apps/web/vitest.config.ts" \
+              "apps/web/tsconfig.json" \
               "scripts/progress-import*" \
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \
@@ -64,7 +74,7 @@ jobs:
               "scripts/team-checkout-fixture.ts" \
               "scripts/close-refunded-order*" \
               "scripts/refunded-order-fixture.ts" \
-              "apps/web/test/team-checkout.mysql.test.ts" \
+              "apps/web/test/team-*.mysql.test.ts" \
               "apps/builder-egghead/src/server/membership/**" \
               "scripts/access-delta*" \
               "scripts/access-bridge*" \
@@ -74,9 +84,20 @@ jobs:
               "scripts/rails-returned-payer-proof.rb" \
               "scripts/erasure-cb-*" \
               "packages/core/**" \
+              "packages/discounts/**" \
+              "packages/ui/**" \
               "apps/web/src/subscriptions/**" \
               "apps/web/src/inngest/**" \
-              "apps/web/src/coursebuilder/stripe-provider.ts" \
+              "apps/web/src/coursebuilder/**" \
+              "apps/web/src/server/**" \
+              "apps/web/src/app/api/auth/**" \
+              "apps/web/src/app/login/**" \
+              "apps/web/src/app/profile/**" \
+              "apps/web/src/app/team/**" \
+              "apps/web/src/content/**" \
+              "apps/web/src/local-membership/**" \
+              "apps/web/src/profile/**" \
+              "apps/web/src/runtime.ts" \
               "scripts/subscription-*" \
               "scripts/stripe-subscription-contract.ts" \
               "scripts/team-handover*" \
@@ -90,15 +111,37 @@ jobs:
               "scripts/sql/rails-access-*" \
               "scripts/github-links*" \
               "scripts/sql/rails-github-links-export.sql" \
-              "apps/web/src/coursebuilder/github-disconnected.ts" \
+              "scripts/access-paid-through*" \
+              "scripts/auth-capability-fence*" \
+              "scripts/customer-io-producer-fence*" \
+              "scripts/erasure-sdk-token*" \
+              "scripts/erasure-suppression*" \
+              "scripts/erasure-writer-schema-guard.ts" \
+              "scripts/private-scratch.ts" \
+              "scripts/member-email-change*" \
+              "scripts/team-administrator-change*" \
+              "apps/web/src/feeds/**" \
+              "apps/web/src/app/?slug?/**" \
+              "apps/web/src/app/lessons/**" \
+              "apps/web/test/content/*.mysql.test.ts" \
+              "apps/web/test/content/lesson-access.test.ts" \
+              "scripts/canary-fixtures*" \
+              "apps/web/vitest.login-canary-mysql.config.ts" \
+              "scripts/discounted-pro-*" \
+              "scripts/feeds-mysql-test.ts" \
+              "scripts/grant-fill-map*" \
+              "scripts/mysql-schema-load.ts" \
               ".github/workflows/db-tests.yml" \
               "package.json" \
               "pnpm-lock.yaml" \
               ".github/workflows/merge-ready.yml")"
             echo "builder-schema=$(changed \
               "apps/builder-egghead/**" \
+              "packages/workshop-catalog/**" \
+              "packages/workshops/**" \
               "apps/web/src/db/**" \
               "packages/core/**" \
+              "scripts/mysql-schema-load.ts" \
               "package.json" \
               "pnpm-lock.yaml" \
               ".github/workflows/builder-schema.yml" \
@@ -106,6 +149,30 @@ jobs:
             echo "inngest-sync=$(changed \
               "scripts/inngest-sync*" \
               ".github/workflows/inngest-sync.yml" \
+              ".github/workflows/merge-ready.yml")"
+            echo "web-build=$(changed \
+              "apps/web/**" \
+              "packages/**" \
+              "patches/**" \
+              "scripts/check-installed-patches.ts" \
+              "apps/builder-egghead/test/fixtures/live-schema.sql" \
+              "tsconfig.base.json" \
+              "**/package.json" \
+              "pnpm-lock.yaml" \
+              "pnpm-workspace.yaml" \
+              ".github/workflows/web-build.yml" \
+              ".github/workflows/merge-ready.yml")"
+            echo "types=$(changed \
+              "apps/**" \
+              "packages/**" \
+              "scripts/**" \
+              "patches/**" \
+              "tsconfig*.json" \
+              "turbo.json" \
+              "package.json" \
+              "pnpm-lock.yaml" \
+              "pnpm-workspace.yaml" \
+              ".github/workflows/types.yml" \
               ".github/workflows/merge-ready.yml")"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -124,12 +191,22 @@ jobs:
     if: needs.changes.outputs.inngest-sync == 'true'
     uses: ./.github/workflows/inngest-sync.yml
 
+  web-build:
+    needs: changes
+    if: needs.changes.outputs.web-build == 'true'
+    uses: ./.github/workflows/web-build.yml
+
+  types:
+    needs: changes
+    if: needs.changes.outputs.types == 'true'
+    uses: ./.github/workflows/types.yml
+
   # Without always() it would be skipped after a failure, and GitHub counts a
   # skipped check as passed.
   result:
     name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
     if: always()
-    needs: [changes, db-tests, builder-schema, inngest-sync]
+    needs: [changes, db-tests, builder-schema, inngest-sync, web-build, types]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -141,6 +218,8 @@ jobs:
             db-tests ${{ needs.changes.outputs.db-tests }} ${{ needs.db-tests.result }}
             builder-schema ${{ needs.changes.outputs.builder-schema }} ${{ needs.builder-schema.result }}
             inngest-sync ${{ needs.changes.outputs.inngest-sync }} ${{ needs.inngest-sync.result }}
+            web-build ${{ needs.changes.outputs.web-build }} ${{ needs.web-build.result }}
+            types ${{ needs.changes.outputs.types }} ${{ needs.types.result }}
         run: |
           ready=true
           if [ "$CHANGES" != success ]; then

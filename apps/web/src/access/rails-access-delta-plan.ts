@@ -126,6 +126,10 @@ const gateInputsSchema = z.object({
   acceptLegacyNotGiven: z.string().nullable().default(null),
   /** `--give-legacy-grant` names, sorted. Older plans: none. */
   giveLegacyGrants: z.array(z.string()).default([]),
+  /** sha256 of the exhausted-retry file's bytes. Null in an identity pass and in older plans. */
+  exhaustedSha256: z.string().nullable().default(null),
+  /** `--mapped-plan` rulings by Rails account subscription id. Older plans: none. */
+  mappedPlanRulings: z.record(z.string(), z.enum(["rails", "writer"])).default({}),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */
@@ -184,8 +188,28 @@ const planFile = z.object({
    * resume shows it again: once applied, the rows no longer show what they lost.
    */
   managedOtherRemovals: z
-    .array(z.object({ key: z.string(), kind: z.string(), railsUserIds: z.array(z.string()) }))
+    .array(
+      z.object({
+        key: z.string(),
+        kind: z.string(),
+        railsUserIds: z.array(z.string()),
+        /** What the row becomes. Null when it is closed. */
+        to: z
+          .object({
+            userId: z.string().nullable(),
+            organizationId: z.string().nullable(),
+            entitlementType: z.string().optional(),
+            /** An entitlement's new end; null is no end. */
+            expiresAt: iso.optional(),
+            /** Whether a membership still has its seat. */
+            seat: z.boolean().optional(),
+          })
+          .nullable(),
+      }),
+    )
     .default([]),
+  /** sha256 of the rows and seats left to the grant writer. Null in older plans. */
+  keptForWriterSha256: z.string().nullable().default(null),
 });
 
 const cursorFile = z.object({
@@ -234,6 +258,7 @@ export function serializePlan(input: {
   onlyUsers?: string[];
   runtime?: string;
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
+  keptForWriterSha256?: string;
 }): string {
   const file: DeltaPlanFile = {
     format: PLAN_FORMAT,
@@ -250,6 +275,7 @@ export function serializePlan(input: {
     ...(input.onlyUsers ? { onlyUsers: input.onlyUsers } : {}),
     ...(input.runtime ? { runtime: input.runtime } : {}),
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
+    keptForWriterSha256: input.keptForWriterSha256 ?? null,
   };
   return `${JSON.stringify(file)}\n`;
 }

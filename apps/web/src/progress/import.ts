@@ -16,13 +16,16 @@ import {
 } from "./import-catalog";
 import { normalizeEmail, type RailsProgressSource, type RailsUserProgress } from "./import-source";
 import { LESSON_PROGRESS_SOURCES } from "./lesson-progress-sources";
-import { assertInsertsOnlyReceipt } from "./import-cli";
+import { assertInsertsOnlyReceipt, assertTopUpReceipt } from "./import-cli";
 
 export type ProgressImportWriteOptions = {
   insertsOnly?: boolean;
   pauseMs?: number;
   sleep?: (ms: number) => Promise<void>;
 };
+
+/** Told about each existing row a top-up left alone that a first import would have completed. */
+export type OnWouldUpdate = (row: { railsUserId: number; resourceId: string }) => void;
 
 const sleepBetweenTransactions = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -42,6 +45,9 @@ const sleepBetweenTransactions = (ms: number) =>
  * - CB row whose `fields` is not a JSON object: leave it, counted on its own.
  * - any other CB row with a null `completedAt`: mark it completed with the
  *   Rails time, keeping its `source` and recording the prior state.
+ *
+ * A top-up (`topUp`) only inserts. Every existing row stays as it is and is
+ * counted by the reason above; the last kind is `receipt.topUp.wouldUpdate`.
  *
  * Every written row gets `updatedAt = at` and `fields.railsImport`:
  * `{runId, at, action, railsUserId, rails, completedAt}`, plus
@@ -325,6 +331,13 @@ export type ProgressImportReceipt = {
     updated: number;
     raceSkipped: number;
   };
+  /** Only on a top-up, which is how a receipt says it was one. */
+  topUp?: {
+    /** Existing rows without a completion that a first import would have completed. Left alone. */
+    wouldUpdate: number;
+    /** Planned inserts whose row a member wrote first. Kept, and also counted by reason. */
+    appearedDuringRun: number;
+  };
   samples: {
     unmatchedRailsUserIds: number[];
     emailConflictRailsUserIds: number[];
@@ -376,6 +389,7 @@ export function emptyProgressImportReceipt(input: {
   afterRailsUserId: number;
   maxUsers?: number;
   maxRowsPerTransaction?: number;
+  topUp?: boolean;
   catalog: CbContentCatalog;
   startedAt: Date;
 }): ProgressImportReceipt {
@@ -431,6 +445,7 @@ export function emptyProgressImportReceipt(input: {
       updated: 0,
       raceSkipped: 0,
     },
+    ...(input.topUp ? { topUp: { wouldUpdate: 0, appearedDuringRun: 0 } } : {}),
     samples: {
       unmatchedRailsUserIds: [],
       emailConflictRailsUserIds: [],
@@ -660,6 +675,50 @@ export function classifyProgressCandidate(
   return "update" as const;
 }
 
+type ExistingRow = Pick<ExistingProgressRow, "completedAt" | "updatedAt" | "fields">;
+
+/** Counts a row whose CB state wins. False for a decision that would write. */
+function countKept(
+  decision: ReturnType<typeof classifyProgressCandidate>,
+  receipt: ProgressImportReceipt,
+) {
+  if (decision === "kept_cb_completed") receipt.rows.keptCbCompleted += 1;
+  else if (decision === "kept_cb_newer") receipt.rows.keptCbNewer += 1;
+  else if (decision === "kept_fields_not_object") receipt.rows.keptFieldsNotObject += 1;
+  else return false;
+  return true;
+}
+
+/** A top-up never touches an existing row. This counts why. */
+function countLeftByTopUp(
+  candidate: Candidate,
+  existing: ExistingRow,
+  receipt: ProgressImportReceipt,
+  onWouldUpdate: OnWouldUpdate | undefined,
+) {
+  if (countKept(classifyProgressCandidate(candidate, existing), receipt)) return;
+  if (receipt.topUp) receipt.topUp.wouldUpdate += 1;
+  onWouldUpdate?.({ railsUserId: candidate.railsUserId, resourceId: candidate.resourceId });
+}
+
+/** An unchanged insert from this very run: what a resume finds after a partly written batch. */
+function isOwnInsert(existing: ExistingRow, candidate: Candidate, runId: string) {
+  const fields = existing.fields;
+  const stamp: unknown =
+    fields && typeof fields === "object" ? Reflect.get(fields, "railsImport") : null;
+  return (
+    typeof stamp === "object" &&
+    stamp !== null &&
+    Reflect.get(stamp, "runId") === runId &&
+    Reflect.get(stamp, "action") === "insert" &&
+    Reflect.get(stamp, "railsUserId") === candidate.railsUserId &&
+    Reflect.get(stamp, "completedAt") === mysqlUtcDateTime(candidate.completedAt) &&
+    existing.completedAt?.getTime() === candidate.completedAt.getTime() &&
+    existing.updatedAt !== null &&
+    Reflect.get(stamp, "at") === mysqlUtcDateTime(existing.updatedAt)
+  );
+}
+
 type WriteStamp = { runId: string; at: string; tx: string };
 
 function railsImportStamp(write: PlannedWrite, input: WriteStamp) {
@@ -803,22 +862,56 @@ async function countStampedRows(
   return { inserted: count("insert"), updated: count("update") };
 }
 
+const ER_DUP_ENTRY = 1062;
+
+function isDuplicateKeyError(error: unknown) {
+  return error instanceof Error && Reflect.get(error, "errno") === ER_DUP_ENTRY;
+}
+
+/**
+ * Reads a rolled-back transaction's rows again and drops the ones that exist
+ * by now: they are the member's own, written after planning.
+ */
+async function withoutAppearedRows(
+  db: ProgressImportDb,
+  group: readonly PlannedWrite[],
+  receipt: ProgressImportReceipt,
+  onWouldUpdate: OnWouldUpdate | undefined,
+) {
+  const existing = await readExistingProgress(db, [
+    ...new Set(group.map((write) => write.cbUserId)),
+  ]);
+  return group.filter((write) => {
+    const row = existing.get(`${write.cbUserId}\u001f${write.resourceId}`);
+    if (!row) return true;
+    receipt.rows.toInsert -= 1;
+    if (receipt.topUp) receipt.topUp.appearedDuringRun += 1;
+    countLeftByTopUp(write, row, receipt, onWouldUpdate);
+    return false;
+  });
+}
+
 /**
  * Writes a batch in transactions of at most `receipt.maxRowsPerTransaction` rows.
  * A crash between transactions leaves earlier ones committed; the resume
  * cursor only moves after the whole batch, so a resume replays the batch and
  * the already-written rows classify as `kept_cb_completed`.
+ *
+ * A top-up tries a transaction once more when a member wrote one of its rows
+ * first, without that row. A second conflict stops the import like any other.
  */
 export async function writePlannedRows(
   db: ProgressImportDb,
   writes: readonly PlannedWrite[],
   receipt: ProgressImportReceipt,
-  options: ProgressImportWriteOptions,
+  options: ProgressImportWriteOptions & { onWouldUpdate?: OnWouldUpdate },
   /** Runs first in each transaction, and throws to stop it. */
   confirm: () => Promise<void> = async () => undefined,
 ) {
-  await runInOrder(chunks(writes, receipt.maxRowsPerTransaction), async (group) => {
-    if (options.insertsOnly && group.some((write) => write.action !== "insert")) {
+  const insertsOnly = options.insertsOnly === true || receipt.topUp !== undefined;
+  /** False when a member's row was in the way, the rollback is confirmed and `retry` is set. */
+  const writeGroup = async (group: readonly PlannedWrite[], retry: boolean) => {
+    if (insertsOnly && group.some((write) => write.action !== "insert")) {
       throw new Error(
         "Production inserts-only conflict: transaction would update an existing row; stopped.",
       );
@@ -839,9 +932,9 @@ export async function writePlannedRows(
         db,
         group.filter((write) => write.action === "insert"),
         stamp,
-        options.insertsOnly,
+        insertsOnly,
       );
-      if (!options.insertsOnly) {
+      if (!insertsOnly) {
         await writeUpdates(
           db,
           group.filter((write) => write.action === "update"),
@@ -849,7 +942,7 @@ export async function writePlannedRows(
         );
       }
       const written = await countStampedRows(db, group, stamp);
-      if (options.insertsOnly && (written.inserted !== group.length || written.updated !== 0)) {
+      if (insertsOnly && (written.inserted !== group.length || written.updated !== 0)) {
         throw new Error(
           "Production inserts-only conflict: transaction did not insert exactly the predicted rows; stopped.",
         );
@@ -868,6 +961,7 @@ export async function writePlannedRows(
       receipt.rows.inserted += written.inserted;
       receipt.rows.updated += written.updated;
       receipt.rows.raceSkipped += group.length - written.inserted - written.updated;
+      return true;
     } catch (error) {
       const rolledBack = await db.rollback().then(
         () => true,
@@ -876,7 +970,8 @@ export async function writePlannedRows(
       console.error(
         `progress transaction ${receipt.transactions + 1}: ${Math.round(performance.now() - started)}ms, ${group.length} rows, failed (${rolledBack ? "rolled back" : "rollback unconfirmed"})`,
       );
-      if (options.insertsOnly) {
+      if (retry && rolledBack && isDuplicateKeyError(error)) return false;
+      if (insertsOnly) {
         throw new Error(
           `Production inserts-only transaction failed or encountered a conflicting row; ${rolledBack ? "transaction rolled back" : "rollback unconfirmed; verify the run stamps before resuming"}, import stopped.`,
           { cause: error },
@@ -884,6 +979,15 @@ export async function writePlannedRows(
       }
       throw error;
     }
+  };
+
+  await runInOrder(chunks(writes, receipt.maxRowsPerTransaction), async (group) => {
+    if (await writeGroup(group, receipt.topUp !== undefined)) return;
+    const rest = await withoutAppearedRows(db, group, receipt, options.onWouldUpdate);
+    console.error(
+      `progress transaction ${receipt.transactions + 1}: kept ${group.length - rest.length} rows written since planning, trying the rest once more`,
+    );
+    if (rest.length > 0) await writeGroup(rest, false);
   });
 }
 
@@ -891,7 +995,7 @@ export async function writePlannedRows(
  * Plans one batch and, when `apply` is set, writes it. `restrictToCbUserId`
  * makes the per-user path refuse to write anyone else. `onBeforeWrite` gets
  * the CB user ids about to be written, before any transaction starts, so the
- * caller can record a rollback manifest.
+ * caller can record a rollback manifest. A receipt with `topUp` makes it a top-up.
  */
 export async function importProgressBatch(
   input: ProgressImportWriteOptions & {
@@ -905,6 +1009,7 @@ export async function importProgressBatch(
     emailOwners?: ReadonlyMap<string, number>;
     restrictToCbUserId?: string;
     isSuppressed?: SuppressionCheck;
+    onWouldUpdate?: OnWouldUpdate;
     onBeforeWrite?: (input: { cbUserIds: string[]; runId: string }) => Promise<void> | void;
   },
 ) {
@@ -986,40 +1091,21 @@ export async function importProgressBatch(
 
   for (const candidate of collapsed) {
     const existingRow = existing.get(`${candidate.cbUserId}\u001f${candidate.resourceId}`);
+    if (receipt.topUp && existingRow) {
+      if (input.apply && isOwnInsert(existingRow, candidate, receipt.runId)) continue;
+      countLeftByTopUp(candidate, existingRow, receipt, input.onWouldUpdate);
+      continue;
+    }
     if (input.apply && input.insertsOnly && existingRow) {
       // A partially committed batch can be resumed only over unchanged inserts
       // from this very run. Learner edits, other runs and unstamped rows stop it.
-      const fields = existingRow.fields;
-      const stamp: unknown =
-        fields && typeof fields === "object" ? Reflect.get(fields, "railsImport") : null;
-      const ownInsert =
-        stamp &&
-        typeof stamp === "object" &&
-        Reflect.get(stamp, "runId") === receipt.runId &&
-        Reflect.get(stamp, "action") === "insert" &&
-        Reflect.get(stamp, "railsUserId") === candidate.railsUserId &&
-        Reflect.get(stamp, "completedAt") === mysqlUtcDateTime(candidate.completedAt) &&
-        existingRow.completedAt?.getTime() === candidate.completedAt.getTime() &&
-        existingRow.updatedAt &&
-        Reflect.get(stamp, "at") === mysqlUtcDateTime(existingRow.updatedAt);
-      if (ownInsert) continue;
+      if (isOwnInsert(existingRow, candidate, receipt.runId)) continue;
       throw new Error(
         "Production inserts-only conflict: an unpredicted existing progress row was found; import stopped before this batch wrote.",
       );
     }
     const decision = classifyProgressCandidate(candidate, existingRow);
-    if (decision === "kept_cb_completed") {
-      receipt.rows.keptCbCompleted += 1;
-      continue;
-    }
-    if (decision === "kept_cb_newer") {
-      receipt.rows.keptCbNewer += 1;
-      continue;
-    }
-    if (decision === "kept_fields_not_object") {
-      receipt.rows.keptFieldsNotObject += 1;
-      continue;
-    }
+    if (countKept(decision, receipt)) continue;
 
     if (decision === "insert") receipt.rows.toInsert += 1;
     else receipt.rows.toUpdate += 1;
@@ -1043,7 +1129,8 @@ export async function importProgressBatch(
   const lastUser = users.at(-1);
   if (lastUser) receipt.lastRailsUserId = lastUser.railsUserId;
 
-  if (input.apply && input.insertsOnly) assertInsertsOnlyReceipt({ receipt });
+  if (input.apply && receipt.topUp) assertTopUpReceipt({ receipt });
+  else if (input.apply && input.insertsOnly) assertInsertsOnlyReceipt({ receipt });
   if (!input.apply || writes.length === 0) return;
 
   await input.onBeforeWrite?.({
@@ -1072,6 +1159,9 @@ export async function runProgressImport(
     catalog?: CbContentCatalog;
     now?: Date;
     runId?: string;
+    /** Only adds missing rows. No existing row is changed, whatever `insertsOnly` says. */
+    topUp?: boolean;
+    onWouldUpdate?: OnWouldUpdate;
     /** Collects every unmapped Rails lesson and series; pass one in to read the full lists. */
     unmapped?: UnmappedContentTally;
     onBeforeWrite?: (input: { cbUserIds: string[]; runId: string }) => Promise<void> | void;
@@ -1100,6 +1190,7 @@ export async function runProgressImport(
     ...(input.maxRowsPerTransaction === undefined
       ? {}
       : { maxRowsPerTransaction: Math.max(1, input.maxRowsPerTransaction) }),
+    ...(input.topUp === undefined ? {} : { topUp: input.topUp }),
     catalog,
     startedAt: now,
   });
@@ -1122,6 +1213,7 @@ export async function runProgressImport(
       ...(input.insertsOnly === undefined ? {} : { insertsOnly: input.insertsOnly }),
       ...(input.pauseMs === undefined ? {} : { pauseMs: input.pauseMs }),
       ...(input.sleep ? { sleep: input.sleep } : {}),
+      ...(input.onWouldUpdate ? { onWouldUpdate: input.onWouldUpdate } : {}),
       ...(input.onBeforeWrite ? { onBeforeWrite: input.onBeforeWrite } : {}),
     });
     const lastRailsUserId = receipt.lastRailsUserId;

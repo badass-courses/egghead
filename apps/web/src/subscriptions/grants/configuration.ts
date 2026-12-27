@@ -6,6 +6,8 @@ import type { GrantDependencies } from "./handler";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
 import { getEggheadRuntime } from "../../runtime";
 import { createTeamPeriodReader } from "./team-period";
+import { createConfirmationReader } from "./confirmation";
+import { reportSubscriptionAlert } from "../alerts";
 
 /** Construct per verified request; never cache these deadline-bearing dependencies.
  * No reader/admin/auth credential fallback.
@@ -40,12 +42,16 @@ function buildGrantDependencies(
     pauseWaivers,
     stripe: createShadowStripeReader(key, read),
     readTeamPeriod: createTeamPeriodReader(key, read),
+    readConfirmation: createConfirmationReader(key, read),
     log: (summary) => {
       const unknown = summary.counts["payer_evidence_unknown"] ?? 0;
       if (unknown > 0)
         console.warn(
           JSON.stringify({ name: "subscription.grants.payer_evidence_unknown", count: unknown }),
         );
+      // No delivery follows this one, and the grants run out at their old end.
+      if ((summary.counts["payment_state_unclear"] ?? 0) > 0)
+        reportSubscriptionAlert("grant-confirmation-unclear", { reason: "payment_state" });
       console.info(JSON.stringify(summary));
     },
   };

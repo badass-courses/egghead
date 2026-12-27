@@ -126,6 +126,14 @@ void describe("redirect rows hit their rule and land on an app route", () => {
     if (disposition.class !== "redirect") continue;
     void test(label(row), () => {
       const hit = firstMatch(redirects, row.sample);
+      if (disposition.rule === "old-mail") {
+        assert.equal(hit, undefined, "a Next redirect runs before the proxy");
+        const response = proxy(new NextRequest(`https://egghead.io${row.sample}`));
+        assert.equal(response.status, 307);
+        assert.equal(response.headers.get("location"), disposition.destination);
+        assert.equal(disposition.destination, `https://beta.egghead.io${row.legacy}`);
+        return;
+      }
       if (disposition.rule === "proxy") {
         assert.equal(hit, undefined, "a Next redirect runs before the proxy");
         const response = proxy(new NextRequest(`https://egghead.io${row.sample}?token=discard`));
@@ -560,6 +568,8 @@ const EDGE_CASES: readonly (readonly [string, string])[] = [
   ["/tags-sitemap-12.xml", "retire:next-tags-sitemap"],
   ["/bitmovin/receiver.css", "retire:next-bitmovin-assets"],
   ["/.well-known/assetlinks.json", "free"],
+  // public/.well-known/security.txt, the same file egghead.io serves.
+  ["/.well-known/security.txt", "free"],
   ["/workshop/claude-code/invoice/abc123", "free"],
   ["/workshop/invoice/abc123", "free"],
   ["/workshop/codex/power-user-reference", "free"],
