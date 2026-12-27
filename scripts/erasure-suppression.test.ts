@@ -197,7 +197,7 @@ void test("missing key refuses imports quietly, and sends and access with a coun
     ),
     [],
   );
-  assert.equal(warnings.length, 0, "imports stop by themselves, without an alert");
+  assert.equal(warnings.length, 0, "imports admit no new rows, without an alert");
   assert.equal(await createSuppressionCheck({ ...input, purpose: "access" })(address), true);
   const sendCheck = createSuppressionCheck({ ...input, purpose: "send" });
   assert.equal(await sendCheck(address), true);

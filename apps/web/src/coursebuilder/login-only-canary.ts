@@ -56,6 +56,10 @@ export function requireConstrainedAuth() {
     )
       throw new Error("Invalid auth target");
   } catch {
+    // Fixed text: nothing from either URL.
+    console.error(
+      "[auth] Login-only auth database target is invalid alert=login-only-database-target-invalid",
+    );
     throw new Error("Login-only auth requires a separate identity on the content database");
   }
 }

@@ -54,7 +54,7 @@ export async function isSuppressedEmail(
 
 /** Missing configuration never supplies permission. Sends and account access
  * (sign-in, sign-up) refuse with a counted, address-free alert line; imports
- * stop by themselves and stay quiet. Named account access has its own capability.
+ * admit no new rows, without a line. Named account access has its own capability.
  * Lookup failures propagate rather than silently permitting a known erasure.
  */
 export function createSuppressionCheck(input: {

@@ -39,7 +39,7 @@ async function withOwnFormAdmission<T>(operation: () => Promise<T>) {
 }
 
 export function signInFromOwnForm(input: { email: string; form: FormData }) {
-  return withOwnFormAdmission(() => performOwnFormSignIn(input));
+  return withOwnFormAdmission(() => checkedOwnFormSignIn(input));
 }
 
 /** Action entry: admission/timer precede FormData.get, callback validation,
@@ -61,8 +61,18 @@ export function signInEmailAction(callbackUrl: string, formData: FormData) {
     const form = new FormData();
     form.set("email", email.data);
     form.set("redirectTo", returnPath);
-    return performOwnFormSignIn({ email: email.data, form });
+    return checkedOwnFormSignIn({ email: email.data, form });
   });
+}
+
+/**
+ * The login-only configuration check first, so a missing setting refuses with
+ * its alert line rather than the reviewed body's "disabled" or "secret" error.
+ * The reviewed body below stays exactly as it is.
+ */
+function checkedOwnFormSignIn(input: { email: string; form: FormData }) {
+  if (isLoginOnlyCanary()) requireConstrainedAuth();
+  return performOwnFormSignIn(input);
 }
 
 async function performOwnFormSignIn(input: { email: string; form: FormData }) {

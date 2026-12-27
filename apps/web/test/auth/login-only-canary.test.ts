@@ -644,6 +644,29 @@ it.each(["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "POSTMARK_API_KEY", "AUTH_SECRE
   },
 );
 
+it.each(["AUTH_SECRET", "POSTMARK_API_KEY"])(
+  "through the form, without %s the refusal still writes the alert line",
+  async (name) => {
+    vi.stubEnv(name, undefined);
+    await expect(ownForm(MEMBER)).rejects.toThrow("Login-only sign-in configuration is incomplete");
+    expect(logs).toContainEqual([
+      "[auth] Login-only sign-in configuration is incomplete alert=login-only-config-incomplete",
+    ]);
+    expect(sent).toEqual([]);
+  },
+);
+
+it("without the content database URL, sign-in refuses with a fixed alert line and nothing of the URLs", async () => {
+  const { requireConstrainedAuth } = await import("../../src/coursebuilder/login-only-canary");
+  vi.stubEnv("DATABASE_URL", undefined);
+  expect(requireConstrainedAuth).toThrow("separate identity on the content database");
+  expect(logs).toEqual([
+    ["[auth] Login-only auth database target is invalid alert=login-only-database-target-invalid"],
+  ]);
+  const written = JSON.stringify(logs);
+  for (const part of ["psdb", "synthetic", "auth:", "egghead"]) expect(written).not.toContain(part);
+});
+
 it("assembled canary exposes only magic links without GitHub credentials", async () => {
   vi.stubEnv("GITHUB_CLIENT_SECRET", undefined);
   expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
