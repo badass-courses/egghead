@@ -1,6 +1,6 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
-import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
+import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
@@ -184,9 +184,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
-            ...(volume && country !== null
-              ? { discount: displayDiscount(query, volume, country) }
-              : {}),
+            ...(volume && country !== null ? pricesFor(query, volume, country) : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -236,7 +234,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkBilling = team
     ? query["error"] !== undefined &&
       !signupFormError &&
-      !["invalid-seats", "changed", "expired"].includes(String(query["error"]))
+      !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
     : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
@@ -333,6 +331,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             configured
             options={options}
             defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
+            regionalPicked={query["ppp"] === "1"}
             signedIn={Boolean(user)}
           />
         </div>

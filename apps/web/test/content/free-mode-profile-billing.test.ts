@@ -17,7 +17,7 @@ vi.mock("../../src/coursebuilder/auth-config", () => ({
   isGithubConnectAvailable: () => false,
 }));
 vi.mock("../../src/profile/data", () => ({ getPrivateAccountProfile: deps.profile }));
-vi.mock("../../src/subscriptions/billing", () => ({ getMembershipBillingSummary: deps.billing }));
+vi.mock("../../src/subscriptions/billing", () => ({ getMemberBilling: deps.billing }));
 vi.mock("../../src/subscriptions/team", () => ({
   getTeamMembershipForUser: async () => null,
   getOwnedTeamSubscription: async () => null,
@@ -91,4 +91,8 @@ it("says a display name was not saved", async () => {
   const html = await new Response(stream).text();
   expect(errors).toEqual([]);
   expect(html).toMatch(/role="alert">We could not update your display name. Try again.</);
+  // The approved words beside the read-only email field.
+  expect(html).toMatch(
+    /id="profile-email-note">To change your email, write to support@egghead.io.</,
+  );
 });

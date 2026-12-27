@@ -203,6 +203,14 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     sample: "/articles",
     disposition: redirect("rails-article-index", "/blog"),
   },
+  {
+    legacy: "/series/:slug",
+    origin: "coursebuilder",
+    sourceFile: "Rails config/routes.rb, on app.egghead.io",
+    sample: `/series/${COURSE}`,
+    disposition: redirect("series", `/courses/${COURSE}`),
+    note: "Rails' first address of a course. egghead-next never served it.",
+  },
 
   // egghead-next middleware search canonicalization (src/server/search-query-canonicalization.ts).
   {
@@ -640,7 +648,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/email-change-request/[token]",
     "email-change-request/[token].tsx",
     "/email-change-request/abc123",
-    build("commerce-paid-paths", "Account email change confirmation; no CourseBuilder flow yet."),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old email change links to the profile. Confirmation still needs a native flow.",
+    ),
   ),
   page(
     "/account-ownership-transfer/[guid]",
@@ -698,43 +709,43 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/claude-code",
     "workshop/claude-code/index.tsx",
     "/workshop/claude-code",
-    redirect("workshop", "/workshops/claude-code"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/claude-code/boss",
     "workshop/claude-code/boss.tsx",
     "/workshop/claude-code/boss",
-    redirect("workshop-subpage", "/workshops/claude-code"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/claude-code/invoice/[merchantChargeId]",
     "workshop/claude-code/invoice/[merchantChargeId].tsx",
-    "/workshop/claude-code/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/claude-code/invoice/ch_1AbC",
+    oldMail("/workshop/claude-code/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/codex",
     "workshop/codex/index.tsx",
     "/workshop/codex",
-    redirect("workshop", "/workshops/codex"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/cursor",
     "workshop/cursor/index.tsx",
     "/workshop/cursor",
-    redirect("workshop", "/workshops/cursor"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/cursor/invoice/[merchantChargeId]",
     "workshop/cursor/invoice/[merchantChargeId].tsx",
-    "/workshop/cursor/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/cursor/invoice/ch_1AbC",
+    oldMail("/workshop/cursor/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/cursor/team",
     "workshop/cursor/team/index.tsx",
     "/workshop/cursor/team",
-    redirect("workshop-subpage", "/workshops/cursor"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/email",
@@ -745,14 +756,14 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   page(
     "/workshop/invoice/[merchantChargeId]",
     "workshop/invoice/[merchantChargeId].tsx",
-    "/workshop/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/invoice/ch_1AbC",
+    oldMail("/workshop/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/software-factory",
     "workshop/software-factory/index.tsx",
     "/workshop/software-factory",
-    redirect("workshop", "/workshops/software-factory"),
+    proxyRedirect("/workshops"),
   ),
   app(
     "/workshop/codex/power-user-reference",
@@ -1210,7 +1221,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/transaction_receipt/:all*",
     "legacyRoutes",
     "/transaction_receipt/123",
-    build("commerce-paid-paths", "Rails transaction receipt. " + PAID_PATHS),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old receipt links to billing help. " + PAID_PATHS,
+    ),
   ),
   nextRedirect(
     "/lesson_uploads/:all*",

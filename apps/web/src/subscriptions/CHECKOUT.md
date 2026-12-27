@@ -8,7 +8,7 @@ The production pilot offers one Pro seat to an existing, verified, signed-in fre
 
 The app already offered hosted checkout, reservations, an ownership timeline and a store that updates seats under a subscription lock. The published webhook logged subscription creation without granting access. Paid invoices could miss reconciliation, a team could start with no buyer seat, and fulfillment could choose an account by email.
 
-- `/pricing` checks the sales switch on each request. The server action checks it again. Existing native subscribers and users with current imported access, including assigned team members, cannot buy again. Erased accounts go to Support.
+- `/pricing` checks the sales switch on each request. The server action checks it again. Existing native subscribers and users with current imported access, including assigned team members, cannot buy again. Neither can the payer of a plan the old site still bills, with or without access. Erased accounts go to Support.
 - The generic CourseBuilder checkout redirects membership buyers to `/pricing` before creating a customer or a payment session. Its Stripe adapter refuses subscription mode even for a recurring price on a mislabeled product. One-time purchases keep their existing path.
 - Before sending a buyer to Stripe, checkout verifies the offer, recurring price, merchant mapping, Egghead catalogue and product site. A new Stripe customer starts with `cb@0` and site `egghead.io`. Reuse requires CourseBuilder ownership through any scheduled change and an explicit Egghead site so the daily Rails billing job agrees. An unverified site or a legacy `client_id` goes to Support before payment. Checkout saves the buyer and organization on the Stripe session and subscription and reuses a reservation on retry.
 - Production membership events use `/api/stripe/subscriptions`. The separate local and generic path uses `/api/coursebuilder/webhook/stripe`. The app checks the catalogue, customer and site metadata. The customer timeline determines who owns each event at its creation time. Other properties and Rails-owned subscriptions get no native grant. One-time workshop purchases keep their own handling.
@@ -46,16 +46,63 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    `NEXT_PUBLIC_APP_URL=https://egghead.io`. The apex keeps existing-account
    email login, scoped storage and suppression with `EGGHEAD_LOGIN_ONLY_CANARY`
    unset. Verify sign-in, blocked registration and an earlier welcome link.
-2. Set Builder's `EGGHEAD_MEMBERSHIP_ORIGIN=https://egghead.io`. Use the
-   protected setup procedure below for a separate `egghead-individual-apex-v1`
-   portal returning to `https://egghead.io/profile`. Pin its configuration ID
-   in both projects. Keep the pilot profile for rollback. The signed request
-   and Builder configuration must agree before opening a session.
+2. Before the move, make the three `egghead.io/profile` profiles in the table
+   below. The protected setup procedure can make the Manage one; the billing
+   operator makes the other two. Read each one back against its row. Then change
+   these in one step and deploy builder before web:
+
+   | Setting                                             | Web | Builder |
+   | --------------------------------------------------- | --- | ------- |
+   | `EGGHEAD_MEMBERSHIP_ORIGIN=https://egghead.io`      |     | yes     |
+   | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          | yes | yes     |
+   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   | yes | yes     |
+   | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |     | yes     |
+
+   A profile for the other address is refused, so a missed one closes that page,
+   or for the past-due one opens the regular page. Keep the profiles for
+   `egghead-web.vercel.app` for rollback. The signed request and Builder
+   configuration must agree before opening a session.
+
 3. Verify paused pricing, billing access and delivery before enabling the
    existing sales switches. Native signup still requires its own opt-in.
    Check all three plans from `/pricing`, sign-in, cancellation, thanks and
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
+
+### Plans from the old site, before the move
+
+Run `scripts/old-site-billing-count.ts` (its header says how) from the version of
+web that will serve `egghead.io`. The last run comes after the old checkout is
+closed, the last import is done and the map between plans and grants is filled.
+
+- `no_map_row`, `no_owner` and `unknownToStripe` are 0. Those payers would see
+  Subscribe, or no button.
+- `invoicedWithoutPayer` is 0, or each one is explained.
+- Every other plan without a button, and every id in `importedButNotRunning` and
+  `ownersNotPaying`, is explained by id.
+
+If it stops with `plan_started_during_count`, run it again.
+
+### The Stripe billing page profiles
+
+A profile is a Stripe billing portal configuration. Every one is live, active and
+not the account default. The label is its `egghead_portal` metadata. Plan and
+quantity changes are off on all of them, and so is anything Stripe adds later.
+
+| Label                                 | Returns to                       | New card | Past invoices | Customer details   | Cancel        | Setting                                             |
+| ------------------------------------- | -------------------------------- | -------- | ------------- | ------------------ | ------------- | --------------------------------------------------- |
+| `egghead-individual-v1`               | `egghead-web.vercel.app/profile` | on       | off           | off                | end of period | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          |
+| `egghead-individual-past-due-v1`      | `egghead-web.vercel.app/profile` | on       | off           | off                | **off**       | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |
+| `egghead-individual-cancel-v1`        | `egghead-web.vercel.app/profile` | off      | off           | off                | **at once**   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   |
+| `egghead-individual-apex-v1`          | `egghead.io/profile`             | on       | **on**        | off                | end of period | `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION`          |
+| `egghead-individual-apex-past-due-v1` | `egghead.io/profile`             | on       | **on**        | off                | **off**       | `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION` |
+| `egghead-individual-apex-cancel-v1`   | `egghead.io/profile`             | off      | off           | off                | **at once**   | `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION`   |
+| `egghead-next-past-due-v1`            | `egghead.io/user/membership`     | on       | on            | address and tax ID | **off**       | `STRIPE_PORTAL_MANAGE_PAST_DUE_ID` in egghead-next  |
+
+Every cancel that is on has no proration. The two cancel-only profiles ask for no
+reason. egghead-next, the site on `egghead.io` until the move, also uses
+`egghead-individual-cancel-v1`, as `STRIPE_PORTAL_CANCEL_NOW_ID`. It names its own
+return address on each visit. Everyone else there gets the account default.
 
 The portal cancel flow, the adopted team owner's portal, the guest owner's
 portal and the portal for plans bought on the old site add request fields
@@ -77,15 +124,26 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
-A plan bought on the old site stays with Rails. Web proves the imported owner
-and sends `rails-portal`. Builder opens the same pages only while Rails owns the
-Stripe customer and no handover is scheduled, and writes nothing to Stripe. Each
-event still goes to whoever owned the customer when it happened.
+A plan bought on the old site stays with Rails. Web takes the member from the
+session, proves they are the imported owner, and sends `rails-portal`. It reads
+the plans from Stripe on every click, and chooses Manage or Cancel from that. Web
+is the only one that proves the owner: builder checks only that no Stripe tag
+names someone else. A customer with another member's plan on it, even an ended one,
+gets no page, because Stripe shows every plan, card and invoice on the customer.
+A member with a running plan on each site manages the new one here, and Support
+changes or cancels the old one.
+
+Builder opens the same pages only while Rails owns the Stripe customer and no
+handover is scheduled, and writes nothing to Stripe. Each event still goes to
+whoever owned the customer when it happened.
 
 The Manage page for `https://egghead.io` must show past invoices, and the one
 for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
 apex Manage profile before the domain moves.** Until it reads back on, builder
-opens no Manage page there. The cancel-only profile keeps it off at both.
+opens no Manage page there. The past-due profile follows the same rule. The
+cancel-only profile keeps it off at both.
+A builder from before this rule refuses a profile that has it on. So if you roll
+builder back past it, turn invoice history off in the apex profile again.
 
 The guest owner's, adopted team owner's and old-site portals accept only an `active`,
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
@@ -96,8 +154,31 @@ member: signed out they are sent to sign in, and signed in the checkout refuses
 the ended plan. Send them to support until the PR that lets past members buy
 again lands.
 
-The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
-cancel. It opens on a separate cancel-only portal profile pinned by
+A plan is past due when its last payment failed and Stripe still tries the card, or
+when the bank wants the member to confirm the payment. Then Stripe doesn't try again,
+and saving a new card doesn't pay the invoice: the member chooses **Confirm payment**.
+What Stripe's own page offers then depends on its version of the page. Either it
+shows no cancel, or one that ends the plan only at the end of the period. After
+that one the failed invoice stays open and Stripe goes on charging the card for
+it. So for a `past_due` plan with no cancel scheduled:
+
+- **Manage opens on the past-due profile,** which has no cancel. Builder reads the
+  plan at every click and picks the profile; web never asks for one. Only builder
+  needs `SUBSCRIPTION_STRIPE_PAST_DUE_PORTAL_CONFIGURATION`. Until it is set,
+  everyone gets the regular Manage page. A profile that is set but fails its
+  check does the same and logs `alert=past-due-portal-unusable` in the builder
+  project. With `type=none` the setting or the profile is wrong. `type=ReadLimit`
+  means Stripe took more than 3 seconds to answer. Anything else is Stripe's error; `code=resource_missing` is an id it doesn't know.
+- **Our own Cancel** ends the plan at once, as below.
+- **With several plans** on one customer the page hides cancel for all of them.
+  The profile sends those members to Support.
+
+A `past_due` plan that is already set to end opens the regular page, which can
+undo that. The profile shows no date for it, because the period Stripe names is
+the unpaid one.
+
+The cancel flow is only for a `past_due` plan. It opens on a separate cancel-only
+portal profile pinned by
 `SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION` on both production projects.
 That profile cancels **immediately** with no proration, asks no reason and
 offers nothing else (no card, plan, quantity, customer or invoice changes).
@@ -129,10 +210,11 @@ confirm in the still-open Stripe page. They then cancel a just-paid period at
 once, with no proration or credit. If a member reports paying and then losing
 access on cancel, refund that renewal by hand.
 
-For rollback pause sales, restore the pilot origin and portal ID in both
-projects and re-enable the login-only flag on web. Builder defaults to
-`https://egghead-web.vercel.app` when its origin is unset. Pilot pricing
-still requires `?checkout=individual`.
+For rollback pause sales and put the settings of step 2 back together: remove the
+origin in Builder, restore the pilot Manage and cancel IDs in both projects and
+the pilot past-due ID in Builder. Re-enable the login-only flag on web. Builder
+defaults to `https://egghead-web.vercel.app` when its origin is unset. Pilot
+pricing still requires `?checkout=individual`.
 
 ## Before taking a real sale
 
@@ -253,8 +335,8 @@ a second payment route. Keep server headers and replies out of logs.
    tagged profile on retry and refuses duplicates. Verify the default stayed
    unchanged. The individual profile allows payment-method changes and
    cancellation at period end without proration. It disables plan switching
-   and buyer changes, and shows past invoices only at the apex. The member's latest invoice is on
-   `/profile`. The separate cancel-only profile is created by the billing
+   and buyer changes, and shows past invoices only at the apex.
+   The separate cancel-only profile is created by the billing
    operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
    `/api/egghead/membership-setup` returns 404 at the handler. Set
@@ -1716,8 +1798,13 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   the first invoice so Stripe can collect the USD card payment.
 - `/pricing?checkout=individual&coupon=SAVE` selects `coupon:SAVE`.
   `&ppp=1` selects `ppp` at the CourseBuilder rate for the Vercel country.
-  Map each supported percentage to its own forever coupon. With neither
-  parameter, `sale` applies automatically when configured for the plan.
+  Map each supported percentage to its own forever coupon. The pricing page
+  offers that price in those countries, for one seat. A `forever` sale at the
+  same price or lower replaces the offer. A `once` or `repeating` sale doesn't:
+  the page shows the sale with the regional price as a box to tick, because the
+  sale renews at the regular price. The regional price is never offered beside a
+  coupon. With neither parameter, `sale` applies automatically when configured
+  for the plan.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
   Expiry is a UTC epoch second or null. It closes new sessions at that second.
