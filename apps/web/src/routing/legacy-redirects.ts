@@ -33,6 +33,7 @@ export type RetiredRoute = {
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
 import contentGaps from "./content-gap-redirects.json";
+import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
 // Finite public content gaps captured from the live sitemaps and 720h request
@@ -54,6 +55,12 @@ const contentGapRedirects = new Map<string, string>(
 export function contentGapDestination(pathname: string): string | undefined {
   const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   return contentGapRedirects.get(path);
+}
+
+// The proxy sends these, not a Next redirect: Next copies the whole query to
+// the destination, and these are other sites.
+export function courseHomeDestination(pathname: string): string | undefined {
+  return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
 }
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
@@ -100,7 +107,6 @@ export const LEGACY_REDIRECTS = [
   { id: "instructor-dashboard", source: "/instructor", destination: "/profile" },
   { id: "update-billing", source: "/update_billing.html", destination: "/profile" },
   { id: "confirm", source: "/confirm", destination: "/profile" },
-  { id: "confirmed", source: "/confirmed", destination: "/profile" },
   { id: "confirm-membership", source: "/confirm/membership", destination: "/profile" },
   { id: "team-invite", source: "/team-invite/:token", destination: "/team/invite/:token" },
   { id: "team-rails", source: "/team/:rest((?!invite/).+)", destination: "/team" },
@@ -616,11 +622,26 @@ export function recoveryDestination(pathname: string, query: URLSearchParams, is
   return query.size ? page : null;
 }
 
+// Mail sent before the move links to these two pages, with the reader's contact
+// ID in the query. The old app still does the work, on this host. A redirect in
+// Next's config would run before the proxy and could not set the headers that
+// keep the ID out of caches and referrers.
+export const OLD_MAIL_ORIGIN = "https://beta.egghead.io";
+const oldMailPages = ["unsubscribed", "confirmed"];
+const oldMailPattern = new RegExp(`^/(${oldMailPages.join("|")})/?$`, "i");
+
+/** The same page on the old app. `search` is passed on as it came. */
+export function oldMailDestination(pathname: string, search: string) {
+  const page = oldMailPattern.exec(pathname)?.[1]?.toLowerCase();
+  return page ? `${OLD_MAIL_ORIGIN}/${page}${search}` : null;
+}
+
 // Keep the generic slash redirect after the specific legacy twins. It must
 // never copy an ID or old query into a cached Location before the proxy runs.
 // Next matches case-insensitively, so the proxy normalizes case siblings too.
 const proxySlashPaths = [
   "forever",
+  ...oldMailPages,
   ...recoveryLinks.map(({ source }) => source),
   ...recoveryPages.map((path) => path.slice(1)),
 ].join("|");

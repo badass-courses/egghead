@@ -1,15 +1,4 @@
-import type { ResultSetHeader, RowDataPacket } from "mysql2";
-
-import { createLocalMysqlConnection } from "../db/local-docker";
-
-type CompletedLessonCountRow = RowDataPacket & {
-  completedCount: number | string;
-};
-
-type CourseProgressRow = RowDataPacket & {
-  completedAt: Date | null;
-  fields: unknown;
-};
+import { progressTransaction } from "./progress-writer";
 
 export type CourseReview = {
   rating: number;
@@ -61,99 +50,57 @@ function courseReviewFromFields(value: unknown): CourseReview | null {
   return { rating, comment, submittedAt };
 }
 
-async function readCourseProgressRow(
-  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
-  input: { userId: string; courseId: string },
-) {
-  const [rows] = await connection.execute<CourseProgressRow[]>(
-    `
-      SELECT completedAt, fields
-      FROM egghead_ResourceProgress
-      WHERE userId = ?
-        AND resourceId = ?
-      LIMIT 1
-    `,
-    [input.userId, input.courseId],
-  );
-
-  return rows[0] ?? null;
-}
-
 export async function syncCourseProgressForUser(input: {
   userId: string;
   courseId: string;
   lessonIds: readonly string[];
 }): Promise<CourseProgressSyncState> {
+  const { userId, courseId } = input;
   const lessonIds = [...new Set(input.lessonIds.filter(Boolean))];
-  const connection = await createLocalMysqlConnection();
 
-  try {
-    await connection.beginTransaction();
-
-    let completedCount = 0;
-
+  return progressTransaction(async ({ read, write }) => {
     if (lessonIds.length > 0) {
-      const placeholders = lessonIds.map(() => "?").join(", ");
-      const [countRows] = await connection.execute<CompletedLessonCountRow[]>(
-        `
-          SELECT COUNT(DISTINCT resourceId) AS completedCount
-          FROM egghead_ResourceProgress
-          WHERE userId = ?
-            AND completedAt IS NOT NULL
-            AND resourceId IN (${placeholders})
-          FOR SHARE
-        `,
-        [input.userId, ...lessonIds],
-      );
-      completedCount = Number(countRows[0]?.completedCount ?? 0);
-    }
-    const completed = lessonIds.length > 0 && completedCount === lessonIds.length;
-    const progressFields = JSON.stringify({
-      source: completed ? "all_lessons_completed" : "course_lessons_incomplete",
-      localOnly: true,
-    });
-
-    if (lessonIds.length > 0 && completed) {
-      await connection.execute<ResultSetHeader>(
-        `
-          INSERT INTO egghead_ResourceProgress
-            (userId, resourceId, completedAt, fields, createdAt, updatedAt)
-          VALUES (?, ?, CURRENT_TIMESTAMP(3), CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
-          ON DUPLICATE KEY UPDATE
-            completedAt = COALESCE(completedAt, VALUES(completedAt)),
-            fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
-            updatedAt = CURRENT_TIMESTAMP(3)
-        `,
-        [input.userId, input.courseId, progressFields],
-      );
-    } else if (lessonIds.length > 0) {
-      await connection.execute<ResultSetHeader>(
-        `
-          UPDATE egghead_ResourceProgress
-          SET completedAt = NULL,
-              fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), CAST(? AS JSON)),
-              updatedAt = CURRENT_TIMESTAMP(3)
-          WHERE userId = ?
-            AND resourceId = ?
-        `,
-        [progressFields, input.userId, input.courseId],
-      );
+      const [count] = await read("countCompleted", [userId, ...lessonIds]);
+      const completed = Number(count?.["completedCount"] ?? 0) === lessonIds.length;
+      const fields = JSON.stringify({
+        source: completed ? "all_lessons_completed" : "course_lessons_incomplete",
+        localOnly: true,
+      });
+      if (completed) await write("complete", [userId, courseId, fields]);
+      else await write("uncomplete", [fields, userId, courseId]);
     }
 
-    const row = await readCourseProgressRow(connection, input);
-    await connection.commit();
-
+    const [row] = await read("row", [userId, courseId]);
+    const completedAt: unknown = row?.["completedAt"];
     return {
-      completed: row?.completedAt !== null && row?.completedAt !== undefined,
-      completedAt: row?.completedAt ? row.completedAt.toISOString() : null,
-      reviewSubmitted: courseReviewFromFields(row?.fields) !== null,
+      completed: completedAt instanceof Date,
+      completedAt: completedAt instanceof Date ? completedAt.toISOString() : null,
+      reviewSubmitted: courseReviewFromFields(row?.["fields"]) !== null,
     };
-  } catch (error) {
-    await connection.rollback().catch(() => undefined);
-    throw error;
-  } finally {
-    await connection.end();
-  }
+  });
+}
+
+/** Marks the course complete if every lesson in it is. Unlike the recount after
+ * a learner's own click, it never takes a completion away or touches a course
+ * that is already complete: this runs unasked.
+ */
+export async function completeCourseIfFinished(input: {
+  userId: string;
+  courseId: string;
+  lessonIds: readonly string[];
+}) {
+  const { userId, courseId } = input;
+  const lessonIds = [...new Set(input.lessonIds.filter(Boolean))];
+  if (lessonIds.length === 0) return;
+
+  await progressTransaction(async ({ read, write }) => {
+    const [row] = await read("row", [userId, courseId]);
+    if (row?.["completedAt"]) return;
+    const [count] = await read("countCompleted", [userId, ...lessonIds]);
+    if (Number(count?.["completedCount"] ?? 0) !== lessonIds.length) return;
+    const fields = JSON.stringify({ source: "all_lessons_completed", localOnly: true });
+    await write("complete", [userId, courseId, fields]);
+  });
 }
 
 export async function saveCourseReviewForUser(input: {
@@ -162,40 +109,22 @@ export async function saveCourseReviewForUser(input: {
   rating: number;
   comment: string;
 }) {
-  const connection = await createLocalMysqlConnection();
+  const { userId, courseId } = input;
   const review: CourseReview = {
     rating: input.rating,
     comment: input.comment,
     submittedAt: new Date().toISOString(),
   };
-  const fields = JSON.stringify({
-    source: "course_review_submission",
-    localOnly: true,
-    review,
-  });
+  const fields = JSON.stringify({ source: "course_review_submission", localOnly: true, review });
 
-  try {
-    const [result] = await connection.execute<ResultSetHeader>(
-      `
-        UPDATE egghead_ResourceProgress
-        SET fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), CAST(? AS JSON)),
-            updatedAt = CURRENT_TIMESTAMP(3)
-        WHERE userId = ?
-          AND resourceId = ?
-          AND completedAt IS NOT NULL
-      `,
-      [fields, input.userId, input.courseId],
-    );
-
-    if (result.affectedRows > 0) {
+  return progressTransaction(async ({ read, write }) => {
+    if ((await write("review", [fields, userId, courseId])) > 0) {
       return { status: "saved" as const, review };
     }
 
-    const progress = await readCourseProgressRow(connection, input);
-    return progress
+    const [row] = await read("row", [userId, courseId]);
+    return row
       ? { status: "course_incomplete" as const, review: null }
       : { status: "missing_progress" as const, review: null };
-  } finally {
-    await connection.end();
-  }
+  });
 }

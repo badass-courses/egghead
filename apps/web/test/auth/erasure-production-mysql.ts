@@ -10,14 +10,14 @@ export async function prepareErasureWiringDatabase(rawUrl: string, hmac: string)
   if (
     url.protocol !== "mysql:" ||
     !["127.0.0.1", "localhost"].includes(url.hostname) ||
-    url.pathname !== "/erasure_wiring_test"
+    !/^\/erasure_wiring(_[a-z0-9]+)?_test$/.test(url.pathname)
   )
     throw new Error("Wiring proof requires a new loopback erasure_wiring_test database");
   const serverUrl = new URL(url);
   serverUrl.pathname = "/";
   const connection = await mysql.createConnection(serverUrl.toString());
   try {
-    await connection.query("CREATE DATABASE erasure_wiring_test");
+    await connection.query(`CREATE DATABASE ${url.pathname.slice(1)}`);
   } finally {
     await connection.end();
   }
@@ -34,6 +34,14 @@ export async function prepareErasureWiringDatabase(rawUrl: string, hmac: string)
         "utf8",
       ),
     );
+    // The progress import and the lift tests read the lift columns and the audit table.
+    const lift = readFileSync(
+      new URL("../../../../scripts/sql/returned-payer-lift.sql", import.meta.url),
+      "utf8",
+    );
+    const auditTable = lift.indexOf("CREATE TABLE");
+    await db.query(lift.slice(0, auditTable));
+    await db.query(lift.slice(auditTable));
     await db.query(
       "INSERT INTO egghead_ErasureSuppression (hmac, source, selfSignInRequestedAt) VALUES (?, 'wiring_fixture', CURRENT_TIMESTAMP(3))",
       [hmac],

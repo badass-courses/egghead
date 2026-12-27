@@ -9,11 +9,16 @@ import { sendWindowIdentifier, type SendWindowPurpose } from "../signup/native-s
 export const SEND_WINDOW_MS = 5 * 60 * 1000;
 const SEND_TOKEN = "sent";
 
-/** Three of one kind of link per address in this window, so someone who changes
+/** Three of one kind of email per address in this window, so someone who changes
  * their plan or loses an email can ask again. */
 export const LINK_WINDOW_MS = 15 * 60 * 1000;
 const LINK_TOKENS = ["sent-1", "sent-2", "sent-3"] as const;
-export type LimitedLink = "checkout" | "signin";
+export type LimitedEmail = "checkout" | "signin" | "payment";
+const LIMITED = {
+  checkout: "checkout-link-send",
+  signin: "signin-link-send",
+  payment: "payment-note-send",
+} as const satisfies Record<LimitedEmail, SendWindowPurpose>;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 
 /** The marker may not have been saved: a lost reply can hide one that was.
@@ -111,26 +116,27 @@ export function reserveSend(
 }
 
 /**
- * May this address have one more checkout or sign-in link now? Ask before making
+ * May this address have one more checkout link, sign-in link or note that we have
+ * their payment now? Each kind is counted on its own. Ask before making
  * the link: a new checkout link ends the one before it, so after a refusal the
  * last one emailed still works. When the markers can't be read or saved the
  * answer is yes, because someone who can't sign in or pay is worse than one
- * email too many. Both outcomes are logged with the kind of link and nothing
+ * email too many. Both outcomes are logged with the kind of email and nothing
  * about the person.
  */
-export async function allowLinkEmail(
+export async function allowEmail(
   client: Pick<AuthSqlPool, "execute">,
-  link: LimitedLink,
+  kind: LimitedEmail,
   email: string,
   now: Date,
 ): Promise<boolean> {
-  const allowed = await takeSlot(client, `${link}-link-send`, email, now, {
+  const allowed = await takeSlot(client, LIMITED[kind], email, now, {
     slots: LINK_TOKENS,
     ms: LINK_WINDOW_MS,
   }).catch(() => null);
   if (allowed) return true;
   reportSubscriptionWarning(allowed === null ? "email-limit-unavailable" : "email-limit-reached", {
-    link,
+    kind,
   });
   return allowed === null;
 }

@@ -4,12 +4,17 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 const deps = vi.hoisted(() => ({ billing: vi.fn(), profile: vi.fn() }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ refresh: vi.fn() }),
+}));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => ({ id: "synthetic" }),
 }));
 vi.mock("../../src/coursebuilder/auth-config", () => ({
   isEmailAuthConfigured: () => false,
   isGithubAuthConfigured: () => false,
+  isGithubConnectAvailable: () => false,
 }));
 vi.mock("../../src/profile/data", () => ({ getPrivateAccountProfile: deps.profile }));
 vi.mock("../../src/subscriptions/billing", () => ({ getMembershipBillingSummary: deps.billing }));
@@ -19,6 +24,8 @@ vi.mock("../../src/subscriptions/team", () => ({
 }));
 vi.mock("../../src/app/profile/actions", () => ({
   cancelMembership: vi.fn(),
+  connectGithubAccount: vi.fn(),
+  disconnectGithubAccount: vi.fn(),
   manageMembership: vi.fn(),
   signOutOfEgghead: vi.fn(),
   updateProfileName: vi.fn(),
@@ -60,3 +67,28 @@ for (const freeMode of [true, false]) {
     expect(deps.billing).toHaveBeenCalledTimes(freeMode ? 0 : 1);
   });
 }
+
+it("says a display name was not saved", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.example.test");
+  deps.profile.mockResolvedValue({
+    id: "synthetic",
+    name: "Synthetic",
+    email: "synthetic@example.test",
+    memberSince: null,
+    publicProfilePath: "/profile/synthetic",
+    githubConnection: { connected: false, disconnectAllowed: false },
+    memberGithub: "not-connected",
+    emailSignInAvailable: true,
+    learningAccess: { libraryWide: false, courseSpecific: [], legacyProQuarantined: false },
+    learning: { lessonCount: 0, courseCount: 0, recentlyCompleted: [] },
+  });
+  // Where the action sends a failed save.
+  const searchParams = Promise.resolve({ error: "name-not-saved" });
+  const errors: unknown[] = [];
+  const stream = await renderToReadableStream(ProfilePage({ searchParams }), {
+    onError: (error) => void errors.push(error),
+  });
+  const html = await new Response(stream).text();
+  expect(errors).toEqual([]);
+  expect(html).toMatch(/role="alert">We could not update your display name. Try again.</);
+});

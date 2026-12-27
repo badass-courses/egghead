@@ -19,6 +19,7 @@ import {
   STANDALONE_PUBLIC_CONTENT_FAMILIES,
   type PublicContentFamily,
 } from "../content/routes";
+import { GITHUB_DISCONNECTED_FIELD } from "../coursebuilder/github-disconnected";
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { gravatarUrlForEmail } from "./gravatar";
 import {
@@ -32,7 +33,12 @@ import {
   type ProfileCompletionFilter,
   type PublicLearnerProfile,
 } from "./contracts";
-import { summarizeGithubConnection, type GithubConnectionState } from "./github-disconnect";
+import {
+  memberGithubState,
+  summarizeGithubConnection,
+  type GithubConnectionState,
+  type MemberGithubState,
+} from "./github-disconnect";
 
 type MysqlConnection = Awaited<ReturnType<typeof createLocalMysqlConnection>>;
 
@@ -41,6 +47,7 @@ type PrivateUserRow = RowDataPacket & {
   name: string | null;
   email: string;
   createdAt: Date | null;
+  githubDisconnected: number;
 };
 
 type PublicUserRow = RowDataPacket & {
@@ -97,6 +104,9 @@ export type PrivateAccountProfile = {
   memberSince: Date | null;
   publicProfilePath: string;
   githubConnection: GithubConnectionState;
+  /** Existing-member mode's own answer. */
+  memberGithub: MemberGithubState;
+  emailSignInAvailable: boolean;
   learningAccess: {
     libraryWide: boolean;
     courseSpecific: PrivateAccessibleCourse[];
@@ -133,7 +143,9 @@ export function escapeMysqlLikePattern(value: string) {
 }
 
 export const PRIVATE_PROFILE_USER_SQL = `
-  SELECT user.id, user.name, user.email, user.createdAt
+  SELECT user.id, user.name, user.email, user.createdAt,
+    COALESCE(JSON_CONTAINS_PATH(user.fields, 'one', '$.${GITHUB_DISCONNECTED_FIELD}'), 0)
+      AS githubDisconnected
   FROM egghead_User user
   WHERE user.id = ?
   LIMIT 1
@@ -538,6 +550,7 @@ export async function getPrivateAccountProfile(input: {
 
   if (!identity.user) return null;
 
+  const emailSignInAvailable = input.emailAuthConfigured && Boolean(identity.user.email.trim());
   const access = evaluateAccessEntitlementRows(entitlementRows, {
     requestCountry: input.requestCountry,
   });
@@ -551,10 +564,12 @@ export async function getPrivateAccountProfile(input: {
     email: identity.user.email,
     memberSince: identity.user.createdAt,
     publicProfilePath: `/profile/${encodeURIComponent(identity.user.id)}`,
-    githubConnection: summarizeGithubConnection(
-      identity.accounts,
-      input.emailAuthConfigured && Boolean(identity.user.email.trim()),
-    ),
+    githubConnection: summarizeGithubConnection(identity.accounts, emailSignInAvailable),
+    memberGithub: memberGithubState({
+      accounts: identity.accounts,
+      disconnected: identity.user.githubDisconnected === 1,
+    }),
+    emailSignInAvailable,
     learningAccess: {
       libraryWide: access.granted,
       courseSpecific,

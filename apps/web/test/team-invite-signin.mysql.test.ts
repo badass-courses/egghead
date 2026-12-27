@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
-import { allowLinkEmail, reserveSend } from "../src/coursebuilder/send-window";
+import { allowEmail, reserveSend } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
@@ -567,7 +567,7 @@ describe("invitee send window", () => {
 });
 
 const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
-describe("checkout and sign-in link limit", () => {
+describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
   const at = (start: Date, minutes: number) => new Date(start.getTime() + minutes * MINUTE);
 
@@ -576,18 +576,19 @@ describe("checkout and sign-in link limit", () => {
     const start = new Date();
     const warned = warnings();
     // As production wires it.
-    const { allowLinkEmail: allow } = runtimeSignupStartDeps();
+    const { allowEmail: allow } = runtimeSignupStartDeps();
     expect(await allow("checkout", email, start)).toBe(true);
     expect(await allow("checkout", email.toUpperCase(), at(start, 5))).toBe(true);
     expect(await allow("checkout", email, at(start, 5))).toBe(true);
     expect(warned).not.toHaveBeenCalled();
     expect(await allow("checkout", email.toUpperCase(), at(start, 6))).toBe(false);
     expect(warned.mock.calls).toEqual([
-      ['[egghead-subscriptions] warning=email-limit-reached {"link":"checkout"}'],
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"checkout"}'],
     ]);
     // The other kind, the other mails and another address have their own.
     expect(await allow("signin", email, at(start, 6))).toBe(true);
     expect(await reserveSend(auth(), "signup-held-send", email, at(start, 6))).toBe(true);
+    expect(await allow("payment", email, at(start, 6))).toBe(true);
     expect(await allow("checkout", `other-${email}`, at(start, 6))).toBe(true);
     // Fifteen minutes, not less, and only the first slot is that old.
     expect(await allow("checkout", email, at(start, 14.9))).toBe(false);
@@ -596,10 +597,10 @@ describe("checkout and sign-in link limit", () => {
     // Erasure finds every marker by the address's own hash, and none names it.
     const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
     const marks = await rows(
-      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE '%-link-send:%'",
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE '%-link-send:%' OR identifier LIKE 'payment-note-send:%'",
     );
     expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toHaveLength(
-      4,
+      5,
     );
     expect(JSON.stringify(marks)).not.toContain(email);
     warned.mockRestore();
@@ -612,7 +613,7 @@ describe("checkout and sign-in link limit", () => {
     const together = async (count: number, now: Date) =>
       (
         await Promise.all(
-          Array.from({ length: count }, () => allowLinkEmail(auth(), "signin", email, now)),
+          Array.from({ length: count }, () => allowEmail(auth(), "signin", email, now)),
         )
       ).filter(Boolean).length;
     expect(await together(2, start)).toBe(2);
@@ -640,11 +641,11 @@ describe("checkout and sign-in link limit", () => {
       });
     const warned = warnings();
     const { tokenByIdentifier, createToken } = AUTH_QUERY_FINGERPRINTS;
-    expect(await allowLinkEmail(without(tokenByIdentifier), "signin", email, now)).toBe(true);
-    expect(await allowLinkEmail(without(createToken), "checkout", email, now)).toBe(true);
+    expect(await allowEmail(without(tokenByIdentifier), "signin", email, now)).toBe(true);
+    expect(await allowEmail(without(createToken), "checkout", email, now)).toBe(true);
     expect(warned.mock.calls).toEqual([
-      ['[egghead-subscriptions] warning=email-limit-unavailable {"link":"signin"}'],
-      ['[egghead-subscriptions] warning=email-limit-unavailable {"link":"checkout"}'],
+      ['[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}'],
+      ['[egghead-subscriptions] warning=email-limit-unavailable {"kind":"checkout"}'],
     ]);
     warned.mockRestore();
   });

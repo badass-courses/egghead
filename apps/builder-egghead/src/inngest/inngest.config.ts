@@ -16,12 +16,11 @@ import {
 
 // serve() takes a synchronous snapshot. Load the old handlers only on a
 // deployment that still serves them, preserving its IDs and registration order.
-const [postSync, videoMirror, bulkSync] = cbJobsOnly()
+const [postSync, videoMirror] = cbJobsOnly()
 	? []
 	: await Promise.all([
 			import('./functions/sync-post-to-egghead'),
 			import('./functions/video-resource-created'),
-			import('./functions/sync-posts-to-egghead-lessons'),
 		])
 
 export const inngestConfig = {
@@ -35,9 +34,7 @@ export const inngestConfig = {
 		imageResourceCreated,
 		...(postSync ? [postSync.syncPostToEgghead] : []),
 		notifySlack,
-		...(videoMirror && bulkSync
-			? [videoMirror.syncVideoResourceData, bulkSync.syncPostsToEggheadLessons]
-			: []),
+		...(videoMirror ? [videoMirror.syncVideoResourceData] : []),
 		instructorInviteCreated,
 		instructorInviteCompleted,
 		videoResourceAttached,

@@ -151,11 +151,41 @@ export function paymentKeys({ userId, intentId, attempt, pin }: PaymentAttempt) 
 
 // Allow a margin inside Stripe's minimum 24-hour idempotency retention.
 // Outside it, only reconciliation can advance the original attempt.
-const replayWindowMs = 23 * 60 * 60 * 1000;
+export const CREATE_REPLAY_WINDOW_MS = 23 * 60 * 60 * 1000;
+/** A session Stripe never made can't be made once its pinned expiry has
+ * passed, and one it did make shows in Stripe's session list by then. The
+ * margin gives that list time to catch up. */
+export const PINNED_EXPIRY_MARGIN_MS = 5 * 60 * 1000;
+
+/** At `at`, a `pay_opening` create counts as lost if its attempt began at or
+ * before `startedBy`, or its session was pinned to expire at or before
+ * `expiredBy`. The daily count (countStuckTeamCreates) and the manual
+ * resolution (reviewedPaymentState) both use these, so they can't drift. */
+export function lostCreateCutoffs(at: Date) {
+  return {
+    startedBy: new Date(at.getTime() - CREATE_REPLAY_WINDOW_MS),
+    expiredBy: new Date(at.getTime() - PINNED_EXPIRY_MARGIN_MS),
+  };
+}
+
+/** Whichever comes first: 23 hours after the attempt began, or 5 minutes
+ * after its pinned session expiry. A row with no pinned expiry waits the 23
+ * hours. */
+export function isLostCreate(
+  row: { attemptStartedAt: Date | null; sessionExpiresAt: Date | null },
+  at: Date,
+) {
+  const { startedBy, expiredBy } = lostCreateCutoffs(at);
+  return (
+    (row.attemptStartedAt !== null && row.attemptStartedAt <= startedBy) ||
+    (row.sessionExpiresAt !== null && row.sessionExpiresAt <= expiredBy)
+  );
+}
+
 export function canReplayCreate(started: Date | null, now: Date) {
   if (!started) return false;
   const age = now.getTime() - started.getTime();
-  return age >= 0 && age < replayWindowMs;
+  return age >= 0 && age < CREATE_REPLAY_WINDOW_MS;
 }
 
 /** Verified server readback, never browser input. The provider adapter must
@@ -188,7 +218,9 @@ export function observedState(pin: PaymentPin, session: PaymentObservation) {
     session.currency !== order.currency
   )
     return null;
-  if (session.status === "complete") return "paid_pending";
+  // `complete` alone is not a payment.
+  if (session.status === "complete")
+    return session.paymentStatus === "paid" ? "paid_pending" : null;
   if (session.paymentStatus !== "unpaid") return null;
   if (session.status === "expired") return "pay_expired";
   return session.status === "open" ? "pay_open" : null;
@@ -213,9 +245,16 @@ export type PaymentResolution = z.infer<typeof resolution>;
 
 // Trusted operator evidence only. The caller must rule out any in-flight create
 // and verify the exact key with Stripe after replay closes. A timeout, an empty
-// local sessionId or a failed lookup is never evidence of absence.
+// local sessionId or a failed lookup is never evidence of absence. For
+// `no_session_created`, `verifiedAt` is when Stripe's complete session list
+// showed no session for this attempt, and it must be past isLostCreate.
 export function reviewedPaymentState(
-  row: { state: string; sessionId: string | null; attemptStartedAt: Date | null },
+  row: {
+    state: string;
+    sessionId: string | null;
+    attemptStartedAt: Date | null;
+    sessionExpiresAt: Date | null;
+  },
   checkoutKey: string,
   input: PaymentResolution,
   now: Date,
@@ -227,7 +266,7 @@ export function reviewedPaymentState(
       row.sessionId === null &&
       proof.checkoutKey === checkoutKey &&
       proof.verifiedAt <= now &&
-      proof.verifiedAt.getTime() - row.attemptStartedAt.getTime() >= replayWindowMs
+      isLostCreate(row, proof.verifiedAt)
       ? "pay_expired"
       : null;
   }

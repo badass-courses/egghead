@@ -65,13 +65,15 @@ const legacy = vi.hoisted(() => ({
   determineEggheadVisibilityState: vi.fn(),
   updateEggheadLesson: vi.fn(),
   createEggheadLessonVersion: vi.fn(),
+  getEggheadUserProfile: vi.fn<() => Promise<{ id: number }>>(mocks.blocked),
 }));
 vi.mock("@/lib/egghead", () => ({
   ...legacy,
   getEggheadToken: mocks.blocked,
   getEggheadResource: mocks.blocked,
-  getEggheadUserProfile: mocks.blocked,
   updateEggheadPlaylist: mocks.blocked,
+  endEggheadLesson: mocks.blocked,
+  endEggheadPlaylist: mocks.blocked,
   setLessonPublishedAt: mocks.blocked,
   setPlaylistPublishedAt: mocks.blocked,
   clearLessonPublishedAt: mocks.blocked,
@@ -659,6 +661,7 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     legacy.determineEggheadAccess.mockResolvedValueOnce(true);
     legacy.updateEggheadLesson.mockResolvedValueOnce(undefined);
     legacy.createEggheadLessonVersion.mockResolvedValueOnce(undefined);
+    legacy.getEggheadUserProfile.mockResolvedValueOnce({ id: 77 });
     const failure = new Error("index offline");
     mocks.upsert.mockRejectedValueOnce(failure);
     const saved = await updatePost(edit("lesson", { title: "Legacy edit", state: "published" }));

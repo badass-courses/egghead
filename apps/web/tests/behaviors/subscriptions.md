@@ -244,6 +244,13 @@ refuse after payment for the customer it added.
 Team checkout, team fulfilment and every other caller keep `hasOverlappingBilling` strict: any
 egghead subscription but an expired attempt, ended or not, conflicts, and no invoice is read.
 
+A paid team order that fulfilment holds is marked `paid_pending`, in its own step after the hold's
+alert. The step reads the session from Stripe again, needs it complete and paid, and changes only an
+open order that names it. Its buyer is then told the payment arrived and gets no link, and a
+signed-in buyer's organization keeps its reservation. A later delivery finishes the order once, and
+a hold recorded after that changes nothing. If the step fails it logs `team-hold-unrecorded`; the
+hold and its alert stand.
+
 Deleted customers (ADR §14 L2). Deleting a Stripe customer cancels its subscriptions, so their
 `customer.subscription.deleted` events arrive for a customer Stripe reports as deleted. The
 deletion seam intercepts verified `customer.deleted` events and keeps the payload's marker keys

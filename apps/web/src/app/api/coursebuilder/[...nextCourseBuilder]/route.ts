@@ -3,7 +3,6 @@ import { isMembershipProduct } from "../../../../subscriptions/catalog";
 import { handleSubscriptionDeletion } from "../../../../subscriptions/webhook";
 import { handlers } from "../../../../coursebuilder/config";
 import { NextRequest } from "next/server";
-import { isWorkshopProduct } from "../../../../workshops/catalog";
 import { getWorkshopPayments } from "../../../../workshops/payments";
 import { getEnv } from "../../../../env";
 import { isReadOnlyBeta } from "../../../../runtime";
@@ -16,19 +15,30 @@ function courseBuilderPath(request: Request) {
   return new URL(request.url).pathname.replace(/\/+$/, "");
 }
 
-async function dedicatedCheckoutResponse(request: NextRequest) {
-  if (courseBuilderPath(request).split("/")[3] !== "checkout") return null;
+/**
+ * The site uses one route for each method, matched on the whole path. The
+ * package's other routes are closed, and so is any it adds later.
+ */
+const OPEN = {
+  GET: "/api/coursebuilder/session",
+  POST: "/api/coursebuilder/webhook/stripe",
+};
+const isOpen = (request: Request, method: keyof typeof OPEN) =>
+  new URL(request.url).pathname === OPEN[method];
+
+/** Old membership checkout links start again on /pricing. */
+async function closedResponse(request: NextRequest) {
   const url = new URL(request.url);
-  const productIds = url.searchParams.getAll("productId");
-  const productId = productIds[0];
-  if (productIds.length !== 1 || !productId)
-    return Response.json({ error: "Choose one product to purchase" }, { status: 403 });
-  if (await isWorkshopProduct(productId))
-    return Response.json({ error: "Use the Workshop landing page to purchase" }, { status: 403 });
-  // The SDK creates a session before redirecting to its login page. Start
-  // memberships on /pricing so ownership and the existing seat are checked first.
-  if (await isMembershipProduct(productId)) return Response.redirect(new URL("/pricing", url), 303);
-  return null;
+  const [productId, ...others] = url.searchParams.getAll("productId");
+  const membershipLink =
+    courseBuilderPath(request).split("/")[3] === "checkout" &&
+    productId &&
+    others.length === 0 &&
+    !isReadOnlyBeta() &&
+    (await isMembershipProduct(productId));
+  return membershipLink
+    ? Response.redirect(new URL("/pricing", url), 303)
+    : new Response(null, { status: 404 });
 }
 function freeModeCommerceResponse(request: Request): Response | null {
   const action = courseBuilderPath(request).split("/")[3];
@@ -40,27 +50,14 @@ function freeModeCommerceResponse(request: Request): Response | null {
 export async function GET(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
-  if (isReadOnlyBeta() && courseBuilderPath(request) !== "/api/coursebuilder/session") {
-    return new Response(null, { status: 404 });
-  }
-  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
-  if (dedicatedCheckout) return dedicatedCheckout;
-  return handlers.GET(request);
+  return isOpen(request, "GET") ? handlers.GET(request) : closedResponse(request);
 }
 export async function POST(request: NextRequest) {
   const freeModeResponse = freeModeCommerceResponse(request);
   if (freeModeResponse) return freeModeResponse;
-  if (isReadOnlyBeta()) {
-    return courseBuilderPath(request) === "/api/coursebuilder/webhook/stripe"
-      ? Response.json({ received: true, skipped: "writes-blocked" })
-      : new Response(null, { status: 404 });
-  }
-  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
-  if (dedicatedCheckout) return dedicatedCheckout;
-  if (
-    localWorkshopPurchasesEnabled() &&
-    new URL(request.url).pathname.endsWith("/webhook/stripe")
-  ) {
+  if (!isOpen(request, "POST")) return closedResponse(request);
+  if (isReadOnlyBeta()) return Response.json({ received: true, skipped: "writes-blocked" });
+  if (localWorkshopPurchasesEnabled()) {
     const services = getWorkshopPayments();
     const signature = request.headers.get("stripe-signature");
     const secret = getEnv("STRIPE_WEBHOOK_SECRET");

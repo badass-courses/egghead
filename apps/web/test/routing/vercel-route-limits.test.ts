@@ -77,7 +77,7 @@ void describe("Vercel route limits", () => {
     const { scripts } = z
       .object({ scripts: z.object({ build: z.string() }) })
       .parse(JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")));
-    assert.equal(scripts.build, "next build && tsx scripts/check-vercel-routes.ts");
+    assert.ok(scripts.build.endsWith("&& next build && tsx scripts/check-vercel-routes.ts"));
   });
 
   void test("a joined course pattern fails and is named with its length", () => {

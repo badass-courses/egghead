@@ -20,10 +20,6 @@ export async function lookupIndexes(db: Db, columns: Column[]) {
     db,
     "SELECT TABLE_NAME t,COLUMN_NAME c FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND SEQ_IN_INDEX=1",
   );
-  const sizes = await queryRows(
-    db,
-    "SELECT TABLE_NAME t,TABLE_ROWS n FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()",
-  );
   return columns
     .filter(
       (column) =>
@@ -31,12 +27,7 @@ export async function lookupIndexes(db: Db, columns: Column[]) {
         relationColumns.has(column.column) &&
         !indexes.some((row) => row["t"] === column.table && row["c"] === column.column),
     )
-    .map((column) => ({
-      table: column.table,
-      column: column.column,
-      estimatedRows: sizes.find((row) => row["t"] === column.table)?.["n"] ?? null,
-      estimate: "information_schema.TABLES.TABLE_ROWS (approximate)",
-    }));
+    .map((column) => ({ table: column.table, column: column.column }));
 }
 export async function foreignKeys(db: Db) {
   return (
