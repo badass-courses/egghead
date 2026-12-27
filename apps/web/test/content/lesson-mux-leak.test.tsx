@@ -136,6 +136,9 @@ const PLAYBACK_ID = "SyntheticPlaybackId00leak";
 const LESSON_SLUG = "synthetic-pro-lesson";
 const COURSE_SLUG = "synthetic-course";
 const MUX_MARKERS = ["image.mux.com", "stream.mux.com", "mux.com/", PLAYBACK_ID];
+// A lesson that still plays from the host before Mux. Its address isn't signed either.
+const OLD_STREAM = "https://old-host.example/synthetic-stream/hls/synthetic-stream.m3u8";
+const oldVideoFields: Fields = { hlsUrl: OLD_STREAM };
 
 type Fields = Record<string, unknown>;
 
@@ -154,13 +157,13 @@ function lessonFields(
   };
 }
 
-const videoFields: Fields = {
+const muxVideoFields: Fields = {
   muxPlaybackId: PLAYBACK_ID,
   hlsUrl: `https://stream.mux.com/${PLAYBACK_ID}.m3u8`,
 };
 
 /* Answers each lesson query by shape, so old and new readers both work. */
-function serveDatabase(fields: Fields, parentCourse: boolean) {
+function serveDatabase(fields: Fields, parentCourse: boolean, videoFields = muxVideoFields) {
   const lesson = {
     id: "synthetic-lesson-id",
     type: "lesson",
@@ -395,6 +398,43 @@ describe("a pro lesson refuses a denied viewer without naming its Mux stream", (
       expectNoMux(metadata);
     });
   }
+});
+
+describe("an old stream reaches the Mux player only for a viewer with access", () => {
+  const oldLesson = (access: Fields) => lessonFields(access, "https://old-host.example/poster.png");
+
+  for (const viewer of ["signed-out", "signed-in-without-access", "member"] as const) {
+    it(`standalone, course lesson and embed pages, ${viewer}`, async () => {
+      asViewer(viewer);
+      const outputs = [];
+      serveDatabase(oldLesson({ isProContent: true }), false, oldVideoFields);
+      outputs.push(await renderStandalone(), await renderEmbed());
+      h.course.value = syntheticCourse(false);
+      serveDatabase(oldLesson({ isProContent: true }), true, oldVideoFields);
+      outputs.push(await renderCourseLesson());
+
+      for (const { page, metadata } of outputs) {
+        expect(metadata).not.toContain("synthetic-stream");
+        if (viewer === "member") {
+          expect(page).toContain('data-name="LessonMuxPlayer"');
+          expect(page).toContain(OLD_STREAM);
+        } else {
+          expect(page).toContain('data-video-state="gated"');
+          expect(page).not.toContain("LessonMuxPlayer");
+          expect(page).not.toContain("synthetic-stream");
+        }
+        expect(page).not.toContain("LessonHtmlVideo");
+      }
+    });
+  }
+
+  it("the anonymous three-lesson wall refuses it too", async () => {
+    asViewer("signed-out");
+    serveDatabase(oldLesson({ isProContent: false }), false, oldVideoFields);
+    expect((await renderStandalone()).page).toContain(OLD_STREAM);
+    h.anonymousAccess.mockResolvedValue({ canWatch: false });
+    expect((await renderStandalone()).page).not.toContain("synthetic-stream");
+  });
 });
 
 describe("a stored Mux poster in any spelling stays out of a denied render", () => {
