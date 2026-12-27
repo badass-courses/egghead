@@ -182,7 +182,7 @@ void test("access preflight checks NBSP and BOM identities that Ruby strip prese
     }),
   );
 });
-void test("missing key refuses imports and sends with a counted address-free warning", async () => {
+void test("missing key refuses imports quietly, and sends and access with a counted address-free alert", async () => {
   const warnings: string[] = [];
   const input = {
     key: () => undefined,
@@ -197,6 +197,8 @@ void test("missing key refuses imports and sends with a counted address-free war
     ),
     [],
   );
+  assert.equal(warnings.length, 0, "imports stop by themselves, without an alert");
+  assert.equal(await createSuppressionCheck({ ...input, purpose: "access" })(address), true);
   const sendCheck = createSuppressionCheck({ ...input, purpose: "send" });
   assert.equal(await sendCheck(address), true);
   let sends = 0;
@@ -221,6 +223,7 @@ void test("missing key refuses imports and sends with a counted address-free war
   assert.equal(result.status, "erased");
   assert.equal(sends, 0);
   assert.deepEqual(warnings, [
+    "erasure_suppression_key_missing: access_refused count=1 alert=erasure-suppression-key-missing",
     "erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing",
   ]);
   assert.ok(warnings.every((message) => !message.includes(address) && !message.includes(key)));

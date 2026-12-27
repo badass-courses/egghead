@@ -52,8 +52,9 @@ export async function isSuppressedEmail(
   return input.hashes.has(await suppressionHmac(email, input.key));
 }
 
-/** Missing configuration never supplies permission. Generic sends refuse with
- * a counted, address-free warning; named account access has its own capability.
+/** Missing configuration never supplies permission. Sends and account access
+ * (sign-in, sign-up) refuse with a counted, address-free alert line; imports
+ * stop by themselves and stay quiet. Named account access has its own capability.
  * Lookup failures propagate rather than silently permitting a known erasure.
  */
 export function createSuppressionCheck(input: {
@@ -70,9 +71,9 @@ export function createSuppressionCheck(input: {
     if (!normalizeSuppressionEmail(email)) return true;
     const key = input.key();
     if (!key) {
-      if (input.purpose === "send") {
+      if (input.purpose !== "import") {
         (input.warn ?? console.warn)(
-          "erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing",
+          `erasure_suppression_key_missing: ${input.purpose}_refused count=1 alert=erasure-suppression-key-missing`,
         );
       }
       return true;
