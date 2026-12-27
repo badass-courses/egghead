@@ -236,7 +236,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkBilling = team
     ? query["error"] !== undefined &&
       !signupFormError &&
-      !["invalid-seats", "changed", "expired"].includes(String(query["error"]))
+      !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
     : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;

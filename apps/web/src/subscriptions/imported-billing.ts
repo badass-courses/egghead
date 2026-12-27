@@ -4,7 +4,12 @@ import { knownErrorCode } from "../db/known-error-code";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { stripeSubscriptionGrantsAccess } from "./access";
 import { builderPortal } from "./builder-payments";
-import { importedPortal, othersOnAccount, type StripePlan } from "./imported-portal";
+import {
+  importedPortal,
+  othersOnAccount,
+  paysForImportedPlan,
+  type StripePlan,
+} from "./imported-portal";
 import type { PortalFlow } from "./pilot";
 import { FixedMessageError } from "./alerts";
 import { productionWriterRequested } from "./production";
@@ -84,6 +89,16 @@ export async function getImportedMembership(
     customerId: portal.customerId,
     plans: portal.plans.map(({ plan }) => plan),
   };
+}
+
+/** For checkout: a second plan would bill them on both sites. A failed read throws. */
+export async function paysOnOldSite(userId: string): Promise<boolean> {
+  if (!productionWriterRequested()) return false;
+  return paysForImportedPlan(
+    getEggheadMysqlPool(),
+    (subscriptionId) => readRunningPlan(stripePayments(), subscriptionId),
+    userId,
+  );
 }
 
 /** Whether canceling would end other people's access too. Unread counts as yes, so

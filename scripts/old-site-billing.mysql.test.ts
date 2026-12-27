@@ -14,6 +14,7 @@ import {
   othersOnAccount,
   isGiftPlan,
   isStandInPlan,
+  paysForImportedPlan,
   type CustomerPlan,
   type StripePlan,
 } from "../apps/web/src/subscriptions/imported-portal";
@@ -1094,4 +1095,84 @@ void test("all three reads of the grants use an index, whatever the table's size
   );
   assert.equal(plans.length, 3);
   for (const row of plans.flat()) assert.ok(row.rows < 20, `read ${row.rows} grants`);
+});
+
+/** What checkout asks before it sells someone a plan. */
+function pays(userId: string, plans: RunningPlan[]) {
+  const running = new Map(plans.map((plan) => [plan.id, asStripe(plan)]));
+  const asked: string[] = [];
+  const answer = paysForImportedPlan(
+    db,
+    async (id) => {
+      asked.push(id);
+      return running.get(id) ?? null;
+    },
+    userId,
+  );
+  return answer.then((result) => ({ pays: result, asked: asked.toSorted() }));
+}
+
+void test("checkout finds a running old plan by its owner, not by the address in Stripe", async () => {
+  // No seat, so no library access, and Stripe has an address of the company's.
+  const boss = await person();
+  const { plan } = await account([boss], { seat: false });
+  await mapInOrder(["active", "past_due", "trialing"] as const, async (status) => {
+    assert.equal((await pays(boss.id, [stripePlan(plan, { status })])).pays, true);
+  });
+  // A failed payment has ended the grant already.
+  const lapsed = await person();
+  const expired = await account([lapsed], { expired: true });
+  const pastDue = stripePlan(expired.plan, { status: "past_due" });
+  assert.equal((await pays(lapsed.id, [pastDue])).pays, true);
+});
+
+void test("an ended old plan doesn't stop a purchase, and nobody else's does", async () => {
+  const [boss, teammate, stranger] = [await person(), await person(), await person()];
+  const made = await account([boss]);
+  const membershipId = await member(made.organizationId, teammate, false);
+  await grant({
+    sourceId: made.sourceId,
+    organizationId: made.organizationId,
+    userId: teammate.id,
+    membershipId,
+  });
+  assert.deepEqual(await pays(boss.id, []), { pays: false, asked: [made.plan] });
+  const running = [stripePlan(made.plan)];
+  // Neither has an old plan of their own, so Stripe isn't asked at all.
+  assert.deepEqual(await pays(teammate.id, running), { pays: false, asked: [] });
+  assert.deepEqual(await pays(stranger.id, running), { pays: false, asked: [] });
+});
+
+void test("someone with an old gift can buy, and Stripe isn't asked for its made-up id", async () => {
+  const buyer = await person();
+  await account([buyer], { named: "sub_gift_not_in_stripe_" });
+  await account([buyer], { named: "sub_gift_not_in_stripe_", closed: true });
+  const asked = async () => Promise.reject(new Error(`No such subscription for ${buyer.id}`));
+  assert.equal(await paysForImportedPlan(db, asked, buyer.id), false);
+});
+
+void test("a plan somebody else took over is theirs; one without a clear owner still counts", async () => {
+  const [old, now] = [await person(), await person()];
+  const made = await account([now]);
+  // The old owner's own grant, closed when the plan went to somebody else.
+  await grant({ sourceId: made.sourceId, userId: old.id, deleted: true });
+  const running = [stripePlan(made.plan)];
+  assert.deepEqual(await pays(old.id, running), { pays: false, asked: [made.plan] });
+  assert.equal((await pays(now.id, running)).pays, true);
+  const unclear = await person();
+  const closed = await account([unclear], { closed: true });
+  assert.equal((await pays(unclear.id, [stripePlan(closed.plan)])).pays, true);
+});
+
+void test("one running plan among ended ones is enough, and a failed read is no answer", async () => {
+  const owner = await person();
+  const [ended, live] = [await account([owner]), await account([owner])];
+  assert.deepEqual(await pays(owner.id, [stripePlan(live.plan)]), {
+    pays: true,
+    asked: [ended.plan, live.plan].toSorted(),
+  });
+  await assert.rejects(
+    paysForImportedPlan(db, async () => Promise.reject(new Error("stripe is down")), owner.id),
+    /stripe is down/,
+  );
 });

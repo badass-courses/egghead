@@ -361,3 +361,23 @@ export async function importedPortal<Plan>(
     return { state: "refused", reason: "new_site_plan", subscriptionId: null };
   return { state: "open", customerId: first.customerId, plans };
 }
+
+/** Whether the old site still bills this member, for checkout to ask before it sells
+ * them a second plan. The import knows, whatever address the plan's Stripe customer
+ * has. A running plan counts unless the import says somebody else pays for it. Most
+ * buyers have no old plan, and then Stripe isn't asked. A failed read throws.
+ */
+export async function paysForImportedPlan(
+  db: RenewalSql,
+  runningPlan: ReadStripe["runningPlan"],
+  userId: string,
+): Promise<boolean> {
+  const ids = await importedPlanIds(db, userId);
+  const running = (await Promise.all(ids.map((id) => runningPlan(id)))).filter(
+    (plan) => plan !== null,
+  );
+  const owners = await mapInOrder(running, (plan) =>
+    importedPlanOwner(db, plan.id, plan.customerId),
+  );
+  return owners.some((owner) => "refusal" in owner || owner.userId === userId);
+}

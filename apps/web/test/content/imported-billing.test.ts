@@ -2,6 +2,7 @@ import { inspect } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMemberBilling, getMembershipBillingPortalUrl } from "../../src/subscriptions/billing";
+import { paysOnOldSite } from "../../src/subscriptions/imported-billing";
 import type { ImportedPortal, ReadStripe } from "../../src/subscriptions/imported-portal";
 import { pastDueNotice } from "../../src/subscriptions/past-due-notice";
 
@@ -14,6 +15,7 @@ const api = vi.hoisted(() => ({
   native: vi.fn(),
   regular: vi.fn(),
   lookup: vi.fn(),
+  pays: vi.fn(),
   others: vi.fn(),
   pool: { execute: vi.fn() },
 }));
@@ -37,6 +39,7 @@ vi.mock("../../src/subscriptions/pilot", () => ({ membershipPortal: api.regular 
 vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: api.builder }));
 vi.mock("../../src/subscriptions/imported-portal", () => ({
   importedPortal: api.lookup,
+  paysForImportedPlan: api.pays,
   othersOnAccount: api.others,
 }));
 
@@ -516,5 +519,42 @@ describe("what the buttons ask for", () => {
     expect(await getMemberBilling("buyer")).toBeNull();
     expect(await getMembershipBillingPortalUrl("buyer")).toBeNull();
     expect(api.lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe("before checkout sells a plan", () => {
+  type Pays = (db: unknown, runningPlan: ReadStripe["runningPlan"], id: string) => Promise<boolean>;
+  it("asks the import, with the plans as Stripe has them now", async () => {
+    member({ old: { sub_old: { status: "past_due" }, sub_ended: { status: "canceled" } } });
+    api.pays.mockImplementation((async (db, runningPlan, id) => {
+      expect(db).toBe(api.pool);
+      expect(id).toBe("buyer");
+      expect(await runningPlan("sub_ended")).toBeNull();
+      return (await runningPlan("sub_old")) !== null;
+    }) satisfies Pays);
+    expect(await paysOnOldSite("buyer")).toBe(true);
+  });
+
+  it("sells nothing when Stripe doesn't know a plan the import names", async () => {
+    // With a key for another account, Stripe says this about every plan.
+    const unread = Object.assign(new Error("No such subscription"), {
+      code: "resource_missing",
+      statusCode: 404,
+    });
+    member({ old: { sub_old: { unread } } });
+    api.pays.mockImplementation(
+      (async (_db, runningPlan) => (await runningPlan("sub_old")) !== null) satisfies Pays,
+    );
+    await expect(paysOnOldSite("buyer")).rejects.toThrow("No such subscription");
+  });
+
+  it("passes a failed read on, and asks nothing where nothing can be sold", async () => {
+    member({});
+    api.pays.mockRejectedValue(new Error("gone"));
+    await expect(paysOnOldSite("buyer")).rejects.toThrow("gone");
+    api.pays.mockClear();
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "0");
+    expect(await paysOnOldSite("buyer")).toBe(false);
+    expect(api.pays).not.toHaveBeenCalled();
   });
 });
