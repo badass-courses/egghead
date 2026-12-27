@@ -43,6 +43,7 @@ import {
   type ApplyCursor,
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
@@ -4010,6 +4011,8 @@ void describe(
         coveredClosed: 0,
         coveredChecked: 0,
         coveredWithoutAccountGrant: [],
+        activeWithoutAccess: { count: 0, sha256: run.railsIdListSha256([]) },
+        carriedWithoutGrant: [],
       });
 
       // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
@@ -6021,13 +6024,18 @@ void describe(
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
       assert.ok(key);
       try {
-        // Two people on plans that ended long ago, which Rails still calls active.
+        // Two people on plans that ended long ago. Rails calls one active and one past due.
         const lines = ["151", "152"].flatMap((person) => [
           railsUser(person),
           { ...proHolder(person), lastSignInOn: "2026-11-18" },
-          subscription(`95${person}`, `75${person}`, "active", 1, "2024-02-01T00:00:00.000Z", [
-            member(`85${person}`, person, { member: true, owner: true }),
-          ]),
+          subscription(
+            `95${person}`,
+            `75${person}`,
+            person === "151" ? "active" : "past_due",
+            1,
+            "2024-02-01T00:00:00.000Z",
+            [member(`85${person}`, person, { member: true, owner: true })],
+          ),
         ]);
         const clock = Date.now();
         const file = await writeExportIn(
@@ -6057,20 +6065,26 @@ void describe(
           await writeFile(at, text, { mode: 0o600 });
           return at;
         };
-        const both = await list("both.txt", "151\n152\n");
-        const one = await list("one.txt", "152\n");
+        const both = await list("both.txt", "151\n152 95152\n");
+        const one = await list("one.txt", "152 95152\n");
+        const bare = await list("bare.txt", "151\n152\n");
         const dry = (out: string, extra: readonly string[], env = {}) =>
           cliRaw(
             ["--export", file, "--out", path.join(dir, out), ...FIXTURE_ACCEPT_ARGS, ...extra],
             env,
           );
+        const failuresIn = async (out: string) => {
+          const text = await readFile(path.join(dir, out, "receipt.json"), "utf8");
+          const written: { gate: { failures: string[] } } = JSON.parse(text);
+          return written.gate.failures.join("\n");
+        };
         const first = ["--accept-first-backing", "rails_bare_pro_active=2"];
 
         const unseen = await dry("unseen", []);
         assert.match(unseen.stderr, /gate FAIL/);
         assert.match(
           unseen.stderr,
-          /carry_bare_pro 0 on the list, 0 problems, 0 with a plan .*; active_without_access 2/,
+          /carry_bare_pro 0 on the list, 0 problems, 0 given, .*; active_without_access 2/,
         );
         const left = ["--accept-active-without-access", run.railsIdListSha256(["151"])];
         const partly = [
@@ -6082,11 +6096,17 @@ void describe(
         assert.match((await dry("half", partly)).stderr, /active_without_access 1/);
         assert.match((await dry("half", [...partly, ...left])).stderr, /gate pass/);
 
+        // Nobody said what became of the past due plan.
+        const unnamed = await dry("unnamed", [...first, "--carry-bare-pro", bare]);
+        assert.match(unnamed.stderr, /gate FAIL/);
+        assert.match(await failuresIn("unnamed"), /plan_not_over 1/);
+
         const blind = await dry("blind", [...first, "--carry-bare-pro", both], {
           EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "",
         });
         assert.match(blind.stderr, /gate FAIL/);
         assert.match(blind.stderr, /2 on the list \(sha256 [0-9a-f]{64}\), 2 problems/);
+        assert.match(await failuresIn("blind"), /was checked against erased addresses/);
         const pass = await dry("pass", ["--identity-pass", "--carry-bare-pro", both]);
         assert.equal(pass.code, 64);
         const broken = await list("broken.txt", "151, 152\n");
@@ -6120,13 +6140,28 @@ void describe(
             ]),
           );
         // The same people in another order is another file.
-        const swapped = await list("swapped.txt", "152\n151\n");
+        const swapped = await list("swapped.txt", "152 95152\n151\n");
         const refused = await write([...first, "--carry-bare-pro", swapped]);
         assert.equal(refused.code, 1);
         assert.match(refused.stderr, /gate inputs differ .*carryBareProSha256/);
         const without = await write(first);
         assert.equal(without.code, 1);
         assert.match(without.stderr, /carryBareProSha256, carryBareProCount/);
+        const granted = () =>
+          query(
+            "SELECT id FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL",
+          ).then((rows) => rows.length);
+        // Erased after the dry run: the apply looks again, and stops before it writes.
+        const block = () =>
+          query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+            hmac,
+          ]);
+        await block();
+        const late = await write(carry);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /erased_or_suppressed 1/);
+        assert.equal(await granted(), 0);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
 
         // Stop between the new grant and the end of the old one: both are there.
         const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
@@ -6143,6 +6178,13 @@ void describe(
         const stopped = await write([...carry, "--max-batches", String(close)]);
         assert.equal(stopped.code, 3, stopped.stderr);
         assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        // A resume looks again too.
+        await block();
+        const blocked = await write(carry, "--resume");
+        assert.equal(blocked.code, 1);
+        assert.match(blocked.stderr, /erased_or_suppressed 1/);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
         const resumed = await write(carry, "--resume");
         assert.equal(resumed.code, 0, resumed.stderr);
         assert.deepEqual(await open(), ["rails_bare_pro_active"]);
@@ -6150,6 +6192,32 @@ void describe(
         // Once more with the list, and as the next import does it, without.
         assert.match((await dry("again", carry)).stderr, /: 0 changes;.*gate pass/);
         assert.match((await dry("next", first)).stderr, /: 0 changes;.*gate pass/);
+
+        // Somebody closes a grant behind the import's back. The check after an apply
+        // reads the rows, and not what a new plan would make of them.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(out, "cursor.json"), "utf8"));
+        const verified = async (extra: Partial<Parameters<typeof run.applyAndVerify>[4]> = {}) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: { carryBarePro: parseCarryBarePro("151\n152 95152") },
+            ...extra,
+          });
+          return [verify.carriedWithoutGrant, verify.activeWithoutAccess.count];
+        };
+        assert.deepEqual(await verified(), [[], 0]);
+        await query(
+          "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_bare_pro_active' AND userId = ?",
+          [ids.user("151")],
+        );
+        assert.deepEqual(await verified(), [["151"], 0]);
+        assert.deepEqual(await verified({ onlyUsers: ["152"] }), [[], 0]);
+        assert.deepEqual(await verified({ analyzeOptions: {} }), [[], 1]);
+        assert.deepEqual(await verified({ analyzeOptions: { pass: "identity" } }), [[], 0]);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

@@ -226,7 +226,7 @@ async function readExhausted(file: string) {
 async function readCarryBarePro(file: string) {
   const text = await readFile(file, "utf8");
   return {
-    railsUserIds: parseCarryBarePro(text),
+    list: parseCarryBarePro(text),
     sha256: createHash("sha256").update(text).digest("hex"),
   };
 }
@@ -430,7 +430,7 @@ async function main() {
     exhaustedSha256: exhausted?.sha256 ?? null,
     mappedPlanRulings: Object.fromEntries(planRulings),
     carryBareProSha256: carry?.sha256 ?? null,
-    carryBareProCount: carry?.railsUserIds.length ?? 0,
+    carryBareProCount: carry?.list.size ?? 0,
     acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
@@ -529,7 +529,7 @@ async function main() {
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
     writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
-    ...(carry === null ? {} : { carryBarePro: new Set(carry.railsUserIds) }),
+    ...(carry === null ? {} : { carryBarePro: carry.list }),
     maxExportAgeMs,
   };
   const db = getEggheadDatabase();
@@ -719,6 +719,14 @@ async function main() {
         );
         exitCode = 2;
       }
+      const missing = result.verify.carriedWithoutGrant.length;
+      if (result.cursor.complete && missing > 0) {
+        console.error(
+          `access-delta: ${missing} people on --carry-bare-pro don't have their grant ` +
+            "(apply.verify.carriedWithoutGrant); dry-run into a NEW --out folder and fix those people now",
+        );
+        exitCode = 2;
+      }
       const lockedOut = result.verify.activeWithoutAccess;
       if (
         pass === "full" &&
@@ -773,7 +781,7 @@ async function main() {
     if (pass === "full") {
       const { carried, activeWithoutAccess: withoutAccess } = built.proCrossCheck;
       console.error(
-        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.unpaidPlans.count} with a plan Rails calls past due or unpaid; ` +
+        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.given} given, ${carried.unknownPlans.count} named plans the import doesn't know; ` +
           `active_without_access ${withoutAccess.count} (sha256 ${withoutAccess.sha256})`,
       );
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;

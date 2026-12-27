@@ -1,11 +1,21 @@
 // The list for `--carry-bare-pro`: people Rails still gives Pro although nothing
 // in the export grants them, checked one by one by a person. Each gets the same
 // `rails_bare_pro_active` grant as a recently active bare `pro` holder. The
-// import trusts nothing on the list: it checks each name itself.
+// import trusts nothing on the list: it checks each name itself. What it can't
+// see is how a plan ended at Stripe, so the list names the plans that person saw
+// as `canceled` there.
 //
 // Pure: no database and no clock of its own.
 
-import type { RailsSubscription } from "./rails-access-delta";
+/**
+ * How long ago the period of a plan nobody looked up must have ended. Rails can
+ * still call a plan `active` while Stripe tries a failed renewal again, which
+ * takes a few weeks, so this leaves room to spare.
+ */
+export const PLAN_OVER_DAYS = 60;
+
+/** Rails user id to the plans of theirs a person saw as `canceled` at Stripe. */
+export type CarryList = ReadonlyMap<string, readonly string[]>;
 
 export type CarryRefusal =
   /** The export has no such user. */
@@ -16,13 +26,15 @@ export type CarryRefusal =
   | "not_pro_in_rails"
   /** Never signed in, or longer ago than `--bare-pro-active-days`. */
   | "not_signed_in_lately"
-  /** A plan of theirs is mapped or on the exhausted list, and Rails doesn't show it as over and settled. */
+  /** A plan of theirs isn't over, or nobody looked it up and that isn't plain. */
   | "plan_not_over"
+  /** The list names a plan that is somebody else's. */
+  | "plan_not_theirs"
   /** The import can't match or make their CourseBuilder user. */
   | "identity_unresolved"
   /** Their address was erased, or is suppressed. */
   | "erased_or_suppressed"
-  /** The suppression key isn't set, so nobody's address can be checked. */
+  /** No address to check, or the suppression key isn't set. */
   | "suppression_not_checked"
   /** Something else gives them access after this plan. */
   | "has_other_access"
@@ -33,16 +45,28 @@ export type CarryRefusal =
 export interface CarryProblem {
   readonly railsUserId: string;
   readonly reason: CarryRefusal;
-  /** The plans behind `plan_not_over`. */
+  /** The plans behind `plan_not_over` and `plan_not_theirs`. */
   readonly railsAccountSubscriptionIds: readonly string[];
 }
 
 export interface CarryCheck {
   /** Everybody on the list, sorted. */
   readonly listed: readonly string[];
-  /** The ones this import gives the grant. */
+  /** The ones who pass here, so this import gives them the grant. */
   readonly given: ReadonlySet<string>;
   readonly problems: readonly CarryProblem[];
+  /** Named plans that neither the export nor any grant knows. They open nothing. */
+  readonly unknownPlans: readonly string[];
+}
+
+/** What the export and CourseBuilder's grants know about one person's plans. */
+export interface CarryPlans {
+  /** Theirs, and not over. */
+  readonly running: readonly string[];
+  /** Named for them, but somebody else's. */
+  readonly notTheirs: readonly string[];
+  /** Named for them, and known nowhere. */
+  readonly unknown: readonly string[];
 }
 
 export function carryProblem(
@@ -53,54 +77,84 @@ export function carryProblem(
   return { railsUserId, reason, railsAccountSubscriptionIds };
 }
 
-/** One Rails user id per line. Anything else is refused, so a list can't be read half. */
-export function parseCarryBarePro(text: string): string[] {
+/**
+ * One person per line: `<rails user id>[ <rails plan id>...]`. Anything else is
+ * refused, so a list can't be read half.
+ */
+export function parseCarryBarePro(text: string): CarryList {
   const lines = text.replace(/\n$/, "").split("\n");
-  const wrong = lines.findIndex((line) => !/^[1-9]\d*$/.test(line));
+  const wrong = lines.findIndex((line) => !/^[1-9]\d*(?: [1-9]\d*)*$/.test(line));
   if (wrong !== -1) {
-    throw new Error(`--carry-bare-pro line ${wrong + 1}: expected one Rails user id and no more`);
+    throw new Error(
+      `--carry-bare-pro line ${wrong + 1}: expected a Rails user id, then the ids of their canceled plans, with single spaces`,
+    );
   }
-  if (new Set(lines).size !== lines.length) {
-    throw new Error("--carry-bare-pro names somebody twice");
-  }
-  return lines;
+  const people = lines.map((line) => {
+    const [railsUserId = "", ...planIds] = line.split(" ");
+    return [railsUserId, planIds] as const;
+  });
+  const twice = people.findIndex(([, planIds]) => new Set(planIds).size !== planIds.length);
+  if (twice !== -1) throw new Error(`--carry-bare-pro line ${twice + 1} names a plan twice`);
+  const list = new Map(people);
+  if (list.size !== lines.length) throw new Error("--carry-bare-pro names somebody twice");
+  return list;
 }
 
 /**
- * Rails shows this plan as over and settled: active, with its period behind it,
- * and no grant of the plan is open. A missing date or an open retry says nothing
- * of the kind, and neither does a plan the export doesn't have.
+ * Whether a plan is behind them for good. An open grant of it, or a renewal
+ * Stripe gave up on, says no whatever the list says. Otherwise a person saw it
+ * canceled at Stripe, or it is Rails' own to date and its period ended long ago.
  */
 export function planIsOver(
-  sub: Pick<RailsSubscription, "status"> | undefined,
-  endMs: number,
-  hasOpenGrant: boolean,
+  plan: {
+    readonly seenCanceled: boolean;
+    /** Null: the export doesn't have the plan. */
+    readonly railsStatus: string | null;
+    readonly endMs: number;
+    readonly hasOpenGrant: boolean;
+    /** The grant writer has this plan, so Rails' date doesn't decide. */
+    readonly mapped: boolean;
+    readonly exhausted: boolean;
+  },
   nowMs: number,
 ): boolean {
-  return sub?.status === "active" && endMs <= nowMs && !hasOpenGrant;
+  if (plan.hasOpenGrant || plan.exhausted) return false;
+  if (plan.seenCanceled) return true;
+  return (
+    plan.railsStatus === "active" &&
+    !plan.mapped &&
+    plan.endMs < nowMs - PLAN_OVER_DAYS * 86_400_000
+  );
 }
 
 /** What the export and CourseBuilder's plans say about each name, before anything is planned. */
 export function checkCarried(input: {
-  readonly listed: ReadonlySet<string>;
+  readonly listed: Iterable<string>;
   readonly userIds: ReadonlySet<string>;
   readonly orphanIds: ReadonlySet<string>;
   /** Every `pro` holder, and whether they signed in within the window. */
   readonly signedInLately: ReadonlyMap<string, boolean>;
-  /** The plans of this person that aren't over, among those Rails doesn't decide alone. */
-  readonly runningPlans: (railsUserId: string) => readonly string[];
+  readonly plansOf: (railsUserId: string) => CarryPlans;
 }): CarryCheck {
-  const problemOf = (id: string): CarryProblem | null => {
-    if (input.orphanIds.has(id)) return carryProblem(id, "deleted_in_rails");
-    if (!input.userIds.has(id)) return carryProblem(id, "not_in_export");
+  const problemsOf = (id: string): readonly CarryProblem[] => {
+    if (input.orphanIds.has(id)) return [carryProblem(id, "deleted_in_rails")];
+    if (!input.userIds.has(id)) return [carryProblem(id, "not_in_export")];
     const lately = input.signedInLately.get(id);
-    if (lately === undefined) return carryProblem(id, "not_pro_in_rails");
-    if (!lately) return carryProblem(id, "not_signed_in_lately");
-    const plans = input.runningPlans(id);
-    return plans.length > 0 ? carryProblem(id, "plan_not_over", plans) : null;
+    if (lately === undefined) return [carryProblem(id, "not_pro_in_rails")];
+    if (!lately) return [carryProblem(id, "not_signed_in_lately")];
+    const { running, notTheirs } = input.plansOf(id);
+    return [
+      ...(running.length > 0 ? [carryProblem(id, "plan_not_over", running)] : []),
+      ...(notTheirs.length > 0 ? [carryProblem(id, "plan_not_theirs", notTheirs)] : []),
+    ];
   };
   const listed = [...input.listed].toSorted((a, b) => Number(a) - Number(b));
-  const problems = listed.flatMap((id) => problemOf(id) ?? []);
+  const problems = listed.flatMap(problemsOf);
   const refused = new Set(problems.map((problem) => problem.railsUserId));
-  return { listed, given: new Set(listed.filter((id) => !refused.has(id))), problems };
+  return {
+    listed,
+    given: new Set(listed.filter((id) => !refused.has(id))),
+    problems,
+    unknownPlans: [...new Set(listed.flatMap((id) => input.plansOf(id).unknown))].toSorted(),
+  };
 }

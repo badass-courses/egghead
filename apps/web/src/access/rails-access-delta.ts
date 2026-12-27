@@ -14,7 +14,13 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { accessGranted, strictPaidThroughRule } from "../subscriptions/ownership/access-rule";
-import { checkCarried, planIsOver, type CarryCheck } from "./bare-pro-carry";
+import {
+  checkCarried,
+  planIsOver,
+  type CarryCheck,
+  type CarryList,
+  type CarryPlans,
+} from "./bare-pro-carry";
 import type { HandedOverTeam } from "./handed-over";
 import {
   NO_WRITER_PLAN_OPTIONS,
@@ -1409,20 +1415,36 @@ export function exportProEquivalent(
 const byRailsUserId = (a: { railsUserId: string }, b: { railsUserId: string }) =>
   Number(a.railsUserId) - Number(b.railsUserId) || a.railsUserId.localeCompare(b.railsUserId);
 
-/** Which `pro` holders signed in within `activeDays` of `nowMs`. The first line of a person counts. */
+function lastSignInMs(holder: RailsProHolder) {
+  const iso = railsTimestampToIso(holder.lastSignInOn);
+  return iso === null ? Number.NEGATIVE_INFINITY : Date.parse(iso);
+}
+
+/** One line per `pro` holder: the one with the latest sign-in, should Rails send two. */
+export function latestProHolders(proHolders: readonly RailsProHolder[]): RailsProHolder[] {
+  const latest = new Map<string, RailsProHolder>();
+  for (const holder of proHolders) {
+    const before = latest.get(holder.railsUserId);
+    if (before === undefined || lastSignInMs(holder) > lastSignInMs(before)) {
+      latest.set(holder.railsUserId, holder);
+    }
+  }
+  return [...latest.values()];
+}
+
+/** Which `pro` holders signed in within `activeDays` of `nowMs`. */
 export function proHoldersSignedIn(
   proHolders: readonly RailsProHolder[],
   nowMs: number,
   activeDays: number = DEFAULT_BARE_PRO_ACTIVE_DAYS,
 ): ReadonlyMap<string, boolean> {
   const cutoffMs = nowMs - activeDays * 86_400_000;
-  const lately = new Map<string, boolean>();
-  for (const holder of proHolders) {
-    if (lately.has(holder.railsUserId)) continue;
-    const iso = railsTimestampToIso(holder.lastSignInOn);
-    lately.set(holder.railsUserId, iso !== null && Date.parse(iso) >= cutoffMs);
-  }
-  return lately;
+  return new Map(
+    latestProHolders(proHolders).map((holder) => [
+      holder.railsUserId,
+      lastSignInMs(holder) >= cutoffMs,
+    ]),
+  );
 }
 
 /**
@@ -1443,7 +1465,7 @@ export function splitBarePro(
 ) {
   const granted = exportProEquivalent(railsExport, liveBacking);
   const seen = new Set<string>();
-  const bare = railsExport.proHolders
+  const bare = latestProHolders(railsExport.proHolders)
     .filter((holder) => {
       if (seen.has(holder.railsUserId)) return false;
       seen.add(holder.railsUserId);
@@ -2339,8 +2361,8 @@ export interface DeltaPlanOptions {
   readonly giveLegacyGrants?: ReadonlySet<string>;
   /** Plans Stripe gave up on, and a person's rulings on single plans. */
   readonly writerPlans?: WriterPlanOptions;
-  /** Rails ids from `--carry-bare-pro`: a person checked that each should keep Pro. */
-  readonly carryBarePro?: ReadonlySet<string>;
+  /** `--carry-bare-pro`: a person checked that each should keep Pro. */
+  readonly carryBarePro?: CarryList;
 }
 
 /**
@@ -2435,13 +2457,13 @@ function peopleOnWriterPlans(
 }
 
 /**
- * For people on `--carry-bare-pro`: their plans that are mapped or on the
- * exhausted list and not plainly over. Every line in the export counts, with or
- * without a seat. So does a grant, open or closed, on a plan the export lacks:
- * there Rails says nothing about how it ended.
+ * For people on `--carry-bare-pro`: which of their plans aren't over, and which
+ * named plans aren't theirs. Every plan counts: each line in the export, with or
+ * without a seat, and each plan only a grant knows, open or closed. Rails says
+ * nothing about how one of those ended.
  */
-function runningPlansOf(
-  carried: ReadonlySet<string> | undefined,
+function carryPlansOf(
+  list: CarryList,
   input: {
     readonly snapshot: CbSnapshot;
     readonly plans: WriterPlans;
@@ -2449,38 +2471,55 @@ function runningPlansOf(
     readonly planPeople: ReadonlyMap<string, readonly string[]>;
     readonly nowMs: number;
   },
-): (railsUserId: string) => readonly string[] {
-  if (carried === undefined || carried.size === 0) return () => [];
+): (railsUserId: string) => CarryPlans {
   const { snapshot, plans, subscriptions } = input;
   const theirs = new Map<string, Set<string>>();
   const add = (railsUserId: unknown, planId: string) => {
-    if (typeof railsUserId !== "string" || !carried.has(railsUserId)) return;
+    if (typeof railsUserId !== "string" || !list.has(railsUserId)) return;
     theirs.set(railsUserId, (theirs.get(railsUserId) ?? new Set<string>()).add(planId));
   };
-  const railsIdByUser = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
-  const withOpenGrant = new Set<string>();
   for (const [planId, sub] of subscriptions) {
-    if (!plans.special(planId)) continue;
     for (const member of sub.members) add(member.railsUserId, planId);
   }
+  const railsIdByUser = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
+  const withGrant = new Set<string>();
+  const withOpenGrant = new Set<string>();
   for (const row of snapshot.entitlements) {
-    if (row.sourceType !== SUBSCRIPTION_SOURCE_TYPE || !plans.special(row.sourceId)) continue;
+    if (row.sourceType !== SUBSCRIPTION_SOURCE_TYPE) continue;
+    withGrant.add(row.sourceId);
     if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
-    if (subscriptions.has(row.sourceId)) continue;
     add(row.metadata["railsUserId"], row.sourceId);
     if (row.userId !== null) add(railsIdByUser.get(row.userId), row.sourceId);
   }
   for (const [railsUserId, planIds] of input.planPeople) {
     for (const planId of planIds) add(railsUserId, planId);
   }
-  const over = (planId: string) => {
-    const sub = subscriptions.get(planId);
-    const end = railsTimestampToIso(sub?.currentPeriodEnd);
-    const endMs = end === null ? Number.NaN : Date.parse(end);
-    return planIsOver(sub, endMs, withOpenGrant.has(planId), input.nowMs);
+  return (railsUserId) => {
+    const own = theirs.get(railsUserId) ?? new Set<string>();
+    const named = list.get(railsUserId) ?? [];
+    const isOver = (planId: string) => {
+      const sub = subscriptions.get(planId);
+      const end = railsTimestampToIso(sub?.currentPeriodEnd);
+      return planIsOver(
+        {
+          seenCanceled: named.includes(planId),
+          railsStatus: sub?.status ?? null,
+          endMs: end === null ? Number.NaN : Date.parse(end),
+          hasOpenGrant: withOpenGrant.has(planId),
+          mapped: plans.mapped.has(planId),
+          exhausted: plans.exhausted.has(planId),
+        },
+        input.nowMs,
+      );
+    };
+    const known = (planId: string) => subscriptions.has(planId) || withGrant.has(planId);
+    const others = named.filter((planId) => !own.has(planId));
+    return {
+      running: [...own].filter((planId) => !isOver(planId)).toSorted(),
+      notTheirs: others.filter(known).toSorted(),
+      unknown: others.filter((planId) => !known(planId)),
+    };
   };
-  return (railsUserId) =>
-    [...(theirs.get(railsUserId) ?? [])].filter((planId) => !over(planId)).toSorted();
 }
 
 export function computeDeltaPlan(
@@ -2578,12 +2617,13 @@ export function computeDeltaPlan(
     exportedPlans,
     decidedElsewhere,
   );
+  const carryList: CarryList = options.carryBarePro ?? new Map();
   const carry = checkCarried({
-    listed: options.carryBarePro ?? new Set(),
+    listed: carryList.keys(),
     userIds: new Set(railsExport.users.map((user) => user.railsUserId)),
     orphanIds: orphanRailsUserIds,
     signedInLately: proHoldersSignedIn(railsExport.proHolders, nowMs, options.bareProActiveDays),
-    runningPlans: runningPlansOf(options.carryBarePro, {
+    plansOf: carryPlansOf(carryList, {
       snapshot,
       plans,
       subscriptions: subscriptionsById,

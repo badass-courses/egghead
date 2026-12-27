@@ -80,12 +80,12 @@ import {
 } from "./access-delta-managed-rows";
 import {
   activeWithoutAccess,
-  carriedUnpaid,
+  carriedWithGrant,
   carryProblems,
   carrySuppressed,
   type ActiveWithoutAccess,
 } from "./access-delta-active-access";
-import type { CarryProblem } from "../apps/web/src/access/bare-pro-carry";
+import type { CarryList, CarryProblem } from "../apps/web/src/access/bare-pro-carry";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 
 export const RECEIPT_FORMAT = "egghead-access-delta-receipt/v1";
@@ -107,8 +107,8 @@ export interface AnalyzeOptions {
   readonly giveLegacyGrants?: ReadonlySet<string>;
   /** Plans Stripe gave up on, and a person's rulings on single plans. */
   readonly writerPlans?: WriterPlanOptions;
-  /** Rails ids from `--carry-bare-pro`. */
-  readonly carryBarePro?: ReadonlySet<string>;
+  /** `--carry-bare-pro`: people, and their plans somebody saw canceled at Stripe. */
+  readonly carryBarePro?: CarryList;
   /** How long after the export an apply may still run. Default `DEFAULT_MAX_EXPORT_AGE_MS`. */
   readonly maxExportAgeMs?: number;
 }
@@ -207,6 +207,10 @@ export interface DeltaAnalysis {
   readonly paidWithoutAccess: readonly PaidWithoutAccess[];
   /** Why somebody on `--carry-bare-pro` can't be carried. The gate fails on any. */
   readonly carryProblems: readonly CarryProblem[];
+  /** Who on the list has their grant after this plan. */
+  readonly carriedWithGrant: readonly string[];
+  /** Whether the people on the list were checked against erased addresses. Only a read of the database does. */
+  readonly carrySuppressionChecked: boolean;
   /** Active Pro holders without any live grant after this plan, and not on that list. None in an identity pass. */
   readonly activeWithoutAccess: readonly ActiveWithoutAccess[];
   /** Every managed row without an end, and what this plan does with it. None in an identity pass. */
@@ -1101,7 +1105,9 @@ export function analyze(
         ? []
         : coveredWithoutAccountGrant(plan.coveredLegacy, simulated, nowMs, removals),
     openManagedRows: pass === "identity" ? [] : openManagedRows(railsExport, plan, snapshot),
-    carryProblems: pass === "identity" ? [] : carryProblems(plan, simulated, nowMs),
+    carryProblems: pass === "identity" ? [] : carryProblems(railsExport, plan, simulated, nowMs),
+    carriedWithGrant: carriedWithGrant(railsExport, plan, simulated, nowMs),
+    carrySuppressionChecked: false,
     activeWithoutAccess:
       pass === "identity"
         ? []
@@ -1159,15 +1165,15 @@ export async function analyzeDatabase(
   const snapshot = await readCbSnapshot(db, railsExport, readOptions);
   const analysis = analyze(railsExport, snapshot, nowMs, options);
   if (analysis.plan.carry.listed.length === 0) return analysis;
-  const suppressed = await carrySuppressed(
-    railsExport,
-    analysis.plan,
-    snapshot,
-    process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
-      ? runtimeSuppressionCheck("import", db)
-      : null,
-  );
-  return { ...analysis, carryProblems: [...analysis.carryProblems, ...suppressed] };
+  const check = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
+    ? runtimeSuppressionCheck("import", db)
+    : null;
+  const suppressed = await carrySuppressed(railsExport, analysis.plan, snapshot, check);
+  return {
+    ...analysis,
+    carryProblems: [...analysis.carryProblems, ...suppressed],
+    carrySuppressionChecked: check !== null,
+  };
 }
 
 /**
@@ -1831,20 +1837,24 @@ export function buildReceipt(
     },
     rulings: gate.mappedPlanRulings,
   };
-  const unpaid = carriedUnpaid(railsExport, plan.carry.listed);
   const carried = {
     /** The file's bytes, and how many people it names. */
     sha256: gate.carryBareProSha256,
     count: gate.carryBareProCount,
-    given: plan.carry.given.size,
+    /** Counted from the grants as they are after this plan. */
+    given: analysis.carriedWithGrant.length,
     railsUserIds: plan.carry.listed,
     problems: {
       count: analysis.carryProblems.length,
       byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
       people: analysis.carryProblems,
     },
-    /** For whoever approves the list: Rails still calls a plan of theirs unpaid. No refusal. */
-    unpaidPlans: { count: unpaid.length, people: unpaid },
+    suppressionChecked: analysis.carrySuppressionChecked,
+    /** Named as canceled, but neither the export nor any grant knows them. They open nothing. */
+    unknownPlans: {
+      count: plan.carry.unknownPlans.length,
+      railsAccountSubscriptionIds: plan.carry.unknownPlans,
+    },
   };
   const withoutAccess = {
     ...activeWithoutAccessList(analysis.activeWithoutAccess),
@@ -1925,6 +1935,11 @@ export function buildReceipt(
         `--carry-bare-pro names ${carried.count} people, but the plan read ${carried.railsUserIds.length}. This is a bug: do not apply`,
       );
     }
+    if (carried.railsUserIds.length > 0 && !carried.suppressionChecked) {
+      failures.push(
+        "nobody on --carry-bare-pro was checked against erased addresses; set EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY and dry-run again",
+      );
+    }
     if (carried.problems.count > 0) {
       failures.push(
         `${carried.problems.count} problems with people on --carry-bare-pro: ${Object.entries(
@@ -1932,15 +1947,12 @@ export function buildReceipt(
         )
           .map(([reason, count]) => `${reason} ${count}`)
           .join(", ")} (proCrossCheck.carried.problems); ` +
-          "take them off the list or settle each one, then dry-run again" +
-          (carried.problems.byReason.suppression_not_checked === undefined
-            ? ""
-            : ". Without EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY nobody on the list can be checked for an erased address"),
+          "take them off the list or settle each one, then dry-run again",
       );
     }
     if (withoutAccess.count > 0 && withoutAccess.sha256 !== withoutAccess.acceptedSha256) {
       failures.push(
-        `${withoutAccess.count} people Rails calls pro signed in within ${gate.bareProActiveDays} days and would have no access ` +
+        `${withoutAccess.count} people Rails calls pro signed in within ${gate.bareProActiveDays} days and would have no access, or not on every account of theirs ` +
           "(proCrossCheck.activeWithoutAccess); check each one, put those who keep Pro on --carry-bare-pro, " +
           "then pass --accept-active-without-access with its sha256 for the rest",
       );
@@ -2370,7 +2382,27 @@ export async function applyAndVerify(
       new Set(closedAsCovered),
     ),
   );
-  const withoutAccess = activeForUsers(verify.activeWithoutAccess, options.onlyUsers);
+  // What the database holds now, not what a new plan would still make of it.
+  const full = verify.pass === "full";
+  const { carry } = verify.plan;
+  const withoutAccess = activeForUsers(
+    full
+      ? activeWithoutAccess(
+          railsExport,
+          carry.listed,
+          verify.snapshot,
+          options.analysisNowMs,
+          options.analyzeOptions?.bareProActiveDays,
+        )
+      : [],
+    options.onlyUsers,
+  );
+  const withCarried = new Set(
+    carriedWithGrant(railsExport, verify.plan, verify.snapshot, options.analysisNowMs),
+  );
+  const carriedWithout = [...(full ? carry.listed : [])].filter(
+    (id) => !withCarried.has(id) && (options.onlyUsers?.includes(id) ?? true),
+  );
   const totalMs = batchTimings.reduce((sum, timing) => sum + timing.ms, 0);
   return {
     cursor: finalCursor,
@@ -2393,8 +2425,10 @@ export async function applyAndVerify(
       coveredWithoutAccountGrant: [...checked].filter(
         (id) => !coveredNow.has(id) || withoutGrant.has(id),
       ),
-      /** Active Pro holders without a live grant, read again from the database. */
+      /** Active Pro holders without a live grant in the database. Whole only once every batch is in. */
       activeWithoutAccess: activeWithoutAccessList(withoutAccess),
+      /** People on `--carry-bare-pro` whose grant isn't in the database. */
+      carriedWithoutGrant: carriedWithout,
     },
     verifyAnalysis: verify,
   };

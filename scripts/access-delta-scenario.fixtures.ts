@@ -6,6 +6,7 @@ import {
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import type { ManagedOtherRemoval } from "../apps/web/src/access/rails-access-delta-plan";
 import { proHolder, railsUser } from "./access-delta.fixtures";
@@ -76,7 +77,7 @@ export function run(
     /** Plans Stripe gave up on. */
     exhausted?: readonly string[];
     rulings?: Readonly<Record<string, PlanRuling>>;
-    /** People on `--carry-bare-pro`. */
+    /** Lines of `--carry-bare-pro`: a person, then their plans seen canceled at Stripe. */
     carry?: readonly string[];
   } = {},
 ) {
@@ -88,7 +89,7 @@ export function run(
       exhausted: new Set(options.exhausted),
       rulings: new Map(Object.entries(options.rulings ?? {})),
     },
-    ...(options.carry ? { carryBarePro: new Set(options.carry) } : {}),
+    ...(options.carry ? { carryBarePro: parseCarryBarePro(options.carry.join("\n")) } : {}),
   });
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
