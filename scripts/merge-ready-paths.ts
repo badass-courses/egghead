@@ -158,7 +158,8 @@ export function simpleCommands(command: string): SimpleCommand[] {
         while (start < words.length) {
           const assignment = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(words[start] ?? "");
           if (!assignment) break;
-          env[assignment[1] ?? ""] = assignment[2] ?? "";
+          // The shell drops the quotes: X="" sets X to nothing.
+          env[assignment[1] ?? ""] = (assignment[2] ?? "").replace(/^(["'])(.*)\1$/, "$2");
           start += 1;
         }
         return { env, words: words.slice(start) };
@@ -266,6 +267,27 @@ export function launchedTests(script: string): string[] {
   ].toSorted((a, b) => a.localeCompare(b));
 }
 
+/** A file a command runs or loads, with the environment it gets. */
+export type RunFile = {
+  readonly file: string;
+  readonly env: Record<string, string>;
+  /** A vitest config or runner script between the command and the file: either can set more. */
+  readonly via: readonly string[];
+};
+
+const plain = (files: string[], env: Record<string, string>, via: string[] = []): RunFile[] =>
+  files.map((file) => ({ file, env, via }));
+
+/** A `vitest run`'s files, each test passing through the config it loads. */
+function vitestRuns(args: string[], cwd: string, env: Record<string, string>): RunFile[] {
+  const config = vitestConfig(args, cwd);
+  return vitestFiles(args, cwd).map((file) => ({
+    file,
+    env,
+    via: config && file !== config ? [config] : [],
+  }));
+}
+
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
   command: SimpleCommand,
@@ -273,30 +295,34 @@ function commandFiles(
   inherited: Record<string, string>,
   scripts: Record<string, string>,
   seen: Set<string>,
-): string[] {
+): RunFile[] {
   const { words } = command;
   const env = { ...inherited, ...command.env };
-  const loaded = env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [];
+  const loaded = plain(
+    env["TSX_TSCONFIG_PATH"] ? [path.join(cwd, env["TSX_TSCONFIG_PATH"])] : [],
+    env,
+  );
   if (HARMLESS.some(({ is }) => is(words))) return loaded;
   const [tool = "", ...args] = words;
   if (tool === "pnpm") {
     const [first = "", ...rest] = args;
     if (first === "exec" && rest[0] === "vitest" && rest[1] === "run")
-      return [...loaded, ...vitestFiles(rest.slice(2), cwd)];
+      return [...loaded, ...vitestRuns(rest.slice(2), cwd, env)];
     if (first === "--filter" && rest[1] === "exec" && rest[2] === "vitest" && rest[3] === "run")
-      return [...loaded, ...vitestFiles(rest.slice(4), filterDirectory(rest[0] ?? ""))];
+      return [...loaded, ...vitestRuns(rest.slice(4), filterDirectory(rest[0] ?? ""), env)];
     if (first.startsWith("-") || first === "exec")
       throw new Error(`can't read: ${words.join(" ")}`);
     const name = first === "run" ? (rest[0] ?? "") : first;
     const script = scripts[name];
     if (script === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
-    if (seen.has(name)) return loaded;
-    seen.add(name);
-    // Root package.json scripts run at the root.
+    // The same script with other settings runs its files with those settings.
+    const key = `${name} ${JSON.stringify(env)}`;
+    if (seen.has(key)) return loaded;
+    seen.add(key);
+    // Root package.json scripts run at the root, with the caller's environment.
     return [
       ...loaded,
-      // The caller's env was counted at this pnpm call already.
-      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", {}, scripts, seen)),
+      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", env, scripts, seen)),
     ];
   }
   if (tool === "node") {
@@ -309,13 +335,16 @@ function commandFiles(
     const run = files.map((file) => path.join(cwd, file));
     return [
       ...loaded,
-      ...run,
-      ...data.map((file) => path.join(cwd, file)),
-      ...run.flatMap(launchedTests),
+      ...plain(run, env),
+      ...plain(
+        data.map((file) => path.join(cwd, file)),
+        env,
+      ),
+      ...run.flatMap((runner) => plain(launchedTests(runner), env, [runner])),
     ];
   }
   if (tool === "vitest" && args[0] === "run")
-    return [...loaded, ...vitestFiles(args.slice(1), cwd)];
+    return [...loaded, ...vitestRuns(args.slice(1), cwd, env)];
   if (tool === "tsx") {
     const at = args.indexOf("--tsconfig");
     const tsconfig = at === -1 ? [] : [path.join(cwd, args[at + 1] ?? "")];
@@ -323,7 +352,12 @@ function commandFiles(
       (arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tsconfig",
     );
     if (!file) throw new Error(`can't read: ${words.join(" ")}`);
-    return [...loaded, ...tsconfig, path.join(cwd, file), ...launchedTests(path.join(cwd, file))];
+    const runner = path.join(cwd, file);
+    return [
+      ...loaded,
+      ...plain([...tsconfig, runner], env),
+      ...plain(launchedTests(runner), env, [runner]),
+    ];
   }
   throw new Error(
     `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
@@ -348,17 +382,211 @@ function expand(entry: string): string[] {
   return [entry];
 }
 
-/** Every file a test workflow runs or loads: test files, scripts, configs and tsconfigs. */
-export function workflowFiles(
-  workflowFile: string,
-  given: { readonly workflow?: string; readonly scripts?: Record<string, string> } = {},
-): string[] {
+type Given = { readonly workflow?: string; readonly scripts?: Record<string, string> };
+
+/** Every file a test workflow runs or loads, once per run, with that run's environment. */
+export function workflowRuns(workflowFile: string, given: Given = {}): RunFile[] {
   const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
   const seen = new Set<string>();
-  const named = runCommands(given.workflow ?? read(workflowFile)).flatMap(({ command, cwd, env }) =>
-    simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
+  return runCommands(given.workflow ?? read(workflowFile))
+    .flatMap(({ command, cwd, env }) =>
+      simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
+    )
+    .flatMap((run) =>
+      expand(path.normalize(run.file)).map((file) => ({ file, env: run.env, via: run.via })),
+    );
+}
+
+/** Every file a test workflow runs or loads: test files, scripts, configs and tsconfigs. */
+export function workflowFiles(workflowFile: string, given: Given = {}): string[] {
+  return [...new Set(workflowRuns(workflowFile, given).map(({ file }) => file))].toSorted();
+}
+
+/** The settings a guard needs: all of them, or any one. No names: it needs none. */
+export type Needs = { readonly all: boolean; readonly names: readonly string[] };
+
+/**
+ * The setting behind a variable, only when the file defines it once, exactly as
+ * `const x = process.env["NAME"];` (or `.NAME`, either quote) on one line.
+ * Without the semicolon, the next line mustn't go on with `?`, `:`, `.`, `&`
+ * or `|`. Anything else, such as `??`, `&&`, a ternary or a wrapped line, is
+ * unread.
+ */
+function settingOf(text: string, name: string): string | undefined {
+  if ([...text.matchAll(new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`, "g"))].length !== 1)
+    return undefined;
+  const definition = new RegExp(
+    `^\\s*const ${name} = process\\.env(?:\\[(["'])([A-Z][A-Z0-9_]*)\\1\\]|\\.([A-Z][A-Z0-9_]*))(?:;[ \\t]*$|[ \\t]*$(?!\n\\s*[?:.&|]))`,
+    "m",
+  ).exec(text);
+  return definition?.[2] ?? definition?.[3];
+}
+
+/** One skip guard in a test: its text, and the setting it needs if the reader knows its form. */
+export type SkipGuard = { readonly guard: string; readonly setting: string | undefined };
+
+/** The three forms the reader knows, each to its end; `x` is the variable. */
+const READ_FORMS = [
+  /^\.skipIf\(!([A-Za-z_]\w*)\)$/,
+  /^skip: ([A-Za-z_]\w*) === undefined \? (?:"[^"]*"|'[^']*') : false$/,
+  /^skip: ([A-Za-z_]\w*) \? false : (?:"[^"]*"|'[^']*')$/,
+];
+
+/**
+ * Every conditional skip in a test: `skipIf(…)`, `runIf(…)`, a `skip:` option
+ * or `{ skip }`, `.skip(…)`, and `.skip` passed on without a call. The reader
+ * knows only `skipIf(!x)`, `skip: x === undefined ? "…" : false` and
+ * `skip: x ? false : "…"`, with `x` defined as one plain `process.env` read.
+ * Anything else has `setting: undefined` and must stand in UNREAD_GUARDS.
+ * Constant options (`skip: true`, `skip: 20`) and type annotations
+ * (`skip: boolean`) aren't guards.
+ */
+export function skipGuards(text: string): SkipGuard[] {
+  const found = [
+    ...text.matchAll(
+      /\.(?:skipIf|runIf)\(((?:[^()]|\([^()]*\))*)\)|\bskip:\s*((?:"[^"\n]*"|'[^'\n]*'|[^,}\n"'])+)|\.skip\(([^)]*)\)|\.skip\b(?!\s*\()|[{,]\s*skip\s*(?=[,}])/g,
+    ),
+  ];
+  const matched = found.flatMap((match): SkipGuard[] => {
+    const [whole, , option] = match;
+    if (
+      option !== undefined &&
+      /^(?:(?:true|false|\d+)$|(?:boolean|number|string)\b)/.test(option.trim())
+    )
+      return [];
+    const guard = whole
+      .replace(/^[{,]\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const variable = READ_FORMS.map((form) => form.exec(guard)?.[1]).find(Boolean);
+    return [{ guard, setting: variable === undefined ? undefined : settingOf(text, variable) }];
+  });
+  // A skipIf( or runIf( whose brackets the pattern above couldn't close.
+  const closed = new Set(found.map((match) => match.index));
+  const open = [...text.matchAll(/\.(?:skipIf|runIf)\(/g)]
+    .filter((match) => !closed.has(match.index))
+    .map(
+      (match): SkipGuard => ({
+        guard: text
+          .slice(match.index, match.index + 40)
+          .replace(/\s+/g, " ")
+          .trim(),
+        setting: undefined,
+      }),
+    );
+  return [...matched, ...open];
+}
+
+/**
+ * Whether a config or runner assigns a setting, outside comments: an object
+ * key (`NAME:` or `"NAME":`), or `NAME =`, `env.NAME =` or `env["NAME"] =`.
+ * After `env.NAME` or `env["NAME"]` a colon is a ternary, not a key.
+ */
+export function assignsSetting(source: string, name: string): boolean {
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("//"))
+    .map((line) => line.replace(/\s\/\/\s.*$/, ""))
+    .join("\n");
+  const key = new RegExp(`(?<![\\w.\\["'])["']?${name}["']?\\s*:`);
+  const assigned = new RegExp(`(?:(?<![\\w.])|(?<=\\benv\\.))["'\\[]*${name}["'\\]]*\\s*=(?!=)`);
+  return key.test(code) || assigned.test(code);
+}
+
+/**
+ * Skip guards in tests a workflow runs that the reader doesn't read, written
+ * down by hand: the settings each needs, and the exact text of the lines they
+ * come from, so a change to those lines fails the check until this is redone.
+ */
+export const UNREAD_GUARDS: ReadonlyArray<{
+  readonly file: string;
+  readonly guard: string;
+  readonly definition: string;
+  readonly needs: Needs;
+  readonly why: string;
+}> = [
+  {
+    file: "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
+    guard: ".skipIf(!mysqlUrl)",
+    definition: [
+      'const explicitUrl = process.env["INVITE_MYSQL_TEST_URL"];',
+      'const mysqlUrl = localTestDatabase(explicitUrl ?? process.env["DATABASE_URL"]);',
+    ].join("\n"),
+    needs: { all: false, names: ["DATABASE_URL", "INVITE_MYSQL_TEST_URL"] },
+    why: "either setting will do, checked for a local *_test database",
+  },
+  {
+    file: "apps/web/src/progress/import.test.ts",
+    guard: ".skipIf(!exportTestPgUrl)",
+    definition:
+      'const exportTestPgUrl = testDatabaseUrl ? process.env["PROGRESS_EXPORT_TEST_PG_URL"] : undefined;',
+    needs: {
+      all: true,
+      names: ["PROGRESS_EXPORT_TEST_PG_URL", "PROGRESS_IMPORT_TEST_DATABASE_URL"],
+    },
+    why: "the Postgres export runs only beside the MySQL import database",
+  },
+  {
+    file: "apps/web/test/auth/erasure-production-wiring.test.ts",
+    guard: ".skipIf(Boolean(mysqlUrl))",
+    definition: 'const mysqlUrl = process.env["ERASURE_WIRING_MYSQL_URL"];',
+    needs: { all: true, names: [] },
+    why: "the other way round on purpose: the no-database case runs only without the setting",
+  },
+  {
+    file: "scripts/access-delta.test.ts",
+    guard: '.skip("local MySQL only")',
+    definition: 'if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {',
+    needs: { all: true, names: [] },
+    why: "the shared fixture branch can't take SET GLOBAL; CI sets no fixture checksum, so it runs",
+  },
+];
+
+/** Guards in these tests that the reader doesn't read and UNREAD_GUARDS doesn't list. */
+export function unlistedGuards(files: readonly string[]): Array<{ file: string; guard: string }> {
+  return [...new Set(files)]
+    .filter((file) => TEST.test(file))
+    .flatMap((file) =>
+      skipGuards(read(file))
+        .filter(({ setting }) => setting === undefined)
+        .filter(
+          ({ guard }) =>
+            !UNREAD_GUARDS.some((entry) => entry.file === file && entry.guard === guard),
+        )
+        .map(({ guard }) => ({ file, guard })),
+    );
+}
+
+/**
+ * Tests a workflow runs whose skip guard no run of theirs gets past: the
+ * settings it needs (read, or written down in UNREAD_GUARDS) aren't set, and
+ * non-empty, in the run's environment or assigned in a config or runner it
+ * passes through. Those tests skip quietly.
+ */
+export function quietSkips(
+  runs: readonly RunFile[],
+  readFile: (file: string) => string = read,
+): Array<{ file: string; settings: string[] }> {
+  const files = [...new Set(runs.map(({ file }) => file))].filter((file) => TEST.test(file));
+  return files.flatMap((file) =>
+    skipGuards(readFile(file))
+      .flatMap(({ guard, setting }): Needs[] => {
+        if (setting !== undefined) return [{ all: true, names: [setting] }];
+        const entry = UNREAD_GUARDS.find((item) => item.file === file && item.guard === guard);
+        return entry && entry.needs.names.length > 0 ? [entry.needs] : [];
+      })
+      .filter(
+        (needs) =>
+          !runs.some((run) => {
+            if (run.file !== file) return false;
+            const set = (name: string) =>
+              Boolean(run.env[name]) || run.via.some((via) => assignsSetting(readFile(via), name));
+            return needs.all ? needs.names.every(set) : needs.names.some(set);
+          }),
+      )
+      .map((needs) => ({ file, settings: [...needs.names] })),
   );
-  return [...new Set(named.flatMap((entry) => expand(path.normalize(entry))))].toSorted();
 }
 
 /** A relative import's file: the name as written, or with a TypeScript extension. */
@@ -443,18 +671,21 @@ export function packageImports(files: string[]): string[] {
   return [...new Set(folders)].toSorted((a, b) => a.localeCompare(b));
 }
 
-/** The package names a package.json takes from the workspace: `workspace:` dependencies and peer dependencies. */
-export function workspaceNames(manifest: unknown): string[] {
+/**
+ * Every package name a package.json needs: its dependencies and peer
+ * dependencies, whatever the version says. Which of them are ours is up to
+ * the folders: see workspaceDependencies.
+ */
+export function dependencyNames(manifest: unknown): string[] {
   const { dependencies, peerDependencies } = workspaceManifest.parse(manifest);
-  return Object.entries({ ...dependencies, ...peerDependencies })
-    .filter(([, version]) => version.startsWith("workspace:"))
-    .map(([name]) => name);
+  const names = [...Object.keys(dependencies ?? {}), ...Object.keys(peerDependencies ?? {})];
+  return [...new Set(names)].toSorted((a, b) => a.localeCompare(b));
 }
 
 /** The workspace packages one package needs. */
 export function workspaceDependencies(folder: string): string[] {
   if (!isFile(`${folder}/package.json`)) return [];
-  return workspaceNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
+  return dependencyNames(JSON.parse(read(`${folder}/package.json`))).flatMap((name) => {
     const found = packageDirectory(name);
     return found?.startsWith("packages/") ? [found] : [];
   });

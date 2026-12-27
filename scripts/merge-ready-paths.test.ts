@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
   databaseSuites,
+  dependencyNames,
   directImports,
   globPattern,
   isDatabaseSuite,
@@ -13,16 +14,20 @@ import {
   mergeReadyPaths,
   NOT_RUN,
   packageImports,
+  quietSkips,
   ROOT,
   runCommands,
   simpleCommands,
+  skipGuards,
   uncovered,
   uncoveredPackages,
+  UNREAD_GUARDS,
+  unlistedGuards,
   unrunSuites,
   withPackageDependencies,
   workspaceDependencies,
-  workspaceNames,
   workflowFiles,
+  workflowRuns,
 } from "./merge-ready-paths";
 
 const workflows = [
@@ -155,22 +160,231 @@ for (const { name, file } of workflows) {
   });
 }
 
+for (const { name, file } of workflows) {
+  void test(`every skip guard in a test ${name} runs reads a setting that run sets`, () => {
+    assert.deepEqual(
+      quietSkips(workflowRuns(file)),
+      [],
+      `these ${name} tests skip quietly: set one of the settings in the step that runs them, or in its runner`,
+    );
+  });
+}
+
+for (const { name, file } of workflows) {
+  void test(`every skip guard in a test ${name} runs is read, or listed in UNREAD_GUARDS with why`, () => {
+    assert.deepEqual(
+      unlistedGuards(workflowFiles(file)),
+      [],
+      `the path check can't read these ${name} skip guards: use skipIf(!x), skip: x === undefined ? "…" : false or skip: x ? false : "…" with const x = process.env["NAME"]; on one line, or write them in UNREAD_GUARDS with the settings they need`,
+    );
+  });
+}
+
+const unread = (...lines: string[]) =>
+  skipGuards(lines.join("\n")).map(({ guard, setting }) => [guard, setting]);
+
+void test("anything but the three plain forms comes back unread, one form per line", () => {
+  const env = 'const url = process.env["A_URL"];';
+  // The three plain forms are read.
+  assert.deepEqual(unread(env, 'describe.skipIf(!url)("x", f);'), [[".skipIf(!url)", "A_URL"]]);
+  assert.deepEqual(
+    unread(env, 'test("x", { skip: url === undefined ? "set A_URL" : false }, f);'),
+    [['skip: url === undefined ? "set A_URL" : false', "A_URL"]],
+  );
+  assert.deepEqual(unread(env, "test(\"x\", { skip: url ? false : 'set A_URL, please' }, f);"), [
+    ["skip: url ? false : 'set A_URL, please'", "A_URL"],
+  ]);
+  // Without a semicolon, a line the next one doesn't go on is read too.
+  assert.deepEqual(unread('const url = process.env["A_URL"]', 'describe.skipIf(!url)("x", f);'), [
+    [".skipIf(!url)", "A_URL"],
+  ]);
+  // Every other form, and every other definition, is found and unread.
+  const no = (form: string, ...lines: string[]) =>
+    assert.deepEqual(
+      unread(...lines).map(([, setting]) => setting),
+      [undefined],
+      form,
+    );
+  no(
+    "?? in the definition",
+    'const url = process.env["A"] ?? process.env["B"];',
+    "it.skipIf(!url)(n, f);",
+  );
+  no(
+    "&& in the definition",
+    'const url = process.env["A"] && process.env["B"];',
+    "it.skipIf(!url)(n, f);",
+  );
+  no(
+    "a ? b : undefined",
+    'const pg = db ? process.env["PG"] : undefined;',
+    "it.skipIf(!pg)(n, f);",
+  );
+  no(
+    "no semicolon, then ? on the next line",
+    'const pg = process.env["A"]\n  ? process.env["PG"]\n  : undefined;',
+    "it.skipIf(!pg)(n, f);",
+  );
+  no(
+    "no semicolon, then && on the next line",
+    'const url = process.env["A"]\n  && process.env["B"];',
+    "it.skipIf(!url)(n, f);",
+  );
+  no(
+    "a wrapped definition",
+    'const pg = db\n  ? process.env["PG"]\n  : undefined;',
+    "it.skipIf(!pg)(n, f);",
+  );
+  no(
+    "&& on the next line",
+    "const url = process.env.A &&\n  process.env.B;",
+    "it.skipIf(!url)(n, f);",
+  );
+  no(
+    "another variable",
+    'const raw = process.env["A"];',
+    "const url = raw;",
+    "it.skipIf(!url)(n, f);",
+  );
+  no("a call around it", 'const url = pick(process.env["A"]);', "it.skipIf(!url)(n, f);");
+  no("defined twice", env, 'let url = process.env["B"];', "it.skipIf(!url)(n, f);");
+  no("no definition", "it.skipIf(!url)(n, f);");
+  no(
+    "two conditions",
+    env,
+    'test(n, { skip: url === undefined || pg === undefined ? "set both" : false });',
+  );
+  no("more after a form", env, 'test(n, { skip: url === undefined ? "set" : false || !pg });');
+  no("false || !url", env, "test(n, { skip: false || !url });");
+  no("a nested skipIf", env, "it.skipIf(!ready(check(url)))(n, f);");
+  no("runIf", env, "it.runIf(url)(n, f);");
+  no(".skip without a call", env, "const suite = url ? describe : describe.skip;");
+  no("{ skip }", env, "test(n, { skip }, f);");
+  no("context.skip", env, 'context.skip("local only");');
+  // Constants and types aren't guards.
+  assert.deepEqual(
+    unread("test(n, { skip: 20 });", "type O = { skip: boolean };", "test(n, { skip: true });"),
+    [],
+  );
+});
+
+void test("an UNREAD_GUARDS entry's settings are held to the runs like any read guard", () => {
+  const entry = UNREAD_GUARDS.find(({ file }) => file.endsWith("invite-identity.mysql.test.ts"));
+  assert.ok(entry);
+  const readFile = (file: string) => (file === entry.file ? entry.guard : "");
+  const quiet = (env: Record<string, string>) =>
+    quietSkips([{ file: entry.file, env, via: [] }], readFile).length;
+  assert.equal(quiet({ INVITE_MYSQL_TEST_URL: "x" }), 0);
+  assert.equal(quiet({ DATABASE_URL: "x" }), 0);
+  // The setting renamed in the workflow.
+  assert.equal(quiet({ INVITE_MYSQL_URL: "x" }), 1);
+  const both = UNREAD_GUARDS.find(({ file }) => file.endsWith("progress/import.test.ts"));
+  assert.ok(both);
+  const bothRead = (file: string) => (file === both.file ? both.guard : "");
+  const quietBoth = (env: Record<string, string>) =>
+    quietSkips([{ file: both.file, env, via: [] }], bothRead).length;
+  assert.equal(quietBoth({ PROGRESS_IMPORT_TEST_DATABASE_URL: "x" }), 1);
+  assert.equal(
+    quietBoth({ PROGRESS_IMPORT_TEST_DATABASE_URL: "x", PROGRESS_EXPORT_TEST_PG_URL: "x" }),
+    0,
+  );
+});
+
+void test("a runner or config sets a setting only by assigning it, not in a comment", () => {
+  const files: Record<string, string> = {
+    "a.test.ts":
+      'const url = process.env["FEEDS_URL"];\ndescribe.skipIf(!url)("on MySQL", () => {});',
+    "comment.ts":
+      "// Sets FEEDS_URL for the suite.\n/* FEEDS_URL = later */\nrun(env); // FEEDS_URL",
+    "object.ts": "run({ FEEDS_URL: url });",
+    "quoted.ts": 'env["FEEDS_URL"] = url;',
+    "dotted.ts": "process.env.FEEDS_URL = url;",
+    "compare.ts": 'if (env.FEEDS_URL === "") run();',
+    "ternary.ts": "const url = ci ? process.env.FEEDS_URL : local;",
+    "longer.ts": "run({ OLD_FEEDS_URL: url });",
+  };
+  const readFile = (file: string) => files[file] ?? "";
+  const quiet = (via: string) =>
+    quietSkips([{ file: "a.test.ts", env: {}, via: [via] }], readFile).length;
+  assert.equal(quiet("comment.ts"), 1);
+  assert.equal(quiet("compare.ts"), 1);
+  assert.equal(quiet("ternary.ts"), 1);
+  assert.equal(quiet("longer.ts"), 1);
+  assert.equal(quiet("object.ts"), 0);
+  assert.equal(quiet("quoted.ts"), 0);
+  assert.equal(quiet("dotted.ts"), 0);
+  // X="" in a command sets X to nothing.
+  assert.deepEqual(simpleCommands('FEEDS_URL="" pnpm feeds')[0]?.env, { FEEDS_URL: "" });
+});
+
+void test("every UNREAD_GUARDS entry is still in a test a workflow runs, word for word", () => {
+  const run = new Set(workflows.flatMap(({ file }) => workflowFiles(file)));
+  for (const entry of UNREAD_GUARDS) {
+    assert.ok(run.has(entry.file), `${entry.file}: no workflow runs it, so it needs no entry`);
+    const text = readFileSync(path.join(ROOT, entry.file), "utf8");
+    assert.ok(
+      skipGuards(text).some(({ guard }) => guard === entry.guard),
+      `${entry.file} no longer has ${entry.guard}`,
+    );
+    assert.ok(
+      text.includes(entry.definition),
+      `${entry.file}: the lines behind ${entry.guard} changed; check the settings it needs and copy them here again`,
+    );
+  }
+});
+
+void test("a run's settings carry through package.json scripts, and a runner or config may set them", () => {
+  const suite = "scripts/access-delta-export.pg.test.ts";
+  const workflow = [
+    "jobs:",
+    "  one:",
+    "    env:",
+    "      JOB: job",
+    "    steps:",
+    "      - name: a",
+    "        env:",
+    "          STEP: step",
+    "        run: OUTER=outer pnpm outer",
+  ].join("\n");
+  const scripts = { outer: "INNER=inner pnpm inner", inner: `node --test ${suite}` };
+  const run = workflowRuns("x.yml", { workflow, scripts }).find(({ file }) => file === suite);
+  assert.deepEqual(run?.env, { JOB: "job", STEP: "step", OUTER: "outer", INNER: "inner" });
+  // Without the setting it skips quietly; with it anywhere on the way, it runs.
+  const settings = ["ACCESS_EXPORT_TEST_PG_URL"];
+  const bare = { file: suite, env: {}, via: [] };
+  assert.deepEqual(quietSkips([bare]), [{ file: suite, settings }]);
+  assert.deepEqual(quietSkips([{ ...bare, env: { ACCESS_EXPORT_TEST_PG_URL: "" } }]), [
+    { file: suite, settings },
+  ]);
+  assert.deepEqual(quietSkips([bare, { ...bare, env: { ACCESS_EXPORT_TEST_PG_URL: "x" } }]), []);
+  // The feeds runner names the setting itself.
+  const feeds = "apps/web/src/feeds/mysql.integration.test.ts";
+  assert.deepEqual(
+    quietSkips([{ file: feeds, env: {}, via: ["scripts/feeds-mysql-test.ts"] }]),
+    [],
+  );
+  assert.equal(quietSkips([{ file: feeds, env: {}, via: [] }]).length, 1);
+});
+
 void test("a package that an imported package needs counts too, and so on until nothing new comes", () => {
   // The catalog store names @egghead/workshop-catalog; workshops comes only through its package.json.
-  assert.deepEqual(workspaceDependencies("packages/workshop-catalog"), ["packages/workshops"]);
-  assert.deepEqual(workspaceDependencies("packages/discounts"), ["packages/core"]);
-  assert.deepEqual(withPackageDependencies(["packages/workshop-catalog"]), [
-    "packages/workshop-catalog",
-    "packages/workshops",
-  ]);
-  // Peer dependencies count; versions not from the workspace and dev dependencies don't.
+  // The real packages: what's expected must be there; more may come later.
+  assert.ok(workspaceDependencies("packages/workshop-catalog").includes("packages/workshops"));
+  assert.ok(workspaceDependencies("packages/discounts").includes("packages/core"));
+  assert.ok(withPackageDependencies(["packages/workshop-catalog"]).includes("packages/workshops"));
+  // Names that aren't ours don't become folders.
+  assert.ok(
+    workspaceDependencies("packages/discounts").every((folder) => folder.startsWith("packages/")),
+  );
+  // Dependencies and peer dependencies count whatever their version says, a
+  // name in both counts once, and dev dependencies don't count.
   assert.deepEqual(
-    workspaceNames({
+    dependencyNames({
       dependencies: { "@egghead/a": "workspace:*", zod: "^4.0.0" },
-      peerDependencies: { "@egghead/b": "workspace:^" },
+      peerDependencies: { "@egghead/a": "^1.0.0", "@egghead/b": "^1.0.0" },
       devDependencies: { "@egghead/c": "workspace:*" },
     }),
-    ["@egghead/a", "@egghead/b"],
+    ["@egghead/a", "@egghead/b", "zod"],
   );
   // Further steps and loops, on a made-up graph.
   const graph = new Map([
