@@ -1,3 +1,4 @@
+import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
@@ -614,6 +615,16 @@ export async function targeted(input: {
     );
     await read("egghead_Organization", "id", organizations);
     await read("egghead_OrganizationMembership", "organizationId", get("Organization"));
+    // Clearing an organization from our import needs proof that nothing hangs on it.
+    const shared = new Set(
+      (data["egghead_OrganizationMembership"] ?? [])
+        .filter((r) => r["userId"] !== id)
+        .map((r) => r["organizationId"]),
+    );
+    const alone = (data["egghead_Organization"] ?? [])
+      .filter((r) => isImportedOrganization(r) && !shared.has(r["id"]))
+      .map((r) => r["id"] ?? null);
+    await sequence(organizationLinks, (table) => read(table, "organizationId", alone));
   });
   const hitKeys = new Map<string, Map<string, Row>>();
   // Retained-only writer ledgers are scanned globally, not locked or included in mutation closures.

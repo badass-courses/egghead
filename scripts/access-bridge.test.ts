@@ -1329,3 +1329,20 @@ await test("an old grant is written only when the plan knows the dated ones and 
     false,
   );
 });
+
+await test("the bridge doesn't add a managed grant whose date is too late to store", async () => {
+  const planWith = async (row: BridgeSnapshot["entitlements"][number] | null) => {
+    const late = withManagedTeam(await bridgeFixture(), "2037-12-31");
+    if (row) late.snapshot.entitlements.push(row);
+    return buildBridgePlan(late);
+  };
+  // New, or with an end: held, because it would never end.
+  const held = [null, managedGrant("2027-02-01T00:00:00.000Z")].map(planWith);
+  for (const plan of await Promise.all(held)) {
+    assert.deepEqual(managedOps(plan), []);
+    assert.equal(plan.counts.would_become_open_ended, 1);
+  }
+  const open = await planWith(managedGrant(null));
+  assert.deepEqual(managedOps(open), []);
+  assert.equal(open.counts.would_become_open_ended, 0, "it was open already");
+});

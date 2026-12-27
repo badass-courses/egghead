@@ -108,6 +108,13 @@ export function compileAuthQueryShapes() {
       .toSQL().sql,
     renameUser: db.update(schema.users).set({ name: id }).where(eq(schema.users.id, id)).toSQL()
       .sql,
+    noteGithubSignIn: db
+      .update(schema.users)
+      .set({
+        fields: sql`json_set(coalesce(${schema.users.fields}, json_object()), '$.githubSignedInAt', ${id})`,
+      })
+      .where(eq(schema.users.id, id))
+      .toSQL().sql,
     noteGithubDisconnected: db
       .update(schema.users)
       .set({
