@@ -31,6 +31,7 @@ const f = vi.hoisted(() => ({
   reserve: vi.fn(),
   advance: vi.fn(),
   settle: vi.fn(),
+  refusal: vi.fn(),
   open: vi.fn(),
   expire: vi.fn(),
   retrieve: vi.fn<(id: string, ...args: unknown[]) => Promise<Record<string, unknown>>>(),
@@ -112,7 +113,7 @@ vi.mock("../../src/subscriptions/database", () => ({
 }));
 vi.mock("../../src/subscriptions/checkout", () => ({
   findMembershipCustomer: async () => null,
-  membershipBuyerRefusal: async () => null,
+  membershipBuyerRefusal: f.refusal,
   membershipCheckoutCustomer: async () => "cus_synthetic",
   verifyHostedMembershipPrice: vi.fn(),
 }));
@@ -230,6 +231,7 @@ beforeEach(() => {
   f.products.mockResolvedValue([{ id: "egghead-pro", name: "Pro", fields: {}, prices }]);
   f.route.mockResolvedValue({ kind: "existing_cb_account" });
   f.settle.mockResolvedValue("proceed");
+  f.refusal.mockResolvedValue(null);
   f.reserve.mockResolvedValue({ kind: "create", attempt: attempt() });
   f.open.mockResolvedValue({
     url: "https://checkout.stripe.com/synthetic",
@@ -329,15 +331,16 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
 });
-it("keeps the apex classic fallback out of signup when both plans are available", async () => {
+it("shows both plans for an old classic link on the apex, like plain pricing", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
   f.user.mockResolvedValue(null);
   const plans = await render(<Pricing searchParams={Promise.resolve({})} />);
   expect(plans).toContain("Individual Pro");
   expect(plans).toContain(TEAM_PRICING);
   const classic = await page({ checkout: "classic", plan: "monthly" });
-  expect(classic).toContain('href="/checkout/support"');
-  expect(classic).not.toContain('id="native-signup-email"');
+  expect(classic).toContain("Individual Pro");
+  expect(classic).toContain("plan=monthly");
+  expect(classic).toContain(TEAM_PRICING);
 });
 it("rejects a team form posted to a different host even with the configured origin", async () => {
   f.headers.mockResolvedValue(new Headers({ origin, host: "egghead.io" }));
@@ -384,6 +387,32 @@ it("settles an old individual checkout before reserving a signed-in team", async
   expect(html).not.toContain("Subscribe for");
   f.settle.mockResolvedValue("support");
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+it("sends someone the old site bills to their membership, not to a second plan", async () => {
+  f.refusal.mockResolvedValue({ status: "refused", reason: "billing-elsewhere" });
+  const elsewhere = teamPricing(choice) + "&error=billing-elsewhere";
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:" + elsewhere);
+  const html = await page(Object.fromEntries(new URL(elsewhere, origin).searchParams));
+  expect(html).toContain("You may already have an egghead subscription.");
+  expect(html).toContain('href="/profile"');
+  expect(html).toContain('href="/checkout/support"');
+  expect(html).not.toContain("Subscribe for");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+it("lets a team buyer try again when their old plans can't be read", async () => {
+  f.refusal.mockResolvedValue({ status: "refused", reason: "checkout-retry" });
+  const retry = teamPricing(choice) + "&error=checkout-retry";
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:" + retry);
+  const html = await page(Object.fromEntries(new URL(retry, origin).searchParams));
+  expect(html).toContain("Please try again in a few minutes.");
+  expect(html).not.toContain("already have");
+  expect(html).toContain("Subscribe for");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+it("keeps every other refused team buyer with Support", async () => {
+  f.refusal.mockResolvedValue({ status: "refused", reason: "already-covered" });
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
 });
 it("does not expose a hosted URL when the lock is lost or billing is ambiguous", async () => {
@@ -479,6 +508,8 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     intentStoreReady: async () => true,
     identityHmac: async () => "synthetic",
     hasHeldPayment: async () => false,
+    classicSells: () => true,
+    reserveSend: async () => true,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",
@@ -486,11 +517,11 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     now: () => new Date(),
   };
   const returning = await planSignupStartEmail(input, deps);
-  if (returning.kind !== "sign_in") throw new Error("Missing login");
+  if (returning?.kind !== "sign_in") throw new Error("Missing login");
   expect(new URL(returning.url).searchParams.get("next")).toBe(teamPricing(choice) + "&resume=1");
   f.route.mockResolvedValue({ kind: "cb_new" });
   const mail = await planSignupStartEmail(input, deps);
-  if (mail.kind !== "continue_checkout") throw new Error("Missing checkout link");
+  if (mail?.kind !== "continue_checkout") throw new Error("Missing checkout link");
   const query = Object.fromEntries(new URL(mail.url).searchParams);
   expect(query).toEqual({ t: "synthetic", checkout: "team", quantity: "5", plan: "annual" });
   expect(await render(<SignupCheckout searchParams={Promise.resolve(query)} />)).toContain(

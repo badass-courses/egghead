@@ -5,6 +5,7 @@ import {
   contentGapDestination,
   courseHomeDestination,
   legacyPricingDestination,
+  movedPageDestination,
   oldMailDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
@@ -21,7 +22,10 @@ export function proxy(request: NextRequest) {
     const oldMail = oldMailDestination(pathname, request.nextUrl.search);
     if (oldMail) {
       return request.method === "GET" || request.method === "HEAD"
-        ? NextResponse.redirect(oldMail, { status: 307, headers: PRIVATE_HEADERS })
+        ? NextResponse.redirect(oldMail, {
+            status: 307,
+            headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+          })
         : new Response(null, {
             status: 405,
             headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
@@ -59,9 +63,12 @@ export function proxy(request: NextRequest) {
           headers: PRIVATE_HEADERS,
         });
     }
-    const home = courseHomeDestination(pathname);
-    if (home && publicRead) {
-      return NextResponse.redirect(home, { status: 308, headers: PRIVATE_HEADERS });
+    const permanent = courseHomeDestination(pathname) ?? movedPageDestination(pathname);
+    if (permanent && publicRead) {
+      return NextResponse.redirect(new URL(permanent, EGGHEAD_ORIGIN), {
+        status: 308,
+        headers: PRIVATE_HEADERS,
+      });
     }
     const destination = contentGapDestination(pathname);
     if (destination && publicRead) {

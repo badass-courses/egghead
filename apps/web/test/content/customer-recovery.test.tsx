@@ -26,8 +26,8 @@ async function renderBilling() {
   const html = await new Response(stream).text();
   expect(errors).toEqual([]);
   expect(html).toContain('href="mailto:support@egghead.io"');
-  expect(html).toContain("workshop receipt");
-  expect(html).toContain("older invoice");
+  expect(html).toContain("Has your membership ended");
+  expect(html).toContain("another one-time");
   expect(html).not.toContain("<form");
   return html;
 }
