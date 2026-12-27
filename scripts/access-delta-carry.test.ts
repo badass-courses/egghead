@@ -435,6 +435,15 @@ void describe("every plan of theirs has to be over", () => {
   const people = [PERSON, OTHER];
   const quiet = { people, pro: [PERSON], carry };
 
+  void test("on a writer's plan without a seat: given, so not listed as left out", () => {
+    const line = plan("past_due", at(-900), [PERSON], false);
+    const left = run([line], mapped(EMPTY)).plan.writerPlans.barePro;
+    assert.deepEqual(left, [{ railsUserId: PERSON, railsAccountSubscriptionIds: [PLAN] }]);
+    const result = run([line], mapped(EMPTY), { carry: seen });
+    assert.deepEqual([...result.plan.carry.given], [PERSON]);
+    assert.deepEqual(result.plan.writerPlans.barePro, []);
+  });
+
   void test("a plan nobody looked up passes only as Rails' own, active, and ended long ago", () => {
     for (const seat of [true, false]) {
       for (const before of [EMPTY, ended()]) {
@@ -818,6 +827,24 @@ void describe("an account emptied by an erasure is never carried", () => {
     // Emptied in Rails alone: the account here still has its old address.
     assert.deepEqual(check(emptied, [account]), ["erased_or_suppressed"]);
     assert.deepEqual(check("user_301_0a1b2c3d@example.com", [account]), ["erased_or_suppressed"]);
+    // A recorded change moved them off Rails' address, so the account never gets it.
+    const held = analyze(
+      {
+        ...source,
+        users: source.users.map((user) => Object.assign({}, user, { email: emptied })),
+      },
+      { ...EMPTY, users: [account], movedOffExportEmail: [account.id] },
+      NOW,
+      { carryBarePro: parseCarryBarePro(PERSON) },
+    );
+    assert.equal(
+      held.plan.ops.some((op) => op.kind === "user_email_update"),
+      false,
+    );
+    assert.deepEqual(
+      held.carryProblems.map((entry) => entry.reason),
+      ["erased_or_suppressed"],
+    );
   });
 });
 

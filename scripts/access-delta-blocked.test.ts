@@ -14,7 +14,9 @@ import {
 } from "../apps/web/src/access/blocked-people";
 import {
   computeDeltaPlan,
+  membershipGrants,
   opPerson,
+  simulateApply,
   withoutPeople,
   type CbSnapshot,
   type DeltaOp,
@@ -74,6 +76,8 @@ function rowsOf(snapshot: CbSnapshot, person = PERSON) {
 }
 const own = (snapshot: CbSnapshot) =>
   snapshot.entitlements.filter((row) => row.userId === ids.user(PERSON));
+const named = (snapshot: CbSnapshot) =>
+  snapshot.entitlements.filter((row) => row.metadata["railsUserId"] === PERSON);
 const managed = (end: string, person = PERSON): Line => ({
   ...backingGrant("managed_subscription", "7702", person, { currentPeriodEnd: end }),
   heldReason: null,
@@ -196,6 +200,48 @@ void describe("somebody blocked stays exactly as they are", () => {
       result.plan.ops.some((op) => op.kind === "user_link"),
       false,
     );
+  });
+
+  void test("a grant in their name on somebody else's account stays too", () => {
+    const before = run([], EMPTY, { people }).after;
+    const moved = {
+      ...before,
+      entitlements: before.entitlements.map((row) =>
+        row.userId === ids.user(PERSON) ? Object.assign({}, row, { userId: ids.user(OTHER) }) : row,
+      ),
+    };
+    assert.equal(named(moved).length, 1);
+    const without = railsExport([], NOW, [OTHER]);
+    const free = simulateApply(moved, analyze(without, moved, NOW).plan.ops, at(0));
+    assert.notDeepEqual(named(free), named(moved), "without the hold it would end");
+    const result = run([], hold(moved), { people });
+    assert.deepEqual(named(result.after), named(moved));
+    assert.deepEqual(result.analysis.blockedOps.onBlocked, []);
+  });
+
+  void test("their grant on a plan of the writer's keeps no seat for the team", () => {
+    const { after } = run([team("active", at(30))], EMPTY, { people });
+    const [organization] = after.organizationIds;
+    assert.ok(organization);
+    // The export doesn't have the plan any more, and only their own grant on it is left.
+    const before = {
+      ...after,
+      mappedSourceIds: ["9501"],
+      entitlements: after.entitlements
+        .filter((row) => row.userId === ids.user(PERSON))
+        .map((row) =>
+          Object.assign({}, row, {
+            metadata: { ...row.metadata, bridgeOrganizationId: organization },
+          }),
+        ),
+    };
+    const colleague = (snapshot: CbSnapshot) =>
+      snapshot.memberships.filter((row) => row.userId === ids.user(OTHER) && membershipGrants(row));
+    assert.equal(colleague(before).length, 1);
+    assert.equal(colleague(run([], before, { people }).after).length, 1, "it would without a hold");
+    const result = run([], hold(before), { people });
+    assert.deepEqual(rowsOf(result.after), rowsOf(before));
+    assert.equal(colleague(result.after).length, 0);
   });
 
   void test("a managed team member keeps the grant and the date they have", () => {
@@ -394,6 +440,27 @@ void describe("the gate says who is left out", () => {
       const said = receipt({ source: later, analysis }).gate.failures.join();
       assert.equal(/an account that an erasure emptied/.test(said), count);
     }
+  });
+
+  void test("emptied in Rails is enough, also when the account keeps its own address", () => {
+    const { after } = run([team("active", at(30))], EMPTY, { people });
+    const source = railsExport([team("active", at(60))], NOW, people);
+    const emptied = {
+      ...source,
+      users: source.users.map((user) => Object.assign({}, user, { email: "erased@users.invalid" })),
+    };
+    const moved = { ...after, movedOffExportEmail: after.users.map((user) => user.id) };
+    const analysis = analyze(emptied, moved, NOW);
+    assert.equal(
+      analysis.plan.ops.some((op) => op.kind === "user_email_update"),
+      false,
+      "neither account gets it",
+    );
+    assert.deepEqual(
+      analysis.blockedOps.onEmptied.toSorted(),
+      people.flatMap((id) => reach(analysis.plan.ops, id).map((op) => op.key)).toSorted(),
+    );
+    assert.ok(analysis.blockedOps.onEmptied.length > 0);
   });
 
   void test("a team whose only member is blocked: its ended plan doesn't trouble the run", () => {
