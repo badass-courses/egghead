@@ -239,7 +239,10 @@ it('a profile Stripe is slow to send is not waited for: the regular page opens w
 		const sent = given && f.send(given(f, failed), env)
 		// Real ticks: `vi.waitFor` would move the fake clock.
 		await new Promise<void>((done) => {
-			const look = () => (f.getProfile.mock.calls.length === 2 ? done() : setImmediate(look))
+			const look = () => {
+				if (f.getProfile.mock.calls.length === 2) done()
+				else setImmediate(look)
+			}
 			look()
 		})
 		await vi.advanceTimersByTimeAsync(2_999)
