@@ -1,0 +1,139 @@
+import { z } from "zod";
+
+const flags = [
+  "paymentCoversAfterRequest",
+  "openDispute",
+  "teamOwner",
+  "teamManager",
+  "teamSeat",
+  "ownsCourse",
+  "ownsWorkshop",
+  "ownsLifetimeMembership",
+  "ownsGift",
+  "instructor",
+  "publishedAuthor",
+  "pendingAddressChange",
+  "previouslyDeleted",
+  "previouslyBlocked",
+  "previouslyRestored",
+  "signedInAfterRequest",
+  "purchasedAfterRequest",
+  "contactedSupportAfterRequest",
+] as const;
+
+const reviewPlans = ["active", "trialing", "past_due", "unpaid", "paused"] as const;
+const plan = z.enum([...reviewPlans, "canceled", "incomplete", "incomplete_expired"]);
+const plans = z.array(plan);
+const requestId = z.string().regex(/^req_[A-Za-z0-9_-]{1,128}$/);
+const accountId = z.string().regex(/^acct_[A-Za-z0-9_-]{1,128}$/);
+const timestamp = z.union([z.iso.datetime({ precision: 0 }), z.iso.datetime({ precision: 3 })]);
+const count = z.int().nonnegative();
+const hour = 3_600_000;
+
+type Reason =
+  | (typeof flags)[number]
+  | `plan_${(typeof reviewPlans)[number]}`
+  | "addressUnproven"
+  | "noAccount"
+  | "multipleAccounts"
+  | "purchaseWithinHour"
+  | "multipleFailedCards"
+  | "staleFacts"
+  | "invalidFacts";
+
+// Use the oldest observation for factsCollectedAt. Empty lists and "none"
+// mean verified absence. Unknowns must never be filled in with those values.
+export type DeletionFacts = Record<(typeof flags)[number], boolean> & {
+  requestId: string;
+  accountIds: string[];
+  ownAddressProven: boolean;
+  planStatuses: z.infer<typeof plan>[];
+  millisecondsFromLastPurchaseToRequest: number | "none";
+  failedCardsBeforeRequest: number;
+  factsCollectedAt: string;
+};
+
+function isRecord(input: unknown): input is Record<string, unknown> {
+  if (Array.isArray(input)) return false;
+  return typeof input === "object" && input !== null;
+}
+
+export function classifyDeletion(input: unknown, evaluatedAt: number) {
+  const row = isRecord(input) ? input : {};
+  const reasons: Reason[] = [];
+  const id = requestId.safeParse(row["requestId"]).data;
+  let invalid = id === undefined;
+
+  // Evaluate independent evidence even when another fact is unreadable.
+  if (row["ownAddressProven"] !== true) reasons.push("addressUnproven");
+  if (typeof row["ownAddressProven"] !== "boolean") invalid = true;
+  const accounts = row["accountIds"];
+  const knownAccounts = new Set<string>();
+  if (Array.isArray(accounts)) {
+    if (accounts.length === 0) reasons.push("noAccount");
+    for (const value of accounts) {
+      const account = accountId.safeParse(value).data;
+      if (account) knownAccounts.add(account);
+    }
+    if (knownAccounts.size > 1) reasons.push("multipleAccounts");
+  }
+  const accountIds =
+    Array.isArray(accounts) && knownAccounts.size === accounts.length ? [...knownAccounts] : null;
+  if (accountIds === null) invalid = true;
+
+  const statuses = row["planStatuses"];
+  if (Array.isArray(statuses)) {
+    for (const status of reviewPlans) {
+      if (statuses.includes(status)) reasons.push(`plan_${status}`);
+    }
+    if (plans.safeParse(statuses).error) invalid = true;
+  } else {
+    invalid = true;
+  }
+
+  for (const flag of flags) {
+    if (row[flag] === true) reasons.push(flag);
+    if (typeof row[flag] !== "boolean") invalid = true;
+  }
+
+  const elapsed = row["millisecondsFromLastPurchaseToRequest"];
+  if (elapsed !== "none") {
+    const duration = count.safeParse(elapsed).data;
+    if (duration === undefined) invalid = true;
+    else if (duration <= hour) reasons.push("purchaseWithinHour");
+  }
+  const failed = count.safeParse(row["failedCardsBeforeRequest"]).data;
+  if (failed === undefined) invalid = true;
+  else if (failed >= 2) reasons.push("multipleFailedCards");
+
+  const collected = timestamp.safeParse(row["factsCollectedAt"]).data;
+  const age = collected === undefined ? NaN : evaluatedAt - Date.parse(collected);
+  if (Number.isSafeInteger(evaluatedAt) && Number.isFinite(age) && age >= 0) {
+    if (age > 24 * hour) reasons.push("staleFacts");
+  } else {
+    invalid = true;
+  }
+  if (invalid) reasons.push("invalidFacts");
+
+  const classification: "plain" | "read" = reasons.length === 0 ? "plain" : "read";
+  return {
+    requestId: id ?? null,
+    accountIds,
+    classification,
+    reasons,
+  };
+}
+
+export function triageDeletions(rows: readonly unknown[], evaluatedAt: number) {
+  const requests = rows.map((row) => classifyDeletion(row, evaluatedAt));
+  const byReason: Partial<Record<Reason, number>> = {};
+  let plain = 0;
+  for (const request of requests) {
+    if (request.classification === "plain") plain++;
+    for (const reason of request.reasons) {
+      byReason[reason] = (byReason[reason] ?? 0) + 1;
+    }
+  }
+  const total = requests.length;
+  return { requests, summary: { total, plain, read: total - plain, byReason } };
+}
