@@ -23,6 +23,7 @@ import {
 import { LessonProgressProvider } from "../progress/lesson-progress-provider";
 import type { CourseForPage } from "./course";
 import { CourseCurriculum, courseDurationLabel } from "./course-lesson-list";
+import { isHlsStream } from "./hls-stream";
 import { lessonRequiresAccess } from "./lesson-access";
 import { LessonHtmlVideo } from "./lesson-html-video";
 import { LessonMuxPlayer } from "./lesson-mux-player";
@@ -174,6 +175,11 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   const videoUrl = playback?.hlsUrl ?? playback?.dashUrl ?? null;
   const playbackId = playback?.muxPlaybackId ?? null;
   const canWatch = Boolean(playbackId || videoUrl);
+  const playerSource = playbackId
+    ? { playbackId }
+    : videoUrl && isHlsStream(videoUrl)
+      ? { src: videoUrl }
+      : null;
   const videoState = canWatch
     ? "allowed"
     : lesson.hasVideo && !accessGranted
@@ -182,11 +188,11 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
 
   return (
     <>
-      {canWatch && playbackId ? (
+      {canWatch && playerSource ? (
         <LessonMuxPlayer
           lessonResourceId={lesson.id}
-          playbackId={playbackId}
           poster={playback?.posterUrl ?? lesson.videoPosterUrl}
+          source={playerSource}
           title={lesson.title}
           videoId={lesson.videoResourceId ?? lesson.id}
         />

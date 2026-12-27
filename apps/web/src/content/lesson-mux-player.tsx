@@ -9,14 +9,15 @@ import { usePauseWhenHidden } from "./use-pause-when-hidden";
 
 export function LessonMuxPlayer({
   lessonResourceId,
-  playbackId,
   poster,
+  source,
   title,
   videoId,
 }: {
   lessonResourceId: string;
-  playbackId: string;
   poster: string | null;
+  // A stream on another host has no playback id. Mux gets no viewing data for it.
+  source: { playbackId: string } | { src: string };
   title: string;
   videoId: string;
 }) {
@@ -34,7 +35,8 @@ export function LessonMuxPlayer({
       // Remount per video: client-side navigation between lessons can
       // reuse this component instance, and mux-player keeps the old
       // stream's audio running when playback-id changes mid-playback.
-      key={playbackId}
+      key={"src" in source ? source.src : source.playbackId}
+      aria-label={`${title} video`}
       className="egghead-video breakout"
       data-video-state="allowed"
       defaultHiddenCaptions
@@ -47,7 +49,7 @@ export function LessonMuxPlayer({
       onEnded={() => {
         completeLesson(lessonResourceId, "lesson_player_ended");
       }}
-      playbackId={playbackId}
+      {...source}
       playbackRates={[0.75, 1, 1.25, 1.5, 1.75, 2]}
       {...(poster ? { placeholder: poster, poster } : {})}
       preload="metadata"
