@@ -332,6 +332,16 @@ void test("routing table: every route and reason, index before the CB account", 
       { hits: [hit(1)], linkedElsewhere: true },
       { kind: "rails", reason: "rails_id_already_linked" },
     ],
+    // The index still lists the old address of a member who came from Rails and
+    // was moved here: their account keeps its Rails id.
+    [
+      { former: true, hits: [hit(1)], linkedElsewhere: true },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [
+      { former: true, hits: [hit(1, true)], linkedElsewhere: true },
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
     // An address a recorded change moved a member off starts no account and no
     // link, whatever the index says. Whoever holds it now is still a member.
     [
