@@ -50,6 +50,8 @@ it("leaves a lesson's redirect alone, and looks for nothing else", async () => {
 it.each([
   ["an article", { family: "article" }, "/other~ab1cd"],
   ["a talk", { family: "talk" }, "/other~ab1cd"],
+  // As on /<slug>: only a podcast lives under its show.
+  ["an article with a show", { family: "article", showSlug: "a-show" }, "/other~ab1cd"],
   ["a course", { family: "course" }, "/other~ab1cd"],
   ["a podcast of its own", { family: "podcast" }, "/other~ab1cd"],
   ["an episode of a show", { family: "podcast", showSlug: "a-show" }, "/a-show/other~ab1cd"],

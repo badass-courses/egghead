@@ -65,13 +65,13 @@
     "/lessons/screen-reader-navigate-a-webpage-with-voiceover-in-safari"
   ],
   "expected": {
-    "exactPage": 309,
+    "exactPage": 316,
     "parentCourse": 63,
-    "topicSearch": 1358,
+    "topicSearch": 1359,
     "instructorSearch": 72,
     "nativeIndex": 2,
     "closedMembership": 1,
-    "home": 611
+    "home": 603
   },
   "total": 2416
 }
