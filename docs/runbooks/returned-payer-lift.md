@@ -33,7 +33,9 @@ For each row, look up these Rails accounts:
 - the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
 - the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
 
-For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
+The row holds only a keyed hash. To find its member, hash the current members' addresses with the same key, in the private directory, and match on the hash. Clean up each address first, as the [runtime policy](./erasure-suppression.md#runtime-policy) says. If no member matches, do the same with the addresses in Rails. With a wrong key nothing matches, and every row looks as if it had no member. So check the key first: take a lift that names a Rails account, hash that account's address, and see that it matches the row. The address may have changed since, so try another such row if it doesn't. If none matches, stop and ask whoever owns the lifts. Output only row ids, member ids and Rails account ids. Never print or report an address, a hash or the key.
+
+For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Compare cleaned-up addresses in Rails too. If more than one account matches, keep every id. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
 
 **It's a match if either account is deleted, or its deletion has ever started:**
 
@@ -42,7 +44,11 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 
 One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
 
-**A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+
+- **If one did,** keep its id and check it like the others. Record the answer with the date. Report the row again only if something changes.
+- **If none did,** record that with the date and who decided. Keep comparing the row every day, and report it again only if something changes.
+- **If they can't tell,** it stays unresolved.
 
 Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`.
 
