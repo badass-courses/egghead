@@ -194,6 +194,52 @@ await test("fresh bridge adds only bound subject grants and existing team seats"
   assert.equal((await bridgeMismatch(f)).alarm, false);
 });
 
+await test("a bare pro grant is never the bridge's to end, whatever became of the plan beside it", async () => {
+  const f = await bridgeFixture();
+  const railsUserId = "105";
+  const row = {
+    id: ids.backingEntitlement("rails_bare_pro_active", railsUserId, railsUserId),
+    entitlementType: "egghead_all_access_subscription",
+    userId: ids.user(railsUserId),
+    organizationId: null,
+    organizationMembershipId: null,
+    sourceType: "rails_bare_pro_active",
+    sourceId: railsUserId,
+    metadata: { railsUserId },
+    expiresAt: null,
+    createdAt: null,
+    deletedAt: null,
+  };
+  const over = new Date(BRIDGE_NOW - 400 * 86_400_000).toISOString();
+  const daily = async (sourceType: string | null, status: string, mappedSourceIds: string[]) => {
+    const input = {
+      ...f,
+      rails: {
+        ...f.rails,
+        subscriptions: f.rails.subscriptions.map((sub) =>
+          Object.assign({}, sub, { status, currentPeriodEnd: over }),
+        ),
+      },
+      snapshot: {
+        ...f.snapshot,
+        entitlements: sourceType === null ? [] : [Object.assign({}, row, { sourceType })],
+        mappedSourceIds,
+      },
+    };
+    const { ops, counts } = await buildBridgePlan(input);
+    return { ops, counts, mismatch: await bridgeMismatch(input) };
+  };
+  const cases = ["active", "past_due"].flatMap((status) =>
+    [[], ["9001"]].map((mapped) => [status, mapped] as const),
+  );
+  const all = (sourceType: string | null) =>
+    Promise.all(cases.map(([status, mapped]) => daily(sourceType, status, mapped)));
+  assert.deepEqual(await all("rails_bare_pro_active"), await all(null));
+  // Another Rails grant in the same place is listed to end, so this test can fail.
+  const other = await daily("rails_legacy_subscription", "active", []);
+  assert.equal(other.counts["would-shorten-or-end"], 1);
+});
+
 await test("all suppression rows, including lifted, are exclusions; pending and open asks also hold", async () => {
   const f = await bridgeFixture();
   f.snapshot.suppressionHmacs.push(await suppressionHmac("u101@example.test", BRIDGE_KEY));

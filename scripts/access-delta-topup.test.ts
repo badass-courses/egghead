@@ -6,6 +6,7 @@ import {
   partitionBackingGrants,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import { parseOnlyUsers, selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
 import { rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
 import { analyze, buildReceipt, defaultGateInputs } from "./access-delta-run";
@@ -21,6 +22,7 @@ const empty: CbSnapshot = {
   handedOver: [],
   mappedSourceIds: [],
   movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 const base = parseRailsAccessExport(novemberExportText());
 

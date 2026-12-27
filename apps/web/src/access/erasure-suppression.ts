@@ -9,7 +9,7 @@ import { z } from "zod";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import type { getEggheadDatabase } from "../db/adapter";
-import { liftedForAccount } from "./account-lift";
+import { storedLiftOpensFor } from "./account-lift";
 
 export function runtimeSuppressionCheck(
   purpose: SuppressionPurpose,
@@ -62,14 +62,6 @@ const liftRow = z.object({
   reErasedAt: liftTime.nullable(),
 });
 type LiftRow = z.infer<typeof liftRow>;
-const opensFor = (lift: LiftRow, railsUserId: string, now: number) => {
-  const { railsReturnedAt, railsReturnedUserId } = lift;
-  return (
-    railsReturnedAt !== null &&
-    railsReturnedUserId !== null &&
-    liftedForAccount({ ...lift, railsReturnedAt, railsReturnedUserId }, railsUserId, now)
-  );
-};
 /** A lift from a sign-in names no Rails account, so it opens nothing for an import. */
 const liftedWithoutAccount = (lift: LiftRow, now: number) =>
   lift.railsReturnedUserId === null &&
@@ -125,7 +117,7 @@ export function mysqlSuppressionLookup(
       lifts ??= readLifts(db);
       const lift = (await lifts).get(hmac);
       if (lift && liftedWithoutAccount(lift, now())) lifted = true;
-      if (!lift || !opensFor(lift, railsUserId, now())) return true;
+      if (!lift || !storedLiftOpensFor(lift, railsUserId, now())) return true;
       lifted = true;
       opened.set(hmac, railsUserId);
       return false;
@@ -157,7 +149,7 @@ export function mysqlSuppressionLookup(
     const current = await readLifts(db, [...opened.keys()]);
     for (const [hmac, railsUserId] of opened) {
       const lift = current.get(hmac);
-      if (!lift || !opensFor(lift, railsUserId, now()))
+      if (!lift || !storedLiftOpensFor(lift, railsUserId, now()))
         throw new Error("A lift ended during this import. This batch stopped; run it again.");
     }
   };
