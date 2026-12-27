@@ -13,7 +13,7 @@ import {
   type TeamInviteEmailKind,
   type TeamInviteNoteKind,
 } from "../signup/signup-emails";
-import type { SignupRoute } from "../signup/signup-route";
+import type { RailsRouteReason, SignupRoute } from "../signup/signup-route";
 import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
 import { getMembershipSqlClient } from "./database";
 import type { InviteSeatState } from "./lifecycle";
@@ -58,6 +58,18 @@ export type TeamInviteSignInDeps = {
   readonly now: () => Date;
 };
 
+/** The note for an invitee we can't place. A new route reason has to choose one. */
+const NOTES: Record<Exclude<RailsRouteReason, "suppressed">, TeamInviteNoteKind> = {
+  // Ours: these pass once we fix something.
+  index_unavailable: "team_invite_unavailable",
+  flag_off: "team_invite_unavailable",
+  // Their address: it can only work with another one, or with Support's help.
+  live_rails_subscription: "team_invite_help",
+  rails_id_already_linked: "team_invite_help",
+  ambiguous_index: "team_invite_help",
+  former_address: "team_invite_help",
+};
+
 /** Where an existing account's sign-in link lands: back on its invite. */
 function signInUrl(origin: string, secret: string, inviteToken: string) {
   const url = new URL("/signin/link", origin);
@@ -76,9 +88,14 @@ function signInUrl(origin: string, secret: string, inviteToken: string) {
  *   fixed line for Support and gets a short note with Support's address: ask
  *   for another address, or try again later when the cause is ours. The note
  *   never says why, and it shares the address's send window.
- * - An existing account that already holds this seat gets nothing; any other
- *   gets an ordinary single-use sign-in link back to the invite.
+ * - Someone who already holds this seat gets nothing, whatever their route. The
+ *   route is decided before anyone looks for an account here.
+ * - Any other existing account gets an ordinary single-use sign-in link back to
+ *   the invite.
  * - A first-time invitee gets a single-use link bound to this invite.
+ * - If the block list, the account or an address change can't be read, nothing is
+ *   sent, on purpose: we can't tell whether mail is allowed, or which one is right.
+ *   The failure alert fires.
  */
 export async function planTeamInviteSignIn(
   input: {
@@ -91,16 +108,18 @@ export async function planTeamInviteSignIn(
   if ((await deps.inviteState(input.invite.subscriptionId)) !== "open") return null;
   const route = await deps.route(input.invite.email);
   const now = deps.now();
+  const seated = async (userId: string | null) =>
+    userId !== null && (await deps.holdsSeat(userId, input.invite.subscriptionId));
   if (route.kind === "rails") {
     if (route.reason === "suppressed") return null;
+    if (await seated(await deps.existingUserId(input.invite.email))) return null;
     console.warn(TEAM_INVITE_HELD, { reason: route.reason });
     if (!(await deps.reserveSend(input.invite.email, now))) return null;
-    const ours = route.reason === "index_unavailable" || route.reason === "flag_off";
-    return { kind: ours ? "team_invite_unavailable" : "team_invite_help" };
+    return { kind: NOTES[route.reason] };
   }
   if (route.kind === "existing_cb_account") {
     const userId = await deps.existingUserId(input.invite.email);
-    if (!userId || (await deps.holdsSeat(userId, input.invite.subscriptionId))) return null;
+    if (!userId || (await seated(userId))) return null;
     if (!(await deps.reserveSend(input.invite.email, now))) return null;
     const secret = await deps.issueSignInLink({ userId, now });
     return { kind: "team_invite_sign_in", url: signInUrl(input.origin, secret, input.inviteToken) };
