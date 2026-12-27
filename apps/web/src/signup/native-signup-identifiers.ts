@@ -9,6 +9,8 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   the link secret. One per identity; erasure reads it by primary key.
  * - sign-in link: identifier `signup-link:<SHA-256 of the link secret>`,
  *   token = the CB user id it signs in. Erasure finds it as a user reference.
+ * - send window: identifier `<purpose>:<identityHmac>`, token = "sent". It
+ *   limits one kind of mail to an address (coursebuilder/send-window.ts).
  */
 export const SIGNUP_CHECKOUT_TOKEN_NAMESPACE = "signup-checkout:";
 export const SIGNUP_LINK_TOKEN_NAMESPACE = "signup-link:";
@@ -27,6 +29,29 @@ export const NATIVE_SIGNUP_PARKED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
  */
 export function signupCheckoutIdentifier(identityHmac: string): string {
   return `${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}${identityHmac}`;
+}
+
+const SEND_WINDOW_PURPOSES = ["team-invite-send", "signup-held-send"] as const;
+export type SendWindowPurpose = (typeof SEND_WINDOW_PURPOSES)[number];
+export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: string): string {
+  return `${purpose}:${identityHmac}`;
+}
+
+/** Anyone can start one by typing an address, so it is never that person's activity. */
+export function isSendWindowRow(row: Readonly<Record<string, unknown>>): boolean {
+  const { identifier } = row;
+  return (
+    typeof identifier === "string" &&
+    SEND_WINDOW_PURPOSES.some((purpose) => identifier.startsWith(`${purpose}:`))
+  );
+}
+
+/** Every token identifier an identity's HMAC can be under. Erasure removes them all. */
+export function identityTokenIdentifiers(identityHmac: string): string[] {
+  return [
+    signupCheckoutIdentifier(identityHmac),
+    ...SEND_WINDOW_PURPOSES.map((purpose) => sendWindowIdentifier(purpose, identityHmac)),
+  ];
 }
 
 /** A sign-in link row that signs in exactly this CB user. */
