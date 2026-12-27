@@ -1218,6 +1218,18 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
         railsIdHeldByOtherCbUser: async () => true,
       },
     ],
+    // The same, once the member who has that Rails id was moved off the address.
+    [
+      "former_address",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: false }],
+        },
+        railsIdHeldByOtherCbUser: async () => true,
+        isFormerAddress: async () => true,
+      },
+    ],
   ];
   await mapInOrder(routes, async ([reason, readers]) => {
     const buyer = await guest(`r4-route-${reason}`);
@@ -1466,6 +1478,7 @@ void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before 
 // M7: a start whose route read saw no account, racing a fulfilment that
 // commits before the start takes the intent lock.
 const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
+const { continueSignupCheckout } = await import("../apps/web/src/signup/native-signup-checkout");
 
 function racingStart(
   buyer: Pick<Guest, "email">,
@@ -1474,6 +1487,8 @@ function racingStart(
   team?: { interval: "annual"; quantity: number },
   /** What Stripe says about an open order's session. */
   sessionPaid: (sessionId: string) => Promise<boolean> = async () => false,
+  /** False once this site is egghead.io. */
+  classicSells = true,
 ) {
   const minted: string[] = [];
   const plan = planSignupStartEmail(
@@ -1494,6 +1509,8 @@ function racingStart(
       identityHmac: signupIdentityHmac,
       hasHeldPayment: (identityHmac) =>
         hasHeldPayment(getMembershipSqlClient(), identityHmac, sessionPaid),
+      classicSells: () => classicSells,
+      reserveSend: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1593,7 +1610,7 @@ async function untilIdentityLockWait(
   return untilIdentityLockWait(identityHmac, deadline);
 }
 
-void test("M7: a fulfilled intent whose account moved to another address is kept too; the start goes to Rails", async () => {
+void test("M7: a fulfilled intent whose account moved to another address is kept too; the start gets no link to buy", async () => {
   const buyer = await guest("m7-moved");
   const fulfilled = await fulfil(buyer, liveRouteDeps());
   await pool.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
@@ -1601,7 +1618,7 @@ void test("M7: a fulfilled intent whose account moved to another address is kept
     fulfilled.userId,
   ]);
   const start = racingStart(buyer, async () => {});
-  assert.equal((await start.plan)?.kind, "rails_checkout");
+  assert.equal((await start.plan)?.kind, "checkout_help");
   assert.deepEqual(start.minted, []);
   assert.equal((await intentRow(buyer))?.["intentId"], buyer.intentId);
   assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
@@ -1689,8 +1706,8 @@ void test("a held payment wins over a former address, for an individual and a te
   const buyer = await guest("held-former");
   const team = { interval: "annual", quantity: 5 } as const;
   const starts = async () => [
-    (await racingStart(buyer, async () => {}).plan).kind,
-    (await racingStart(buyer, async () => {}, undefined, team).plan).kind,
+    (await racingStart(buyer, async () => {}).plan)?.kind,
+    (await racingStart(buyer, async () => {}, undefined, team).plan)?.kind,
   ];
   // The member is moved off this address while its checkout is open.
   await pool.query(
@@ -1701,7 +1718,8 @@ void test("a held payment wins over a former address, for an individual and a te
     kind: "rails",
     reason: "former_address",
   });
-  assert.deepEqual(await starts(), ["rails_checkout", "team_support"]);
+  // Their membership is here, so they aren't sent to buy on the existing site.
+  assert.deepEqual(await starts(), ["checkout_help", "team_support"]);
   // The payment lands, and is parked because of the move.
   await rejectsWith(fulfil(buyer, liveRouteDeps()), "signup-park-rails");
   assert.equal((await state(buyer))?.["state"], "parked");
@@ -1712,6 +1730,172 @@ void test("a held payment wins over a former address, for an individual and a te
     [buyer.identityHmac],
   );
   assert.deepEqual(await starts(), ["payment_received", "payment_received"]);
+});
+
+/** Why native sign-up can't take an address, and the email it gets after the
+ * switch when nothing has been paid. */
+const HELD_ROUTES: readonly (readonly [string, Parameters<typeof deps>[0], string])[] = [
+  ["ambiguous_index", { hits: twoRailsIds() }, "checkout_help"],
+  ["live_rails_subscription", { hits: twoRailsIds(true).slice(0, 1) }, "checkout_help"],
+  ["index_unavailable", { completedAt: 0 }, "checkout_unavailable"],
+];
+function twoRailsIds(hasLiveRailsSubscription = false) {
+  return [railsId(), railsId()].map((id) => {
+    const railsUserId = parseRailsUserId(id);
+    assert.ok(railsUserId);
+    return { railsUserId, hasLiveRailsSubscription };
+  });
+}
+const setState = (buyer: Guest, value: string) =>
+  pool.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+    value,
+    buyer.identityHmac,
+  ]);
+
+const unasked = async () => assert.fail("asked Stripe about an order with no open checkout");
+
+void test("after the switch, neither checkout email goes to a buyer whose payment we know of, or can't rule out", async () => {
+  await mapInOrder(HELD_ROUTES, async ([reason, options, email]) => {
+    const buyer = await guest("held-email");
+    const { routeReaders } = deps(options);
+    assert.deepEqual(await resolvePaidSignupRouteForTest(buyer.email, routeReaders), {
+      kind: "rails",
+      reason,
+    });
+    const start = (sessionPaid: () => Promise<boolean>) =>
+      racingStart(buyer, async () => {}, routeReaders, undefined, sessionPaid, false).plan.then(
+        (result) => result?.kind,
+      );
+    // On record as paid: Stripe has nothing to add.
+    await mapInOrder(["parked", "paid_pending", "pay_parked"], async (paid) => {
+      await setState(buyer, paid);
+      assert.equal(await start(unasked), "payment_received", `${reason} ${paid}`);
+    });
+    // A checkout an earlier link opened: Stripe says whether it was paid. No
+    // answer sends nothing.
+    await mapInOrder(["session_open", "pay_open"], async (open) => {
+      await setState(buyer, open);
+      assert.equal(await start(async () => true), "payment_received", `${reason} ${open}`);
+      assert.equal(await start(async () => false), email, `${reason} ${open}`);
+      await assert.rejects(
+        start(async () => {
+          throw new Error("Stripe didn't answer");
+        }),
+        /Stripe didn't answer/,
+      );
+    });
+    // Nobody has been sent to pay yet, or the order is over.
+    await mapInOrder(["started", "opening", "pay_opening", "pay_expired"], async (unpaid) => {
+      await setState(buyer, unpaid);
+      assert.equal(await start(unasked), email, `${reason} ${unpaid}`);
+    });
+  });
+});
+
+/** The checkout link's click, with everything but Stripe and the mail real. */
+async function clickAfter(
+  buyer: Guest,
+  sessionPaid: () => Promise<boolean>,
+  beforeRestart: () => Promise<void> = async () => {},
+) {
+  const link = await store.issueSignupCheckoutLink(writer, {
+    identityHmac: buyer.identityHmac,
+    emailNormalized: buyer.email,
+    now: new Date(),
+  });
+  assert.ok(link.kind === "issued");
+  const { routeReaders } = deps(HELD_ROUTES[0]?.[1]);
+  const emails: (string | undefined)[] = [];
+  const outcome = await continueSignupCheckout(
+    {
+      linkToken: link.linkToken,
+      selection: {
+        priceId: `${PRO_PRODUCT}-monthly`,
+        quotedCents: "2500",
+        plan: "monthly",
+        origin: "https://egghead.example",
+        country: "US",
+      },
+    },
+    {
+      lostOffer: (token, now) => store.quotedLinkLostOffer(writer, String(token), now),
+      settleTeam: async () => "proceed",
+      claim: (linkToken, now) => store.claimSignupCheckoutLink(writer, { linkToken, now }),
+      takeForReissue: async () => assert.fail("reissued"),
+      reissue: async () => assert.fail("reissued"),
+      route: (email) => resolvePaidSignupRouteForTest(email, routeReaders),
+      restart: async ({ emailNormalized }) => {
+        assert.equal(emailNormalized, buyer.email);
+        await beforeRestart();
+        const start = racingStart(
+          buyer,
+          async () => {},
+          routeReaders,
+          undefined,
+          sessionPaid,
+          false,
+        );
+        emails.push((await start.plan)?.kind);
+      },
+      // The email says this request wasn't charged, so it never opens a checkout.
+      open: async () => assert.fail("opened a checkout"),
+      now: () => new Date(),
+    },
+  );
+  assert.deepEqual(outcome, { kind: "check_email" });
+  return emails;
+}
+
+void test("a click that can't go on opens no checkout, and still asks about the one an earlier link opened", async () => {
+  // The first link: nothing was ever opened for this buyer.
+  const fresh = await guest("click-fresh");
+  await setState(fresh, "started");
+  assert.deepEqual(await clickAfter(fresh, unasked), ["checkout_help"]);
+  const buyer = await guest("click-earlier");
+  assert.deepEqual(await clickAfter(buyer, async () => false), ["checkout_help"]);
+  // The earlier checkout stays on record, so its payment is still delivered or held.
+  assert.deepEqual(
+    [(await intentRow(buyer))?.["state"], (await intentRow(buyer))?.["sessionId"]],
+    ["session_open", buyer.sessionId],
+  );
+  assert.deepEqual(await clickAfter(buyer, async () => true), ["payment_received"]);
+  // Its payment is recorded between this click and its email.
+  const late = await guest("click-late");
+  assert.deepEqual(
+    await clickAfter(
+      late,
+      async () => false,
+      async () => void (await setState(late, "parked")),
+    ),
+    ["payment_received"],
+  );
+});
+
+void test("two starts at once: a payment for one that lands after the other read its route is still seen", async () => {
+  await mapInOrder(HELD_ROUTES, async ([reason, options, email]) => {
+    const { routeReaders } = deps(options);
+    const second = async (paid: boolean) => {
+      const buyer = await guest("two-starts");
+      let complete = false;
+      const start = racingStart(
+        buyer,
+        async () => {
+          // The other start's link: its checkout, already open, is paid now.
+          complete = paid;
+        },
+        routeReaders,
+        undefined,
+        async (sessionId) => {
+          assert.equal(sessionId, buyer.sessionId);
+          return complete;
+        },
+        false,
+      );
+      return (await start.plan)?.kind;
+    };
+    assert.equal(await second(true), "payment_received", reason);
+    assert.equal(await second(false), email, reason);
+  });
 });
 
 void test("legacy guest delivery cannot grant or park a versioned payment", async () => {
