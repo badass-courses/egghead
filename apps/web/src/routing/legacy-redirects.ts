@@ -33,6 +33,7 @@ export type RetiredRoute = {
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
 import contentGaps from "./content-gap-redirects.json";
+import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
 // Finite public content gaps captured from the live sitemaps and 720h request
@@ -54,6 +55,12 @@ const contentGapRedirects = new Map<string, string>(
 export function contentGapDestination(pathname: string): string | undefined {
   const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   return contentGapRedirects.get(path);
+}
+
+// The proxy sends these, not a Next redirect: Next copies the whole query to
+// the destination, and these are other sites.
+export function courseHomeDestination(pathname: string): string | undefined {
+  return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
 }
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";

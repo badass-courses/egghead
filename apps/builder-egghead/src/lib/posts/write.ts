@@ -97,7 +97,12 @@ export async function createPost(input: NewPost) {
 		...data,
 		createdById: session.user.id,
 	})
-	await inngest.send({ name: POST_CREATED_EVENT, data: { post } })
+	try {
+		await inngest.send({ name: POST_CREATED_EVENT, data: { post } })
+	} catch (error) {
+		// The post exists. An error here would send its author off to make another.
+		console.error(`Post ${post.id} created, but its event was not sent`, error)
+	}
 	revalidateTag('posts', 'max')
 	return post
 }

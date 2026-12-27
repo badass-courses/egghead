@@ -8,8 +8,28 @@ import { GrantMapTransactionError } from "../apps/web/src/subscriptions/grants/f
 import { planGrantMapping } from "../apps/web/src/subscriptions/grants/mapping";
 import type { GrantConnection } from "../apps/web/src/subscriptions/grants/mysql-store";
 
+// A local server's Unix socket (as root), or a loopback URL such as CI's MySQL service.
 const socketPath = process.env["GRANT_FILL_MYSQL_SOCKET"] ?? "";
-if (!socketPath) throw new Error("Explicit local GRANT_FILL_MYSQL_SOCKET required");
+const serverUrl = process.env["GRANT_FILL_MYSQL_URL"] ?? "";
+if (!socketPath && !serverUrl)
+  throw new Error("Explicit local GRANT_FILL_MYSQL_SOCKET or GRANT_FILL_MYSQL_URL required");
+const server = serverUrl ? new URL(serverUrl) : undefined;
+if (
+  server &&
+  (server.protocol !== "mysql:" ||
+    !["127.0.0.1", "localhost"].includes(server.hostname) ||
+    !["", "/"].includes(server.pathname) ||
+    server.search)
+)
+  throw new Error("GRANT_FILL_MYSQL_URL must be a loopback MySQL server with no database");
+const connectTo = server
+  ? {
+      host: server.hostname,
+      port: Number(server.port || 3306),
+      user: decodeURIComponent(server.username),
+      password: decodeURIComponent(server.password),
+    }
+  : { socketPath, user: "root" };
 const schema =
   (await readFile("apps/builder-egghead/test/fixtures/live-schema.sql", "utf8")).match(
     /^CREATE TABLE `GrantSubscriptionMap`[\s\S]*?;/m,
@@ -24,7 +44,7 @@ const plan = planGrantMapping(
   rows,
 );
 async function fixture(run: (db: mysql.Connection) => Promise<void>) {
-  const db = await mysql.createConnection({ socketPath, user: "root", multipleStatements: false });
+  const db = await mysql.createConnection({ ...connectTo, multipleStatements: false });
   const database = "grant_fill_" + randomBytes(8).toString("hex");
   await db.query("CREATE DATABASE `" + database + "`");
   try {

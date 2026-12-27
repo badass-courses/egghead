@@ -175,6 +175,7 @@ vi.mock("../../src/progress/resource-progress", () => ({
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
   ANONYMOUS_LESSON_LIMIT: 3,
   readAnonymousCompletedLessonIds: async () => [],
+  hasLessonsToSaveFor: async () => false,
   anonymousLessonAccess: async () => ({ canWatch: true }),
 }));
 vi.mock("../../src/progress/lesson-progress-action", () => ({ setLessonCompletion: vi.fn() }));
@@ -201,6 +202,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 }));
 vi.mock("../../src/signup/native-signup-runtime", () => ({
   nativeSignupStartAvailable: () => true,
+  buyerHasHeldPayment: async () => false,
   signupIdentityHmac: async () => "fixture",
   runtimeSignupStartDeps: ports.signup,
 }));

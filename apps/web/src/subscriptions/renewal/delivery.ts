@@ -1,5 +1,6 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { liftedForAccount } from "../../access/account-lift";
 import { isEmailDeliveryEnabled, type OutboundEmail } from "../../coursebuilder/email-delivery";
 import { isReadOnlyBeta } from "../../runtime";
 import { WEB_PROJECT } from "../production";
@@ -31,17 +32,47 @@ export function renewalEmail(recipient: RenewalRecipient): OutboundEmail {
   };
 }
 const tombstones = z.tuple([
-  z.array(z.object({ liftedAt: z.date().nullable(), reErasedAt: z.date().nullable() })),
+  z.array(
+    z.object({
+      liftedAt: z.date().nullable(),
+      railsReturnedAt: z.date().nullable(),
+      railsReturnedUserId: z.string().nullable(),
+      reErasedAt: z.date().nullable(),
+    }),
+  ),
   z.unknown(),
 ]);
 
-/** Named subscription-renewal purpose: lifted alone never authorizes old subscriptions. */
+/** Throws when the address can't be hashed, the query fails, or a row isn't what the
+ * schema says. */
+async function suppressionRows(db: RenewalSql, email: string, key: string) {
+  const hmac = await suppressionHmac(email, key);
+  return tombstones.parse(
+    await db.execute(
+      "SELECT liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
+      [hmac],
+    ),
+  )[0];
+}
+
+/** Mail about someone's own plan: its renewal notice and its receipts. A lifted address
+ * gets it in two cases only. Either the plan started after the lift, or the lift names
+ * the Rails account that owns the plan. The address is the owner's address today. */
 export function renewalSuppression(input: {
   db: RenewalSql;
   key: string | undefined;
+  /** Who owns the plan on Rails. Null when nobody knows, which opens no older plan. */
+  ownerRailsUserId: string | null;
   subscriptionCreated: number;
   now: () => number;
+  /** Told when there is no real answer: the address's row couldn't be read, or the plan
+   * starts later than our clock says it is. The answer is still "suppressed". */
+  onUnreadable?: () => void;
 }) {
+  const unanswered = () => {
+    input.onUnreadable?.();
+    return true;
+  };
   return async (email: string): Promise<boolean> => {
     try {
       const now = input.now();
@@ -52,27 +83,39 @@ export function renewalSuppression(input: {
         !Number.isFinite(now) ||
         input.subscriptionCreated * 1000 > now
       )
-        return true;
-      const hmac = await suppressionHmac(email, input.key);
-      const rows = tombstones.parse(
-        await input.db.execute(
-          "SELECT liftedAt, reErasedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
-          [hmac],
-        ),
-      )[0];
+        return unanswered();
+      const rows = await suppressionRows(input.db, email, input.key).catch(() => null);
+      if (rows === null) return unanswered();
       if (rows.length === 0) return false;
-      return rows.some(
-        (row) =>
+      return rows.some((row) => {
+        if (
           row.liftedAt === null ||
           !Number.isFinite(row.liftedAt.getTime()) ||
           row.liftedAt.getTime() > now ||
           (row.reErasedAt !== null &&
             (!Number.isFinite(row.reErasedAt.getTime()) ||
-              row.reErasedAt.getTime() >= row.liftedAt.getTime())) ||
-          input.subscriptionCreated * 1000 <= row.liftedAt.getTime(),
-      );
+              row.reErasedAt.getTime() >= row.liftedAt.getTime()))
+        )
+          return true;
+        if (input.subscriptionCreated * 1000 > row.liftedAt.getTime()) return false;
+        return (
+          input.ownerRailsUserId === null ||
+          row.railsReturnedAt === null ||
+          row.railsReturnedUserId === null ||
+          !liftedForAccount(
+            {
+              liftedAt: row.liftedAt.toISOString(),
+              railsReturnedAt: row.railsReturnedAt.toISOString(),
+              railsReturnedUserId: row.railsReturnedUserId,
+              reErasedAt: row.reErasedAt?.toISOString() ?? null,
+            },
+            input.ownerRailsUserId,
+            now,
+          )
+        );
+      });
     } catch {
-      return true;
+      return unanswered();
     }
   };
 }
@@ -110,6 +153,7 @@ export async function sendRenewalNotice(input: {
   const suppressed = renewalSuppression({
     db: input.db,
     key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    ownerRailsUserId: input.recipient.legacyUserId,
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
   });

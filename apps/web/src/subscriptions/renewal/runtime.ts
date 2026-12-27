@@ -4,7 +4,7 @@ import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { renewalSendingEnabled, sendRenewalNotice, renewalSuppression } from "./delivery";
 import { renewalStripeSubscriptions } from "./stripe";
 import { createRenewalJournal } from "./journal";
-import { renewalRecipient } from "./recipient";
+import { renewalRecipient, type RenewalRecipient } from "./recipient";
 import type { RenewalDeps, RenewalReadDeps } from "./handler";
 
 export { renewalSendingEnabled };
@@ -41,10 +41,14 @@ export async function renewalReadDependencies(
     await db.execute("SET SESSION TRANSACTION READ ONLY");
     return {
       deps: renewalReadPorts(db, key),
-      suppressed: (email: string, created: number) =>
-        renewalSuppression({ db, key: hmacKey, subscriptionCreated: created, now: Date.now })(
-          email,
-        ),
+      suppressed: (recipient: Pick<RenewalRecipient, "email" | "legacyUserId">, created: number) =>
+        renewalSuppression({
+          db,
+          key: hmacKey,
+          ownerRailsUserId: recipient.legacyUserId,
+          subscriptionCreated: created,
+          now: Date.now,
+        })(recipient.email),
       close: () => db.end(),
     };
   } catch (error) {

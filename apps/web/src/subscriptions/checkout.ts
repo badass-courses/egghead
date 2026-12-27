@@ -1,6 +1,6 @@
 import { discountKey, type DiscountTerms } from "@egghead/discounts/catalog";
 import { matchesDiscountSession } from "@egghead/discounts/stripe";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -28,8 +28,10 @@ import {
 } from "./checkout-reservation";
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import { ensurePersonalOrganization } from "./personal-organization";
+import { buyerHasHeldPayment } from "../signup/native-signup-runtime";
 import {
   checkoutSupportReference,
+  logFingerprint,
   reportSubscriptionReceipt,
   FixedMessageError,
   safeErrorSummary,
@@ -133,7 +135,7 @@ async function reserveSubscriptionCheckout(
       error: safeErrorSummary(error),
       organizationId,
       productId,
-      sessionFingerprint: createHash("sha256").update(first.sessionId).digest("hex").slice(0, 12),
+      sessionFingerprint: checkoutSupportReference(first.sessionId),
     });
     return { kind: "pending" } as const;
   }
@@ -145,8 +147,10 @@ async function reserveSubscriptionCheckout(
 /**
  * Close one of this buyer's individual checkout sessions through builder, after
  * checking in Stripe that it is this reservation's. Returns the status builder
- * read back: `expired`, or `complete` when it was already paid. Builder refuses
- * (throws) an open session that already has a payment or a subscription.
+ * read back: `expired`, or `complete` when it was already paid. Builder closes an
+ * open, unpaid session, including one whose card was declined, and answers
+ * `expired` only once nothing of it can be paid: its plan has ended and every
+ * invoice is void. Anything else it refuses (throws).
  */
 export async function closeIndividualCheckout(
   payments: StripePaymentAdapter,
@@ -330,6 +334,11 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
     if (!account?.verified || !account.imported || account.email !== user.email)
       return { status: "refused", reason: "contact-support" } as const;
   }
+  // They've paid already, and access is still on its way. Support finishes it.
+  // Read before access: a delivery gives access and closes the order in one
+  // step, so one that lands between the reads is seen by whichever comes next.
+  if (await buyerHasHeldPayment(user.email))
+    return { status: "refused", reason: "contact-support" } as const;
   const currentSubscription = await getCurrentSubscriptionForUser(user.id);
   if (currentSubscription) {
     return { status: "refused", reason: "existing" } as const;
@@ -450,6 +459,13 @@ export async function createMembershipCheckout(input: {
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
+    // An abandoned team checkout leaves a mirror that never expires on its own,
+    // and a declined team card leaves a plan the billing check refuses. Settle
+    // this buyer's own team attempt first; the billing check below still runs.
+    // Imported here: team checkout already imports this module.
+    const { settleTeamMirror } = await import("./team-mirror-settle");
+    if ((await settleTeamMirror(services, user, input.requestOrigin)) === "pending")
+      return { status: "refused", reason: "checkout-pending" } as const;
     const customer = await findMembershipCustomer(
       db,
       user.id,
@@ -515,6 +531,9 @@ export async function createMembershipCheckout(input: {
       quantity,
       origin,
       live: configuration.live,
+      ...(checkoutReservation.checkoutExpiresAt
+        ? { expiresAt: checkoutReservation.checkoutExpiresAt }
+        : {}),
     };
     const session = configuration.live
       ? await builderCheckout({
@@ -529,6 +548,10 @@ export async function createMembershipCheckout(input: {
           stripePriceId: stripePrice.id,
           country: checkoutReservation.country,
           attempt: checkoutReservation.token,
+          // Only as the reservation pinned it: an older attempt replays without one.
+          ...(checkoutReservation.checkoutExpiresAt
+            ? { expiresAt: checkoutReservation.checkoutExpiresAt }
+            : {}),
         })
       : await payments.stripe.checkout.sessions.create(hostedMembershipCheckout(order), {
           idempotencyKey: subscriptionCheckoutIdempotencyKey(checkoutReservation.token),
@@ -570,10 +593,7 @@ export async function createMembershipCheckout(input: {
       productId,
       priceId,
       quantity,
-      reservationFingerprint: createHash("sha256")
-        .update(checkoutReservation.token)
-        .digest("hex")
-        .slice(0, 12),
+      reservationFingerprint: logFingerprint(checkoutReservation.token),
     });
     throw error;
   }

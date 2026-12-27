@@ -68,7 +68,6 @@ vi.mock('@/inngest/functions/post-event-purchase', () => ({
 
 const retired = [
 	'sync-post-to-egghead',
-	'sync-posts-to-egghead-lessons',
 	'egghead video resource created sync',
 ]
 const retained = [

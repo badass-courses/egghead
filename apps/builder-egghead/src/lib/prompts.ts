@@ -32,7 +32,9 @@ export const PromptSchema = ContentResourceSchema.merge(
 			slug: z.string(),
 			state: PromptStateSchema.default('draft'),
 			visibility: PromptVisibilitySchema.default('unlisted'),
-			model: z.string().default(env.OPENAI_MODEL_ID),
+			// Read when needed: the prompt editor loads this in the browser, where
+			// reading a server setting throws.
+			model: z.string().default(() => env.OPENAI_MODEL_ID),
 			provider: z.string().default('openai'),
 			forResourceType: z.string().optional().default('any'),
 		}),

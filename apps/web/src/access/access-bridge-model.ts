@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { HandedOverTeam } from "./handed-over";
+import type { LegacyAccountReview } from "./rails-access-delta";
 
 const text = z.string().min(1);
 export function indexBridgeRows<T>(items: readonly T[], key: (item: T) => string) {
@@ -75,6 +77,8 @@ export type BridgeSnapshot = {
   }[];
   /** Skip mappings even while the writer is off, so activation cannot overlap. */
   mappedSourceIds: string[];
+  /** Teams CourseBuilder owns, from the same markers the import reads. */
+  handedOver: HandedOverTeam[];
   writerEnabled: boolean;
 };
 export const pendingSchema = z.strictObject({
@@ -206,7 +210,22 @@ const planSchema = z.strictObject({
   ops: z.array(opSchema),
 });
 export type BridgePlan = z.infer<typeof planSchema>;
-export type BridgeDraft = BridgePlan & { held: BridgeHeld[]; would: BridgeWould[] };
+/**
+ * An old subscription's grant beside an account plan, for a person to look at.
+ * `account_grant_missing`: covered, but the dated grant can't be made yet, so
+ * the old one is given if it can be. `account_grant_held`: the dated one is held
+ * on purpose (the grant writer, the exhausted list, or a row or membership that
+ * doesn't match), so the old one isn't given either.
+ */
+export type BridgeLegacyReview = Omit<LegacyAccountReview, "reason"> & {
+  userId: string;
+  reason: LegacyAccountReview["reason"] | "account_grant_missing" | "account_grant_held";
+};
+export type BridgeDraft = BridgePlan & {
+  held: BridgeHeld[];
+  would: BridgeWould[];
+  legacyReview: BridgeLegacyReview[];
+};
 
 export function bridgeHash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -236,7 +255,7 @@ export function sameGrant(a: BridgeGrant | null, b: BridgeGrant | null): boolean
     : sameBridgeExpiry(a.expiresAt, b.expiresAt) && sameGrantScope(a, b);
 }
 export function freezeBridgePlan(draft: BridgeDraft) {
-  const { held: _held, would: _would, ...data } = draft;
+  const { held: _held, would: _would, legacyReview: _legacyReview, ...data } = draft;
   const plan = planSchema.parse(data);
   const serialized = `${canonicalBridge(plan)}\n`;
   return { plan, text: serialized, hash: bridgeHash(serialized) };
@@ -259,6 +278,30 @@ export function assertBridgeFresh(at: string, now: number, maxAgeMs: number) {
     now - timestamp > maxAgeMs
   )
     throw new Error("stale or future bridge evidence");
+}
+/**
+ * The exhausted-retry list, checked: fresh by the given clock, captured before
+ * Rails was exported, and no subscription named twice. The bridge and the full
+ * import share it. Returns the Rails account subscription ids.
+ */
+export function exhaustedPlanIds(
+  input: z.infer<typeof exhaustedSchema>,
+  exportedAt: string,
+  now: number,
+  maxAgeMs: number,
+): ReadonlySet<string> {
+  const exhausted = exhaustedSchema.parse(input);
+  assertBridgeFresh(exhausted.capturedAt, now, maxAgeMs);
+  if (Date.parse(exhausted.capturedAt) > Date.parse(exportedAt))
+    throw new Error("exhausted retry capture is later than Rails snapshot");
+  const planIds = new Set(exhausted.pairs.map((pair) => pair.railsAccountSubscriptionId));
+  if (
+    new Set(exhausted.pairs.map((pair) => pair.stripeSubscriptionId)).size !==
+      exhausted.pairs.length ||
+    planIds.size !== exhausted.pairs.length
+  )
+    throw new Error("ambiguous exhausted retry binding");
+  return planIds;
 }
 export function emptyBridgeCounts(): z.infer<typeof countsSchema> {
   return {

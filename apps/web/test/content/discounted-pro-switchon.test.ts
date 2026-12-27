@@ -50,6 +50,9 @@ vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: ports.subscription,
   hasLibraryAccess: ports.covered,
 }));
+vi.mock("../../src/signup/native-signup-runtime", () => ({
+  buyerHasHeldPayment: async () => false,
+}));
 vi.mock("../../src/subscriptions/personal-organization", () => ({
   ensurePersonalOrganization: ports.organization,
 }));

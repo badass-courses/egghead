@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { retiredMemberFeed } from "./feeds/retired";
 import {
   contentGapDestination,
+  courseHomeDestination,
   legacyPricingDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
@@ -47,6 +48,10 @@ export function proxy(request: NextRequest) {
           status: 307,
           headers: PRIVATE_HEADERS,
         });
+    }
+    const home = courseHomeDestination(pathname);
+    if (home && publicRead) {
+      return NextResponse.redirect(home, { status: 308, headers: PRIVATE_HEADERS });
     }
     const destination = contentGapDestination(pathname);
     if (destination && publicRead) {

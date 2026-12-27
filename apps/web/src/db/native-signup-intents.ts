@@ -18,6 +18,10 @@ export const HELD_PAYMENT_STATES = ["parked", "paid_pending", "pay_parked"] as c
 export function isHeldPayment(state: string) {
   return HELD_PAYMENT_STATES.some((value) => value === state);
 }
+/** A checkout this buyer can still pay, or has just paid: only Stripe knows. */
+export function isOpenPayment(state: string) {
+  return state === "session_open" || state === "pay_open";
+}
 export function isPaymentState(state: string) {
   return PAYMENT_STATES.some((value) => value === state);
 }

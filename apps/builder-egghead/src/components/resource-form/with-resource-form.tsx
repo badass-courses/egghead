@@ -1,5 +1,4 @@
 import * as React from 'react'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { ResourceType as ResourceTypeFromTypes } from '@/lib/resource-types'
 import { ResourceCreationConfig } from '@/lib/resources'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
@@ -12,6 +11,7 @@ import { ContentResource } from '@coursebuilder/core/schemas'
 import { EditResourcesForm } from '@coursebuilder/ui/resources-crud/edit-resources-form'
 import { ResourceTool } from '@coursebuilder/ui/resources-crud/edit-resources-tool-panel'
 
+import { noAssistant } from './no-assistant'
 import { ResourceProvider } from './resource-context'
 
 /**
@@ -316,17 +316,7 @@ export function withResourceForm<
 						// ) : null
 						null
 					}
-					availableWorkflows={[
-						{
-							value: `${config.resourceType}-chat-default`,
-							label: `${config.resourceType.charAt(0).toUpperCase() + config.resourceType.slice(1)} Chat`,
-							default: true,
-						},
-					]}
-					sendResourceChatMessage={sendResourceChatMessage}
-					// Required by the package, but only its AI assistant uses it, and that
-					// needs the live-update service, which has shut down.
-					hostUrl=""
+					{...noAssistant}
 					user={session?.user}
 					tools={tools}
 					theme={forcedTheme || theme}

@@ -28,6 +28,7 @@ vi.mock("../../src/server/auth", () => ({ signIn: vi.fn(), signOut: vi.fn() }));
 vi.mock("../../src/server/self-service-sign-in", () => ({ signInFromOwnForm: vi.fn() }));
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
   readAnonymousCompletedLessonIds: async () => [],
+  hasLessonsToSaveFor: async () => false,
 }));
 vi.mock("../../src/progress/resource-progress", () => ({
   readCompletedResourceIdsForUser: vi.fn(),

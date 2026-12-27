@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation'
 import { createAppAbility } from '@/ability'
-import { PostUploader } from '@/app/(content)/posts/_components/post-uploader'
+import { VideoUploader } from '@/components/resources-crud/video-uploader'
 import { NewResourceWithVideoForm } from '@/components/resources-crud/new-resource-with-video-form'
 import { PostType } from '@/lib/posts'
 import { createPost } from '@/lib/posts-query'
@@ -48,7 +48,7 @@ export function CreatePost() {
 				>
 					{(handleSetVideoResourceId: (id: string) => void) => {
 						return (
-							<PostUploader setVideoResourceId={handleSetVideoResourceId} />
+							<VideoUploader setVideoResourceId={handleSetVideoResourceId} />
 						)
 					}}
 				</NewResourceWithVideoForm>

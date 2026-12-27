@@ -25,6 +25,7 @@ vi.mock("next/headers", () => ({
     const { ResponseCookies } = await import("next/dist/compiled/@edge-runtime/cookies");
     const jar = new ResponseCookies(boundary.responseHeaders);
     return {
+      get: (name: string) => boundary.cookies.get(name),
       getAll: () => [...boundary.cookies].map(([name, value]) => ({ name, value: value.value })),
       set: (name: string, value: string, options: Partial<ResponseCookie>) => {
         boundary.cookies.set(name, { value, options });
@@ -47,6 +48,7 @@ vi.mock("mysql2/promise", async (importOriginal) => {
     )
       throw new Error(`synthetic connection reset during ${sql} with ${JSON.stringify(params)}`);
     if (sql.startsWith("update `egghead_ErasureSuppression`")) return [{ affectedRows: 0 }, []];
+    if (sql.includes("AS railsReturnedAt")) return [[], []];
     if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
     if (sql.includes("from `egghead_ErasureSuppression`"))
       return [params.includes(boundary.digest) ? [[boundary.digest]] : [], []];
@@ -491,6 +493,109 @@ it.skipIf(!mysqlUrl)(
     expect(stripeReads.length).toBeGreaterThan(0);
     expect(fetchEmail).not.toHaveBeenCalled();
     expect(await tokenCount()).toBe(0);
+  },
+);
+
+// Someone deleted a spare account, then moved the account they pay with onto its
+// address. The lift lets that account in. It must not hand it anything of the
+// spare's, or turn any mail back on.
+it.skipIf(!mysqlUrl)(
+  "a lifted kept account signs in with its own access, and nothing of the deleted account comes back",
+  async () => {
+    if (!mysqlUrl) throw new Error("Native MySQL only");
+    const { NextRequest } = await import("next/server");
+    const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
+    const { sendEmail } = await import("../../src/coursebuilder/email-delivery");
+    const { KEPT_EMAIL, KEPT_ID, openKeptAccount } = await import("./kept-account-lift");
+    const kept = await openKeptAccount(mysqlUrl, KEY);
+    const requestLink = async () => {
+      const csrf = await GET(new NextRequest(`${BASE}/api/auth/csrf`));
+      const body: unknown = await csrf.json();
+      const csrfToken = String(Reflect.get(Object(body), "csrfToken"));
+      const cookie = csrf.headers
+        .getSetCookie()
+        .map((value) => value.split(";").at(0))
+        .join("; ");
+      fetchEmail.mockClear();
+      await POST(
+        new NextRequest(`${BASE}/api/auth/signin/postmark`, {
+          method: "POST",
+          headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ email: KEPT_EMAIL, csrfToken, callbackUrl: BASE }),
+        }),
+      );
+      return fetchEmail.mock.calls.length;
+    };
+    try {
+      await kept.seed();
+      const start = await kept.everything();
+      expect(await requestLink()).toBe(0);
+      expect(await kept.bridge()).toEqual({ subjects: [], written: 0 });
+      expect(await kept.everything()).toEqual(start);
+
+      expect(await kept.lift()).toEqual({ lifted: 1, liftedKept: 1, alreadyApplied: 0 });
+      // The export still has the spare's course and basic access. Nobody gets them.
+      expect(await kept.bridge()).toEqual({ subjects: ["20"], written: 1 });
+      expect(await requestLink()).toBe(1);
+      const mail = fetchEmail.mock.calls[0]?.[1]?.body;
+      if (typeof mail !== "string") throw new Error("Expected the Postmark request body");
+      const text = String(Reflect.get(Object(JSON.parse(mail)), "TextBody"));
+      const link = /https:\/\/\S+\/api\/auth\/callback\/\S+/.exec(text)?.[0];
+      if (!link) throw new Error("The sign-in email has no link");
+      await GET(new NextRequest(link));
+
+      const after = await kept.everything();
+      const added = (table: string) =>
+        (after.get(table) ?? [])
+          .filter((row) => !start.get(table)?.includes(row))
+          .map((row): Record<string, unknown> => Object(JSON.parse(row)));
+      const removed = [...start].flatMap(([table, rows]) =>
+        rows.filter((row) => !after.get(table)?.includes(row)).map(() => table),
+      );
+      // Two rows changed in place: the suppression row, and the member's own
+      // user row, now verified. The rest are new. A used sign-in link keeps its
+      // row for a short while, as it does for everyone.
+      expect(removed.toSorted()).toEqual(["ErasureSuppression", "User"]);
+      expect([...after.keys()].filter((table) => added(table).length).toSorted()).toEqual([
+        "Entitlement",
+        "ErasureSuppression",
+        "ErasureSuppressionAudit",
+        "Session",
+        "User",
+        "VerificationToken",
+      ]);
+      expect(added("User")).toEqual([
+        expect.objectContaining({ id: KEPT_ID, email: KEPT_EMAIL, name: null }),
+      ]);
+      expect(added("Session")).toEqual([expect.objectContaining({ userId: KEPT_ID })]);
+      expect(added("Entitlement")).toEqual([
+        expect.objectContaining({ sourceType: "rails_account_subscription" }),
+      ]);
+
+      // Ordinary mail and team invites still refuse the address.
+      fetchEmail.mockClear();
+      expect(
+        await sendEmail(
+          { from: "a@example.test", to: KEPT_EMAIL, subject: "News", text: "t", html: "h" },
+          { apiKey: "synthetic", deliveryEnabled: true, fetchEmail, log: () => {} },
+        ),
+      ).toEqual({ status: "erased" });
+      boundary.requestHeaders.set(
+        "cookie",
+        "authjs.session-token=synthetic-owner-session; __Secure-authjs.session-token=synthetic-owner-session",
+      );
+      const { inviteTeamMember } = await import("../../src/app/team/actions");
+      const form = new FormData();
+      form.set("subscriptionId", "synthetic-subscription");
+      form.set("email", KEPT_EMAIL);
+      await actionResponse(() => inviteTeamMember(form));
+      expect(fetchEmail).not.toHaveBeenCalled();
+      expect((await kept.everything()).get("CommunicationPreference")).toEqual(
+        start.get("CommunicationPreference"),
+      );
+    } finally {
+      await kept.close();
+    }
   },
 );
 

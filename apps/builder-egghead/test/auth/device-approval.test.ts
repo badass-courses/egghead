@@ -85,11 +85,16 @@ describe("device approval is editor-only", () => {
     expect(m.update).toHaveBeenCalledWith(expect.objectContaining({ verifiedByUserId: "u1" }));
   });
 
-  it("still asks a signed-out caller to log in", async () => {
-    m.session = null;
-    expect(await verify()).toEqual({ status: "login-required" });
-    expect(m.update).not.toHaveBeenCalled();
-  });
+  // The real session helper answers an object without a user, never null.
+  it.each([null, { user: null }, { user: undefined }])(
+    "asks a signed-out caller to log in, and reads nothing: %o",
+    async (session) => {
+      m.session = session;
+      expect(await verify()).toEqual({ status: "login-required" });
+      expect(m.findFirst).not.toHaveBeenCalled();
+      expect(m.update).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("/activate page", () => {

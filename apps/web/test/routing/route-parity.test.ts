@@ -334,7 +334,8 @@ void describe("former instructor addresses", () => {
         for (const from of [path, `${path}/`]) {
           assert.equal(firstMatch(redirects, from)?.destination, destination, from);
         }
-        assert.equal(firstMatch(redirects, destination), undefined, "one redirect at most");
+        const [pathname = ""] = destination.split("?");
+        assert.equal(firstMatch(redirects, pathname), undefined, "one redirect at most");
       }
       // The feeds answer at the old address.
       for (const feed of [`/i/${old}/rss.xml`, `/instructors/${old}/feed`]) {
@@ -559,6 +560,8 @@ const EDGE_CASES: readonly (readonly [string, string])[] = [
   ["/tags-sitemap-12.xml", "retire:next-tags-sitemap"],
   ["/bitmovin/receiver.css", "retire:next-bitmovin-assets"],
   ["/.well-known/assetlinks.json", "free"],
+  // public/.well-known/security.txt, the same file egghead.io serves.
+  ["/.well-known/security.txt", "free"],
   ["/workshop/claude-code/invoice/abc123", "free"],
   ["/workshop/invoice/abc123", "free"],
   ["/workshop/codex/power-user-reference", "free"],

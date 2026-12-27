@@ -109,7 +109,11 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
 
 vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
   runtimeSignupCheckoutDeps: () => ({
+    settleTeam: async () => "proceed",
     claim: async () => ({ emailNormalized: EMAIL }),
+    lostOffer: async () => false,
+    takeForReissue: async () => null,
+    reissue: async () => "refused",
     route: async () => ({ kind: "cb_new" }),
     open: async () => ({ kind: "refused", reason: "debit-balance" }),
     now: () => new Date(),

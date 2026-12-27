@@ -2,8 +2,8 @@ import 'server-only'
 
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import {
+	contentContributions,
 	contentResource,
 	contentResourceResource,
 	contentResourceTag as contentResourceTagTable,
@@ -31,6 +31,8 @@ import {
 	determineEggheadAccess,
 	determineEggheadLessonState,
 	determineEggheadVisibilityState,
+	endEggheadLesson,
+	endEggheadPlaylist,
 	setLessonPublishedAt,
 	setPlaylistPublishedAt,
 	updateEggheadLesson,
@@ -39,7 +41,7 @@ import {
 } from '../egghead'
 import { createNewPostVersion } from '../posts-version-query'
 import { EggheadTag } from '../tags'
-import { usesCourseBuilderPosts } from '../posts-new-query'
+import { requireEggheadProfile, usesCourseBuilderPosts } from '../posts-new-query'
 import {
 	refreshCourseChildren,
 	refreshPostInTypeSense,
@@ -175,7 +177,20 @@ export async function writePostUpdateToDatabase(input: {
 
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
 	const local = usesCourseBuilderPosts()
+	const { eggheadLessonId } = currentPost.fields
+	// Set whenever this save needs a version, because the fields hashed below are
+	// the ones stored. The hashes can only differ if someone else's save landed
+	// in between, and that save adds its own version.
+	let eggheadUserId: number | undefined
 	if (!local) {
+		const nextHash = generateContentHash({
+			...currentPost,
+			fields: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug },
+		})
+		// A changed lesson gets a new version in this person's name. Look them up
+		// first: from here on, a failure would leave the edit half saved.
+		if (eggheadLessonId && nextHash !== versionHash(currentPost))
+			eggheadUserId = (await requireEggheadProfile(updatedById)).id
 		const postGuid = postSlug.split('~')[1] || guid()
 		await syncLegacyPost(currentPost, postUpdate, action, postSlug, postGuid)
 	}
@@ -201,17 +216,27 @@ export async function writePostUpdateToDatabase(input: {
 
 	// getPost may already have initialized the version on this read.
 	const previous = local ? updatedPost : currentPost
-	const currentContentHash = previous.currentVersionId?.split('~')[1]
 
-	if (newContentHash !== currentContentHash) {
-		await createNewPostVersion(updatedPost, updatedById)
-		if (local) updatedPost.currentVersionId = `version~${newContentHash}`
-		else if (updatedPost.fields.eggheadLessonId) {
-			await createEggheadLessonVersion(
-				updatedPost.fields.eggheadLessonId,
-				'Post metadata updated',
-			)
+	try {
+		if (newContentHash !== versionHash(previous)) {
+			await createNewPostVersion(updatedPost, updatedById)
+			if (local) updatedPost.currentVersionId = `version~${newContentHash}`
+			else if (eggheadLessonId && eggheadUserId) {
+				await createEggheadLessonVersion({
+					eggheadLessonId,
+					eggheadUserId,
+					versionNote: 'Post metadata updated',
+				})
+			} else if (eggheadLessonId) {
+				console.error(
+					`Post ${updatedPost.id} got no egghead.io version: nobody was looked up`,
+				)
+			}
 		}
+	} catch (error) {
+		// The edit is saved by now, so carry on and update search.
+		if (local) throw error
+		console.error(`Post ${updatedPost.id} saved without a new version`, error)
 	}
 
 	try {
@@ -223,6 +248,8 @@ export async function writePostUpdateToDatabase(input: {
 
 	return updatedPost
 }
+
+const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]
 
 async function syncLegacyPost(
 	currentPost: Post,
@@ -463,16 +490,21 @@ export async function deletePostFromDatabase(id: string) {
 	}
 
 	if (post.fields.eggheadLessonId) {
-		await eggheadPgQuery(`UPDATE lessons SET state = 'retired' WHERE id = $1`, [
-			post.fields.eggheadLessonId,
-		])
+		await endEggheadLesson(post.fields.eggheadLessonId)
+	} else if (post.fields.eggheadPlaylistId) {
+		await endEggheadPlaylist(post.fields.eggheadPlaylistId)
 	}
 
-	await db
-		.delete(contentResourceResource)
-		.where(eq(contentResourceResource.resourceOfId, id))
-
-	await db.delete(contentResource).where(eq(contentResource.id, id))
+	// The versions stay: they are the only way back to a deleted post's text.
+	await db.transaction(async (tx) => {
+		await tx
+			.delete(contentResourceResource)
+			.where(eq(contentResourceResource.resourceOfId, id))
+		await tx
+			.delete(contentContributions)
+			.where(eq(contentContributions.contentId, id))
+		await tx.delete(contentResource).where(eq(contentResource.id, id))
+	})
 
 	return true
 }

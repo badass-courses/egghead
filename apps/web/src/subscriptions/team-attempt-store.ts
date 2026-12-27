@@ -7,7 +7,11 @@ import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { nativeSignupIntents as intents, paymentResolutions } from "../db/native-signup-intents";
+import {
+  isHeldPayment,
+  nativeSignupIntents as intents,
+  paymentResolutions,
+} from "../db/native-signup-intents";
 import { organization, organizationMemberships, users } from "../db/schema";
 import {
   burnSignupLink,
@@ -324,6 +328,8 @@ export async function releaseUnpinnedAttempt(
         return "not-current";
       if (
         row.state === "pay_open" ||
+        // Paid and held while this request was at Stripe.
+        row.state === "paid_pending" ||
         (row.state === "pay_opening" && (row.sessionId !== null || row.sessionExpiresAt !== null))
       )
         return "pinned";
@@ -347,6 +353,39 @@ export async function releaseUnpinnedAttempt(
         .where(eq(intents.identityHmac, identityHmac));
       await writeMirror?.(null);
       return "released";
+    }),
+  );
+}
+
+/** `finished`: a delivery of this session already gave access. `unmatched`:
+ * the buyer's record names another session, or none. */
+export type TeamOrderHold = "held" | "finished" | "unmatched";
+
+/**
+ * Record that a paid team order is held. The caller has read this session from
+ * Stripe as complete and paid. Our record names a session only after a strict
+ * readback of its order, so the session id is the whole match, under the same
+ * lock as fulfilment. The order goes to `paid_pending`, which a later delivery
+ * still finishes, and a signed-in buyer's organization keeps its reservation.
+ */
+export async function holdPaidTeamOrder(
+  db: Database,
+  input: { identityHmac: string; sessionId: string; now: Date },
+): Promise<TeamOrderHold> {
+  assertTeamWritesAllowed();
+  const { identityHmac, sessionId, now } = input;
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, identityHmac);
+      if (row?.sessionId !== sessionId) return "unmatched";
+      if (row.state === "pay_fulfilled") return "finished";
+      if (isHeldPayment(row.state)) return "held";
+      if (row.state !== "pay_open") return "unmatched";
+      await tx
+        .update(intents)
+        .set({ email: null, state: "paid_pending", sessionId, expiresAt: now, updatedAt: now })
+        .where(eq(intents.identityHmac, identityHmac));
+      return "held";
     }),
   );
 }
