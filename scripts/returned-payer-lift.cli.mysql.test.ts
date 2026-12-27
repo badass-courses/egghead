@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, readFile, writeFile, readdir, mkdir, unlink } from "node:fs/promises";
+import { chmod, readFile, writeFile, readdir, mkdir, stat, unlink } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -447,6 +447,21 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             match: /required input/,
           },
           {
+            label: "missing-members-proof",
+            argv: ["--command", "members", "--members", join(inputDir, "refused-members.json")],
+            match: /required input/,
+          },
+          {
+            label: "missing-members-output",
+            argv: ["--command", "members", "--proof", proofPath],
+            match: /required input/,
+          },
+          {
+            label: "members-is-read-only",
+            argv: ["--command", "members", "--apply"],
+            match: /write command/,
+          },
+          {
             label: "empty-lift-check",
             argv: ["--command", "lift-check", "--hashes", empty],
             match: /Empty lift check/,
@@ -629,6 +644,78 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         assert.equal((await bridgeRows(db, "SELECT id FROM egghead_User")).length, 1);
         assert.equal(JSON.stringify(first).includes(f.hash), false);
         assert.equal(JSON.stringify(first).includes("payer@example.invalid"), false);
+      },
+    );
+    await t.test(
+      "members: a SELECT-only login writes a private list of ids and shows only counts",
+      async () => {
+        const state = () =>
+          Promise.all([
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ]).then(canonicalBridge);
+        const before = await state();
+        const membersPath = join(inputDir, "lift-members.json");
+        const run = (path: string, override: Record<string, string> = {}) =>
+          promisify(execFile)(
+            "pnpm",
+            [
+              "--silent",
+              "returned:lift",
+              "--command",
+              "members",
+              "--proof",
+              proofPath,
+              "--members",
+              path,
+              "--max-age-seconds",
+              "7200",
+            ],
+            { env: { ...process.env, ...readEnv, ...override } },
+          );
+        const { stdout, stderr } = await run(membersPath);
+        streamInventory.push("members:stdout", "members:stderr");
+        errorStreams.push(stdout, stderr);
+        assert.deepEqual(JSON.parse(stdout), {
+          command: "members",
+          dryRun: true,
+          lifted: 1,
+          withoutMember: 0,
+          withoutRailsAccount: 0,
+          withSeveralRailsAccounts: 0,
+        });
+        const text = await readFile(membersPath, "utf8");
+        const returned = String(sourceCanaries.returnedId);
+        assert.deepEqual(JSON.parse(text), {
+          format: "egghead-lift-members/v1",
+          capturedAt: parseReturnedProof(captured.stdout).capturedAt,
+          rows: [
+            {
+              row: 1,
+              liftRailsUserId: returned,
+              members: [{ id: sourceCanaries.cbAccount, railsUserId: returned }],
+              railsUserIds: [returned],
+            },
+          ],
+        });
+        assert.doesNotMatch(text, /@|[0-9a-f]{64}/);
+        assert.equal((await stat(membersPath)).mode & 0o777, 0o600);
+        const refusedPath = join(inputDir, "wrong-key-members.json");
+        await rejectExpected(
+          "members-wrong-key",
+          run(refusedPath, { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" }),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.equal(Reflect.get(error, "code"), 1);
+            const refused = String(Reflect.get(error, "stderr"));
+            streamInventory.push("members-wrong-key:stdout", "members-wrong-key:stderr");
+            errorStreams.push(String(Reflect.get(error, "stdout")), refused);
+            assert.match(refused, /^RETURNED_LIFT_REFUSED: The key check failed/);
+            return true;
+          },
+        );
+        await assert.rejects(stat(refusedPath), { code: "ENOENT" });
+        assert.equal(await state(), before);
       },
     );
     await t.test(
@@ -888,6 +975,10 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "missing-plan-output",
           "missing-held-output",
           "missing-candidates-output",
+          "missing-members-proof",
+          "missing-members-output",
+          "members-is-read-only",
+          "members-wrong-key",
           "empty-flag",
           "empty-lift-check",
           "target-drift",

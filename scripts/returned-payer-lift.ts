@@ -21,6 +21,7 @@ import {
   planReturnedLifts,
   applyReturnedLifts,
 } from "../apps/web/src/access/returned-payer-lift";
+import { findLiftMembers } from "../apps/web/src/access/returned-payer-members";
 import {
   readLiftSnapshot,
   readLiftRows,
@@ -100,6 +101,7 @@ export async function runReturnedPayerLift(argv: string[]) {
       proof: { type: "string" },
       plan: { type: "string" },
       held: { type: "string" },
+      members: { type: "string" },
       hash: { type: "string" },
       receipt: { type: "string" },
       "proof-reader": { type: "string" },
@@ -120,14 +122,18 @@ export async function runReturnedPayerLift(argv: string[]) {
   for (const [name, value] of Object.entries(values))
     if (value === "") throw new LiftInputError(`--${name} is empty. Is its variable set?`);
   const command = z
-    .enum(["candidates", "plan", "apply", "lift-check", "rearm"])
+    .enum(["candidates", "plan", "apply", "lift-check", "rearm", "members"])
     .parse(values.command);
   if (values.apply && command !== "apply" && command !== "rearm")
     throw new Error("Apply flag requires a write command");
   const key =
-    command === "plan" || command === "apply"
+    command === "plan" || command === "apply" || command === "members"
       ? required(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
       : "";
+  if (command === "members") {
+    required(values.proof);
+    required(values.members);
+  }
   // Validate the complete plan output contract before creating any custody artifact.
   if (command === "plan") {
     required(values.proof);
@@ -304,6 +310,22 @@ export async function runReturnedPayerLift(argv: string[]) {
       const proof = parseReturnedProof(await custodyFile(required(values.proof)));
       const maxAgeMs =
         z.coerce.number().int().positive().max(7200).parse(values["max-age-seconds"]) * 1000;
+      if (command === "members") {
+        const rows = await findLiftMembers({ proof, snapshot, key, now: Date.now(), maxAgeMs });
+        await writeBridgePrivate(
+          required(values.members),
+          `${canonicalBridge({ format: "egghead-lift-members/v1", capturedAt: proof.capturedAt, rows })}\n`,
+        );
+        await db.commit();
+        return {
+          command,
+          dryRun: true,
+          lifted: rows.length,
+          withoutMember: rows.filter((row) => row.members.length === 0).length,
+          withoutRailsAccount: rows.filter((row) => row.railsUserIds.length === 0).length,
+          withSeveralRailsAccounts: rows.filter((row) => row.railsUserIds.length > 1).length,
+        };
+      }
       const draft = await planReturnedLifts({
         proof,
         snapshot,
