@@ -17,6 +17,7 @@ import {
   type ExpectedEntitlement,
 } from "./rails-access-delta";
 import { liftedForAccount } from "./account-lift";
+import { isRailsScrubbedEmail } from "./blocked-people";
 import {
   assertBridgeFresh,
   bridgeHash,
@@ -143,9 +144,6 @@ export async function bridgeExclusion(
   if (sets ? sets.open.has(hmac) : inputs.open.hmacs.includes(hmac)) return "excluded-open";
   return null;
 }
-// Rails DeleteUserService writes user_<id>_<8 hex>@example.com, not a real
-// address. Reject that shape even when an old CB import copied the scrubbed email.
-const railsScrubbedEmail = /^user_\d+_[0-9a-f]{8}@example\.com$/;
 /** Both keys must agree; no email-only linking, email sync, or guessed scrub recovery. */
 export function bridgeBinding(
   user: BridgeUser,
@@ -162,7 +160,8 @@ export function bridgeBinding(
     !source ||
     !source.email ||
     !normalizeSuppressionEmail(source.email) ||
-    railsScrubbedEmail.test(normalizeSuppressionEmail(source.email)) ||
+    // Reject Rails' placeholder even when an old CB import copied it.
+    isRailsScrubbedEmail(source.email) ||
     normalizeSuppressionEmail(source.email) !== normalizeSuppressionEmail(user.email) ||
     source.isBanned
   )

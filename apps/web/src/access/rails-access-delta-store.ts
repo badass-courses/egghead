@@ -357,6 +357,67 @@ async function readBlocked(
   );
 }
 
+/** The addresses an op is checked by: each one it writes, and the one its account has now. */
+function opEmails(op: DeltaOp, current: string | undefined): ReadonlySet<string> {
+  const written =
+    op.kind === "user_create"
+      ? [op.user.email]
+      : op.kind === "user_email_update"
+        ? [op.email, op.previousEmail]
+        : [];
+  return new Set(current === undefined ? written : [...written, current]);
+}
+
+/** What the block list has against a plan that holds these people. */
+export interface BlockListRefusals {
+  /** Rails ids on the list whom the plan doesn't hold. */
+  readonly railsUserIds: readonly string[];
+  /** Ops for somebody held, for an address on the list, or for an account without one. */
+  readonly opKeys: readonly string[];
+}
+
+/** Read-only, and by the same rules as the check in each batch. Null without the key. */
+export async function blockListRefusals(
+  db: EggheadDatabase,
+  railsExport: RailsAccessExport,
+  ops: readonly DeltaOp[],
+  held: ReadonlySet<string>,
+  options: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
+): Promise<BlockListRefusals | null> {
+  const key = process.env[SUPPRESSION_KEY];
+  if (!key) return null;
+  const { matched } = await readMatchedUsers(db, railsExport, options);
+  const blocked = await readBlocked(db, railsExport, matched);
+  const wanted = new Set(ops.flatMap((op) => opPerson(op).userId ?? []));
+  const rows = await lookupIn(options, [...wanted], (ids) =>
+    db.select({ id: users.id, email: users.email }).from(users).where(inArray(users.id, ids)),
+  );
+  // An account the plan makes has the address it makes it with.
+  const emailOf = new Map([
+    ...ops.flatMap((op) =>
+      op.kind === "user_create" ? [[op.user.id, op.user.email] as const] : [],
+    ),
+    ...rows.map((row) => [row.id, row.email] as const),
+  ]);
+  const lookup = blockListLookup(await readBlockList(db), key, Date.now());
+  const isRefused = async (op: DeltaOp) => {
+    const { userId, railsUserId } = opPerson(op);
+    if (railsUserId !== null && held.has(railsUserId)) return true;
+    const emails = opEmails(op, userId === null ? undefined : emailOf.get(userId));
+    const verdicts = await Promise.all(
+      [...emails].map(async (email) =>
+        normalizeSuppressionEmail(email) === "" ? "blocked" : lookup(email, railsUserId),
+      ),
+    );
+    return verdicts.includes("blocked");
+  };
+  const refused = await Promise.all(ops.map(isRefused));
+  return {
+    railsUserIds: blocked.railsUserIds.filter((id) => !held.has(id)),
+    opKeys: ops.filter((_, index) => refused[index]).map((op) => op.key),
+  };
+}
+
 /**
  * Before the first write: nobody is on the block list whom the plan doesn't hold by
  * name, and no op is for anybody on it. The plan was reviewed with that list, so
@@ -369,39 +430,14 @@ export async function assertBlockedAreHeld(
   held: ReadonlySet<string>,
   options: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
 ) {
-  const key = process.env[SUPPRESSION_KEY];
-  if (!key) {
+  const found = await blockListRefusals(db, railsExport, ops, held, options);
+  if (found === null) {
     throw new Error("Erasure suppression key missing; access import refused before writes");
   }
-  const { matched } = await readMatchedUsers(db, railsExport, options);
-  const blocked = await readBlocked(db, railsExport, matched);
-  const newly = blocked.railsUserIds.filter((id) => !held.has(id));
-  const targets = new Map(
-    ops.flatMap((op) => {
-      const { userId, railsUserId } = opPerson(op);
-      return userId === null ? [] : [[JSON.stringify([userId, railsUserId]), op] as const];
-    }),
-  );
-  const people = [...targets.values()].map(opPerson);
-  const rows = await lookupIn(
-    options,
-    [...new Set(people.flatMap(({ userId }) => (userId === null ? [] : [userId])))],
-    (ids) =>
-      db.select({ id: users.id, email: users.email }).from(users).where(inArray(users.id, ids)),
-  );
-  const emailOf = new Map(rows.map((row) => [row.id, row.email]));
-  const lookup = blockListLookup(await readBlockList(db), key, Date.now());
-  const verdicts = await Promise.all(
-    people.map(async ({ userId, railsUserId }) => {
-      const email = emailOf.get(userId ?? "") ?? "";
-      return normalizeSuppressionEmail(email) === "" ? "clear" : lookup(email, railsUserId);
-    }),
-  );
-  const reached = verdicts.filter((verdict) => verdict === "blocked").length;
-  if (newly.length === 0 && reached === 0) return;
+  if (found.railsUserIds.length === 0 && found.opKeys.length === 0) return;
   throw new Error(
-    `Erasure suppression matched: ${newly.length} people in the export are on the block list and the plan doesn't hold them, ` +
-      `and ${reached} accounts it writes for are on it; access import refused before writes. ` +
+    `Erasure suppression matched: ${found.railsUserIds.length} people in the export are on the block list and the plan doesn't hold them, ` +
+      `and ${found.opKeys.length} ops are for somebody on it or for an account without an address; access import refused before writes. ` +
       "Dry-run into a NEW --out folder, review it and --apply that plan",
   );
 }
@@ -741,15 +777,9 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
   // Even organization-only plans must not write when the key is unset.
   if (!key) throw new Error("Erasure suppression key missing; access import refused");
   const { userId, railsUserId } = opPerson(op);
-  const emails: string[] = [];
-  if (op.kind === "user_create") emails.push(op.user.email);
-  if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
-  if (userId !== null) {
-    const row = await readUser(writer, userId);
-    if (row) emails.push(row.email);
-  }
+  const account = userId === null ? undefined : await readUser(writer, userId);
   const verdicts = await Promise.all(
-    [...new Set(emails)].map(async (email) => {
+    [...opEmails(op, account?.email)].map(async (email) => {
       // No address to look up is never permission.
       if (normalizeSuppressionEmail(email) === "") return true;
       const hmac = await suppressionHmac(email, key);

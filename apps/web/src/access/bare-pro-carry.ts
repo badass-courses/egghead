@@ -2,8 +2,9 @@
 // in the export grants them, checked one by one by a person. Each gets the same
 // `rails_bare_pro_active` grant as a recently active bare `pro` holder. The
 // import trusts nothing on the list: it checks each name itself. What it can't
-// see is how a plan ended at Stripe, so the list names the plans that person saw
-// as `canceled` there.
+// see is whether a plan is over at Stripe, so the list names the plans that person
+// saw are: `canceled` there, or a stand-in with a made-up number that never was at
+// Stripe.
 //
 // Pure: no database and no clock of its own.
 
@@ -14,7 +15,7 @@
  */
 export const PLAN_OVER_DAYS = 60;
 
-/** Rails user id to the plans of theirs a person saw as `canceled` at Stripe. */
+/** Rails user id to the plans of theirs a person saw are over: see the top of this file. */
 export type CarryList = ReadonlyMap<string, readonly string[]>;
 
 export type CarryRefusal =
@@ -87,7 +88,7 @@ export function parseCarryBarePro(text: string): CarryList {
   const wrong = lines.findIndex((line) => !/^[1-9]\d*(?: [1-9]\d*)*$/.test(line));
   if (wrong !== -1) {
     throw new Error(
-      `--carry-bare-pro line ${wrong + 1}: expected a Rails user id, then the ids of their canceled plans, with single spaces`,
+      `--carry-bare-pro line ${wrong + 1}: expected a Rails user id, then the ids of their plans that are over, with single spaces`,
     );
   }
   const people = lines.map((line) => {
@@ -104,7 +105,7 @@ export function parseCarryBarePro(text: string): CarryList {
 /**
  * Whether a plan is behind them for good. An open grant of it, a renewal Stripe
  * gave up on, or a period Rails has as running, says no whatever the list says.
- * Otherwise a person saw it canceled at Stripe, or it is Rails' own to date and its
+ * Otherwise a person saw that it is over, or it is Rails' own to date and its
  * period ended long ago.
  */
 export function planIsOver(

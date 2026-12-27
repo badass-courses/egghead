@@ -261,9 +261,19 @@ Somebody is blocked when their address in Rails is on that list, or the address 
 
 - **`EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is needed for every run,** a dry run and an identity pass too. Without it nobody can be looked up, and the gate fails.
 - `proCrossCheck.blocked` lists them (`people`), with `runningPlans` and whether Rails calls them pro with a recent sign-in (`activePro`). `lifted` lists the people whose address is lifted for them.
-- **Somebody with a running plan stops the run, and no flag accepts that.** They may be paying: it is a plan they own or have a seat on, or an old subscription of their own. Find out what they asked for, lift the address or end the plan, then export and dry-run again.
+- **Somebody with a running plan stops the run, and no flag accepts that.** They may be paying: it is a plan they own or have alone, or an old subscription of their own. Find out what they asked for, lift the address or end the plan, then export and dry-run again.
+- **A seat on a colleague's running plan stops it too** (`seatsOnRunningPlans`). Don't end that plan, it isn't theirs: take the seat away in Rails or lift the address.
+- `openGrants` lists their other grants and purchases that haven't ended, such as a course they bought. They stop nothing; look at them before you say yes.
 - A seat on a managed team that pays doesn't stop the run, because the team pays and not they. They don't get it, and one they have stays as it is. The gate's message and `onPaidManagedTeams` name each person and team, so look at them before you say yes.
 - For the rest, check the list and pass `--accept-blocked-people <blocked.sha256>`. A changed list needs a new yes.
+
+The gate also fails, without a flag for it, when:
+
+- an op touches one of them (`ops.onBlocked`). That is a bug;
+- an op is for a CourseBuilder account that could be theirs or somebody else's (`ops.onShared`): both have the same address and it is linked to nobody. A person has to say whose it is;
+- an op is for an account that an erasure emptied, here or in Rails, or brings the address it leaves (`ops.onEmptied`). The block list has the address they had before, so it doesn't find them;
+- one of them would get Pro access or keep it longer (`access.gains`), for example through a seat they still have here when the team's own row is renewed. `access.losses` is for information;
+- an apply would refuse the plan before its first write (`refusedAtApply`), for example over an op for somebody lifted that doesn't name their Rails account.
 
 The saved plan names them (`blockedRailsUserIds`). Before its first write, an apply or a resume looks everybody up again and refuses when somebody is on the block list whom the plan doesn't name, or when it would write for one of them. Every batch looks once more for the accounts it writes. If somebody is erased while an apply runs, their batch rolls back and the run stops: dry-run into a new folder, review it and apply that plan.
 
@@ -277,7 +287,7 @@ One person per line, with single spaces:
 <rails user id>[ <rails plan id>...]
 ```
 
-**A plan on the line means that a person saw it as `canceled` at Stripe.** The import can't see that itself: Rails can call such a plan `past_due` for years, and leaves a canceled one out of the export. Name every plan of theirs that Stripe shows as `canceled`, and no other. A plan that is `past_due`, `unpaid` or not found at Stripe never goes on the line.
+**A plan on the line means that a person saw that it is over.** Either Stripe shows it as `canceled`, or it is a stand-in: its Stripe number in Rails is one we made up (`sub_…not_in_stripe_…`), so it never was a plan at Stripe, and it ended more than 60 days ago. The import can't see that itself: Rails can call such a plan `past_due` or `active` for years, and leaves a canceled one out of the export. Name every plan of theirs that is over in that sense, and no other. A plan that is `past_due` or `unpaid` at Stripe, or has a real number that Stripe can't find, never goes on the line.
 
 The import believes nothing on the list. It fails the gate and says why (`proCrossCheck.carried.problems`) for somebody who:
 
@@ -300,8 +310,8 @@ The import believes nothing on the list. It fails the gate and says why (`proCro
 
 **When a plan is over.** The import looks at every plan of theirs: each one in the export, with or without a seat, and each one it only knows from a grant, open or closed. No plan passes while a grant of it is open, also a colleague's, while it is on the exhausted list, or while Rails has it as `active` or `trialing` with its period end ahead. Naming it doesn't change that. Apart from that, a plan passes in one of two ways:
 
-- the line names it as canceled at Stripe;
-- Rails calls it `active`, its period ended more than 60 days ago, and the grant writer doesn't have it (no `GrantSubscriptionMap` row). The 60 days leave room for Stripe's renewal retries, during which Rails can still say `active`.
+- the line names it;
+- Rails calls it `active`, its period ended more than 60 days ago, and the grant writer doesn't have it (no `GrantSubscriptionMap` row). Most stand-ins are in that table, so they have to be named. The 60 days leave room for Stripe's renewal retries, during which Rails can still say `active`.
 
 A plan on a line that neither the export nor any grant knows opens nothing and refuses nobody. `proCrossCheck.carried.unknownPlans` lists those. `carried.given` counts the grants as they are after this plan.
 

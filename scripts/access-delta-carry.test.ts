@@ -575,6 +575,14 @@ void describe("every plan of theirs has to be over", () => {
     assert.deepEqual(reasons(run(lines, EMPTY, { carry: [`${PERSON} 9502 ${PLAN}`] })), []);
   });
 
+  void test("a plan one person names isn't named for a colleague on it", () => {
+    const lines = [plan("past_due", at(-900), people)];
+    const both = [`${PERSON} ${PLAN}`, OTHER];
+    const result = run(lines, EMPTY, { people, carry: both });
+    assert.deepEqual(reasons(result), [[OTHER, "plan_not_over"]]);
+    assert.deepEqual([...result.plan.carry.given], [PERSON]);
+  });
+
   void test("somebody else's plan is refused, in the export or on a grant; an unknown one is only listed", () => {
     const wrong = { ...quiet, carry: [`${PERSON} 9601`] };
     const inExport = run([over, elsewhere], EMPTY, wrong);
@@ -807,6 +815,9 @@ void describe("an account emptied by an erasure is never carried", () => {
     assert.deepEqual(check(null, [account]), []);
     assert.deepEqual(check(emptied, []), ["erased_or_suppressed"]);
     assert.deepEqual(check(null, [account, second]), ["erased_or_suppressed"]);
+    // Emptied in Rails alone: the account here still has its old address.
+    assert.deepEqual(check(emptied, [account]), ["erased_or_suppressed"]);
+    assert.deepEqual(check("user_301_0a1b2c3d@example.com", [account]), ["erased_or_suppressed"]);
   });
 });
 

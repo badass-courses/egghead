@@ -9,6 +9,7 @@ import {
   normalizeSuppressionEmail,
   suppressionHmac,
 } from "@egghead/core/erasure-suppression";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { storedLiftOpensFor, type StoredLift } from "./account-lift";
 
 export interface BlockedPeople {
@@ -29,6 +30,15 @@ export const BLOCK_LIST_NOT_CHECKED: BlockedPeople = {
   liftedRailsUserIds: [],
 };
 export const NOBODY_BLOCKED: BlockedPeople = { ...BLOCK_LIST_NOT_CHECKED, checked: true };
+
+/** Rails writes `user_<id>_<8 hex>@example.com` over a deleted user's address. */
+export function isRailsScrubbedEmail(email: string): boolean {
+  return /^user_\d+_[0-9a-f]{8}@example\.com$/.test(normalizeSuppressionEmail(email));
+}
+/** What an erasure leaves in place of an address, here or in Rails. The block list has neither. */
+export function isEmptiedAddress(email: string | null): boolean {
+  return email !== null && (isErasureSentinelUser({ email }) || isRailsScrubbedEmail(email));
+}
 
 export type BlockListRow = StoredLift & { readonly hmac: string };
 type Verdict = "clear" | "lifted" | "blocked";

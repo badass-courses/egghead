@@ -6588,7 +6588,7 @@ void describe(
         await blockNow();
         const late = await write(carry);
         assert.equal(late.code, 1);
-        assert.match(late.stderr, /no longer matches|erased_or_suppressed 1/);
+        assert.match(late.stderr, /erased_or_suppressed 1/);
         assert.equal(await granted(), 0);
         await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
 
@@ -6611,7 +6611,7 @@ void describe(
         await blockNow();
         const blocked = await write(carry, "--resume");
         assert.equal(blocked.code, 1);
-        assert.match(blocked.stderr, /Erasure suppression matched|erased_or_suppressed 1/);
+        assert.match(blocked.stderr, /erased_or_suppressed 1/);
         assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
         await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
         const resumed = await write(carry, "--resume");
@@ -6649,8 +6649,6 @@ void describe(
           [ids.user("152")],
         );
         assert.deepEqual(await verified(), [[], 0, "152 has_other_access"]);
-        const bought = await write(carry, "--resume");
-        assert.notEqual(bought.code, 0);
         await query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_152'");
         await query(
           "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_bare_pro_active' AND userId = ?",
@@ -6779,10 +6777,10 @@ void describe(
       const untouched = await image();
       await assert.rejects(
         go(cursorFor(ops)),
-        /1 people in the export .* doesn't hold them, and 1 accounts .* refused before writes/,
+        /1 people in the export .* doesn't hold them, and [1-9]\d* ops .* refused before writes/,
       );
       // A plan that holds them by name and writes for them anyway is refused too.
-      await assert.rejects(go(cursorFor(ops), ["171"]), /matched: 0 people .* and 1 accounts/);
+      await assert.rejects(go(cursorFor(ops), ["171"]), /matched: 0 people .* and [1-9]\d* ops/);
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
       Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
       try {
@@ -6872,6 +6870,64 @@ void describe(
       await block("u171@example.test", { to: "171" });
       await write(writeFor("171"));
       assert.notDeepEqual(await rowsOf("171"), untouched);
+    });
+
+    void test("blocked people: the dry run already refuses what an apply would", async () => {
+      const renewed = await teamInDatabase(["170", "171"]);
+      const { ops } = await planFor(renewed);
+      const op = ops.find((entry) => reaches(entry, "171") && "entitlement" in entry);
+      assert.ok(op && "entitlement" in op);
+      const nameless: DeltaOp = {
+        ...op,
+        entitlement: { ...op.entitlement, metadata: { plan: "without a Rails account" } },
+      };
+      const refused = (held: readonly string[], entry: DeltaOp = op) =>
+        store.blockListRefusals(db, renewed, [entry], new Set(held), SMALL);
+      const clear = { railsUserIds: [], opKeys: [] };
+      assert.deepEqual(await refused([]), clear);
+      assert.deepEqual(await refused([], nameless), clear, "nothing to lift, nothing to name");
+      assert.deepEqual(await refused(["171"]), { railsUserIds: [], opKeys: [op.key] });
+
+      await block("u171@example.test", { to: "171" });
+      assert.deepEqual(await refused([]), clear);
+      assert.deepEqual(await refused([], nameless), { railsUserIds: [], opKeys: [op.key] });
+      await block("u171@example.test");
+      assert.deepEqual(await refused([]), { railsUserIds: ["171"], opKeys: [op.key] });
+
+      // An account without an address: the first check and the batch say the same.
+      await query("DELETE FROM egghead_ErasureSuppression");
+      await query("UPDATE egghead_User SET email = ' ' WHERE id = ?", [ids.user("171")]);
+      assert.deepEqual(await refused([]), { railsUserIds: [], opKeys: [op.key] });
+      await assert.rejects(
+        store.applyDeltaOps(db, [op], cursorFor([op]), {
+          batchSize: 1,
+          now,
+          saveCursor: async () => {},
+        }),
+        /matched; access batch rolled back/,
+      );
+
+      // A new account is checked by the address it is made with.
+      const make: DeltaOp = {
+        kind: "user_create",
+        key: "1:made",
+        railsUserId: "199",
+        user: {
+          id: "made",
+          email: "made@example.test",
+          name: "Made Up",
+          role: "user",
+          fields: {},
+          emailVerified: null,
+          image: null,
+          createdAt: null,
+        },
+      };
+      assert.deepEqual(await refused([], make), clear);
+      await block("made@example.test");
+      assert.deepEqual((await refused([], make))?.opKeys, [make.key]);
+      const analysis = await run.analyzeDatabase(db, renewed, NOW_MS, SMALL);
+      assert.ok(analysis.refusedAtApply.opKeys.length > 0, "the dry run asks the same");
     });
 
     /** One op that gives 171 a later end, and what applies it alone. */

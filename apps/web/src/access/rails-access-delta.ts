@@ -949,8 +949,14 @@ export function opPerson(op: DeltaOp): {
         userId: op.entitlement.userId,
         railsUserId: textOrNull(op.entitlement.metadata["railsUserId"]),
       };
-    default:
+    case "organization_create":
+    case "membership_revoke":
+    case "entitlement_revoke":
+    case "entitlement_expire":
       return { userId: null, railsUserId: null };
+    default:
+      // Doesn't compile when a new kind of op doesn't say above whom it writes for.
+      return op satisfies never;
   }
 }
 
