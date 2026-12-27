@@ -2366,7 +2366,6 @@ export function deltaScope(
       return true;
     })
     .toSorted(byRailsUserId);
-  const keptIds = new Set(kept.map((holder) => holder.railsUserId));
   const active = [...split.active, ...kept].toSorted(byRailsUserId);
   const grantedIds = new Set(active.map((holder) => holder.railsUserId));
   const barePro = {
@@ -2379,7 +2378,9 @@ export function deltaScope(
     /** Outside the window but kept because their row exists and `pro` remains. */
     kept,
     /** Held bare `pro`; stale-only holders are on the stale legacy list instead. */
-    held: split.held.filter((holder) => !keptIds.has(holder.railsUserId) && !isStaleOnly(holder)),
+    held: split.held.filter(
+      (holder) => !grantedIds.has(holder.railsUserId) && !isStaleOnly(holder),
+    ),
   };
   // One list per person: a stale subscription is held only when its holder has
   // nothing else that grants and is outside the window.
@@ -2476,6 +2477,8 @@ export interface DeltaPlanOptions {
   readonly writerPlans?: WriterPlanOptions;
   /** `--carry-bare-pro`: a person checked that each should keep Pro. */
   readonly carryBarePro?: CarryList;
+  /** Give also those on the list whose only problem is that they didn't sign in lately. */
+  readonly carryNotSignedIn?: boolean;
 }
 
 /**
@@ -2761,6 +2764,7 @@ export function computeDeltaPlan(
       planPeople,
       nowMs,
     }),
+    giveNotSignedIn: options.carryNotSignedIn ?? false,
   });
   const scope = deltaScope(
     railsExport,

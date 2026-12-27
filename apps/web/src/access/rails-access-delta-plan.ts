@@ -134,6 +134,8 @@ const gateInputsSchema = z.object({
   carryBareProSha256: z.string().nullable().default(null),
   carryBareProCount: z.number().int().nonnegative().default(0),
   /** sha256 of the accepted list of active Pro holders this plan leaves without access. */
+  /** The people on that list without a recent sign-in. Older plans: none. */
+  acceptCarryNotSignedIn: z.string().nullable().default(null),
   acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
   acceptBlockedPeople: z.string().nullable().default(null),

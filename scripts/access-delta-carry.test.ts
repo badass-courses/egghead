@@ -74,10 +74,11 @@ const managed = (heldReason: string, currentPeriodEnd?: string): Line => ({
   ),
   heldReason,
 });
-const signedIn = (days: number | null): Line => ({
-  ...proHolder(PERSON),
+const lastSeen = (person: string, days: number | null): Line => ({
+  ...proHolder(person),
   lastSignInOn: days === null ? null : at(days).slice(0, 10),
 });
+const signedIn = (days: number | null) => lastSeen(PERSON, days);
 
 const edit = (
   snapshot: CbSnapshot,
@@ -99,6 +100,11 @@ const failures = (result: Run, inputs = {}) => receipt(result, inputs).gate.fail
 const alarm = (result: Run) => receipt(result).proCrossCheck.activeWithoutAccess;
 const live = (snapshot: CbSnapshot) =>
   snapshot.entitlements.filter((row) => row.deletedAt === null).map((row) => row.sourceType);
+/** A yes to `--accept-carry-not-signed-in` for these people. */
+const saysYes = (railsUserIds: readonly string[]) => ({
+  acceptCarryNotSignedIn: railsIdListSha256(railsUserIds),
+});
+const section = (result: Run) => receipt(result).proCrossCheck.carried.notSignedIn;
 const read = (text: string) => [...parseCarryBarePro(text)];
 const carry = [PERSON];
 /** The same line, with their plan named as canceled at Stripe. */
@@ -244,10 +250,9 @@ void describe("the tool checks everybody on the list itself", () => {
   });
 
   void test("the last sign-in has to be inside the window, to the day", () => {
-    const lastSeen = (days: number | null) =>
-      run([over, signedIn(days)], EMPTY, { pro: [], carry });
-    assert.deepEqual(reasons(lastSeen(-364)), []);
-    for (const days of [-366, null]) assertRefused(lastSeen(days), "not_signed_in_lately");
+    const seenOn = (days: number | null) => run([over, signedIn(days)], EMPTY, { pro: [], carry });
+    assert.deepEqual(reasons(seenOn(-364)), []);
+    for (const days of [-366, null]) assertRefused(seenOn(days), "not_signed_in_lately");
   });
 
   void test("other access after the plan, now or for a while, is refused", () => {
@@ -803,6 +808,164 @@ void describe("an account emptied by an erasure is never carried", () => {
   });
 });
 
+void describe("people on the list without a recent sign-in", () => {
+  const people = [PERSON, OTHER];
+  /** One long gone, one never seen, and nothing else against either. */
+  const long = [lastSeen(PERSON, -900), lastSeen(OTHER, null)];
+  const load = (
+    lines: readonly Line[],
+    options: Parameters<typeof run>[2] = {},
+    snapshot = EMPTY,
+  ) => run(lines, snapshot, { people, pro: [], carry: people, ...options });
+  const bothLate = people.map((id) => [id, "not_signed_in_lately"]);
+
+  void test("a yes to exactly them gives them the grant, and nothing else changes", () => {
+    const refused = load(long);
+    assert.deepEqual(reasons(refused), bothLate);
+    assert.deepEqual(refused.plan.ops, []);
+    assert.deepEqual(section(refused), {
+      count: 2,
+      sha256: railsIdListSha256(people),
+      acceptedSha256: null,
+      railsUserIds: people,
+    });
+    assert.match(failures(refused).join(), /2 people .* only if somebody says yes to exactly them/);
+
+    const result = load(long, { notSignedIn: people });
+    assert.deepEqual(failures(result, saysYes(people)), []);
+    assert.equal(section(result).sha256, section(refused).sha256, "the list stays the same");
+    for (const person of people) assert.equal(hasPro(result.after, NOW, person), true);
+    assert.equal(receipt(result).proCrossCheck.bareProHolders.count, 0, "given, so not held");
+    // Once more with the list, and as the next import does it, without.
+    const again = load(long, { notSignedIn: people }, result.after);
+    assert.deepEqual(again.plan.ops, []);
+    assert.deepEqual(failures(again, saysYes(people)), []);
+    assert.deepEqual(run(long, result.after, { people, pro: [] }).plan.ops, []);
+  });
+
+  void test("a yes to another list gives nobody anything", () => {
+    const one = [lastSeen(PERSON, -900), lastSeen(OTHER, -1)];
+    for (const [lines, yes, late] of [
+      // Somebody more than the yes names, somebody fewer, and somebody else.
+      [long, [PERSON], people],
+      [one, people, [PERSON]],
+      [one, [OTHER], [PERSON]],
+      [long, [], people],
+    ] as const) {
+      const result = load(lines, { notSignedIn: yes });
+      assert.deepEqual(
+        reasons(result),
+        late.map((id) => [id, "not_signed_in_lately"]),
+      );
+      for (const id of late)
+        assert.equal(result.plan.carry.given.has(id), false, "nor the ones it does name");
+      assert.match(failures(result, saysYes(yes)).join(), /the yes is to another list/);
+    }
+    // Everybody signed in again: the yes is to nobody here, and says so.
+    const back = load([lastSeen(PERSON, -1), lastSeen(OTHER, -1)], { notSignedIn: people });
+    assert.deepEqual(reasons(back), []);
+    assert.match(failures(back, saysYes(people)).join(), /the yes is to another list/);
+  });
+
+  void test("a plan that isn't over shows beside the sign-in, and still refuses", () => {
+    const lines = [...long, plan("past_due", at(-900))];
+    const result = load(lines);
+    assert.deepEqual(reasons(result), [
+      [PERSON, "not_signed_in_lately"],
+      [PERSON, "plan_not_over"],
+      [OTHER, "not_signed_in_lately"],
+    ]);
+    assert.deepEqual(section(result).railsUserIds, [OTHER], "the yes isn't about the first");
+    const yes = load(lines, { notSignedIn: [OTHER] });
+    assert.deepEqual(reasons(yes), [
+      [PERSON, "not_signed_in_lately"],
+      [PERSON, "plan_not_over"],
+    ]);
+    assert.deepEqual([...yes.plan.carry.given], [OTHER]);
+    assert.equal(failures(yes, saysYes([OTHER])).length, 1);
+    // A yes that names them too is a yes to another list.
+    assert.deepEqual([...load(lines, { notSignedIn: people }).plan.carry.given], []);
+    // Once a person saw that the plan is over, they are on it.
+    const settled = load(lines, { carry: [`${PERSON} ${PLAN}`, OTHER] });
+    assert.deepEqual(section(settled).railsUserIds, people);
+  });
+
+  void test("somebody else's plan, a blocked address, and no pro role refuse as before", () => {
+    const theirs = plan("active", at(-900), [OTHER]);
+    const named = load([...long, theirs], { carry: [`${PERSON} ${PLAN}`, OTHER] });
+    assert.deepEqual(reasons(named).slice(0, 2), [
+      [PERSON, "not_signed_in_lately"],
+      [PERSON, "plan_not_theirs"],
+    ]);
+    const blocked: CbSnapshot = {
+      ...EMPTY,
+      blocked: { checked: true, railsUserIds: [PERSON], liftedRailsUserIds: [] },
+    };
+    for (const yes of [[OTHER], people]) {
+      const result = load(long, { notSignedIn: yes }, blocked);
+      assert.equal(reasons(result)[0]?.[1], "erased_or_suppressed");
+      assert.deepEqual(section(result).railsUserIds, [OTHER]);
+      assert.equal(result.plan.carry.given.has(PERSON), false);
+    }
+    const [, never] = long;
+    assert.ok(never);
+    assert.deepEqual(reasons(load([never], { notSignedIn: people })), [
+      [PERSON, "not_pro_in_rails"],
+      [OTHER, "not_signed_in_lately"],
+    ]);
+  });
+
+  void test("what only their grant would run into shows before anybody says yes", () => {
+    const gift = backingGrant("gift", "7901", PERSON, { expiresAt: at(5) });
+    const before = load([...long, gift]);
+    assert.deepEqual(reasons(before), [
+      [PERSON, "not_signed_in_lately"],
+      [PERSON, "has_other_access"],
+      [OTHER, "not_signed_in_lately"],
+    ]);
+    assert.equal(
+      before.plan.ops.some((op) => op.key.endsWith(BARE_ROW)),
+      false,
+    );
+    const after = load([...long, gift], { notSignedIn: people });
+    assert.deepEqual(reasons(after), [[PERSON, "has_other_access"]]);
+    assert.equal(failures(after, saysYes(people)).length, 1);
+
+    const source = railsExport(long, NOW, people, []);
+    const at302 = (email: string) => ({
+      ...source,
+      users: source.users.map((user) => Object.assign({}, user, { email })),
+    });
+    const list = { carryBarePro: parseCarryBarePro(people.join("\n")) };
+    const found = (email: string, options = {}) =>
+      analyze(at302(email), EMPTY, NOW, { ...list, ...options }).carryProblems.map((entry) => [
+        entry.railsUserId,
+        entry.reason,
+      ]);
+    // One address for both: the lower id has it.
+    const shared = [OTHER, "identity_unresolved"];
+    assert.deepEqual(found("same@example.test"), [...bothLate, shared]);
+    assert.deepEqual(found("same@example.test", saysYes(people)), [shared]);
+    const emptied = found("erased@users.invalid");
+    assert.ok(emptied.some(([id, reason]) => id === PERSON && reason === "erased_or_suppressed"));
+  });
+
+  void test("nobody off the list gets a grant from the yes, or comes into the alarm", () => {
+    const quiet = { ...lastSeen("303", -900) };
+    const lines = [...long, quiet];
+    const everybody = [...people, "303"];
+    const without = load(lines, { people: everybody });
+    const result = load(lines, { people: everybody, notSignedIn: people });
+    assert.deepEqual([...result.plan.carry.given], people);
+    assert.equal(
+      result.after.entitlements.some((row) => row.metadata["railsUserId"] === "303"),
+      false,
+    );
+    assert.deepEqual([alarm(without).count, alarm(result).count], [0, 0]);
+    assert.deepEqual(receipt(result).proCrossCheck.bareProHolders.railsUserIds, ["303"]);
+  });
+});
+
 void describe("the file and the reviewed plan", () => {
   void test("one person per line with their plans, nobody twice, nothing else", () => {
     assert.deepEqual(read("301\n302\n"), [
@@ -852,6 +1015,7 @@ void describe("the file and the reviewed plan", () => {
     const inputs = defaultGateInputs({
       carryBareProSha256: "a".repeat(64),
       carryBareProCount: 2,
+      acceptCarryNotSignedIn: "d".repeat(64),
       acceptActiveWithoutAccess: "b".repeat(64),
     });
     const text = serializePlan({
@@ -875,8 +1039,17 @@ void describe("the file and the reviewed plan", () => {
       gateInputsDiff(saved.gateInputs, { ...inputs, acceptActiveWithoutAccess: null }),
       ["acceptActiveWithoutAccess"],
     );
+    assert.deepEqual(
+      gateInputsDiff(saved.gateInputs, { ...inputs, acceptCarryNotSignedIn: null }),
+      ["acceptCarryNotSignedIn"],
+    );
     const file: { gateInputs: Record<string, unknown> } = JSON.parse(text);
-    for (const key of ["carryBareProSha256", "carryBareProCount", "acceptActiveWithoutAccess"])
+    for (const key of [
+      "carryBareProSha256",
+      "carryBareProCount",
+      "acceptCarryNotSignedIn",
+      "acceptActiveWithoutAccess",
+    ])
       Reflect.deleteProperty(file.gateInputs, key);
     assert.deepEqual(
       gateInputsDiff(parsePlan(JSON.stringify(file)).gateInputs, defaultGateInputs()),
