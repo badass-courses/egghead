@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { z } from "zod";
 import { connectBridge } from "../apps/web/src/access/access-bridge-mysql";
 import {
+  bridgeHash,
   canonicalBridge,
   openSchema,
   pendingSchema,
@@ -90,6 +91,9 @@ export async function custodyReader(
   if (captured.stderr.trim())
     throw new Error(`Returned ${source} reader emitted unexpected diagnostics`);
   return captured.stdout;
+}
+function proofMaxAgeMs(seconds: string) {
+  return z.coerce.number().int().positive().max(7200).parse(seconds) * 1000;
 }
 export async function runReturnedPayerLift(argv: string[]) {
   const { values } = parseArgs({
@@ -292,6 +296,40 @@ export async function runReturnedPayerLift(argv: string[]) {
         await receiptFile.close();
       }
     }
+    if (command === "members") {
+      const proofText = await custodyFile(required(values.proof));
+      const proof = parseReturnedProof(proofText);
+      const maxAgeMs = proofMaxAgeMs(values["max-age-seconds"]);
+      // The transaction covers the read alone, not the hashing of every address.
+      await db.beginTransaction();
+      let snapshot: Awaited<ReturnType<typeof readLiftSnapshot>>;
+      try {
+        snapshot = await readLiftSnapshot(db);
+        await db.commit();
+      } catch (error) {
+        await db.rollback();
+        throw error;
+      }
+      const rows = await findLiftMembers({ proof, snapshot, key, now: Date.now(), maxAgeMs });
+      await writeBridgePrivate(
+        required(values.members),
+        `${canonicalBridge({
+          format: "egghead-lift-members/v1",
+          proofSha256: bridgeHash(proofText),
+          capturedAt: proof.capturedAt,
+          rows,
+        })}\n`,
+      );
+      return {
+        command,
+        dryRun: true,
+        membersRead: snapshot.users.length,
+        lifted: rows.length,
+        withoutMemberAtAddress: rows.filter((row) => row.members.length === 0).length,
+        withoutRailsAccount: rows.filter((row) => row.railsUserIds.length === 0).length,
+        withSeveralRailsAccounts: rows.filter((row) => row.railsUserIds.length > 1).length,
+      };
+    }
     await db.beginTransaction();
     try {
       if (command === "candidates") {
@@ -308,24 +346,7 @@ export async function runReturnedPayerLift(argv: string[]) {
       }
       const snapshot = await readLiftSnapshot(db);
       const proof = parseReturnedProof(await custodyFile(required(values.proof)));
-      const maxAgeMs =
-        z.coerce.number().int().positive().max(7200).parse(values["max-age-seconds"]) * 1000;
-      if (command === "members") {
-        const rows = await findLiftMembers({ proof, snapshot, key, now: Date.now(), maxAgeMs });
-        await writeBridgePrivate(
-          required(values.members),
-          `${canonicalBridge({ format: "egghead-lift-members/v1", capturedAt: proof.capturedAt, rows })}\n`,
-        );
-        await db.commit();
-        return {
-          command,
-          dryRun: true,
-          lifted: rows.length,
-          withoutMember: rows.filter((row) => row.members.length === 0).length,
-          withoutRailsAccount: rows.filter((row) => row.railsUserIds.length === 0).length,
-          withSeveralRailsAccounts: rows.filter((row) => row.railsUserIds.length > 1).length,
-        };
-      }
+      const maxAgeMs = proofMaxAgeMs(values["max-age-seconds"]);
       const draft = await planReturnedLifts({
         proof,
         snapshot,

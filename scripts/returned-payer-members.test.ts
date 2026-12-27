@@ -163,6 +163,12 @@ void test("an address that is still blocked can prove the key", async () => {
   ]);
 });
 
+void test("with nothing lifted the list is empty, but an old proof still refuses", async () => {
+  const input = await world([{ email: "nowhere@example.test", liftedAt: null }], []);
+  assert.deepEqual(await findLiftMembers(input), []);
+  await assert.rejects(findLiftMembers({ ...input, now: input.now + 300_000 }), /too old/);
+});
+
 void test("a lifted row the proof doesn't have refuses", async () => {
   const input = await world([known, { email: "new-lift@example.test" }], [knownUser]);
   input.proof.subjects.pop();
@@ -176,6 +182,9 @@ void test("a lifted row the proof doesn't have refuses", async () => {
 void test("an old or future proof refuses", async () => {
   const input = await world([known], [knownUser]);
   const at = Date.parse(CAPTURED);
-  await assert.rejects(findLiftMembers({ ...input, now: at + 300_001 }), /stale or future/);
+  await assert.rejects(
+    findLiftMembers({ ...input, now: at + 300_001 }),
+    (error: unknown) => error instanceof LiftInputError && error.message.includes("too old"),
+  );
   await assert.rejects(findLiftMembers({ ...input, now: at - 1 }), /stale or future/);
 });

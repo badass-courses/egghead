@@ -5,7 +5,8 @@ import type { ReturnedProof } from "./returned-payer-proof";
 
 /** Who one lifted row belongs to. It has ids only, never an address or a hash. */
 export type LiftMembers = {
-  /** The row's place in the proof file, from 1. The table's only id is the hash. */
+  /** The row's place in the proof file, from 1. The table's only id is the hash.
+   * It means nothing with any other proof file. */
   row: number;
   /** The account the lift names. A lift from a sign-in names none. */
   liftRailsUserId: string | null;
@@ -31,7 +32,12 @@ export async function findLiftMembers(input: {
   now: number;
   maxAgeMs: number;
 }): Promise<LiftMembers[]> {
+  if (input.now - Date.parse(input.proof.capturedAt) > input.maxAgeMs)
+    throw new LiftInputError("The Rails proof is too old. Collect a new one and run this again.");
   assertBridgeFresh(input.proof.capturedAt, input.now, input.maxAgeMs);
+  const lifted = input.snapshot.rows.filter((row) => row.liftedAt !== null);
+  // Nothing to misread, so nothing to prove the key for.
+  if (lifted.length === 0) return [];
   const subjects = new Map(
     input.proof.subjects.map((subject, index) => [
       subject.hmac,
@@ -56,8 +62,7 @@ export async function findLiftMembers(input: {
     throw new LiftInputError(
       "The key check failed: no listed address leads to the same person here and in Rails. The key here or in Rails may be wrong. Don't read this as rows without a member. Ask whoever owns the lifts.",
     );
-  return input.snapshot.rows
-    .filter((row) => row.liftedAt !== null)
+  return lifted
     .map((row) => {
       const subject = subjects.get(row.hmac);
       if (!subject)

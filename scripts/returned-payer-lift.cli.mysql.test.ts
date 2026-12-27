@@ -656,7 +656,12 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           ]).then(canonicalBridge);
         const before = await state();
         const membersPath = join(inputDir, "lift-members.json");
-        const run = (path: string, override: Record<string, string> = {}) =>
+        const run = (
+          path: string,
+          override: Record<string, string> = {},
+          proof = proofPath,
+          age = ["--max-age-seconds", "7200"],
+        ) =>
           promisify(execFile)(
             "pnpm",
             [
@@ -665,11 +670,10 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
               "--command",
               "members",
               "--proof",
-              proofPath,
+              proof,
               "--members",
               path,
-              "--max-age-seconds",
-              "7200",
+              ...age,
             ],
             { env: { ...process.env, ...readEnv, ...override } },
           );
@@ -679,15 +683,18 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         assert.deepEqual(JSON.parse(stdout), {
           command: "members",
           dryRun: true,
+          membersRead: 1,
           lifted: 1,
-          withoutMember: 0,
+          withoutMemberAtAddress: 0,
           withoutRailsAccount: 0,
           withSeveralRailsAccounts: 0,
         });
         const text = await readFile(membersPath, "utf8");
         const returned = String(sourceCanaries.returnedId);
+        const proofSha256 = bridgeHash(await readFile(proofPath, "utf8"));
         assert.deepEqual(JSON.parse(text), {
           format: "egghead-lift-members/v1",
+          proofSha256,
           capturedAt: parseReturnedProof(captured.stdout).capturedAt,
           rows: [
             {
@@ -698,7 +705,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             },
           ],
         });
-        assert.doesNotMatch(text, /@|[0-9a-f]{64}/);
+        // The proof file's own fingerprint is the only hash in it.
+        assert.doesNotMatch(text.replace(proofSha256, ""), /@|[0-9a-f]{64}/);
         assert.equal((await stat(membersPath)).mode & 0o777, 0o600);
         const refusedPath = join(inputDir, "wrong-key-members.json");
         await rejectExpected(
@@ -714,7 +722,85 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             return true;
           },
         );
+        const captureProof = parseReturnedProof(captured.stdout);
+        const oldPath = join(inputDir, "old-members-proof.json");
+        const old = new Date(Date.now() - 301_000).toISOString();
+        await writeFile(oldPath, `${canonicalBridge({ ...captureProof, capturedAt: old })}\n`, {
+          mode: 0o600,
+        });
+        await rejectExpected(
+          "members-old-proof",
+          // Without the flag, five minutes is the limit.
+          run(refusedPath, {}, oldPath, []),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            const refused = String(Reflect.get(error, "stderr"));
+            streamInventory.push("members-old-proof:stdout", "members-old-proof:stderr");
+            errorStreams.push(String(Reflect.get(error, "stdout")), refused);
+            assert.match(refused, /^RETURNED_LIFT_REFUSED: The Rails proof is too old/);
+            return true;
+          },
+        );
         await assert.rejects(stat(refusedPath), { code: "ENOENT" });
+        assert.equal(await state(), before);
+        // Three more lifted rows without a member. Two have no Rails account and one has
+        // two, so every count is a different number.
+        const template = captureProof.subjects[0];
+        const live = template?.liveUsers[0];
+        assert.ok(template && live);
+        const nobody = [
+          { hmac: "c".repeat(64), ids: [] },
+          { hmac: "d".repeat(64), ids: ["9100001", "9100002"] },
+          { hmac: "e".repeat(64), ids: [] },
+        ];
+        const extraUsers = ["cb-extra-1", "cb-extra-2", "cb-extra-3", "cb-extra-4"];
+        await sequenceBridge(nobody, ({ hmac }) =>
+          db.execute(
+            "INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt) VALUES (?,'synthetic',NOW(3))",
+            [hmac],
+          ),
+        );
+        await sequenceBridge(extraUsers, (id) =>
+          db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,'{}')", [
+            id,
+            `${id}@example.invalid`,
+          ]),
+        );
+        const countsProof = join(inputDir, "counts-members-proof.json");
+        await writeFile(
+          countsProof,
+          `${canonicalBridge({
+            ...captureProof,
+            subjects: [
+              ...captureProof.subjects,
+              ...nobody.map(({ hmac, ids }) => ({
+                ...template,
+                hmac,
+                bindings: [],
+                liveUsers: ids.map((railsUserId) => ({ ...live, railsUserId, identityHmac: hmac })),
+              })),
+            ],
+          })}\n`,
+          { mode: 0o600 },
+        );
+        const counted = await run(join(inputDir, "counts-members.json"), {}, countsProof);
+        streamInventory.push("members-counts:stdout", "members-counts:stderr");
+        errorStreams.push(counted.stdout, counted.stderr);
+        assert.deepEqual(JSON.parse(counted.stdout), {
+          command: "members",
+          dryRun: true,
+          membersRead: 5,
+          lifted: 4,
+          withoutMemberAtAddress: 3,
+          withoutRailsAccount: 2,
+          withSeveralRailsAccounts: 1,
+        });
+        await sequenceBridge(nobody, ({ hmac }) =>
+          db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac=?", [hmac]),
+        );
+        await sequenceBridge(extraUsers, (id) =>
+          db.execute("DELETE FROM egghead_User WHERE id=?", [id]),
+        );
         assert.equal(await state(), before);
       },
     );
@@ -979,6 +1065,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           "missing-members-output",
           "members-is-read-only",
           "members-wrong-key",
+          "members-old-proof",
           "empty-flag",
           "empty-lift-check",
           "target-drift",

@@ -40,14 +40,31 @@ pnpm returned:lift --command members --proof "$PRIVATE/proof.json" \
   --members "$PRIVATE/lift-members.json"
 ```
 
-It needs the reader login and the erasure key, and a proof at most five minutes old (`--max-age-seconds` allows more). The terminal shows only counts. The private file has one entry per lifted row:
+It needs the reader login and the erasure key, and a proof at most five minutes old (`--max-age-seconds` allows more). The terminal shows only counts. The private file has one entry per lifted row. Rows that are still blocked aren't listed.
 
-- `row`: the row's place among the proof's `subjects`, counted from 1. Look up its hash there if you need to re-arm it.
+- `row`: the row's place among the proof's `subjects`, counted from 1. **It is only good with that exact proof file.** In a newer one, the same number can be somebody else.
 - `liftRailsUserId`: the account the lift names, or `null`.
 - `members`: everyone here who has the address now, each with the Rails id on their row.
 - `railsUserIds`: every live Rails account that has the address now.
 
 **With a wrong key nothing matches, and every row would look as if it had no member.** So the command refuses unless at least one listed address leads to the same person here and in Rails. If it says `The key check failed`, stop and ask whoever owns the lifts. Never print or report an address, a hash or the key.
+
+**An empty result doesn't prove that the person is unknown.** Check these before you report one:
+
+- `membersRead` in the terminal is about the number of members the site has. If it's lower, the read was incomplete.
+- `withoutMemberAtAddress` means that nobody here has the address **now**. The person may have changed it since, so also look for a member with a Rails id from `liftRailsUserId` or `railsUserIds`.
+- A row hashed with an earlier key never matches, although the key check passes. The key must never change ([runtime policy](./erasure-suppression.md#runtime-policy)).
+
+**To re-arm a row, get its hash with this command,** here for row 7. It first checks that the proof is the one the list was made from, and writes the hash to a file without showing it:
+
+```sh
+umask 077
+ROW=7
+: > "$PRIVATE/subject-hashes.txt"
+[ "$(sha256sum < "$PRIVATE/proof.json" | cut -d ' ' -f 1)" = "$(jq -r .proofSha256 "$PRIVATE/lift-members.json")" ] &&
+  jq -er --argjson row "$ROW" 'select($row > 0) | .subjects[$row - 1].hmac' "$PRIVATE/proof.json" > "$PRIVATE/subject-hashes.txt" ||
+  echo "STOP: this isn't the proof the list was made from, or it has no such row."
+```
 
 For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Compare cleaned-up addresses in Rails too. If more than one account matches, keep every id. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
 
