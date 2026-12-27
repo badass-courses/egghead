@@ -360,10 +360,10 @@ export async function membershipPortal(
   return openPortalSession(stripe, { customerId, subscriptionId, flow }, configuration, returnUrl);
 }
 
-/** Stripe's portal hides cancel on a past_due subscription while it can still take a
- * payment, whatever the configuration says. The `cancel` flow is the
- * subscription_cancel deep link, which always offers cancel. It opens only on
- * the cancel profile, which cancels immediately. */
+/** The `cancel` flow is Stripe's subscription_cancel deep link, for a past_due plan.
+ * It opens only on the cancel profile, which cancels immediately. Stripe's own page
+ * may offer no cancel for such a plan, or one that only ends it later while Stripe
+ * keeps charging the card, so builder opens Manage without it. */
 export type PortalFlow = "cancel" | undefined;
 
 export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnUrl: string) {

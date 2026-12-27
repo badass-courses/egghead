@@ -34,10 +34,11 @@ export type MembershipBillingSummary = {
   cancelAtPeriodEnd: boolean;
   /** Stripe still bills this plan; false for one that ended. */
   running: boolean;
-  /** Stripe's portal shows no cancel button for a past_due plan; offer the cancel flow. */
+  /** The last payment failed. Our own cancel flow is the way to end such a plan. */
   pastDue: boolean;
   /** This same plan is a team's: signed-in, guest or adopted from Rails. For one the
-   * old site bills: somebody else is on its account. */
+   * old site bills: somebody else is on its account. Only the text beside Cancel needs
+   * that, so it's read for a single past-due plan and is false for any other. */
   team: boolean;
   invoicePdfUrl: string | null;
 };
@@ -290,7 +291,6 @@ async function importedBilling(
 ): Promise<MemberBilling | null> {
   const [plan, ...others] = membership.plans;
   if (!plan) return null;
-  const team = await sharesPlan(userId, membership.plans);
   if (others.length > 0) {
     const pastDue = cancelable(membership.plans).length > 0;
     return {
@@ -300,7 +300,7 @@ async function importedBilling(
       cancelAtPeriodEnd: false,
       running: true,
       pastDue,
-      team,
+      team: false,
       ...(pastDue ? { supportCancels: true } : {}),
     };
   }
@@ -319,7 +319,7 @@ async function importedBilling(
     cancelAtPeriodEnd: plan.cancel_at_period_end,
     running: true,
     pastDue: plan.status === "past_due",
-    team,
+    team: cancelable([plan]).length > 0 && (await sharesPlan(userId, plan)),
   };
 }
 
@@ -378,8 +378,8 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
     const customer = membership.stripeSubscription.customer;
     const customerId = typeof customer === "string" ? customer : customer.id;
     const subscriptionId = membership.stripeSubscription.id;
-    // The cancel flow cancels immediately, so it is only for a plan Stripe's
-    // own portal won't cancel: past_due, with no cancel already scheduled.
+    // The cancel flow cancels immediately, so it is only for a plan whose payment
+    // failed, with no cancel already scheduled.
     if (
       flow === "cancel" &&
       (membership.stripeSubscription.status !== "past_due" ||

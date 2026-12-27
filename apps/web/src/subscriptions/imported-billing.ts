@@ -104,20 +104,16 @@ export async function paysOnOldSite(userId: string): Promise<boolean> {
 /** Whether canceling would end other people's access too. Unread counts as yes, so
  * nobody ends it for a team without being told.
  */
-export async function sharesPlan(userId: string, plans: readonly Subscription[]) {
+export async function sharesPlan(userId: string, plan: Subscription) {
   try {
-    return await othersOnAccount(
-      getEggheadMysqlPool(),
-      userId,
-      plans.map((plan) => plan.id),
-    );
+    return await othersOnAccount(getEggheadMysqlPool(), userId, plan.id);
   } catch (error) {
     console.error("[billing] People on an old-site plan were not read", knownErrorCode(error));
     return true;
   }
 }
 
-/** Past-due plans Stripe's own page won't cancel. */
+/** Plans whose payment failed, with no cancel scheduled: our cancel flow is for these. */
 export function cancelable(plans: readonly Subscription[]) {
   return plans.filter((plan) => plan.status === "past_due" && !plan.cancel_at_period_end);
 }
@@ -131,8 +127,12 @@ export async function importedPortalUrl(
   membership: Extract<ImportedMembership, { state: "open" }>,
   flow?: PortalFlow,
 ) {
-  const ending = flow === "cancel" && cancelable(membership.plans).length > 0;
-  const [plan, ...others] = membership.plans;
+  const [failed] = cancelable(membership.plans);
+  const ending = flow === "cancel" && failed !== undefined;
+  const [first, ...others] = membership.plans;
+  // Builder picks the page from the plan it is given, and the page is for the whole
+  // customer. So it gets the one that needs paying.
+  const plan = failed ?? first;
   // Cancel ends one plan. Someone with another would think they had left, and the
   // other would still charge them.
   if (!plan || (ending && others.length > 0)) return null;
