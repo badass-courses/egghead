@@ -640,7 +640,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/email-change-request/[token]",
     "email-change-request/[token].tsx",
     "/email-change-request/abc123",
-    build("commerce-paid-paths", "Account email change confirmation; no CourseBuilder flow yet."),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old email change links to the profile. Confirmation still needs a native flow.",
+    ),
   ),
   page(
     "/account-ownership-transfer/[guid]",
@@ -1210,7 +1213,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/transaction_receipt/:all*",
     "legacyRoutes",
     "/transaction_receipt/123",
-    build("commerce-paid-paths", "Rails transaction receipt. " + PAID_PATHS),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old receipt links to billing help. " + PAID_PATHS,
+    ),
   ),
   nextRedirect(
     "/lesson_uploads/:all*",

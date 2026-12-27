@@ -63,6 +63,39 @@ export function courseHomeDestination(pathname: string): string | undefined {
   return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
 }
 
+// Use the final lesson URL here. A root lesson slug can redirect again to its course.
+const movedPages = new Map<string, string>([
+  [
+    "/create-interactive-ai-tools-with-claude-codes-askuserquestion~vlf9f",
+    "/claude-code-is-a-platform-not-an-app~vlf9f",
+  ],
+  [
+    "/create-a-table-component-with-shadcn-and-tanstack-table~tpbzo",
+    "/headless-mobile-friendly-data-tables-with-tanstack-table-and-react~hrp4w/display-tabular-data-in-react-with-tanstack-table~tpbzo",
+  ],
+  [
+    "/grab-and-open-urls~51odm",
+    "/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+  ],
+  [
+    "/write-a-proprety-based-check-with-type-script-and-fast-check~3cxqa",
+    "/write-a-property-based-test-with-type-script-and-fast-check~3cxqa",
+  ],
+  [
+    "/control-ai-claude-skills-output-with-examples~vuns3",
+    "/the-essential-guide-to-claude-code-skills~7349k/control-claude-skills-output-with-references-and-examples~vuns3",
+  ],
+  [
+    "/secure-your-skills-with-custom-pre-tool-hooks~dhqko",
+    "/the-essential-guide-to-claude-code-skills~7349k/secure-your-claude-skills-with-custom-pre-tool-use-hooks~dhqko",
+  ],
+  ["/i/kent-c-dodds/atom.xml", "/i/kent-c-dodds/rss.xml"],
+]);
+
+export function movedPageDestination(pathname: string): string | undefined {
+  return movedPages.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
+}
+
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
 
 // beforeFiles rewrites that serve content from another route (no 410). The
@@ -597,6 +630,11 @@ export function retiredRouteDestination(id: string) {
 // query in its server component payload even when the page ignores params.
 // Only these exact paths are recovery links. Keep other workshops untouched.
 const recoveryLinks = [
+  { source: "(?:terms|privacy-policy|terms-of-service|terms-of-use)", to: "/privacy" },
+  { source: "invoice", to: "/invoices" },
+  { source: "transaction_receipt(?:/.+)?", to: "/invoices" },
+  { source: "email-change-request(?:/[^/]+)?", to: "/profile" },
+  { source: "gifts(?:/(?!claim(?:/|$))[^/]+)?", to: "/gifts/claim" },
   { source: "(?:invoices|workshop/(?:(?:claude-code|cursor)/)?invoice)/[^/]+", to: "/invoices" },
   { source: "gifts/claim/[^/]+", to: "/gifts/claim" },
   { source: "account-ownership-transfer/[^/]+", to: "/account-ownership-transfer" },
@@ -642,6 +680,7 @@ export function oldMailDestination(pathname: string, search: string) {
 const proxySlashPaths = [
   "forever",
   ...oldMailPages,
+  ...Array.from(movedPages.keys(), (path) => path.slice(1).replaceAll(".", "\\.")),
   ...recoveryLinks.map(({ source }) => source),
   ...recoveryPages.map((path) => path.slice(1)),
 ].join("|");
