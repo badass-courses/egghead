@@ -29,6 +29,13 @@ import {
   signupCheckoutIdentifier,
 } from "../apps/web/src/signup/native-signup-identifiers";
 import { date } from "./erasure-cb-date";
+import {
+  earlierPaymentOnly,
+  olderPurchases,
+  type EarlierCharge,
+  type EarlierPayment,
+  type OlderPurchase,
+} from "./erasure-cb-earlier-payment";
 import { importedOrganizations } from "./erasure-cb-organization";
 import { isUntouchedImport } from "./erasure-cb-own-import";
 import {
@@ -86,6 +93,10 @@ export type Candidate = {
   legacyIndexMarkers?: string[];
   /** Rails ids that have this address today and aren't this person; omitted when none. */
   newerRailsUserIds?: string[];
+  /** Only when they'd be `paid` without erasure-cb-earlier-payment.ts. */
+  clearedDespiteEarlierPayment?: EarlierPayment;
+  /** For the reader only: not part of the commitment. Omitted when none. */
+  olderPurchases?: OlderPurchase[];
 };
 export type StripeEvidence = Map<
   string,
@@ -98,6 +109,10 @@ export type StripeEvidence = Map<
     paidChargesAfterErasure?: number;
     paidChargeIdsAfterErasure?: string[];
     returnedChargeIds?: string[];
+    /** Paid, not refunded, before the deletion, as far back as the pass asks. */
+    earlierCharges?: EarlierCharge[];
+    /** Anything paid at or after the deletion, refunded or not. */
+    paidSinceErasure?: boolean;
     coverageGaps?: string[];
   }
 >;
@@ -838,15 +853,30 @@ export async function buildPlan(input: {
     const paid = native
       ? candidate.liveSubscriptions > 0 || cbLive
       : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid;
+    const earlierPayment = paid
+      ? earlierPaymentOnly({
+          erasedAt,
+          asOf,
+          rails: rail,
+          stripe: stripeState,
+          purchases,
+          charges,
+          subscriptions,
+        })
+      : null;
+    const older = olderPurchases({ asOf, rails: rail, purchases, charges });
+    if (older.length) candidate.olderPurchases = older;
     const reviewedGroup =
       candidate.paidChargesAfterErasure > 0
         ? "charged after erasure"
-        : paid
+        : paid && !earlierPayment
           ? "paid"
           : selfPurchase || returned
             ? "returned"
             : "delete";
     candidate.group = timeUnknown ? "erasure-time-unknown" : reviewedGroup;
+    if (earlierPayment && candidate.group === "delete")
+      candidate.clearedDespiteEarlierPayment = earlierPayment;
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
@@ -1213,6 +1243,14 @@ const unfinishedEmailChanges = (candidate: Candidate) =>
       ).length
     : 0;
 
+/** What the reviewed receipt fixes about a person. */
+export function candidateCommitment(candidate: Candidate, key: string): string {
+  return keyed(committed(candidate), key);
+}
+const committed = ({ olderPurchases: _shownOnly, ...rest }: Candidate) => rest;
+/** The receipt names days. The commitment has the exact time. */
+const day = (at: string) => at.slice(0, 10);
+
 export function publicReceipt(input: {
   plan: Awaited<ReturnType<typeof buildPlan>>;
   key: string;
@@ -1342,10 +1380,30 @@ export function publicReceipt(input: {
             ])
           : [],
       ),
-      commitment: keyed(c, key),
+      ...(c.group === "delete" && c.clearedDespiteEarlierPayment
+        ? {
+            clearedDespiteEarlierPayment: {
+              lastPaymentOn: day(c.clearedDespiteEarlierPayment.lastPaymentAt),
+              kinds: c.clearedDespiteEarlierPayment.kinds,
+            },
+          }
+        : {}),
+      ...(c.olderPurchases
+        ? {
+            olderPurchases: c.olderPurchases.map(({ at, kind, from }) => ({
+              on: day(at),
+              kind,
+              from,
+            })),
+          }
+        : {}),
+      commitment: candidateCommitment(c, key),
     })),
     commitment: keyed(
-      { deletes: plan.candidates.filter((c) => c.group === "delete"), blockers: plan.blockers },
+      {
+        deletes: plan.candidates.filter((c) => c.group === "delete").map(committed),
+        blockers: plan.blockers,
+      },
       key,
     ),
   };

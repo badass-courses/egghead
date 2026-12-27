@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse, errorCode } from "./erasure-cb-evidence";
+import { canHaveEarlierPayment, type EarlierCharge } from "./erasure-cb-earlier-payment";
 import { readsOpenDisputes } from "./erasure-cb-preaxiom";
 export function isRunLevelStripeFailure(error: unknown) {
   const code = errorCode(error);
@@ -32,6 +33,8 @@ export type BillingIdentity = {
   coverageGaps?: string[];
   subscriptionIds?: string[];
   checkoutChargeIds?: string[];
+  /** A purchase here or in Rails from the last year that wasn't refunded. */
+  hasRecentPurchase?: boolean;
   rails: RailsFacts | undefined;
 };
 const customerPage = z.object({
@@ -130,6 +133,7 @@ export type GuestLedger = {
   fullScanMs: number;
   maxPageMs: number;
   customerReadMs: Map<string, number>;
+  disputeScanMs: number;
 };
 export function createGuestLedger(): GuestLedger {
   return {
@@ -144,6 +148,7 @@ export function createGuestLedger(): GuestLedger {
     fullScanMs: 0,
     maxPageMs: 0,
     customerReadMs: new Map(),
+    disputeScanMs: 0,
   };
 }
 
@@ -311,10 +316,14 @@ export async function readStripe(input: {
   }
   // Clockless authority needs current open disputes, not a one-year charge
   // window. One bounded, GET-only scan covers both customers and guest charges.
-  let disputes: { customer: string | null; hashes: string[] }[] | null = [];
-  if (input.identities.some((identity) => readsOpenDisputes(identity.rails))) {
+  // Somebody with a date and an earlier payment needs them too, and a payment
+  // shows only while their charges are read. So the first who needs them starts it.
+  type OpenDispute = { customer: string | null; hashes: string[] };
+  let disputeScan: Promise<OpenDispute[] | null> | undefined;
+  const readDisputes = async (): Promise<OpenDispute[] | null> => {
+    const started = performance.now();
     try {
-      const open = new Array<{ customer: string | null; hashes: string[] }>();
+      const open = new Array<OpenDispute>();
       const closed = new Set(["won", "lost", "warning_closed"]);
       const scanDisputes = async (cursor: string, pages: number): Promise<void> => {
         if (pages >= 100) refuse("STRIPE_DISPUTE_READ_BUDGET_EXCEEDED");
@@ -356,12 +365,17 @@ export async function readStripe(input: {
         await scanDisputes(next, pages + 1);
       };
       await scanDisputes("", 0);
-      disputes = open;
+      return open;
     } catch {
       // Missing permission, timeout, malformed data or budget is never empty.
-      disputes = null;
+      return null;
+    } finally {
+      ledger.disputeScanMs = Math.max(ledger.disputeScanMs, performance.now() - started);
     }
-  }
+  };
+  const openDisputes = () => (disputeScan ??= readDisputes());
+  // As before, people without a date or with a newer account don't wait for a payment.
+  if (input.identities.some((identity) => readsOpenDisputes(identity.rails))) await openDisputes();
   await sequence(input.identities, async (identity) => {
     const readStarted = performance.now();
     // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
@@ -382,6 +396,8 @@ export async function readStripe(input: {
       ...(readsOpenDisputes(identity.rails) ? { openDisputes: 0 } : {}),
       paidChargeIdsAfterErasure: new Array<string>(),
       returnedChargeIds: new Array<string>(),
+      earlierCharges: new Array<EarlierCharge>(),
+      paidSinceErasure: false,
       coverageGaps: [...(identity.coverageGaps ?? [])],
     };
     const unresolved = () => {
@@ -413,6 +429,21 @@ export async function readStripe(input: {
       seenCharges.add(charge.id);
       const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
       const invoice = charge.invoice;
+      // Stripe's times are whole seconds. One from the second of the deletion
+      // counts as after it.
+      const earlier = (charge.created + 1) * 1000 <= erasedAt;
+      if (charge.paid && !earlier) state.paidSinceErasure = true;
+      if (charge.paid && !charge.refunded && earlier)
+        state.earlierCharges.push({
+          id: charge.id,
+          at: charge.created * 1000,
+          kind:
+            invoice === undefined || typeof invoice === "string"
+              ? "unknown"
+              : invoice?.subscription
+                ? "plan"
+                : "bought",
+        });
       // A new subscription's own charges prove return, not historical billing.
       // Live subscriptions and independent paid evidence still win the group.
       if (
@@ -609,18 +640,29 @@ export async function readStripe(input: {
       state.complete = false;
       state.coverageGaps.push("STRIPE_READ_TIMEOUT");
     }
-    if (readsOpenDisputes(identity.rails)) {
-      if (disputes === null) {
-        state.complete = false;
-        state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");
-      } else
+    for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
+    const required = readsOpenDisputes(identity.rails);
+    if (
+      required ||
+      // Only where the answer matters: nothing else at Stripe holds them already.
+      (canHaveEarlierPayment(identity.rails) &&
+        state.live === 0 &&
+        !state.paidSinceErasure &&
+        (state.recentPaid || identity.hasRecentPurchase === true))
+    ) {
+      const disputes = await openDisputes();
+      if (disputes !== null)
         state.openDisputes = disputes.filter(
           (dispute) =>
             (dispute.customer !== null && customers.has(dispute.customer)) ||
             dispute.hashes.includes(identity.hmac),
         ).length;
+      else if (required) {
+        state.complete = false;
+        state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");
+      }
+      // Otherwise it stays unread, and an earlier payment holds the person as before.
     }
-    for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
     if (ledger.state.kind === "unavailable") state.coverageGaps.push("GUEST_CHARGES_UNCHECKED");
     ledger.knownCustomers.set(identity.id, customers);
     ledger.customerReadMs.set(identity.id, performance.now() - readStarted);

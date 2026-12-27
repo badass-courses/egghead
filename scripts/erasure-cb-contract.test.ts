@@ -458,6 +458,8 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     paidChargesAfterErasure: 1,
     paidChargeIdsAfterErasure: ["ch_recent"],
     returnedChargeIds: [],
+    earlierCharges: [],
+    paidSinceErasure: true,
     recentPaid: true,
     complete: true,
     coverageGaps: [],

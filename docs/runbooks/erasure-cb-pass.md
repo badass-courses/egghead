@@ -67,7 +67,7 @@ Erasure time comes **only** from the custody-approved event file below. CB tombs
 The six mutually exclusive groups are:
 
 1. **Returned:** with a known erasure date, CB creation or observed sign-in/session/progress/purchase activity after it, or a newly created Stripe subscription. [Rows only our progress import wrote](#progress-rows-only-our-import-wrote) are not activity. An undated extant session is conservatively held here, not certified as a dated return. Stripe charge dates alone never prove a return. A valid paid CB purchase linked to a new checkout session, with no old-subscription charge link, or a dated self-initiated Rails sellable purchase is return evidence, not an independent paid hold or evidence of an automatic renewal. Independent paid/live or charged-after-erasure evidence takes precedence over this group.
-2. **Paid:** a live Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) takes precedence over dated return signals, including a proved self-initiated post-erasure purchase. Recent purchases or paid charges that are not known refunded also hold the person. Stripe cancellations, endings and renewal dates never count as returns.
+2. **Paid:** a live Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) takes precedence over dated return signals, including a proved self-initiated post-erasure purchase. Purchases or paid charges from the last year that are not known refunded also hold the person, unless [all of it is from before the deletion](#paid-before-the-deletion). Stripe cancellations, endings and renewal dates never count as returns.
 3. **Delete:** only clean users with no other hold. Its count is the exact proposed delete set, never blocked users.
 4. **Erasure time unknown:** no traceable event authority and no qualifying clockless binding authority below. Hold with one named reason; missing dates never supply authority. Billing alerts/live counts remain visible.
 5. **Charged after erasure:** at least one **paid** Stripe renewal after a known erasure event, tied by an expanded invoice's `subscription_cycle` reason to a subscription known to predate erasure, even if it was later canceled or a refund already occurred. A proved new checkout or a charge on a subscription created after erasure is return evidence, not a historical-charge fault. Any live subscription or independent paid/charged-after-erasure signal wins the group label over return evidence; a new subscription's own charges alone do not set recent-paid evidence. Missing or contradictory charge-origin evidence is `CHARGE_ORIGIN_UNRESOLVED`, not an invented renewal fault; it prevents a proposed deletion and raises an investigation alert. Charges are deduplicated by Stripe charge ID per CB user, and the public total deduplicates the same charge across users; unpaid attempts are neither counted nor alerted. Counts describe observed charges, not the amount still owed in refunds. Refund decisions belong to Switchboard; this CLI never refunds.
@@ -129,6 +129,29 @@ Anything else still holds with `OAUTH_ACCOUNT_CREATION_UNKNOWN`. Everything else
 **The old user import** (`migrate-users.ts` in migrate-egghead) must not run again once GitHub sign-in has been on. It writes `fields` back as a whole and could remove the time. It is retired and refuses the live database; an older checkout of it may not.
 
 This rule needs both halves. If a link sign-in ever stops storing the token, or a GitHub sign-in ever stops storing its time, the rule has to go first. Tests watch both: `scripts/erasure-cb-contract.test.ts` for what the pass makes of them, `apps/web/test/auth/github-account-linking.test.ts` for the token, and `apps/web/test/auth/github-sign-in.test.ts` and `login-only-canary.mysql.ts` for the time.
+
+### Paid before the deletion
+
+A payment holds somebody for a year. If all of it is from before their own deletion, it no longer does. All five have to be shown. If one can't be, the person stays `paid`:
+
+1. **The deletion has its own date,** from the log or a custody receipt.
+2. **No plan is live** at Stripe, in Rails or here. At Stripe, `active`, `trialing`, `past_due` and `unpaid` are live. Here, only `canceled` and `incomplete_expired` count as ended, and a status in the row's JSON has to be one of them too.
+3. **Open disputes were read, and there is none.** Every state except `won`, `lost` and `warning_closed` counts as open, also one this code doesn't know.
+4. **Nothing was paid or bought since the deletion,** not even something refunded later. A payment without a date counts as after it. So does a Stripe charge from the same second.
+5. **Stripe's answer is complete,** without a gap.
+
+The rule takes away only the payment. A return or anything else that holds the person still does. It doesn't apply to people without a deletion date, to those with a newer Rails account on the address, or to CourseBuilder-native requests. Those keep their own rules.
+
+**The dispute list** is read once in the dry run, and only if somebody has such a payment and nothing else at Stripe already holds them. It is read again just before each of those people is deleted. It ends after 100 pages of 100. If it's longer, fails, or has an open dispute without an owner, it counts as unread. Then nobody is cleared by this rule, and everyone else keeps their group.
+
+**In the receipt,** whoever is cleared only by this rule has `clearedDespiteEarlierPayment` on their target:
+
+- `lastPaymentOn`: the day of their last payment.
+- `kinds`: what they paid for in the last year. `plan` is a plan that ended, `bought` is something bought once and for good, `gift` is a gift they claimed in Rails, and `unknown` means neither Stripe nor the rows say.
+
+The commitment has the exact time. If a payment, a refund or a dispute comes in after the dry run, the apply refuses with `DELETE_SET_DRIFT`, or holds that person with `PER_USER_DELETE_DRIFT` if it comes in during the run.
+
+`olderPurchases` on a target lists purchases here or in Rails that are more than a year old and weren't refunded, with day, kind and place. It is only information: it holds nobody and isn't in the commitment. It isn't complete either, because the pass doesn't ask Stripe about payments that old. Neither list says what the product was.
 
 ### Pre-Axiom own-login binding authority (desk policy)
 
