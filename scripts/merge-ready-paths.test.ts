@@ -194,6 +194,10 @@ void test("anything but the three plain forms comes back unread, one form per li
   assert.deepEqual(unread(env, "test(\"x\", { skip: url ? false : 'set A_URL, please' }, f);"), [
     ["skip: url ? false : 'set A_URL, please'", "A_URL"],
   ]);
+  // Without a semicolon, a line the next one doesn't go on is read too.
+  assert.deepEqual(unread('const url = process.env["A_URL"]', 'describe.skipIf(!url)("x", f);'), [
+    [".skipIf(!url)", "A_URL"],
+  ]);
   // Every other form, and every other definition, is found and unread.
   const no = (form: string, ...lines: string[]) =>
     assert.deepEqual(
@@ -215,6 +219,16 @@ void test("anything but the three plain forms comes back unread, one form per li
     "a ? b : undefined",
     'const pg = db ? process.env["PG"] : undefined;',
     "it.skipIf(!pg)(n, f);",
+  );
+  no(
+    "no semicolon, then ? on the next line",
+    'const pg = process.env["A"]\n  ? process.env["PG"]\n  : undefined;',
+    "it.skipIf(!pg)(n, f);",
+  );
+  no(
+    "no semicolon, then && on the next line",
+    'const url = process.env["A"]\n  && process.env["B"];',
+    "it.skipIf(!url)(n, f);",
   );
   no(
     "a wrapped definition",
@@ -286,6 +300,7 @@ void test("a runner or config sets a setting only by assigning it, not in a comm
     "quoted.ts": 'env["FEEDS_URL"] = url;',
     "dotted.ts": "process.env.FEEDS_URL = url;",
     "compare.ts": 'if (env.FEEDS_URL === "") run();',
+    "ternary.ts": "const url = ci ? process.env.FEEDS_URL : local;",
     "longer.ts": "run({ OLD_FEEDS_URL: url });",
   };
   const readFile = (file: string) => files[file] ?? "";
@@ -293,6 +308,7 @@ void test("a runner or config sets a setting only by assigning it, not in a comm
     quietSkips([{ file: "a.test.ts", env: {}, via: [via] }], readFile).length;
   assert.equal(quiet("comment.ts"), 1);
   assert.equal(quiet("compare.ts"), 1);
+  assert.equal(quiet("ternary.ts"), 1);
   assert.equal(quiet("longer.ts"), 1);
   assert.equal(quiet("object.ts"), 0);
   assert.equal(quiet("quoted.ts"), 0);

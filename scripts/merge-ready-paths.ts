@@ -408,13 +408,15 @@ export type Needs = { readonly all: boolean; readonly names: readonly string[] }
 /**
  * The setting behind a variable, only when the file defines it once, exactly as
  * `const x = process.env["NAME"];` (or `.NAME`, either quote) on one line.
- * Anything else, such as `??`, `&&`, a ternary or a wrapped line, is unread.
+ * Without the semicolon, the next line mustn't go on with `?`, `:`, `.`, `&`
+ * or `|`. Anything else, such as `??`, `&&`, a ternary or a wrapped line, is
+ * unread.
  */
 function settingOf(text: string, name: string): string | undefined {
   if ([...text.matchAll(new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`, "g"))].length !== 1)
     return undefined;
   const definition = new RegExp(
-    `^\\s*const ${name} = process\\.env(?:\\[(["'])([A-Z][A-Z0-9_]*)\\1\\]|\\.([A-Z][A-Z0-9_]*));?[ \\t]*$`,
+    `^\\s*const ${name} = process\\.env(?:\\[(["'])([A-Z][A-Z0-9_]*)\\1\\]|\\.([A-Z][A-Z0-9_]*))(?:;[ \\t]*$|[ \\t]*$(?!\n\\s*[?:.&|]))`,
     "m",
   ).exec(text);
   return definition?.[2] ?? definition?.[3];
@@ -475,7 +477,11 @@ export function skipGuards(text: string): SkipGuard[] {
   return [...matched, ...open];
 }
 
-/** Whether a config or runner assigns a setting: `NAME:` or `NAME =`, outside comments. */
+/**
+ * Whether a config or runner assigns a setting, outside comments: an object
+ * key (`NAME:` or `"NAME":`), or `NAME =`, `env.NAME =` or `env["NAME"] =`.
+ * After `env.NAME` or `env["NAME"]` a colon is a ternary, not a key.
+ */
 export function assignsSetting(source: string, name: string): boolean {
   const code = source
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -483,9 +489,9 @@ export function assignsSetting(source: string, name: string): boolean {
     .filter((line) => !line.trimStart().startsWith("//"))
     .map((line) => line.replace(/\s\/\/\s.*$/, ""))
     .join("\n");
-  return new RegExp(`(?:(?<![\\w.])|(?<=\\benv\\.))["'\\[]*${name}["'\\]]*\\s*(?::|=(?!=))`).test(
-    code,
-  );
+  const key = new RegExp(`(?<![\\w.\\["'])["']?${name}["']?\\s*:`);
+  const assigned = new RegExp(`(?:(?<![\\w.])|(?<=\\benv\\.))["'\\[]*${name}["'\\]]*\\s*=(?!=)`);
+  return key.test(code) || assigned.test(code);
 }
 
 /**
