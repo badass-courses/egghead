@@ -91,8 +91,9 @@ void test("each lifted row leads to its members and Rails accounts, numbered as 
       { id: "cb10", email: "still-listed@example.test", legacyRailsUserId: "10" },
       knownUser,
       { id: "cb40", email: "moved-in-rails@example.test", legacyRailsUserId: "40" },
-      { id: "cb50", email: "twice@example.test", legacyRailsUserId: null },
       { id: "cb51", email: "\t Twice@Example.TEST ", legacyRailsUserId: "51" },
+      // The last match proves nothing about the key, which an earlier one did.
+      { id: "cb50", email: "twice@example.test", legacyRailsUserId: null },
       { id: "cb60", email: "not-listed@example.test", legacyRailsUserId: "60" },
       { id: "cb70", email: "  ", legacyRailsUserId: "70" },
     ],
@@ -117,8 +118,8 @@ void test("each lifted row leads to its members and Rails accounts, numbered as 
       row: 6,
       liftRailsUserId: null,
       members: [
-        { id: "cb50", railsUserId: null },
         { id: "cb51", railsUserId: "51" },
+        { id: "cb50", railsUserId: null },
       ],
       railsUserIds: ["50", "51"],
     },
