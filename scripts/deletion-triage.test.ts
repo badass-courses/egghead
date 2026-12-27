@@ -31,6 +31,7 @@ const facts: DeletionFacts = {
   signedInAfterRequest: false,
   purchasedAfterRequest: false,
   contactedSupportAfterRequest: false,
+  usedSiteAfterRequest: false,
   millisecondsFromLastPurchaseToRequest: "none",
   failedCardsBeforeRequest: 0,
   factsCollectedAt: "2030-03-01T12:00:00Z",
@@ -94,6 +95,7 @@ const cases: [Partial<DeletionFacts>, string][] = [
   [{ signedInAfterRequest: true }, "signedInAfterRequest"],
   [{ purchasedAfterRequest: true }, "purchasedAfterRequest"],
   [{ contactedSupportAfterRequest: true }, "contactedSupportAfterRequest"],
+  [{ usedSiteAfterRequest: true }, "usedSiteAfterRequest"],
   [{ millisecondsFromLastPurchaseToRequest: 0 }, "purchaseWithinHour"],
   [{ millisecondsFromLastPurchaseToRequest: 3_600_000 }, "purchaseWithinHour"],
   [{ failedCardsBeforeRequest: 2 }, "multipleFailedCards"],
@@ -137,6 +139,7 @@ void test("reject impossible timestamps, malformed lists and numeric lookalikes"
     expectRead({ ...facts, planStatuses }, ["invalidFacts"]);
   }
   expectRead({ ...facts, accountIds: [""] }, ["invalidFacts"]);
+  expectRead({ ...facts, accountIds: ["req_001"] }, ["invalidFacts"]);
   expectRead({ ...facts, accountIds: ["acct_001", "acct_001"] }, ["invalidFacts"]);
   expectRead({ ...facts, accountIds: ["acct_001", "acct_002", null] }, [
     "multipleAccounts",
@@ -144,6 +147,40 @@ void test("reject impossible timestamps, malformed lists and numeric lookalikes"
   ]);
   for (const clock of [NaN, Infinity]) {
     assert.deepEqual(classifyDeletion(facts, clock).reasons, ["invalidFacts"]);
+  }
+});
+
+void test("inherited fields cannot supply missing evidence or add reasons", () => {
+  for (const key of Object.keys(facts)) {
+    const { [key]: inherited, ...row }: Record<string, unknown> = facts;
+    Object.setPrototypeOf(row, { [key]: inherited });
+    assert.ok(classifyDeletion(row, now).reasons.includes("invalidFacts"), key);
+  }
+  const own = { ...facts };
+  Object.setPrototypeOf(own, { openDisputes: true });
+  assert.deepEqual(classifyDeletion(own, now), plain);
+});
+
+void test("unrecognized fields flag only their own row and never reach the report", () => {
+  for (const extra of [
+    { openDisputes: true },
+    { email: "synthetic@example.invalid" },
+    { notes: "private" },
+  ]) {
+    const report = triageDeletions(
+      [
+        { ...facts, ...extra },
+        { ...facts, requestId: "req_002", accountIds: ["acct_002"] },
+      ],
+      now,
+    );
+    assert.deepEqual(report.requests[0], {
+      ...plain,
+      classification: "read",
+      reasons: ["unknownFactField"],
+    });
+    assert.equal(report.requests[1]?.classification, "plain");
+    assert.doesNotMatch(JSON.stringify(report), /openDisputes|email|notes|private|@/);
   }
 });
 
@@ -202,7 +239,8 @@ void test("keep all reasons in rule order, counting each once per request", () =
 const other = { ...facts, requestId: "req_002", accountIds: ["acct_002"] };
 
 void test("distinct requests and accounts stay plain", () => {
-  const { requests, summary } = triageDeletions([facts, other], now);
+  const { generatedAt, requests, summary } = triageDeletions([facts, other], now);
+  assert.equal(generatedAt, new Date(now).toISOString());
   assert.deepEqual(
     requests.map((row) => row.classification),
     ["plain", "plain"],
@@ -224,6 +262,32 @@ for (const [reason, second] of [
   });
 }
 
+for (const [label, row] of [
+  ["null row", null],
+  ["account ID instead of list", { ...other, accountIds: "acct_001" }],
+  ["malformed account ID", { ...other, accountIds: ["acct_001 "] }],
+  ["missing account IDs", { ...other, accountIds: undefined }],
+  ["malformed request ID", { ...other, requestId: "req_001 " }],
+  ["missing request ID", { ...other, requestId: undefined }],
+] as const) {
+  void test(`${label} prevents clearing the entire batch`, () => {
+    const { requests, summary } = triageDeletions([facts, row], now);
+    assert.deepEqual(requests[0], {
+      ...plain,
+      classification: "read",
+      reasons: ["unreadableBatchIdentity"],
+    });
+    assert.deepEqual(
+      requests[1]?.reasons,
+      row === null
+        ? ["addressUnproven", "invalidFacts", "unreadableBatchIdentity"]
+        : ["invalidFacts", "unreadableBatchIdentity"],
+    );
+    assert.equal(summary.read, 2);
+    assert.equal(summary.byReason.unreadableBatchIdentity, 2);
+  });
+}
+
 void test("overlapping IDs keep every reason, even in a partly unreadable list", () => {
   const { requests, summary } = triageDeletions(
     [facts, { ...facts, accountIds: ["acct_002", "acct_001", null], openDispute: true }, other],
@@ -232,15 +296,23 @@ void test("overlapping IDs keep every reason, even in a partly unreadable list",
   assert.deepEqual(
     requests.map((row) => row.reasons),
     [
-      ["duplicateRequest", "duplicateAccount"],
-      ["multipleAccounts", "openDispute", "invalidFacts", "duplicateRequest", "duplicateAccount"],
-      ["duplicateAccount"],
+      ["duplicateRequest", "duplicateAccount", "unreadableBatchIdentity"],
+      [
+        "multipleAccounts",
+        "openDispute",
+        "invalidFacts",
+        "duplicateRequest",
+        "duplicateAccount",
+        "unreadableBatchIdentity",
+      ],
+      ["duplicateAccount", "unreadableBatchIdentity"],
     ],
   );
   assert.equal(summary.read, 3);
   assert.deepEqual(summary.byReason, {
     duplicateRequest: 2,
     duplicateAccount: 3,
+    unreadableBatchIdentity: 3,
     multipleAccounts: 1,
     openDispute: 1,
     invalidFacts: 1,
@@ -277,18 +349,35 @@ function cli(contents?: string) {
   }
 }
 
-void test("CLI emits only validated IDs, decisions, fixed reasons and final counts", () => {
+void test("CLI uses the current clock for stale facts and the report timestamp", () => {
+  const before = Date.now();
+  const result = cli(JSON.stringify([{ ...facts, factsCollectedAt: "2000-01-01T00:00:00Z" }]));
+  const after = Date.now();
+  assert.equal(result.status, 0);
+  const generatedAt = /"generatedAt":"([^"]+)"/.exec(result.stdout)?.[1];
+  assert.ok(generatedAt);
+  assert.ok(Date.parse(generatedAt) >= before && Date.parse(generatedAt) <= after);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    generatedAt,
+    requests: [{ ...plain, classification: "read", reasons: ["staleFacts"] }],
+    summary: { total: 1, plain: 0, read: 1, byReason: { staleFacts: 1 } },
+  });
+});
+
+void test("CLI never echoes addresses, unrecognized keys or their values", () => {
   const row = {
     ...facts,
     factsCollectedAt: new Date().toISOString(),
     email: address,
-    notes: { address },
+    notes: { address, text: "private" },
+    openDisputes: true,
   };
   const result = cli(
     JSON.stringify([
       row,
       {
-        ...row,
+        ...facts,
+        factsCollectedAt: row.factsCollectedAt,
         requestId: "req_" + address,
         accountIds: ["acct_" + address],
         planStatuses: [address],
@@ -299,27 +388,41 @@ void test("CLI emits only validated IDs, decisions, fixed reasons and final coun
   );
   assert.equal(result.status, 0);
   assert.equal(result.stderr, "");
+  assert.doesNotMatch(result.stdout, /notes|openDisputes|private|email|@/i);
+  const generatedAt = /"generatedAt":"([^"]+)"/.exec(result.stdout)?.[1];
+  assert.ok(generatedAt);
   assert.deepEqual(JSON.parse(result.stdout), {
+    generatedAt,
     requests: [
-      plain,
       {
-        requestId: null,
-        accountIds: null,
+        ...plain,
         classification: "read",
-        reasons: ["ownsGift", "invalidFacts"],
+        reasons: ["unknownFactField", "unreadableBatchIdentity"],
       },
       {
         requestId: null,
         accountIds: null,
         classification: "read",
-        reasons: ["addressUnproven", "invalidFacts"],
+        reasons: ["ownsGift", "invalidFacts", "unreadableBatchIdentity"],
+      },
+      {
+        requestId: null,
+        accountIds: null,
+        classification: "read",
+        reasons: ["addressUnproven", "invalidFacts", "unreadableBatchIdentity"],
       },
     ],
     summary: {
       total: 3,
-      plain: 1,
-      read: 2,
-      byReason: { ownsGift: 1, invalidFacts: 2, addressUnproven: 1 },
+      plain: 0,
+      read: 3,
+      byReason: {
+        unknownFactField: 1,
+        unreadableBatchIdentity: 3,
+        ownsGift: 1,
+        invalidFacts: 2,
+        addressUnproven: 1,
+      },
     },
   });
 });

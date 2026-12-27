@@ -1,5 +1,7 @@
 // pnpm exec tsx scripts/deletion-triage-cli.ts <facts.json>
 // Input is an array of DeletionFacts. Output is a report only.
+// Write the file with JSON.stringify from a single object per request. Never
+// hand-edit it. JSON.parse silently drops earlier values of duplicate keys.
 import { readFileSync } from "node:fs";
 import { triageDeletions } from "./deletion-triage";
 
