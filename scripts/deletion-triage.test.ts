@@ -58,7 +58,7 @@ void test("complete clear facts, including exactly 24 hours old, are plain", () 
         factsCollectedAt: "2030-02-28T12:00:00.000Z",
         millisecondsFromLastPurchaseToRequest: 3_600_001,
         failedCardsBeforeRequest: 1,
-        planStatuses: ["canceled", "incomplete", "incomplete_expired"],
+        planStatuses: ["canceled", "incomplete_expired"],
       },
       now,
     ),
@@ -75,6 +75,7 @@ const cases: [Partial<DeletionFacts>, string][] = [
   [{ planStatuses: ["past_due"] }, "plan_past_due"],
   [{ planStatuses: ["unpaid"] }, "plan_unpaid"],
   [{ planStatuses: ["paused"] }, "plan_paused"],
+  [{ planStatuses: ["incomplete"] }, "plan_incomplete"],
   [{ paymentCoversAfterRequest: true }, "paymentCoversAfterRequest"],
   [{ openDispute: true }, "openDispute"],
   [{ teamOwner: true }, "teamOwner"],
@@ -172,7 +173,11 @@ void test("keep all reasons in rule order, counting each once per request", () =
   ];
   expectRead(mixed, reasons);
   const report = triageDeletions(
-    [mixed, { ...facts, requestId: "req_002", teamSeat: true }, { ...facts, requestId: "req_003" }],
+    [
+      mixed,
+      { ...facts, requestId: "req_002", accountIds: ["acct_003"], teamSeat: true },
+      { ...facts, requestId: "req_003", accountIds: ["acct_004"] },
+    ],
     now,
   );
   assert.deepEqual(report.summary, {
@@ -191,6 +196,54 @@ void test("keep all reasons in rule order, counting each once per request", () =
       staleFacts: 1,
       invalidFacts: 1,
     },
+  });
+});
+
+const other = { ...facts, requestId: "req_002", accountIds: ["acct_002"] };
+
+void test("distinct requests and accounts stay plain", () => {
+  const { requests, summary } = triageDeletions([facts, other], now);
+  assert.deepEqual(
+    requests.map((row) => row.classification),
+    ["plain", "plain"],
+  );
+  assert.deepEqual(summary, { total: 2, plain: 2, read: 0, byReason: {} });
+});
+
+for (const [reason, second] of [
+  ["duplicateRequest", { ...other, requestId: facts.requestId }],
+  ["duplicateAccount", { ...other, accountIds: facts.accountIds }],
+] as const) {
+  void test(`${reason} sends both otherwise clear requests to review`, () => {
+    const { requests, summary } = triageDeletions([facts, second], now);
+    for (const row of requests) {
+      assert.equal(row.classification, "read");
+      assert.deepEqual(row.reasons, [reason]);
+    }
+    assert.deepEqual(summary, { total: 2, plain: 0, read: 2, byReason: { [reason]: 2 } });
+  });
+}
+
+void test("overlapping IDs keep every reason, even in a partly unreadable list", () => {
+  const { requests, summary } = triageDeletions(
+    [facts, { ...facts, accountIds: ["acct_002", "acct_001", null], openDispute: true }, other],
+    now,
+  );
+  assert.deepEqual(
+    requests.map((row) => row.reasons),
+    [
+      ["duplicateRequest", "duplicateAccount"],
+      ["multipleAccounts", "openDispute", "invalidFacts", "duplicateRequest", "duplicateAccount"],
+      ["duplicateAccount"],
+    ],
+  );
+  assert.equal(summary.read, 3);
+  assert.deepEqual(summary.byReason, {
+    duplicateRequest: 2,
+    duplicateAccount: 3,
+    multipleAccounts: 1,
+    openDispute: 1,
+    invalidFacts: 1,
   });
 });
 

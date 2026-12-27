@@ -21,10 +21,10 @@ const flags = [
   "contactedSupportAfterRequest",
 ] as const;
 
-const reviewPlans = ["active", "trialing", "past_due", "unpaid", "paused"] as const;
-const plan = z.enum([...reviewPlans, "canceled", "incomplete", "incomplete_expired"]);
+const reviewPlans = ["active", "trialing", "past_due", "unpaid", "paused", "incomplete"] as const;
+const plan = z.enum([...reviewPlans, "canceled", "incomplete_expired"]);
 const plans = z.array(plan);
-const requestId = z.string().regex(/^req_[A-Za-z0-9_-]{1,128}$/);
+const requestIdSchema = z.string().regex(/^req_[A-Za-z0-9_-]{1,128}$/);
 const accountId = z.string().regex(/^acct_[A-Za-z0-9_-]{1,128}$/);
 const timestamp = z.union([z.iso.datetime({ precision: 0 }), z.iso.datetime({ precision: 3 })]);
 const count = z.int().nonnegative();
@@ -38,6 +38,8 @@ type Reason =
   | "multipleAccounts"
   | "purchaseWithinHour"
   | "multipleFailedCards"
+  | "duplicateRequest"
+  | "duplicateAccount"
   | "staleFacts"
   | "invalidFacts";
 
@@ -58,10 +60,10 @@ function isRecord(input: unknown): input is Record<string, unknown> {
   return typeof input === "object" && input !== null;
 }
 
-export function classifyDeletion(input: unknown, evaluatedAt: number) {
+function inspectDeletion(input: unknown, evaluatedAt: number) {
   const row = isRecord(input) ? input : {};
   const reasons: Reason[] = [];
-  const id = requestId.safeParse(row["requestId"]).data;
+  const id = requestIdSchema.safeParse(row["requestId"]).data;
   let invalid = id === undefined;
 
   // Evaluate independent evidence even when another fact is unreadable.
@@ -115,17 +117,38 @@ export function classifyDeletion(input: unknown, evaluatedAt: number) {
   }
   if (invalid) reasons.push("invalidFacts");
 
+  return { requestId: id ?? null, accountIds, knownAccounts, reasons };
+}
+
+function decision({ requestId, accountIds, reasons }: ReturnType<typeof inspectDeletion>) {
   const classification: "plain" | "read" = reasons.length === 0 ? "plain" : "read";
-  return {
-    requestId: id ?? null,
-    accountIds,
-    classification,
-    reasons,
-  };
+  return { requestId, accountIds, classification, reasons };
+}
+
+export function classifyDeletion(input: unknown, evaluatedAt: number) {
+  return decision(inspectDeletion(input, evaluatedAt));
 }
 
 export function triageDeletions(rows: readonly unknown[], evaluatedAt: number) {
-  const requests = rows.map((row) => classifyDeletion(row, evaluatedAt));
+  const inspected = rows.map((row) => inspectDeletion(row, evaluatedAt));
+  const requestCounts = new Map<string, number>();
+  const accountCounts = new Map<string, number>();
+  // Count each valid account once per row, even if another ID in that row is unreadable.
+  for (const { requestId, knownAccounts } of inspected) {
+    if (requestId) requestCounts.set(requestId, (requestCounts.get(requestId) ?? 0) + 1);
+    for (const account of knownAccounts) {
+      accountCounts.set(account, (accountCounts.get(account) ?? 0) + 1);
+    }
+  }
+  const requests = inspected.map((row) => {
+    if (row.requestId && (requestCounts.get(row.requestId) ?? 0) > 1) {
+      row.reasons.push("duplicateRequest");
+    }
+    if ([...row.knownAccounts].some((account) => (accountCounts.get(account) ?? 0) > 1)) {
+      row.reasons.push("duplicateAccount");
+    }
+    return decision(row);
+  });
   const byReason: Partial<Record<Reason, number>> = {};
   let plain = 0;
   for (const request of requests) {
