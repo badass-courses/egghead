@@ -445,8 +445,8 @@ async function askStripe(
         assert.equal(url.searchParams.get("customer"), "cus_x");
         const since = Number(url.searchParams.get("created[gte]"));
         assert.ok(
-          since <= started - 60 && since > started - 120,
-          "from just before the first read",
+          since <= started - 3600 && since > started - 3660,
+          "from an hour before the first read",
         );
         lateReads.push("charges");
         const rows = input.unfinished?.["charges"] ?? [...theirs, ...(input.lateCharges ?? [])];
@@ -721,7 +721,7 @@ void test("a plan started and ended after the deletion is a return, from Stripe'
   assert.equal(candidate.clearedDespiteEarlierPayment, undefined);
 });
 
-void test("a paused or incomplete plan at Stripe leaves the answer incomplete, so the payment holds", async () => {
+void test("a paused or incomplete plan at Stripe leaves the answer incomplete, which always holds", async () => {
   await sequence(["paused", "incomplete", "brand_new"], async (subscription) => {
     const { state, lateReads } = await askStripe({ subscription });
     assert.equal(state.live, 0, subscription);
@@ -732,7 +732,16 @@ void test("a paused or incomplete plan at Stripe leaves the answer incomplete, s
       stripe: { ...state, openDisputes: 0, paidSinceErasure: false, moneyInFlight: false },
     });
     assert.equal(candidate.group, "paid", subscription);
+    // Also without any payment, so the open question alone is enough.
+    const unpaid = await askStripe({ subscription, charges: [] });
+    assert.equal(unpaid.state.recentPaid, false);
+    const alone = await planned({ purchase: { status: "Refunded" }, stripe: unpaid.state });
+    assert.equal(alone.candidate.group, "held: unresolved coverage", subscription);
+    assert.deepEqual(alone.candidate.blockers, ["Stripe evidence missing"], subscription);
   });
+  const ended = await askStripe({ charges: [] });
+  const { candidate } = await planned({ purchase: { status: "Refunded" }, stripe: ended.state });
+  assert.equal(candidate.group, "delete", "the same person with an ended plan");
 });
 
 void test("a native request never gets the mark", async () => {
@@ -785,14 +794,16 @@ void test("a guest's charge that settles between two scans counts as paid", asyn
     guest("ch_mine", { ...pending, receipt_email: email }),
     guest("ch_nobody", pending),
     guest("ch_failing", pending),
+    guest("ch_named_later", pending),
   ]);
   assert.equal(first?.moneyInFlight, true);
   assert.equal(first?.paidSinceErasure, false);
-  assert.deepEqual(counts(), [0, 2], "without an address they count apart");
+  assert.deepEqual(counts(), [0, 3], "without an address they count apart");
   const second = await scan([
     guest("ch_mine", { receipt_email: email }),
     guest("ch_nobody", {}),
     guest("ch_failing", { paid: false, status: "failed" }),
+    guest("ch_named_later", { ...pending, receipt_email: "other@example.invalid" }),
   ]);
   assert.equal(second?.paidSinceErasure, true);
   assert.equal(second?.moneyInFlight, undefined);

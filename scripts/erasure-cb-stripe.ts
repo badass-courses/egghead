@@ -149,7 +149,8 @@ export type GuestLedger = {
   knownCustomers: Map<string, Set<string>>;
   seen: Set<string>;
   unattributedPaidCharges: number;
-  /** Ids of pending charges without an address. One that settles later counts as paid. */
+  /** Ids of pending charges without an address, until a later scan reads one again and it
+   * has settled, failed or got an address. */
   unattributedPendingCharges: Set<string>;
   fullScans: number;
   deltaScans: number;
@@ -311,8 +312,8 @@ export async function readStripe(input: {
             return;
           }
           ledger.seen.add(charge.id);
+          ledger.unattributedPendingCharges.delete(charge.id);
           if (!emails.length) {
-            ledger.unattributedPendingCharges.delete(charge.id);
             ledger.unattributedPaidCharges++;
             return;
           }
@@ -468,8 +469,8 @@ export async function readStripe(input: {
   };
   await sequence(input.identities, async (identity) => {
     const readStarted = performance.now();
-    // A minute early, in case Stripe's clock isn't ours.
-    const chargesSince = Math.floor(Date.now() / 1000) - 60;
+    // An hour early, in case our clock is wrong. Charges we have seen don't count again.
+    const chargesSince = Math.floor(Date.now() / 1000) - 3600;
     // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
     const customers = new Set([
       ...identity.customerIds,
