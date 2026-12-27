@@ -878,7 +878,15 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
         expect(
           await runLegacyFeedTokenImport({ file, apply: true, massRevokeMinimum: 1 }),
         ).toMatchObject({ ...held, revoked: 1 });
-        // Lifting the other address too brings the same feed back.
+        // Lifted by a sign-in on both addresses instead: still held, and still shown.
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt = '2026-12-02', railsReturnedAt = NULL, railsReturnedUserId = NULL WHERE source = 'fixture'",
+        );
+        expect(await runLegacyFeedTokenImport({ file, apply: false })).toMatchObject({
+          matchedCbUsers: 0,
+          liftedButHeld: { members: 1, activeTokens: 0 },
+        });
+        // Naming the account on both brings the same feed back.
         await db.execute(
           "UPDATE egghead_ErasureSuppression SET liftedAt = '2026-12-02', railsReturnedAt = '2026-12-01', railsReturnedUserId = '8999' WHERE source = 'fixture'",
         );

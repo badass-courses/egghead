@@ -9,7 +9,7 @@ import { z } from "zod";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import type { getEggheadDatabase } from "../db/adapter";
-import { liftedForAccount, type AccountLift } from "./account-lift";
+import { liftedForAccount } from "./account-lift";
 
 export function runtimeSuppressionCheck(
   purpose: SuppressionPurpose,
@@ -54,27 +54,44 @@ const liftTime = z.coerce
   .int()
   .positive()
   .transform((ms) => new Date(ms).toISOString());
-const accountLiftRows = z.array(
-  z.object({
-    hmac: z.string(),
-    liftedAt: liftTime,
-    railsReturnedAt: liftTime,
-    railsReturnedUserId: z.string(),
-    reErasedAt: liftTime.nullable(),
-  }),
-);
+const liftRow = z.object({
+  hmac: z.string(),
+  liftedAt: liftTime,
+  railsReturnedAt: liftTime.nullable(),
+  railsReturnedUserId: z.string().nullable(),
+  reErasedAt: liftTime.nullable(),
+});
+type LiftRow = z.infer<typeof liftRow>;
+const opensFor = (lift: LiftRow, railsUserId: string, now: number) => {
+  const { railsReturnedAt, railsReturnedUserId } = lift;
+  return (
+    railsReturnedAt !== null &&
+    railsReturnedUserId !== null &&
+    liftedForAccount({ ...lift, railsReturnedAt, railsReturnedUserId }, railsUserId, now)
+  );
+};
+/** A lift from a sign-in names no Rails account, so it opens nothing for an import. */
+const liftedWithoutAccount = (lift: LiftRow, now: number) =>
+  lift.railsReturnedUserId === null &&
+  Date.parse(lift.liftedAt) <= now &&
+  (lift.reErasedAt === null || lift.reErasedAt < lift.liftedAt);
 const unixMs = (column: string) => `ROUND(UNIX_TIMESTAMP(${column}) * 1000) AS ${column}`;
 /** With `locked`, reads only those rows and holds them until the transaction ends. */
-async function readAccountLifts(db: Pick<Connection, "execute">, locked: readonly string[] = []) {
+async function readLifts(db: Pick<Connection, "execute">, locked: readonly string[] = []) {
   const [rows] = await db.execute<RowDataPacket[]>(
     `SELECT hmac, ${unixMs("liftedAt")}, ${unixMs("railsReturnedAt")}, railsReturnedUserId, ${unixMs("reErasedAt")}
      FROM egghead_ErasureSuppression
-     WHERE liftedAt IS NOT NULL AND railsReturnedAt IS NOT NULL AND railsReturnedUserId IS NOT NULL${
+     WHERE liftedAt IS NOT NULL${
        locked.length > 0 ? ` AND hmac IN (${locked.map(() => "?").join(", ")}) FOR SHARE` : ""
      }`,
     [...locked],
   );
-  return new Map(accountLiftRows.parse(rows).map((row): [string, AccountLift] => [row.hmac, row]));
+  return new Map(
+    z
+      .array(liftRow)
+      .parse(rows)
+      .map((row): [string, LiftRow] => [row.hmac, row]),
+  );
 }
 
 /** Reuse the import's guarded target connection, not a second runtime pool.
@@ -97,18 +114,19 @@ export function mysqlSuppressionLookup(
     return (await snapshot).has(hmac);
   };
   const check = createSuppressionCheck({ purpose: "import", key: importKey, contains });
-  let lifts: ReturnType<typeof readAccountLifts> | undefined;
+  let lifts: ReturnType<typeof readLifts> | undefined;
   /** Every address a lift opened, with the account it was opened for. */
   const opened = new Map<string, string>();
   const forAccount = (railsUserId: string) => {
-    let usedLift = false;
+    let lifted = false;
     const containsForAccount = async (hmac: string) => {
       if (!(await contains(hmac))) return false;
       if (!importKey()) return true;
-      lifts ??= readAccountLifts(db);
+      lifts ??= readLifts(db);
       const lift = (await lifts).get(hmac);
-      if (!lift || !liftedForAccount(lift, railsUserId, now())) return true;
-      usedLift = true;
+      if (lift && liftedWithoutAccount(lift, now())) lifted = true;
+      if (!lift || !opensFor(lift, railsUserId, now())) return true;
+      lifted = true;
       opened.set(hmac, railsUserId);
       return false;
     };
@@ -126,8 +144,9 @@ export function mysqlSuppressionLookup(
     return {
       check: checkForAccount,
       contains: containsForAccount,
-      /** Whether a lift has let one of this account's addresses through so far. */
-      usedLift: () => usedLift,
+      /** Whether one of the addresses checked so far is lifted, for this account or by a
+       * sign-in. A lift for another account doesn't count. */
+      lifted: () => lifted,
     };
   };
   /** A member erased again since the lifts were read must not be written back. Their
@@ -135,10 +154,10 @@ export function mysqlSuppressionLookup(
    * this transaction, so it then finds whatever was written. */
   const confirmLifts = async () => {
     if (opened.size === 0) return;
-    const current = await readAccountLifts(db, [...opened.keys()]);
+    const current = await readLifts(db, [...opened.keys()]);
     for (const [hmac, railsUserId] of opened) {
       const lift = current.get(hmac);
-      if (!lift || !liftedForAccount(lift, railsUserId, now()))
+      if (!lift || !opensFor(lift, railsUserId, now()))
         throw new Error("A lift ended during this import. This batch stopped; run it again.");
     }
   };

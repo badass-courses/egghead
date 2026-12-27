@@ -40,6 +40,9 @@ export const AUTH_QUERY_FINGERPRINTS = {
     "select `id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt` from `egghead_User` where `egghead_User`.`id` = ? for update",
   /** The profile page's display name, and no other column. */
   renameUser: "update `egghead_User` set `name` = ? where `egghead_User`.`id` = ?",
+  /** GitHub sign-in only. It sets this one key and keeps every other. */
+  noteGithubSignIn:
+    "update `egghead_User` set `fields` = json_set(coalesce(`egghead_User`.`fields`, json_object()), '$.githubSignedInAt', ?) where `egghead_User`.`id` = ?",
   /** Disconnect only. It sets this one key and keeps every other. */
   noteGithubDisconnected:
     "update `egghead_User` set `fields` = json_set(coalesce(`egghead_User`.`fields`, json_object()), '$.githubDisconnectedAt', ?) where `egghead_User`.`id` = ?",

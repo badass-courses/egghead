@@ -17,6 +17,7 @@ import {
   openSchema,
   canariesSchema,
   exhaustedSchema,
+  type BridgeDraft,
   type BridgeInputs,
 } from "../apps/web/src/access/access-bridge-model";
 import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
@@ -70,6 +71,19 @@ async function notifyMismatch(counts: Awaited<ReturnType<typeof bridgeMismatch>>
     { timeout: 30_000, maxBuffer: 65_536 },
   );
 }
+/** Counts for the aggregate output; the list itself is private. */
+const legacyCounts = (draft: BridgeDraft) => ({
+  total: draft.legacyReview.length,
+  notGiven: draft.legacyReview.filter((entry) => entry.row === "not_given").length,
+  byReason: Object.fromEntries(
+    [...new Set(draft.legacyReview.map((entry) => entry.reason))]
+      .toSorted()
+      .map((reason) => [
+        reason,
+        draft.legacyReview.filter((entry) => entry.reason === reason).length,
+      ]),
+  ),
+});
 export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
   // Identity creation is a separate, doubly approved operator mode. With no
   // explicit flag, packet 1's grant-only path is unchanged.
@@ -126,12 +140,17 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
   // Validate custody evidence before opening any database connection.
   const inputs = await loadInputs();
   await privateBridgePath(required(values.held));
-  const finish = async <T extends object>(output: T, context: BridgeInputs) => {
+  const finish = async <T extends object>(
+    output: T,
+    context: BridgeInputs,
+    legacyReview: BridgeDraft["legacyReview"],
+  ) => {
     const aggregate = { ...output, railsRepeatableReadAt: exported.manifest.exportedAt };
     await writeBridgePrivate(
       receiptPath,
       `${canonicalBridge({
         ...aggregate,
+        legacySubscriptions: legacyReview,
         exhaustedStripeSuffixes: context.exhausted.pairs
           .map((pair) => pair.stripeSubscriptionId.slice(-6))
           .toSorted(),
@@ -178,8 +197,10 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
           mappedExpiringWriterOff: draft.mappedExpiringWriterOff,
           exhaustedOutsideScope: draft.exhaustedOutsideScope,
           unmatchedPaid: draft.unmatchedPaid,
+          legacyReview: legacyCounts(draft),
         },
         inputs,
+        draft.legacyReview,
       );
     }
     if (!frozen || frozen.target !== target || frozen.exportSha256 !== exported.sha256)
@@ -221,10 +242,12 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
           planned: frozen.counts,
           current: after.counts,
           unmatchedPaid: after.unmatchedPaid,
+          legacyReview: legacyCounts(after),
           applied,
           mismatch,
         },
         afterInputs,
+        after.legacyReview,
       );
     }
     const current = await snapshot();
@@ -234,8 +257,16 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
     await writeBridgePrivate(wouldPath, `${canonicalBridge(draft.would)}\n`);
     if (command === "readback") await notify(mismatch);
     return finish(
-      { command, dryRun: true, counts: draft.counts, unmatchedPaid: draft.unmatchedPaid, mismatch },
+      {
+        command,
+        dryRun: true,
+        counts: draft.counts,
+        unmatchedPaid: draft.unmatchedPaid,
+        legacyReview: legacyCounts(draft),
+        mismatch,
+      },
       inputs,
+      draft.legacyReview,
     );
   } finally {
     await db.end();

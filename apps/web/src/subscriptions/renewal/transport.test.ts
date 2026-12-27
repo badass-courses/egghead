@@ -79,6 +79,13 @@ describe("named renewal transport guards", () => {
     expect(execute).not.toHaveBeenCalled();
     expect(fetchEmail).not.toHaveBeenCalled();
   });
+  it.each(["", " \t"])("a blank address %j is refused before lookup or network", async (email) => {
+    const { input, execute, fetchEmail } = setup();
+    const recipient = { ...input.recipient, email };
+    expect(await sendRenewalNotice({ ...input, recipient })).toEqual({ status: "erased" });
+    expect(execute).not.toHaveBeenCalled();
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
   it("a lifted new buyer uses the transactional Postmark stream and exact mail envelope", async () => {
     const { input, fetchEmail } = setup();
     expect(await sendRenewalNotice(input)).toEqual({ status: "sent" });

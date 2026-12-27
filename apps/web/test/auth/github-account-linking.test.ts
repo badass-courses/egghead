@@ -6,9 +6,12 @@
  * provider and auth callbacks. GitHub itself is replaced by a fake `fetch`.
  *
  * Store: in-memory by default. With `AUTH_LINKING_MYSQL_URL` set to a
- * disposable local MySQL (loopback host, database ending `_test`, schema
- * pushed from `apps/web/drizzle.config.ts`), every scenario runs against the
- * shipped `createAuthJsAdapter(getCourseBuilderAdapter())` instead.
+ * disposable local MySQL (loopback host, database ending `_test`, loaded from
+ * `apps/builder-egghead/test/fixtures/live-schema.sql`) and a synthetic
+ * `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`, every scenario runs against the
+ * shipped `createAuthJsAdapter(getCourseBuilderAdapter())` instead:
+ * `pnpm auth:linking:mysql-test` loads the schema. Live has the key and the
+ * suppression table; without either, the erasure guard refuses every token.
  *
  * Every identity here is a throwaway fixture; no real GitHub account is used.
  */
@@ -295,6 +298,9 @@ void test(name("a verified matching GitHub email links to the existing user"), a
   assert.equal(await sessionUserId(config, jar), existing);
   assert.equal(await githubOwner(verifiedOwner.id), existing);
   assert.equal(await store.userCount(), 1);
+  // The erasure pass takes a GitHub link without a token as one no sign-in wrote
+  // (scripts/erasure-cb-github-link.ts). Stop storing it, and that rule is wrong.
+  assert.equal(await store.accountToken("github", String(verifiedOwner.id)), "gho_test_token");
 
   const later = new CookieJar();
   await signInWithGithub(config, later, verifiedOwner);
@@ -446,6 +452,7 @@ void test(name("a new GitHub user gets a new account"), async () => {
   assert.notEqual(userId, existing);
   assert.equal(await store.userEmail(userId), "brand-new@example.test");
   assert.equal(await githubOwner(7_007), userId);
+  assert.equal(await store.accountToken("github", "7007"), "gho_test_token");
 });
 
 void test(name("magic link sign-in still works for an existing user"), async () => {

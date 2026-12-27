@@ -131,6 +131,13 @@ const payment = z.discriminatedUnion('action', [
 		flow: z.literal('cancel').optional(),
 	}),
 	z.strictObject({
+		action: z.literal('rails-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
 		action: z.literal('guest-portal'),
 		apex: z.literal(true).optional(),
 		...buyer,
@@ -211,6 +218,7 @@ export async function handleMembershipRequest(
 		const portal =
 			operation.action === 'portal' ||
 			operation.action === 'adopted-portal' ||
+			operation.action === 'rails-portal' ||
 			operation.action === 'guest-portal'
 		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (

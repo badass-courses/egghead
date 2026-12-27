@@ -42,13 +42,13 @@ This slice writes CourseBuilder drafts only. It does not create Rails resources,
 
 ## Verification
 
-Use Node 24 and pnpm 11.3.0:
+Use Node 24 and pnpm 11.29.1:
 
 ```sh
-mise exec node@24 pnpm@11.3.0 -- pnpm check
+mise exec node@24 pnpm@11.29.1 -- pnpm check
 cd apps/builder-egghead
-mise exec node@24 pnpm@11.3.0 -- pnpm typecheck:workshops
-mise exec node@24 pnpm@11.3.0 -- pnpm exec vitest run --config vitest.workshops.config.ts
+mise exec node@24 pnpm@11.29.1 -- pnpm typecheck:workshops
+mise exec node@24 pnpm@11.29.1 -- pnpm exec vitest run --config vitest.workshops.config.ts
 ```
 
 If an inherited PATH selects another Node inside scripts, prepend the Node 24 bin directory within the mise shell before invoking pnpm. Confirm `pnpm exec node --version` prints v24.

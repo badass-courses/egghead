@@ -6,6 +6,7 @@ import { shadowEventSchema } from "../shadow/projection";
 import { createShadowStripeReader, type ShadowStripeReader } from "../shadow/stripe-reader";
 import { readImportedGrants, readRailsGrantMapping, snapshotMysqlOptions } from "./read-snapshot";
 import { createTeamPeriodReader } from "./team-period";
+import { createConfirmationReader } from "./confirmation";
 import { planGrantMapping } from "./mapping";
 import { replayGrantCopy } from "./replay";
 import { ReplayLineageFacts } from "./replay-lineage";
@@ -177,6 +178,9 @@ export async function collectGrantReplay(
     mapping: plan.mapping,
     pauseWaivers,
     lineageFacts,
+    readConfirmation: createConfirmationReader(key, (input, init) =>
+      read(input, { ...init, signal: AbortSignal.timeout(10_000) }),
+    ),
     readTeamPeriod: createTeamPeriodReader(key, async (input, init) => {
       const response = await read(input, { ...init, signal: AbortSignal.timeout(10_000) });
       if (response.ok)

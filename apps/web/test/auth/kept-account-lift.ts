@@ -277,7 +277,7 @@ export async function openKeptAccount(url: string, key: string) {
       },
       {
         kind: "manifest",
-        format: "egghead-rails-access-export/v3",
+        format: "egghead-rails-access-export/v4",
         exportedAt,
         counts: {
           user: 2,

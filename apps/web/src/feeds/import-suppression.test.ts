@@ -228,6 +228,31 @@ describe("addresses lifted for one Rails account", () => {
       });
     },
   );
+  it.each<[string, Record<string, unknown>, string[]]>([
+    ["is counted", {}, ["1"]],
+    ["isn't counted once erased again", { reErasedAt: ms("2026-12-03T00:00:00Z") }, []],
+    ["isn't counted before the lift begins", { liftedAt: ms("2026-12-11T00:00:00Z") }, []],
+  ])("a held member who lifted the address by signing in %s", async (_case, row, counted) => {
+    const signIn = { railsReturnedAt: null, railsReturnedUserId: null, ...row };
+    fixture.lifts = [lift(fixture.source, signIn), lift(fixture.target, signIn)];
+    expect(await feedBatch()).toMatchObject({
+      matched: 0,
+      held: 1,
+      liftedButHeldRailsIds: counted,
+    });
+    expect(await progress()).toBe(0);
+  });
+  it.each(["source", "target"] as const)(
+    "a held member who signed in with only the %s address is counted",
+    async (side) => {
+      fixture.lifts = [lift(fixture[side], { railsReturnedAt: null, railsReturnedUserId: null })];
+      expect(await feedBatch()).toMatchObject({
+        matched: 0,
+        held: 1,
+        liftedButHeldRailsIds: ["1"],
+      });
+    },
+  );
   it("feed writes in one transaction, after reading the lifts again", async () => {
     fixture.query.mockResolvedValue([{ affectedRows: 1 }]);
     expect(await feedBatch(["1"], true)).toMatchObject({ matched: 1, affectedRows: 1 });
@@ -256,6 +281,10 @@ describe("addresses lifted for one Rails account", () => {
     [
       "the lift names another account",
       () => (fixture.lifts[1] = lift(fixture.target, { railsReturnedUserId: "2" })),
+    ],
+    [
+      "the lift has no return time",
+      () => (fixture.lifts[1] = lift(fixture.target, { railsReturnedAt: null })),
     ],
     [
       "the address was erased again since",
