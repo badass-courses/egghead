@@ -169,6 +169,25 @@ it("follows the box, also once the email is being confirmed", () => {
   expect(buyer.send()).toBeNull();
 });
 
+it("switches the email form between a one-time sale and the regional price", () => {
+  const sale = {
+    ...regionalRow,
+    selection: "sale",
+    coupon: "synthetic_sale",
+    duration: { kind: "once" },
+    amount: { percentOff: percentOff + 1 },
+  };
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow, sale]));
+  const onSale = expect.objectContaining({ selection: "sale", total: total - 150 });
+  const buyer = visit(false);
+  buyer.confirmEmail();
+  expect(buyer.send()).toEqual(onSale);
+  buyer.tick(true);
+  expect(buyer.send()).toEqual(regional);
+  buyer.tick(false);
+  expect(buyer.send()).toEqual(onSale);
+});
+
 it("keeps the pick in the form's sign-in link", () => {
   const buyer = visit(true);
   expect(buyer.signInLink()).toBe(signIn("&ppp=1"));
