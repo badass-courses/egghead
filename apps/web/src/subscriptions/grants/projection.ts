@@ -4,6 +4,7 @@ import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import { getGrantPeriodStart } from "./provider-period";
+import { paidAfterEnd } from "./payment-after-end";
 import { CONFIRMATION_WINDOW_SECONDS, type ConfirmationReader } from "./confirmation";
 
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
@@ -142,6 +143,10 @@ export async function projectFreshGrantEvent(
         ),
       ].toSorted(),
     endedAt: (id: string) => subscriptions.get(id)?.ended_at ?? null,
+    /** For every egghead plan, whoever owns the customer. An invoice names one plan. */
+    paidAfterEnd: () =>
+      (record.reason === "rails-owner" || record.reason === "not-rails-owner") &&
+      [...subscriptions.values()].some((sub) => paidAfterEnd(event, sub.ended_at ?? null)),
     currentPeriodStart: (id: string) => periodStarts.get(id) ?? null,
     paidEvidence: async (id: string, periodEnd: number | null): Promise<PaidEvidence> => {
       if (event.type.startsWith("charge."))
