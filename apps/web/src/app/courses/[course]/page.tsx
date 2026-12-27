@@ -4,6 +4,7 @@ import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { notFound, permanentRedirect } from "next/navigation";
 
 import { getCourseBySlug, getCourseStaticParams } from "../../../content/course";
+import { redirectFormerName } from "../../../content/former-name-redirect";
 
 type CoursePageProps = {
   params: Promise<{
@@ -47,7 +48,9 @@ export default async function CourseLegacyRedirectPage({ params }: CoursePagePro
   const slug = await courseSlugFromParams(params);
   const course = await getCourseBySlug(slug);
 
-  if (!course) notFound();
+  if (course) permanentRedirect(course.canonicalPath);
 
-  permanentRedirect(course.canonicalPath);
+  redirectFormerName("course", slug);
+
+  notFound();
 }

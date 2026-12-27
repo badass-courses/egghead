@@ -4,6 +4,7 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { contentResourceSlugSql } from "./resource-slug";
+import { replacedLessonDestination } from "../routing/replaced-lessons";
 import { publishedResourceSql, routeableLessonResourceSql } from "./publication";
 import {
   STANDALONE_PUBLIC_CONTENT_FAMILIES,
@@ -257,7 +258,9 @@ async function standaloneLessonRows(
 
   return rows
     .filter((row) => row.path)
-    .map((row) => sitemapEntry(standaloneContentPath(row.path ?? ""), row.updatedAt, 0.7));
+    .map((row) => ({ path: standaloneContentPath(row.path ?? ""), updatedAt: row.updatedAt }))
+    .filter(({ path }) => !replacedLessonDestination(path))
+    .map(({ path, updatedAt }) => sitemapEntry(path, updatedAt, 0.7));
 }
 
 async function publicContentRows(

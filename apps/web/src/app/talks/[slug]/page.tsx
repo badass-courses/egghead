@@ -1,6 +1,10 @@
 import type { Metadata } from "next";
 
-import { getPublicContentStaticParams } from "../../../content/public-resource";
+import { redirectFormerName } from "../../../content/former-name-redirect";
+import {
+  getPublicContentBySlug,
+  getPublicContentStaticParams,
+} from "../../../content/public-resource";
 import { getPublicContentMetadata, renderPublicContentRoute } from "../../../content/public-route";
 import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
 
@@ -33,5 +37,8 @@ export async function generateMetadata({ params }: TalkPageProps): Promise<Metad
 
 export default async function TalkPage({ params }: TalkPageProps) {
   const slug = await slugFromParams(params);
+  // The old site kept its talks as lessons.
+  if (!(await getPublicContentBySlug(slug, ["talk"]))) redirectFormerName("lesson", slug);
+
   return renderPublicContentRoute({ eyebrow: "Talk", families: ["talk"], slug });
 }
