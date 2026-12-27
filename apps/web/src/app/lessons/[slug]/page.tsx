@@ -47,11 +47,11 @@ export default async function LessonLegacyRedirectPage({ params }: LessonPagePro
 
   if (lesson) permanentRedirect(lesson.canonicalPath);
 
-  redirectFormerName("lesson", slug);
-
   const path = await otherContentPath(slug);
 
   if (path) permanentRedirect(path);
+
+  redirectFormerName("lesson", slug);
 
   notFound();
 }

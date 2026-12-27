@@ -36,6 +36,19 @@ void test("both addresses of the older name go straight to the newer one", () =>
   }
 });
 
+void test("a player on another site gets the newer name's player", () => {
+  for (const [slug, target] of REPLACED_LESSONS) {
+    const player = `/lessons${target}/embed`;
+    for (const path of [`/lessons/${slug}/embed`, `/lessons/${slug.toUpperCase()}/embed`]) {
+      const response = visit(path);
+      assert.equal(response.status, 308, path);
+      assert.equal(response.headers.get("location"), `https://egghead.io${player}`);
+    }
+    assert.equal(contentGapDestination(player), undefined, player);
+    assert.equal(visit(player).headers.get("x-middleware-next"), "1");
+  }
+});
+
 void test("the newer name stays where it is", () => {
   for (const target of REPLACED_LESSONS.values()) {
     assert.match(target, /^\/[A-Za-z0-9][A-Za-z0-9/.~-]+$/);
@@ -55,7 +68,8 @@ void test("other addresses with the older name in them are left alone", () => {
   for (const path of [
     `/courses/${slug}`,
     `/some-course/${slug}`,
-    `/lessons/${slug}/embed`,
+    `/${slug}/embed`,
+    `/lessons/${slug}/embed/more`,
     `/${slug}-2`,
     "/lessons",
     "/",

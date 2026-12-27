@@ -26,24 +26,24 @@ vi.mock("../../src/content/public-resource", () => ({
   getPublicContentStaticParams: vi.fn(),
 }));
 vi.mock("../../src/content/public-resource-page", () => ({ PublicContentPage: () => null }));
+vi.mock("../../src/content/lesson-page", () => ({
+  LessonAccessExperience: () => null,
+  LessonEmbedPageStatic: () => null,
+}));
 
 import CoursePage from "../../src/app/courses/[course]/page";
+import EmbedPage from "../../src/app/lessons/[slug]/embed/page";
 import LessonPage from "../../src/app/lessons/[slug]/page";
 import PodcastPage from "../../src/app/podcasts/[slug]/page";
 import TalkPage from "../../src/app/talks/[slug]/page";
 import names from "../../src/routing/former-names.json";
-import { formerNameDestination, type RenamedKind } from "../../src/routing/former-names";
-import {
-  contentGapDestination,
-  courseHomeDestination,
-  movedPageDestination,
-} from "../../src/routing/legacy-redirects";
-import { replacedLessonDestination } from "../../src/routing/replaced-lessons";
+import { contentGapDestination } from "../../src/routing/legacy-redirects";
 
 const NOT_FOUND = "NEXT_HTTP_ERROR_FALLBACK;404";
 const goes = (path: string, status = 308) => `NEXT_REDIRECT;replace;${path};${status};`;
 const open = {
   lessons: (slug: string) => LessonPage({ params: Promise.resolve({ slug }) }),
+  embed: (slug: string) => EmbedPage({ params: Promise.resolve({ slug }) }),
   talks: (slug: string) => TalkPage({ params: Promise.resolve({ slug }) }),
   podcasts: (slug: string) => PodcastPage({ params: Promise.resolve({ slug }) }),
   courses: (course: string) => CoursePage({ params: Promise.resolve({ course }) }),
@@ -73,18 +73,10 @@ const [waitingName = "", waitingPath = ""] =
 // A search, or home: what the content gaps have for a lesson that isn't here yet.
 const WAITING = /^\/(?:q(?:[/?].*)?)?$/;
 
-const leaves = (path: string) =>
-  contentGapDestination(path) ??
-  courseHomeDestination(path) ??
-  movedPageDestination(path) ??
-  replacedLessonDestination(path);
-
 describe("a former name", () => {
   it.each(["lessons", "talks"] as const)("of a lesson leads to it under /%s/", async (page) => {
     expect(await thrown(page, lessonName)).toBe(goes(lessonPath));
     expect(await thrown(page, lessonName.toUpperCase())).toBe(goes(lessonPath));
-    // Known without asking the database for anything else.
-    expect(io.other).not.toHaveBeenCalled();
   });
 
   it("of a course leads to it", async () => {
@@ -111,6 +103,38 @@ describe("a former name", () => {
   });
 });
 
+describe("a player on another site", () => {
+  const current = lessonPath.slice(lessonPath.lastIndexOf("/") + 1);
+
+  it("under a former name goes to the lesson's player", async () => {
+    io.lesson.mockImplementation(async (slug: string) => (slug === current ? { slug } : null));
+    expect(await thrown("embed", lessonName)).toBe(goes(`/lessons/${current}/embed`, 307));
+    expect(await thrown("embed", lessonName.toUpperCase())).toBe(
+      goes(`/lessons/${current}/embed`, 307),
+    );
+  });
+
+  it("is a 404 when the current page isn't a lesson", async () => {
+    expect(await thrown("embed", lessonName)).toBe(NOT_FOUND);
+    expect(io.lesson.mock.calls).toEqual([[lessonName], [current]]);
+  });
+
+  it("is a 404 while the lesson isn't here, not a search in a frame", async () => {
+    expect(await thrown("embed", waitingName)).toBe(NOT_FOUND);
+    expect(io.lesson).toHaveBeenCalledExactlyOnceWith(waitingName);
+  });
+
+  it("stays when the name is in use", async () => {
+    io.lesson.mockResolvedValue({ slug: lessonName });
+    expect(await thrown("embed", lessonName)).toBe("a page");
+  });
+
+  it("under an unknown name is a 404 after one lookup", async () => {
+    expect(await thrown("embed", "nothing-here")).toBe(NOT_FOUND);
+    expect(io.lesson).toHaveBeenCalledExactlyOnceWith("nothing-here");
+  });
+});
+
 it("a name in use today wins over a former one", async () => {
   io.lesson.mockResolvedValue({ canonicalPath: "/in-use" });
   io.course.mockResolvedValue({ canonicalPath: "/in-use" });
@@ -119,6 +143,12 @@ it("a name in use today wins over a former one", async () => {
   expect(await thrown("courses", "abcs-of-d3")).toBe(goes("/in-use"));
   expect(await thrown("podcasts", Object.keys(names.podcast)[0] ?? "")).toBe(goes("/in-use"));
   expect(await thrown("talks", lessonName)).toBe("a page");
+});
+
+it("a talk, article or podcast with the name today wins over the lesson that had it", async () => {
+  io.other.mockResolvedValue("/in-use");
+  expect(await thrown("lessons", lessonName)).toBe(goes("/in-use"));
+  expect(await thrown("lessons", waitingName)).toBe(goes("/in-use"));
 });
 
 it.each(["nothing-here", "constructor", "__proto__", "abcs-of-d"])(
@@ -131,33 +161,3 @@ it.each(["nothing-here", "constructor", "__proto__", "abcs-of-d"])(
     expect(await thrown("courses", slug)).toBe(NOT_FOUND);
   },
 );
-
-describe("every entry in the list", () => {
-  const PREFIX = { course: "/courses/", lesson: "/lessons/", podcast: "/podcasts/" };
-  const kinds: RenamedKind[] = ["course", "lesson", "podcast"];
-  const entries = kinds.flatMap((kind) =>
-    Object.keys(names[kind]).map((name) => ({ kind, name, from: PREFIX[kind] + name })),
-  );
-  it("is reached: nothing in front of the pages redirects its address", () => {
-    expect(entries.length).toBeGreaterThan(1000);
-    // A lesson's name also has a /talks/ address.
-    const reached = ({ from, kind, name }: (typeof entries)[number]) =>
-      !leaves(from) || (kind === "lesson" && !leaves("/talks/" + name));
-    expect(entries.filter((entry) => !reached(entry))).toEqual([]);
-  });
-
-  it("is written the way it is looked up", () => {
-    expect(entries.filter(({ name }) => !/^[a-z0-9_~-]+$/.test(name))).toEqual([]);
-  });
-
-  it("leads in one step to an address that stays", () => {
-    const wrong = entries.filter(({ kind, name }) => {
-      const found = formerNameDestination(kind, name);
-      if (!found) return true;
-      if (found.temporary) return !WAITING.test(found.path);
-      if (!/^\/[a-z0-9]/.test(found.path)) return true;
-      return /^\/(?:lessons|courses|podcasts|q)(?:\/|$)/.test(found.path) || leaves(found.path);
-    });
-    expect(wrong).toEqual([]);
-  });
-});

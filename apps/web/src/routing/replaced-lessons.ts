@@ -1,5 +1,5 @@
 // Lessons that are on the site twice. The video only plays under the newer name, so
-// the address with the older one goes there.
+// the address with the older one goes there, and so does its player on other sites.
 export const REPLACED_LESSONS: ReadonlyMap<string, string> = new Map([
   [
     "astro-return-html-from-the-backend-with-astro-partials-and-htmx",
@@ -144,8 +144,11 @@ export const REPLACED_LESSONS: ReadonlyMap<string, string> = new Map([
 ]);
 
 const lessonPath = /^\/(?:lessons\/)?([^/]+)\/?$/;
+const embedPath = /^\/lessons\/([^/]+)\/embed\/?$/;
 
 export function replacedLessonDestination(pathname: string): string | undefined {
-  const slug = lessonPath.exec(pathname)?.[1];
-  return slug && REPLACED_LESSONS.get(slug.toLowerCase());
+  const embedded = embedPath.exec(pathname)?.[1];
+  const slug = embedded ?? lessonPath.exec(pathname)?.[1];
+  const newer = slug && REPLACED_LESSONS.get(slug.toLowerCase());
+  return newer && embedded ? `/lessons${newer}/embed` : newer;
 }
