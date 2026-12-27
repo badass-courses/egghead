@@ -91,7 +91,7 @@ export async function sendSignupStartNow(
   ) => Promise<{ readonly status: string }> = deliverSignupStartEmail,
 ): Promise<"sent" | "refused"> {
   const planned = await planSignupStartEmail(input, deps);
-  if (planned.kind !== "continue_checkout") return "refused";
+  if (planned?.kind !== "continue_checkout") return "refused";
   const { status } = await deliver(planned, input.emailNormalized);
   return status === "sent" || status === "suppressed" ? "sent" : "refused";
 }

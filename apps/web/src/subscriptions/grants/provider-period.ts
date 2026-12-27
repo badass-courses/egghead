@@ -15,8 +15,9 @@ const subscription = z
   })
   .passthrough();
 
-/** Grant-only billing parse. Zero-seat parity must not widen the shared
- * production subscription/billing readers' positive-quantity contract.
+/** For grants, and for showing a plan from the old site: an old team can have no
+ * seats left. That must not widen the shared production subscription/billing
+ * readers' positive-quantity contract.
  */
 export function getGrantPeriodEnd(raw: unknown) {
   const parsed = subscription.safeParse(raw);

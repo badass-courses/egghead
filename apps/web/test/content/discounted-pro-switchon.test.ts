@@ -17,7 +17,9 @@ const ports = vi.hoisted(() => ({
   builder: vi.fn(),
   session: vi.fn(),
   organization: vi.fn(),
+  oldSite: vi.fn(),
 }));
+vi.mock("../../src/subscriptions/imported-billing", () => ({ paysOnOldSite: ports.oldSite }));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
     throw new Error("redirect:" + path);
@@ -102,6 +104,7 @@ beforeEach(() => {
   ports.suppressed.mockResolvedValue(false);
   ports.subscription.mockResolvedValue(null);
   ports.covered.mockResolvedValue(false);
+  ports.oldSite.mockResolvedValue(false);
   ports.list.mockResolvedValue({ data: [{ id: "prior" }], has_more: false });
   ports.search.mockResolvedValue({ data: [], has_more: false });
   ports.history.mockResolvedValue({ data: [], has_more: false });
@@ -178,6 +181,24 @@ it.each(["active", "past_due", "canceled"])(
     expect(ports.history).toHaveBeenCalledWith({ customer: "prior", status: "all", limit: 100 });
   },
 );
+it("keeps out someone the old site bills, whatever address Stripe has for them", async () => {
+  ports.oldSite.mockResolvedValue(true);
+  await refused(billing);
+  expect(ports.oldSite).toHaveBeenCalledExactlyOnceWith(buyer.id);
+  // Stripe isn't searched by address: that finds nothing here.
+  expect(ports.list).not.toHaveBeenCalled();
+});
+it("asks them to try again when the old site's plans can't be read", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  ports.oldSite.mockRejectedValue(new Error("payer@example.invalid"));
+  await refused("/pricing?checkout=individual&plan=monthly&error=checkout-retry");
+  expect(log.mock.calls).toEqual([["[billing] Old-site plan was not read", "other"]]);
+});
+it("doesn't look for an old plan once access already decides", async () => {
+  ports.covered.mockResolvedValue(true);
+  await refused("/courses");
+  expect(ports.oldSite).not.toHaveBeenCalled();
+});
 it.each(["list", "search", "history"] as const)("refuses incomplete %s results", async (port) => {
   ports[port].mockResolvedValue({ has_more: true, data: [] });
   await refused(billing);

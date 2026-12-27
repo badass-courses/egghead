@@ -5241,6 +5241,8 @@ void test("a new paid checkout after erasure is came-back, not an automatic rene
               customer: "cus_saved",
               created: Date.parse("2024-01-01T00:00:00Z") / 1000,
               paid: true,
+              status: "succeeded",
+              captured: true,
               refunded: false,
               invoice: null,
             },
