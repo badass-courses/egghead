@@ -20,22 +20,53 @@ export type SignupStartEmailKind = SignupLinkEmailKind | "payment_received";
  * account gets an ordinary sign-in link back to the invite; a first-time
  * invitee gets a link whose click creates the account and takes the seat. */
 export type TeamInviteEmailKind = "team_invite_sign_in" | "team_invite_join";
-/** Start emails, the welcome sent once a native signup's seat is saved, and team invite links. */
-export type SignupEmailKind = SignupStartEmailKind | "welcome" | TeamInviteEmailKind;
+/** An invitee we can't seat: this address won't work, or nobody's will right now. */
+export type TeamInviteNoteKind = "team_invite_help" | "team_invite_unavailable";
+/** Mail with no link or token of any kind. */
+export type SignupNoteKind = "payment_received" | TeamInviteNoteKind;
+/** Start emails, the welcome sent once a native signup's seat is saved, and team invite mail. */
+export type SignupEmailKind =
+  | SignupStartEmailKind
+  | "welcome"
+  | TeamInviteEmailKind
+  | TeamInviteNoteKind;
 
 export const SIGNUP_SUPPORT_EMAIL = "support@egghead.io";
 
 /** On the "check your email" page, the same for everyone, before the address. */
 export const CHECK_EMAIL_HELP = "Nothing after a few minutes? Email";
 
-const PAYMENT_RECEIVED = {
-  subject: "We received your egghead payment",
-  lead: "We received your payment for an egghead membership, and Support is setting up your access. You don't need to pay again.",
-  contact: `If you have a question, email ${SIGNUP_SUPPORT_EMAIL}.`,
+const IGNORE = "If you didn't ask for this, you can ignore this email.";
+
+const NOTES: Record<SignupNoteKind, { subject: string; paragraphs: readonly string[] }> = {
+  payment_received: {
+    subject: "We received your egghead payment",
+    paragraphs: [
+      "We received your payment for an egghead membership, and Support is setting up your access. You don't need to pay again.",
+      `If you have a question, email ${SIGNUP_SUPPORT_EMAIL}.`,
+    ],
+  },
+  // Never says why: the reason can be someone else's account.
+  team_invite_help: {
+    subject: "We couldn't add you to your egghead team",
+    paragraphs: [
+      "We couldn't use this email address to add you to an egghead team.",
+      `Ask the person who invited you to send the invite to another email address you use. If you don't have one, or that doesn't work, email ${SIGNUP_SUPPORT_EMAIL} and we'll sort it out.`,
+      IGNORE,
+    ],
+  },
+  team_invite_unavailable: {
+    subject: "We can't open your egghead team invite right now",
+    paragraphs: [
+      "We can't open your egghead team invite right now.",
+      `Please open the invite again in a few hours. If it still doesn't work, email ${SIGNUP_SUPPORT_EMAIL} and we'll sort it out.`,
+      IGNORE,
+    ],
+  },
 };
 
 const COPY: Record<
-  Exclude<SignupEmailKind, "payment_received">,
+  Exclude<SignupEmailKind, SignupNoteKind>,
   { subject: string; lead: string; more?: string; action: string }
 > = {
   continue_checkout: {
@@ -97,34 +128,35 @@ const escapeHtml = (value: string) =>
 
 export type SignupEmailInput =
   | {
-      readonly kind: Exclude<SignupEmailKind, "payment_received">;
+      readonly kind: Exclude<SignupEmailKind, SignupNoteKind>;
       readonly to: string;
       readonly from: string;
       readonly url: string;
     }
-  | { readonly kind: "payment_received"; readonly to: string; readonly from: string };
+  | { readonly kind: SignupNoteKind; readonly to: string; readonly from: string };
 
 /** Plain transactional mail: no tracking, marketing or lifecycle hooks. */
 export function signupEmail(input: SignupEmailInput): OutboundEmail {
-  if (input.kind === "payment_received")
+  if (!("url" in input)) {
+    const { subject, paragraphs } = NOTES[input.kind];
     return {
       from: input.from,
       to: input.to,
-      subject: PAYMENT_RECEIVED.subject,
-      text: `${PAYMENT_RECEIVED.lead}\n\n${PAYMENT_RECEIVED.contact}\n`,
-      html: `<p>${escapeHtml(PAYMENT_RECEIVED.lead)}</p><p>${escapeHtml(PAYMENT_RECEIVED.contact)}</p>`,
+      subject,
+      text: `${paragraphs.join("\n\n")}\n`,
+      html: paragraphs.map((text) => `<p>${escapeHtml(text)}</p>`).join(""),
     };
+  }
   const copy = COPY[input.kind];
-  const ignore = "If you didn't ask for this, you can ignore this email.";
   const paragraphs = copy.more ? [copy.lead, copy.more] : [copy.lead];
   return {
     from: input.from,
     to: input.to,
     subject: copy.subject,
-    text: `${paragraphs.join("\n\n")}\n\n${copy.action}: ${input.url}\n\n${ignore}\n`,
+    text: `${paragraphs.join("\n\n")}\n\n${copy.action}: ${input.url}\n\n${IGNORE}\n`,
     html:
       paragraphs.map((text) => `<p>${escapeHtml(text)}</p>`).join("") +
       `<p><a href="${escapeHtml(input.url)}">${escapeHtml(copy.action)}</a></p>` +
-      `<p>${escapeHtml(ignore)}</p>`,
+      `<p>${escapeHtml(IGNORE)}</p>`,
   };
 }

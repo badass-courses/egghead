@@ -510,6 +510,18 @@ void test("the held emails only speak for this request, and only the start can s
   ]);
 });
 
+void test("a held invitee's email gives Support's address, no link and no reason", () => {
+  for (const kind of ["team_invite_help", "team_invite_unavailable"] as const) {
+    const email = signupEmail({ kind, to: EMAIL, from: "egghead <x@egghead.example>" });
+    const everything = `${email.subject} ${email.text} ${email.html}`;
+    assert.ok(email.text.includes("support@egghead.io"));
+    assert.ok(email.html.includes("support@egghead.io"));
+    assert.doesNotMatch(everything, /https?:|href=|token|charge|paid|account/i);
+    for (const reason of [...REASONS, "suppress", "erase", "Rails", "index", "former", "moved"])
+      assert.equal(everything.toLowerCase().includes(reason.toLowerCase()), false, reason);
+  }
+});
+
 void test("links carry a token only: never the email, its HMAC or a Rails id", async () => {
   const urls = [
     urlOf((await plan({ kind: "cb_new" })).result),
