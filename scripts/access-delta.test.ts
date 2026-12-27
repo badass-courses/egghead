@@ -6874,6 +6874,87 @@ void describe(
       assert.notDeepEqual(await rowsOf("171"), untouched);
     });
 
+    /** One op that gives 171 a later end, and what applies it alone. */
+    async function renewalOf171() {
+      const { ops } = await planFor(await teamInDatabase(["170", "171"]));
+      const op = ops.find((entry) => reaches(entry, "171") && "entitlement" in entry);
+      assert.ok(op && "entitlement" in op);
+      const write = (beforeCommit = async () => {}) => {
+        let called = false;
+        return store
+          .applyDeltaOps(db, [op], cursorFor([op]), {
+            batchSize: 1,
+            now,
+            // The first call is inside the transaction, after the writes and before the commit.
+            saveCursor: async () => {
+              if (called) return;
+              called = true;
+              await beforeCommit();
+            },
+          })
+          .then(
+            () => null,
+            (error: unknown) => error,
+          );
+      };
+      return { write, rowId: op.entitlement.id };
+    }
+    const endAgain = "UPDATE egghead_ErasureSuppression SET reErasedAt = CURRENT_TIMESTAMP(3)";
+
+    void test("blocked people: an erasure that is quicker than the batch's check stops the batch", async () => {
+      const { write, rowId } = await renewalOf171();
+      const untouched = await rowsOf("171");
+      const other = await docker.createEggheadMysqlConnection();
+      try {
+        // The batch has begun and read, and now waits for a row somebody else holds.
+        await other.beginTransaction();
+        await other.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [rowId]);
+        const missing = write();
+        await waitFor(() => lockWaiting("%egghead_Entitlement%for update%"));
+        await block("u171@example.test");
+        await other.rollback();
+        assert.match(String(await missing), /matched; access batch rolled back/);
+
+        // The same with a lift that ends, still uncommitted when the batch gets there.
+        await block("u171@example.test", { to: "171" });
+        await other.beginTransaction();
+        await other.query(endAgain);
+        const ended = write();
+        await waitFor(() => lockWaiting("%egghead_ErasureSuppression%for share%"));
+        await other.commit();
+        assert.match(String(await ended), /matched; access batch rolled back/);
+        assert.deepEqual(await rowsOf("171"), untouched);
+      } finally {
+        await other.end();
+      }
+    });
+
+    for (const [name, lift, erase] of [
+      ["a new row", null, () => block("u171@example.test")],
+      ["the end of a lift", { to: "171" }, () => query(endAgain)],
+    ] as const) {
+      void test(`blocked people: an erasure after the batch's check waits for the commit and finds what it wrote: ${name}`, async () => {
+        const { write, rowId } = await renewalOf171();
+        const endNow = () =>
+          query("SELECT expiresAt FROM egghead_Entitlement WHERE id = ?", [rowId]).then((rows) =>
+            String(rows[0]?.["expiresAt"]),
+          );
+        const oldEnd = await endNow();
+        if (lift !== null) await block("u171@example.test", lift);
+        const seen: Promise<string>[] = [];
+        const outcome = await write(async () => {
+          seen.push(erase().then(endNow));
+          await waitFor(() => lockWaiting("%egghead_ErasureSuppression%"));
+          assert.equal(await endNow(), oldEnd, "not committed yet");
+        });
+        assert.equal(outcome, null);
+        const [found] = await Promise.all(seen);
+        assert.notEqual(found, undefined);
+        assert.notEqual(found, oldEnd);
+        assert.match(String(await write()), /matched; access batch rolled back/);
+      });
+    }
+
     void test("#9: the store pairs ß and ss the way the email column's collation does", async () => {
       await resetToJuly();
       await query(

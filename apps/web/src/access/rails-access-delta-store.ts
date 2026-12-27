@@ -753,16 +753,16 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
       // No address to look up is never permission.
       if (normalizeSuppressionEmail(email) === "") return true;
       const hmac = await suppressionHmac(email, key);
-      const read = () =>
-        writer
-          .select(blockListColumns)
-          .from(erasureSuppression)
-          .where(eq(erasureSuppression.hmac, hmac))
-          .limit(1);
-      if ((await read()).length === 0) return false;
-      // An erasure ends the lift before it deletes anything. The shared lock makes it
-      // wait for this transaction, so it then finds whatever was written.
-      const [row] = await read().for("share");
+      // Always with a lock. A plain read shows the list as it was when this transaction
+      // began, and would miss an erasure since. The lock also holds the place of an
+      // address that isn't listed: an erasure has to add or change its row before it
+      // deletes anything, so it waits for this batch and then finds what it wrote.
+      const [row] = await writer
+        .select(blockListColumns)
+        .from(erasureSuppression)
+        .where(eq(erasureSuppression.hmac, hmac))
+        .limit(1)
+        .for("share");
       return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
     }),
   );
