@@ -49,6 +49,44 @@ If your last payment didn't go through, canceling ends your membership right awa
     "Yes. Email support@egghead.io from your current address and tell us the new one. If you can't get into the old address, tell us that and we'll check it's you another way.",
 };
 
+/** These answers stayed as they were on the old site. */
+const UNCHANGED: Record<string, string> = {
+  "pay-invoice":
+    "If you are purchasing for a team of 30+ members, please contact us at support@egghead.io for more information on invoicing.",
+  "refund-recent-charge": `Please contact **[support@egghead.io](mailto:support@egghead.io)** to request a refund.
+
+Our refund policy lasts 30 days. If 30 days have gone by since your purchase or last renewal, unfortunately, we can’t offer you a refund.
+
+If you are issued a refund, it will be processed, and a credit will automatically be applied to your credit card or original method of payment, within 5-10 business days.
+
+If you haven’t received your refund after 10 business days, first check your bank account again. Then contact your credit card company, it may take some time before your refund is officially posted. Next, contact your bank. There is often some processing time before a refund is posted. If you’ve done all of this and you still have not received your refund yet, please contact us at **[support@egghead.io](mailto:support@egghead.io)**.`,
+  "auto-renew":
+    "Yes, all memberships will automatically renew at the end of each billing period unless they are canceled before the renewal date.",
+  gifts: "No.",
+};
+
+const REFUNDS = `## Refund Policy
+
+Our refund policy lasts 30 days. If 30 days have gone by since your purchase or last renewal, unfortunately we can’t offer you a refund or exchange.
+
+There are certain situations where only partial refunds are granted: (if applicable)
+
+Any item not in its original condition, is damaged or missing parts for reasons not due to our error.
+
+### Refunds (if applicable)
+
+We will notify you of the approval or rejection of your refund.
+
+If you are approved, then your refund will be processed, and a credit will automatically be applied to your credit card or original method of payment, within a certain amount of days.
+
+### Late or missing refunds (if applicable)
+
+If you haven’t received a refund yet, first check your bank account again. Then contact your credit card company, it may take some time before your refund is officially posted. Next contact your bank. There is often some processing time before a refund is posted. If you’ve done all of this and you still have not received your refund yet, please contact us at support@egghead.io.
+
+### Sale items (if applicable)
+
+The same rule applies to sale items: 30 days from the purchase or the last renewal.`;
+
 /** Each answer by the anchor of its question. */
 const answers = new Map(
   faqMarkdown
@@ -62,11 +100,20 @@ describe("the FAQ", () => {
     expect(answers.get(anchor)).toBe(words);
   });
 
-  it("changes no other answer, and drops none", () => {
-    const others = Array.from(answers.keys()).filter((anchor) => !(anchor in FAQ));
-    expect(others).toEqual(["pay-invoice", "refund-recent-charge", "auto-renew", "gifts"]);
-    expect(answers.get("refund-recent-charge")).toContain(
-      "Our refund policy lasts 30 days. If 30 days have gone by since your purchase or last renewal, unfortunately, we can’t offer you a refund.",
+  it.each(Object.entries(UNCHANGED))("leaves %s as it was", (anchor, words) => {
+    expect(answers.get(anchor)).toBe(words);
+  });
+
+  it("has these answers and no others", () => {
+    expect(Array.from(answers.keys()).toSorted()).toEqual(
+      [...Object.keys(FAQ), ...Object.keys(UNCHANGED)].toSorted(),
+    );
+  });
+
+  it("asks about regional pricing, under the links people already have", () => {
+    expect(faqMarkdown).toContain("\n### Is regional pricing available? {#ppp}\n");
+    expect(faqMarkdown).toContain(
+      "\n### Are there any limitations with regional pricing? {#ppp-limatations}\n",
     );
   });
 
@@ -76,14 +123,11 @@ describe("the FAQ", () => {
 });
 
 describe("the terms", () => {
-  it("follow the FAQ's refund rule, for sale items too", () => {
-    expect(termsMarkdown).toContain(
-      "Our refund policy lasts 30 days. If 30 days have gone by since your purchase or last renewal, unfortunately we can’t offer you a refund or exchange.",
-    );
-    expect(termsMarkdown).toContain(
-      "The same rule applies to sale items: 30 days from the purchase or the last renewal.",
-    );
-    expect(termsMarkdown).not.toMatch(/sale items cannot|regular priced|after delivery/);
+  it("give the FAQ's refund rule, for sale items too, and nothing beside it", () => {
+    const start = termsMarkdown.indexOf("## Refund Policy\n");
+    const end = termsMarkdown.indexOf("## Privacy Policy\n");
+    expect(termsMarkdown.slice(start, end).trim()).toBe(REFUNDS);
+    // No other section says anything about 30 days.
     expect(termsMarkdown.match(/30 days/g)).toHaveLength(3);
   });
 
