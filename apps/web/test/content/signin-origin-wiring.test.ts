@@ -1,3 +1,4 @@
+import { MEMBERSHIP_APEX } from "@egghead/core/membership-offer";
 import { expect, it, vi } from "vitest";
 import { runtimeSignupStartDeps } from "../../src/signup/native-signup-runtime";
 import { runtimeNativeSignupWelcomeDeps } from "../../src/signup/native-signup-welcome";
@@ -15,4 +16,19 @@ vi.mock("../../src/subscriptions/database", () => ({
 it("every production sign-in link builder uses the one origin source", () => {
   expect(runtimeSignupStartDeps().signInOrigin).toBe(runtimeSignInOrigin);
   expect(runtimeNativeSignupWelcomeDeps().signInOrigin).toBe(runtimeSignInOrigin);
+});
+
+const sells = (runtime: string, url: string) => {
+  vi.stubEnv("EGGHEAD_RUNTIME", runtime);
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", url);
+  return runtimeSignupStartDeps().classicSells();
+};
+it("the classic checkout sells everywhere except production egghead.io", () => {
+  try {
+    expect(sells("production", MEMBERSHIP_APEX)).toBe(false);
+    expect(sells("production", "https://beta.example.invalid")).toBe(true);
+    expect(sells("beta", MEMBERSHIP_APEX)).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

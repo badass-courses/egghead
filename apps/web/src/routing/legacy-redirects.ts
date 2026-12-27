@@ -93,7 +93,8 @@ const movedPages = new Map<string, string>([
 ]);
 
 export function movedPageDestination(pathname: string): string | undefined {
-  return movedPages.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
+  const path = pathname.replaceAll(/%7e/gi, "~").toLowerCase();
+  return movedPages.get(path.endsWith("/") ? path.slice(0, -1) : path);
 }
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
@@ -107,6 +108,10 @@ export const CONTENT_REWRITES: readonly ContentRewrite[] = [
   ...FEED_RSS_SUFFIX_REWRITES,
 ];
 
+// Leave these six paths to the proxy so they skip the old workshop slug and drop the query.
+const pastWorkshops = "(?:claude-code(?:/boss)?|cursor(?:/team)?|codex|software-factory)";
+const workshopId = `:id((?!${pastWorkshops}/?$)[^/]+)`;
+
 export const LEGACY_REDIRECTS = [
   // Workshops: egghead-next served /workshop/<id>; CourseBuilder serves /workshops/<id>.
   { id: "live-events", source: "/live-events", destination: "/workshops" },
@@ -114,17 +119,16 @@ export const LEGACY_REDIRECTS = [
   { id: "workshop-email", source: "/workshop/email", destination: "/workshops" },
   {
     id: "workshop-subpage",
-    source: "/workshop/:id/:page(boss|team)",
+    source: `/workshop/${workshopId}/:page(boss|team)`,
     destination: "/workshops/:id",
   },
   { id: "workshop-thanks", source: "/workshop/:id/thanks", destination: "/workshops/:id/thanks" },
-  { id: "workshop", source: "/workshop/:id", destination: "/workshops/:id" },
+  { id: "workshop", source: `/workshop/${workshopId}`, destination: "/workshops/:id" },
   {
     // Any other /workshop/<id>/* path keeps its workshop id. Invoices,
     // power-user reference pages and their keyframe images stay separate.
     id: "workshop-fallback",
-    source:
-      "/workshop/:id((?!invoice(?:/|$))[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)",
+    source: `/workshop/:id((?!invoice(?:/|$)|${pastWorkshops}/?$)[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)`,
     destination: "/workshops/:id",
     temporary: true,
   },
@@ -631,10 +635,11 @@ export function retiredRouteDestination(id: string) {
 // Only these exact paths are recovery links. Keep other workshops untouched.
 const recoveryLinks = [
   { source: "(?:terms|privacy-policy|terms-of-service|terms-of-use)", to: "/privacy" },
-  { source: "invoice", to: "/invoices" },
+  { source: "invoice(?:/.+)?", to: "/invoices" },
   { source: "transaction_receipt(?:/.+)?", to: "/invoices" },
-  { source: "email-change-request(?:/[^/]+)?", to: "/profile" },
-  { source: "gifts(?:/(?!claim(?:/|$))[^/]+)?", to: "/gifts/claim" },
+  { source: "email-change-request(?:/.+)?", to: "/profile" },
+  { source: "gifts(?:/(?!claim(?:/|$)).+)?", to: "/gifts/claim" },
+  { source: `workshop/${pastWorkshops}`, to: "/workshops" },
   { source: "(?:invoices|workshop/(?:(?:claude-code|cursor)/)?invoice)/[^/]+", to: "/invoices" },
   { source: "gifts/claim/[^/]+", to: "/gifts/claim" },
   { source: "account-ownership-transfer/[^/]+", to: "/account-ownership-transfer" },
@@ -652,7 +657,7 @@ export function recoveryDestination(pathname: string, query: URLSearchParams, is
   for (const { pattern, to } of recoveryLinks) {
     if (pattern.test(pathname)) return to;
   }
-  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1).toLowerCase() : pathname;
+  const normalized = (pathname.endsWith("/") ? pathname.slice(0, -1) : pathname).toLowerCase();
   const page = recoveryPages.find((path) => path === normalized);
   if (!page) return null;
   if (pathname !== page) return page;
@@ -680,7 +685,9 @@ export function oldMailDestination(pathname: string, search: string) {
 const proxySlashPaths = [
   "forever",
   ...oldMailPages,
-  ...Array.from(movedPages.keys(), (path) => path.slice(1).replaceAll(".", "\\.")),
+  ...Array.from(movedPages.keys(), (path) =>
+    path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),
+  ),
   ...recoveryLinks.map(({ source }) => source),
   ...recoveryPages.map((path) => path.slice(1)),
 ].join("|");

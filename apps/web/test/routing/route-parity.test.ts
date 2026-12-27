@@ -162,6 +162,26 @@ void describe("redirect rows hit their rule and land on an app route", () => {
 });
 
 void describe("renamed posts and instructor feed", () => {
+  for (const spelling of [
+    "/grab-and-open-urls%7E51odm",
+    "/grab-and-open-urls%7e51odm",
+    "/GRAB-AND-OPEN-URLS~51ODM",
+    "/grab-and-open-urls%7E51odm/",
+  ]) {
+    void test(`${spelling} skips slash cleanup and drops the query`, () => {
+      const source = spelling + "?from=mail";
+      assert.equal(firstMatch(redirects, source), undefined);
+      const response = proxy(new NextRequest(`https://egghead.io${source}`));
+      assert.equal(response.status, 308);
+      assert.equal(
+        response.headers.get("location"),
+        "https://egghead.io/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+      );
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    });
+  }
+
   for (const [path, target] of [
     [
       "/create-interactive-ai-tools-with-claude-codes-askuserquestion~vlf9f",
@@ -218,15 +238,25 @@ void describe("customer recovery links", () => {
     ["/terms-of-service", "/privacy"],
     ["/terms-of-use", "/privacy"],
     ["/invoice", "/invoices"],
+    ["/invoice/other", "/invoices"],
     ["/transaction_receipt", "/invoices"],
     ["/transaction_receipt/Sample", "/invoices"],
     ["/transaction_receipt/one/two", "/invoices"],
     ["/email-change-request", "/profile"],
     ["/email-change-request/Mixed%2BCase", "/profile"],
+    ["/email-change-request/one/two", "/profile"],
     ["/gifts", "/gifts/claim"],
     ["/gifts/123", "/gifts/claim"],
     ["/gifts/Sample", "/gifts/claim"],
+    ["/gifts/other/extra", "/gifts/claim"],
+    ["/Gifts/Claim", "/gifts/claim"],
     ["/gifts/claim/Sample", "/gifts/claim"],
+    ["/workshop/claude-code", "/workshops"],
+    ["/workshop/claude-code/boss", "/workshops"],
+    ["/workshop/cursor", "/workshops"],
+    ["/workshop/cursor/team", "/workshops"],
+    ["/workshop/codex", "/workshops"],
+    ["/workshop/software-factory", "/workshops"],
   ] as const) {
     void test(`${path} reaches a clean local page in one hop`, () => {
       const origin = process.env["NEXT_PUBLIC_APP_URL"] || "https://egghead.io";
@@ -330,9 +360,6 @@ void describe("customer recovery links", () => {
     for (const path of [
       "/invoices/a/b",
       "/gifts/claim/a/b",
-      "/gifts/other/extra",
-      "/email-change-request/one/two",
-      "/invoice/other",
       "/transaction_receipts",
       "/account-ownership-transfer/a/b",
       "/workshop/other/invoice/a",
@@ -597,12 +624,23 @@ void describe("rule table", () => {
     assert.deepEqual(shadowed, []);
   });
 
-  void test("every redirect is explained by an inventory row", () => {
+  void test("every redirect is covered by the inventory or a generic workshop route", () => {
     const used = new Set(
       ROUTE_INVENTORY.flatMap(({ disposition }) =>
         disposition.class === "redirect" ? [disposition.rule] : [],
       ),
     );
+    // All six named workshop pages in the inventory now use the proxy.
+    for (const [path, rule] of [
+      ["/workshop/other", "workshop"],
+      ["/workshop/other/team", "workshop-subpage"],
+    ] as const) {
+      const hit = firstMatch(redirects, path);
+      assert.ok(hit);
+      assert.equal(redirectIdFor(hit.rule), rule);
+      assert.equal(hit.destination, "/workshops/other");
+      used.add(rule);
+    }
     assert.deepEqual(
       LEGACY_REDIRECTS.filter(({ id }) => !used.has(id)).map(({ id }) => id),
       [],
@@ -684,7 +722,9 @@ const EDGE_CASES: readonly (readonly [string, string])[] = [
   ["/topics/", "/q"],
   ["/articles/some-article/", "/blog/some-article"],
   ["/instructors/kent-c-dodds/", "/q?instructor=kent-c-dodds"],
-  ["/workshop/claude-code/", "/workshops/claude-code"],
+  ["/workshop/other/", "/workshops/other"],
+  ["/workshop/claude-code/team", "/workshops/claude-code"],
+  ["/workshop/cursor/boss", "/workshops/cursor"],
   ["/instructors/kent-c-dodds/feed/", "/instructors/kent-c-dodds/feed"],
   ["/courses/some-course/", "/courses/some-course"],
   // An incoming query merges into the destination query; the rule's own
