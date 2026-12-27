@@ -1,6 +1,6 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,7 @@ import {
   assertDryRunReceiptMatches,
   assertInsertsOnlyReceipt,
   assertRollbackCursorFits,
+  assertTopUpReceipt,
   manifestUserIds,
   parseImportCursor,
   importOutput,
@@ -604,6 +605,27 @@ function only(rows: Awaited<ReturnType<typeof snapshot>>, keys: ReadonlyArray<[s
   return rows.filter((row) =>
     keys.some(([userId, resourceId]) => row.userId === userId && row.resourceId === resourceId),
   );
+}
+
+function keysOf(rows: Awaited<ReturnType<typeof snapshot>>) {
+  return rows.map((row): [string, string] => [row.userId, row.resourceId]);
+}
+
+/** The rows that still carry a run's stamp, in table order. */
+function addedBy(rows: Awaited<ReturnType<typeof snapshot>>, runId: string) {
+  return rows
+    .filter((row) => row.fields?.includes(`"${runId}"`))
+    .map((row) => `${row.userId}/${row.resourceId} ${row.completedAt?.slice(0, 10)}`);
+}
+
+/** A line of `--would-update-out`. */
+function listLine(runId: string, railsUserId: number, resourceId: string) {
+  return `${JSON.stringify({ runId, railsUserId, resourceId })}\n`;
+}
+
+/** A member finishing a lesson on the site. */
+function finish(userId: string, resourceId: string) {
+  return () => completeResourceForUser({ userId, resourceId, source: "lesson_player_ended" });
 }
 
 async function progressCount(db: mysql.Connection) {
@@ -1849,6 +1871,511 @@ describe.skipIf(!testDatabaseUrl)(
       expect(result.receipt?.rows).toMatchObject({ toInsert: 1, toUpdate: 2, inserted: 0 });
       expect(await snapshot(db)).toEqual(before);
     });
+
+    describe("a top-up after the first import", () => {
+      const course = {
+        railsPlaylistId: 50,
+        railsSeriesId: null,
+        slug: "course-x",
+        completedAt: RAILS_DAY(5),
+      };
+      const firstExport = [
+        railsUser(
+          101,
+          "alpha@example.test",
+          [lesson(1, "lesson-a", 1), lesson(2, "lesson-b", 2)],
+          [course],
+        ),
+        railsUser(102, "beta@example.test", [lesson(1, "lesson-a", 3)]),
+        railsUser(109, "theta@example.test", [lesson(1, "lesson-a", 4)]),
+      ];
+      // Rows to add: alpha/lesson_c, delta/lesson_a, delta/lesson_b, iota/lesson_b, iota/lesson_c.
+      const secondExport = [
+        railsUser(
+          101,
+          "alpha@example.test",
+          [lesson(1, "lesson-a", 1), lesson(2, "lesson-b", 2), lesson(3, "lesson-c", 6)],
+          [course],
+        ),
+        railsUser(102, "beta@example.test", [lesson(1, "lesson-a", 3), lesson(2, "lesson-b", 7)]),
+        railsUser(105, "delta@example.test", [
+          lesson(1, "lesson-a", 8),
+          lesson(2, "lesson-b", null),
+        ]),
+        railsUser(109, "theta@example.test", [lesson(1, "lesson-a", 4)]),
+        railsUser(110, "iota@example.test", [
+          lesson(1, "lesson-a", 9),
+          lesson(2, "lesson-b", 10),
+          lesson(3, "lesson-c", 11),
+        ]),
+      ];
+      const secondExportCounts = {
+        toInsert: 5,
+        toUpdate: 0,
+        keptCbCompleted: 4,
+        keptCbNewer: 1,
+        keptFieldsNotObject: 1,
+        collapsedDuplicates: 0,
+      };
+
+      /** The first load into an empty table, as production did it, then what members did since. */
+      async function firstImportThenMembers() {
+        await db.query("DELETE FROM egghead_ResourceProgress");
+        const receipt = await runProgressImport({
+          db,
+          source: memoryRailsProgressSource(firstExport),
+          apply: true,
+          insertsOnly: true,
+          runId: "run-first",
+        });
+        expect(receipt.rows).toMatchObject({ inserted: 5, updated: 0 });
+        expect(receipt).not.toHaveProperty("topUp");
+        // beta finishes a lesson here that the second export has too.
+        await finish("cb_beta", "lesson_b")();
+        // theta takes back an imported lesson.
+        await uncompleteResourceForUser({
+          userId: "cb_theta",
+          resourceId: "lesson_a",
+          source: "lesson_progress_control",
+        });
+        // The recount takes alpha's imported course back: a first import would complete it again.
+        await syncCourseProgressForUser({
+          userId: "cb_alpha",
+          courseId: "course_x",
+          lessonIds: ["lesson_a", "lesson_b", "lesson_missing"],
+        });
+        await db.execute(
+          "INSERT INTO egghead_ResourceProgress (userId, resourceId, completedAt, fields, createdAt, updatedAt) VALUES ('cb_iota', 'lesson_a', NULL, JSON_ARRAY(1, 2), ?, ?)",
+          [CB_OLDER, CB_OLDER],
+        );
+        return snapshot(db);
+      }
+
+      /** The same connection, where members act just before each transaction starts. */
+      function withMembersActing(actions: Array<() => Promise<unknown>>) {
+        return new Proxy(db, {
+          get(target, key) {
+            if (key === "beginTransaction") {
+              return async () => {
+                await actions.shift()?.();
+                await target.beginTransaction();
+              };
+            }
+            const value: unknown = Reflect.get(target, key);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+
+      it("adds the missing rows, leaves every old row byte for byte, and rolls back only its own", async () => {
+        const old = await firstImportThenMembers();
+        const listed: unknown[] = [];
+        const topUp = (apply: boolean, runId: string) =>
+          runProgressImport({
+            db,
+            source: memoryRailsProgressSource(secondExport),
+            apply,
+            topUp: true,
+            runId,
+            onWouldUpdate: (row) => {
+              listed.push(row);
+            },
+          });
+
+        const dry = await topUp(false, "run-top-up-dry");
+        expect(await snapshot(db)).toEqual(old);
+        expect(dry.rows).toMatchObject({ ...secondExportCounts, inserted: 0 });
+        expect(dry.topUp).toEqual({ wouldUpdate: 1, appearedDuringRun: 0 });
+        expect(() => assertTopUpReceipt({ receipt: dry })).not.toThrow();
+        expect(() => assertInsertsOnlyReceipt({ receipt: dry })).toThrow("inserts-only");
+
+        const applied = await topUp(true, "run-top-up");
+        expect(applied.rows).toMatchObject({
+          ...secondExportCounts,
+          inserted: 5,
+          updated: 0,
+          raceSkipped: 0,
+        });
+        expect(applied.topUp).toEqual({ wouldUpdate: 1, appearedDuringRun: 0 });
+        expect(listed).toEqual([
+          { railsUserId: 101, resourceId: "course_x" },
+          { railsUserId: 101, resourceId: "course_x" },
+        ]);
+
+        const after = await snapshot(db);
+        expect(only(after, keysOf(old))).toEqual(old);
+        const added = after.filter((row) => row.fields?.includes('"run-top-up"'));
+        expect(added.map((row) => `${row.userId}/${row.resourceId} ${row.completedAt}`)).toEqual([
+          "cb_alpha/lesson_c 2024-01-06 12:00:00.000000",
+          "cb_delta/lesson_a 2024-01-08 12:00:00.000000",
+          // Rails has no completion date: the last activity, as in the first import.
+          "cb_delta/lesson_b 2024-01-20 12:00:00.000000",
+          "cb_iota/lesson_b 2024-01-10 12:00:00.000000",
+          "cb_iota/lesson_c 2024-01-11 12:00:00.000000",
+        ]);
+        expect(after).toHaveLength(old.length + 5);
+
+        const again = await topUp(true, "run-top-up-again");
+        expect(again.rows).toMatchObject({ toInsert: 0, inserted: 0, keptCbCompleted: 9 });
+        expect(await snapshot(db)).toEqual(after);
+
+        const rollback = await rollbackProgressImport({ db, runId: "run-top-up", apply: true });
+        expect(rollback).toMatchObject({
+          insertedRows: 5,
+          updatedRows: 0,
+          changedSinceImport: 0,
+          deleted: 5,
+          restored: 0,
+        });
+        expect(await snapshot(db)).toEqual(old);
+      });
+
+      it("without the flag, refuses the same second import and writes nothing", async () => {
+        const old = await firstImportThenMembers();
+        await expect(
+          runProgressImport({
+            db,
+            source: memoryRailsProgressSource(secondExport),
+            apply: true,
+            insertsOnly: true,
+          }),
+        ).rejects.toThrow("unpredicted existing progress row");
+        expect(await snapshot(db)).toEqual(old);
+      });
+
+      it("refuses a batch where two Rails lessons land on one row", async () => {
+        const old = await firstImportThenMembers();
+        const input = { db, source: memoryRailsProgressSource([alpha]), topUp: true };
+        const dry = await runProgressImport({ ...input, apply: false });
+        expect(dry.rows).toMatchObject({ toUpdate: 0, collapsedDuplicates: 1 });
+        expect(dry.users).toMatchObject({ unmatchedEmailConflict: 0, unmatchedSharedEmail: 0 });
+        await expect(runProgressImport({ ...input, apply: true })).rejects.toThrow(
+          "top-up needs toUpdate, collapsedDuplicates",
+        );
+        expect(await snapshot(db)).toEqual(old);
+      });
+
+      it("adds nothing for an erased address", async () => {
+        const old = await firstImportThenMembers();
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')",
+          [await suppressionHmac("delta@example.test", "synthetic-progress-fixture-key")],
+        );
+        const receipt = await runProgressImport({
+          db,
+          source: memoryRailsProgressSource(secondExport),
+          apply: true,
+          topUp: true,
+        });
+        expect(receipt.users.suppressedByErasure).toBe(1);
+        expect(receipt.rows).toMatchObject({ toInsert: 3, inserted: 3 });
+        const after = await snapshot(db);
+        expect(after.filter((row) => row.userId === "cb_delta")).toEqual([]);
+        expect(only(after, keysOf(old))).toEqual(old);
+      });
+
+      it("keeps rows that members write between the read and the insert, and adds the rest", async () => {
+        const old = await firstImportThenMembers();
+        const listed: unknown[] = [];
+        let memberRows: Awaited<ReturnType<typeof snapshot>> = [];
+        const receipt = await runProgressImport({
+          db: withMembersActing([
+            async () => {
+              await finish("cb_delta", "lesson_a")();
+              // Not completed: the same kind a first import would complete.
+              await db.execute(
+                "INSERT INTO egghead_ResourceProgress (userId, resourceId, completedAt, fields, createdAt, updatedAt) VALUES ('cb_iota', 'lesson_b', NULL, NULL, ?, NULL)",
+                [CB_OLDER],
+              );
+              memberRows = only(await snapshot(db), [
+                ["cb_delta", "lesson_a"],
+                ["cb_iota", "lesson_b"],
+              ]);
+            },
+          ]),
+          source: memoryRailsProgressSource(secondExport),
+          apply: true,
+          topUp: true,
+          runId: "run-raced",
+          onWouldUpdate: (row) => {
+            listed.push(row);
+          },
+        });
+        expect(receipt.rows).toMatchObject({
+          ...secondExportCounts,
+          toInsert: 3,
+          keptCbCompleted: 5,
+          inserted: 3,
+          updated: 0,
+          raceSkipped: 0,
+        });
+        expect(receipt.topUp).toEqual({ wouldUpdate: 2, appearedDuringRun: 2 });
+        expect(receipt.transactions).toBe(1);
+        expect(listed).toEqual([
+          { railsUserId: 101, resourceId: "course_x" },
+          { railsUserId: 110, resourceId: "lesson_b" },
+        ]);
+        expect(memberRows).toHaveLength(2);
+        const after = await snapshot(db);
+        expect(only(after, keysOf(memberRows))).toEqual(memberRows);
+        expect(only(after, keysOf(old))).toEqual(old);
+        expect(after).toHaveLength(old.length + 5);
+
+        await rollbackProgressImport({ db, runId: "run-raced", apply: true });
+        expect(await snapshot(db)).toHaveLength(old.length + 2);
+        expect(only(await snapshot(db), keysOf(memberRows))).toEqual(memberRows);
+      });
+
+      it.each([
+        { lift: "stays", added: ["cb_delta/lesson_a 2024-01-08", "cb_delta/lesson_b 2024-01-20"] },
+        { lift: "ends", added: [] },
+      ])(
+        "checks the block list again on the second try: the lift $lift",
+        async ({ lift, added }) => {
+          const old = await firstImportThenMembers();
+          await db.execute(
+            "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2025-12-02', '2025-12-01', '105')",
+            [await suppressionHmac("delta@example.test", "synthetic-progress-fixture-key")],
+          );
+          const run = runProgressImport({
+            db: withMembersActing([
+              // One transaction holds all five rows: alpha's appears, then delta is erased again.
+              finish("cb_alpha", "lesson_c"),
+              async () => {
+                if (lift === "ends") {
+                  await db.execute("UPDATE egghead_ErasureSuppression SET liftedAt = NULL");
+                }
+              },
+            ]),
+            source: memoryRailsProgressSource(secondExport),
+            apply: true,
+            topUp: true,
+            runId: "run-lift",
+          });
+          if (lift === "ends") {
+            await expect(run).rejects.toMatchObject({
+              message: expect.stringContaining("transaction rolled back"),
+              cause: { message: expect.stringContaining("A lift ended during this import") },
+            });
+          } else {
+            expect((await run).topUp?.appearedDuringRun).toBe(1);
+          }
+          const after = await snapshot(db);
+          expect(addedBy(after, "run-lift").filter((row) => row.startsWith("cb_delta"))).toEqual(
+            added,
+          );
+          expect(after).toHaveLength(old.length + (lift === "ends" ? 1 : 5));
+          expect(only(after, keysOf(old))).toEqual(old);
+        },
+      );
+
+      it("stops at a second conflict, and a resume of the same run keeps both members' rows", async () => {
+        const old = await firstImportThenMembers();
+        const input = {
+          source: memoryRailsProgressSource(secondExport),
+          apply: true,
+          topUp: true,
+          runId: "run-stopped",
+          maxRowsPerTransaction: 2,
+        };
+        const committed = vi.fn();
+        await expect(
+          runProgressImport({
+            ...input,
+            db: withMembersActing([
+              // alpha/lesson_c and delta/lesson_a go in.
+              async () => undefined,
+              // delta/lesson_b and iota/lesson_b: one appears first, the other before the retry.
+              finish("cb_delta", "lesson_b"),
+              finish("cb_iota", "lesson_b"),
+            ]),
+            onBatchCommitted: committed,
+          }),
+        ).rejects.toThrow("transaction rolled back, import stopped");
+        expect(committed).not.toHaveBeenCalled();
+        const stopped = await snapshot(db);
+        expect(stopped).toHaveLength(old.length + 4);
+        expect(only(stopped, keysOf(old))).toEqual(old);
+
+        const resumed = await runProgressImport({ ...input, db, onBatchCommitted: committed });
+        expect(resumed.rows).toMatchObject({
+          toInsert: 1,
+          inserted: 1,
+          // beta's and alpha's four, and the two that appeared. The run's own two aren't counted.
+          keptCbCompleted: 6,
+        });
+        expect(committed).toHaveBeenCalledOnce();
+        const after = await snapshot(db);
+        expect(only(after, keysOf(stopped))).toEqual(stopped);
+        expect(after).toHaveLength(stopped.length + 1);
+
+        const rollback = await rollbackProgressImport({ db, runId: "run-stopped", apply: true });
+        expect(rollback).toMatchObject({ deleted: 3, restored: 0, changedSinceImport: 0 });
+        const members: Array<[string, string]> = [
+          ["cb_delta", "lesson_b"],
+          ["cb_iota", "lesson_b"],
+        ];
+        const left = await snapshot(db);
+        expect(left).toHaveLength(old.length + 2);
+        expect(only(left, keysOf(old))).toEqual(old);
+        expect(only(left, members)).toEqual(only(stopped, members));
+      });
+
+      /** A first import through the CLI, two rows a first import would complete, and a dry run. */
+      async function cliTopUp() {
+        await db.query("DELETE FROM egghead_ResourceProgress");
+        const dir = mkdtempSync(join(tmpdir(), "progress-top-up-"));
+        exportDirs.push(dir);
+        const path = (name: string) => join(dir, name);
+        const sourceArgs = (name: string, users: readonly RailsUserProgress[]) => {
+          writeFileSync(path(name), users.map((user) => JSON.stringify(user)).join("\n"));
+          return ["--source", path(name)];
+        };
+        const first = sourceArgs("first.jsonl", firstExport);
+        const second = sourceArgs("second.jsonl", secondExport);
+        const applyWith = (receipt: string, cursor: string) => [
+          "--apply",
+          "--expect-dry-run",
+          path(receipt),
+          "--cursor",
+          path(cursor),
+        ];
+        const list = (name: string) => ["--top-up", "--would-update-out", path(name)];
+
+        cli("progress:import", [...first, "--receipt", path("first-dry.json")]);
+        cli("progress:import", [...first, ...applyWith("first-dry.json", "first-cursor.json")]);
+        await syncCourseProgressForUser({
+          userId: "cb_alpha",
+          courseId: "course_x",
+          lessonIds: ["lesson_a", "lesson_b", "lesson_missing"],
+        });
+        await db.execute(
+          "UPDATE egghead_ResourceProgress SET completedAt = NULL, fields = NULL WHERE userId = 'cb_theta'",
+        );
+        cli("progress:import", [
+          ...second,
+          ...list("dry-list.jsonl"),
+          "--receipt",
+          path("dry.json"),
+        ]);
+        return {
+          path,
+          second,
+          applyWith,
+          list,
+          alphaLine: (runId: string) => listLine(runId, 101, "course_x"),
+          thetaLine: (runId: string) => listLine(runId, 109, "lesson_a"),
+          savedRunId: () => parseImportCursor(readFileSync(path("cursor.json"), "utf8")).runId,
+          old: await snapshot(db),
+        };
+      }
+      const cliAdded = [
+        "cb_alpha/lesson_c 2024-01-06",
+        "cb_beta/lesson_b 2024-01-07",
+        "cb_delta/lesson_a 2024-01-08",
+        "cb_delta/lesson_b 2024-01-20",
+        "cb_iota/lesson_a 2024-01-09",
+        "cb_iota/lesson_b 2024-01-10",
+        "cb_iota/lesson_c 2024-01-11",
+      ];
+
+      it("the CLI ties the apply to a top-up's dry run and keeps the list private", async () => {
+        const { path, second, applyWith, list, old, ...run } = await cliTopUp();
+        cli("progress:import", [...second, "--receipt", path("plain-dry.json")]);
+        expect(readFileSync(path("plain-dry.json"), "utf8")).not.toContain("topUp");
+        expect(statSync(path("dry-list.jsonl")).mode & 0o777).toBe(0o600);
+
+        const refused: Array<[string[], string]> = [
+          [[...applyWith("plain-dry.json", "x.json"), ...list("x.jsonl")], "without --top-up"],
+          [applyWith("dry.json", "x.json"), "made with --top-up"],
+          [["--top-up"], "needs --would-update-out"],
+          [["--would-update-out", path("x.jsonl")], "belongs to --top-up"],
+          [["--user", "cb_alpha", ...list("x.jsonl")], "does not apply to --user"],
+          [list("dry-list.jsonl"), "already exists"],
+        ];
+        for (const [args, message] of refused) {
+          expect(() => cli("progress:import", [...second, ...args])).toThrow(message);
+        }
+        expect(existsSync(path("x.json"))).toBe(false);
+        expect(existsSync(path("x.jsonl"))).toBe(false);
+        expect(await snapshot(db)).toEqual(old);
+
+        const apply = [...second, ...applyWith("dry.json", "cursor.json"), ...list("list.jsonl")];
+        cli("progress:import", [...apply, "--max-users", "1"]);
+        const runId = run.savedRunId();
+        expect(addedBy(await snapshot(db), runId)).toEqual(cliAdded.slice(0, 1));
+        expect(readFileSync(path("list.jsonl"), "utf8")).toBe(run.alphaLine(runId));
+
+        cli("progress:import", apply);
+        expect(run.savedRunId()).toBe(runId);
+        const after = await snapshot(db);
+        expect(addedBy(after, runId)).toEqual(cliAdded);
+        expect(after).toHaveLength(old.length + cliAdded.length);
+        expect(only(after, keysOf(old))).toEqual(old);
+        // One line from each command.
+        expect(readFileSync(path("list.jsonl"), "utf8")).toBe(
+          run.alphaLine(runId) + run.thetaLine(runId),
+        );
+        expect(statSync(path("list.jsonl")).mode & 0o777).toBe(0o600);
+
+        cli("progress:import:rollback", [
+          "--run",
+          runId,
+          "--manifest",
+          path("cursor.json.manifest.jsonl"),
+          "--apply",
+        ]);
+        expect(await snapshot(db)).toEqual(old);
+      }, 180_000);
+
+      it("the CLI continues with the same command after a stop in the first batch", async () => {
+        const { path, second, applyWith, list, old, ...run } = await cliTopUp();
+        const apply = [
+          ...second,
+          ...applyWith("dry.json", "cursor.json"),
+          ...list("list.jsonl"),
+          "--max-rows-per-transaction",
+          "2",
+        ];
+        // The first transaction holds alpha and beta. The second, delta's, fails.
+        await db.query(
+          "CREATE TRIGGER top_up_stop BEFORE INSERT ON egghead_ResourceProgress FOR EACH ROW IF NEW.userId = 'cb_delta' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture stop'; END IF",
+        );
+        try {
+          expect(() => cli("progress:import", apply)).toThrow("transaction rolled back");
+        } finally {
+          await db.query("DROP TRIGGER top_up_stop");
+        }
+        const runId = run.savedRunId();
+        const cursor = parseImportCursor(readFileSync(path("cursor.json"), "utf8"));
+        expect(cursor.lastRailsUserId).toBe(0);
+        expect(addedBy(await snapshot(db), runId)).toEqual(cliAdded.slice(0, 2));
+
+        cli("progress:import", apply);
+        expect(run.savedRunId()).toBe(runId);
+        const after = await snapshot(db);
+        expect(addedBy(after, runId)).toEqual(cliAdded);
+        expect(after).toHaveLength(old.length + cliAdded.length);
+        expect(only(after, keysOf(old))).toEqual(old);
+        // The batch was planned twice, so its lines are there twice.
+        expect(readFileSync(path("list.jsonl"), "utf8")).toBe(
+          (run.alphaLine(runId) + run.thetaLine(runId)).repeat(2),
+        );
+
+        const rollback = ["--run", runId, "--manifest", path("cursor.json.manifest.jsonl")];
+        // The run's total, as the runbook counts it. The resume's own receipt has only five.
+        await finish("cb_alpha", "lesson_c")();
+        const total: unknown = JSON.parse(cli("progress:import:rollback", rollback));
+        expect(total).toMatchObject({ receipt: { insertedRows: 6, changedSinceImport: 1 } });
+        const members: Array<[string, string]> = [["cb_alpha", "lesson_c"]];
+        const memberRow = only(await snapshot(db), members);
+        cli("progress:import:rollback", [...rollback, "--apply"]);
+        const left = await snapshot(db);
+        expect(left).toHaveLength(old.length + 1);
+        expect(only(left, keysOf(old))).toEqual(old);
+        expect(only(left, members)).toEqual(memberRow);
+      }, 180_000);
+    });
   },
 );
 
@@ -1958,6 +2485,19 @@ function transactionFixture() {
     completedAt: new Date(),
   }));
   return { db, execute, receipt, writes };
+}
+
+type FixtureExecute = ReturnType<typeof transactionFixture>["execute"];
+
+function failInserts(execute: FixtureExecute, error: Error) {
+  execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("INSERT INTO")) throw error;
+    return [[], []];
+  });
+}
+
+function insertsTried(execute: FixtureExecute) {
+  return execute.mock.calls.filter(([sql]) => String(sql).includes("INSERT INTO")).length;
 }
 
 describe("production progress write discipline", () => {
@@ -2085,6 +2625,131 @@ describe("production progress write discipline", () => {
       writePlannedRows(db, writes.slice(1, 2), receipt, { insertsOnly: true }),
     ).rejects.toThrow("rolled back");
     expect(db.rollback).toHaveBeenCalledOnce();
+  });
+
+  describe("top-up", () => {
+    const identity = {
+      runtime: "production",
+      host: "fixture.example.test",
+      port: 3306,
+      user: "fixture",
+      database: "fixture",
+    };
+    const receipt = {
+      mode: "dry_run",
+      fullSource: true,
+      finishedAt: "now",
+      rows: {
+        toUpdate: 0,
+        keptCbCompleted: 7,
+        keptCbNewer: 1,
+        keptFieldsNotObject: 1,
+        collapsedDuplicates: 0,
+      },
+      users: { unmatchedEmailConflict: 0, unmatchedSharedEmail: 0 },
+      topUp: { wouldUpdate: 2, appearedDuringRun: 0 },
+    };
+    const text = (value: unknown) =>
+      JSON.stringify(importOutput({ identity, sourceSha256: "abc", receipt: value }));
+
+    it("accepts existing rows, but only from a dry run made with the same flag", () => {
+      expect(() => assertDryRunReceiptMatches(text(receipt), "abc", identity, true)).not.toThrow();
+      expect(() => assertDryRunReceiptMatches(text(receipt), "abc", identity)).toThrow(
+        "made with --top-up",
+      );
+      const { topUp: _, ...plain } = receipt;
+      expect(() => assertDryRunReceiptMatches(text(plain), "abc", identity, true)).toThrow(
+        "without --top-up",
+      );
+      expect(() => assertDryRunReceiptMatches(text(plain), "abc", identity)).toThrow(
+        "inserts-only",
+      );
+      const firstImport = text({
+        ...plain,
+        rows: { ...plain.rows, keptCbCompleted: 0, keptCbNewer: 0, keptFieldsNotObject: 0 },
+      });
+      expect(() => assertDryRunReceiptMatches(firstImport, "abc", identity)).not.toThrow();
+      expect(() => assertDryRunReceiptMatches(firstImport, "abc", identity, true)).toThrow(
+        "without --top-up",
+      );
+      // The same rule on every target.
+      const betaTarget = { ...identity, runtime: "beta" };
+      const betaText = JSON.stringify(
+        importOutput({ identity: betaTarget, sourceSha256: "abc", receipt }),
+      );
+      expect(() => assertDryRunReceiptMatches(betaText, "abc", betaTarget, true)).not.toThrow();
+      expect(() => assertDryRunReceiptMatches(betaText, "abc", betaTarget)).toThrow(
+        "made with --top-up",
+      );
+    });
+
+    it("still refuses another export, another database and an unfinished dry run", () => {
+      expect(() => assertDryRunReceiptMatches(text(receipt), "other", identity, true)).toThrow(
+        "different export",
+      );
+      expect(() =>
+        assertDryRunReceiptMatches(text(receipt), "abc", { ...identity, user: "other" }, true),
+      ).toThrow("another database or branch");
+      expect(() =>
+        assertDryRunReceiptMatches(text({ ...receipt, fullSource: false }), "abc", identity, true),
+      ).toThrow("full-file");
+    });
+
+    it("needs every count, and zero where a top-up can't leave a row alone", () => {
+      const { rows, users, topUp } = receipt;
+      expect(() => assertTopUpReceipt({ receipt })).not.toThrow();
+      const broken: unknown[] = [
+        { ...receipt, rows: { ...rows, toUpdate: 1 } },
+        { ...receipt, rows: { ...rows, collapsedDuplicates: 1 } },
+        { ...receipt, users: { ...users, unmatchedEmailConflict: 1 } },
+        { ...receipt, users: { ...users, unmatchedSharedEmail: 1 } },
+        { ...receipt, topUp: { ...topUp, wouldUpdate: -1 } },
+      ];
+      for (const key of Object.keys(rows)) {
+        broken.push({ ...receipt, rows: { ...rows, [key]: undefined } });
+      }
+      for (const key of Object.keys(users)) {
+        broken.push({ ...receipt, users: { ...users, [key]: undefined } });
+      }
+      for (const key of Object.keys(topUp)) {
+        broken.push({ ...receipt, topUp: { ...topUp, [key]: undefined } });
+      }
+      expect(broken).toHaveLength(14);
+      for (const value of broken) {
+        expect(() => assertTopUpReceipt({ receipt: value })).toThrow("top-up needs");
+      }
+    });
+
+    const duplicate = Object.assign(new Error("Duplicate entry"), { errno: 1062 });
+    it("tries a transaction again only for a duplicate key and a confirmed rollback", async () => {
+      const tries = async (error: Error, topUp: boolean, rollbackFails = false) => {
+        const { db, execute, receipt: run, writes } = transactionFixture();
+        if (topUp) run.topUp = { wouldUpdate: 0, appearedDuringRun: 0 };
+        failInserts(execute, error);
+        if (rollbackFails) db.rollback = vi.fn().mockRejectedValue(new Error("gone"));
+        await expect(
+          writePlannedRows(db, writes.slice(0, 1), run, { insertsOnly: true }),
+        ).rejects.toThrow("import stopped");
+        return insertsTried(execute);
+      };
+      // No row turns up in the second read, so the second try meets the same error and stops.
+      expect(await tries(duplicate, true)).toBe(2);
+      expect(await tries(duplicate, false)).toBe(1);
+      expect(await tries(new Error("lost connection"), true)).toBe(1);
+      expect(await tries(duplicate, true, true)).toBe(1);
+    });
+
+    it("refuses an update even where updates are allowed, before the transaction starts", async () => {
+      const { db, execute, receipt: run, writes } = transactionFixture();
+      run.topUp = { wouldUpdate: 0, appearedDuringRun: 0 };
+      const first = writes[0];
+      if (!first) throw new Error("missing synthetic write");
+      await expect(
+        writePlannedRows(db, [{ ...first, action: "update", priorUpdatedAt: null }], run, {}),
+      ).rejects.toThrow("would update");
+      expect(db.beginTransaction).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    });
   });
 });
 

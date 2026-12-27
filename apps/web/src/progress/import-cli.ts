@@ -202,6 +202,30 @@ export function assertInsertsOnlyReceipt(value: unknown) {
   }
 }
 
+const count = z.number().int().nonnegative();
+const topUpReceiptSchema = z.object({
+  receipt: z.object({
+    rows: z.object({
+      toUpdate: zero,
+      keptCbCompleted: count,
+      keptCbNewer: count,
+      keptFieldsNotObject: count,
+      collapsedDuplicates: zero,
+    }),
+    users: z.object({ unmatchedEmailConflict: zero, unmatchedSharedEmail: zero }),
+    topUp: z.object({ wouldUpdate: count, appearedDuringRun: count }),
+  }),
+});
+
+/** A top-up leaves existing rows alone, so they may be there; every count must be. */
+export function assertTopUpReceipt(value: unknown) {
+  if (!topUpReceiptSchema.safeParse(value).success) {
+    throw new Error(
+      "A progress top-up needs toUpdate, collapsedDuplicates, unmatchedEmailConflict and unmatchedSharedEmail at 0, and a count for keptCbCompleted, keptCbNewer, keptFieldsNotObject, topUp.wouldUpdate and topUp.appearedDuringRun. Nothing further was written.",
+    );
+  }
+}
+
 const dryRunReceiptSchema = z.object({
   sourceSha256: z.string(),
   target: progressImportTargetSchema,
@@ -209,6 +233,7 @@ const dryRunReceiptSchema = z.object({
     mode: z.literal("dry_run"),
     fullSource: z.literal(true),
     finishedAt: z.string(),
+    topUp: z.unknown().optional(),
   }),
 });
 
@@ -218,11 +243,14 @@ const dryRunReceiptSchema = z.object({
  * fails the dry run instead of stopping a half-written apply, and a local dry
  * run cannot unlock a beta write. It proves the counts were produced, not that
  * someone read them, and a hand-written file can still pass.
+ *
+ * A top-up needs a top-up's dry run, and any other apply refuses one.
  */
 export function assertDryRunReceiptMatches(
   text: string,
   sourceSha256: string,
   identity: ProgressImportIdentity,
+  topUp = false,
 ) {
   const parsed = dryRunReceiptSchema.safeParse(parseJson(text, "Dry-run receipt"));
   if (!parsed.success) {
@@ -235,7 +263,16 @@ export function assertDryRunReceiptMatches(
       `The --expect-dry-run receipt was made against another database or branch (runtime ${parsed.data.target.runtime}), not this connection (runtime ${identity.runtime}, same host, port, user and database required). Dry-run this target first.`,
     );
   }
-  if (identity.runtime === "production") {
+  if ((parsed.data.receipt.topUp !== undefined) !== topUp) {
+    throw new Error(
+      topUp
+        ? "The --expect-dry-run receipt was made without --top-up. Dry-run again with --top-up."
+        : "The --expect-dry-run receipt was made with --top-up, and this apply is not a top-up. Use --top-up for both.",
+    );
+  }
+  if (topUp) {
+    assertTopUpReceipt(parseJson(text, "Dry-run receipt"));
+  } else if (identity.runtime === "production") {
     assertInsertsOnlyReceipt(parseJson(text, "Dry-run receipt"));
   }
   if (parsed.data.sourceSha256 !== sourceSha256) {

@@ -13,6 +13,8 @@ const KEY = "synthetic-physical-canary-key";
 const cookies = new Map<string, string>();
 const links: string[] = [];
 let admin: mysql.Connection;
+// The server-wide time zone before this proof set its own, put back at the end.
+let serverZone = "";
 let fetches = 0;
 let mailFails = false;
 const GITHUB_ID = 42_000_003;
@@ -40,6 +42,8 @@ beforeAll(async () => {
   const server = new URL(target);
   server.pathname = "/";
   admin = await mysql.createConnection({ uri: server.toString(), multipleStatements: true });
+  const [zones] = await admin.query<mysql.RowDataPacket[]>("SELECT @@global.time_zone AS zone");
+  serverZone = String(zones[0]?.["zone"] ?? "");
   await admin.query("SET GLOBAL time_zone = '-07:00'");
   await admin.query("SET SESSION time_zone = '-07:00'");
   await admin.query("CREATE DATABASE login_canary_test");
@@ -182,6 +186,8 @@ afterAll(async () => {
     deferLoginOnlyDelivery(() => {});
   });
   await flushAfter();
+  // Suites run later on the same server read NOW() in its own zone again.
+  if (serverZone) await admin?.query("SET GLOBAL time_zone = ?", [serverZone]);
   await admin?.end();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
