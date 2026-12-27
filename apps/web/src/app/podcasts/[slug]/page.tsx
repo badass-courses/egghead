@@ -3,6 +3,7 @@ import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/st
 import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { permanentRedirect } from "next/navigation";
 
+import { redirectFormerName } from "../../../content/former-name-redirect";
 import { getPodcastEpisodeBySlug, getPodcastShowBySlug } from "../../../content/podcast";
 import {
   getPublicContentBySlug,
@@ -74,6 +75,8 @@ export default async function PodcastPage({ params }: PodcastPageProps) {
   const publicPodcast = await getPublicContentBySlug(slug, ["podcast"]);
 
   if (publicPodcast) permanentRedirect(publicPodcast.canonicalPath);
+
+  redirectFormerName("podcast", slug);
 
   return renderPublicContentRoute({ eyebrow: "Podcast", families: ["podcast"], slug });
 }

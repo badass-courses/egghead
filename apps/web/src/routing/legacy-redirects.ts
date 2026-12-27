@@ -343,6 +343,7 @@ export const LEGACY_REDIRECTS = [
   // /playlists/new is retired below, so the alias skips it.
   { id: "playlist", source: "/playlists/:slug((?!new$)[^/]+)", destination: "/courses/:slug" },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
+  { id: "series", source: "/series/:slug", destination: "/courses/:slug" },
   { id: "rails-article-index", source: "/articles", destination: "/blog" },
   // Articles that were never imported go to related resources for now. The
   // open-source one was: it only has a new address.

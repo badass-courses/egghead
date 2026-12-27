@@ -4,6 +4,7 @@ import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { notFound, permanentRedirect } from "next/navigation";
 
 import { getLessonBySlug, getLessonStaticParams } from "../../../content/lesson";
+import { redirectFormerName } from "../../../content/former-name-redirect";
 import { otherContentPath } from "../../../content/old-lesson-address";
 
 type LessonPageProps = {
@@ -45,6 +46,8 @@ export default async function LessonLegacyRedirectPage({ params }: LessonPagePro
   const lesson = await getLessonBySlug(slug);
 
   if (lesson) permanentRedirect(lesson.canonicalPath);
+
+  redirectFormerName("lesson", slug);
 
   const path = await otherContentPath(slug);
 

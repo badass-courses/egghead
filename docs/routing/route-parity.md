@@ -33,7 +33,7 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 | Class    | Rows | Meaning                                                                                                                   |
 | -------- | ---: | ------------------------------------------------------------------------------------------------------------------------- |
 | served   |   49 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
-| redirect |  114 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
+| redirect |  115 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
 | retire   |   60 | 410 on purpose.                                                                                                           |
 | build    |   24 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
 
