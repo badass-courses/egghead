@@ -47,7 +47,12 @@
     }
   ],
   "SellablePurchase": [
-    { "user_id": 1, "created_at": "2021-04-01T00:00:00Z", "purchase_state": "refunded" }
+    {
+      "user_id": 1,
+      "created_at": "2021-04-01T00:00:00Z",
+      "purchase_state": "refunded",
+      "stripe_id": "ch_course"
+    }
   ],
   "Gift": [{ "user_id": 2, "created_at": "2021-05-01T00:00:00Z" }],
   "LessonView": [],

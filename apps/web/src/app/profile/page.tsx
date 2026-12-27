@@ -649,7 +649,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     />
                   </label>
                   <p className="-mt-3 text-xs text-muted-foreground" id="profile-email-note">
-                    Email changes are not available yet.
+                    To change your email, write to support@egghead.io.
                   </p>
 
                   <Button className="justify-self-start" size="sm" type="submit" variant="ghost">
