@@ -621,15 +621,16 @@ void test("complete but ambiguous binding holds only that person; actual partial
 });
 
 void test("clockless authority cannot override existing paid or coverage holds", async () => {
-  await sequence(["stripe-recent-paid", "rails-purchase", "coverage"] as const, async (kind) => {
+  const kinds = ["stripe-recent-paid", "stripe-in-flight", "rails-purchase", "coverage"] as const;
+  await sequence(kinds, async (kind) => {
     const input = await fixture();
-    if (kind === "stripe-recent-paid")
+    if (kind === "stripe-recent-paid" || kind === "stripe-in-flight")
       input.stripe.set("synthetic", {
         live: 0,
         latest: 0,
         complete: true,
         openDisputes: 0,
-        recentPaid: true,
+        ...(kind === "stripe-in-flight" ? { moneyInFlight: true } : { recentPaid: true }),
       });
     else if (kind === "rails-purchase")
       input.facts.purchases.push({
@@ -643,6 +644,7 @@ void test("clockless authority cannot override existing paid or coverage holds",
       ];
     const plan = await planFixture(input);
     assert.notEqual(plan.candidates[0]?.group, "delete", kind);
+    if (kind.startsWith("stripe")) assert.equal(plan.candidates[0]?.holdReason, "paid", kind);
     assert.equal(
       plan.candidates[0]?.authoritySource,
       undefined,
@@ -1056,7 +1058,7 @@ void test("a newer account made between two deletions is compared with the first
 });
 
 type EvidenceFacts = Awaited<ReturnType<typeof fixture>>["facts"];
-const groupAfterSignIn = async (
+const personAfterSignIn = async (
   facts: Partial<EvidenceFacts>,
   snapshot: Record<string, Record<string, string>[]> = {},
 ) => {
@@ -1074,8 +1076,10 @@ const groupAfterSignIn = async (
     ...facts,
   });
   Object.assign(input.snapshot, snapshot);
-  return (await planFixture(input)).candidates[0]?.group;
+  return (await planFixture(input)).candidates[0];
 };
+const groupAfterSignIn = async (...input: Parameters<typeof personAfterSignIn>) =>
+  (await personAfterSignIn(...input))?.group;
 void test("a sign-in within a day of the deletion isn't a return when no address leads to the account", async () => {
   const second = "2026-01-01T07:54:00.000Z";
   const day = "2026-01-02T00:00:00.000Z";
@@ -1123,6 +1127,82 @@ void test("a sign-in within a day of the deletion isn't a return when no address
   await sequence(returned, async ([name, facts, snapshot]) => {
     assert.equal(await groupAfterSignIn(facts, snapshot), "returned", name);
   });
+});
+
+const importFields = (
+  value: Record<string, unknown>,
+  source: unknown = "rails_progress_import",
+) => ({
+  fields: JSON.stringify({ source, railsImport: value }),
+});
+
+// Our import wrote rows after some deletions. The person did nothing.
+void test("only an unchanged row of our own progress import isn't a return", async () => {
+  const at = "2026-11-21 21:06:53.433";
+  const stamp = { runId: "r", at, action: "insert", completedAt: "2021-05-04 10:00:00.000" };
+  const untouched = {
+    userId: "synthetic",
+    resourceId: "r",
+    completedAt: "2021-05-04 10:00:00.000",
+    createdAt: "2026-11-21 21:06:53.600",
+    updatedAt: at,
+    fields: JSON.stringify({ source: "rails_progress_import", railsImport: stamp }),
+  };
+  const facts = { lastSignInAt: null, previousSignInAt: null };
+  const group = (row: Record<string, string>, table = "ResourceProgress") =>
+    groupAfterSignIn(facts, { [`egghead_${table}`]: [{ ...untouched, ...row }] });
+  assert.equal(await group({}), "delete");
+  // The receipt says how many rows after the deletion were left out.
+  const ignored = async (rows: Record<string, string>[]) =>
+    (await personAfterSignIn(facts, { egghead_ResourceProgress: rows }))?.ignoredImportRows;
+  const before = "2025-11-21 21:06:53.433";
+  const old = {
+    ...untouched,
+    resourceId: "old",
+    createdAt: before,
+    updatedAt: before,
+    ...importFields({ ...stamp, at: before }),
+  };
+  assert.equal(await ignored([untouched, { ...untouched, resourceId: "second" }, old]), 2);
+  assert.equal(await ignored([old]), undefined, "none after the deletion");
+  assert.equal(await group({ createdAt: "2026-11-21 21:07:53.433" }), "delete", "a minute later");
+  const later = "2026-11-21 21:06:53.434";
+  const held: [string, Record<string, string>][] = [
+    ["finished after the deletion", { completedAt: "2026-06-01 00:00:00.000" }],
+    ["changed since", { updatedAt: later }],
+    ["a time that isn't the row's", importFields({ ...stamp, at: later })],
+    [
+      "no milliseconds",
+      { ...importFields({ ...stamp, at: at.slice(0, 19) }), updatedAt: at.slice(0, 19) },
+    ],
+    [
+      "no such day",
+      {
+        ...importFields({ ...stamp, at: "2026-99-21 21:06:53.433" }),
+        updatedAt: "2026-99-21 21:06:53.433",
+      },
+    ],
+    ["no time", importFields({ ...stamp, at: undefined })],
+    ["a time that isn't text", importFields({ ...stamp, at: 1 })],
+    ["there before the import", importFields({ ...stamp, prior: { fields: {} } })],
+    ["an empty earlier state", importFields({ ...stamp, prior: null })],
+    ["an update", importFields({ ...stamp, action: "update" })],
+    ["no action", importFields({ ...stamp, action: undefined })],
+    ["another source", importFields(stamp, "lesson_page")],
+    ["no source", { fields: JSON.stringify({ railsImport: stamp }) }],
+    ["only the source", { fields: '{"source":"rails_progress_import"}' }],
+    ["a stamp that is a list", { fields: '{"source":"rails_progress_import","railsImport":[]}' }],
+    ["a stamp that is null", { fields: '{"source":"rails_progress_import","railsImport":null}' }],
+    ["fields that aren't JSON", { fields: "{" }],
+    // Not the moment the import wrote the row, so somebody else's.
+    ["added more than a minute later", { createdAt: "2026-11-21 21:07:53.434" }],
+    ["added more than a minute before", { createdAt: "2026-11-21 21:05:53.432" }],
+    ["another date on the row", { lastUsedAt: "2026-06-01 00:00:00.000" }],
+  ];
+  await sequence(held, async ([name, row]) => {
+    assert.equal(await group(row), "returned", name);
+  });
+  assert.equal(await group({}, "LessonProgress"), "returned", "another table");
 });
 
 // Someone still signed in from before needs no new sign-in to go on using Rails.

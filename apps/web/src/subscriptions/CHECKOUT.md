@@ -77,15 +77,25 @@ If a team's owner is ever changed by hand, change both the subscription row and
 the customer row. If only one changes, the guest owner's portal refuses both
 the old and the new owner.
 
-A plan bought on the old site stays with Rails. Web proves the imported owner
-and sends `rails-portal`. Builder opens the same pages only while Rails owns the
-Stripe customer and no handover is scheduled, and writes nothing to Stripe. Each
-event still goes to whoever owned the customer when it happened.
+A plan bought on the old site stays with Rails. Web takes the member from the
+session, proves they are the imported owner, and sends `rails-portal`. It reads
+the plans from Stripe on every click, and chooses Manage or Cancel from that. Web
+is the only one that proves the owner: builder checks only that no Stripe tag
+names someone else. A customer with another member's plan on it, even an ended one,
+gets no page, because Stripe shows every plan, card and invoice on the customer.
+A member with a running plan on each site manages the new one here, and Support
+changes or cancels the old one.
+
+Builder opens the same pages only while Rails owns the Stripe customer and no
+handover is scheduled, and writes nothing to Stripe. Each event still goes to
+whoever owned the customer when it happened.
 
 The Manage page for `https://egghead.io` must show past invoices, and the one
 for `https://egghead-web.vercel.app` must not. **Turn invoice history on in the
 apex Manage profile before the domain moves.** Until it reads back on, builder
 opens no Manage page there. The cancel-only profile keeps it off at both.
+A builder from before this rule refuses a profile that has it on. So if you roll
+builder back past it, turn invoice history off in the apex profile again.
 
 The guest owner's, adopted team owner's and old-site portals accept only an `active`,
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
@@ -253,8 +263,8 @@ a second payment route. Keep server headers and replies out of logs.
    tagged profile on retry and refuses duplicates. Verify the default stayed
    unchanged. The individual profile allows payment-method changes and
    cancellation at period end without proration. It disables plan switching
-   and buyer changes, and shows past invoices only at the apex. The member's latest invoice is on
-   `/profile`. The separate cancel-only profile is created by the billing
+   and buyer changes, and shows past invoices only at the apex.
+   The separate cancel-only profile is created by the billing
    operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
    `/api/egghead/membership-setup` returns 404 at the handler. Set
@@ -376,6 +386,25 @@ the address:
 - a sign-in link (`/signin/link`) for an existing CourseBuilder account;
 - a link to the existing site for anyone Rails still owns, including live
   Rails subscribers.
+
+**An address a member was moved off isn't sent to the existing site**, because
+their membership is here. It gets a sign-in link if someone has an account with it
+now. Otherwise it gets a short email that says we couldn't open checkout and gives
+Support's address. A team start still gets the Support link. Four checks come first,
+and while the existing site sells they still send the link to it: the sign-up flag
+is off, the index is stale, two Rails people share the address, or Rails has a live
+subscription for it.
+
+**Once this site is egghead.io, nobody is sent to the existing site.** A held
+address gets a sign-in link if it has an account here. Otherwise it gets that
+same email. If the cause is ours (a stale index, the flag off), the email says to
+try again later. An erased address gets nothing.
+
+Each address gets at most one of these emails every 5 minutes. The log line is
+`warning=signup-held` with the reason, never an address.
+
+On either site, someone with a held paid order gets the payment-received note
+below, never a link to pay again.
 
 Neither link carries the address, and the existing-site link is the public
 pricing page with only the plan. Opening a link shows one button; only the

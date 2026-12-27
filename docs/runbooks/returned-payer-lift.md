@@ -33,7 +33,40 @@ For each row, look up these Rails accounts:
 - the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
 - the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
 
-For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
+The row holds only a keyed hash. This read-only command finds the accounts behind every lifted row. First export the candidates and collect a new Rails proof, as in [steps 1 and 2 below](#reader-snapshot-proof-and-frozen-lift-plan). Then:
+
+```sh
+pnpm returned:lift --command members --proof "$PRIVATE/proof.json" \
+  --members "$PRIVATE/lift-members.json"
+```
+
+It needs the reader login and the erasure key, and a proof at most five minutes old (`--max-age-seconds` allows more). The terminal shows only counts. The private file has one entry per lifted row. Rows that are still blocked aren't listed.
+
+- `row`: the row's place among the proof's `subjects`, counted from 1. **It is only good with that exact proof file.** In a newer one, the same number can be somebody else.
+- `liftRailsUserId`: the account the lift names, or `null`.
+- `members`: everyone here who has the address now, each with the Rails id on their row.
+- `railsUserIds`: every live Rails account that has the address now.
+
+**With a wrong key nothing matches, and every row would look as if it had no member.** So the command refuses unless at least one listed address leads to the same person here and in Rails. If it says `The key check failed`, stop and ask whoever owns the lifts. Never print or report an address, a hash or the key.
+
+**An empty result doesn't prove that the person is unknown.** Check these before you report one:
+
+- `membersRead` in the terminal is about the number of members the site has. If it's lower, the read was incomplete.
+- `withoutMemberAtAddress` means that nobody here has the address **now**. The person may have changed it since, so also look for a member with a Rails id from `liftRailsUserId` or `railsUserIds`.
+- A row hashed with an earlier key never matches, although the key check passes. The key must never change ([runtime policy](./erasure-suppression.md#runtime-policy)).
+
+**To re-arm a row, get its hash with this command,** here for row 7. It first checks that the proof is the one the list was made from, and writes the hash to a file without showing it:
+
+```sh
+umask 077
+ROW=7
+: > "$PRIVATE/subject-hashes.txt"
+[ "$(sha256sum < "$PRIVATE/proof.json" | cut -d ' ' -f 1)" = "$(jq -r .proofSha256 "$PRIVATE/lift-members.json")" ] &&
+  jq -er --argjson row "$ROW" 'select($row > 0) | .subjects[$row - 1].hmac' "$PRIVATE/proof.json" > "$PRIVATE/subject-hashes.txt" ||
+  echo "STOP: this isn't the proof the list was made from, or it has no such row."
+```
+
+For a lift from a sign-in, also find the Rails account that has the address now, and keep its id with the comparison. Compare cleaned-up addresses in Rails too. If more than one account matches, keep every id. Check every id you've kept from then on: once that account is deleted, the address no longer leads to it.
 
 **It's a match if either account is deleted, or its deletion has ever started:**
 
@@ -42,7 +75,11 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 
 One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
 
-**A lift from a sign-in can be unresolved, which isn't clean.** That is so when the member has no Rails id here, or one that was deleted before the lift, and you've kept no other. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+
+- **If one did,** keep its id and check it like the others. Record the answer with the date. Report the row again only if something changes.
+- **If none did,** record that with the date and who decided. Keep comparing the row every day, and report it again only if something changes.
+- **If they can't tell,** it stays unresolved.
 
 Search by account id, with no start date. Rails no longer writes the address on these events, and a deletion just before the lift is older than `liftedAt`.
 
