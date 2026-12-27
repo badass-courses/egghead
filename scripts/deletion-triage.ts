@@ -25,8 +25,14 @@ const flags = [
 const reviewPlans = ["active", "trialing", "past_due", "unpaid", "paused", "incomplete"] as const;
 const plan = z.enum([...reviewPlans, "canceled", "incomplete_expired"]);
 const plans = z.array(plan);
-const requestIdSchema = z.string().regex(/^req_[A-Za-z0-9_-]{1,128}$/);
-const accountId = z.string().regex(/^acct_[A-Za-z0-9_-]{1,128}$/);
+const requestIdSchema = z
+  .string()
+  .max(128)
+  .regex(/^req_[A-Za-z0-9_-]+$/);
+const accountId = z
+  .string()
+  .max(128)
+  .regex(/^acct_[A-Za-z0-9_-]+$/);
 const timestamp = z.union([z.iso.datetime({ precision: 0 }), z.iso.datetime({ precision: 3 })]);
 const count = z.int().nonnegative();
 const hour = 3_600_000;
@@ -135,12 +141,23 @@ function inspectDeletion(input: unknown, evaluatedAt: number) {
   if (invalid) reasons.push("invalidFacts");
   if (unrecognized.size > 0) reasons.push("unknownFactField");
 
-  return { requestId: id ?? null, accountIds, knownAccounts, reasons };
+  return {
+    requestId: id ?? null,
+    accountIds,
+    factsCollectedAt: collected ?? null,
+    knownAccounts,
+    reasons,
+  };
 }
 
-function decision({ requestId, accountIds, reasons }: ReturnType<typeof inspectDeletion>) {
+function decision({
+  requestId,
+  accountIds,
+  factsCollectedAt,
+  reasons,
+}: ReturnType<typeof inspectDeletion>) {
   const classification: "plain" | "read" = reasons.length === 0 ? "plain" : "read";
-  return { requestId, accountIds, classification, reasons };
+  return { requestId, accountIds, factsCollectedAt, classification, reasons };
 }
 
 export function classifyDeletion(input: unknown, evaluatedAt: number) {

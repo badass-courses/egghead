@@ -40,6 +40,7 @@ const facts: DeletionFacts = {
 const plain = {
   requestId: "req_001",
   accountIds: ["acct_001"],
+  factsCollectedAt: facts.factsCollectedAt,
   classification: "plain",
   reasons: [],
 };
@@ -63,7 +64,7 @@ void test("complete clear facts, including exactly 24 hours old, are plain", () 
       },
       now,
     ),
-    plain,
+    { ...plain, factsCollectedAt: "2030-02-28T12:00:00.000Z" },
   );
 });
 
@@ -322,6 +323,45 @@ void test("overlapping IDs keep every reason, even in a partly unreadable list",
 const address = "synthetic@example.invalid";
 const script = fileURLToPath(new URL("./deletion-triage-cli.ts", import.meta.url));
 
+void test("text before an otherwise valid ID is rejected and never echoed", () => {
+  const result = classifyDeletion(
+    {
+      ...facts,
+      requestId: address + "req_001",
+      accountIds: [address + "acct_001"],
+    },
+    now,
+  );
+  assert.equal(result.classification, "read");
+  assert.equal(result.requestId, null);
+  assert.equal(result.accountIds, null);
+  assert.doesNotMatch(JSON.stringify(result), /@/);
+});
+
+void test("the 128-character ID limit includes the prefix", () => {
+  const requestId = "req_".padEnd(128, "a");
+  const account = "acct_".padEnd(128, "b");
+  assert.equal(
+    classifyDeletion({ ...facts, requestId, accountIds: [account] }, now).classification,
+    "plain",
+  );
+  const result = classifyDeletion(
+    { ...facts, requestId: requestId + "a", accountIds: [account + "b"] },
+    now,
+  );
+  assert.equal(result.classification, "read");
+  assert.equal(result.requestId, null);
+  assert.equal(result.accountIds, null);
+});
+
+void test("missing and unreadable collection times are reported as null", () => {
+  for (const factsCollectedAt of [undefined, null, address]) {
+    const result = classifyDeletion({ ...facts, factsCollectedAt }, now);
+    assert.equal(result.classification, "read");
+    assert.equal(result.factsCollectedAt, null);
+  }
+});
+
 void test("CLI requires exactly one input file", () => {
   for (const args of [[], [address, address]]) {
     const result = spawnSync(process.execPath, ["--import", "tsx", script, ...args], {
@@ -359,7 +399,14 @@ void test("CLI uses the current clock for stale facts and the report timestamp",
   assert.ok(Date.parse(generatedAt) >= before && Date.parse(generatedAt) <= after);
   assert.deepEqual(JSON.parse(result.stdout), {
     generatedAt,
-    requests: [{ ...plain, classification: "read", reasons: ["staleFacts"] }],
+    requests: [
+      {
+        ...plain,
+        factsCollectedAt: "2000-01-01T00:00:00Z",
+        classification: "read",
+        reasons: ["staleFacts"],
+      },
+    ],
     summary: { total: 1, plain: 0, read: 1, byReason: { staleFacts: 1 } },
   });
 });
@@ -396,18 +443,21 @@ void test("CLI never echoes addresses, unrecognized keys or their values", () =>
     requests: [
       {
         ...plain,
+        factsCollectedAt: row.factsCollectedAt,
         classification: "read",
         reasons: ["unknownFactField", "unreadableBatchIdentity"],
       },
       {
         requestId: null,
         accountIds: null,
+        factsCollectedAt: row.factsCollectedAt,
         classification: "read",
         reasons: ["ownsGift", "invalidFacts", "unreadableBatchIdentity"],
       },
       {
         requestId: null,
         accountIds: null,
+        factsCollectedAt: null,
         classification: "read",
         reasons: ["addressUnproven", "invalidFacts", "unreadableBatchIdentity"],
       },
