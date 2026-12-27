@@ -278,6 +278,10 @@ jobs:
         env:
           FEEDS_MYSQL_URL: mysql://root:root@127.0.0.1:3306/feeds
         run: pnpm feeds:mysql-test
+      - name: Lesson video import and playback access
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE lesson_videos_test'); await c.end(); })"
+          VIDEO_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/lesson_videos_test pnpm lesson-videos:mysql-test
       - name: Archive plans and public listing (MySQL, live schema)
         run: |
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE listing_test'); await c.end(); })"
@@ -395,6 +399,11 @@ jobs:
           # Private test files go outside the checkout (scripts/private-scratch.ts).
           TMPDIR: ${{ runner.temp }}
         run: pnpm signup:close-refunded:mysql-test
+      # Creates and drops its own *_test schema on this throwaway server.
+      - name: Billing for old-site plans (native MySQL)
+        env:
+          OLD_SITE_BILLING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
+        run: pnpm billing:old-site:mysql-test
       # Fresh databases: both suites create their own tables and refuse a shared schema.
       - name: Renewal notices and payment receipts (native MySQL)
         run: |

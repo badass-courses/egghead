@@ -3132,6 +3132,17 @@ it.each([
   ["a team with no open seat", { state: "full" }, UNKNOWN],
   ["a team that is gone", { state: null }, UNKNOWN],
   ["an invite already accepted", { route: { kind: "existing_cb_account" }, seated: true }, MEMBER],
+  // The route is decided before anyone looks for an account, so a member can get these.
+  [
+    "a seated member while the old site can't be read",
+    { route: { kind: "rails", reason: "index_unavailable" }, seated: true },
+    MEMBER,
+  ],
+  [
+    "a seated member who also pays on the old site",
+    { route: { kind: "rails", reason: "live_rails_subscription" }, seated: true },
+    MEMBER,
+  ],
   [
     "an account the route saw but storage lacks",
     { route: { kind: "existing_cb_account" } },
@@ -3177,6 +3188,10 @@ it.each([
     expect(again.outcome).toBe("accepted");
     expect([...again.notes, ...again.mail]).toEqual([]);
     expect(inspect(logs)).toContain("alert=team-invite-held");
+    // An account without a seat on this team is told the same.
+    const member = await requestInvite(await inviteToken(MEMBER), MEMBER, facts);
+    expect(member.notes).toEqual([{ kind, to: MEMBER }]);
+    expect(member.mail).toEqual([]);
     assertPrivateLogs();
   },
 );

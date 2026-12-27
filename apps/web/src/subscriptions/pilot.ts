@@ -253,7 +253,7 @@ export async function hasOverlappingBilling(
 
 const disabled = z.object({ enabled: z.literal(false) });
 const enabled = z.object({ enabled: z.literal(true) });
-const portalSettings = (flow: PortalFlow) =>
+const portalSettings = (flow: PortalFlow, invoices: boolean) =>
   z.object({
     id: z.string(),
     active: z.literal(true),
@@ -276,7 +276,8 @@ const portalSettings = (flow: PortalFlow) =>
         payment_method_update: flow === "cancel" ? disabled : enabled,
         subscription_update: disabled,
         customer_update: disabled,
-        invoice_history: disabled,
+        // Past invoices show on Manage at the apex only; builder checks the same.
+        invoice_history: invoices && flow !== "cancel" ? enabled : disabled,
         // A portal feature Stripe adds later must read back off.
       })
       .catchall(disabled),
@@ -293,7 +294,7 @@ export async function membershipPortalConfiguration(stripe: StripeClient, flow?:
     ];
   const destination = membershipDestination(process.env["NEXT_PUBLIC_APP_URL"]);
   if (!id || !destination) throw new FixedMessageError("Membership portal is not configured");
-  const config = portalSettings(flow).safeParse(
+  const config = portalSettings(flow, destination.portalInvoices).safeParse(
     await stripe.billingPortal.configurations.retrieve(id),
   );
   if (
@@ -359,10 +360,10 @@ export async function membershipPortal(
   return openPortalSession(stripe, { customerId, subscriptionId, flow }, configuration, returnUrl);
 }
 
-/** Stripe's portal hides cancel on a past_due subscription while it can still take a
- * payment, whatever the configuration says. The `cancel` flow is the
- * subscription_cancel deep link, which always offers cancel. It opens only on
- * the cancel profile, which cancels immediately. */
+/** The `cancel` flow is Stripe's subscription_cancel deep link, for a past_due plan.
+ * It opens only on the cancel profile, which cancels immediately. Stripe's own page
+ * may offer no cancel for such a plan, or one that only ends it later while Stripe
+ * keeps charging the card, so builder opens Manage without it. */
 export type PortalFlow = "cancel" | undefined;
 
 export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnUrl: string) {

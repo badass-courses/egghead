@@ -42,7 +42,9 @@ vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
 vi.mock("../../src/content/lesson-html-video", () => ({
   LessonHtmlVideo: () => "lesson-video",
 }));
-vi.mock("../../src/content/lesson-mux-player", () => ({ LessonMuxPlayer: () => "mux-video" }));
+vi.mock("../../src/content/lesson-mux-player", () => ({
+  LessonMuxPlayer: ({ source }: { source: object }) => `mux-video ${JSON.stringify(source)}`,
+}));
 vi.mock("../../src/progress/lesson-progress-provider", () => ({ LessonProgressProvider: vi.fn() }));
 vi.mock("../../src/content/course-lesson-list", () => ({
   CourseCurriculum: vi.fn(),
@@ -93,7 +95,7 @@ async function playback(fields: JsonFields, courseLinked = false) {
     fields: {
       slug: "synthetic-lesson",
       title: "Synthetic lesson",
-      videoUrl: "https://example.com/video.m3u8",
+      videoUrl: "https://example.com/video.mp4",
       ...fields,
     },
     createdAt: new Date(0),
@@ -208,6 +210,36 @@ it("a lesson lookup is empty only when there is no such lesson, never when the d
   expect(await getLessonById("synthetic-lesson")).toBeNull();
   mocks.execute.mockRejectedValue(new Error("no connection"));
   await expect(getLessonById("synthetic-lesson")).rejects.toThrow("no connection");
+});
+
+for (const videoUrl of [
+  "https://old-host.example/lesson/hls/lesson.m3u8",
+  "https://old-host.example/lesson/hls/LESSON.M3U8?v=2",
+]) {
+  it(`gives a stream to the Mux player, which Firefox needs: ${videoUrl}`, async () => {
+    const { html } = await playback({ isProContent: false, videoUrl });
+    expect(html).toContain("mux-video");
+    expect(html).toContain(`{&quot;src&quot;:&quot;${videoUrl}&quot;}`);
+  });
+}
+
+for (const videoUrl of [
+  "https://old-host.example/lesson.mp4",
+  "https://old-host.example/lesson.m3u8.mp4",
+]) {
+  it(`keeps a plain file in a plain video: ${videoUrl}`, async () => {
+    expect((await playback({ isProContent: false, videoUrl })).html).toBe("lesson-video");
+  });
+}
+
+it("prefers a Mux playback id over an old stream", async () => {
+  const { html } = await playback({
+    isProContent: false,
+    muxPlaybackId: "synthetic-playback",
+    videoUrl: "https://old-host.example/lesson.m3u8",
+  });
+  expect(html).toContain("mux-video {&quot;playbackId&quot;:&quot;synthetic-playback&quot;}");
+  expect(html).not.toContain("old-host.example");
 });
 
 it("keeps an author-free standalone CB lesson post on the free path", async () => {

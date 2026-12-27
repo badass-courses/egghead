@@ -46,6 +46,7 @@ void test("legacy page redirects go straight to a real canonical route without c
     ["/users/sign_in", "/login"],
     ["/lessons/example-lesson", "/lessons/example-lesson"],
     ["/playlists/example-course", "/playlists/example-course"],
+    ["/series/example-course", "/series/example-course"],
     ["/articles/example-article", "/blog/example-article"],
     ["/browse/lessons/javascript", "/q/javascript"],
     ["/search", "/q"],
@@ -303,6 +304,7 @@ void describe("links in mail sent before the move", () => {
               );
               assert.equal(response.headers.get("cache-control"), "no-store");
               assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+              assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
               assert.equal(response.body, null);
             }
           }),
@@ -366,6 +368,101 @@ void describe("links in mail sent before the move", () => {
     assert.deepEqual(
       lines.map((line) => line.callCount()),
       [0, 0, 0, 0, 0],
+    );
+  });
+});
+
+const OLD_INVOICES = [
+  "/workshop/invoice",
+  "/workshop/claude-code/invoice",
+  "/workshop/cursor/invoice",
+];
+
+void describe("old links to a workshop invoice", () => {
+  void test("go to the same invoice on the old app, in one hop and without the query", async () => {
+    await Promise.all(
+      OLD_INVOICES.flatMap((page) =>
+        OLD_MAIL_HOSTS.flatMap((host) =>
+          ["ch_1AbC", "py_1AbC"].map(async (id) => {
+            const capitals = page.toUpperCase();
+            for (const path of [
+              `${page}/${id}`,
+              `${page}/${id}/`,
+              `${page}/${id}?utm_source=test&token=synthetic`,
+              `${capitals}/${id}`,
+            ]) {
+              assert.equal(firstMatch(redirects, path), undefined, path);
+              for (const method of ["GET", "HEAD"]) {
+                const response = askOldMail(path, method, host);
+                assert.equal(response.status, 307, path);
+                // The old app shows exactly this address. It would send any other back here.
+                assert.equal(
+                  response.headers.get("location"),
+                  `https://beta.egghead.io${page}/${id}`,
+                );
+                assert.equal(response.headers.get("cache-control"), "no-store");
+                assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+                assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+                assert.equal(response.body, null);
+              }
+            }
+            const url = `https://${host}${page}/${id}`;
+            const before = await unstable_getResponseFromNextConfig({
+              url,
+              headers: { host },
+              nextConfig,
+            });
+            assert.equal(before.headers.get("location"), null, "a Next redirect runs first");
+          }),
+        ),
+      ),
+    );
+  });
+
+  void test("go to /invoices when the old app wouldn't take the ID", () => {
+    const ids = [
+      "abc123",
+      "ch_",
+      "CH_1AbC",
+      "cs_1AbC",
+      "xch_1AbC",
+      "ch_1-AbC",
+      "ch%5F1AbC",
+      "ch_1AbC%2Fx",
+      "ch_1AbC%0A",
+      "ch_1AbC%3Fx",
+    ];
+    for (const page of OLD_INVOICES) {
+      for (const id of ids) {
+        const response = askOldMail(`${page}/${id}`);
+        assert.equal(response.status, 307, id);
+        assert.equal(response.headers.get("location"), "https://egghead.io/invoices", id);
+      }
+    }
+    // Memberships had their own invoice pages, which the old app doesn't show.
+    assert.equal(
+      askOldMail("/invoices/ch_1AbC").headers.get("location"),
+      "https://egghead.io/invoices",
+    );
+  });
+
+  void test("answer reads only, and leave other paths and app.egghead.io alone", () => {
+    for (const page of OLD_INVOICES) {
+      for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+        const response = askOldMail(`${page}/ch_1AbC`, method);
+        assert.equal(response.status, 405, method);
+        assert.equal(response.headers.get("allow"), "GET, HEAD");
+        assert.equal(response.headers.get("location"), null);
+      }
+      for (const path of [`${page}/ch_1AbC/x`, `${page}/ch_1AbC/ch_1AbC`, `/x${page}/ch_1AbC`])
+        assert.equal(askOldMail(path).headers.get("x-middleware-next"), "1", path);
+      const old = askOldMail(`${page}/ch_1AbC`, "GET", "app.egghead.io");
+      assert.equal(old.status, 404, page);
+      assert.equal(old.headers.get("location"), null);
+    }
+    assert.equal(
+      askOldMail("/workshop/other/invoice/ch_1AbC").headers.get("x-middleware-next"),
+      "1",
     );
   });
 });
