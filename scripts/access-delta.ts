@@ -773,7 +773,7 @@ async function main() {
     if (pass === "full") {
       const { carried, activeWithoutAccess: withoutAccess } = built.proCrossCheck;
       console.error(
-        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems; ` +
+        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.unpaidPlans.count} with a plan Rails calls past due or unpaid; ` +
           `active_without_access ${withoutAccess.count} (sha256 ${withoutAccess.sha256})`,
       );
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;

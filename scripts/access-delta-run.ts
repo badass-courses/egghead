@@ -80,6 +80,7 @@ import {
 } from "./access-delta-managed-rows";
 import {
   activeWithoutAccess,
+  carriedUnpaid,
   carryProblems,
   carrySuppressed,
   type ActiveWithoutAccess,
@@ -1830,6 +1831,7 @@ export function buildReceipt(
     },
     rulings: gate.mappedPlanRulings,
   };
+  const unpaid = carriedUnpaid(railsExport, plan.carry.listed);
   const carried = {
     /** The file's bytes, and how many people it names. */
     sha256: gate.carryBareProSha256,
@@ -1841,6 +1843,8 @@ export function buildReceipt(
       byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
       people: analysis.carryProblems,
     },
+    /** For whoever approves the list: Rails still calls a plan of theirs unpaid. No refusal. */
+    unpaidPlans: { count: unpaid.length, people: unpaid },
   };
   const withoutAccess = {
     ...activeWithoutAccessList(analysis.activeWithoutAccess),

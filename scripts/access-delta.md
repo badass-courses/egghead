@@ -271,6 +271,8 @@ The import believes nothing on the list. It fails the gate and says why (`proCro
 | `has_other_access`        | Something else gives them access after this plan, so they don't need the grant.                                                                                                                                                      |
 | `not_given`               | They would not have the grant after this plan. This is a bug: do not apply.                                                                                                                                                          |
 
+An old plan that Rails calls `past_due` or `unpaid`, but that is neither mapped nor on the exhausted list, doesn't refuse anybody. `proCrossCheck.carried.unpaidPlans` names everybody on the list with such a plan. **Look at each one in Stripe before you approve the run.**
+
 The file is part of the reviewed plan by its sha256, so an apply with another file is refused, even with the same people in another order. Later imports don't need the file: they keep the row while Rails keeps the `pro` role. The daily bridge never touches these rows. `--identity-pass` refuses the option, because it writes no grants.
 
 ### The grant writer's date wins

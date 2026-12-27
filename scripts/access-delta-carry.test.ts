@@ -19,7 +19,7 @@ import {
   parsePlan,
   serializePlan,
 } from "../apps/web/src/access/rails-access-delta-plan";
-import { carrySuppressed } from "./access-delta-active-access";
+import { carryProblems, carrySuppressed } from "./access-delta-active-access";
 import {
   analysisForUsers,
   analyze,
@@ -108,6 +108,7 @@ function assertRefused(result: Run, reason: CarryRefusal, granted = false) {
     result.after.entitlements.some((row) => row.id === BARE_ROW && row.deletedAt === null),
     granted,
   );
+  assert.equal(alarm(result).count, 0, "on the list, so one question about them is enough");
 }
 
 void describe("somebody on the list gets the grant a recently active holder gets", () => {
@@ -130,9 +131,27 @@ void describe("somebody on the list gets the grant a recently active holder gets
   });
 
   void test("an open retry on a plan that is Rails' own to date is no obstacle", () => {
-    const result = run([plan("past_due", at(-900))], EMPTY, { carry });
+    const people = [PERSON, OTHER];
+    const lines = [plan("past_due", at(-900), [PERSON], false)];
+    const result = run(lines, EMPTY, { people, carry: people });
     assert.deepEqual(failures(result), []);
     assert.equal(hasPro(result.after, NOW + DAY), true);
+    // But whoever approves the list sees their name.
+    const named = [
+      {
+        railsUserId: PERSON,
+        plans: [{ railsAccountSubscriptionId: PLAN, status: "past_due" }],
+      },
+    ];
+    const { unpaidPlans } = receipt(result).proCrossCheck.carried;
+    assert.deepEqual(unpaidPlans, { count: 1, people: named });
+    const unpaid = run([plan("unpaid", at(-900))], EMPTY, { carry });
+    assert.equal(
+      receipt(unpaid).proCrossCheck.carried.unpaidPlans.people[0]?.plans[0]?.status,
+      "unpaid",
+    );
+    const settled = run([over], EMPTY, { carry });
+    assert.equal(receipt(settled).proCrossCheck.carried.unpaidPlans.count, 0);
   });
 
   void test("nobody else on that plan gets anything", () => {
@@ -194,7 +213,9 @@ void describe("somebody on the list gets the grant a recently active holder gets
   });
 
   void test("somebody who would get it anyway isn't given it twice", () => {
-    assert.deepEqual(run([], EMPTY, { carry }).plan.ops, run([]).plan.ops);
+    const result = run([], EMPTY, { carry });
+    assert.deepEqual(result.plan.ops, run([]).plan.ops);
+    assert.equal(receipt(result).proCrossCheck.bareProActive.count, 1);
   });
 
   void test("a second run changes nothing, with the list or without it", () => {
@@ -289,6 +310,16 @@ void describe("the tool checks everybody on the list itself", () => {
     );
   });
 
+  void test("a grant that isn't there after the plan is a problem, whatever the plan says", () => {
+    const { plan: made, after } = run([over], EMPTY, { carry });
+    assert.deepEqual(carryProblems(made, after, NOW), []);
+    const gone = edit(after, () => ({ deletedAt: at(0) }));
+    assert.deepEqual(
+      carryProblems(made, gone, NOW).map((entry) => entry.reason),
+      ["not_given"],
+    );
+  });
+
   void test("every problem shows in one run, and the others still get theirs", () => {
     const people = [PERSON, OTHER];
     const lines = [plan("active", at(-900), people)];
@@ -359,6 +390,15 @@ void describe("a plan that is the grant writer's, or that Stripe gave up on", ()
     );
     const result = run([plan("active", at(-1), people)], mapped(team), quiet);
     assertRefused(result, "plan_not_over");
+    // The same for an owner without a seat, and a ruling for Rails doesn't open the way.
+    const owner = subscription(PLAN, ACCOUNT, "active", 2, at(-1), [
+      member("8501", PERSON, { member: false, owner: true }),
+      member("8502", OTHER, { member: true, owner: false }),
+    ]);
+    assert.deepEqual(reasons(run([owner], mapped(team), quiet)), [[PERSON, "plan_not_over"]]);
+    const ruled = { ...quiet, rulings: { [PLAN]: "rails" } } as const;
+    const retry = run([plan("past_due", at(-900))], mapped(ended()), ruled);
+    assert.deepEqual(reasons(retry), [[PERSON, "plan_not_over"]]);
   });
 
   void test("a plan the export doesn't have: Rails says nothing about it, so refused", () => {
@@ -381,6 +421,19 @@ void describe("a plan that is the grant writer's, or that Stripe gave up on", ()
       const gaveUp = run([elsewhere], before, { ...quiet, exhausted: [PLAN] });
       assertRefused(gaveUp, "plan_not_over");
     }
+    // Their name is on the closed grant of an account that isn't linked any more.
+    const unlinked = edit(ended(), () => ({ deletedAt: at(-2), userId: "cb-somebody-else" }));
+    assert.deepEqual(reasons(run([elsewhere], mapped(unlinked), quiet)), [
+      [PERSON, "plan_not_over"],
+    ]);
+    // Or they are in that team here, without a grant of their own.
+    const teamOnly = {
+      ...ended(),
+      entitlements: ended().entitlements.filter((row) => row.userId === null),
+    };
+    assert.deepEqual(reasons(run([elsewhere], mapped(teamOnly), quiet)), [
+      [PERSON, "plan_not_over"],
+    ]);
     // Neither mapped nor given up on: Rails cancelled it, and that is that.
     assert.deepEqual(reasons(run([elsewhere], ended(), quiet)), []);
   });
@@ -395,6 +448,15 @@ void describe("a plan that is the grant writer's, or that Stripe gave up on", ()
     assert.equal(planIsOver(undefined, NOW, false, NOW), false);
   });
 });
+
+function leftWithout(
+  source: ReturnType<typeof railsExport>,
+  user: CbSnapshot["users"][number],
+  entitlements: readonly CbEntitlement[],
+) {
+  const snapshot = { ...EMPTY, users: [user], entitlements };
+  return analyze(source, snapshot, NOW).activeWithoutAccess.length;
+}
 
 void describe("nobody active is left without access unseen", () => {
   void test("each one is on the list, accepted by name, or stops the run", () => {
@@ -440,6 +502,35 @@ void describe("nobody active is left without access unseen", () => {
     for (const change of lapsed) {
       assert.equal(alarm(run(source, snapshot(Object.assign({}, bought, change)))).count, 1);
     }
+  });
+
+  void test("access counts by Rails id or by address, also for somebody the plan leaves out", () => {
+    // A held managed member: the plan doesn't touch or match them at all.
+    const source = railsExport([managed("cancelled", at(-400).slice(0, 10))]);
+    const { after } = run([]);
+    const account = after.users[0];
+    assert.ok(account);
+    const bought = Object.assign({}, legacyEntitlement(after), {
+      id: "stripe_ent_fixture",
+      sourceType: "stripe_subscription",
+      sourceId: "fixture",
+    });
+    const byAddress = Object.assign({}, account, { legacyRailsUserId: null });
+    assert.equal(leftWithout(source, byAddress, [bought]), 0);
+    const noAddress = {
+      ...source,
+      users: source.users.map((user) => Object.assign({}, user, { email: null })),
+    };
+    assert.equal(leftWithout(noAddress, account, [bought]), 0);
+    assert.equal(leftWithout(source, byAddress, []), 1);
+    assert.equal(leftWithout(noAddress, account, []), 1);
+  });
+
+  void test("the window is the one the run was given", () => {
+    const source = railsExport([over, signedIn(-40)], NOW, [PERSON], []);
+    const count = (bareProActiveDays: number) =>
+      analyze(source, EMPTY, NOW, { bareProActiveDays }).activeWithoutAccess.length;
+    assert.deepEqual([count(39), count(41)], [0, 1]);
   });
 
   void test("only active holders count, and a run without grants asks nothing", () => {

@@ -124,6 +124,34 @@ export async function carrySuppressed(
   return found.flat();
 }
 
+/** Somebody on the list with a plan Rails calls `past_due` or `unpaid`. */
+export interface CarriedUnpaid {
+  readonly railsUserId: string;
+  readonly plans: readonly {
+    readonly railsAccountSubscriptionId: string;
+    readonly status: string;
+  }[];
+}
+
+/**
+ * Everybody on `--carry-bare-pro` whose plan Rails still wants money for, however
+ * old it is. Not a refusal in itself: whoever approves the list has to see it.
+ */
+export function carriedUnpaid(
+  railsExport: Pick<RailsAccessExport, "subscriptions">,
+  listed: readonly string[],
+): CarriedUnpaid[] {
+  const unpaid = railsExport.subscriptions.filter(
+    (sub) => sub.status === "past_due" || sub.status === "unpaid",
+  );
+  return listed.flatMap((railsUserId) => {
+    const plans = unpaid
+      .filter((sub) => sub.members.some((member) => member.railsUserId === railsUserId))
+      .map(({ railsAccountSubscriptionId, status }) => ({ railsAccountSubscriptionId, status }));
+    return plans.length > 0 ? [{ railsUserId, plans }] : [];
+  });
+}
+
 /**
  * Pro holders who signed in within the window, aren't on `--carry-bare-pro`, and
  * have no live grant of any kind once this plan is applied. It looks at everybody

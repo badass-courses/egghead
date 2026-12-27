@@ -6070,7 +6070,7 @@ void describe(
         assert.match(unseen.stderr, /gate FAIL/);
         assert.match(
           unseen.stderr,
-          /carry_bare_pro 0 on the list, 0 problems; active_without_access 2/,
+          /carry_bare_pro 0 on the list, 0 problems, 0 with a plan .*; active_without_access 2/,
         );
         const left = ["--accept-active-without-access", run.railsIdListSha256(["151"])];
         const partly = [
