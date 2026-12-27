@@ -67,13 +67,50 @@ const others = [
   { name: "talk", type: "talk", fields: {}, path: null },
   { name: "post_course", type: "post", fields: { postType: "course" }, path: null },
   {
+    name: "show",
+    type: "post",
+    fields: { postType: "podcast", contentResourceKind: "podcast-show" },
+    path: null,
+  },
+  {
     name: "episode",
     type: "post",
-    fields: { postType: "podcast", podcastShowSlug: "a-show" },
-    path: `/a-show/${prefix}episode`,
+    fields: {
+      postType: "podcast",
+      contentResourceKind: "podcast-episode",
+      podcastShowSlug: `${prefix}show`,
+    },
+    path: `/${prefix}show/${prefix}episode`,
+  },
+  // MySQL gives these as the text "null", which isn't the address of a show.
+  {
+    name: "null_show",
+    type: "post",
+    fields: { postType: "podcast", contentResourceKind: null, podcastShowSlug: null },
+    path: null,
   },
 ] as const;
+// The episode is published, but it only opens under its show, and that is a draft.
+const hidden = [
+  {
+    name: "hidden_show",
+    type: "post",
+    fields: { postType: "podcast", contentResourceKind: "podcast-show", state: "draft" },
+    deleted: false,
+  },
+  {
+    name: "hidden_episode",
+    type: "post",
+    fields: {
+      postType: "podcast",
+      contentResourceKind: "podcast-episode",
+      podcastShowSlug: `${prefix}hidden_show`,
+    },
+    deleted: false,
+  },
+];
 const ids = [
+  ...hidden.map(({ name }) => `${prefix}${name}`),
   ...others.map(({ name }) => `${prefix}${name}`),
   ...cases.map(({ name }) => `${prefix}article_${name}`),
   `${prefix}tip`,
@@ -107,6 +144,7 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
     if (owners.length !== 1) throw new Error("Fixture ownership marker is missing");
     const rows: { name: string; type?: string; fields: object; deleted: boolean }[] = [
       ...others.map((other) => ({ ...other, deleted: false })),
+      ...hidden,
       ...cases.map(({ name, fields, deleted }) => ({
         name: `article_${name}`,
         type: "post",
@@ -140,22 +178,26 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
         ),
       ),
     );
+    const links: [string, string][] = [
+      ...ids.filter((id) => id !== courseSlug).map((id): [string, string] => [courseSlug, id]),
+      [`${prefix}show`, `${prefix}episode`],
+      [`${prefix}hidden_show`, `${prefix}hidden_episode`],
+    ];
     await Promise.all(
-      ids
-        .filter((id) => id !== `${prefix}course`)
-        .map((id, position) =>
-          db.execute(
-            "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES (?, ?, ?)",
-            [`${prefix}course`, id, position],
-          ),
+      links.map(([parent, id], position) =>
+        db.execute(
+          "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES (?, ?, ?)",
+          [parent, id, position],
         ),
+      ),
     );
   });
   afterAll(async () => {
     if (db) {
-      await db.execute("DELETE FROM egghead_ContentResourceResource WHERE resourceOfId = ?", [
-        `${prefix}course`,
-      ]);
+      await db.execute(
+        `DELETE FROM egghead_ContentResourceResource WHERE resourceId IN (${ids.map(() => "?").join(",")})`,
+        ids,
+      );
       await db.execute(
         `DELETE FROM egghead_ContentResource WHERE id IN (${ids.map(() => "?").join(",")})`,
         ids,
@@ -211,14 +253,16 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
     ).rejects.toMatchObject({ digest: `NEXT_REDIRECT;replace;/${courseSlug};308;` });
   });
 
-  it.each([...cases.map(({ name }) => `article_${name}`), "tip", "unknown"])(
-    "the old lesson address of %s is a 404",
-    async (name) => {
-      await expect(
-        LessonLegacyRedirectPage({ params: Promise.resolve({ slug: `${prefix}${name}` }) }),
-      ).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
-    },
-  );
+  it.each([
+    ...cases.map(({ name }) => `article_${name}`),
+    ...hidden.map(({ name }) => name),
+    "tip",
+    "unknown",
+  ])("the old lesson address of %s is a 404", async (name) => {
+    await expect(
+      LessonLegacyRedirectPage({ params: Promise.resolve({ slug: `${prefix}${name}` }) }),
+    ).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
+  });
 
   it("retired metadata stays routeable but real playback and member downloads are excluded", async () => {
     const slug = `${prefix}retired`;

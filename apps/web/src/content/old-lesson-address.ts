@@ -5,13 +5,11 @@ import { cacheLife, cacheTag } from "next/cache";
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { isLookupableSlug } from "../routing/article-alias";
 import { courseResourceCondition } from "./course";
+import { stringField } from "./fields";
+import { getPodcastEpisode, getPodcastShowBySlug } from "./podcast";
 import { publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
-import {
-  canonicalPodcastPath,
-  STANDALONE_PUBLIC_CONTENT_FAMILIES,
-  standaloneContentPath,
-} from "./routes";
+import { STANDALONE_PUBLIC_CONTENT_FAMILIES, standaloneContentPath } from "./routes";
 
 type OtherContentRow = RowDataPacket & {
   slug: string;
@@ -29,10 +27,15 @@ type OtherContentRow = RowDataPacket & {
  * for minutes, a hit for hours. The tags are shared, so a random slug adds none.
  */
 export async function otherContentPath(slug: string): Promise<string | null> {
-  return isLookupableSlug(slug) ? findOtherContentPath(slug) : null;
+  const found = isLookupableSlug(slug) ? await findOtherContent(slug) : null;
+  if (!found?.showSlug) return found && standaloneContentPath(found.slug);
+
+  // An episode opens under its show, so only when that is public and lists it.
+  const show = await getPodcastShowBySlug(found.showSlug);
+  return (show && getPodcastEpisode(show, found.slug)?.canonicalPath) ?? null;
 }
 
-async function findOtherContentPath(slug: string): Promise<string | null> {
+async function findOtherContent(slug: string) {
   "use cache";
   cacheTag("egghead-content", "egghead-public-content");
 
@@ -66,9 +69,9 @@ async function findOtherContentPath(slug: string): Promise<string | null> {
       return null;
     }
     cacheLife("hours");
-    return found.family === "podcast"
-      ? canonicalPodcastPath(found.slug, found.showSlug, found.kind)
-      : standaloneContentPath(found.slug);
+    // MySQL gives a JSON null as the text "null". stringField takes that for missing.
+    const inShow = found.family === "podcast" && stringField(found, "kind") !== "podcast-show";
+    return { slug: found.slug, showSlug: inShow ? stringField(found, "showSlug") : null };
   } finally {
     await connection.end();
   }

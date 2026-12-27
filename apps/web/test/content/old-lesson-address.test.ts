@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
   lesson: vi.fn(),
+  show: vi.fn(),
   execute: vi.fn(),
   query: vi.fn(),
   connect: vi.fn(),
@@ -13,6 +14,10 @@ vi.mock("next/cache", () => ({ cacheLife: io.life, cacheTag: io.tag }));
 vi.mock("../../src/content/lesson", () => ({
   getLessonBySlug: io.lesson,
   getLessonStaticParams: vi.fn(),
+}));
+vi.mock("../../src/content/podcast", async (original) => ({
+  ...(await original<typeof import("../../src/content/podcast")>()),
+  getPodcastShowBySlug: io.show,
 }));
 vi.mock("../../src/db/local-docker", () => ({ createLocalMysqlConnection: io.connect }));
 
@@ -33,6 +38,13 @@ const thrown = async (slug: string) => {
 
 beforeEach(() => {
   io.lesson.mockResolvedValue(null);
+  io.show.mockImplementation((show: string) =>
+    Promise.resolve(
+      show === "a-show"
+        ? { episodes: [{ slug: "other~ab1cd", canonicalPath: "/a-show/other~ab1cd" }] }
+        : null,
+    ),
+  );
   io.query.mockResolvedValue([[{ Field: "slug" }]]);
   io.execute.mockResolvedValue([[]]);
   io.connect.mockResolvedValue({ execute: io.execute, query: io.query, end: io.end });
@@ -63,6 +75,14 @@ it.each([
   expect(io.execute.mock.calls[0]?.[1]).toContain("Other~ab1cd");
   expect(io.life.mock.calls).toEqual([["hours"]]);
   expect(io.end).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["whose show isn't public", { slug: "other~ab1cd", showSlug: "a-hidden-show" }],
+  ["its show doesn't list", { slug: "unlisted~ab1cd", showSlug: "a-show" }],
+])("answers an episode %s with a 404, not with a redirect to one", async (_, row) => {
+  io.execute.mockResolvedValue([[{ family: "podcast", kind: "podcast-episode", ...row }]]);
+  expect(await thrown(row.slug)).toBe(NOT_FOUND);
 });
 
 it("answers an unknown slug with a 404 after one query, and keeps that for minutes", async () => {
