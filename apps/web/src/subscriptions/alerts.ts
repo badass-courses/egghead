@@ -62,9 +62,15 @@ export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
 }
 
+/** Twelve hex characters of a SHA-256: names a session or attempt in a log
+ * without the value itself. */
+export function logFingerprint(value: string) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
 /** Shared by the buyer's help link, operator receipt and log, never an access token. */
 export function checkoutSupportReference(sessionId: string) {
-  return createHash("sha256").update(sessionId).digest("hex").slice(0, 12);
+  return logFingerprint(sessionId);
 }
 
 /** Eligible sessions include trials. The durable caller deduplicates by session. */

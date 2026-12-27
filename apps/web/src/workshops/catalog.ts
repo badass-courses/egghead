@@ -84,19 +84,6 @@ export async function getWorkshopOffer(workshop: Workshop): Promise<WorkshopPurc
   };
 }
 
-/** Used before the generic CourseBuilder checkout route can create a session. */
-export async function isWorkshopProduct(productId: string) {
-  const [row] = await getEggheadDatabase()
-    .select({ id: contentResource.id })
-    .from(contentResourceProduct)
-    .innerJoin(contentResource, eq(contentResource.id, contentResourceProduct.resourceId))
-    .where(
-      and(eq(contentResourceProduct.productId, productId), eq(contentResource.type, "workshop")),
-    )
-    .limit(1);
-  return Boolean(row);
-}
-
 const WorkshopCursor = Schema.Struct({
   startsAt: Schema.String.pipe(Schema.pattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)),
   id: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(200)),

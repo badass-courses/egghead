@@ -1,5 +1,6 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { z } from "zod";
 
@@ -20,6 +21,11 @@ const reservationSchema = z.object({
   returnTo: z.string().optional(),
   quantity: subscriptionCheckoutQuantitySchema.default(1),
   sessionExpiresAt: z.number().int().optional(),
+  /** When Stripe must close this attempt's session, pinned as it is reserved. Its
+   * create key depends only on the token, so every create of the attempt sends
+   * this same value. One reserved before this has none, and never gets one: its
+   * create may already be in Stripe without it. */
+  checkoutExpiresAt: z.number().int().optional(),
   sessionId: z.string().optional(),
   token: z.string(),
   version: z.literal(2).optional(),
@@ -92,6 +98,9 @@ export function decideCheckoutReservation(input: {
       country: input.country,
       ...(returnTo ? { returnTo } : {}),
       pendingUntil: now + PENDING_TTL_SECONDS,
+      // 35 minutes: a replay inside the two pending minutes still leaves Stripe
+      // more than its 30-minute minimum.
+      checkoutExpiresAt: now + CHECKOUT_SESSION_SECONDS,
       productId,
       priceId,
       quantity,

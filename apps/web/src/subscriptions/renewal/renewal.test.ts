@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { chicagoDay, renewalCandidate, renewalDay } from "./policy";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
 import type { JournalState, RenewalJournal } from "./journal";
@@ -314,40 +315,59 @@ describe("durable attempt", () => {
   });
 });
 
+/** One suppression row. By default it was lifted by a sign-in, so it names no account. */
+const tombstone = (row: Record<string, unknown>) => ({
+  liftedAt: null,
+  railsReturnedAt: null,
+  railsReturnedUserId: null,
+  reErasedAt: null,
+  ...row,
+});
+
 describe("subscription-renewal tombstone exception", () => {
   const now = 500_000;
-  const check = (rows: unknown[], created = 200, key: string | undefined = "synthetic-key") =>
+  const check = (
+    rows: unknown[],
+    created = 200,
+    key: string | undefined = "synthetic-key",
+    ownerRailsUserId: string | null = null,
+  ) =>
     renewalSuppression({
       db: { execute: async () => [rows, []] },
+      ownerRailsUserId,
       subscriptionCreated: created,
       key,
       now: () => now,
     });
   it("allows no tombstone, or only a strictly later subscription after lift", async () => {
     expect(await check([])(owner.email)).toBe(false);
-    expect(await check([{ liftedAt: new Date(100_000), reErasedAt: null }])(owner.email)).toBe(
-      false,
-    );
+    expect(
+      await check([tombstone({ liftedAt: new Date(100_000), reErasedAt: null })])(owner.email),
+    ).toBe(false);
   });
   it("re-erasure defeats a newer subscription even if stale lift metadata remains", async () => {
     expect(
       await Promise.all(
         [new Date(100_000), new Date(150_000), new Date(600_000)].map((reErasedAt) =>
-          check([{ liftedAt: new Date(100_000), reErasedAt }])(owner.email),
+          check([tombstone({ liftedAt: new Date(100_000), reErasedAt })])(owner.email),
         ),
       ),
     ).toEqual([true, true, true]);
     expect(
-      await check([{ liftedAt: new Date(100_000), reErasedAt: new Date(50_000) }])(owner.email),
+      await check([tombstone({ liftedAt: new Date(100_000), reErasedAt: new Date(50_000) })])(
+        owner.email,
+      ),
     ).toBe(false);
     expect(
-      await check([{ liftedAt: new Date(100_000), reErasedAt: "unreadable" }])(owner.email),
+      await check([tombstone({ liftedAt: new Date(100_000), reErasedAt: "unreadable" })])(
+        owner.email,
+      ),
     ).toBe(true);
   });
   it.each([null, new Date(200_000), new Date(300_000), new Date(600_000), "malformed"])(
     "suppresses active/equal/older/invalid lift %s",
     async (liftedAt) => {
-      expect(await check([{ liftedAt, reErasedAt: null }])(owner.email)).toBe(true);
+      expect(await check([tombstone({ liftedAt, reErasedAt: null })])(owner.email)).toBe(true);
     },
   );
   it("fails closed for missing key, identity, invalid clock, and DB failure", async () => {
@@ -362,6 +382,7 @@ describe("subscription-renewal tombstone exception", () => {
           throw new Error("db");
         },
       },
+      ownerRailsUserId: null,
       subscriptionCreated: 200,
       key: "synthetic-key",
       now: () => now,
@@ -372,9 +393,10 @@ describe("subscription-renewal tombstone exception", () => {
     const execute = vi
       .fn()
       .mockResolvedValueOnce([[], []])
-      .mockResolvedValueOnce([[{ liftedAt: null, reErasedAt: null }], []]);
+      .mockResolvedValueOnce([[tombstone({ liftedAt: null, reErasedAt: null })], []]);
     const suppressed = renewalSuppression({
       db: { execute },
+      ownerRailsUserId: null,
       subscriptionCreated: 200,
       key: "synthetic-key",
       now: () => now,
@@ -391,7 +413,7 @@ describe("subscription-renewal tombstone exception", () => {
     const input = {
       recipient: owner,
       subscriptionCreated: 200,
-      db: { execute: async () => [[{ liftedAt: null, reErasedAt: null }], []] },
+      db: { execute: async () => [[tombstone({ liftedAt: null, reErasedAt: null })], []] },
       apiKey: "synthetic-key",
       now: () => now,
       enabled: false,
@@ -405,10 +427,109 @@ describe("subscription-renewal tombstone exception", () => {
       await sendRenewalNotice({
         ...input,
         enabled: true,
-        db: { execute: async () => [[{ liftedAt: new Date(100_000), reErasedAt: null }], []] },
+        db: {
+          execute: async () => [[tombstone({ liftedAt: new Date(100_000), reErasedAt: null })], []],
+        },
       }),
     ).toEqual({ status: "sent" });
     expect(fetchEmail).toHaveBeenCalledTimes(1);
+  });
+  describe("a plan older than the lift", () => {
+    const lift = (row: Record<string, unknown> = {}) =>
+      tombstone({
+        liftedAt: new Date(300_000),
+        railsReturnedAt: new Date(100_000),
+        railsReturnedUserId: "20",
+        ...row,
+      });
+    const older = (row: Record<string, unknown>, ownerRailsUserId: string | null) =>
+      check([row], 200, "synthetic-key", ownerRailsUserId)(owner.email);
+    it("is open when the lift names the Rails account that owns it", async () => {
+      expect(await older(lift(), "20")).toBe(false);
+      // Erased again, then back again, before the lift: the lift is the newest word.
+      expect(await older(lift({ reErasedAt: new Date(50_000) }), "20")).toBe(false);
+    });
+    it.each<[string, Record<string, unknown>, string | null]>([
+      ["lifted for another account", { railsReturnedUserId: "21" }, "20"],
+      ["owned by the deleted account, from before the deletion", {}, "10"],
+      ["whose owner has no Rails id", {}, null],
+      ["lifted by a sign-in, which names no account", { railsReturnedUserId: null }, "20"],
+      ["with no return time", { railsReturnedAt: null }, "20"],
+      ["with a return time in the future", { railsReturnedAt: new Date(600_000) }, "20"],
+      ["armed again since", { liftedAt: null, railsReturnedUserId: null }, "20"],
+      ["erased again after the lift", { reErasedAt: new Date(400_000) }, "20"],
+      ["erased again after the return", { reErasedAt: new Date(200_000) }, "20"],
+      ["not lifted yet", { liftedAt: new Date(600_000) }, "20"],
+    ])("stays blocked when %s", async (_case, row, ownerRailsUserId) => {
+      expect(await older(lift(row), ownerRailsUserId)).toBe(true);
+    });
+    it("goes by the owner's address today, not the one that was lifted", async () => {
+      const moved = "moved@example.invalid";
+      const book = async (rows: Record<string, unknown>) => {
+        const entries = await Promise.all(
+          Object.entries(rows).map(
+            async ([email, row]) => [await suppressionHmac(email, "synthetic-key"), row] as const,
+          ),
+        );
+        const byHmac = new Map(entries);
+        return renewalSuppression({
+          db: {
+            execute: async (_sql, values) => {
+              const row = byHmac.get(String(values?.[0]));
+              return [row === undefined ? [] : [row], []];
+            },
+          },
+          key: "synthetic-key",
+          ownerRailsUserId: "20",
+          subscriptionCreated: 200,
+          now: () => now,
+        });
+      };
+      // Moved to an address that is blocked itself: the old lift doesn't follow them.
+      const blocked = await book({ [owner.email]: lift(), [moved]: tombstone({}) });
+      expect(await blocked(moved)).toBe(true);
+      expect(await blocked(owner.email)).toBe(false);
+      // Moved to one nobody blocked: an unlifted old address doesn't hold them back.
+      const free = await book({ [owner.email]: tombstone({}) });
+      expect(await free(moved)).toBe(false);
+    });
+    it("re-armed between the claim and the send, the notice doesn't go out", async () => {
+      for (const [key, value] of Object.entries(sender)) vi.stubEnv(key, value);
+      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
+      const fetchEmail = vi.fn(async () =>
+        Response.json({ ErrorCode: 0, MessageID: "synthetic-message" }),
+      );
+      const { created } = subscription();
+      const run = async (rearm: boolean) => {
+        let row = lift({ liftedAt: new Date(created * 1000 + 1000) });
+        const { deps, planned } = setup();
+        const { journal } = deps;
+        deps.journal = {
+          ...journal,
+          claim: async (key) => {
+            const claimed = await journal.claim(key);
+            if (rearm) row = tombstone({ reErasedAt: new Date(created * 1000 + 2000) });
+            return claimed;
+          },
+        };
+        deps.recipient = async () => ({ ...owner, legacyUserId: "20" });
+        deps.send = (recipient, candidate) =>
+          sendRenewalNotice({
+            recipient,
+            subscriptionCreated: candidate.created,
+            db: { execute: async () => [[row], []] },
+            apiKey: "synthetic-key",
+            enabled: true,
+            now: () => created * 1000 + 3000,
+            fetchEmail,
+          });
+        return attemptRenewal(deps, planned, day);
+      };
+      expect(await run(true)).toBe("erased");
+      expect(fetchEmail).not.toHaveBeenCalled();
+      expect(await run(false)).toBe("sent");
+      expect(fetchEmail).toHaveBeenCalledTimes(1);
+    });
   });
   it("keeps subject/copy/typos and escapes HTML interpolation without changing plain text", () => {
     const message = renewalEmail({ ...owner, firstName: "<&'\"$&" });

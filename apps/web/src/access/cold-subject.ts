@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   ACCESS_DELTA_LAW,
   parseRailsAccessExport,
+  RAILS_ACCESS_EXPORT_FORMAT,
   railsAccessEvidenceSchema,
   type RailsAccessExport,
   type RailsPurchase,
@@ -78,7 +79,8 @@ export const subjectSchema = z.strictObject({
   exportedAt: z.iso.datetime(),
   subject: candidateSchema,
   source: z.strictObject({
-    format: z.literal("egghead-rails-access-export/v3"),
+    // Records packed from v3 exports stay readable.
+    format: z.enum(["egghead-rails-access-export/v3", RAILS_ACCESS_EXPORT_FORMAT]),
     // Preserve the legacy export's eligibility law; it is NOT approval to recover subscriptions.
     eligibilityLaw: z.literal(ACCESS_DELTA_LAW),
     sha256: digest,
@@ -249,7 +251,7 @@ export function subjectProjectionInput(
     sha256: record.source.sha256,
     manifest: {
       kind: "manifest",
-      format: record.source.format,
+      format: RAILS_ACCESS_EXPORT_FORMAT,
       exportedAt: record.exportedAt,
       counts: {
         user: record.counts.users,

@@ -26,6 +26,7 @@ import { hasOverlappingBilling, membershipPortalConfiguration } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
 import { safeErrorSummary } from "./alerts";
 import { settleIndividualReservation } from "./individual-settle";
+import type { PaymentAttempt } from "./team-attempt";
 import {
   advancePaymentAttempt,
   releaseUnpinnedAttempt,
@@ -55,6 +56,26 @@ async function eligibleOwner(user: { id: string; email: string }) {
 
 type Decision = Awaited<ReturnType<typeof reservePaymentAttempt>>;
 type BuilderBuyer = Parameters<typeof builderTeamCheckout>[0]["buyer"];
+
+/** Builder closed the session, but recording its expiry failed. */
+export class TeamExpiryRecordError extends Error {
+  constructor(cause: unknown) {
+    super("Team checkout expiry not recorded", { cause });
+    this.name = "TeamExpiryRecordError";
+  }
+}
+
+/** Close a team attempt's recorded session through builder and record the
+ * expiry, which drops the organization's mirror. `pay_expired` on success. */
+export async function closeTeamAttempt(
+  services: Services,
+  attempt: PaymentAttempt,
+  sessionId: string,
+  buyer: BuilderBuyer,
+  requestOrigin: string | null,
+) {
+  return settlePrevious(services, { kind: "expire", attempt, sessionId }, buyer, requestOrigin);
+}
 
 // A changed selection never opens a replacement in the same request. Require
 // fresh review (and a fresh single-use link for a guest) after proven expiry.
@@ -111,7 +132,9 @@ async function settlePrevious(
       },
     },
     new Date(),
-  );
+  ).catch((cause: unknown) => {
+    throw new TeamExpiryRecordError(cause);
+  });
 }
 
 export async function openTeamCheckout(input: {

@@ -118,7 +118,7 @@ type IndexResult =
     }
   | { readonly kind: "hits"; readonly hits: readonly LegacyIdentityHit[] };
 
-async function readIndex(
+export async function readIndex(
   readers: SignupRouteReaders,
   emailNormalized: string,
   now: number,

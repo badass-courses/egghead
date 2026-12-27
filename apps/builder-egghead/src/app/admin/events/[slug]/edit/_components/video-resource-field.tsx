@@ -18,12 +18,14 @@ export const VideoResourceField: React.FC<{
 	form: UseFormReturn<Event | EventSeries>
 	event: Event | EventSeries
 	videoResource?: VideoResource | null
+	uploadedVideoId: React.RefObject<string | null>
 	initialVideoResourceId?: string | null
 	label?: string
 }> = ({
 	form,
 	event,
 	videoResource,
+	uploadedVideoId,
 	initialVideoResourceId,
 	label = 'Video',
 }) => {
@@ -47,6 +49,7 @@ export const VideoResourceField: React.FC<{
 	return (
 		<ContentVideoResourceField
 			videoResource={videoResource}
+			uploadedVideoId={uploadedVideoId}
 			resource={event}
 			form={form}
 			label={label}

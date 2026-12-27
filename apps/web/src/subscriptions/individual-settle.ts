@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { organization } from "../db/schema";
-import { checkoutSupportReference, safeErrorSummary } from "./alerts";
+import { checkoutSupportReference, logFingerprint, safeErrorSummary } from "./alerts";
 import type { getMembershipServices } from "./catalog";
 import { closeIndividualCheckout, findMembershipCustomer } from "./checkout";
 import { CHECKOUT_RESERVATION_FIELD, readCheckoutReservation } from "./checkout-reservation";
@@ -43,24 +42,35 @@ const AWAITING_PAYMENT = new Set(["incomplete", "past_due", "unpaid"]);
  * - `unpaid-invoice`: Stripe can still take a payment; support chases it;
  * - `not-this-reservation`: the session belongs to someone else's reservation, a bug;
  * - `unknown-state`: a session state this code does not know;
- * - `unreadable-history`, `changed`, and `stripe-error`, `close-error` or
- *   `database-error` for whichever step failed.
+ * - `declined-open`: a card was tried on the open session and the close failed,
+ *   so its plan may still take money. Builder refused it, or the call never got
+ *   an answer (a network failure), so builder's own line may be missing. A
+ *   retry settles it only once Stripe has ended the plan and voided the invoice.
+ *   If the close did land, the retry finds the session `expired`, reads the plan
+ *   itself and logs `unpaid-invoice` while the plan is still `incomplete`;
+ * - `no-merchant-account`: the Pro product has no merchant account, so a lost
+ *   session can't be looked up. A configuration fault;
+ * - `unreadable-history`, `changed`, and `stripe-error` or `close-error` for
+ *   whichever step failed;
+ * - `unexpected-error`: anything else, a database read or write or a bug.
  */
 type KeepReason =
   | "plan-running"
   | "unpaid-invoice"
   | "not-this-reservation"
   | "unknown-state"
+  | "declined-open"
+  | "no-merchant-account"
   | "unreadable-history"
   | "changed"
   | "stripe-error"
   | "close-error"
-  | "database-error";
+  | "unexpected-error";
 
 /** A failure inside one named step, so it is not blamed on another. */
 class StepError extends Error {
   constructor(
-    readonly step: "stripe-error" | "close-error",
+    readonly step: "stripe-error" | "close-error" | "declined-open",
     cause: unknown,
   ) {
     super(step, { cause });
@@ -83,7 +93,17 @@ export async function settleIndividualReservation(
   owner: Owner,
   now: () => Date = () => new Date(),
 ): Promise<IndividualSettlement> {
-  const raw = (await withReservation(owner.organizationId, () => false)).value;
+  let raw: unknown;
+  try {
+    raw = (await withReservation(owner.organizationId, () => false)).value;
+  } catch (error) {
+    // Nothing read yet, so nothing to name.
+    console.warn(INDIVIDUAL_RESERVATION_KEPT, {
+      reason: "unexpected-error" satisfies KeepReason,
+      error: safeErrorSummary(error),
+    });
+    return "support";
+  }
   if (raw === undefined) return "proceed";
   // A team mirror carries `paymentVersion`; reserving decides whether it is this buyer's.
   if (typeof raw === "object" && raw !== null && "paymentVersion" in raw) return "proceed";
@@ -98,7 +118,7 @@ export async function settleIndividualReservation(
       reason,
       ...(sessionId
         ? { reference: checkoutSupportReference(sessionId) }
-        : { reservationFingerprint: fingerprint(token) }),
+        : { reservationFingerprint: logFingerprint(token) }),
       ...(error === undefined ? {} : { error: safeErrorSummary(error) }),
     });
     return "support";
@@ -109,6 +129,7 @@ export async function settleIndividualReservation(
       // The create's reply may have been lost after Stripe made the session.
       const found = await findLostSession(services, owner.userId, token);
       if (found === "unknown") return kept("unreadable-history");
+      if (found === "no-merchant-account") return kept(found);
       sessionId = found ?? undefined;
     }
     const outcome = sessionId
@@ -125,20 +146,19 @@ export async function settleIndividualReservation(
     console.warn(INDIVIDUAL_RESERVATION_CLEARED, { outcome });
     return "proceed";
   } catch (error) {
-    // Anything outside a Stripe read or the close is a database read or write.
+    // Anything outside a Stripe read or the close: a database read or write, or a bug.
     return error instanceof StepError
       ? kept(error.step, error.cause)
-      : kept("database-error", error);
+      : kept("unexpected-error", error);
   }
-}
-
-function fingerprint(token: string) {
-  return createHash("sha256").update(token).digest("hex").slice(0, 12);
 }
 
 /** Read the reservation under the organization lock, and remove it when `remove`
  * says so. Uses the writer's existing organization statements. */
-async function withReservation(organizationId: string, remove: (current: unknown) => boolean) {
+export async function withReservation(
+  organizationId: string,
+  remove: (current: unknown) => boolean,
+) {
   return getMembershipDatabase().transaction(async (tx) => {
     const [row] = await tx
       .select({ fields: organization.fields })
@@ -161,7 +181,7 @@ async function withReservation(organizationId: string, remove: (current: unknown
  */
 async function findLostSession(services: Services, userId: string, token: string) {
   const merchantProduct = await services.adapter.getMerchantProductForProductId(PRO_PRODUCT);
-  if (!merchantProduct?.merchantAccountId) return "unknown";
+  if (!merchantProduct?.merchantAccountId) return "no-merchant-account";
   const saved = await findMembershipCustomer(
     services.db,
     userId,
@@ -198,12 +218,27 @@ async function sessionOutcome(
     return { keep: "not-this-reservation" };
   if (session.status === "open") {
     // Same close and ownership checks as a new individual checkout uses.
-    const status = await inStep("close-error", () =>
-      closeIndividualCheckout(services.payments, { ...owner, attempt: token, sessionId }),
-    );
-    // Builder closes only an open session with no subscription, so nothing else
-    // to read. `complete` means it was paid just before the close.
-    return status === "expired" ? "closed" : { keep: "plan-running" };
+    const tried = Boolean(session.subscription);
+    const status = await closeIndividualCheckout(services.payments, {
+      ...owner,
+      attempt: token,
+      sessionId,
+    }).catch((error: unknown) => {
+      // A declined card's plan can outlive a refused close; see `declined-open`.
+      throw new StepError(tried ? "declined-open" : "close-error", error);
+    });
+    // Builder answers `expired` only once nothing of the session can be paid, a
+    // declined card's plan included, so nothing else to read. `complete` means
+    // it was paid just before the close.
+    switch (status) {
+      case "expired":
+        return "closed";
+      case "complete":
+        return { keep: "plan-running" };
+      default:
+        status satisfies never;
+        return { keep: "unknown-state" };
+    }
   }
   if (session.status !== "expired" && session.status !== "complete")
     return { keep: "unknown-state" };

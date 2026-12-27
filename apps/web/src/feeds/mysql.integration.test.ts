@@ -811,6 +811,100 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       },
     );
 
+    it("a member whose Rails account the lift names keeps their feed token until a re-erasure", async () => {
+      const { runLegacyFeedTokenImport } = await import("./token-import-run");
+      const email = "lifted-feed@example.test";
+      const run = async (railsUserId: string | null) => {
+        const file = exportFile(`lifted-${railsUserId}.csv`, [
+          // The deleted account at the same address comes first.
+          ["8997", "b".repeat(64), "", feedFixtureHmac(email)],
+          ["8999", "a".repeat(64), "", feedFixtureHmac(email)],
+        ]);
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET railsReturnedUserId = ? WHERE source = 'fixture'",
+          [railsUserId],
+        );
+        return (await runLegacyFeedTokenImport({ file, apply: false })).matchedCbUsers;
+      };
+      await db.execute(
+        "INSERT INTO egghead_User (id, email, fields) VALUES ('u_lifted_feed', ?, ?)",
+        [email, JSON.stringify({ legacyRailsUserId: "8999" })],
+      );
+      await db.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt) VALUES (?, 'fixture', '2026-12-02', '2026-12-01')",
+        [feedFixtureHmac(email)],
+      );
+      try {
+        expect(await run("8999")).toBe(1);
+        expect(await run("8998")).toBe(0);
+        expect(await run(null)).toBe(0);
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET reErasedAt = '2026-12-03' WHERE source = 'fixture'",
+        );
+        expect(await run("8999")).toBe(0);
+      } finally {
+        await db.execute("DELETE FROM egghead_ErasureSuppression WHERE source = 'fixture'");
+        await db.execute("DELETE FROM egghead_User WHERE id = 'u_lifted_feed'");
+      }
+    });
+
+    it("counts a lifted member it still holds, and the working feed they would lose", async () => {
+      const { runLegacyFeedTokenImport } = await import("./token-import-run");
+      const source = "lifted-source@example.test";
+      const target = "unlifted-target@example.test";
+      const file = exportFile("half-lifted.csv", [
+        ["8999", "a".repeat(64), "", feedFixtureHmac(source)],
+      ]);
+      await db.execute("INSERT INTO egghead_User (id, email, fields) VALUES ('u_half', ?, ?)", [
+        target,
+        JSON.stringify({ legacyRailsUserId: "8999" }),
+      ]);
+      try {
+        // Nobody is listed yet, so this gives them a working feed.
+        const first = await runLegacyFeedTokenImport({ file, apply: true });
+        expect(first).toMatchObject({ matchedCbUsers: 1, suppressedByErasure: 0 });
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId) VALUES (?, 'fixture', '2026-12-02', '2026-12-01', '8999'), (?, 'fixture', NULL, NULL, NULL)",
+          [feedFixtureHmac(source), feedFixtureHmac(target)],
+        );
+        const held = {
+          matchedCbUsers: 0,
+          unmatchedRailsUsers: 0,
+          suppressedByErasure: 1,
+          liftedButHeld: { members: 1, activeTokens: 1 },
+          absentFromExport: 1,
+        };
+        expect(await runLegacyFeedTokenImport({ file, apply: false })).toMatchObject(held);
+        expect(
+          await runLegacyFeedTokenImport({ file, apply: true, massRevokeMinimum: 1 }),
+        ).toMatchObject({ ...held, revoked: 1 });
+        // Lifted by a sign-in on both addresses instead: still held, and still shown.
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt = '2026-12-02', railsReturnedAt = NULL, railsReturnedUserId = NULL WHERE source = 'fixture'",
+        );
+        expect(await runLegacyFeedTokenImport({ file, apply: false })).toMatchObject({
+          matchedCbUsers: 0,
+          liftedButHeld: { members: 1, activeTokens: 0 },
+        });
+        // Naming the account on both brings the same feed back.
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt = '2026-12-02', railsReturnedAt = '2026-12-01', railsReturnedUserId = '8999' WHERE source = 'fixture'",
+        );
+        expect(await runLegacyFeedTokenImport({ file, apply: true })).toMatchObject({
+          matchedCbUsers: 1,
+          liftedButHeld: { members: 0, activeTokens: 0 },
+        });
+        const [rows] = await db.query<mysql.RowDataPacket[]>(
+          "SELECT revokedAt FROM egghead_LegacyFeedToken WHERE userId = 'u_half'",
+        );
+        expect(rows).toEqual([{ revokedAt: null }]);
+      } finally {
+        await db.execute("DELETE FROM egghead_LegacyFeedToken WHERE userId = 'u_half'");
+        await db.execute("DELETE FROM egghead_ErasureSuppression WHERE source = 'fixture'");
+        await db.execute("DELETE FROM egghead_User WHERE id = 'u_half'");
+      }
+    });
+
     it("old export refuses before upsert or absent-row revocation", async () => {
       const { runLegacyFeedTokenImport } = await import("./token-import-run");
       const file = join(workDir, "old.csv");

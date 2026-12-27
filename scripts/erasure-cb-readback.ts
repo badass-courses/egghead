@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { erasedSubject, onlyNewSignIn, rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { scalar, keyed, type Snapshot, type Match } from "./erasure-cb-model";
 import {
   queryRows,
@@ -11,7 +11,8 @@ import {
 } from "./erasure-cb-store";
 import { discover, heldOwnSnapshot, targeted, type Discovery } from "./erasure-cb-reads";
 import { inventory } from "./erasure-cb-store";
-import { refuse } from "./erasure-cb-evidence";
+import { errorCode, refuse } from "./erasure-cb-evidence";
+import { heldChanges } from "./erasure-cb-held";
 import { sequence } from "./erasure-cb-sequence";
 import { legacyIndexMarkers, type LegacyIndexAccess } from "./erasure-cb-legacy-index";
 import {
@@ -21,14 +22,50 @@ import {
 } from "./erasure-cb-legacy-index-db";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 const row = z.record(z.string(), scalar),
-  snapshot = z.record(z.string(), z.array(row));
+  snapshot = z.record(z.string(), z.array(row)),
+  change = z.object({ table: z.string(), key: row, before: row, set: row.nullable() });
+/**
+ * What the CourseBuilder writers were doing during a run. Always recorded. The
+ * subscription writer is never paused; only the grant writer can be.
+ */
+export const writersSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("running") }),
+  z.object({ state: z.literal("grant-writer-paused"), reference: z.string() }),
+]);
+export type Writers = z.infer<typeof writersSchema>;
+export function writersFrom(pauseReference: string | undefined): Writers {
+  if (pauseReference === undefined) return { state: "running" };
+  if (!/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(pauseReference))
+    refuse("GRANT_WRITER_PAUSE_REFERENCE_INVALID");
+  return { state: "grant-writer-paused", reference: pauseReference };
+}
+/** A request that was under way at the delete has long ended by then. */
+export const LATER_SCAN_MS = 15 * 60000;
+/** A writer changed the rows while they were being read. Nothing was written. */
+export const isMovingRead = (error: unknown) =>
+  ["TARGET_CLOSURE_DRIFT", "TARGET_REFERENCE_DRIFT"].includes(errorCode(error));
+const deletedPerson = z.object({
+  id: z.string(),
+  hmac: z.string(),
+  changes: z.array(change),
+  // The subject's index selectors, sealed with the plan; absent in pre-index plans.
+  legacyIndex: z
+    .object({
+      railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
+      emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
+    })
+    .optional(),
+});
 export const readbackSchema = z.object({
-  kind: z.literal("readback-v2"),
-  grantWriterPauseReference: z.string(),
+  kind: z.literal("readback-v3"),
+  /** When the apply was over. */
+  savedAt: z.iso.datetime(),
+  writers: writersSchema,
   journal: z.array(
     z.object({
       event: z.string(),
       subject: z.string().optional(),
+      committedAt: z.string().nullable().optional(),
       approvedDeleteSubjects: z.array(z.string()).optional(),
     }),
   ),
@@ -43,23 +80,14 @@ export const readbackSchema = z.object({
     .optional(),
   sentinelGuardLive: z.string(),
   supportFaults: z.array(z.object({ prefix: z.string(), kind: z.string() })),
-  deleted: z.array(
-    z.object({
-      id: z.string(),
-      hmac: z.string(),
-      changes: z.array(z.object({ table: z.string(), key: row, before: row, set: row.nullable() })),
-      // The subject's index selectors, sealed with the plan; absent in pre-index plans.
-      legacyIndex: z
-        .object({
-          railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
-          emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
-        })
-        .optional(),
-    }),
-  ),
+  deleted: z.array(deletedPerson),
+  /** The one person whose COMMIT got no answer. They are under `held` as well. */
+  unanswered: deletedPerson.nullable(),
   held: z.array(
     z.object({ id: z.string(), hmac: z.string(), anchorOnly: z.boolean(), expected: snapshot }),
   ),
+  /** Every change sent in a transaction that was rolled back. */
+  undone: z.array(change),
 });
 export type ReadbackPlan = z.infer<typeof readbackSchema>;
 export const anchorsOnly = (data: Snapshot): Snapshot => ({
@@ -77,6 +105,7 @@ export async function finishReadback(input: {
   reconnect: () => Promise<void>;
   journal: (event: unknown) => Promise<void>;
   readBudget: number;
+  laterScanMs?: number;
   beforeRead?: (
     phase: "held-readback" | "deleted-readback" | "index-readback",
     id: string,
@@ -84,23 +113,25 @@ export async function finishReadback(input: {
   ) => Promise<void>;
   legacyIndex: LegacyIndexAccess;
 }) {
-  const { plan, key, journal } = input;
+  const { key, journal } = input;
+  let plan = input.plan;
   if (plan.source !== input.source || plan.schema !== input.schema)
     refuse("READBACK_SOURCE_OR_SCHEMA_CHANGED");
   const starts = plan.journal.filter((event) => event.event === "apply_started");
   const approvedSubjects = starts[0]?.approvedDeleteSubjects;
   if (starts.length !== 1 || !approvedSubjects) refuse("READBACK_JOURNAL_INCOMPLETE");
   const approved = new Set(approvedSubjects);
-  const committed = new Set(
-    plan.journal.filter((event) => event.event === "user_committed").map((event) => event.subject),
+  const committed = new Map(
+    plan.journal
+      .filter((event) => event.event === "user_committed")
+      .map((event) => [event.subject, event.committedAt ?? null]),
   );
   if (
-    [...committed].some((subject) => !subject || !approved.has(subject)) ||
+    [...committed.keys()].some((subject) => !subject || !approved.has(subject)) ||
     committed.size !== plan.deleted.length ||
     plan.deleted.some((candidate) => !committed.has(keyed(candidate.id, key).slice(0, 16)))
   )
     refuse("READBACK_JOURNAL_INCOMPLETE");
-  const remainingDeleteUsers = [...approved].filter((subject) => !committed.has(subject)).length;
   // Key rotation: the sealed HMACs and markers belong to the apply's key
   // generation. Under any other key they would prove nothing, so a continuation
   // refuses rather than reading a vacuous zero. A plan with sealed HMACs but no
@@ -117,6 +148,45 @@ export async function finishReadback(input: {
   // above already refuses. If it lands during this continuation, the index
   // readback below refuses (LEGACY_INDEX_APPEARED_DURING_APPLY).
   const columns = await inventory(input.getDb());
+  const subjectOf = (person: { id: string }) => keyed(person.id, key).slice(0, 16);
+  // Taken before anything about a person is read.
+  const tooSoon = Date.now() - Date.parse(plan.savedAt) < (input.laterScanMs ?? LATER_SCAN_MS);
+  // One transaction, so one row settles it: nothing else deletes a user, and a
+  // new sign-in gets a new id.
+  const { unanswered } = plan;
+  if (unanswered) {
+    const deleted = !(
+      await queryRows(
+        input.getDb(),
+        "SELECT id FROM egghead_User WHERE id=?",
+        [unanswered.id],
+        5000,
+      )
+    ).length;
+    await journal({
+      event: "unanswered_commit",
+      prefix: unanswered.hmac.slice(0, 16),
+      subject: subjectOf(unanswered),
+      deleted,
+    });
+    if (deleted) {
+      // Their exact time isn't known, so nothing found for them can be shown to be newer.
+      committed.set(subjectOf(unanswered), null);
+      plan = {
+        ...plan,
+        deleted: [...plan.deleted, unanswered],
+        held: plan.held
+          .filter((held) => held.id !== unanswered.id)
+          .map((held) =>
+            Object.assign({}, held, {
+              expected: heldOwnSnapshot(held.expected, held.id, unanswered.changes),
+            }),
+          ),
+      };
+    } else plan = { ...plan, undone: [...plan.undone, ...unanswered.changes] };
+  }
+  const notDeleted = [...approved].filter((subject) => !committed.has(subject));
+  const remainingDeleteUsers = notDeleted.length;
   const pending = new Set<string>();
   await sequence(plan.deleted, async (candidate) => {
     const deadlineAt = performance.now() + input.readBudget;
@@ -194,12 +264,46 @@ export async function finishReadback(input: {
   }
   const remaining = await discover(input.getDb(), columns, key, {
     requiredHashes: plan.deleted.map((candidate) => candidate.hmac),
-    requiredSubjects: plan.deleted.map(({ id, hmac }) => ({ id, hmac })),
+    requiredSubjects: plan.deleted.map(erasedSubject),
   });
-  const erasedHashes = new Set(plan.deleted.map((candidate) => candidate.hmac));
-  const findings = rediscoveryFindings(remaining, erasedHashes);
+  const findings = rediscoveryFindings(
+    remaining,
+    new Map(plan.deleted.map((person) => [person.hmac, committed.get(subjectOf(person)) ?? null])),
+  );
   await journal({ event: "rediscovery", ...findings });
-  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+
+  // The answer for each person, so nobody has to put it together from the rest.
+  // Before the held people are compared: a difference there stops the scan.
+  const people = plan.deleted.map((person) => {
+    const prefix = person.hmac.slice(0, 16);
+    const why = [
+      ...(tooSoon ? ["too_soon"] : []),
+      ...(findings.scanBlockers ? ["scan_incomplete"] : []),
+      ...(pending.has(person.id) ? ["not_read"] : []),
+      ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
+    ];
+    return { prefix, subject: subjectOf(person), why };
+  });
+  await journal({
+    event: "people_done",
+    done: people
+      .filter(({ why }) => !why.length)
+      .map(({ prefix, subject }) => ({ prefix, subject })),
+    notDone: [
+      ...people.filter(({ why }) => why.length),
+      ...notDeleted.map((subject) => ({
+        subject,
+        // Their COMMIT could still be under way.
+        why: [
+          ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
+          "not_deleted",
+        ],
+      })),
+    ],
+  });
+
+  const pendingCodes = new Map<string, string>();
+  let heldDataChanged = 0;
   await sequence(plan.held, async (held) => {
     const deadlineAt = performance.now() + input.readBudget;
     try {
@@ -233,9 +337,28 @@ export async function finishReadback(input: {
           deadlineAt,
         });
       }
-      if (keyed(held.expected, key) !== keyed(heldOwnSnapshot(after, held.id), key))
-        refuse("HELD_DATA_READBACK_DRIFT");
+      const changed = heldChanges({
+        columns,
+        expected: held.expected,
+        now: heldOwnSnapshot(after, held.id),
+        committed: plan.deleted.flatMap((candidate) => candidate.changes),
+        undone: plan.undone,
+      });
+      if (changed.pass.length) refuse("HELD_DATA_READBACK_DRIFT");
+      if (changed.others.length) {
+        heldDataChanged++;
+        await journal({
+          event: "held_data_changed",
+          subject: keyed(held.id, key).slice(0, 16),
+          tables: changed.others,
+        });
+      }
     } catch (error) {
+      if (isMovingRead(error)) {
+        pending.add(held.id);
+        pendingCodes.set(held.id, errorCode(error));
+        return;
+      }
       if (!isReadBudgetError(error)) throw error;
       pending.add(held.id);
       await input.reconnect();
@@ -245,15 +368,18 @@ export async function finishReadback(input: {
     journal({
       event: "readback_pending",
       subject: keyed(id, key).slice(0, 16),
-      code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+      code: pendingCodes.get(id) ?? "TRANSACTION_READ_BUDGET_EXCEEDED",
       cleanupAuthorized: false,
     }),
   );
 
+  // Only now: what the scan found is about erased people, and the held ones
+  // had to be compared either way.
+  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
   if (pending.size || remainingDeleteUsers) {
     await journal({
       event: "readback_incomplete",
-      grantWriterPauseReference: plan.grantWriterPauseReference,
+      writers: plan.writers,
       remainingDeleteUsers,
       pending: pending.size,
       cleanupAuthorized: false,
@@ -265,7 +391,8 @@ export async function finishReadback(input: {
     resumed: true,
     remainingDeleteUsers,
     sentinelGuardLive: plan.sentinelGuardLive,
-    grantWriterPauseReference: plan.grantWriterPauseReference,
+    writers: plan.writers,
+    heldDataChanged,
     heldBillingChecked: false,
     supportFaults: plan.supportFaults,
     destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),

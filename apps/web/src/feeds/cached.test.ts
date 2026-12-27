@@ -48,6 +48,12 @@ describe("/i/:slug/rss.xml cache boundary (judge #15)", () => {
 
 const guids = (xml: string | null) => xml?.match(/<guid[^>]*>[^<]*<\/guid>/g);
 
+// Both addresses share one cache entry, under the current one's tag.
+const tagged = (kind: string, now: string) => [
+  ["egghead-content"],
+  [`egghead-feed:${kind}:${now}`],
+];
+
 describe("instructor feeds at a former address", () => {
   const former = [
     ["hiro", "hiroko-nishimura"],
@@ -55,6 +61,8 @@ describe("instructor feeds at a former address", () => {
     ["kentcdodds", "kent-c-dodds"],
     ["matias-francisco-hernandez-arellano", "matias-hernandez"],
   ] as const;
+
+  beforeEach(() => cacheTag.mockClear());
 
   it.each(former)("/i/%s/rss.xml has the same items as /i/%s/rss.xml", async (old, now) => {
     const { instructorPodcastXml } = await import("./cached");
@@ -64,6 +72,7 @@ describe("instructor feeds at a former address", () => {
         : null,
     );
     const xml = await instructorPodcastXml(old);
+    expect(cacheTag.mock.calls).toEqual(tagged("instructor-podcast", now));
     expect(guids(xml)).toEqual(["<guid>https://egghead.io/lessons/a</guid>"]);
     expect(guids(xml)).toEqual(guids(await instructorPodcastXml(now)));
   });
@@ -75,6 +84,7 @@ describe("instructor feeds at a former address", () => {
       entries: [],
     }));
     const xml = await instructorFeedXml(old);
+    expect(cacheTag.mock.calls).toEqual(tagged("instructor", now));
     expect(memberFeed).toHaveBeenLastCalledWith(now);
     expect(xml).toContain(`/instructors/${now}?`);
     expect(xml).toBe(await instructorFeedXml(now));

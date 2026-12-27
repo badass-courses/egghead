@@ -516,23 +516,6 @@ export async function getCoursesForPost(postId: string) {
 }
 
 /**
- * Get all post IDs
- */
-export async function getAllPostIds() {
-	return await db.query.contentResource
-		.findMany({
-			where: and(
-				livePost(),
-				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'lesson'`,
-			),
-			columns: {
-				id: true,
-			},
-		})
-		.then((posts) => posts.map((post) => post.id))
-}
-
-/**
  * Get total count of all minimal posts (for pagination)
  */
 export async function countAllMinimalPosts(

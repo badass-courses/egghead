@@ -4,6 +4,9 @@ import { revalidatePath, revalidateTag } from 'next/cache'
 import { redirect } from 'next/navigation'
 import { courseBuilderAdapter } from '@/db'
 import { inngest } from '@/inngest/inngest.server'
+import type { PostAction, PostUpdate } from '@/lib/posts'
+import { PostWriteRefusal } from '@/lib/posts-new-query'
+import { updatePost } from '@/lib/posts/write'
 import { getServerAuthSession } from '@/server/auth'
 import { requireContentEditor } from '@/server/require-editor'
 
@@ -35,6 +38,20 @@ export async function reprocessTranscript({
 			},
 			user: session.user,
 		})
+	}
+}
+
+/**
+ * updatePost for the editor. Production hides the text of a thrown error, so
+ * a refusal the author can act on comes back as a value.
+ */
+export async function savePost(input: PostUpdate, action?: PostAction) {
+	await requireContentEditor()
+	try {
+		return { post: await updatePost(input, action) }
+	} catch (error) {
+		if (error instanceof PostWriteRefusal) return { refused: error.message }
+		throw error
 	}
 }
 

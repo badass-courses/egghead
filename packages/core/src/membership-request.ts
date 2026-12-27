@@ -61,6 +61,8 @@ export type MembershipRequest =
       discount?: { selection: string; key: string } | undefined;
       /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
       lapsedReturner?: true | undefined;
+      /** Pinned per attempt, so a replayed create sends the same parameters. */
+      expiresAt?: number | undefined;
     }
   | {
       action: "expire";
@@ -84,6 +86,16 @@ export type MembershipRequest =
    * writes no metadata. */
   | {
       action: "adopted-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** The owner of a plan bought on the old site, which Rails still bills. Web
+   * proves the imported owner; the builder proves the Stripe facts and writes no
+   * metadata. */
+  | {
+      action: "rails-portal";
       userId: string;
       customerId: string;
       subscriptionId: string;

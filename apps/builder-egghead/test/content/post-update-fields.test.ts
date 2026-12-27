@@ -28,7 +28,7 @@ vi.mock("@/db", () => ({
   },
 }));
 vi.mock("@/lib/egghead", () => ({
-  getEggheadUserProfile: vi.fn(),
+  getEggheadUserProfile: async () => ({ id: 77 }),
   syncEggheadResourceInstructor: vi.fn(),
   writeLegacyTaggingsToEgghead: vi.fn(),
   clearLessonPublishedAt: mocks.cleared,
@@ -192,7 +192,11 @@ it("keeps the default Rails publication clock and version mirror", async () => {
   const input = PostUpdateSchema.parse(edit({ state: "published" }));
   await updatePost(input, "publish");
   expect(mocks.published).toHaveBeenCalledWith(STORED_LESSON_ID, expect.any(String));
-  expect(mocks.copyVersion).toHaveBeenCalledWith(STORED_LESSON_ID, "Post metadata updated");
+  expect(mocks.copyVersion).toHaveBeenCalledWith({
+    eggheadLessonId: STORED_LESSON_ID,
+    eggheadUserId: 77,
+    versionNote: "Post metadata updated",
+  });
   await updatePost(input, "unpublish");
   expect(mocks.cleared).toHaveBeenCalledWith(STORED_LESSON_ID);
 });

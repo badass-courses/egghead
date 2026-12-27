@@ -122,12 +122,12 @@ it('the portal refuses a team signup as the managed plan: it names no user', asy
 
 const { egghead_team: _team, ...bulkWithoutTeam } = teamOrder
 const badTeamTags = [
-	['no egghead_team', bulkWithoutTeam],
-	['a wrong egghead_team', { ...teamOrder, egghead_team: 'team-volume-v0' }],
-	['bulk false with egghead_team', { ...teamOrder, bulk: 'false' }],
+	['bulk true and no egghead_team', bulkWithoutTeam],
+	['bulk true and a wrong egghead_team', { ...teamOrder, egghead_team: 'team-volume-v0' }],
+	['bulk false and egghead_team', { ...teamOrder, bulk: 'false' }],
 ] as const
 
-it.each(badTeamTags)('the portal refuses a bulk plan with %s, managed or ended', async (_, metadata) => {
+it.each(badTeamTags)('the portal refuses a plan with %s, managed or ended', async (_, metadata) => {
 	const f = fixture()
 	f.plans.mockResolvedValueOnce({ has_more: false, data: [{ ...f.plan, metadata }] })
 	expect((await f.send(portal)).status).toBe(503)

@@ -1,5 +1,5 @@
 import { inngest } from '@/inngest/inngest.server'
-import { getEventOrEventSeries } from '@/lib/events-query'
+import { getEventOrEventSeries } from '@/lib/events-read'
 import { addUserToGoogleCalendarEvent } from '@/lib/google-calendar'
 
 import { FULL_PRICE_COUPON_REDEEMED_EVENT } from '@coursebuilder/core/events/commerce'

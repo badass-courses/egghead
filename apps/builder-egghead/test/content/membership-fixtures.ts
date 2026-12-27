@@ -318,6 +318,12 @@ export const apexProfile = {
 	...profile,
 	default_return_url: apex + '/profile',
 	metadata: { egghead_portal: 'egghead-individual-apex-v1' },
+	features: { ...profile.features, invoice_history: { enabled: true } },
+}
+export const apexCancelProfile = {
+	...cancelProfile,
+	default_return_url: apex + '/profile',
+	metadata: { egghead_portal: 'egghead-individual-apex-cancel-v1' },
 }
 
 export function teamFixture(signedIn: boolean, interval: ProInterval = 'annual', quantity = 5) {

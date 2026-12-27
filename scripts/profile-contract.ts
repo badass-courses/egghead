@@ -9,6 +9,7 @@ import {
 import {
   escapeMysqlLikePattern,
   PRIVATE_PROFILE_ACCOUNTS_SQL,
+  PRIVATE_PROFILE_USER_SQL,
   OWNER_SCOPED_NAME_UPDATE_SQL,
   PUBLISHED_COMPLETION_STATS_SQL,
   PUBLISHED_LEARNING_DAYS_SQL,
@@ -17,6 +18,7 @@ import {
 } from "../apps/web/src/profile/data";
 import {
   githubDisconnectResultForAffectedRows,
+  memberGithubState,
   OWNER_AUTH_ACCOUNTS_FOR_UPDATE_SQL,
   OWNER_SCOPED_GITHUB_DISCONNECT_SQL,
   planOwnerGithubDisconnect,
@@ -481,6 +483,26 @@ const checks = [
       disconnectAllowed: false,
       blockedReason: null,
     },
+  ),
+  assertDeepEqual(
+    "existing members see whether GitHub is linked, and a disconnect always wins",
+    [
+      memberGithubState({ accounts: [{ provider: "github" }], disconnected: false }),
+      memberGithubState({ accounts: [{ provider: "egghead" }], disconnected: false }),
+      memberGithubState({ accounts: [{ provider: "github" }], disconnected: true }),
+      memberGithubState({ accounts: [], disconnected: true }),
+    ],
+    ["connected", "not-connected", "disconnected", "disconnected"],
+  ),
+  assertIncludes(
+    "the private profile asks only whether the disconnect note is there",
+    PRIVATE_PROFILE_USER_SQL,
+    "JSON_CONTAINS_PATH(user.fields, 'one', '$.githubDisconnectedAt')",
+  ),
+  assertNotIncludes(
+    "the private profile does not select flexible fields",
+    PRIVATE_PROFILE_USER_SQL.replace("JSON_CONTAINS_PATH(user.fields,", ""),
+    "fields",
   ),
   assertIncludes(
     "disconnect account read is scoped to the owner",

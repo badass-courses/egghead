@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { RenewalSql } from "../renewal/journal";
+import type { RenewalRecipient } from "../renewal/recipient";
 import { isUsableSuppressionKey, prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 
 const recipient = {
@@ -23,11 +24,16 @@ afterEach(() => {
 function postmark(status: number, body: unknown) {
   return vi.fn<typeof fetch>(async () => new Response(JSON.stringify(body), { status }));
 }
-const prepare = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
+const prepare = (
+  fetchEmail: typeof fetch,
+  db: RenewalSql = noTombstones,
+  to: RenewalRecipient = recipient,
+  subscriptionCreated = 1_700_000_000,
+) =>
   prepareStripeReceipt({
-    recipient,
+    recipient: to,
     facts,
-    subscriptionCreated: 1_700_000_000,
+    subscriptionCreated,
     db,
     apiKey: "synthetic-postmark-token",
     suppressionKey: SUPPRESSION_KEY,
@@ -88,10 +94,70 @@ describe("receipt transport", () => {
     enable();
     const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
     const tombstoned = {
-      execute: async () => [[{ liftedAt: null, reErasedAt: null }], []],
+      execute: async () => [
+        [{ liftedAt: null, railsReturnedAt: null, railsReturnedUserId: null, reErasedAt: null }],
+        [],
+      ],
     };
     expect(await send(fetchEmail, tombstoned)).toEqual({ status: "erased" });
     expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("an address that can't be hashed throws before any claim, and isn't called erased", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    await expect(prepare(fetchEmail, noTombstones, { ...recipient, email: " \t" })).rejects.toThrow(
+      "Receipt suppression lookup unavailable",
+    );
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("a plan that starts after our clock throws before any claim, and isn't called erased", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    const at = (created: number) => prepare(fetchEmail, noTombstones, recipient, created);
+    await expect(at(1_800_000_001)).rejects.toThrow("Receipt suppression lookup unavailable");
+    expect(await at(1_800_000_000)).toMatchObject({ status: "ready" });
+  });
+  describe("a lifted owner whose plan is older than the lift", () => {
+    const lifted = {
+      liftedAt: new Date(1_790_000_000_000),
+      railsReturnedAt: new Date(1_780_000_000_000),
+      railsReturnedUserId: "20",
+      reErasedAt: null,
+    };
+    const ready = async (legacyUserId: string | null, execute: RenewalSql["execute"]) => {
+      enable();
+      const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+      const prepared = await prepare(fetchEmail, { execute }, { ...recipient, legacyUserId });
+      return { prepared, fetchEmail };
+    };
+    it("gets a receipt for the plan of the account the lift names", async () => {
+      const { prepared, fetchEmail } = await ready("20", async () => [[lifted], []]);
+      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
+      expect(await prepared.deliver()).toBe("sent");
+      expect(fetchEmail).toHaveBeenCalledTimes(1);
+    });
+    it.each([
+      ["another account", "21"],
+      ["nobody with a Rails id", null],
+    ])("gets nothing for a plan owned by %s", async (_case, legacyUserId) => {
+      const { prepared, fetchEmail } = await ready(legacyUserId, async () => [[lifted], []]);
+      expect(prepared).toEqual({ status: "erased" });
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
+    it.each([
+      ["an unreadable return time", { railsReturnedAt: "soon" }],
+      ["an unreadable account", { railsReturnedUserId: 20 }],
+      ["an unreadable lift time", { liftedAt: new Date(Number.NaN) }],
+      ["a missing column", { railsReturnedAt: undefined }],
+    ])("a row with %s throws before any claim, so the job retries", async (_case, change) => {
+      enable();
+      const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+      const db = { execute: async () => [[{ ...lifted, ...change }], []] };
+      await expect(prepare(fetchEmail, db, { ...recipient, legacyUserId: "20" })).rejects.toThrow(
+        "Receipt suppression lookup unavailable",
+      );
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
   });
   it.each([
     [401, {}, { status: "refused" }],
