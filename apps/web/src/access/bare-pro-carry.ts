@@ -52,7 +52,10 @@ export interface CarryCheck {
   readonly listed: readonly string[];
   /** The ones who pass here, so this import gives them the grant. */
   readonly given: ReadonlySet<string>;
+  /** Every reason found here for each of the others. */
   readonly problems: readonly CarryProblem[];
+  /** The ones who pass every check here but the sign-in, given or not. */
+  readonly notSignedIn: readonly string[];
   /** Named plans that neither the export nor any grant knows. They open nothing. */
   readonly unknownPlans: readonly string[];
 }
@@ -136,6 +139,8 @@ export function checkCarried(input: {
   /** Every `pro` holder, and whether they signed in within the window. */
   readonly signedInLately: ReadonlyMap<string, boolean>;
   readonly plansOf: (railsUserId: string) => CarryPlans;
+  /** Someone said yes to the people whose only problem is the sign-in. */
+  readonly giveNotSignedIn: boolean;
 }): CarryCheck {
   const problemsOf = (id: string): readonly CarryProblem[] => {
     if (input.orphanIds.has(id)) return [carryProblem(id, "deleted_in_rails")];
@@ -143,20 +148,26 @@ export function checkCarried(input: {
     if (input.blockedIds.has(id)) return [carryProblem(id, "erased_or_suppressed")];
     const lately = input.signedInLately.get(id);
     if (lately === undefined) return [carryProblem(id, "not_pro_in_rails")];
-    if (!lately) return [carryProblem(id, "not_signed_in_lately")];
     const { running, notTheirs } = input.plansOf(id);
     return [
+      ...(lately ? [] : [carryProblem(id, "not_signed_in_lately")]),
       ...(running.length > 0 ? [carryProblem(id, "plan_not_over", running)] : []),
       ...(notTheirs.length > 0 ? [carryProblem(id, "plan_not_theirs", notTheirs)] : []),
     ];
   };
   const listed = [...input.listed].toSorted((a, b) => Number(a) - Number(b));
-  const problems = listed.flatMap(problemsOf);
+  const found = listed.map((id) => ({ id, problems: problemsOf(id) }));
+  const notSignedIn = found.flatMap(({ id, problems: [first, ...others] }) =>
+    first?.reason === "not_signed_in_lately" && others.length === 0 ? [id] : [],
+  );
+  const opened = new Set(input.giveNotSignedIn ? notSignedIn : []);
+  const problems = found.flatMap((person) => (opened.has(person.id) ? [] : person.problems));
   const refused = new Set(problems.map((problem) => problem.railsUserId));
   return {
     listed,
     given: new Set(listed.filter((id) => !refused.has(id))),
     problems,
+    notSignedIn,
     unknownPlans: [...new Set(listed.flatMap((id) => input.plansOf(id).unknown))].toSorted(),
   };
 }

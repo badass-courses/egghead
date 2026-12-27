@@ -6051,6 +6051,181 @@ void describe(
         query("SELECT * FROM egghead_Entitlement WHERE userId = ? ORDER BY id", [id]),
       ]);
     }
+    void test("--accept-carry-not-signed-in: the CLI gives exactly the people the yes names, also after a stop halfway", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-quiet-"));
+      try {
+        const people = ["153", "154", "155"];
+        const lines = people.flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: person === "153" ? "2020-01-02" : null },
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "quiet.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const list = path.join(dir, "list.txt");
+        await writeFile(list, "153\n154\n155\n", { mode: 0o600 });
+        const dry = (out: string, extra: readonly string[]) =>
+          cliRaw([
+            "--export",
+            file,
+            "--out",
+            path.join(dir, out),
+            ...FIXTURE_ACCEPT_ARGS,
+            ...extra,
+          ]);
+        const carry = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=3",
+          "--carry-bare-pro",
+          list,
+        ];
+        const yes = (named: readonly string[]) => [
+          "--accept-carry-not-signed-in",
+          run.railsIdListSha256(named),
+        ];
+        const granted = () =>
+          query(
+            "SELECT sourceId FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL ORDER BY sourceId",
+          ).then((rows) => rows.map((row) => row["sourceId"]));
+
+        assert.equal((await dry("alone", yes(people))).code, 64, "a yes without the list");
+        const asked = await dry("asked", carry);
+        assert.match(asked.stderr, /gate FAIL/);
+        const sha = run.railsIdListSha256(people);
+        assert.ok(asked.stderr.includes(`carry_not_signed_in 3 (sha256 ${sha})`), asked.stderr);
+        assert.match((await dry("fewer", [...carry, ...yes(["153", "154"])])).stderr, /gate FAIL/);
+        assert.match(
+          (await dry("more", [...carry, ...yes([...people, "156"])])).stderr,
+          /gate FAIL/,
+        );
+
+        const all = [...carry, ...yes(people)];
+        const ready = await dry("out", all);
+        assert.match(ready.stderr, /gate pass/, ready.stderr);
+        const planSha = await planShaIn(path.join(dir, "out"));
+        const write = (extra: readonly string[], mode = "--apply") =>
+          dry("out", [
+            mode,
+            "--expect-plan",
+            planSha,
+            "--confirm-database",
+            database,
+            "--batch-size",
+            "1",
+            ...extra,
+          ]);
+        const without = await write(carry);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        assert.deepEqual(await granted(), []);
+        const accounts = () =>
+          query("SELECT id FROM egghead_User WHERE id IN (?)", [
+            people.map((person) => ids.user(person)),
+          ]).then((rows) => rows.length);
+        // One of them is erased after the dry run: nothing is written for anybody.
+        const unblock = () => query("DELETE FROM egghead_ErasureSuppression");
+        await block("u154@example.test");
+        const late = await write(all);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /erased_or_suppressed 1/);
+        assert.deepEqual([await granted(), await accounts()], [[], 0]);
+        await unblock();
+
+        // Stop right after the first of the three grants.
+        const plan = parsePlan(await readFile(path.join(dir, "out", "plan.json"), "utf8"));
+        const firstGrant = plan.ops.findIndex(
+          (op) =>
+            op.kind === "entitlement_grant" &&
+            people.some((person) => op.entitlement.metadata["railsUserId"] === person),
+        );
+        assert.ok(firstGrant >= 0);
+        const stopped = await write([...all, "--max-batches", String(firstGrant + 1)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const [done, ...more] = await granted();
+        assert.equal(more.length, 0);
+        const waiting = people.find((person) => person !== done);
+        assert.ok(typeof done === "string" && waiting);
+
+        // A resume asks everything again, whichever of them it is about.
+        const forgot = await write(carry, "--resume");
+        assert.equal(forgot.code, 1);
+        assert.match(forgot.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        await block(`u${waiting}@example.test`);
+        const erased = await write(all, "--resume");
+        assert.equal(erased.code, 1);
+        assert.match(erased.stderr, /erased_or_suppressed 1/);
+        await unblock();
+        await block(`u${done}@example.test`);
+        assert.equal((await write(all, "--resume")).code, 1);
+        await unblock();
+        const buy = () =>
+          query(
+            "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('stripe_ent_quiet', 'egghead_all_access_subscription', ?, 'stripe_subscription', 'fixture', '{}')",
+            [ids.user(done)],
+          );
+        const refund = () => query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_quiet'");
+        await buy();
+        const bought = await write(all, "--resume");
+        assert.equal(bought.code, 1);
+        assert.match(bought.stderr, /has_other_access 1/);
+        await refund();
+        assert.deepEqual(await granted(), [done], "none of these wrote anything");
+
+        const applied = await write(all, "--resume");
+        assert.equal(applied.code, 0, applied.stderr);
+        assert.deepEqual(await granted(), people);
+        const every = await query(
+          "SELECT userId FROM egghead_Entitlement WHERE userId IN (?) ORDER BY userId",
+          [people.map((person) => ids.user(person))],
+        );
+        assert.deepEqual(
+          every.map((row) => row["userId"]),
+          people.map((person) => ids.user(person)).toSorted(),
+          "one row each, open or closed",
+        );
+        // The check after the apply knows the yes, and says what changed while it ran.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(dir, "out", "cursor.json"), "utf8"));
+        const verified = async (named: readonly string[]) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: {
+              carryBarePro: parseCarryBarePro(people.join("\n")),
+              acceptCarryNotSignedIn: run.railsIdListSha256(named),
+            },
+          });
+          return [
+            verify.remainingOps,
+            verify.carriedWithoutGrant,
+            verify.carryProblems.map((entry) => `${entry.railsUserId} ${entry.reason}`),
+          ];
+        };
+        assert.deepEqual(await verified(people), [0, [], []]);
+        const late3 = people.map((person) => `${person} not_signed_in_lately`);
+        assert.deepEqual(await verified(["153"]), [0, [], late3]);
+        await buy();
+        assert.deepEqual(await verified(people), [0, [], [`${done} has_other_access`]]);
+        await refund();
+        const access = people.map((person) => runtimeAccess(ids.user(person), 555, clock));
+        assert.ok((await Promise.all(access)).every((entry) => entry.granted));
+        assert.match((await dry("again", all)).stderr, /: 0 changes;.*gate pass/);
+        const next = await dry("next", carry.slice(0, 2));
+        assert.match(next.stderr, /: 0 changes;.*gate pass/, "the next import keeps them");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     void test("--carry-bare-pro: the CLI gives the checked people Pro, and an active one nobody looked at stops the run", async () => {
       await resetToJuly();
       const dir = await mkdtemp(path.join(tmpdir(), "access-delta-carry-"));

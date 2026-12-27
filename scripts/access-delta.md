@@ -136,7 +136,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
-   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
+   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-carry-not-signed-in`, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
    - the export is older than `--max-export-age` (default `2h`; accepts `90m`, `2h`, `1d`) or dated in the future;
    - a fresh read of CourseBuilder no longer produces the same plan, or other rows and seats are left to the grant writer than in the reviewed run (`writerPlans.kept.sha256`);
    - the gate fails.
@@ -286,13 +286,17 @@ The import believes nothing on the list. It fails the gate and says why (`proCro
 | `not_in_export`        | The export has no such user.                                                                                |
 | `deleted_in_rails`     | There are grant lines, but the account is gone.                                                             |
 | `not_pro_in_rails`     | Rails has no `pro` role for them.                                                                           |
-| `not_signed_in_lately` | No sign-in within `--bare-pro-active-days`.                                                                 |
+| `not_signed_in_lately` | No sign-in within `--bare-pro-active-days`. See below.                                                      |
 | `plan_not_over`        | One of their plans isn't over. See below.                                                                   |
 | `plan_not_theirs`      | The line names a plan that is somebody else's, in the export or on a grant.                                 |
 | `identity_unresolved`  | The import can't match or make their CourseBuilder user.                                                    |
 | `erased_or_suppressed` | They are [on the block list](#people-on-the-block-list), or an account of theirs was emptied by an erasure. |
 | `has_other_access`     | Something else gives them access after this plan, on any account of theirs, so they don't need the grant.   |
 | `not_given`            | They would not have the grant after this plan. This is a bug: do not apply.                                 |
+
+`carried.problems` lists every reason, so somebody can be there twice. While a plan of theirs isn't settled, the last four reasons can still be missing.
+
+**No recent sign-in.** `carried.notSignedIn` lists the people whose line would pass except for the sign-in, with their number and a sha256. They get the grant only with `--accept-carry-not-signed-in <carried.notSignedIn.sha256>`, a yes to exactly those people. With one person more or fewer, or any other sha256, none of them is given and the gate fails. The yes opens nothing else: another reason still refuses, and the dry run shows it before anybody says yes (`carried.problems`). Settle those first, because taking somebody off the list changes the sha256. The dry run with the yes is a plan of its own: read all of it before the apply, also what it says about people off the list. It also leaves `--bare-pro-active-days` alone, so nobody off the list gets a grant from it and `activeWithoutAccess` stays the same.
 
 **When a plan is over.** The import looks at every plan of theirs: each one in the export, with or without a seat, and each one it only knows from a grant, open or closed. No plan passes while a grant of it is open, also a colleague's, while it is on the exhausted list, or while Rails has it as `active` or `trialing` with its period end ahead. Naming it doesn't change that. Apart from that, a plan passes in one of two ways:
 

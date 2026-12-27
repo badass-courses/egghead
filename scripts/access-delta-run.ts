@@ -105,6 +105,8 @@ export interface AnalyzeOptions {
   readonly writerPlans?: WriterPlanOptions;
   /** `--carry-bare-pro`: people, and their plans somebody saw canceled at Stripe. */
   readonly carryBarePro?: CarryList;
+  /** `--accept-carry-not-signed-in`: the sha256 of exactly those people on that list. */
+  readonly acceptCarryNotSignedIn?: string | null;
   /** How long after the export an apply may still run. Default `DEFAULT_MAX_EXPORT_AGE_MS`. */
   readonly maxExportAgeMs?: number;
 }
@@ -1006,7 +1008,7 @@ export function analyze(
   const pass = options.pass ?? "full";
   // The planner holds them itself; the comparisons below must not miss them either.
   const unblocked = withoutPeople(railsExport, new Set(snapshot.blocked.railsUserIds));
-  const planOptions = {
+  const listOptions = {
     ...(options.seatFlagRulings === undefined ? {} : { seatFlagRulings: options.seatFlagRulings }),
     ...(options.legacyStaleDays === undefined ? {} : { legacyStaleDays: options.legacyStaleDays }),
     ...(options.bareProActiveDays === undefined
@@ -1019,7 +1021,18 @@ export function analyze(
     ...(options.carryBarePro === undefined ? {} : { carryBarePro: options.carryBarePro }),
   };
   const nowIso = new Date(nowMs).toISOString();
-  const fullPlan = computeDeltaPlan(railsExport, snapshot, nowMs, planOptions);
+  const listPlan = computeDeltaPlan(railsExport, snapshot, nowMs, listOptions);
+  const { notSignedIn } = listPlan.carry;
+  const withNotSignedIn = { ...listOptions, carryNotSignedIn: true };
+  // The plan with them. Made without a yes too, to find what else is against them.
+  const theirPlan =
+    notSignedIn.length === 0
+      ? null
+      : computeDeltaPlan(railsExport, snapshot, nowMs, withNotSignedIn);
+  const isAccepted =
+    theirPlan !== null && options.acceptCarryNotSignedIn === railsIdListSha256(notSignedIn);
+  const fullPlan = isAccepted ? theirPlan : listPlan;
+  const planOptions = isAccepted ? withNotSignedIn : listOptions;
   const forPass = (ops: readonly DeltaOp[]) =>
     pass === "identity" ? ops.filter((op) => IDENTITY_OP_KINDS.has(op.kind)) : ops;
   const plan: DeltaPlan = { ...fullPlan, ops: forPass(fullPlan.ops) };
@@ -1056,6 +1069,21 @@ export function analyze(
     };
   }
 
+  // Without the yes: the sign-in for each of them, and what their grant would run into.
+  const carryRefusals = () => {
+    if (theirPlan === null || isAccepted) return carryProblems(railsExport, plan, simulated, nowMs);
+    const theirs = new Set(notSignedIn);
+    // One person's reasons together.
+    return [
+      ...listPlan.carry.problems.filter((problem) => theirs.has(problem.railsUserId)),
+      ...carryProblems(
+        railsExport,
+        theirPlan,
+        simulateApply(snapshot, theirPlan.ops, nowIso),
+        nowMs,
+      ),
+    ].toSorted((a, b) => byRailsId(a.railsUserId, b.railsUserId));
+  };
   const active =
     pass === "identity"
       ? { without: [], partly: [] }
@@ -1115,7 +1143,7 @@ export function analyze(
         ? []
         : coveredWithoutAccountGrant(plan.coveredLegacy, simulated, nowMs, removals),
     openManagedRows: pass === "identity" ? [] : openManagedRows(unblocked, plan, snapshot),
-    carryProblems: pass === "identity" ? [] : carryProblems(railsExport, plan, simulated, nowMs),
+    carryProblems: pass === "identity" ? [] : carryRefusals(),
     carriedWithGrant: carriedWithGrant(railsExport, plan, simulated, nowMs),
     blockedPeople: blockedPeople(railsExport, snapshot, nowMs, options.bareProActiveDays),
     opsOnBlocked: opsOnBlocked(railsExport, plan.ops, snapshot),
@@ -1492,6 +1520,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       mappedPlanRulings: {},
       carryBareProSha256: null,
       carryBareProCount: 0,
+      acceptCarryNotSignedIn: null,
       acceptActiveWithoutAccess: null,
       acceptBlockedPeople: null,
       acceptFirstBacking: {},
@@ -1841,6 +1870,13 @@ export function buildReceipt(
       byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
       people: analysis.carryProblems,
     },
+    /** They pass every check of the list but the sign-in; `problems` has what their grant would run into. */
+    notSignedIn: {
+      count: plan.carry.notSignedIn.length,
+      sha256: railsIdListSha256(plan.carry.notSignedIn),
+      acceptedSha256: gate.acceptCarryNotSignedIn,
+      railsUserIds: plan.carry.notSignedIn,
+    },
     /** Named as canceled, but neither the export nor any grant knows them. They open nothing. */
     unknownPlans: {
       count: plan.carry.unknownPlans.length,
@@ -1986,6 +2022,17 @@ export function buildReceipt(
     if (carried.count !== carried.railsUserIds.length) {
       failures.push(
         `--carry-bare-pro names ${carried.count} people, but the plan read ${carried.railsUserIds.length}. This is a bug: do not apply`,
+      );
+    }
+    const { notSignedIn } = carried;
+    const hasYes = notSignedIn.acceptedSha256 !== null;
+    if (hasYes ? notSignedIn.sha256 !== notSignedIn.acceptedSha256 : notSignedIn.count > 0) {
+      failures.push(
+        `${notSignedIn.count} people on --carry-bare-pro pass every check of the list but the sign-in (proCrossCheck.carried.notSignedIn)` +
+          (hasYes
+            ? ", and the yes is to another list, so none of them is given; "
+            : ". They are given only if somebody says yes to exactly them; ") +
+          "first settle what their grant would run into (carried.problems), then check the list and pass --accept-carry-not-signed-in with its sha256",
       );
     }
     if (carried.problems.count > 0) {

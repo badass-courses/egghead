@@ -125,7 +125,7 @@ function usage(message?: string): never {
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
-      "[--carry-bare-pro <file>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] " +
+      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -340,6 +340,7 @@ async function main() {
       exhausted: { type: "string" },
       "mapped-plan": { type: "string", multiple: true },
       "carry-bare-pro": { type: "string" },
+      "accept-carry-not-signed-in": { type: "string" },
       "accept-active-without-access": { type: "string" },
       "accept-blocked-people": { type: "string" },
       "max-identity-ops": { type: "string" },
@@ -399,6 +400,10 @@ async function main() {
   if (pass === "identity" && values["carry-bare-pro"] !== undefined) {
     usage("--identity-pass writes no grants; drop --carry-bare-pro");
   }
+  const acceptCarryNotSignedIn = values["accept-carry-not-signed-in"] ?? null;
+  if (acceptCarryNotSignedIn !== null && values["carry-bare-pro"] === undefined) {
+    usage("--accept-carry-not-signed-in is about people on --carry-bare-pro; pass that file too");
+  }
   const carry =
     values["carry-bare-pro"] === undefined
       ? null
@@ -432,6 +437,7 @@ async function main() {
     mappedPlanRulings: Object.fromEntries(planRulings),
     carryBareProSha256: carry?.sha256 ?? null,
     carryBareProCount: carry?.list.size ?? 0,
+    acceptCarryNotSignedIn,
     acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
     acceptBlockedPeople: values["accept-blocked-people"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
@@ -531,7 +537,7 @@ async function main() {
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
     writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
-    ...(carry === null ? {} : { carryBarePro: carry.list }),
+    ...(carry === null ? {} : { carryBarePro: carry.list, acceptCarryNotSignedIn }),
     maxExportAgeMs,
   };
   const db = getEggheadDatabase();
@@ -799,6 +805,7 @@ async function main() {
     if (pass === "full") {
       console.error(
         `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.given} given, ${carried.unknownPlans.count} named plans the import doesn't know; ` +
+          `carry_not_signed_in ${carried.notSignedIn.count} (sha256 ${carried.notSignedIn.sha256}); ` +
           `active_without_access ${withoutAccess.count} (sha256 ${withoutAccess.sha256}); ` +
           `partly_served ${built.proCrossCheck.partlyServed.count} with access on one account of theirs and none on another`,
       );
