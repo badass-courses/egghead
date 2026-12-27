@@ -131,7 +131,7 @@ function lessonResourceCondition(alias: string) {
   `;
 }
 
-function courseResourceCondition(alias: string) {
+export function courseResourceCondition(alias: string) {
   return `
     (
       ${alias}.type = 'course'
