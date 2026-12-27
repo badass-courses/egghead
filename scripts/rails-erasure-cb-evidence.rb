@@ -210,7 +210,8 @@ begin
         ErasureCbSupport.fact_family('purchases')
         SellablePurchase.where(user_id: user.id).find_each do |purchase|
           complete = false if purchase.created_at.nil?
-          purchases << { createdAt: iso.call(purchase.created_at), unrefunded: purchase.purchase_state != 'refunded', selfInitiated: true } if purchase.created_at
+          charge_id = purchase.stripe_id.to_s
+          purchases << { createdAt: iso.call(purchase.created_at), unrefunded: purchase.purchase_state != 'refunded', selfInitiated: true, chargeId: charge_id.match?(/\A(?:ch|py)_[A-Za-z0-9]+\z/) ? charge_id : nil } if purchase.created_at
         end
         ErasureCbSupport.fact_family('gifts')
         Gift.where(user_id: user.id).find_each do |gift|

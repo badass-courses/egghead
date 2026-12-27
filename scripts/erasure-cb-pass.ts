@@ -48,6 +48,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   buildPlan,
+  candidateCommitment,
   mergePlans,
   resolveHolds,
   keyed,
@@ -63,6 +64,7 @@ import {
   type RailsFacts,
   type Snapshot,
 } from "./erasure-cb-model";
+import { isWithinAYear } from "./erasure-cb-earlier-payment";
 import {
   connect,
   identifier,
@@ -288,6 +290,7 @@ function billing(
   data: Snapshot,
   discovery: Discovery,
   rails: Map<string, RailsFacts>,
+  asOf: number,
 ): BillingIdentity[] {
   return [...discovery.matches].map(([id, match]) => {
     const user = data["egghead_User"]?.find((r) => r["id"] === id);
@@ -365,6 +368,16 @@ function billing(
         ]),
       ],
       customerIds: customers,
+      hasRecentPurchase:
+        (data["egghead_Purchase"] ?? []).some(
+          (row) =>
+            row["userId"] === id &&
+            row["status"] !== "Refunded" &&
+            isWithinAYear(date(row["createdAt"]), asOf),
+        ) ||
+        (rails.get(match.hmac)?.purchases ?? []).some(
+          (purchase) => purchase.unrefunded && isWithinAYear(date(purchase.createdAt), asOf),
+        ),
       rails: rails.get(match.hmac),
     };
   });
@@ -1110,7 +1123,7 @@ export async function runCli(
       ...(deps.http ? { http: deps.http } : {}),
       ...(deps.wait ? { wait: deps.wait } : {}),
     };
-    const identities = billing(data, { ...discovery, matches }, rails);
+    const identities = billing(data, { ...discovery, matches }, rails, asOf);
     for (const identity of identities)
       if (slowSubjects.has(identity.id))
         identity.coverageGaps = [
@@ -1230,6 +1243,8 @@ export async function runCli(
           19500 +
           10000 +
           2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
+          // Read again just before the delete, for this person alone.
+          (candidate.clearedDespiteEarlierPayment ? 2 * guestLedger.disputeScanMs : 0) +
           2 * guestLedger.maxPageMs,
         subjects !== null ? 10000 : 0,
       );
@@ -1407,7 +1422,7 @@ export async function runCli(
         if (
           candidate.group !== "delete" ||
           candidate.blockers.length ||
-          approved?.commitment !== keyed(candidate, key)
+          approved?.commitment !== candidateCommitment(candidate, key)
         )
           refuse("DELETE_SET_DRIFT");
       }
@@ -1666,7 +1681,7 @@ export async function runCli(
           const observed = current.candidates.find((c) => c.id === candidate.id);
           if (
             !observed ||
-            keyed(observed, key) !== keyed(candidate, key) ||
+            candidateCommitment(observed, key) !== candidateCommitment(candidate, key) ||
             observed.group !== "delete" ||
             observed.blockers.length ||
             current.blockers.length
