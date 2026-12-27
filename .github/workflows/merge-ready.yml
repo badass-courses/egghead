@@ -129,6 +129,7 @@ jobs:
               "scripts/canary-fixtures*" \
               "apps/web/vitest.login-canary-mysql.config.ts" \
               "scripts/discounted-pro-*" \
+              "scripts/rails-lesson-videos*" \
               "scripts/feeds-mysql-test.ts" \
               "scripts/grant-fill-map*" \
               "scripts/mysql-schema-load.ts" \
