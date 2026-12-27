@@ -22,7 +22,10 @@ export function proxy(request: NextRequest) {
     const oldMail = oldMailDestination(pathname, request.nextUrl.search);
     if (oldMail) {
       return request.method === "GET" || request.method === "HEAD"
-        ? NextResponse.redirect(oldMail, { status: 307, headers: PRIVATE_HEADERS })
+        ? NextResponse.redirect(oldMail, {
+            status: 307,
+            headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+          })
         : new Response(null, {
             status: 405,
             headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
