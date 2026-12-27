@@ -1125,6 +1125,65 @@ void test("a sign-in within a day of the deletion isn't a return when no address
   });
 });
 
+const importFields = (
+  value: Record<string, unknown>,
+  source: unknown = "rails_progress_import",
+) => ({
+  fields: JSON.stringify({ source, railsImport: value }),
+});
+
+// Our import wrote rows after some deletions. The person did nothing.
+void test("only an unchanged row of our own progress import isn't a return", async () => {
+  const at = "2026-11-21 21:06:53.433";
+  const stamp = { runId: "r", at, action: "insert", completedAt: "2021-05-04 10:00:00.000" };
+  const untouched = {
+    userId: "synthetic",
+    resourceId: "r",
+    completedAt: "2021-05-04 10:00:00.000",
+    createdAt: "2026-11-21 21:06:53.600",
+    updatedAt: at,
+    fields: JSON.stringify({ source: "rails_progress_import", railsImport: stamp }),
+  };
+  const facts = { lastSignInAt: null, previousSignInAt: null };
+  const group = (row: Record<string, string>, table = "ResourceProgress") =>
+    groupAfterSignIn(facts, { [`egghead_${table}`]: [{ ...untouched, ...row }] });
+  assert.equal(await group({}), "delete");
+  const later = "2026-11-21 21:06:53.434";
+  const held: [string, Record<string, string>][] = [
+    ["finished after the deletion", { completedAt: "2026-06-01 00:00:00.000" }],
+    ["changed since", { updatedAt: later }],
+    ["a time that isn't the row's", importFields({ ...stamp, at: later })],
+    [
+      "no milliseconds",
+      { ...importFields({ ...stamp, at: at.slice(0, 19) }), updatedAt: at.slice(0, 19) },
+    ],
+    [
+      "no such day",
+      {
+        ...importFields({ ...stamp, at: "2026-99-21 21:06:53.433" }),
+        updatedAt: "2026-99-21 21:06:53.433",
+      },
+    ],
+    ["no time", importFields({ ...stamp, at: undefined })],
+    ["a time that isn't text", importFields({ ...stamp, at: 1 })],
+    ["there before the import", importFields({ ...stamp, prior: { fields: {} } })],
+    ["an empty earlier state", importFields({ ...stamp, prior: null })],
+    ["an update", importFields({ ...stamp, action: "update" })],
+    ["no action", importFields({ ...stamp, action: undefined })],
+    ["another source", importFields(stamp, "lesson_page")],
+    ["no source", { fields: JSON.stringify({ railsImport: stamp }) }],
+    ["only the source", { fields: '{"source":"rails_progress_import"}' }],
+    ["a stamp that is a list", { fields: '{"source":"rails_progress_import","railsImport":[]}' }],
+    ["a stamp that is null", { fields: '{"source":"rails_progress_import","railsImport":null}' }],
+    ["fields that aren't JSON", { fields: "{" }],
+    ["another date on the row", { lastUsedAt: "2026-06-01 00:00:00.000" }],
+  ];
+  await sequence(held, async ([name, row]) => {
+    assert.equal(await group(row), "returned", name);
+  });
+  assert.equal(await group({}, "LessonProgress"), "returned", "another table");
+});
+
 // Someone still signed in from before needs no new sign-in to go on using Rails.
 void test("activity in Rails after the deletion is a return, with or without a new sign-in", async () => {
   const log = {

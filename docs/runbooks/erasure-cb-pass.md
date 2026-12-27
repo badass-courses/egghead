@@ -66,7 +66,7 @@ Erasure time comes **only** from the custody-approved event file below. CB tombs
 
 The six mutually exclusive groups are:
 
-1. **Returned:** with a known erasure date, CB creation or observed sign-in/session/progress/purchase activity after it, or a newly created Stripe subscription. An undated extant session is conservatively held here, not certified as a dated return. Stripe charge dates alone never prove a return. A valid paid CB purchase linked to a new checkout session, with no old-subscription charge link, or a dated self-initiated Rails sellable purchase is return evidence, not an independent paid hold or evidence of an automatic renewal. Independent paid/live or charged-after-erasure evidence takes precedence over this group.
+1. **Returned:** with a known erasure date, CB creation or observed sign-in/session/progress/purchase activity after it, or a newly created Stripe subscription. [Rows only our progress import wrote](#progress-rows-only-our-import-wrote) are not activity. An undated extant session is conservatively held here, not certified as a dated return. Stripe charge dates alone never prove a return. A valid paid CB purchase linked to a new checkout session, with no old-subscription charge link, or a dated self-initiated Rails sellable purchase is return evidence, not an independent paid hold or evidence of an automatic renewal. Independent paid/live or charged-after-erasure evidence takes precedence over this group.
 2. **Paid:** a live Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) takes precedence over dated return signals, including a proved self-initiated post-erasure purchase. Recent purchases or paid charges that are not known refunded also hold the person. Stripe cancellations, endings and renewal dates never count as returns.
 3. **Delete:** only clean users with no other hold. Its count is the exact proposed delete set, never blocked users.
 4. **Erasure time unknown:** no traceable event authority and no qualifying clockless binding authority below. Hold with one named reason; missing dates never supply authority. Billing alerts/live counts remain visible.
@@ -88,6 +88,20 @@ The file's exact SHA and parsed entries are bound into the authenticated sealed 
 Unknown-time activity facts are aggregates only: observed auth/session/progress/device/purchase/subscription records or sign-in/verification markers, records showing none since import, and an unknown boundary/time count. These are observed records, not a claim to reconstruct expired or unrecorded history. An empty observed history is counted as none observed since import; it does not establish expired or unrecorded history. With records present, the script does not equate CB `createdAt` with import time or claim a missing boundary proves inactivity. The current access-delta projector deliberately preserves Rails user creation dates (`rails-access-delta.ts`), so those dates cannot establish the import boundary. A verified optional import boundary in the evidence model can support that comparison; the supplied Rails exporter does not invent one.
 
 Every live-subscription, confirmed-renewal, unresolved-paid-charge-origin or recent-charge-with-unknown-time alert contains the target's keyed HMAC prefix. Each receipt target lists its live-subscription count. Nonterminal subscription is not proof that money was collected; investigate the `charge_after_erasure` alert and provider records as a support fault. The CLI never cancels, refunds or sends anything. Each support fault is synchronously appended and fsynced immediately to `<out>.faults.jsonl` (exclusive-create, mode 0600), deduplicated by keyed subject/kind, included in the dry receipt or apply journal, and still printed as a structured event. Exit 4 at completion means support faults were observed, even if allowed work completed. The desk relays them; the CLI has no Rat King transport. A fault-write failure stops the run rather than losing the fault.
+
+### Progress rows only our import wrote
+
+`pnpm progress:import` copies members' watch history from Rails into `egghead_ResourceProgress`. It could write a row after somebody's deletion, and such a row was made by us, not by them. So for a row the import added and nobody has changed since, `createdAt` and `updatedAt` don't count as activity. All of this must be true:
+
+- `fields.source` is `rails_progress_import`;
+- `fields.railsImport.at`, the time the import wrote, is exactly the row's `updatedAt`, to the millisecond;
+- `fields.railsImport.action` is `insert`, and there is no `prior`. The import writes `prior` when the row was there before.
+
+**When they finished the lesson always counts.** A `completedAt` after the deletion is a return, whoever wrote the row. The import uses its own time as `completedAt` when Rails has no date at all, so such a row still holds the person.
+
+Finishing a lesson, taking that back and reviewing a course all move `updatedAt`, so the row counts again from then on. The site can also save a lesson only if it isn't saved yet, and that leaves an imported row exactly as it is. That save isn't noticed. A session or a verified address after the deletion still is.
+
+The rule applies only to people with a known deletion date, and only to this table. Without a date, the desk policy below decides about progress as before. If the import ever stops storing its time, or a member's write ever stops moving `updatedAt`, the rule has to go first. `scripts/erasure-cb-own-import.mysql.test.ts` runs the real import and the real writes to watch both.
 
 ### GitHub links no sign-in made
 

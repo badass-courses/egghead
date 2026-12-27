@@ -30,6 +30,7 @@ import {
 } from "../apps/web/src/signup/native-signup-identifiers";
 import { date } from "./erasure-cb-date";
 import { importedOrganizations } from "./erasure-cb-organization";
+import { isUntouchedImport } from "./erasure-cb-own-import";
 import {
   boundRailsId,
   newerAccountHold,
@@ -673,6 +674,7 @@ export async function buildPlan(input: {
       "Account",
     ]) {
       for (const row of selected.get(`egghead_${table}`) ?? []) {
+        const ownImport = table === "ResourceProgress" && isUntouchedImport(row);
         for (const name of [
           "createdAt",
           "updatedAt",
@@ -683,6 +685,8 @@ export async function buildPlan(input: {
         ]) {
           // A future expiry (a session or token) is not activity after a request.
           if (native && name === "expires") continue;
+          // Our import's own times. When the person finished it still counts.
+          if (ownImport && (name === "createdAt" || name === "updatedAt")) continue;
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
