@@ -46,6 +46,7 @@ function options(args: string[]) {
       "dry-run": { type: "boolean" },
       apply: { type: "boolean" },
       undo: { type: "boolean" },
+      "allow-different-login": { type: "boolean" },
       "expect-plan": { type: "string" },
       "confirm-database": { type: "string" },
     },
@@ -54,6 +55,10 @@ function options(args: string[]) {
     throw new ImportError("Choose one of --dry-run, --apply or --undo");
   }
   const mode = values.apply ? "apply" : values.undo ? "undo" : "dry-run";
+  const allowDifferentLogin = values["allow-different-login"] ?? false;
+  if (allowDifferentLogin && mode !== "undo") {
+    throw new ImportError("--allow-different-login requires --undo");
+  }
   const createdById = values["created-by"];
   if (!values.source || !createdById)
     throw new ImportError("--source and --created-by are required");
@@ -64,6 +69,7 @@ function options(args: string[]) {
   }
   return {
     mode,
+    allowDifferentLogin,
     createdById,
     expected,
     confirm,
@@ -72,10 +78,23 @@ function options(args: string[]) {
   } as const;
 }
 
+// Separate branches can share a host and database name. A new login
+// needs operator confirmation, and an empty branch cannot prove removal.
+export function undoPolicy(loginChanged: boolean, allowDifferentLogin: boolean) {
+  if (loginChanged && !allowDifferentLogin) {
+    throw new ImportError("Login changed. Verify the branch before using --allow-different-login");
+  }
+  return {
+    loginChanged,
+    failed: (action: string) =>
+      action.startsWith("refused_") || (loginChanged && action === "absent"),
+  };
+}
+
 type Outcome = { line: number; action: string };
 
 export async function runImport(args: string[], onCommit?: (result: Outcome) => void) {
-  const { mode, createdById, expected, confirm, source, plan } = options(args);
+  const { mode, allowDifferentLogin, createdById, expected, confirm, source, plan } = options(args);
   const raw = await readFile(source, "utf8");
   const lines = readLessons(raw);
   const url = process.env["DATABASE_URL"];
@@ -175,7 +194,12 @@ export async function runImport(args: string[], onCommit?: (result: Outcome) => 
       throw new ImportError("Plan, source or target mismatch");
     }
     const operation =
-      mode === "apply" ? ({ mode, catalog: await checkedCatalog() } as const) : ({ mode } as const);
+      mode === "apply"
+        ? ({ mode, catalog: await checkedCatalog() } as const)
+        : ({ mode, ...undoPolicy(loginSha256 !== approvedLogin, allowDifferentLogin) } as const);
+    if (operation.mode === "undo" && operation.loginChanged) {
+      console.error(JSON.stringify({ mode, loginChanged: true }));
+    }
     let failed = false;
     const results = await inOrder(lines, async ({ line, lesson }) => {
       const entry = actions[line - 1];
@@ -189,7 +213,7 @@ export async function runImport(args: string[], onCommit?: (result: Outcome) => 
       if (
         operation.mode === "apply"
           ? action !== "inserted" && action !== "already_imported"
-          : action.startsWith("refused_")
+          : operation.failed(action)
       )
         failed = true;
       return result;

@@ -14,7 +14,7 @@ process.env["EGGHEAD_RUNTIME"] = "local";
 const db = await mysql.createConnection(url);
 before(async () => {
   const [server] = await db.query<RowDataPacket[]>("SELECT VERSION() AS version");
-  assert.match(String(server[0]?.["version"]), /^8\.0\.37/);
+  assert.match(String(server[0]?.["version"]), /^8\.(?:0\.37|4\.\d+)(?:$|-)/);
   await db.query(
     "INSERT INTO egghead_User (id,email) VALUES ('sample-creator','creator@example.invalid')",
   );
@@ -34,6 +34,39 @@ async function snapshot() {
   );
   return { resources, links };
 }
+
+void test("a different login requires explicit undo approval and fails on an absent batch", async (t) => {
+  const original = await snapshot();
+  assert.deepEqual(original, { resources: [], links: [] });
+  const batch = await review(t, [fixture(30)]);
+  const { run } = batch;
+  const alternate = new URL(url);
+  alternate.username = "sample_undo";
+  alternate.password = randomUUID();
+  await db.query("CREATE USER 'sample_undo'@'%' IDENTIFIED BY ?", [alternate.password]);
+  try {
+    await db.query("GRANT SELECT, DELETE ON rails_lessons_test.* TO 'sample_undo'@'%'");
+    process.env["DATABASE_URL"] = alternate.href;
+    await assert.rejects(run("--apply"), /mismatch/);
+    assert.deepEqual(await snapshot(), original);
+    process.env["DATABASE_URL"] = url;
+    assert.equal((await run("--apply")).actions[0]?.action, "inserted");
+    process.env["DATABASE_URL"] = alternate.href;
+    const refused = importCli(batch, "--undo");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Login changed.*--allow-different-login/);
+    const removed = importCli(batch, "--undo", "--allow-different-login");
+    assert.equal(removed.status, 0);
+    assert.match(removed.stderr, /"loginChanged":true[\s\S]*"action":"removed"/);
+    const absent = importCli(batch, "--undo", "--allow-different-login");
+    assert.equal(absent.status, 1);
+    assert.match(absent.stderr, /"loginChanged":true[\s\S]*"action":"absent"/);
+    assert.deepEqual(await snapshot(), original);
+  } finally {
+    process.env["DATABASE_URL"] = url;
+    await db.query("DROP USER 'sample_undo'@'%'");
+  }
+});
 
 void test("repeatable private plan, missing video, wrong hash, database and changed source write nothing", async (t) => {
   const original = await snapshot();
@@ -158,14 +191,18 @@ void test("a post arriving after review blocks the insert and cannot be undone",
     "INSERT INTO egghead_ContentResource (id,type,createdById) VALUES ('rails-lesson-11','post','sample-creator')",
   );
   const original = await snapshot();
-  const conflict = applyCli(batch);
+  const conflict = importCli(batch, "--apply");
   assert.equal(conflict.status, 1);
   assert.match(conflict.stderr, /"line":1,"action":"existing_id"/);
   assert.equal((await batch.run("--undo")).actions[0]?.action, "refused_changed");
   assert.deepEqual(await snapshot(), original);
 });
 
-function applyCli(batch: Awaited<ReturnType<typeof prepare>>) {
+function importCli(
+  batch: Awaited<ReturnType<typeof prepare>>,
+  mode: "--apply" | "--undo",
+  ...flags: string[]
+) {
   return spawnSync(
     process.execPath,
     [
@@ -173,7 +210,8 @@ function applyCli(batch: Awaited<ReturnType<typeof prepare>>) {
       "tsx",
       "scripts/rails-lessons-import.ts",
       ...batch.args,
-      "--apply",
+      mode,
+      ...flags,
       "--expect-plan",
       batch.plan.planSha256,
       "--confirm-database",
@@ -189,7 +227,7 @@ void test("a failed link rolls back both resources but keeps the previous lesson
   await db.query(`CREATE TRIGGER fail_link BEFORE INSERT ON egghead_ContentResourceResource
     FOR EACH ROW BEGIN IF NEW.resourceOfId = 'rails-lesson-13' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture link failure'; END IF; END`);
   try {
-    const failure = applyCli(batch);
+    const failure = importCli(batch, "--apply");
     assert.equal(failure.status, 1);
     assert.match(failure.stderr, /"line":1,"action":"inserted"[\s\S]*failed on line 2/);
     assert.equal(failure.stderr.includes(fixture(13).video.muxPlaybackId), false);
@@ -281,25 +319,28 @@ void test("free review lists only planned inserts and public text cannot name an
   await assert.rejects(runImport(batch.args), /public text on line 1/);
 });
 
-void test("a different login cannot apply but can undo its exact batch on the same database", async (t) => {
-  const original = await snapshot();
-  const { run } = await review(t, [fixture(30)]);
-  const alternate = new URL(url);
-  alternate.username = "sample_undo";
-  alternate.password = randomUUID();
-  await db.query("CREATE USER 'sample_undo'@'%' IDENTIFIED BY ?", [alternate.password]);
-  try {
-    await db.query("GRANT SELECT, DELETE ON rails_lessons_test.* TO 'sample_undo'@'%'");
-    process.env["DATABASE_URL"] = alternate.href;
-    await assert.rejects(run("--apply"), /mismatch/);
-    assert.deepEqual(await snapshot(), original);
-    process.env["DATABASE_URL"] = url;
-    assert.equal((await run("--apply")).actions[0]?.action, "inserted");
-    process.env["DATABASE_URL"] = alternate.href;
-    assert.equal((await run("--undo")).actions[0]?.action, "removed");
-    assert.deepEqual(await snapshot(), original);
-  } finally {
-    process.env["DATABASE_URL"] = url;
-    await db.query("DROP USER 'sample_undo'@'%'");
-  }
+void test("an edited title makes a stamped retry fail without overwriting the edit", async (t) => {
+  const batch = await review(t, [fixture(32)]);
+  await batch.run("--apply");
+  await db.query(
+    "UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.title','edited'), updatedAt=updatedAt WHERE id='rails-lesson-32'",
+  );
+  const edited = await snapshot();
+  const retry = importCli(batch, "--apply");
+  assert.equal(retry.status, 1);
+  assert.match(retry.stderr, /"line":1,"action":"already_imported_changed"/);
+  assert.deepEqual(await snapshot(), edited);
+});
+
+void test("a soft-deleted lesson makes a stamped retry fail without restoring it", async (t) => {
+  const batch = await review(t, [fixture(33)]);
+  await batch.run("--apply");
+  await db.query(
+    "UPDATE egghead_ContentResource SET deletedAt=NOW(), updatedAt=updatedAt WHERE id='rails-lesson-33'",
+  );
+  const deleted = await snapshot();
+  const retry = importCli(batch, "--apply");
+  assert.equal(retry.status, 1);
+  assert.match(retry.stderr, /"line":1,"action":"already_imported_changed"/);
+  assert.deepEqual(await snapshot(), deleted);
 });

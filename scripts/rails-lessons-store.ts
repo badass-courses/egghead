@@ -66,26 +66,27 @@ type Catalog = Awaited<ReturnType<typeof readCatalog>>;
 
 // Include soft-deleted rows and non-lesson posts. Lock indexed identities again
 // in the write transaction. Never take a table-wide write lock for a JSON scan.
-export async function decision(db: Connection, row: Lesson, catalog: Catalog, planSha256?: string) {
-  const lock = planSha256 ? " FOR UPDATE" : "";
+export async function decision(
+  db: Connection,
+  row: Lesson,
+  catalog: Catalog,
+  approval?: Pick<Import, "createdById" | "planSha256">,
+) {
+  const lock = approval ? " FOR UPDATE" : "";
   const { id, videoId } = resourceIds(row);
   const [taken] = await db.execute<Array<RowDataPacket & { id: string; plan: string | null }>>(
     `SELECT id, fields->>'$.railsLessonImport.planSha256' AS plan FROM egghead_ContentResource WHERE id IN (?, ?) OR slug = ? ORDER BY id${lock}`,
     [id, videoId, row.slug],
   );
   if (
-    planSha256 &&
+    approval &&
     taken.length === 2 &&
     [id, videoId].every((key) =>
-      taken.some((entry) => entry.id === key && entry.plan === planSha256),
+      taken.some((entry) => entry.id === key && entry.plan === approval.planSha256),
     )
   ) {
-    const [links] = await db.execute<RowDataPacket[]>(
-      `SELECT 1 FROM egghead_ContentResourceResource WHERE resourceOfId = ? AND resourceId = ?
-       AND metadata->>'$.railsLessonImport.planSha256' = ? FOR UPDATE`,
-      [id, videoId, planSha256],
-    );
-    if (links.length === 1) return "already_imported";
+    const state = await importedState(db, { ...approval, row });
+    return state === "unchanged" ? "already_imported" : "already_imported_changed";
   }
   if (taken.some((entry) => [id, videoId].includes(entry.id.toLowerCase()))) return "existing_id";
   if (taken.length) return "existing_slug";
@@ -99,7 +100,7 @@ export async function decision(db: Connection, row: Lesson, catalog: Catalog, pl
 type Import = { row: Lesson; createdById: string; planSha256: string };
 
 async function insert(db: Connection, input: Import, catalog: Catalog) {
-  const current = await decision(db, input.row, catalog, input.planSha256);
+  const current = await decision(db, input.row, catalog, input);
   if (current !== "insert") return current;
   const { lesson, video, link } = lessonRows(
     input.row,
@@ -134,7 +135,7 @@ async function insert(db: Connection, input: Import, catalog: Catalog) {
   return "inserted";
 }
 
-async function undo(db: Connection, input: Import) {
+async function importedState(db: Connection, input: Import) {
   const { id, videoId } = resourceIds(input.row);
   const [resources] = await db.execute<
     Array<RowDataPacket & { id: string; createdAt: Date | null }>
@@ -143,11 +144,18 @@ async function undo(db: Connection, input: Import) {
   if (resources.length === 0 && links.length === 0) return "absent";
   const lesson = resources.find((resource) => resource.id === id);
   const video = resources.find((resource) => resource.id === videoId);
-  if (!lesson?.createdAt || !video || links.length !== 1) return "refused_changed";
+  if (!lesson?.createdAt || !video || links.length !== 1) return "changed";
   // Compare all columns including stamps, timestamps and JSON. MySQL may
   // reorder object keys. A partial match never authorizes a partial delete.
   const expected = lessonRows(input.row, input.createdById, input.planSha256, lesson.createdAt);
-  if (!isDeepStrictEqual({ lesson, video, link: links[0] }, expected)) return "refused_changed";
+  return isDeepStrictEqual({ lesson, video, link: links[0] }, expected) ? "unchanged" : "changed";
+}
+
+async function undo(db: Connection, input: Import) {
+  const state = await importedState(db, input);
+  if (state === "absent") return "absent";
+  if (state === "changed") return "refused_changed";
+  const { id, videoId } = resourceIds(input.row);
   if (await hasReferences(db, input.row, " FOR UPDATE")) return "refused_referenced";
 
   const [linkResult] = await db.execute<ResultSetHeader>(

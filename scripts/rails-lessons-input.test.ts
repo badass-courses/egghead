@@ -5,7 +5,7 @@ import {
   lessonFreeForeverFromFields,
 } from "../apps/web/src/content/lesson-access";
 import { fixture } from "./rails-lessons-fixture";
-import { runImport } from "./rails-lessons-import";
+import { runImport, undoPolicy } from "./rails-lessons-import";
 import { lessonRows, readLessons } from "./rails-lessons-input";
 
 void test("both page predicates agree for explicit free and paid input", () => {
@@ -111,4 +111,17 @@ void test("no write mode can omit confirmation or combine flags", async () => {
       await assert.rejects(runImport([...args, mode, "--dry-run"]), /Choose one/);
     }),
   );
+});
+
+void test("only undo can explicitly accept a changed login, and absence then fails", async () => {
+  assert.throws(() => undoPolicy(true, false), /Login changed.*--allow-different-login/);
+  assert.equal(undoPolicy(false, false).failed("absent"), false);
+  assert.equal(undoPolicy(false, true).failed("absent"), false);
+  const changed = undoPolicy(true, true);
+  assert.equal(changed.loginChanged, true);
+  assert.equal(changed.failed("absent"), true);
+  assert.equal(changed.failed("refused_changed"), true);
+  assert.equal(changed.failed("removed"), false);
+  await assert.rejects(runImport(["--dry-run", "--allow-different-login"]), /requires --undo/);
+  await assert.rejects(runImport(["--apply", "--allow-different-login"]), /requires --undo/);
 });
