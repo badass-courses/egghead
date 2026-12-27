@@ -123,6 +123,32 @@ void test("an open dispute keeps them in paid", async () =>
     assert.equal(target?.clearedDespiteEarlierPayment, undefined);
   }));
 
+void test("a bank debit that isn't over holds somebody who never paid before, also after a clean dry run", async () =>
+  fixture(async (f) => {
+    const billing: Billing = { ...(await payer(f)), charges: [] };
+    const { code, target } = await dryRun(f, billing);
+    assert.equal(code, 0);
+    assert.equal(target?.group, "delete");
+    assert.equal(target?.clearedDespiteEarlierPayment, undefined);
+    const outcome = await apply(f, billing, {
+      beforeRead: async (phase) => {
+        if (phase === "preflight")
+          billing.charges = [
+            {
+              ...charge("ch_debit", Math.floor(now / 1000) - 60, null),
+              paid: false,
+              status: "pending",
+            },
+          ];
+      },
+    });
+    assert.equal(outcome, 2);
+    assert.equal(await holdCode(f), "PER_USER_DELETE_DRIFT");
+    assert.equal(await usersNamed(f, "target"), 1);
+    const refused = await apply(f, billing);
+    assert.ok(refused === "DELETE_SET_DRIFT" || refused === "NOTHING_DELETABLE", String(refused));
+  }));
+
 type Late = [string, (billing: Billing) => void, outcome?: number];
 const changes: Late[] = [
   [

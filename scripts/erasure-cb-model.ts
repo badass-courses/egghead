@@ -861,7 +861,10 @@ export async function buildPlan(input: {
       );
     });
     const livePlan = candidate.liveSubscriptions > 0 || rail?.subscriptions.some((s) => s.live);
-    const paidRecently = railsRecent || recent || stripeState?.recentPaid;
+    // Money on its way holds like a payment, also for somebody who never paid before.
+    // Only a clear yes does: for most people nobody looks further than their charges.
+    const paidRecently =
+      railsRecent || recent || stripeState?.recentPaid || stripeState?.moneyInFlight === true;
     // It answers for the payments alone, never for a live plan.
     const earlierPayment = paidRecently
       ? earlierPaymentOnly({

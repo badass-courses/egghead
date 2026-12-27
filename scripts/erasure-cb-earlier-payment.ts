@@ -121,7 +121,8 @@ export function earlierPaymentOnly(input: {
   if (!payments.length) return null;
   return {
     deletedAt: new Date(erasedAt).toISOString(),
-    deletionSource: rails.authoritySource ?? "axiom-completed-deletion-start",
+    // Only evidence from an older exporter has a date without its source.
+    deletionSource: rails.authoritySource ?? "unknown",
     lastPaymentAt: new Date(Math.max(...payments.map((payment) => payment.at))).toISOString(),
     kinds: [...new Set(payments.map((payment) => payment.kind))].toSorted(),
     charges: atStripe

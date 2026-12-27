@@ -1019,6 +1019,8 @@ for (const created of [100, 350])
                           customer: "cus_changed",
                           created: 400,
                           paid: true,
+                          status: "succeeded",
+                          captured: true,
                           refunded: false,
                           invoice: { subscription: "sub_case", billing_reason: billingReason },
                         },

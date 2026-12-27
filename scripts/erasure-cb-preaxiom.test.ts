@@ -621,15 +621,16 @@ void test("complete but ambiguous binding holds only that person; actual partial
 });
 
 void test("clockless authority cannot override existing paid or coverage holds", async () => {
-  await sequence(["stripe-recent-paid", "rails-purchase", "coverage"] as const, async (kind) => {
+  const kinds = ["stripe-recent-paid", "stripe-in-flight", "rails-purchase", "coverage"] as const;
+  await sequence(kinds, async (kind) => {
     const input = await fixture();
-    if (kind === "stripe-recent-paid")
+    if (kind === "stripe-recent-paid" || kind === "stripe-in-flight")
       input.stripe.set("synthetic", {
         live: 0,
         latest: 0,
         complete: true,
         openDisputes: 0,
-        recentPaid: true,
+        ...(kind === "stripe-in-flight" ? { moneyInFlight: true } : { recentPaid: true }),
       });
     else if (kind === "rails-purchase")
       input.facts.purchases.push({
@@ -643,6 +644,7 @@ void test("clockless authority cannot override existing paid or coverage holds",
       ];
     const plan = await planFixture(input);
     assert.notEqual(plan.candidates[0]?.group, "delete", kind);
+    if (kind.startsWith("stripe")) assert.equal(plan.candidates[0]?.holdReason, "paid", kind);
     assert.equal(
       plan.candidates[0]?.authoritySource,
       undefined,

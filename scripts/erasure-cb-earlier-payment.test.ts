@@ -7,7 +7,12 @@ import { earlierPaymentOnly } from "./erasure-cb-earlier-payment";
 import { publicReceipt, type RailsFacts, type Row, type StripeEvidence } from "./erasure-cb-model";
 import { fixture, planFixture } from "./erasure-cb-preaxiom.fixtures";
 import { sequence } from "./erasure-cb-sequence";
-import { readStripe, type BillingIdentity } from "./erasure-cb-stripe";
+import {
+  createGuestLedger,
+  guestLedgerDiagnostics,
+  readStripe,
+  type BillingIdentity,
+} from "./erasure-cb-stripe";
 
 const key = "synthetic-pre-axiom-key";
 const ERASED = "2026-06-01T00:00:00.000Z";
@@ -360,17 +365,24 @@ async function askStripe(
   input: {
     charges?: Record<string, unknown>[];
     disputes?: Dispute[] | "fails" | "never ends";
-    /** Rows by path and status filter: "invoices open", "invoices draft", "payment_intents". */
+    /** Rows by path and status filter: "invoices open", "invoices draft", "payment_intents".
+     * "charges" is the second read of them. */
     unfinished?: Record<string, Record<string, unknown>[] | "fails">;
     guests?: Record<string, unknown>[];
+    /** Charges that are there only when the charges are read again. */
+    lateCharges?: Record<string, unknown>[];
     subscription?: string;
+    subscribedAt?: string;
     identity?: Partial<BillingIdentity>;
     facts?: Partial<RailsFacts>;
   } = {},
 ) {
   const { facts } = await person(input.facts ? { facts: input.facts } : {});
   const email = "preaxiom@example.invalid";
+  const theirs = input.charges ?? [charge("2026-02-01T09:30:00Z", { subscription: "sub_x" })];
+  const started = Math.ceil(Date.now() / 1000);
   let disputeReads = 0;
+  let chargeReads = 0;
   const lateReads: string[] = [];
   const evidence = await readStripe({
     key: "synthetic",
@@ -422,10 +434,24 @@ async function askStripe(
       }
       if (url.pathname === "/v1/subscriptions")
         return page([
-          { id: "sub_x", created: 1_700_000_000, status: input.subscription ?? "canceled" },
+          {
+            id: "sub_x",
+            created: time(input.subscribedAt ?? "2023-11-14T22:13:20Z") / 1000,
+            status: input.subscription ?? "canceled",
+          },
         ]);
-      if (url.pathname === "/v1/charges" && url.searchParams.has("customer"))
-        return page(input.charges ?? [charge("2026-02-01T09:30:00Z", { subscription: "sub_x" })]);
+      if (url.pathname === "/v1/charges" && url.searchParams.has("customer")) {
+        if (++chargeReads === 1) return page(theirs);
+        assert.equal(url.searchParams.get("customer"), "cus_x");
+        const since = Number(url.searchParams.get("created[gte]"));
+        assert.ok(
+          since <= started - 60 && since > started - 120,
+          "from just before the first read",
+        );
+        lateReads.push("charges");
+        const rows = input.unfinished?.["charges"] ?? [...theirs, ...(input.lateCharges ?? [])];
+        return rows === "fails" ? new Response("", { status: 403 }) : page(rows);
+      }
       if (url.pathname === "/v1/charges") return page(input.guests ?? []);
       return page([]);
     },
@@ -601,7 +627,8 @@ void test("a charge that isn't over keeps the person held", async () => {
 
 const intent = (status: string | null) => ({ payment_intents: [{ id: "pi_x", status }] });
 void test("invoices and payments that aren't over are read for whoever is about to be cleared, and nobody else", async () => {
-  const all = ["invoices open", "invoices draft", "payment_intents"];
+  // In this order, each about a later step than the one before.
+  const all = ["invoices draft", "invoices open", "payment_intents", "charges"];
   const clean = await askStripe();
   assert.deepEqual(clean.lateReads, all);
   assert.equal(clean.state.moneyInFlight, false);
@@ -627,6 +654,9 @@ void test("invoices and payments that aren't over are read for whoever is about 
         status,
       ),
   );
+  // Paid while we were reading: its invoice and its payment are over by then.
+  const late = await askStripe({ lateCharges: [charge(new Date().toISOString(), null)] });
+  assert.equal(late.state.moneyInFlight, true, "a charge that wasn't there before");
   await sequence(all, async (name) => {
     const { state } = await askStripe({ unfinished: { [name]: "fails" } });
     assert.equal(state.moneyInFlight, undefined, `${name} refused`);
@@ -644,6 +674,130 @@ void test("invoices and payments that aren't over are read for whoever is about 
   await sequence(others, async ([name, input]) =>
     assert.deepEqual((await askStripe(input)).lateReads, [], name),
   );
+});
+
+void test("money on its way holds whoever has it, also without an earlier payment", async () => {
+  const oldPurchase = { createdAt: "2019-05-04 10:00:00.000" };
+  const others: [string, Case][] = [
+    ["no payment at all", { stripe: { earlierCharges: [] } }],
+    ["all of it refunded", { purchase: { status: "Refunded" }, stripe: { earlierCharges: [] } }],
+    [
+      "all of it over a year old",
+      {
+        purchase: oldPurchase,
+        stripe: { earlierCharges: [{ ...COURSE, at: time("2019-05-04T10:00:00Z") }] },
+      },
+    ],
+  ];
+  await sequence(others, async ([name, { purchase, stripe }]) => {
+    const group = async (moneyInFlight: boolean | undefined) => {
+      const { candidate } = await planned({
+        purchase: purchase ?? { status: "Refunded" },
+        stripe: { ...stripe, recentPaid: false, moneyInFlight },
+      });
+      assert.equal(candidate.clearedDespiteEarlierPayment, undefined, name);
+      return candidate.group;
+    };
+    assert.equal(await group(true), "paid", name);
+    assert.equal(await group(false), "delete", name);
+    // Not looked for isn't a yes, so it changes nothing for the others.
+    assert.equal(await group(undefined), "delete", name);
+  });
+  // The same from Stripe's answer on.
+  const { state } = await askStripe({
+    charges: [charge("2026-07-01T00:00:00Z", null, { paid: false, status: "pending" })],
+  });
+  assert.equal(state.recentPaid, false);
+  const { candidate } = await planned({ purchase: { status: "Refunded" }, stripe: state });
+  assert.equal(candidate.group, "paid");
+});
+
+void test("a plan started and ended after the deletion is a return, from Stripe's answer on", async () => {
+  const { state } = await askStripe({ subscribedAt: "2026-07-01T00:00:00Z" });
+  assert.equal(state.live, 0);
+  assert.equal(state.latest, time("2026-07-01T00:00:00Z"));
+  const { candidate } = await planned({ purchase: { status: "Refunded" }, stripe: state });
+  assert.equal(candidate.group, "returned");
+  assert.equal(candidate.clearedDespiteEarlierPayment, undefined);
+});
+
+void test("a paused or incomplete plan at Stripe leaves the answer incomplete, so the payment holds", async () => {
+  await sequence(["paused", "incomplete", "brand_new"], async (subscription) => {
+    const { state, lateReads } = await askStripe({ subscription });
+    assert.equal(state.live, 0, subscription);
+    assert.equal(state.complete, false, subscription);
+    assert.deepEqual(lateReads, [], subscription);
+    const { candidate } = await planned({
+      purchase: { status: "Refunded" },
+      stripe: { ...state, openDisputes: 0, paidSinceErasure: false, moneyInFlight: false },
+    });
+    assert.equal(candidate.group, "paid", subscription);
+  });
+});
+
+void test("a native request never gets the mark", async () => {
+  const { candidate } = await planned({ facts: { authoritySource: "cb-native-request" } });
+  assert.equal(candidate.clearedDespiteEarlierPayment, undefined);
+});
+
+void test("a deletion date without its source says so", async () => {
+  const { target } = await planned({ facts: { authoritySource: undefined } });
+  assert.equal(target.clearedDespiteEarlierPayment?.deletionSource, "unknown");
+});
+
+void test("a guest's charge that settles between two scans counts as paid", async () => {
+  const { facts } = await person();
+  const email = "preaxiom@example.invalid";
+  const guestLedger = createGuestLedger();
+  const guest = (id: string, more: Record<string, unknown>) =>
+    charge(new Date().toISOString(), null, { id, customer: null, ...more });
+  const pending = { paid: false, status: "pending" };
+  const scan = async (rows: Record<string, unknown>[]) =>
+    (
+      await readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        asOf: AS_OF,
+        onFault: () => {},
+        wait: async () => {},
+        guestLedger,
+        identities: [
+          {
+            id: "synthetic",
+            hmac: await suppressionHmac(email, key),
+            emails: [email],
+            customerIds: [],
+            rails: facts,
+          },
+        ],
+        http: async (raw) =>
+          page(
+            new URL(raw instanceof Request ? raw.url : raw).pathname === "/v1/charges" ? rows : [],
+          ),
+      })
+    ).get("synthetic");
+  const counts = () => {
+    const { unattributedPaidGuestCharges, unattributedPendingGuestCharges } =
+      guestLedgerDiagnostics(guestLedger);
+    return [unattributedPaidGuestCharges, unattributedPendingGuestCharges];
+  };
+  const first = await scan([
+    guest("ch_mine", { ...pending, receipt_email: email }),
+    guest("ch_nobody", pending),
+    guest("ch_failing", pending),
+  ]);
+  assert.equal(first?.moneyInFlight, true);
+  assert.equal(first?.paidSinceErasure, false);
+  assert.deepEqual(counts(), [0, 2], "without an address they count apart");
+  const second = await scan([
+    guest("ch_mine", { receipt_email: email }),
+    guest("ch_nobody", {}),
+    guest("ch_failing", { paid: false, status: "failed" }),
+  ]);
+  assert.equal(second?.paidSinceErasure, true);
+  assert.equal(second?.moneyInFlight, undefined);
+  assert.equal(guestLedger.matches.get("synthetic")?.length, 1);
+  assert.deepEqual(counts(), [1, 0]);
 });
 
 void test("the deletion's time means the same in every time zone, also without a zone in it", async () => {

@@ -149,6 +149,8 @@ export type GuestLedger = {
   knownCustomers: Map<string, Set<string>>;
   seen: Set<string>;
   unattributedPaidCharges: number;
+  /** Ids of pending charges without an address. One that settles later counts as paid. */
+  unattributedPendingCharges: Set<string>;
   fullScans: number;
   deltaScans: number;
   fullScanMs: number;
@@ -164,6 +166,7 @@ export function createGuestLedger(): GuestLedger {
     knownCustomers: new Map(),
     seen: new Set(),
     unattributedPaidCharges: 0,
+    unattributedPendingCharges: new Set(),
     fullScans: 0,
     deltaScans: 0,
     fullScanMs: 0,
@@ -183,6 +186,8 @@ export function guestLedgerDiagnostics(ledger: GuestLedger) {
     guestFailure: ledger.state.kind === "unavailable" ? ledger.state.failure : null,
     unattributedPaidGuestCharges:
       ledger.state.kind === "ready" ? ledger.unattributedPaidCharges : null,
+    unattributedPendingGuestCharges:
+      ledger.state.kind === "ready" ? ledger.unattributedPendingCharges.size : null,
   };
 }
 
@@ -284,19 +289,31 @@ export async function readStripe(input: {
         if (cursor) params.set("starting_after", cursor);
         const page = await guestPage(params);
         await sequence(page.data, async (charge) => {
-          if (
-            charge.created < since ||
-            charge.customer ||
-            (!charge.paid && !isInFlight(charge)) ||
-            ledger.seen.has(charge.id)
-          )
+          if (charge.created < since || charge.customer) return;
+          if (ledger.seen.has(charge.id)) {
+            // Scans overlap, and a pending charge can settle in between. The newer copy counts.
+            for (const [id, held] of ledger.matches)
+              ledger.matches.set(
+                id,
+                held.map((copy) => (copy.id === charge.id ? charge : copy)),
+              );
             return;
-          ledger.seen.add(charge.id);
+          }
+          if (!charge.paid && !isInFlight(charge)) {
+            ledger.unattributedPendingCharges.delete(charge.id);
+            return;
+          }
           const emails = [charge.billing_details?.email, charge.receipt_email].flatMap((email) =>
             typeof email === "string" && normalizeSuppressionEmail(email) ? [email] : [],
           );
+          if (!emails.length && !charge.paid) {
+            ledger.unattributedPendingCharges.add(charge.id);
+            return;
+          }
+          ledger.seen.add(charge.id);
           if (!emails.length) {
-            if (charge.paid) ledger.unattributedPaidCharges++;
+            ledger.unattributedPendingCharges.delete(charge.id);
+            ledger.unattributedPaidCharges++;
             return;
           }
           const ids = new Set<string>();
@@ -397,21 +414,30 @@ export async function readStripe(input: {
   const openDisputes = () => (disputeScan ??= readDisputes());
   // As before, people without a date or with a newer account don't wait for a payment.
   if (input.identities.some((identity) => readsOpenDisputes(identity.rails))) await openDisputes();
-  /** Whether an invoice can still be paid or a payment is on its way. Undefined if
-   * that can't be read. */
+  /**
+   * Whether an invoice can still be paid or a payment is on its way. Undefined if
+   * that can't be read.
+   *
+   * Each read is about a later step than the one before: a draft becomes an open
+   * invoice, that starts a payment, and that ends in a charge. So one that moves on
+   * while we read shows up in the next read. The charges were read before all of
+   * these, so they are read again, and any we haven't seen counts.
+   */
   const hasPaymentInFlight = async (
     customers: ReadonlySet<string>,
+    seenCharges: ReadonlySet<string>,
+    chargesSince: number,
   ): Promise<boolean | undefined> => {
     const some = async (
       pathname: string,
       filter: Record<string, string>,
-      counts: (status: string | null) => boolean,
+      counts: (row: { id: string; status: string | null }) => boolean,
       cursor = "",
     ): Promise<boolean> => {
       const params = new URLSearchParams({ ...filter, limit: "100" });
       if (cursor) params.set("starting_after", cursor);
       const page = paymentPage.parse(await get(pathname, params));
-      if (page.data.some((row) => counts(row.status))) return true;
+      if (page.data.some(counts)) return true;
       if (!page.has_more) return false;
       const next = page.data.at(-1)?.id;
       if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
@@ -421,12 +447,17 @@ export async function readStripe(input: {
       let found = false;
       await sequence([...customers].toSorted(), async (customer) => {
         found ||=
-          (await some("invoices", { customer, status: "open" }, () => true)) ||
           (await some("invoices", { customer, status: "draft" }, () => true)) ||
+          (await some("invoices", { customer, status: "open" }, () => true)) ||
           (await some(
             "payment_intents",
             { customer },
-            (status) => status === null || !idlePaymentIntents.has(status),
+            ({ status }) => status === null || !idlePaymentIntents.has(status),
+          )) ||
+          (await some(
+            "charges",
+            { customer, "created[gte]": String(chargesSince) },
+            ({ id }) => !seenCharges.has(id),
           ));
       });
       return found;
@@ -437,6 +468,8 @@ export async function readStripe(input: {
   };
   await sequence(input.identities, async (identity) => {
     const readStarted = performance.now();
+    // A minute early, in case Stripe's clock isn't ours.
+    const chargesSince = Math.floor(Date.now() / 1000) - 60;
     // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
     const customers = new Set([
       ...identity.customerIds,
@@ -731,7 +764,7 @@ export async function readStripe(input: {
     const moneyInFlight =
       chargeInFlight ||
       (heldByPayment && answered && state.openDisputes === 0
-        ? await hasPaymentInFlight(customers)
+        ? await hasPaymentInFlight(customers, seenCharges, chargesSince)
         : undefined);
     ledger.knownCustomers.set(identity.id, customers);
     ledger.customerReadMs.set(identity.id, performance.now() - readStarted);
