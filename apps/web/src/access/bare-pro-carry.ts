@@ -52,9 +52,9 @@ export interface CarryCheck {
   readonly listed: readonly string[];
   /** The ones who pass here, so this import gives them the grant. */
   readonly given: ReadonlySet<string>;
-  /** Every reason each of the others has. */
+  /** Every reason found here for each of the others. */
   readonly problems: readonly CarryProblem[];
-  /** The ones with nothing against them here but the sign-in, given or not. */
+  /** The ones who pass every check here but the sign-in, given or not. */
   readonly notSignedIn: readonly string[];
   /** Named plans that neither the export nor any grant knows. They open nothing. */
   readonly unknownPlans: readonly string[];

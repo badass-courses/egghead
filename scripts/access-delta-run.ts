@@ -1870,7 +1870,7 @@ export function buildReceipt(
       byReason: countBy(analysis.carryProblems, (problem) => problem.reason),
       people: analysis.carryProblems,
     },
-    /** On the list with nothing against them but the sign-in. Given only with a yes to exactly them. */
+    /** They pass every check of the list but the sign-in; `problems` has what their grant would run into. */
     notSignedIn: {
       count: plan.carry.notSignedIn.length,
       sha256: railsIdListSha256(plan.carry.notSignedIn),
@@ -2028,11 +2028,11 @@ export function buildReceipt(
     const hasYes = notSignedIn.acceptedSha256 !== null;
     if (hasYes ? notSignedIn.sha256 !== notSignedIn.acceptedSha256 : notSignedIn.count > 0) {
       failures.push(
-        `${notSignedIn.count} people on --carry-bare-pro have only the missing sign-in against them (proCrossCheck.carried.notSignedIn)` +
+        `${notSignedIn.count} people on --carry-bare-pro pass every check of the list but the sign-in (proCrossCheck.carried.notSignedIn)` +
           (hasYes
             ? ", and the yes is to another list, so none of them is given; "
             : ". They are given only if somebody says yes to exactly them; ") +
-          "check the list, then pass --accept-carry-not-signed-in with its sha256",
+          "first settle what their grant would run into (carried.problems), then check the list and pass --accept-carry-not-signed-in with its sha256",
       );
     }
     if (carried.problems.count > 0) {

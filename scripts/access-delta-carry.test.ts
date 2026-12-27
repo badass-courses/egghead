@@ -74,6 +74,8 @@ const managed = (heldReason: string, currentPeriodEnd?: string): Line => ({
   ),
   heldReason,
 });
+/** The grant writer has the plan. */
+const onWriter = (snapshot: CbSnapshot): CbSnapshot => ({ ...snapshot, mappedSourceIds: [PLAN] });
 const lastSeen = (person: string, days: number | null): Line => ({
   ...proHolder(person),
   lastSignInOn: days === null ? null : at(days).slice(0, 10),
@@ -426,7 +428,7 @@ function managedPaid(): Line {
 }
 
 void describe("every plan of theirs has to be over", () => {
-  const mapped = (snapshot: CbSnapshot) => ({ ...snapshot, mappedSourceIds: [PLAN] });
+  const mapped = onWriter;
   const elsewhere = subscription("9601", "7601", "active", 1, at(40), [
     member("8601", OTHER, { member: true, owner: true }),
   ]);
@@ -948,6 +950,69 @@ void describe("people on the list without a recent sign-in", () => {
     assert.deepEqual(found("same@example.test", saysYes(people)), [shared]);
     const emptied = found("erased@users.invalid");
     assert.ok(emptied.some(([id, reason]) => id === PERSON && reason === "erased_or_suppressed"));
+  });
+
+  void test("somebody off the list with the same address: the dry run with the yes fails", () => {
+    // The lower id gets the address, so a grant for that person takes it from the other one.
+    const lines = [lastSeen(PERSON, -900), lastSeen(OTHER, -1)];
+    const source = railsExport(lines, NOW, people, []);
+    const same = {
+      ...source,
+      users: source.users.map((user) => Object.assign({}, user, { email: "same@example.test" })),
+    };
+    const gate = (yes: readonly string[] | null) => {
+      const inputs = yes === null ? {} : saysYes(yes);
+      const analysis = analyze(same, EMPTY, NOW, {
+        carryBarePro: parseCarryBarePro(PERSON),
+        ...inputs,
+      });
+      return {
+        other: analysis.plan.identities.get(OTHER)?.kind,
+        said: receipt({ source: same, analysis }, inputs).gate.failures.join(),
+      };
+    };
+    assert.equal(gate(null).other, "created");
+    const yes = gate([PERSON]);
+    assert.equal(yes.other, "unresolved");
+    assert.match(yes.said, /1 identity conflicts/);
+  });
+
+  void test("people in the alarm and on the block list stay there, the same ones", () => {
+    const everybody = [...people, "303", "304"];
+    const onList: CbSnapshot = {
+      ...onWriter(EMPTY),
+      blocked: { checked: true, railsUserIds: ["304"], liftedRailsUserIds: [] },
+    };
+    // 303 signed in yesterday, and their plan's writer says it ended.
+    const lines = [
+      ...long,
+      lastSeen("303", -1),
+      lastSeen("304", -1),
+      plan("active", at(-900), ["303"]),
+    ];
+    const both = [null, people].map((yes) => {
+      const result = load(
+        lines,
+        { people: everybody, ...(yes === null ? {} : { notSignedIn: yes }) },
+        onList,
+      );
+      const { activeWithoutAccess, blocked } = receipt(result).proCrossCheck;
+      return {
+        given: [...result.plan.carry.given],
+        alarm: activeWithoutAccess.people,
+        blocked: [blocked.sha256, blocked.people],
+      };
+    });
+    const [without, withYes] = both;
+    assert.ok(without && withYes);
+    assert.deepEqual([without.given, withYes.given], [[], people]);
+    assert.deepEqual(
+      without.alarm.map((person) => person.railsUserId),
+      ["303"],
+    );
+    assert.deepEqual(withYes.alarm, without.alarm);
+    assert.equal(without.blocked[0], railsIdListSha256(["304"]));
+    assert.deepEqual(withYes.blocked, without.blocked);
   });
 
   void test("nobody off the list gets a grant from the yes, or comes into the alarm", () => {
