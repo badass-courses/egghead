@@ -124,6 +124,8 @@ jobs:
               "apps/web/src/app/?slug?/**" \
               "apps/web/src/app/lessons/**" \
               "apps/web/test/content/*.mysql.test.ts" \
+              "apps/web/test/content/lesson-access.test.ts" \
+              "scripts/canary-fixtures*" \
               "apps/web/vitest.login-canary-mysql.config.ts" \
               "scripts/discounted-pro-*" \
               "scripts/feeds-mysql-test.ts" \
@@ -139,6 +141,7 @@ jobs:
               "packages/workshops/**" \
               "apps/web/src/db/**" \
               "packages/core/**" \
+              "scripts/mysql-schema-load.ts" \
               "package.json" \
               "pnpm-lock.yaml" \
               ".github/workflows/builder-schema.yml" \

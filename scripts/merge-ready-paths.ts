@@ -535,6 +535,16 @@ export const UNREAD_GUARDS: ReadonlyArray<{
     why: "the other way round on purpose: the no-database case runs only without the setting",
   },
   {
+    file: "apps/web/test/auth/github-account-linking.test.ts",
+    guard: 'skip: store.name !== "mysql" && "the in-memory adapter has no repeat-click window"',
+    definition: [
+      'const mysqlUrl = process.env["AUTH_LINKING_MYSQL_URL"];',
+      "const store: AuthStore = mysqlUrl ? await createMysqlAuthStore(mysqlUrl) : createMemoryAuthStore();",
+    ].join("\n"),
+    needs: { all: true, names: ["AUTH_LINKING_MYSQL_URL"] },
+    why: "the store is MySQL only with the setting; the in-memory store has no repeat-click window",
+  },
+  {
     file: "scripts/access-delta.test.ts",
     guard: '.skip("local MySQL only")',
     definition: 'if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {',
@@ -810,6 +820,52 @@ export const NOT_RUN: ReadonlyArray<{ readonly suite: string; readonly why: stri
     why: "It stubs mysql2 and needs no database; pnpm check runs it with the rest of the ownership folder.",
   },
 ];
+
+/**
+ * Conditional skips in tests neither database workflow runs, each with its
+ * reason in one sentence. Elsewhere such a test can only skip, so a setting
+ * guard there means a suite CI never runs. This file's own test is left out:
+ * its guards are examples in strings, and its one real guard needs git.
+ */
+export const GUARDED_ELSEWHERE: ReadonlyArray<{
+  readonly file: string;
+  readonly guard: string;
+  readonly why: string;
+}> = [
+  {
+    file: "apps/web/src/feeds/parity.test.ts",
+    guard: ".skipIf(!saved || !existsSync(saved))",
+    why: "It compares against a saved copy of the Rails feed, which only a person fetches by hand.",
+  },
+  {
+    file: "scripts/returned-payer-proof.test.ts",
+    guard: 'skip: !existsSync("/dev/full")',
+    why: "It needs a device that always reports a full disk, which Linux has and macOS lacks.",
+  },
+];
+
+/** Every test file in the repository, outside node_modules. */
+export function repoTests(): string[] {
+  return ["apps", "packages", "scripts"]
+    .flatMap(filesUnder)
+    .filter((file) => TEST.test(file) && file !== "scripts/merge-ready-paths.test.ts")
+    .toSorted();
+}
+
+/** Skip guards in tests no database workflow runs that GUARDED_ELSEWHERE doesn't explain. */
+export function guardedElsewhere(
+  run: readonly string[],
+  files = repoTests(),
+  readFile: (file: string) => string = read,
+): Array<{ file: string; guard: string }> {
+  return files
+    .filter((file) => !run.includes(file))
+    .flatMap((file) => skipGuards(readFile(file)).map(({ guard }) => ({ file, guard })))
+    .filter(
+      ({ file, guard }) =>
+        !GUARDED_ELSEWHERE.some((entry) => entry.file === file && entry.guard === guard),
+    );
+}
 
 /** Database suites that no workflow runs and that NOT_RUN doesn't explain. */
 export function unrunSuites(run: string[], suites = databaseSuites()): string[] {
