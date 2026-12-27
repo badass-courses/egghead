@@ -37,8 +37,14 @@ export function requireConstrainedAuth() {
     getEnv("SEND_EMAILS")?.trim().toLowerCase() !== "true" ||
     !getEnv("POSTMARK_API_KEY") ||
     !getEnv("POSTMARK_FROM_EMAIL")
-  )
+  ) {
+    // Auth.js and server actions log this error without alert=, so say it once
+    // here for the log monitor. Fixed text: no setting name, no value.
+    console.error(
+      "[auth] Login-only sign-in configuration is incomplete alert=login-only-config-incomplete",
+    );
     throw new Error("Login-only sign-in configuration is incomplete");
+  }
   try {
     const reader = new URL(getEnv("DATABASE_URL") ?? "");
     const writer = new URL(getEnv("AUTH_DATABASE_URL") ?? "");

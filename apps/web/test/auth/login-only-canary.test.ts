@@ -630,6 +630,20 @@ it.each(["member", "unknown", "suppressed", "erased"])(
   },
 );
 
+it.each(["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "POSTMARK_API_KEY", "AUTH_SECRET"])(
+  "without %s, sign-in refuses with one fixed alert line and no value",
+  async (name) => {
+    const { requireConstrainedAuth } = await import("../../src/coursebuilder/login-only-canary");
+    expect(requireConstrainedAuth).not.toThrow();
+    expect(logs).toEqual([]);
+    vi.stubEnv(name, undefined);
+    expect(requireConstrainedAuth).toThrow("Login-only sign-in configuration is incomplete");
+    expect(logs).toEqual([
+      ["[auth] Login-only sign-in configuration is incomplete alert=login-only-config-incomplete"],
+    ]);
+  },
+);
+
 it("assembled canary exposes only magic links without GitHub credentials", async () => {
   vi.stubEnv("GITHUB_CLIENT_SECRET", undefined);
   expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
