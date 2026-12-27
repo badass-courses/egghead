@@ -34,11 +34,11 @@ export function fixtureUrl() {
   return raw;
 }
 
-export async function prepare(rows: unknown[]) {
+export async function prepare(rows: unknown[], creator = "sample-creator") {
   const dir = await mkdtemp(join(tmpdir(), "lesson-import-"));
   const source = join(dir, "input.jsonl");
   await writeFile(source, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
-  const args = ["--source", source, "--created-by", "sample-creator"];
+  const args = ["--source", source, "--created-by", creator];
   const plan = await runImport(args);
   function run(
     mode: "--apply" | "--undo",

@@ -1,5 +1,5 @@
 import { rm } from "node:fs/promises";
-import mysql from "mysql2/promise";
+import mysql, { type RowDataPacket } from "mysql2/promise";
 import * as React from "react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { fixture, fixtureUrl, prepare } from "../../../../scripts/rails-lessons-fixture";
@@ -23,6 +23,7 @@ const paid = fixture(100);
 const free = fixture(101, "free");
 const testUrl = process.env["LESSONS_IMPORT_MYSQL_URL"];
 describe.skipIf(!testUrl)("imported retired lessons in the page and embed player", () => {
+  let batch: Awaited<ReturnType<typeof prepare>>;
   beforeAll(async () => {
     const url = fixtureUrl();
     vi.stubGlobal("React", React);
@@ -31,20 +32,31 @@ describe.skipIf(!testUrl)("imported retired lessons in the page and embed player
     vi.stubEnv("EGGHEAD_FREE_MODE", "0");
     const db = await mysql.createConnection(url);
     try {
+      await db.query(
+        "INSERT INTO egghead_User (id,email) VALUES ('player-creator','player@example.invalid')",
+      );
       await db.query(`INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId)
         VALUES ('example-grant', 'egghead_all_access_subscription', 'sample-member', 'subscription', 'sample-source')`);
     } finally {
       await db.end();
     }
-    const batch = await prepare([paid, free]);
-    try {
-      const result = await batch.run("--apply");
-      expect(result.actions.map((item) => item.action)).toEqual(["inserted", "inserted"]);
-    } finally {
-      await rm(batch.dir, { recursive: true });
-    }
+    batch = await prepare([paid, free], "player-creator");
+    const result = await batch.run("--apply");
+    expect(result.actions.map((item) => item.action)).toEqual(["inserted", "inserted"]);
   });
-  afterAll(() => {
+  afterAll(async () => {
+    if (batch) {
+      const result = await batch.run("--undo");
+      expect(result.actions.map((item) => item.action)).toEqual(["removed", "removed"]);
+      await rm(batch.dir, { recursive: true });
+      const db = await mysql.createConnection(fixtureUrl());
+      try {
+        await db.query("DELETE FROM egghead_Entitlement WHERE id='example-grant'");
+        await db.query("DELETE FROM egghead_User WHERE id='player-creator'");
+      } finally {
+        await db.end();
+      }
+    }
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
@@ -54,6 +66,18 @@ describe.skipIf(!testUrl)("imported retired lessons in the page and embed player
     const lesson = await getLessonBySlug(row.slug);
     if (!lesson) throw new Error("Missing imported lesson");
     expect(lesson.state).toBe("retired");
+    expect(lesson.isProContent).toBe(row.isPro);
+    expect(lesson.freeForever).toBe(!row.isPro);
+    const db = await mysql.createConnection(fixtureUrl());
+    try {
+      const [rows] = await db.execute<RowDataPacket[]>(
+        "SELECT fields->>'$.visibility' AS visibility FROM egghead_ContentResource WHERE id = ?",
+        [lesson.id],
+      );
+      expect(rows[0]?.["visibility"]).toBe(row.isPro ? "pro" : "public");
+    } finally {
+      await db.end();
+    }
     expect(lesson.hasVideo).toBe(true);
     expect(lesson.hasTranscript).toBe(true);
     expect(await getLessonVideoTranscript(lesson.id)).toBe(row.transcript);

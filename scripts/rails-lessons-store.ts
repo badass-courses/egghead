@@ -33,28 +33,64 @@ async function linksFor(db: Connection, row: Lesson, lock: string) {
   return links;
 }
 
+type IdentityRow = RowDataPacket & {
+  legacyId: string | null;
+  lessonId: string | null;
+  eggheadId: string | null;
+  sourceId: string | null;
+  playbackId: string | null;
+};
+
+// One unlocked scan per plan or apply. The input has already rejected duplicate
+// lesson and playback ids, so inserts within this batch cannot collide here.
+export async function readCatalog(db: Connection) {
+  const [rows] = await db.query<IdentityRow[]>(`
+    SELECT fields->>'$.legacyRailsId' AS legacyId,
+           fields->>'$.legacyRailsLessonId' AS lessonId,
+           CASE WHEN type IN ('lesson','post') THEN fields->>'$.eggheadLessonId' END AS eggheadId,
+           CASE WHEN type IN ('lesson','post') THEN fields->>'$.legacySourceId' END AS sourceId,
+           fields->>'$.muxPlaybackId' AS playbackId
+    FROM egghead_ContentResource`);
+  const railsIds = new Set<string>();
+  const playbackIds = new Set<string>();
+  for (const row of rows) {
+    for (const id of [row.legacyId, row.lessonId, row.eggheadId, row.sourceId]) {
+      if (id) railsIds.add(id);
+    }
+    if (row.playbackId) playbackIds.add(row.playbackId);
+  }
+  return { railsIds, playbackIds };
+}
+
+type Catalog = Awaited<ReturnType<typeof readCatalog>>;
+
 // Include soft-deleted rows and non-lesson posts. Lock indexed identities again
 // in the write transaction. Never take a table-wide write lock for a JSON scan.
-export async function decision(db: Connection, row: Lesson, lock = "") {
+export async function decision(db: Connection, row: Lesson, catalog: Catalog, planSha256?: string) {
+  const lock = planSha256 ? " FOR UPDATE" : "";
   const { id, videoId } = resourceIds(row);
-  const [taken] = await db.execute<Array<RowDataPacket & { id: string }>>(
-    `SELECT id FROM egghead_ContentResource WHERE id IN (?, ?) OR slug = ? ORDER BY id${lock}`,
+  const [taken] = await db.execute<Array<RowDataPacket & { id: string; plan: string | null }>>(
+    `SELECT id, fields->>'$.railsLessonImport.planSha256' AS plan FROM egghead_ContentResource WHERE id IN (?, ?) OR slug = ? ORDER BY id${lock}`,
     [id, videoId, row.slug],
   );
+  if (
+    planSha256 &&
+    taken.length === 2 &&
+    [id, videoId].every((key) =>
+      taken.some((entry) => entry.id === key && entry.plan === planSha256),
+    )
+  ) {
+    const [links] = await db.execute<RowDataPacket[]>(
+      `SELECT 1 FROM egghead_ContentResourceResource WHERE resourceOfId = ? AND resourceId = ?
+       AND metadata->>'$.railsLessonImport.planSha256' = ? FOR UPDATE`,
+      [id, videoId, planSha256],
+    );
+    if (links.length === 1) return "already_imported";
+  }
   if (taken.some((entry) => [id, videoId].includes(entry.id.toLowerCase()))) return "existing_id";
   if (taken.length) return "existing_slug";
-  const railsId = String(row.railsId);
-  const [matches] = await db.execute<Array<RowDataPacket & { legacy: number; playback: number }>>(
-    `SELECT MAX(fields->>'$.legacyRailsId' = ?
-          OR fields->>'$.legacyRailsLessonId' = ?
-          OR (type IN ('lesson','post') AND (fields->>'$.eggheadLessonId' = ?
-              OR fields->>'$.legacySourceId' = ?))) AS legacy,
-            MAX(BINARY fields->>'$.muxPlaybackId' = ?) AS playback
-     FROM egghead_ContentResource`,
-    [railsId, railsId, railsId, railsId, row.video.muxPlaybackId],
-  );
-  if (matches[0]?.legacy) return "existing_legacyRailsId";
-  if (matches[0]?.playback) return "existing_playback";
+  if (catalog.railsIds.has(String(row.railsId))) return "existing_legacyRailsId";
+  if (catalog.playbackIds.has(row.video.muxPlaybackId)) return "existing_playback";
   if ((await linksFor(db, row, lock)).length || (await hasReferences(db, row, lock)))
     return "existing_reference";
   return "insert";
@@ -62,8 +98,8 @@ export async function decision(db: Connection, row: Lesson, lock = "") {
 
 type Import = { row: Lesson; createdById: string; planSha256: string };
 
-async function insert(db: Connection, input: Import) {
-  const current = await decision(db, input.row, " FOR UPDATE");
+async function insert(db: Connection, input: Import, catalog: Catalog) {
+  const current = await decision(db, input.row, catalog, input.planSha256);
   if (current !== "insert") return current;
   const { lesson, video, link } = lessonRows(
     input.row,
@@ -128,14 +164,22 @@ async function undo(db: Connection, input: Import) {
   return "removed";
 }
 
-export async function changeLesson(db: Connection, mode: "apply" | "undo", input: Import) {
+export async function changeLesson(
+  db: Connection,
+  operation: { mode: "apply"; catalog: Catalog } | { mode: "undo" },
+  input: Import,
+) {
   await db.beginTransaction();
   try {
-    const outcome = mode === "apply" ? await insert(db, input) : await undo(db, input);
+    const outcome =
+      operation.mode === "apply"
+        ? await insert(db, input, operation.catalog)
+        : await undo(db, input);
     await db.commit();
     return outcome;
   } catch (error) {
-    await db.rollback();
+    // Keep the original failure if the connection also dropped during rollback.
+    await db.rollback().catch(() => undefined);
     throw error;
   }
 }

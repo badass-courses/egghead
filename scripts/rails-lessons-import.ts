@@ -13,15 +13,25 @@ import {
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
 import { openUtcConnection } from "../apps/web/src/progress/import-db";
-import { ImportError, lessonRows, readLessons, sha256 } from "./rails-lessons-input";
-import { changeLesson, decision } from "./rails-lessons-store";
+import {
+  checkPublicText,
+  ImportError,
+  lessonRows,
+  readLessons,
+  sha256,
+} from "./rails-lessons-input";
+import { changeLesson, decision, readCatalog } from "./rails-lessons-store";
 
 // Transactions share a connection and must finish in source order.
-async function inOrder<T, U>(items: T[], visit: (item: T) => Promise<U>) {
+async function inOrder<T extends { line: number }, U>(items: T[], visit: (item: T) => Promise<U>) {
   const results: U[] = [];
   await items.reduce<Promise<void>>(async (previous, item) => {
     await previous;
-    results.push(await visit(item));
+    try {
+      results.push(await visit(item));
+    } catch (cause) {
+      throw new ImportError(`Lesson import failed on line ${item.line}`, { cause });
+    }
   }, Promise.resolve());
   return results;
 }
@@ -62,7 +72,9 @@ function options(args: string[]) {
   } as const;
 }
 
-export async function runImport(args: string[]) {
+type Outcome = { line: number; action: string };
+
+export async function runImport(args: string[], onCommit?: (result: Outcome) => void) {
   const { mode, createdById, expected, confirm, source, plan } = options(args);
   const raw = await readFile(source, "utf8");
   const lines = readLessons(raw);
@@ -87,8 +99,8 @@ export async function runImport(args: string[]) {
       throw new ImportError("Database mismatch");
     const { host, port, user } = connection;
     const identity = {
-      version: 1,
-      targetSha256: sha256(JSON.stringify({ runtime, database, host, port, user, createdById })),
+      version: 2,
+      targetSha256: sha256(JSON.stringify({ runtime, database, host, port, createdById })),
       sourceSha256: sha256(raw),
       // Bind approval to the actual mapping, excluding only the run stamp.
       rowsSha256: sha256(
@@ -104,12 +116,28 @@ export async function runImport(args: string[]) {
       );
       if (creator.length !== 1) throw new ImportError("Unknown --created-by user");
     }
+    const loginSha256 = sha256(user);
+    async function checkedCatalog() {
+      const catalog = await readCatalog(db);
+      checkPublicText(lines, catalog.playbackIds);
+      return catalog;
+    }
     if (mode === "dry-run") {
+      const catalog = await checkedCatalog();
       const actions = await inOrder(lines, async ({ line, lesson }) => ({
         line,
-        action: lesson ? await decision(db, lesson) : "missing_or_invalid_mux",
+        action: lesson ? await decision(db, lesson, catalog) : "missing_mux",
       }));
-      const json = JSON.stringify({ ...identity, actions }) + "\n";
+      const inserts = lines.flatMap(({ line, lesson }) =>
+        lesson && actions[line - 1]?.action === "insert" ? [lesson] : [],
+      );
+      const freeRailsIds = inserts.filter((row) => !row.isPro).map((row) => row.railsId);
+      const summary = {
+        free: freeRailsIds.length,
+        paid: inserts.length - freeRailsIds.length,
+        freeRailsIds,
+      };
+      const json = JSON.stringify({ ...identity, loginSha256, actions }) + "\n";
       try {
         await writeFile(plan, json, { mode: 0o600, flag: "wx" });
       } catch (error) {
@@ -120,19 +148,25 @@ export async function runImport(args: string[]) {
           );
         }
       }
-      return { mode, planSha256: sha256(json), actions };
+      return { mode, planSha256: sha256(json), actions, summary, failed: false } as const;
     }
 
     // Replay only approved inserts. A skipped conflict disappearing cannot
     // enlarge the write set. Recheck every insert under its transaction.
     const receipt = await readFile(plan, "utf8");
-    const { actions } = z
+    const { actions, loginSha256: approvedLogin } = z
       .object({
+        loginSha256: z.string().regex(/^[a-f0-9]{64}$/),
         actions: z.array(z.object({ line: z.int(), action: z.string() })),
       })
       .parse(JSON.parse(receipt));
-    const planSha256 = sha256(JSON.stringify({ ...identity, actions }) + "\n");
+    // A renewed login may undo only the original stamped rows on the same
+    // target. Apply stays bound to the login that selected the reviewed branch.
+    const planSha256 = sha256(
+      JSON.stringify({ ...identity, loginSha256: approvedLogin, actions }) + "\n",
+    );
     if (
+      (mode === "apply" && loginSha256 !== approvedLogin) ||
       actions.length !== lines.length ||
       actions.some((entry, index) => entry.line !== index + 1) ||
       planSha256 !== expected ||
@@ -140,16 +174,27 @@ export async function runImport(args: string[]) {
     ) {
       throw new ImportError("Plan, source or target mismatch");
     }
+    const operation =
+      mode === "apply" ? ({ mode, catalog: await checkedCatalog() } as const) : ({ mode } as const);
+    let failed = false;
     const results = await inOrder(lines, async ({ line, lesson }) => {
       const entry = actions[line - 1];
       if (entry?.line !== line) throw new ImportError("Invalid plan order");
       if (entry.action !== "insert" || !lesson) {
         return entry;
       }
-      const action = await changeLesson(db, mode, { row: lesson, createdById, planSha256 });
-      return { line, action };
+      const action = await changeLesson(db, operation, { row: lesson, createdById, planSha256 });
+      const result = { line, action };
+      onCommit?.(result);
+      if (
+        operation.mode === "apply"
+          ? action !== "inserted" && action !== "already_imported"
+          : action.startsWith("refused_")
+      )
+        failed = true;
+      return result;
     });
-    return { mode, planSha256, actions: results };
+    return { mode, planSha256, actions: results, failed } as const;
   } finally {
     await db.end();
   }
@@ -157,9 +202,11 @@ export async function runImport(args: string[]) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const result = await runImport(process.argv.slice(2));
+    const result = await runImport(process.argv.slice(2), (entry) =>
+      console.error(JSON.stringify(entry)),
+    );
     console.log(JSON.stringify(result));
-    if (result.actions.some(({ action }) => action.startsWith("refused_"))) process.exitCode = 1;
+    if (result.failed) process.exitCode = 1;
   } catch (error) {
     // Driver and parser exceptions can contain SQL parameters or raw input.
     console.error(error instanceof ImportError ? error.message : "Lesson import failed");
