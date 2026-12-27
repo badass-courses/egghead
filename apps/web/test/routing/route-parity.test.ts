@@ -131,7 +131,7 @@ void describe("redirect rows hit their rule and land on an app route", () => {
         const response = proxy(new NextRequest(`https://egghead.io${row.sample}`));
         assert.equal(response.status, 307);
         assert.equal(response.headers.get("location"), disposition.destination);
-        assert.equal(disposition.destination, `https://beta.egghead.io${row.legacy}`);
+        assert.equal(disposition.destination, `https://beta.egghead.io${row.sample}`);
         return;
       }
       if (disposition.rule === "proxy") {
@@ -572,6 +572,8 @@ const EDGE_CASES: readonly (readonly [string, string])[] = [
   ["/.well-known/security.txt", "free"],
   ["/workshop/claude-code/invoice/abc123", "free"],
   ["/workshop/invoice/abc123", "free"],
+  ["/workshop/invoice/ch_1AbC", "free"],
+  ["/workshop/cursor/invoice/ch_1AbC/", "free"],
   ["/workshop/codex/power-user-reference", "free"],
   ["/workshop/codex/power-user-reference/some-topic", "free"],
   // Feed variants stay free of redirects and retire rules; .rss suffixes

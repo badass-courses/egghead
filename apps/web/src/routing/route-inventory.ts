@@ -709,8 +709,8 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   page(
     "/workshop/claude-code/invoice/[merchantChargeId]",
     "workshop/claude-code/invoice/[merchantChargeId].tsx",
-    "/workshop/claude-code/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/claude-code/invoice/ch_1AbC",
+    oldMail("/workshop/claude-code/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/codex",
@@ -727,8 +727,8 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   page(
     "/workshop/cursor/invoice/[merchantChargeId]",
     "workshop/cursor/invoice/[merchantChargeId].tsx",
-    "/workshop/cursor/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/cursor/invoice/ch_1AbC",
+    oldMail("/workshop/cursor/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/cursor/team",
@@ -745,8 +745,8 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   page(
     "/workshop/invoice/[merchantChargeId]",
     "workshop/invoice/[merchantChargeId].tsx",
-    "/workshop/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/invoice/ch_1AbC",
+    oldMail("/workshop/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/software-factory",

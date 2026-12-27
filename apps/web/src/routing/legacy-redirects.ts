@@ -630,10 +630,19 @@ export const OLD_MAIL_ORIGIN = "https://beta.egghead.io";
 const oldMailPages = ["unsubscribed", "confirmed"];
 const oldMailPattern = new RegExp(`^/(${oldMailPages.join("|")})/?$`, "i");
 
-/** The same page on the old app. `search` is passed on as it came. */
+// Mail about a workshop links to its invoice, which the old app still shows. It
+// takes only this shape of ID (isChargeId in egghead-next) and sends every other
+// address back to this site, so those must stay with the recovery links.
+const oldInvoicePattern = /^\/(workshop\/(?:(?:claude-code|cursor)\/)?invoice)\/([^/]+)\/?$/i;
+const chargeIdPattern = /^(?:ch|py)_[A-Za-z0-9]+$/;
+
+/** The same page on the old app. `search` is passed on as it came, but an invoice has none. */
 export function oldMailDestination(pathname: string, search: string) {
   const page = oldMailPattern.exec(pathname)?.[1]?.toLowerCase();
-  return page ? `${OLD_MAIL_ORIGIN}/${page}${search}` : null;
+  if (page) return `${OLD_MAIL_ORIGIN}/${page}${search}`;
+  const [, invoice, id] = oldInvoicePattern.exec(pathname) ?? [];
+  if (!invoice || !id || !chargeIdPattern.test(id)) return null;
+  return `${OLD_MAIL_ORIGIN}/${invoice.toLowerCase()}/${id}`;
 }
 
 // Keep the generic slash redirect after the specific legacy twins. It must
