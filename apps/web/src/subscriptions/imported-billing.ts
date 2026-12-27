@@ -24,10 +24,17 @@ async function readRunningPlan(
   return { id: subscriptionId, customerId, customer, plan };
 }
 
+const MOST_PLANS = 1000;
+
+/** Every plan on the customer, ended ones too. A list that hits the limit may leave
+ * out another member's plan, so it is a failed read.
+ */
 async function readCustomerPlans(payments: StripePaymentAdapter, customer: string) {
   const plans = await payments.stripe.subscriptions
     .list({ customer, status: "all", limit: 100 })
-    .autoPagingToArray({ limit: 1000 });
+    .autoPagingToArray({ limit: MOST_PLANS });
+  if (plans.length >= MOST_PLANS)
+    throw new FixedMessageError("Stripe customer has too many plans to read");
   return plans.map((plan) => ({ id: plan.id, userId: plan.metadata["userId"] ?? null }));
 }
 

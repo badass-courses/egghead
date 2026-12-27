@@ -47,6 +47,7 @@ type Plan = {
   /** What our own row says about a plan from here. */
   stored?: { status?: string; fields?: object };
 };
+type ListedPlan = { id: string; metadata: { userId?: string } };
 function stripePlan(id: string, change: Plan = {}) {
   return {
     id,
@@ -98,7 +99,7 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
   Object.assign(payments.stripe.customers, { retrieve: customers });
   Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
   const listed = vi.fn((_: { customer: string; status: string; limit: number }) => ({
-    autoPagingToArray: async () => [
+    autoPagingToArray: async (_most: { limit: number }): Promise<ListedPlan[]> => [
       { id: "sub_old", metadata: {} },
       { id: "sub_ended", metadata: { userId: "someone" } },
     ],
@@ -433,6 +434,27 @@ describe("what the buttons ask for", () => {
       { id: "sub_ended", userId: "someone" },
     ]);
     expect(listed).toHaveBeenCalledWith({ customer: "cus_old", status: "all", limit: 100 });
+  });
+
+  it("fails the read of a customer whose plans don't all fit, and reads one whose do", async () => {
+    const { listed } = member({ old: { sub_old: {} } });
+    const has = (count: number) =>
+      listed.mockReturnValue({
+        // Stripe's helper stops at the limit without saying that there is more.
+        autoPagingToArray: async ({ limit }) =>
+          Array.from({ length: Math.min(count, limit) }, (_, at) => ({
+            id: `sub_${at}`,
+            metadata: {},
+          })),
+      });
+    await getMembershipBillingPortalUrl("buyer");
+    const stripe: ReadStripe | undefined = api.lookup.mock.calls[0]?.[1];
+    has(1200);
+    await expect(stripe?.customerPlans("cus_old")).rejects.toThrow(
+      "Stripe customer has too many plans to read",
+    );
+    has(999);
+    expect(await stripe?.customerPlans("cus_old")).toHaveLength(999);
   });
 
   it("sends a running new-site plan down its own path", async () => {
