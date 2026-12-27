@@ -312,14 +312,17 @@ void describe("links in mail sent before the move", () => {
   });
 
   void test("take one hop with a trailing slash or other capitals", () => {
-    for (const path of ["/unsubscribed/", "/Unsubscribed", "/UNSUBSCRIBED/"]) {
-      assert.equal(firstMatch(redirects, path), undefined, path);
-      const response = askOldMail(`${path}?cio_id=0a1b2c3d4e5f`);
-      assert.equal(response.status, 307, path);
-      assert.equal(
-        response.headers.get("location"),
-        "https://beta.egghead.io/unsubscribed?cio_id=0a1b2c3d4e5f",
-      );
+    for (const page of OLD_MAIL_PAGES) {
+      const capital = `/${page.charAt(1).toUpperCase()}${page.slice(2)}`;
+      for (const path of [`${page}/`, capital, `${page.toUpperCase()}/`]) {
+        assert.equal(firstMatch(redirects, path), undefined, path);
+        const response = askOldMail(`${path}?cio_id=0a1b2c3d4e5f`);
+        assert.equal(response.status, 307, path);
+        assert.equal(
+          response.headers.get("location"),
+          `https://beta.egghead.io${page}?cio_id=0a1b2c3d4e5f`,
+        );
+      }
     }
   });
 
