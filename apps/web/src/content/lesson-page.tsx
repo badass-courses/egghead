@@ -133,13 +133,15 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
       { legacyRailsPlaylistId: lesson.parentCourseLegacyRailsPlaylistId },
     );
     const accessGranted = currentUser.contentAccess?.granted === true;
+    const canBuy = subscriptionCheckoutReady();
 
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
-      offerMembership: !accessGranted && subscriptionCheckoutReady(),
-      // On the apex, someone signed out may be new or a member. They get both ways on.
-      offerSignIn: !accessGranted && isMembershipApex() && !currentUser.user,
+      offerMembership: !accessGranted && canBuy,
+      // Only for someone signed out. On the apex they may be new or a member, so they get
+      // both ways on. Elsewhere it is the one way left when nothing is on sale.
+      offerSignIn: !accessGranted && !currentUser.user && (isMembershipApex() || !canBuy),
       accessRequired,
     };
   }
@@ -209,7 +211,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                     {offerSignIn ? "See membership plans" : "Get Pro"}
                   </Link>
                 ) : null}
-                {offerSignIn || !offerMembership ? (
+                {offerSignIn ? (
                   <Link
                     data-access-cta="sign-in"
                     // The lesson's lasting address, like the plans: pricing takes no other.
@@ -218,6 +220,11 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                     Sign in
                   </Link>
                 ) : null}
+                {offerMembership || offerSignIn ? null : (
+                  <Link data-access-cta="browse" href="/courses">
+                    Browse courses
+                  </Link>
+                )}
               </div>
             </div>
           ) : videoState === "unavailable" ? (

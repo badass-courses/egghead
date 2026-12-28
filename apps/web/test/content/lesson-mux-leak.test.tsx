@@ -421,12 +421,24 @@ describe("a paid lesson tells someone without access how to go on", () => {
   const plans = ["See membership plans", pricing];
   const signIn = ["Sign in", `/login?callbackUrl=${lesson}`];
   const getPro = ["Get Pro", pricing];
+  const browse = ["Browse courses", "/courses"];
   const apex = "https://egghead.io";
+  const other = "https://egghead-web.example";
   it.each([
     ["signed out, plans on sale", apex, "signed-out", true, [plans, signIn]],
     ["signed out, nothing on sale", apex, "signed-out", false, [signIn]],
     ["signed in, plans on sale", apex, "signed-in-without-access", true, [getPro]],
-    ["another host, signed out", "https://egghead-web.example", "signed-out", true, [getPro]],
+    ["signed in, nothing on sale", apex, "signed-in-without-access", false, [browse]],
+    ["another host, signed out", other, "signed-out", true, [getPro]],
+    ["another host, signed out, nothing on sale", other, "signed-out", false, [signIn]],
+    ["another host, signed in", other, "signed-in-without-access", true, [getPro]],
+    [
+      "another host, signed in, nothing on sale",
+      other,
+      "signed-in-without-access",
+      false,
+      [browse],
+    ],
   ] as const)(
     "%s: lesson page, course lesson and embed",
     async (_name, host, viewer, onSale, ways) => {
