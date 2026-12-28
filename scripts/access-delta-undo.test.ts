@@ -1878,6 +1878,36 @@ void describe(
       assert.deepEqual(await undone("p1"), [[], 0, [["longer", "less"]]]);
     });
 
+    void test("a grant that isn't given back to somebody blocked: a colleague keeps what they got", async () => {
+      const shared = {
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: [seat("s1", "p1", "t1"), seat("s2", "p2", "t1")],
+      };
+      // It names p1 and the team, so p2 got in through it too.
+      const theirs = { userId: "p1", organizationId: "t1" };
+      const rows = await imported(
+        { ...shared, egghead_Entitlement: [grant("theirs", { ...theirs, expiresAt: LATER })] },
+        {
+          ...shared,
+          egghead_Entitlement: [
+            grant("theirs", { ...theirs, expiresAt: PAST }),
+            grant("for-p1", { userId: "p1" }),
+            grant("for-p2", { userId: "p2" }),
+          ],
+        },
+      );
+      await blockAddress("p1@example.test");
+      const { start, end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual(
+        start.blocked.map(({ id, restored }) => [id, restored]),
+        [["theirs", "nothing"]],
+      );
+      assert.deepEqual([keptIn(end), leftIn(end), end?.open], [["for-p2"], [], nothingLeft]);
+      const holds = await access();
+      assert.deepEqual([holds.get("p1")?.size, holds.get("p2")?.size], [0, 1]);
+    });
+
     void test("a moved grant goes back to somebody whose own plan ended meanwhile", async () => {
       const shared = {
         egghead_User: [person("p1"), person("p2")],
