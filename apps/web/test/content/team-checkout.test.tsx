@@ -291,6 +291,10 @@ it("defaults to two and preserves Builder's cancellation URL", async () => {
   const guest = await page({ interval: "quarterly", quantity: "30", cancelled: "1" });
   expect(guest).toContain("$1,770.00 every 3 months");
   expect(guest).toContain('id="native-signup-email"');
+  // The same for a repeated click whose first one took too long.
+  const again = await page({ interval: "quarterly", quantity: "30", error: "checkout-retry" });
+  expect(again).toContain("Please try again in a few minutes.");
+  expect(again).toContain('id="native-signup-email"');
   expect(f.open).not.toHaveBeenCalled();
 });
 it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(

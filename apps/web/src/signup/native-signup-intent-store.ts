@@ -341,6 +341,39 @@ export async function burnSignupLink(
  * never be spent as one. */
 const usedLinkToken = (secretHash: string) => `used:${secretHash}`;
 
+/** Leaves the mark of a link just spent, in the transaction that spent it, so the same
+ * click arriving again within SIGNUP_CLICK_REPEAT_MS is recognized. */
+export async function markSpentSignupLink(
+  tx: Transaction,
+  identityHmac: string,
+  secretHash: string,
+  now: Date,
+) {
+  await tx.insert(verificationTokens).values({
+    identifier: signupCheckoutIdentifier(identityHmac),
+    token: usedLinkToken(secretHash),
+    expires: new Date(now.getTime() + SIGNUP_CLICK_REPEAT_MS),
+    createdAt: now,
+  });
+}
+
+/** Whose link this is, if it was spent less than SIGNUP_CLICK_REPEAT_MS ago and nothing
+ * has replaced it since; otherwise null. */
+export async function justSpentSignupLink(
+  tx: Transaction,
+  linkToken: string,
+  now: Date,
+): Promise<{ readonly identityHmac: string; readonly intentId: string } | null> {
+  const link = parseSignupLinkToken(linkToken);
+  if (!link) return null;
+  const { intentId } = link;
+  const intent = await lockSignupLinkIntent(tx, intentId);
+  if (!intent) return null;
+  const { identityHmac } = intent;
+  const mark = await signupLinkExpiry(tx, identityHmac, usedLinkToken(link.secretHash), now);
+  return mark ? { identityHmac, intentId } : null;
+}
+
 /** The parameters of one attempt's Stripe create. Pinned on the intent before
  * the create, so a replay under the same idempotency key sends the same
  * request and Stripe returns the original session.
@@ -732,12 +765,7 @@ export async function claimSignupCheckoutLink(
       )
         return null;
       if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
-      await tx.insert(verificationTokens).values({
-        identifier: signupCheckoutIdentifier(intent.identityHmac),
-        token: usedLinkToken(parsed.secretHash),
-        expires: new Date(now.getTime() + SIGNUP_CLICK_REPEAT_MS),
-        createdAt: now,
-      });
+      await markSpentSignupLink(tx, intent.identityHmac, parsed.secretHash, now);
       if (quote && intent.state !== "started" && intent.state !== "pay_expired")
         await tx
           .update(nativeSignupIntents)

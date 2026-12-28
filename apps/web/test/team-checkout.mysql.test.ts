@@ -1065,7 +1065,23 @@ async function start(
     assert.equal(link.kind, "issued");
     return link.kind === "issued" ? link.linkToken : "";
   }
+  /** The click of a guest who holds this link, with the address routing to `route`. */
+  async function clickLink(
+    linkToken: string,
+    seats = quantity,
+    route: "rails" | "cb_new" | "existing_cb_account" = "cb_new",
+  ) {
+    fixture.route.mockResolvedValue(routed(route));
+    return openTeamCheckout({
+      buyer: { linkToken },
+      quote: quoteFor(seats),
+      requestOrigin: MEMBERSHIP_ORIGIN,
+    });
+  }
   return {
+    /** The link that opened this order. It is spent. */
+    spentLink: buyer.kind === "guest" ? buyer.linkToken : "",
+    clickLink,
     individualLink,
     click,
     buyIndividual,
@@ -1741,6 +1757,213 @@ for (const [guest, customer] of [
     }
   });
 }
+const runSql = (text: string, ...values: unknown[]) => getEggheadMysqlPool().query(text, values);
+/** Nothing of the order changed, and Stripe was asked to open or close nothing. */
+async function untouched(checkout: Checkout, work: () => Promise<unknown>) {
+  const before = [await checkout.intentRow(), checkout.creates(), checkout.closes()];
+  await work();
+  expect([await checkout.intentRow(), checkout.creates(), checkout.closes()]).toEqual(before);
+}
+describe("a guest's team click that arrives again", () => {
+  const pricing = teamPricing({ interval: "annual", quantity: 5 });
+  const retry = pricing + "&error=checkout-retry";
+  const used = pricing + "&error=expired";
+  const thanks = "/signup/thanks";
+  /** The row while the first click is still opening the page, then as it was. */
+  async function stillOpening(checkout: Checkout) {
+    const { identityHmac, opened } = checkout;
+    await runSql(
+      "UPDATE egghead_NativeSignupIntent SET state='pay_opening', sessionId=NULL WHERE identityHmac=?",
+      identityHmac,
+    );
+    return () =>
+      runSql(
+        "UPDATE egghead_NativeSignupIntent SET state='pay_open', sessionId=? WHERE identityHmac=?",
+        opened.id,
+        identityHmac,
+      );
+  }
+
+  it("leads to the page the first one opened, for the same seats only", async () => {
+    const checkout = await start("annual", 5, true);
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+      // A browser resends up to twice.
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+    });
+  });
+
+  it("leads back to a page from an earlier visit, as the first one did", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(link)).toBe(CHECKOUT_URL);
+      expect(await checkout.clickLink(link)).toBe(CHECKOUT_URL);
+      checkout.decline();
+      expect(await checkout.clickLink(link)).toBe(CHECKOUT_URL);
+    });
+  });
+
+  it("two at once both reach the page", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    await untouched(checkout, async () => {
+      expect(await Promise.all([checkout.clickLink(link), checkout.clickLink(link)])).toEqual([
+        CHECKOUT_URL,
+        CHECKOUT_URL,
+      ]);
+    });
+  });
+
+  it("gets the first one's checks again", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = checkout.spentLink;
+    await untouched(checkout, async () => {
+      const refused = refusalLog();
+      expect(await checkout.clickLink(link, 5, "existing_cb_account")).toBe(
+        teamSignIn({ interval: "annual", quantity: 5 }),
+      );
+      expect(refused()).toEqual([]);
+      expect(await checkout.clickLink(link, 5, "rails")).toBe(support);
+      expect(refused()).toEqual(["live_rails_subscription"]);
+      checkout.subscribeElsewhere("active");
+      expect(await checkout.clickLink(link)).toBe(support);
+      expect(refused()).toEqual(["team-other-billing"]);
+    });
+  });
+
+  it("waits while the first one is opening the page", async () => {
+    const checkout = await start("annual", 5, true);
+    const recorded = await stillOpening(checkout);
+    const again = checkout.clickLink(checkout.spentLink);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    await recorded();
+    expect(await again).toBe(CHECKOUT_URL);
+    expect(checkout.creates()).toBe(1);
+  });
+
+  it("asks for a new try when the first one takes too long", async () => {
+    const checkout = await start("annual", 5, true);
+    await stillOpening(checkout);
+    const warn = vi.spyOn(console, "warn");
+    warn.mockClear();
+    const began = performance.now();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(retry);
+    });
+    const took = performance.now() - began;
+    expect(took).toBeGreaterThan(6900);
+    expect(took).toBeLessThan(9000);
+    expect(warn).not.toHaveBeenCalled();
+    // Other seats: that order isn't this click's, so there is nothing to wait for.
+    const other = teamPricing({ interval: "annual", quantity: 6 }) + "&error=expired";
+    expect(await checkout.clickLink(checkout.spentLink, 6)).toBe(other);
+  }, 20_000);
+
+  it("waits when Stripe can't be read, then says so once in the log", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.breakSessionReads();
+    const warn = vi.spyOn(console, "warn");
+    warn.mockClear();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(retry);
+    });
+    expect(warn.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=team-repeat-unread {"type":"StripeAPIError","code":null}'],
+    ]);
+  }, 20_000);
+
+  it("for other seats ends where the first one does, once that has closed the page", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    const closed = teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1";
+    const builder = gate();
+    const answered = gate();
+    checkout.onceBuilderAnswers(async () => {
+      answered.open();
+      await builder.passed;
+    });
+    const first = checkout.clickLink(link, 6);
+    await answered.passed;
+    const again = checkout.clickLink(link, 6);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    builder.open();
+    expect(await Promise.all([first, again])).toEqual([closed, closed]);
+    expect(await checkout.clickLink(link, 6)).toBe(closed);
+    expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
+  });
+
+  it("after the page ran out, asks for a new review and closes nothing itself", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.lapse();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(pricing + "&expired=1");
+    });
+  });
+
+  it("after the payment, says no payment is needed", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.pay();
+    // Paid at Stripe, and not delivered yet.
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+    });
+    const { db, identityHmac, opened } = checkout;
+    await holdPaidTeamOrder(db, { identityHmac, sessionId: opened.id, now: new Date() });
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+    await runSql(
+      "UPDATE egghead_NativeSignupIntent SET state='pay_fulfilled' WHERE identityHmac=?",
+      identityHmac,
+    );
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+  });
+
+  it("two minutes later finds a used link", async () => {
+    const checkout = await start("annual", 5, true);
+    const age = (seconds: number) =>
+      runSql(
+        "UPDATE egghead_VerificationToken SET expires = expires - INTERVAL ? SECOND WHERE token LIKE 'used:%'",
+        seconds,
+      );
+    await age(100);
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+    await age(20);
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(used);
+  });
+
+  it("with another secret, or once a newer link is sent, leads nowhere", async () => {
+    const checkout = await start("annual", 5, true);
+    const [intent] = checkout.spentLink.split(".");
+    expect(await checkout.clickLink(`${intent}.${"A".repeat(43)}`)).toBe(used);
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+    const newer = await checkout.individualLink();
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(support);
+    // Nothing spent the newer one.
+    expect(await checkout.clickLink(newer)).toBe(CHECKOUT_URL);
+  });
+
+  it("whose first one was refused finds a used link", async () => {
+    const checkout = await start("annual", 5, true);
+    expect(await checkout.click(6)).toContain("&expired=1");
+    const link = await checkout.individualLink();
+    expect(await checkout.clickLink(link, 5, "rails")).toBe(support);
+    expect((await checkout.intentRow())?.state).toBe("pay_expired");
+    expect(await checkout.clickLink(link)).toBe(used);
+    expect(checkout.creates()).toBe(1);
+  });
+
+  it("never opens a page whose customer is someone else's", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.deleteCustomer();
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(used);
+    const real = checkout.stripe.customers.retrieve.bind(checkout.stripe.customers);
+    vi.spyOn(checkout.stripe.customers, "retrieve").mockImplementation(async (id: string) => {
+      const customer = await real(id);
+      return Object.assign(customer, { deleted: undefined, email: "other@example.invalid" });
+    });
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(used);
+  });
+});
 /** A gate one tab holds until another reaches a point. */
 function gate() {
   const state: { resolve?: () => void } = {};

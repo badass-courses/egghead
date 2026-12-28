@@ -2817,7 +2817,7 @@ void test("guest lost create, account race, refresh and daily retention preserve
   const first = await b.guest(team(), link);
   assert.ok(first.kind === "create");
   const { attempt } = first;
-  assert.equal((await b.guest(team(), link)).kind, "blocked");
+  assert.equal((await b.guest(team(), link)).kind, "link-unusable");
   const retry = await b.guest(team(), await b.link());
   assert.ok(retry.kind === "recover");
   assert.deepEqual(retry.attempt, attempt);

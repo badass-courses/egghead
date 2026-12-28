@@ -831,6 +831,17 @@ other link, the buyer sees "This link has expired" as before. The mark is a `use
 row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
 as a link, and a newer link, an erasure or the retention run removes it.
 
+A guest's team link works the same way (`repeatedTeamCheckout`). For two minutes, the
+same click sent again for the same seats leads to the page the first one opened, after
+the first click's own checks. It opens and closes nothing. While the first click is
+still opening the page, or closing one for other seats, the repeat looks again for up to
+eight seconds. Then it says "We couldn’t start checkout just now", and the team page
+asks for their email again: a new link leads to the same page. If that follows a failed
+read, there is one line `warning=team-repeat-unread` with the error's type and code, to
+be read like `signup-repeat-unread`. If the page has closed, they review their team plan
+again, and if it is paid, they see the thanks page. In every other case the link is a
+used one, as before.
+
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:
 
@@ -1356,7 +1367,7 @@ below, `suppressed`, or `flag_off` while sign-up is off.
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over, or a past plan on their own customer here. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan. |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.                 |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up. This check reads no invoices, so look for unpaid ones first.                                                   |
-| `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, the email link was used already or ran out, or the address can't buy.                                                                              |
+| `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, the email link was used already, was replaced by a newer one or ran out, or the address can't buy.                                                 |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or any past plan on their own customer here. Or the address has too many customers to read.                                                                          |
 | `team-owner`                                                                                               | They own a team already, or manage one. Or they belong to too many accounts to check.                                                                                                                                        |
 | `team-identity`                                                                                            | A signed-in team buyer whose address no longer leads to an account here.                                                                                                                                                     |
