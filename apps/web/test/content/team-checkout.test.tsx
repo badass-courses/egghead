@@ -30,6 +30,7 @@ const f = vi.hoisted(() => ({
   defer: vi.fn(),
   inbox: vi.fn(),
   route: vi.fn(),
+  repeated: vi.fn(),
   reserve: vi.fn(),
   advance: vi.fn(),
   settle: vi.fn(),
@@ -140,6 +141,7 @@ vi.mock("../../src/subscriptions/individual-settle", () => ({
 vi.mock("../../src/subscriptions/team-attempt-store", () => ({
   reservePaymentAttempt: f.reserve,
   advancePaymentAttempt: f.advance,
+  repeatedTeamClick: f.repeated,
 }));
 vi.mock("../../src/subscriptions/builder-payments", async (original) => ({
   ...(await original<object>()),
@@ -762,6 +764,8 @@ it("does not turn an expired guest link into an individual or an unverified sale
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
     teamPricing(choice) + "&error=expired",
   );
+  // Asked once whether the same click had just spent it. It hadn't.
+  expect(f.repeated).toHaveBeenCalledOnce();
   expect(f.reserve).not.toHaveBeenCalled();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(teamSignIn(choice));
