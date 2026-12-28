@@ -61,6 +61,15 @@ function withLiveChildren<
 	}
 }
 
+/** Imported courses have no `postType`. It would become the default, "lesson". */
+function withKind<
+	T extends { type: string; fields: Record<string, unknown> | null },
+>(post: T) {
+	return post.type === 'course'
+		? { ...post, fields: { postType: 'course', ...post.fields } }
+		: post
+}
+
 /**
  * The parsed posts, with `access` as it applies on egghead.io. The field alone can
  * say something else, and an editor must see what their lesson really does.
@@ -153,7 +162,9 @@ export async function getPost(slug: string): Promise<Post | null> {
 	})
 
 	if (!postData) return null
-	const parsedPost = PostSchema.safeParse(withLiveChildren(postData))
+	const parsedPost = PostSchema.safeParse(
+		withKind(withLiveChildren(postData)),
+	)
 	if (!parsedPost.success) {
 		console.error(
 			'Error parsing post',

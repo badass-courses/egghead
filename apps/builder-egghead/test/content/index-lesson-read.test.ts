@@ -25,12 +25,15 @@ vi.mock("@/lib/typesense/client", () => ({
   createTypesenseClient: () => ({
     collections: () => ({
       retrieve: async () => ({}),
-      documents: (id?: string) => ({ upsert: mocks.upsert, delete: () => mocks.remove(id) }),
+      documents: (id?: string) => {
+        if (id !== undefined) throw new Error("one entry by its number may be another kind");
+        return { upsert: mocks.upsert, delete: mocks.remove };
+      },
     }),
   }),
 }));
 
-const { upsertPostToTypeSense } = await import("@/lib/typesense/post");
+const { removePostFromTypeSense, upsertPostToTypeSense } = await import("@/lib/typesense/post");
 
 const LESSON = 10;
 const PLAYLIST = 20;
@@ -148,6 +151,67 @@ it.each([
 ] as const)("takes a %s post out of the index", async (state, action, lesson) => {
   tables["lessons"] = [{ id: LESSON, published_at: null, state: lesson }];
   await upsertPostToTypeSense(post({ state }), action);
-  expect(mocks.remove).toHaveBeenCalledWith("10");
+  expect(mocks.remove.mock.calls).toEqual([
+    [{ filter_by: "id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]" }],
+  ]);
   expect(mocks.upsert).not.toHaveBeenCalled();
+});
+
+describe("taking a post out of search", () => {
+  const article = () => post({ postType: "article", eggheadLessonId: undefined });
+
+  // Someone else's entry can have the same number, so the request names the kind.
+  it.each([
+    ["lesson", post, "10", "id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]"],
+    ["course", course, "20", "id:=[`20`, `playlist_20`] && type:=[playlist]"],
+    ["article", article, "1", "id:=[`1`] && type:=[article]"],
+  ])("finds a %s where it was put", async (_, make, id, filter_by) => {
+    tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
+    tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
+    await upsertPostToTypeSense(make(), "publish");
+    expect(mocks.upsert.mock.lastCall?.[0]).toMatchObject({ id });
+    mocks.remove.mockClear();
+    await removePostFromTypeSense(make());
+    expect(mocks.remove.mock.calls).toEqual([[{ filter_by }]]);
+  });
+
+  it.each([
+    ["lesson", { eggheadLessonId: null }],
+    ["lesson", { eggheadLessonId: undefined, eggheadPlaylistId: PLAYLIST }],
+    ["course", { eggheadLessonId: undefined, eggheadPlaylistId: null }],
+    ["course", { eggheadLessonId: LESSON }],
+  ])("takes nothing out for a %s without a number of its own: %j", async (postType, numbers) => {
+    await removePostFromTypeSense(post({ postType, ...numbers }));
+    await upsertPostToTypeSense(post({ postType, state: "draft", ...numbers }), "save");
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["lesson", post, ["id:=[`lesson_10`, `talk_10`] && type:=[lesson, talk]"]],
+    ["course", course, ["id:=[`playlist_20`] && type:=[playlist]"]],
+    ["article", article, []],
+  ])("a saved %s replaces the old site's entry, once its own is in", async (_, make, filters) => {
+    tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
+    tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
+    mocks.remove.mockImplementation(async () => {
+      expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    });
+    await upsertPostToTypeSense(make(), "save");
+    expect(mocks.remove.mock.calls).toEqual(filters.map((filter_by) => [{ filter_by }]));
+    // The old one is better than none.
+    mocks.remove.mockClear();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
+    await upsertPostToTypeSense(make(), "save");
+    expect(mocks.remove).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("lives with an index that is down", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.remove.mockRejectedValueOnce(new Error("index offline"));
+    await removePostFromTypeSense(post());
+    expect(log).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
 });

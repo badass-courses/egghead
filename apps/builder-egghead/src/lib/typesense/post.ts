@@ -44,15 +44,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 		post.fields.state === 'published' && post.fields.visibility === 'public'
 
 	if (!shouldIndex) {
-		try {
-			await client
-				.collections(collectionName)
-				.documents(String(post.fields.eggheadLessonId))
-				.delete()
-		} catch (error) {
-			console.error('Error deleting post from Typesense index:', error)
-			// Still continue execution rather than failing the whole process
-		}
+		await removePostFromTypeSense(post)
 	} else {
 		// eggheadResource is either a lesson or a playlist
 		const eggheadResource = await getEggheadResource(post)
@@ -157,6 +149,9 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 					}),
 					updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 				})
+			// Only now, so that the post is never missing from search.
+			const entries = searchEntries(post)
+			if (entries?.old.length) await removeEntries(entries.old, entries.kind)
 		} catch (error) {
 			console.error('Error upserting post to Typesense index:', error)
 
@@ -173,6 +168,52 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			// Still continue execution rather than failing the whole process
 		}
 	}
+}
+
+/**
+ * A post's entries in the old index: the one `upsertPostToTypeSense` puts in, and
+ * those the old site made for the same lesson or course, like `lesson_10`.
+ *
+ * The old site numbered lessons (talks among them), playlists, podcasts and series
+ * each from 1, so one number can stand for any of them. `kind` keeps to our own.
+ */
+function searchEntries({ id, fields }: Post) {
+	const { postType, eggheadLessonId, eggheadPlaylistId } = fields
+	const [key, kinds] =
+		postType === 'lesson'
+			? [eggheadLessonId, ['lesson', 'talk']]
+			: postType === 'course'
+				? [eggheadPlaylistId, ['playlist']]
+				: [id.split('_').pop(), [postType]]
+	// It never got a number from Rails, so it was never put in.
+	if (!key) return null
+	const fromRails = postType === 'lesson' || postType === 'course'
+	return {
+		kind: `type:=[${kinds.join(', ')}]`,
+		own: `${key}`,
+		old: fromRails ? kinds.map((kind) => `${kind}_${key}`) : [],
+	}
+}
+
+/** Takes these ids out if they are of this kind. An index that is down is no reason to fail. */
+async function removeEntries(ids: string[], kind: string) {
+	const list = ids.map((id) => `\`${id}\``).join(', ')
+	try {
+		await createTypesenseClient()
+			.collections(getTypesenseCollectionName())
+			.documents()
+			.delete({ filter_by: `id:=[${list}] && ${kind}` })
+	} catch (error) {
+		console.error('Error deleting post from Typesense index:', error)
+	}
+}
+
+/** Takes a post out of search, also when its row is gone. */
+export async function removePostFromTypeSense(post: Post) {
+	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id)
+	requireIndexOpen()
+	const entries = searchEntries(post)
+	if (entries) await removeEntries([entries.own, ...entries.old], entries.kind)
 }
 
 export async function updatePostInTypeSense(

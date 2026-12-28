@@ -253,6 +253,12 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     const { access: _shown, ...fields } = post.fields;
     return updatePost({ id, fields: { ...fields, ...changes } });
   };
+  /** The mode without Rails. */
+  const newMode = () => {
+    vi.stubEnv("BUILDER_CB_POSTS", "true");
+    vi.stubEnv("BUILDER_CB_INDEX", "true");
+    vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+  };
   /** What the saves told Rails about access: null leaves it as it is. */
   const railsAccess = () =>
     mocks.rails.mock.calls.flatMap(([sql, values]) => {
@@ -300,7 +306,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.stubEnv("BUILDER_CB_POSTS", undefined);
+    for (const name of ["BUILDER_CB_POSTS", "BUILDER_CB_INDEX", "BUILDER_TYPESENSE_STAGED_COLLECTION"])
+      vi.stubEnv(name, undefined);
     mocks.rails.mockResolvedValue({ rows: [{ id: 1 }] });
     mocks.meanwhile.mockReset();
     const user = {
@@ -457,6 +464,75 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     expect(railsAccess()).toEqual([null, true]);
   });
 
+  it("keeps a withdrawal made while a save of the title was running", async () => {
+    const id = await lesson({ access: "free" });
+    const withdrawn = { state: "draft", visibility: "private" } as const;
+    mocks.meanwhile.mockImplementationOnce(async () => {
+      await save(id, withdrawn);
+    });
+    await updatePost({ id, fields: { title: "Another title" } });
+    expect(await stored(id)).toMatchObject({ ...withdrawn, title: "Another title" });
+  });
+
+  it("without Rails: a save leaves the access alone, and a choice counts", async () => {
+    newMode();
+    const wrong: object[] = [];
+    // This mode only saves rows of type post.
+    for (const { type, place, marks } of cases.filter((one) => one.type === "post")) {
+      const id = await lesson(MARKS[marks] ?? {}, place, type);
+      const [before, was] = [await stored(id), await site(id)];
+      await save(id, { body: "new", access: was });
+      const after = await stored(id);
+      expect(after["body"]).toBe("new");
+      const kept = Object.keys(chosen(was)).every((mark) => after[mark] === before[mark]);
+      const other = was === "pro" ? "free" : "pro";
+      const now = await site(id);
+      await save(id, { access: other });
+      const [then, all] = [await site(id), await stored(id)];
+      if (
+        !kept ||
+        now !== was ||
+        then !== other ||
+        Object.entries(chosen(other)).some(([mark, value]) => all[mark] !== value)
+      )
+        wrong.push({ type, place, marks, was, now, then, after, all });
+    }
+    expect(wrong).toEqual([]);
+    expect(mocks.rails).not.toHaveBeenCalled();
+  }, 180_000);
+
+  it.each([
+    ["with Rails", () => {}],
+    ["without Rails", newMode],
+  ])("%s, a typo corrected while the course is withdrawn doesn't make it free", async (_, mode) => {
+    mode();
+    const course = `withdrawn-${++made}`;
+    await insert(course, "post", { postType: "course", access: "pro", state: "draft" });
+    const id = await lesson({});
+    await link(course, id);
+    expect([await shown(id), await site(id)]).toEqual(["free", "free"]);
+    await save(id, { body: "new", access: "free" });
+    await pool.query(
+      "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.state', 'published') WHERE id = ?",
+      [course],
+    );
+    expect([await shown(id), await site(id)]).toEqual(["pro", "pro"]);
+  });
+
+  it.each(["on its own", "in a course"])(
+    "without Rails, a new lesson published %s is for members until its author opens it",
+    async (place) => {
+      newMode();
+      const id = await lesson({ state: "draft", ...chosen("pro") }, place);
+      const fields = { title: "A lesson" };
+      const published = await updatePost({ id, fields }, "publish");
+      expect(published.fields).toMatchObject({ state: "published", access: "pro" });
+      expect(await site(id)).toBe("pro");
+      await updatePost({ id, fields }, "save", "free");
+      expect([await shown(id), await site(id)]).toEqual(["free", "free"]);
+    },
+  );
+
   it("two saves at the same moment: the choice stays", async () => {
     for (let round = 0; round < 20; round++) {
       const id = await lesson({ access: "pro", isProContent: false });
@@ -468,6 +544,14 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(await site(id), `round ${round}`).toBe("pro");
     }
   }, 60_000);
+
+  it("a course without a kind of its own stays a course", async () => {
+    await insert("imported-course", "course", { eggheadPlaylistId: 99, accessState: "pro" });
+    expect((await getPost("imported-course"))?.fields.postType).toBe("course");
+    await save("imported-course", { body: "new" });
+    expect(await stored("imported-course")).toMatchObject({ postType: "course", body: "new" });
+    expect((await getCourseBySlug("imported-course"))?.access).toBe("pro");
+  });
 
   it.each([
     ["without the access", false],
