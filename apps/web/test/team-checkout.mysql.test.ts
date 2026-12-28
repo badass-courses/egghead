@@ -1357,6 +1357,21 @@ for (const interval of ["monthly", "quarterly", "annual"] as const) {
   }
 }
 const CHECKOUT_URL = "https://checkout.stripe.com/c/pay/fixture";
+/** Each call gives the causes `warning=checkout-refused` named since the last one. */
+function refusalLog() {
+  const warn = vi.spyOn(console, "warn");
+  warn.mockClear();
+  return () => {
+    const lines = warn.mock.calls.map(([line]) => String(line));
+    warn.mockClear();
+    return lines
+      .filter((line) => line.includes("warning=checkout-refused"))
+      .map((line) => {
+        expect(line).toContain('"reason":"contact-support"');
+        return /"cause":"([^"]+)"}$/.exec(line)?.[1];
+      });
+  };
+}
 // "/checkout/support" is web's own answer. A builder refusal would throw.
 const support = "/checkout/support";
 for (const [guest, customer] of [
@@ -1412,15 +1427,21 @@ for (const [guest, customer] of [
     `a ${buyer} with another %s plan is stopped before going back, declined or not, or starting again`,
     async (plan) => {
       const checkout = await start("annual", 5, guest, customer);
+      const refused = refusalLog();
       checkout.subscribeElsewhere(plan);
       expect(await checkout.click()).toBe(support);
+      // Going back to an open session keeps the attempt, and still says why.
+      expect(refused()).toEqual(["team-other-billing"]);
       checkout.decline();
       expect(await checkout.click()).toBe(support);
+      expect(refused()).toEqual(["team-other-billing"]);
       // Its own session can still be closed. Nothing replaces it.
       expect(await checkout.click(6)).toBe(
         teamPricing({ interval: "annual", quantity: 6 }) + "&expired=1",
       );
+      expect(refused()).toEqual([]);
       expect(await checkout.click(6)).toBe(support);
+      expect(refused()).toEqual(["team-other-billing"]);
       expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
     },
   );
@@ -1595,7 +1616,9 @@ for (const [guest, customer] of [
     await expect(checkout.click(6)).rejects.toThrow();
     expect(await checkout.intentRow()).toMatchObject({ state: "pay_opening", sessionId: null });
     expect((await checkout.intentRow())?.sessionExpiresAt).not.toBeNull();
+    const refused = refusalLog();
     expect(await checkout.click(7)).toBe(support);
+    expect(refused()).toEqual(["team-attempt-blocked"]);
   });
   it(`a ${buyer}'s release and a second tab's pin never both win`, async () => {
     // Each case starts from a closed first order, so the reserve is a new attempt.

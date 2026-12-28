@@ -1325,6 +1325,7 @@ see, and the `cause`, which rule it was. It never has an address or an id.
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over, or a past plan on their own customer here. Or routing didn't clear a past old-site plan. |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an unpaid invoice or a balance. Support settles it.                       |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up.                                   |
+| `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, the email link was used already or ran out, or the address can't buy. |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or any past plan on their own customer here.                                            |
 
 An account made by a purchase here or a team invite has no Rails id, so the import
