@@ -146,7 +146,8 @@ checkout does:
   included, unless they owe something or ever disputed a payment. Their Stripe customer
   must also be one checkout takes: their own, in live mode, with their account's address.
 - **`team` is `false` for anyone with an ended egghead plan,** and this order's own
-  canceled plan counts. They need Support to set up a team.
+  canceled plan counts. They need Support to set up a team. It is also `false` when
+  checkout wouldn't take their Stripe customer, as above.
 - **`address` is `ours`** when this site can sign them up. Anything else means it
   can't, whatever we closed here:
 

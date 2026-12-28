@@ -234,7 +234,8 @@ hand.
 
 A credit on their customer pays for the new plan first, in part or whole. Stripe still
 reports the full price as paid, so delivery needs nothing special. An invoice item
-still pending on that customer isn't added to the new order.
+still pending on that customer isn't added to the new order. Stripe adds it to the first
+renewal, so remove one they shouldn't pay.
 
 **Two payment pages at once.** Before checkout opens another page for a signed-in
 buyer, it closes the one before. If it can't, it opens none. A page also closes by
@@ -1488,6 +1489,8 @@ one sent back because their individual checkout is still pending
 | `charges-unread`                                                                                           | Their plans here are over, but Stripe didn't answer whether a payment was disputed. They are asked to try again. See `charges-unreadable`.                                                                                                             |
 | `invoices-unread`                                                                                          | Every plan under the address is over, but Stripe didn't answer whether money is owed. They are asked to try again. See `invoices-unreadable`.                                                                                                          |
 | `owner-unread`                                                                                             | We couldn't read whose plans are on their customer. They are asked to try again. See `plan-owner-unreadable`.                                                                                                                                          |
+| `plans-unread`                                                                                             | Stripe didn't answer which plans a customer has, so we don't know if anything is running. They are asked to try again. See `plans-unreadable`.                                                                                                         |
+| `customer-missing`                                                                                         | Our row names a customer that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=plan-customer-missing`.                                                                                                            |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up. This check reads no invoices, so look for unpaid ones first.                                                                             |
 | `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, they once signed up here signed out, the email link was used already, was replaced by a newer one or ran out, or the address can't buy.                                      |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or a past plan on their own customer here that we can't tie to them. Or the address has too many customers to read.                                                                            |
@@ -1501,17 +1504,31 @@ An account made by a purchase here or a team invite has no Rails id, so the impo
 knows nothing about it. That's why it is also checked by address, with the reads
 sign-up routing uses.
 
-Each of `charges-unread`, `invoices-unread` and `owner-unread` comes with a line of its
-own: `charges-unreadable`, `invoices-unreadable` or `plan-owner-unreadable`. Delivery logs
-the first two too, a signed-out checkout the second, and `signup:close-refunded` all
-three:
+Each of `charges-unread`, `invoices-unread`, `owner-unread` and `plans-unread` comes with
+a line of its own: `charges-unreadable`, `invoices-unreadable`, `plan-owner-unreadable` or
+`plans-unreadable`. Delivery logs all but `plan-owner-unreadable` too, a signed-out
+checkout `invoices-unreadable` and `plans-unreadable`, a team checkout `plans-unreadable`,
+and `signup:close-refunded` all four:
 
-- **`alert=`**: Stripe refused the key in `SUBSCRIPTION_STRIPE_READ_KEY`, so nobody whose
-  plan has ended can buy again. Trying again doesn't help them: give the key read access
-  to charges, to invoices, or to customers and subscriptions. Replace it if `type` is
-  `StripeAuthenticationError`.
+- **`alert=`**: Stripe refused the key in `SUBSCRIPTION_STRIPE_READ_KEY`. Trying again
+  doesn't help the buyer. Give the key read access to charges, to invoices, or to
+  customers and subscriptions, or replace it if `type` is `StripeAuthenticationError`.
+  Until then these can't buy:
+  - `charges-unreadable`: anyone whose plan here has ended;
+  - `invoices-unreadable`: anyone with an ended plan, here or on the old site;
+  - `plan-owner-unreadable`: anyone signed in who has a customer saved here, even
+    someone who only opened a checkout once and never paid;
+  - `plans-unreadable`: anyone with a customer at Stripe, saved here or under their
+    address.
 - **`warning=`**: Stripe didn't answer, or for `plan-owner-unreadable` maybe our
   database. Nothing to do for one line: the buyer can try again.
+
+**`alert=plan-customer-missing`** is different: Stripe answered that it has no such
+customer. `read` says what we were asking for. A signed-in individual checkout sends the
+buyer to Support as `customer-missing`; the others stop with an error. Trying again
+doesn't help. The id can be from another Stripe account or from test mode, for example.
+The line doesn't name it: when the buyer writes, find our customer row by their account
+and bring it to Piston.
 
 ### When we can't tell if a buyer has paid
 
