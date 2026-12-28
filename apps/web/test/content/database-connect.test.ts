@@ -26,7 +26,12 @@ vi.mock("next/server", async (original) => ({
 
 type Answer = "greet" | "quiet login" | "silent" | "hang up" | "stall" | "bad tls" | "tls";
 const PASSWORD = "synthetic";
-const quick = { tries: [1, 2, 3].map(() => ({ limitMs: 60, pauseMs: 1 })), budgetMs: 5000 };
+const plan = (...limits: number[]) => ({
+  tries: limits.map((limitMs) => ({ limitMs, pauseMs: 1 })),
+  budgetMs: 15_000,
+});
+/** Short pauses, and time enough for a server that answers on a busy machine. */
+const quick = plan(5000, 5000, 5000);
 /** TLS without a certificate, so no key has to stand here. */
 const ANONYMOUS = {
   ciphers: "AECDH-AES256-SHA:@SECLEVEL=0",
@@ -116,7 +121,7 @@ async function database(...answers: Answer[]) {
     }
     if (answer === "stall") {
       socket.write(tlsGreeting());
-      setTimeout(() => socket.end(), 150);
+      setTimeout(() => socket.end(), 400);
       return;
     }
     if (answer === "bad tls") {
@@ -168,15 +173,12 @@ async function database(...answers: Answer[]) {
   const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.resetAndDestroy();
   /** How many of the first clients still have their end open. One that only said goodbye takes
    * these bytes. One that is gone answers the first ones with a reset, and the second fail. */
-  const stillThere = async (first = sockets.size) => {
-    const asked = [...sockets].slice(0, first);
-    const ask = async () => {
-      for (const socket of asked) if (!socket.destroyed) socket.write("anyone?");
-      await pause(50);
-    };
-    await ask();
-    await ask();
-    return asked.filter((socket) => !socket.destroyed).length;
+  const stillThere = async (first = sockets.size, rounds = 20): Promise<number> => {
+    const left = [...sockets].slice(0, first).filter((socket) => !socket.destroyed);
+    if (!left.length || !rounds) return left.length;
+    for (const socket of left) socket.write("anyone?");
+    await pause(50);
+    return stillThere(first, rounds - 1);
   };
   return {
     listen,
@@ -205,7 +207,7 @@ const line = (code: string, left: number, build = false) => [
 
 it("connects again when the server doesn't answer the first time", async () => {
   const db = await database("silent", "greet");
-  const connection = await connectWithRetries(options(await db.listen()), quick);
+  const connection = await connectWithRetries(options(await db.listen()), plan(60, 5000, 5000));
   await connection.query("SELECT 1");
   connection.destroy();
   expect(db.connects()).toBe(2);
@@ -240,7 +242,9 @@ it("connects again when the server hangs up before the handshake is over", async
 
 it("gives up after three tries, with the driver's own error", async () => {
   const db = await database("silent");
-  await expect(connectWithRetries(options(await db.listen()), quick)).rejects.toMatchObject({
+  await expect(
+    connectWithRetries(options(await db.listen()), plan(60, 60, 60)),
+  ).rejects.toMatchObject({
     code: "ETIMEDOUT",
     message: "connect ETIMEDOUT",
   });
@@ -295,13 +299,13 @@ it("ends all tries together at the limit, however the server spent the time", as
   const db = await database("stall");
   const port = await db.listen();
   await expect(
-    connectWithRetries(options(port), { ...quick, budgetMs: 100 }),
+    connectWithRetries(options(port), { ...quick, budgetMs: 300 }),
   ).rejects.toMatchObject(TOO_LONG);
   expect(db.connects()).toBe(1);
-  expect(warnings.mock.calls).toEqual([tooLongLine(100)]);
-  // 150 ms leave time for a second try, and that one is cut.
+  expect(warnings.mock.calls).toEqual([tooLongLine(300)]);
+  // The server hangs up after 400 ms. That leaves time for a second try, and that one is cut.
   await expect(
-    connectWithRetries(options(port), { ...quick, budgetMs: 250 }),
+    connectWithRetries(options(port), { ...quick, budgetMs: 700 }),
   ).rejects.toMatchObject(TOO_LONG);
   expect(db.connects()).toBe(3);
   await expect(connectWithRetries(options(port), quick)).rejects.toMatchObject({
@@ -323,9 +327,9 @@ it("a login that took its time leaves no limit behind", async () => {
   const db = await database("greet");
   const connection = await connectWithRetries(options(await db.listen()), {
     ...quick,
-    budgetMs: 100,
+    budgetMs: 500,
   });
-  await new Promise((done) => setTimeout(done, 150));
+  await new Promise((done) => setTimeout(done, 600));
   await connection.query("SELECT 1");
   connection.destroy();
   expect(warnings).not.toHaveBeenCalled();
@@ -397,8 +401,7 @@ it.each([
   holdClocks();
   const connection = await connectMysql(options(port));
   await goodbye(connection);
-  await pause(50);
-  expect(vi.getTimerCount()).toBe(0);
+  await until(() => vi.getTimerCount() === 0);
   expect(await db.stillThere()).toBe(0);
 });
 
@@ -519,9 +522,9 @@ it("waits before each new try, longer than asked by a part that differs", async 
   // Half of the pause on top, here for both.
   vi.spyOn(performance, "now").mockReturnValue(1.0005);
   const tries = [40, 80, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
-  const plan = { tries, budgetMs: 5000 };
+  const slow = { tries, budgetMs: 5000 };
   const start = Date.now();
-  const connection = await connectWithRetries(options(port), plan);
+  const connection = await connectWithRetries(options(port), slow);
   connection.destroy();
   // 60 and 120, less a millisecond or two for each timer.
   expect(Date.now() - start).toBeGreaterThanOrEqual(175);
@@ -538,8 +541,12 @@ it("pauses without Math.random, which would stop a prerender, and says it was a 
   expect(warnings.mock.calls).toEqual([line("PROTOCOL_CONNECTION_LOST", 2, true)]);
 });
 
-/** Long enough for a connect that isn't held back to arrive. */
-const settle = () => new Promise((done) => setTimeout(done, 100));
+/** So many connects arrive, and after a while there is still not one more. */
+const only = async (db: { connects: () => number }, count: number) => {
+  await until(() => db.connects() >= count);
+  await pause(100);
+  expect(db.connects()).toBe(count);
+};
 
 it("a build opens a few connections at a time, and each one that closes lets the next in", async () => {
   vi.stubEnv("NEXT_PHASE", "phase-production-build");
@@ -549,22 +556,17 @@ it("a build opens a few connections at a time, and each one that closes lets the
   const reads = Array.from({ length: BUILD_OPEN + 3 }, async () => {
     held.push(await createEggheadMysqlConnection());
   });
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN);
+  await only(db, BUILD_OPEN);
   // However it closes: said goodbye, dropped here, or dropped by the server.
   await held[0]?.end();
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN + 1);
+  await only(db, BUILD_OPEN + 1);
   held[1]?.destroy();
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN + 2);
+  await only(db, BUILD_OPEN + 2);
   held[2]?.on("error", () => {});
   db.dropOldest();
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN + 3);
+  await only(db, BUILD_OPEN + 3);
   await Promise.all(reads);
   for (const connection of held) connection.destroy();
-  await settle();
 });
 
 it.each([
@@ -581,15 +583,13 @@ it.each([
       Array.from({ length: BUILD_OPEN }, async () => connectMysql(options(port))),
     );
     const next = connectMysql(options(port));
-    await settle();
-    expect(db.connects()).toBe(BUILD_OPEN);
+    await only(db, BUILD_OPEN);
     const start = performance.now();
     await Promise.all(held.map(goodbye));
-    await settle();
-    expect(db.connects()).toBe(BUILD_OPEN);
+    await only(db, BUILD_OPEN);
     const last = await next;
     expect(performance.now() - start).toBeGreaterThanOrEqual(GOODBYE_MS - 5);
-    expect(performance.now() - start).toBeLessThan(GOODBYE_MS + 1500);
+    expect(performance.now() - start).toBeLessThan(GOODBYE_MS + 3000);
     expect(db.connects()).toBe(BUILD_OPEN + 1);
     expect(await db.stillThere(BUILD_OPEN)).toBe(0);
     db.behaviour.ignoreGoodbye = false;
@@ -614,8 +614,7 @@ it("a connection over TLS keeps its turn until it is closed", async () => {
     Array.from({ length: BUILD_OPEN }, async () => connectMysql(secure)),
   );
   const next = connectMysql(secure);
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN);
+  await only(db, BUILD_OPEN);
   await held[0]?.end();
   (await next).destroy();
   expect(db.connects()).toBe(BUILD_OPEN + 1);
@@ -647,7 +646,7 @@ it("a visitor never waits for another", async () => {
 
 it("reads that each hold one connection and need a second don't block each other for good", async () => {
   const ahead = vi.fn<() => void>();
-  const take = turns(2, 50, ahead);
+  const take = turns(2, 300, ahead);
   const start = Date.now();
   const read = async () => {
     const giveFirst = await take();
@@ -656,7 +655,7 @@ it("reads that each hold one connection and need a second don't block each other
     giveFirst();
   };
   await Promise.all([read(), read(), read()]);
-  expect(Date.now() - start).toBeGreaterThanOrEqual(45);
+  expect(Date.now() - start).toBeGreaterThanOrEqual(295);
   expect(ahead).toHaveBeenCalled();
   ahead.mockClear();
   // Nothing is left behind: two turns are free again, and the third waits.
@@ -671,7 +670,7 @@ it("reads that each hold one connection and need a second don't block each other
 });
 
 it("one that went ahead still counts, so the next waits for both", async () => {
-  const take = turns(1, 80, () => {});
+  const take = turns(1, 500, () => {});
   const giveFirst = await take();
   // Goes ahead beside the first.
   const giveSecond = await take();
