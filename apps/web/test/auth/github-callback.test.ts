@@ -464,7 +464,7 @@ it("leaves every other cookie and request alone", async () => {
   await Promise.all(
     [
       "/api/auth/callback/github",
-      "/api/auth/callback/postmark?email=a%40example.test&token=b",
+      "/api/auth/callback/postmark?email=a%40example.test&token=b&again=1",
       "/api/auth/session",
     ].map((path) => route(jar, path)),
   );

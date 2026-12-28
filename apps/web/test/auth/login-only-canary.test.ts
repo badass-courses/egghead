@@ -382,7 +382,7 @@ async function request(
     flushAfter?: boolean;
     nativeRequest?: boolean;
   } = {},
-) {
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const route = await import("../../src/app/api/auth/[...nextauth]/route");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
@@ -416,7 +416,9 @@ async function request(
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
   if (options.flushAfter !== false) await flushAfter();
-  return res;
+  // An emailed link's first request sends the browser back once. Do as it does.
+  const again = res.status === 307 ? res.headers.get("location") : null;
+  return again ? request(new URL(again, req.url).href, options) : res;
 }
 async function signIn(email: string, runAfter = true) {
   const csrf: unknown = await (await request("csrf")).json();
@@ -2588,13 +2590,14 @@ async function seedSignInLink(
 }
 async function clickSignInLink(
   options: { secret?: string; origin?: string | null; next?: string; requestBase?: string } = {},
-) {
+  path = "/signin/link/continue",
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
   const origin = options.origin === undefined ? BASE : options.origin;
   const response = await handleSignInLinkPost(
-    new NextRequest(`${options.requestBase ?? BASE}/signin/link/continue`, {
+    new NextRequest(`${options.requestBase ?? BASE}${path}`, {
       method: "POST",
       headers: {
         cookie,
@@ -2610,7 +2613,9 @@ async function clickSignInLink(
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
-  return response;
+  // The browser posts the same form again, to the address in the answer.
+  const again = response.status === 307 ? response.headers.get("location") : null;
+  return again ? clickSignInLink(options, again) : response;
 }
 /** A Set-Cookie header without its value: name and every attribute. */
 function sessionCookieShape(response: Response) {
@@ -2857,6 +2862,85 @@ it("native signup link: the in-process callback URL and its address never reach 
   assertPrivateLogs();
   expect(inspect(logs, { depth: 8 })).not.toContain(encodeURIComponent(MEMBER));
 });
+/** One request as the browser sends it, and what it answers; nothing follows. */
+async function once(method: "GET" | "HEAD" | "POST", url: string, body?: string, origin = BASE) {
+  const { NextRequest } = await import("next/server");
+  const route = await import("../../src/app/api/auth/[...nextauth]/route");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const asked = new NextRequest(url, {
+    method,
+    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    ...(body === undefined ? {} : { body }),
+  });
+  const result: unknown = await (method === "POST"
+    ? handleSignInLinkPost(asked)
+    : Reflect.apply(route.GET, undefined, [asked]));
+  if (!(result instanceof Response)) throw new Error("Expected route response");
+  return result;
+}
+it("a sign-in link's first request, sent up to three times, spends nothing and says the same for any link", async () => {
+  await signIn(MEMBER);
+  const emailed = capturedLink();
+  const linkRow = await seedSignInLink();
+  const form = new URLSearchParams({ t: LINK_SECRET, next: RESUME }).toString();
+  const button = `${BASE}/signin/link/continue`;
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const tokens = [...fixture.tokens.keys()];
+  fixture.sql.length = 0;
+  fixture.cookies.clear();
+  // Every place for a sign-in is taken, and it answers all the same.
+  const places = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  const query = emailed.slice(emailed.indexOf("?"));
+  const invented = `?token=invalid&email=${encodeURIComponent(UNKNOWN)}`;
+  const cases = [
+    ["GET", emailed, `/api/auth/callback/postmark${query}&again=1`],
+    [
+      "GET",
+      `${BASE}/api/auth/callback/postmark${invented}`,
+      `/api/auth/callback/postmark${invented}&again=1`,
+    ],
+    ["POST", button, "/signin/link/continue?again=1"],
+  ] as const;
+  const answers = await Promise.all(
+    cases.flatMap(([method, url, back]) =>
+      [1, 2, 3].map(async () => {
+        const answer = await once(method, url, method === "POST" ? form : undefined);
+        return [back, answer.headers.get("location"), answer.status, [...answer.headers.keys()]];
+      }),
+    ),
+  );
+  for (const [back, location, status, names] of answers) {
+    expect(location).toBe(back);
+    expect(status).toBe(307);
+    expect(names).not.toContain("set-cookie");
+  }
+  expect(fixture.sql).toEqual([]);
+  expect([...fixture.tokens.keys()]).toEqual(tokens);
+  expect(fixture.sessions.size).toBe(0);
+  await Promise.all(places.map((finish) => finish?.() ?? Promise.resolve()));
+  // Then each link still works, once.
+  expect(tokens).toContain(linkRow);
+  expect((await request(emailed)).headers.get("location")).toBe(`${BASE}/profile`);
+  fixture.cookies.clear();
+  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(fixture.tokens.size).toBe(0);
+  expect((await request(emailed)).headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  assertPrivateLogs();
+});
+it("a sign-in link with the marker already on it works at once, and a HEAD spends nothing", async () => {
+  await signIn(MEMBER);
+  const emailed = capturedLink();
+  const tokens = [...fixture.tokens.keys()];
+  const heads = await Promise.all([once("HEAD", emailed), once("HEAD", `${emailed}&again=1`)]);
+  expect(heads.map((head) => head.headers.getSetCookie())).toEqual([[], []]);
+  expect([...fixture.tokens.keys()]).toEqual(tokens);
+  const marked = await once("GET", `${emailed}&again=anything`);
+  expect(marked.status).toBe(302);
+  expect(marked.headers.get("location")).toBe(`${BASE}/profile`);
+  expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
 it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
   const linkRow = await seedSignInLink();
   const { NextRequest } = await import("next/server");
@@ -2870,7 +2954,7 @@ it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and bur
   fixture.sql.length = 0;
   const requests = Array.from({ length: 50 }, () =>
     handleSignInLinkPost(
-      new NextRequest(`${BASE}/signin/link/continue`, {
+      new NextRequest(`${BASE}/signin/link/continue?again=1`, {
         method: "POST",
         headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
         body: new ReadableStream<Uint8Array>({ cancel: cancelled }),
@@ -2908,6 +2992,12 @@ it("native signup link: a cross-site or non-canary click reads and burns nothing
   const linkRow = await seedSignInLink();
   expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);
   expect((await clickSignInLink({ origin: null })).status).toBe(403);
+  // Nor by setting the marker itself.
+  const forged = await clickSignInLink(
+    { origin: "https://evil.example.test" },
+    "/signin/link/continue?again=1",
+  );
+  expect(forged.status).toBe(403);
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
   expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
   expect(fixture.sql).toHaveLength(0);

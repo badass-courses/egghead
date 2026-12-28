@@ -621,7 +621,7 @@ it.skipIf(Boolean(mysqlUrl))(
     try {
       await GET(
         new NextRequest(
-          `${BASE}/api/auth/callback/postmark?callbackUrl=${encodeURIComponent(BASE)}&token=${token}&email=${encodeURIComponent(NORMAL)}`,
+          `${BASE}/api/auth/callback/postmark?callbackUrl=${encodeURIComponent(BASE)}&token=${token}&email=${encodeURIComponent(NORMAL)}&again=1`,
         ),
       );
     } finally {
