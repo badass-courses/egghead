@@ -4,6 +4,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
+import { SHARE_PICTURE } from "../../content/share-picture";
 import { listUpcomingWorkshops } from "../../workshops/catalog";
 
 const description = "Upcoming workshops with the people building the tools you use.";
@@ -12,6 +13,13 @@ export const metadata: Metadata = {
   title: "Workshops | egghead",
   description,
   alternates: { canonical: "https://egghead.io/workshops" },
+  openGraph: {
+    title: "Workshops",
+    description,
+    url: "https://egghead.io/workshops",
+    type: "website",
+    images: [SHARE_PICTURE],
+  },
 };
 
 async function Workshops({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {

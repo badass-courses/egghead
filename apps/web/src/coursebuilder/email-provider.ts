@@ -12,6 +12,8 @@ import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 import { getEnv } from "../env";
 import {
+  assertPostmarkAccepted,
+  EmailRefusedError,
   formatMagicSignInLink,
   isEmailDeliveryEnabled,
   refuseSyntheticLoginOnlyDelivery,
@@ -117,7 +119,7 @@ export function createPostmarkEmailProvider(
         MessageStream: "outbound",
       }),
     });
-    if (!response.ok) throw new Error(`Postmark request failed with status ${response.status}`);
+    assertPostmarkAccepted(response);
   }
   async function sendSignInEmail(identifier: string, url: string) {
     return deliverWithStorage(identifier, url);
@@ -129,9 +131,14 @@ export function createPostmarkEmailProvider(
     requireConstrainedAuth();
     // Join Auth.js's parallel provider/adapter calls in the current request.
     // Its one after task commits token + binding before rendering or sending.
-    deferLoginOnlyDelivery((storage) =>
-      deliverWithStorage(request.identifier, request.url, storage),
-    );
+    deferLoginOnlyDelivery(async (storage) => {
+      try {
+        await deliverWithStorage(request.identifier, request.url, storage);
+      } catch (error) {
+        if (error instanceof EmailRefusedError) await storage.giveBackEmail();
+        throw error;
+      }
+    });
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,

@@ -1,4 +1,8 @@
-import { SIGNUP_CHECKOUT_TOKEN_NAMESPACE } from "../signup/native-signup-identifiers";
+import {
+  isSendWindowIdentifier,
+  SEND_WINDOW_PURPOSES,
+  SIGNUP_CHECKOUT_TOKEN_NAMESPACE,
+} from "../signup/native-signup-identifiers";
 
 // Exact parameterized SQL emitted by the membership Drizzle adapter, reviewed
 // against a disposable MySQL rehearsal. Only identical VALUES rows and IN
@@ -171,6 +175,9 @@ const membershipStatements = new Set([
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
   // An address an operator moved a member off never starts a second account.
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
+  // The daily sweep of expired email-limit markers (send-marker-sweep.ts).
+  "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?",
+  "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?) and `egghead_VerificationToken`.`expires` < ?)",
   // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
   "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
   // A buyer whose payment arrived is never sent to pay again. The session is
@@ -193,9 +200,29 @@ export function allowedMembershipStatement(sql: string) {
 }
 
 // PR 172 L9: on this writer, egghead_VerificationToken holds native signup's
-// checkout tokens only. Each statement names which binds are identifiers, and
-// every one must be `signup-checkout:` plus 64 lowercase hex, exactly.
+// checkout tokens, and the daily sweep deletes expired email-limit markers. Each
+// statement names which binds are identifiers. Every one must be
+// `signup-checkout:` plus 64 lowercase hex, exactly, and in the sweep's two
+// statements a limit's own purpose: `<purpose>:%` to find them, `<purpose>:` plus
+// 64 lowercase hex to delete them.
 const SIGNUP_CHECKOUT_IDENTIFIER = new RegExp(`^${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}[0-9a-f]{64}$`);
+const MARKER_PATTERN = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}):%$`);
+const markerIdentifierBinds = new Map<
+  string,
+  { readonly allows: (value: unknown) => boolean; readonly count: (binds: number) => number }
+>([
+  [
+    "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?",
+    {
+      allows: (value) => typeof value === "string" && MARKER_PATTERN.test(value),
+      count: () => 1,
+    },
+  ],
+  [
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?) and `egghead_VerificationToken`.`expires` < ?)",
+    { allows: isSendWindowIdentifier, count: (binds) => binds - 1 },
+  ],
+]);
 const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[]>([
   [
     "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
@@ -220,10 +247,17 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
 ]);
 
 /** The statement's binds, for an allowed statement. False when a token
- * statement names any identifier outside the checkout namespace.
+ * statement names any identifier outside the checkout namespace, or a sweep one
+ * anything but an email limit's marker.
  */
 export function allowedMembershipBinds(sql: string, values: readonly unknown[]) {
-  const identifiers = tokenIdentifierBinds.get(statementTemplate(sql));
+  const template = statementTemplate(sql);
+  const marker = markerIdentifierBinds.get(template);
+  if (marker) {
+    const named = values.slice(0, marker.count(values.length));
+    return named.length > 0 && named.every((value) => marker.allows(value));
+  }
+  const identifiers = tokenIdentifierBinds.get(template);
   if (!identifiers) return true;
   return identifiers(values.length).every((index) => {
     const value = values[index];
