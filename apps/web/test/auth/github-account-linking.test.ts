@@ -309,23 +309,28 @@ void test(name("a verified matching GitHub email links to the existing user"), a
   assert.equal(await sessionUserId(config, later), existing);
 });
 
-void test(
-  name("a GitHub answer that names GitHub signs in, and one that names another site does not"),
-  async () => {
-    await store.seedUser(EXISTING_EMAIL);
-    const config = eggheadConfig();
-    const jar = new CookieJar();
+// GitHub may add its own address to the answer as `iss` (RFC 9207).
+for (const [label, issuer, accepted] of [
+  ["GitHub's own `iss`", "https://github.com/login/oauth", true],
+  ["another site's `iss`", "https://github.example.test", false],
+  ["no `iss`", undefined, true],
+] as const) {
+  void test(
+    name(`a GitHub answer with ${label} is ${accepted ? "accepted" : "refused"}`),
+    async () => {
+      const existing = await store.seedUser(EXISTING_EMAIL);
+      const config = eggheadConfig();
+      const jar = new CookieJar();
 
-    // GitHub may add its own address to the answer as `iss` (RFC 9207).
-    const issuer = "https://github.com/login/oauth";
-    const { landed } = await signInWithGithub(config, jar, verifiedOwner, issuer);
-    assert.equal(landed.pathname, "/profile");
+      const { landed } = await signInWithGithub(config, jar, verifiedOwner, issuer);
 
-    const foreign = new CookieJar();
-    await signInWithGithub(config, foreign, verifiedOwner, "https://github.example.test");
-    assert.equal(await sessionUserId(config, foreign), null);
-  },
-);
+      assert.equal(landed.pathname, accepted ? "/profile" : "/login");
+      assert.equal(landed.searchParams.has("error"), !accepted);
+      assert.equal(await sessionUserId(config, jar), accepted ? existing : null);
+      assert.equal(await githubOwner(verifiedOwner.id), accepted ? existing : null);
+    },
+  );
+}
 
 void test(name("a GitHub email differing only in case links to the same user"), async () => {
   const mixedCase = await store.seedUser("Mixed.Case@Example.test");
