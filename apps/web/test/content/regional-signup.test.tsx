@@ -30,9 +30,15 @@ import { startNativeSignup } from "../../src/app/pricing/actions";
 import { NativeSignupForm } from "../../src/app/pricing/native-signup-form";
 import { acceptSignupStart } from "../../src/signup/native-signup-defer";
 import { SubscriptionOptions } from "../../src/app/pricing/subscription-options";
+import { TeamFields } from "../../src/app/pricing/team-review";
 import { startSignupQuote } from "../../src/signup/signup-discount";
 import { pricesFor } from "../../src/subscriptions/discount-pricing";
 import { proSeatCents } from "../../src/subscriptions/public-offer";
+import {
+  currentTeamQuote,
+  reviewTerms,
+  submittedTeamReview,
+} from "../../src/subscriptions/team-review";
 
 const percentOff = Math.round(getPPPDiscountPercent("IN") * 100);
 const total = 150 * (100 - percentOff);
@@ -184,6 +190,33 @@ it("names each confirmation once, so a request sent again is known", () => {
   buyer.changeEmail();
   buyer.confirmEmail();
   expect(buyer.press()).not.toBe(first);
+});
+
+it("the team form sends only what the server takes for a team", () => {
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_annual");
+  const quote = currentTeamQuote({ interval: "annual", quantity: 5 }, "US");
+  if (!quote) throw new Error("Expected a quote");
+  const signup = mount(NativeSignupForm);
+  const form = () => signup({ plan: undefined, team: reviewTerms(quote) });
+  call(form()(({ props }) => props["id"] === "native-signup-email").props["onChange"], {
+    currentTarget: { value: "buyer@example.invalid" },
+  });
+  call(form()(({ type }) => type === "form").props["onSubmit"], {
+    preventDefault: () => {},
+    currentTarget: { reportValidity: () => true },
+  });
+  const { all } = form()(({ type }) => type === "form");
+  const data = new FormData();
+  for (const { type, props } of [...all, ...elements(TeamFields({ review: reviewTerms(quote) }))])
+    if (type === "input") data.append(String(props["name"]), String(props["value"]));
+  expect(all.some(({ type }) => type === TeamFields)).toBe(true);
+  expect(data.get("press")).toMatch(/^\d+-/);
+  expect(submittedTeamReview(data, "US", "email")).toEqual({
+    selection: { interval: "annual", quantity: 5 },
+    quote,
+  });
+  // Only that form names its press.
+  expect(submittedTeamReview(data, "US", "signed")).toBeNull();
 });
 
 it("follows the box, also once the email is being confirmed", () => {
