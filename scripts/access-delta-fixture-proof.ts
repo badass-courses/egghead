@@ -126,9 +126,8 @@ async function main() {
         const result: Record<string, unknown> = {};
         await Promise.all(
           FIXTURE_TABLES.map(async (table) => {
-            const [rows] = await pool.query(
-              `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
-            );
+            // The first column is the key in all of them.
+            const [rows] = await pool.query(`SELECT * FROM \`${table}\` ORDER BY 1`);
             result[table] = rows;
           }),
         );

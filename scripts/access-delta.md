@@ -273,7 +273,7 @@ Every batch locks its rows and looks at all of this again. When something moved,
 
 **Never apply or resume the old plan after an undo.** Always make a new dry run in a new folder.
 
-The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, an undo of 1,696 changes took eight minutes. Ten rows took about three seconds, at most five; forty took about ten. `--batch-size` can be 40 at most.
+The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, an undo of 1,696 changes took seven minutes. Ten rows took about two and a half seconds, at most three and a half; forty took about ten. `--batch-size` can be 40 at most.
 
 Lifecycle: `reviewed -> prepared (undo proof saved inside the batch transaction) -> committed (cursor advanced) -> rollback reviewed -> rolled back`. A crash between prepare and commit leaves the rows of that batch as they were. Resume writes them again, and an undo has nothing to do for them. When the commit landed and only its answer was lost, resume finds the rows as written and goes on. A row in neither state refuses a resume, and an undo leaves it alone.
 
