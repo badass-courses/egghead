@@ -169,7 +169,7 @@ it("holds a new imported grant even when only the paid Stripe subscription exist
 });
 it("retries a transient history failure and only then starts the local transaction", async () => {
   calls.plans.mockRejectedValueOnce(new Error("read unavailable"));
-  await expect(fulfill()).rejects.toThrow("read unavailable");
+  await expect(fulfill()).rejects.toMatchObject({ unread: "plans" });
   expect(calls.transaction).not.toHaveBeenCalled();
   await expect(fulfill()).resolves.toBe("committed");
   expect(calls.transaction).toHaveBeenCalledTimes(1);

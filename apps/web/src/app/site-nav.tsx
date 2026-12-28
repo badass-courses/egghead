@@ -11,9 +11,13 @@ import { cn } from "@egghead/ui/utils";
    a floating tactile shelf — active page sits raised like the key you just
    pressed, search is a well, one yolk CTA per shelf. */
 
-const NAV_LINKS = [{ href: "/workshops", label: "Workshops" }];
+const NAV_LINKS = [{ href: "/workshops", label: "Workshops", prefetch: null }];
+/** The page is made for each visitor, so nobody loads it before a click. */
+const PRICING_LINK = { href: "/pricing", label: "Pricing", prefetch: false };
 
-export type SiteAccountState = "authenticated" | "anonymous" | "unknown";
+/** `unknown` until the first answer. `unchecked` when that check failed: the
+ * visitor can sign in, and nothing here takes them for a visitor without access. */
+export type SiteAccountState = "authenticated" | "anonymous" | "unchecked" | "unknown";
 
 type SiteNavAccount = {
   displayName: string;
@@ -87,7 +91,7 @@ function AccountLink({
   mobile?: boolean;
 }) {
   const authenticated = accountState === "authenticated";
-  const anonymous = accountState === "anonymous";
+  const offersSignIn = accountState === "anonymous" || accountState === "unchecked";
   const accountName = account?.displayName || "Profile";
   const proLabel = account?.hasProSubscription ? "Pro" : "Free";
 
@@ -98,7 +102,7 @@ function AccountLink({
         mobile
           ? "flex items-center justify-center gap-2 px-4 pt-[13px] pb-[11px] text-center"
           : "hidden items-center gap-2 px-5 pt-[11px] pb-[9px] lg:flex",
-        anonymous
+        offersSignIn
           ? "border border-yolk-shadow/40 bg-yolk-grad text-yolk-foreground shadow-btn hover:shadow-btn-hover"
           : "border border-border-strong bg-raised-grad text-foreground shadow-btn-ghost",
       )}
@@ -120,7 +124,7 @@ function AccountLink({
           </span>
         </span>
       ) : (
-        <span>{anonymous ? "Sign in" : "Account"}</span>
+        <span>{offersSignIn ? "Sign in" : "Account"}</span>
       )}
     </Link>
   );
@@ -140,6 +144,12 @@ export function SiteNavView({
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  // Not while the state is unknown, or it would show and go again for a member.
+  const canBuy =
+    !freeMode &&
+    (accountState === "anonymous" ||
+      (accountState === "authenticated" && account?.hasProSubscription === false));
+  const links = canBuy ? [...NAV_LINKS, PRICING_LINK] : NAV_LINKS;
 
   useEffect(() => {
     setMenuOpen(false);
@@ -181,7 +191,7 @@ export function SiteNavView({
           <span aria-hidden className="mx-0.5 hidden size-1.5 lg:block" />
 
           <div className="hidden items-center gap-1.5 lg:flex">
-            {NAV_LINKS.map((link) => {
+            {links.map((link) => {
               const active = isActive(pathname, link.href);
 
               return (
@@ -195,6 +205,7 @@ export function SiteNavView({
                   )}
                   href={link.href}
                   key={link.href}
+                  prefetch={link.prefetch}
                 >
                   {link.label}
                 </Link>
@@ -257,7 +268,7 @@ export function SiteNavView({
 
         {menuOpen ? (
           <div className="absolute inset-x-0 top-[calc(100%+0.75rem)] space-y-1.5 rounded-2xl border bg-surface-grad p-3 shadow-card-deep lg:hidden">
-            {NAV_LINKS.map((link) => {
+            {links.map((link) => {
               const active = isActive(pathname, link.href);
 
               return (
@@ -271,6 +282,7 @@ export function SiteNavView({
                   )}
                   href={link.href}
                   key={link.href}
+                  prefetch={link.prefetch}
                 >
                   {active ? <EggIcon /> : null}
                   {link.label}

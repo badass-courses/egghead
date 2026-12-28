@@ -20,6 +20,9 @@ import { SHARE_PICTURE } from "../../content/share-picture";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../content/routes";
 import { slugParamOrNotFound } from "../../routing/slug-param";
 
+// Curriculum links intentionally prefetch the full page, including watched state.
+export const instant = false;
+
 type RootContentPageProps = {
   params: Promise<{
     slug: string;

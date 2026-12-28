@@ -42,6 +42,7 @@ vi.mock("../../src/content/course-progress-experience", () => ({
 vi.mock("../../src/content/lesson-page", () => ({
   CourseLessonPageStatic: () => null,
   LessonAccessExperience: () => null,
+  LessonPlayerExperience: () => null,
   LessonFactsExperience: () => null,
   StandaloneLessonPageStatic: () => null,
 }));

@@ -1,34 +1,58 @@
 "use client";
 
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
-  ANONYMOUS_NAV_ACCOUNT,
   parseNavAccountState,
   shouldRefreshNavAccount,
   type NavAccountState,
 } from "../coursebuilder/nav-account";
 import { SiteNavView } from "./site-nav";
 
-async function readNavAccount(signal: AbortSignal): Promise<NavAccountState> {
+const postClaim = () =>
+  fetch("/api/nav-account", {
+    method: "POST",
+    headers: { "X-Egghead-Claim-Lessons": "1" },
+  });
+
+async function claimWatchedLessons(refresh: () => void) {
+  const first = await postClaim();
+  const result = first.status === 202 ? await postClaim() : first;
+  if (result.status === 204) refresh();
+}
+
+/** Throws when the check failed. That is not the same as "nobody is signed in". */
+async function readNavAccount(signal: AbortSignal, refresh: () => void): Promise<NavAccountState> {
   const response = await fetch("/api/nav-account", { cache: "no-store", signal });
-  if (!response.ok) return ANONYMOUS_NAV_ACCOUNT;
-  return parseNavAccountState(await response.json()) ?? ANONYMOUS_NAV_ACCOUNT;
+  if (!response.ok) throw new Error("The account check failed");
+  const account = parseNavAccountState(await response.json());
+  if (!account) throw new Error("The account check gave no account state");
+  if (
+    !signal.aborted &&
+    account.displayName !== null &&
+    response.headers.get("X-Egghead-Claim-Lessons") === "1"
+  ) {
+    // A failed claim leaves the cookie for the next account refresh.
+    void claimWatchedLessons(refresh).catch(() => undefined);
+  }
+  return account;
 }
 
 // The account state loads in the browser so no layout reads the session on
 // the server; see src/coursebuilder/nav-account.ts for why. Until it arrives
 // the nav shows the same "unknown" state as the old streamed Suspense
-// fallback. A failed or malformed response falls back to the anonymous nav,
-// so the nav never sits on "Account" forever.
+// fallback. A failed or malformed response keeps what the last good one said.
+// Without one there is nothing to keep, so the nav offers "Sign in" and never
+// sits on "Account" forever.
 //
 // It loads once per document, then refreshes on navigation or window focus
 // at most once every NAV_ACCOUNT_REFRESH_MS (one minute). Sign-in and
 // sign-out are full page loads, so they always start fresh.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
-  const [state, setState] = useState<NavAccountState | null>(null);
+  const router = useRouter();
+  const [state, setState] = useState<NavAccountState | "failed" | null>(null);
   const lastStartedAt = useRef<number | null>(null);
 
   useEffect(() => {
@@ -41,13 +65,13 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       lastStartedAt.current = now;
       const current = new AbortController();
       inFlight = current;
-      readNavAccount(current.signal)
+      readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
           if (!current.signal.aborted) setState(account);
           return account;
         })
         .catch(() => {
-          if (!current.signal.aborted) setState(ANONYMOUS_NAV_ACCOUNT);
+          if (!current.signal.aborted) setState((last) => last ?? "failed");
         })
         .finally(() => {
           if (inFlight === current) inFlight = null;
@@ -65,10 +89,13 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
         lastStartedAt.current = null;
       }
     };
-  }, [pathname, freeMode]);
+  }, [pathname, freeMode, router]);
 
   if (freeMode || !state)
     return <SiteNavView accountState="unknown" freeMode={freeMode} pathname={pathname} />;
+
+  if (state === "failed")
+    return <SiteNavView accountState="unchecked" freeMode={freeMode} pathname={pathname} />;
 
   if (state.displayName === null) {
     return <SiteNavView accountState="anonymous" freeMode={freeMode} pathname={pathname} />;

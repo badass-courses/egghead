@@ -1,6 +1,8 @@
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import mysql from "mysql2/promise";
 
+import { closeNow } from "../db/close-connection";
+import { createPool } from "../db/create-pool";
 import {
   assertDatabaseUrlForRuntime,
   getEggheadMysqlPool,
@@ -132,7 +134,7 @@ let writer: mysql.Pool | undefined;
 function writerPool() {
   if (getEggheadRuntime() === "local") return getEggheadMysqlPool();
   if (writer) return writer;
-  const pool = mysql.createPool(writerOptions());
+  const pool = createPool(writerOptions());
   pool.pool.on("connection", (connection) => {
     connection.query("SET time_zone = '+00:00'", (error) => {
       if (error) connection.destroy();
@@ -152,7 +154,7 @@ async function withinLimit<T>(connection: mysql.PoolConnection, step: Promise<T>
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      connection.destroy();
+      closeNow(connection);
       reject(new Error("The progress database took too long"));
     }, STEP_LIMIT_MS);
   });
@@ -201,7 +203,7 @@ async function attempt<T>(operation: (transaction: ProgressTransaction) => Promi
   } catch (error) {
     closed = true;
     // A connection that cannot roll back never returns to the pool.
-    await withinLimit(connection, connection.rollback()).catch(() => connection.destroy());
+    await withinLimit(connection, connection.rollback()).catch(() => closeNow(connection));
     throw error;
   } finally {
     connection.release();

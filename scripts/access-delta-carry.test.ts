@@ -435,6 +435,15 @@ void describe("every plan of theirs has to be over", () => {
   const people = [PERSON, OTHER];
   const quiet = { people, pro: [PERSON], carry };
 
+  void test("on a writer's plan without a seat: given, so not listed as left out", () => {
+    const line = plan("past_due", at(-900), [PERSON], false);
+    const left = run([line], mapped(EMPTY)).plan.writerPlans.barePro;
+    assert.deepEqual(left, [{ railsUserId: PERSON, railsAccountSubscriptionIds: [PLAN] }]);
+    const result = run([line], mapped(EMPTY), { carry: seen });
+    assert.deepEqual([...result.plan.carry.given], [PERSON]);
+    assert.deepEqual(result.plan.writerPlans.barePro, []);
+  });
+
   void test("a plan nobody looked up passes only as Rails' own, active, and ended long ago", () => {
     for (const seat of [true, false]) {
       for (const before of [EMPTY, ended()]) {
@@ -594,6 +603,14 @@ void describe("every plan of theirs has to be over", () => {
     assertRefused(result, "plan_not_over");
     assert.deepEqual(result.analysis.carryProblems[0]?.railsAccountSubscriptionIds, ["9502"]);
     assert.deepEqual(reasons(run(lines, EMPTY, { carry: [`${PERSON} 9502 ${PLAN}`] })), []);
+  });
+
+  void test("a plan one person names isn't named for a colleague on it", () => {
+    const lines = [plan("past_due", at(-900), people)];
+    const both = [`${PERSON} ${PLAN}`, OTHER];
+    const result = run(lines, EMPTY, { people, carry: both });
+    assert.deepEqual(reasons(result), [[OTHER, "plan_not_over"]]);
+    assert.deepEqual([...result.plan.carry.given], [PERSON]);
   });
 
   void test("somebody else's plan is refused, in the export or on a grant; an unknown one is only listed", () => {
@@ -828,6 +845,27 @@ void describe("an account emptied by an erasure is never carried", () => {
     assert.deepEqual(check(null, [account]), []);
     assert.deepEqual(check(emptied, []), ["erased_or_suppressed"]);
     assert.deepEqual(check(null, [account, second]), ["erased_or_suppressed"]);
+    // Emptied in Rails alone: the account here still has its old address.
+    assert.deepEqual(check(emptied, [account]), ["erased_or_suppressed"]);
+    assert.deepEqual(check("user_301_0a1b2c3d@example.com", [account]), ["erased_or_suppressed"]);
+    // A recorded change moved them off Rails' address, so the account never gets it.
+    const held = analyze(
+      {
+        ...source,
+        users: source.users.map((user) => Object.assign({}, user, { email: emptied })),
+      },
+      { ...EMPTY, users: [account], movedOffExportEmail: [account.id] },
+      NOW,
+      { carryBarePro: parseCarryBarePro(PERSON) },
+    );
+    assert.equal(
+      held.plan.ops.some((op) => op.kind === "user_email_update"),
+      false,
+    );
+    assert.deepEqual(
+      held.carryProblems.map((entry) => entry.reason),
+      ["erased_or_suppressed"],
+    );
   });
 });
 

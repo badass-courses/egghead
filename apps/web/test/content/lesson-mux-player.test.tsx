@@ -11,7 +11,7 @@ vi.mock("@mux/mux-player-react", () => ({
   },
 }));
 vi.mock("../../src/progress/lesson-progress-provider", () => ({
-  useLessonProgress: () => ({ completeLesson: mocks.completeLesson }),
+  usePlayerCompletion: () => mocks.completeLesson,
 }));
 
 import { LessonMuxPlayer } from "../../src/content/lesson-mux-player";

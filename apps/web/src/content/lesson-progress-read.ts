@@ -1,3 +1,4 @@
+import { io } from "next/cache";
 import { logger } from "@coursebuilder/utils/logger";
 import { isEggheadFreeMode } from "../free-mode";
 
@@ -21,6 +22,8 @@ export async function getLessonProgressSnapshot(
   resourceIds: readonly string[],
 ): Promise<LessonProgressSnapshot> {
   const freeMode = isEggheadFreeMode();
+  // Session lookup uses request-specific randomness. Full prefetches are requests too.
+  await io();
   const user = await getCurrentUser();
 
   if (!user?.id) {

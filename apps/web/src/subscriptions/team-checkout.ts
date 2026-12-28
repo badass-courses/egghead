@@ -450,7 +450,10 @@ async function continueTeamCheckout(input: {
     ? await findMembershipCustomer(services.db, user.id, volume.merchantProduct.merchantAccountId)
     : null;
   const resuming = "sessionId" in decision;
-  const billing = resuming ? "none" : await strictBilling(stripe, email, mapping?.identifier);
+  const owner = user ? { userId: user.id } : undefined;
+  const billing = resuming
+    ? "none"
+    : await strictBilling(stripe, email, mapping?.identifier, undefined, undefined, owner);
   if (billing !== "none") return refuseBilling(billing);
   await membershipPortalConfiguration(stripe);
   const actor =
@@ -473,7 +476,14 @@ async function continueTeamCheckout(input: {
       return refuse("previous-session", "team-previous-session");
     // Only now, because a card declined on this session leaves an unfinished
     // subscription, which would otherwise count as other billing.
-    const other = await strictBilling(stripe, email, mapping?.identifier, undefined, result.tried);
+    const other = await strictBilling(
+      stripe,
+      email,
+      mapping?.identifier,
+      undefined,
+      result.tried,
+      owner,
+    );
     if (other !== "none") return refuseBilling(other);
   }
   const opened = await builderTeamCheckout({

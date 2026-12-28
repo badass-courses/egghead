@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   evicted: new Array<string>(),
   logs: new Array<unknown>(),
 }));
+vi.mock("next/server", () => ({ connection: async () => undefined }));
 vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (name === COOKIE ? { value: state.cookie } : undefined),
@@ -27,12 +28,19 @@ vi.mock("next/headers", () => ({
     },
   }),
 }));
-vi.mock("next/cache", () => ({ updateTag: (tag: string) => state.evicted.push(tag) }));
+vi.mock("next/cache", () => ({
+  io: async () => undefined,
+  updateTag: (tag: string) => state.evicted.push(tag),
+}));
 vi.mock("@coursebuilder/utils/logger", () => ({
   logger: { error: (_error: unknown, context: unknown) => state.logs.push(context) },
 }));
 vi.mock("../free-mode", () => ({ isEggheadFreeMode: () => false }));
-vi.mock("../coursebuilder/current-user", () => ({ getCurrentUser: async () => state.user }));
+vi.mock("../coursebuilder/current-user", () => ({
+  getCurrentUser: async () => state.user,
+  getCurrentUserWithAccess: async () =>
+    state.user && { userId: state.user.id, displayName: "Learner", hasProSubscription: false },
+}));
 vi.mock("../content/course", () => ({
   getCourseBySlug: async (slug: string) =>
     slug === "gone" ? null : { id: `id-of-${slug}`, lessons: [{ id: "one" }, { id: "three" }] },
@@ -62,13 +70,14 @@ vi.mock("./resource-progress", () => ({
   },
 }));
 
+import { GET, POST } from "../app/api/nav-account/route";
 import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
 import { getLessonProgressSnapshot } from "../content/lesson-progress-read";
 import {
   readAnonymousCompletedLessonIds,
   recordAnonymousLessonCompletion,
 } from "./anonymous-lesson-progress";
-import { saveLessonsWatchedSignedOut } from "./lesson-progress-action";
+import { saveLessonsWatchedSignedOut, setLessonCompletion } from "./lesson-progress-action";
 
 beforeEach(() => {
   state.cookie = JSON.stringify(["one", "two"]);
@@ -215,12 +224,22 @@ describe("lessons watched signed out", () => {
     state.user = undefined;
     expect(await readAnonymousCompletedLessonIds()).toEqual(["one", "two"]);
     expect(await recordAnonymousLessonCompletion("three")).toEqual({ status: "recorded" });
-    expect(await recordAnonymousLessonCompletion("four")).toEqual({ status: "limit_reached" });
+    expect(
+      await setLessonCompletion({
+        resourceId: "four",
+        completed: true,
+        source: "lesson_player_ended",
+      }),
+    ).toMatchObject({ status: "anonymous_saved" });
+    expect(await readAnonymousCompletedLessonIds()).toEqual(["one", "two", "three", "four"]);
+    expect(await recordAnonymousLessonCompletion("five")).toEqual({ status: "limit_reached" });
 
     state.user = { id: "member" };
     expect(await pending()).toBe(true);
     await openLesson();
-    expect(state.saved).toMatchObject([{ userId: "member", resourceIds: ["one", "two", "three"] }]);
+    expect(state.saved).toMatchObject([
+      { userId: "member", resourceIds: ["one", "two", "three", "four"] },
+    ]);
     expect(state.cookie).toBeUndefined();
   });
 
@@ -241,8 +260,8 @@ describe("lessons watched signed out", () => {
     [
       "thousands of ids",
       JSON.stringify(["one", "two", "three", "four", ...Array.from({ length: 5_000 }, String)]),
-      ["one", "two", "three"],
-      ["one", "two", "three"],
+      ["one", "two", "three", "four"],
+      ["one", "two", "three", "four"],
     ],
     ["the same id again", JSON.stringify(["one", "one"]), ["one"], ["one"]],
     ["an id too long to be one", JSON.stringify(["x".repeat(256)]), [], []],
@@ -257,5 +276,48 @@ describe("lessons watched signed out", () => {
     expect(state.lookups).toEqual(lookups);
     expect(state.saved.flatMap(({ resourceIds }) => resourceIds)).toEqual(saved);
     expect(state.logs).toEqual([]);
+  });
+});
+
+const claim = (site = "same-origin") =>
+  POST(
+    new Request("https://egghead.io/api/nav-account", {
+      method: "POST",
+      headers: { "Sec-Fetch-Site": site, "X-Egghead-Claim-Lessons": "1" },
+    }),
+  );
+
+describe("sign-in away from a lesson", () => {
+  it("claims all four on the signed-in account and only clears the cookie after saving", async () => {
+    const ids = ["one", "two", "three", "four"];
+    state.cookie = JSON.stringify(ids);
+    const account = await GET();
+    expect(account.headers.get("X-Egghead-Claim-Lessons")).toBe("1");
+    expect(await account.json()).toEqual({ displayName: "Learner", hasProSubscription: false });
+    expect((await claim()).status).toBe(202);
+    expect(state.saved).toEqual([]);
+    state.save = async () => {
+      throw new Error("offline");
+    };
+    await expect(claim()).rejects.toThrow("offline");
+    expect(await readAnonymousCompletedLessonIds()).toEqual(ids);
+    state.save = async () => {};
+    expect((await claim()).status).toBe(204);
+    expect(state.saved).toEqual([
+      { userId: "member", resourceIds: ids, source: "anonymous_cookie_claim" },
+    ]);
+    expect(state.cookie).toBeUndefined();
+    expect((await GET()).headers.has("X-Egghead-Claim-Lessons")).toBe(false);
+  });
+
+  it("refuses foreign requests, signed-out requests and beta writes", async () => {
+    expect((await claim("cross-site")).status).toBe(403);
+    state.user = undefined;
+    expect((await claim()).status).toBe(401);
+    state.user = { id: "member" };
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    expect((await claim()).status).toBe(403);
+    expect(state.cookie).toBe(JSON.stringify(["one", "two"]));
+    expect(state.saved).toEqual([]);
   });
 });

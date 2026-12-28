@@ -1,5 +1,5 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
 const writer = vi.hoisted(() => ({ production: false, portal: vi.fn() }));
 vi.mock("../../src/subscriptions/production", () => ({
@@ -8,8 +8,9 @@ vi.mock("../../src/subscriptions/production", () => ({
 vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: writer.portal }));
 import {
   billingOverlap,
-  ChargesUnreadError,
+  EndedPlanUnreadError,
   hasOverlappingBilling,
+  MissingCustomerError,
   strictBilling,
   isIndividualSelection,
   isMembershipCustomer,
@@ -260,12 +261,16 @@ it.each(["list", "search", "subscriptions"] as const)(
   async (operation) => {
     const api = fixture();
     const method = api[operation];
+    const lines = consoleLines();
     const run = () => hasOverlappingBilling(api.stripe, "buyer@example.test", customer.id);
     api.subscriptions.mockResolvedValue({ data: [], has_more: false });
     method.mockResolvedValueOnce({ data: [], has_more: true });
     expect(await run()).toBe(true);
+    // Only the plan list has a line of its own.
+    const plans = operation === "subscriptions";
     method.mockRejectedValueOnce(Error("outage"));
-    await expect(run()).rejects.toThrow("outage");
+    await expect(run()).rejects.toThrow(plans ? "could not be read" : "outage");
+    expect(lines.warn).toHaveBeenCalledTimes(plans ? 1 : 0);
   },
 );
 
@@ -776,9 +781,10 @@ it.each([
   const other = { ...ownEnded, id: "sub_other", ...patch };
   const second = { ...plan, id: "sub_second" };
   const lists = [
-    // Alone, and beside one that is fine.
+    // Alone, and on either side of one that is fine.
     { plans: [other] },
     { plans: [ownEnded, other] },
+    { plans: [other, ownEnded] },
     // At delivery, beside the plan they just paid for.
     { plans: [second, other], paid: second.id },
     { plans: [second, other, ownEnded], paid: second.id },
@@ -818,25 +824,84 @@ it.each([
   });
   expect(await Promise.all(answers)).toEqual(pages.map(() => "disputed"));
 });
-it("a charge read that fails is its own error, never a clearance", async () => {
-  const api = returning();
-  const cause = Object.assign(new Error("private detail"), { statusCode: 403 });
-  api.charges.mockRejectedValue(cause);
-  const failed = await api.read(signedIn).catch((error: unknown) => error);
-  expect(failed).toBeInstanceOf(ChargesUnreadError);
-  expect(failed).toMatchObject({ message: "The customer's charges could not be read", cause });
-});
-it("any other billing read that fails is an error too, never an answer", async () => {
-  const second = { ...plan, id: "sub_second" };
-  const outage = new Error("synthetic outage");
-  await mapInOrder(["invoices", "records", "subscriptions"] as const, async (failing) => {
+/** Every line on the console, by level, with nothing printed. */
+function consoleLines() {
+  const lines = { error: vi.spyOn(console, "error"), warn: vi.spyOn(console, "warn") };
+  for (const line of Object.values(lines)) {
+    line.mockImplementation(() => {}).mockClear();
+    onTestFinished(() => line.mockRestore());
+  }
+  return lines;
+}
+// The customer's own record holds the balance, so it belongs to what they owe.
+const unreadable = [
+  ["subscriptions", "plans"],
+  ["charges", "charges"],
+  ["invoices", "invoices"],
+  ["records", "invoices"],
+] as const;
+it.each(unreadable)(
+  "failing %s are an error of their own, never an answer",
+  async (failing, unread) => {
+    consoleLines();
+    const second = { ...plan, id: "sub_second" };
     const api = returning([second, ownEnded]);
-    api[failing].mockRejectedValueOnce(outage);
-    await expect(api.read(signedIn, second.id)).rejects.toBe(outage);
+    const cause = Object.assign(new Error("private detail"), { statusCode: 403 });
+    api[failing].mockRejectedValueOnce(cause);
+    const failed = await api.read(signedIn, second.id).catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(EndedPlanUnreadError);
+    expect(failed).toMatchObject({
+      message: "A customer's billing records could not be read",
+      unread,
+      cause,
+    });
     // Once Stripe answers, so does the read.
     expect(await api.read(signedIn, second.id)).toBe("none");
-  });
+  },
+);
+it.each(
+  unreadable.flatMap(([failing, unread]) =>
+    (
+      [
+        ["StripePermissionError", "error", "alert"],
+        ["StripeAuthenticationError", "error", "alert"],
+        ["StripeConnectionError", "warn", "warning"],
+        ["StripeRateLimitError", "warn", "warning"],
+      ] as const
+    ).map(([type, method, kind]) => ({ failing, unread, type, method, kind })),
+  ),
+)("$failing that fail with $type log one $kind", async (row) => {
+  const { failing, unread, type, method, kind } = row;
+  const lines = consoleLines();
+  const api = returning();
+  api[failing].mockRejectedValue(Object.assign(new Error("private detail"), { type }));
+  await expect(api.read(signedIn)).rejects.toThrow(EndedPlanUnreadError);
+  expect(lines[method].mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] ${kind}=${unread}-unreadable {"name":"Error","type":"${type}","code":null}`,
+    ],
+  ]);
+  expect(lines[method === "error" ? "warn" : "error"]).not.toHaveBeenCalled();
 });
+it.each(unreadable)(
+  "a customer Stripe doesn't have, found out by its %s, is no outage",
+  async (failing, unread) => {
+    const lines = consoleLines();
+    const api = returning();
+    const gone = Object.assign(new Error("No such customer: private detail"), {
+      type: "StripeInvalidRequestError",
+      code: "resource_missing",
+    });
+    api[failing].mockRejectedValue(gone);
+    const failed = await api.read(signedIn).catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(MissingCustomerError);
+    expect(failed).not.toHaveProperty("cause");
+    expect(lines.error.mock.calls).toEqual([
+      [`[egghead-subscriptions] alert=plan-customer-missing {"read":"${unread}"}`],
+    ]);
+    expect(lines.warn).not.toHaveBeenCalled();
+  },
+);
 it("an old-site plan beside their own ended one is still routed", async () => {
   const api = returning([ownEnded], [endedPlan]);
   expect(await api.read(signedIn)).toBe("ended");
@@ -941,12 +1006,17 @@ it.each([
   expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("owes");
 });
 it("a failed invoice or customer read is never a clearance", async () => {
+  consoleLines();
   const invoice = lapsed();
   invoice.invoices.mockRejectedValueOnce(Error("outage"));
-  await expect(billingOverlap(invoice.stripe, "buyer@example.test")).rejects.toThrow("outage");
+  await expect(billingOverlap(invoice.stripe, "buyer@example.test")).rejects.toThrow(
+    EndedPlanUnreadError,
+  );
   const record = lapsed();
   record.read.mockRejectedValueOnce(Error("outage"));
-  await expect(billingOverlap(record.stripe, "buyer@example.test")).rejects.toThrow("outage");
+  await expect(billingOverlap(record.stripe, "buyer@example.test")).rejects.toThrow(
+    EndedPlanUnreadError,
+  );
 });
 
 it("one owing customer among several ended ones refuses", async () => {

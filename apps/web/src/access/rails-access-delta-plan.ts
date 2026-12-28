@@ -224,6 +224,11 @@ const planFile = z.object({
    * anybody else is on it by then. Older plans hold nobody.
    */
   blockedRailsUserIds: z.array(z.string()).default([]),
+  /**
+   * Who on the block list loses Pro access by this plan, and since when. A resume shows
+   * them again: once applied, the rows no longer show what they lost.
+   */
+  blockedLosses: z.array(z.object({ railsUserId: z.string(), at: z.string() })).default([]),
 });
 
 const cursorFile = z.object({
@@ -274,6 +279,7 @@ export function serializePlan(input: {
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
   keptForWriterSha256?: string;
   blockedRailsUserIds?: readonly string[];
+  blockedLosses?: DeltaPlanFile["blockedLosses"];
 }): string {
   const file: DeltaPlanFile = {
     format: PLAN_FORMAT,
@@ -292,6 +298,7 @@ export function serializePlan(input: {
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
     keptForWriterSha256: input.keptForWriterSha256 ?? null,
     blockedRailsUserIds: [...(input.blockedRailsUserIds ?? [])],
+    blockedLosses: input.blockedLosses ?? [],
   };
   return `${JSON.stringify(file)}\n`;
 }

@@ -68,6 +68,7 @@ export async function getCurrentUserWithAccess() {
   const access = await evaluateContentAccessForUser({ userId: sessionUser.id });
 
   return {
+    userId: sessionUser.id,
     displayName: sessionUser.name?.trim() || "Account",
     hasProSubscription: access.granted,
   };
