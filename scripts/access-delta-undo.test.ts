@@ -13,6 +13,7 @@ import { z } from "zod";
 
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
+import { blockListKeyMark } from "../apps/web/src/access/blocked-people";
 import { parseRailsAccessExport, type DeltaOp } from "../apps/web/src/access/rails-access-delta";
 import {
   databaseUserSha256,
@@ -2902,6 +2903,7 @@ void describe(
       readonly applyArgs: readonly string[];
       readonly cli: (
         args: readonly string[],
+        env?: Readonly<Record<string, string>>,
       ) => Promise<{ code: number | null; out: string; err: string }>;
     }
     /** The files of an import that is through, and the real command on them. */
@@ -2914,7 +2916,7 @@ void describe(
       const { hostname, username } = new URL(url);
       const planFile = path.join(dir, "plan.json");
       const applied = path.join(dir, "cursor.json");
-      const cli: CommandLine["cli"] = (args) =>
+      const cli: CommandLine["cli"] = (args, env = {}) =>
         new Promise((resolve, reject) => {
           const child = spawn(
             process.execPath,
@@ -2929,7 +2931,12 @@ void describe(
               ...args,
             ],
             {
-              env: { ...process.env, TZ: "UTC", TSX_TSCONFIG_PATH: "apps/web/tsconfig.json" },
+              env: {
+                ...process.env,
+                TZ: "UTC",
+                TSX_TSCONFIG_PATH: "apps/web/tsconfig.json",
+                ...env,
+              },
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
@@ -2958,6 +2965,7 @@ void describe(
               before: image,
             })),
             runtime: "local",
+            blockListKeyMark: await blockListKeyMark(KEY),
           }),
         );
         await writeFile(applied, JSON.stringify(cursor));
@@ -3103,6 +3111,45 @@ void describe(
           { ops: [], planSha256: planSha256([]) },
           /applied cursor belongs to another plan/,
         );
+      });
+    });
+
+    void test("the command refuses another key than the import had, unless a person checked it", async () => {
+      const world = (deletedAt: string | null): World => ({
+        ...onlyPerson(person("p1")),
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      const rows = await imported(world(null), world(PAST));
+      await commandLineFor(rows, async ({ dir, applyArgs, undoFile, cli }) => {
+        const untouched = await images();
+        const planFile = path.join(dir, "plan.json");
+        const saved = await readFile(planFile, "utf8");
+        const other = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" };
+        const checked = "--block-list-key-checked";
+        const refuses = async (env: Readonly<Record<string, string>>, why: RegExp) => {
+          const runs = await Promise.all([[], applyArgs].map((args) => cli(args, env)));
+          for (const refused of runs) {
+            assert.equal(refused.code, 1);
+            assert.match(refused.err, why);
+            assert.match(refused.err, /Compare it with the live site's key\. .*, add --block-list/);
+            assert.doesNotMatch(refused.err, /another-synthetic|fixture-key/);
+          }
+          assert.equal((await cli([checked], env)).code, 0);
+        };
+        await refuses(other, /isn't the key the import looked up the block list with/);
+        // From before the mark: nobody can tell, whichever key it is.
+        await writeFile(planFile, saved.replace(/"blockListKeyMark":"[0-9a-f]{16}"/, '"older":0'));
+        await refuses({}, /the plan doesn't say which key the import/);
+        assert.deepEqual(await images(), untouched);
+        await assert.rejects(readFile(undoFile), /ENOENT/);
+        // The switch says the key was compared. It doesn't replace one.
+        const none = await cli([checked], { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "" });
+        assert.equal(none.code, 1);
+        assert.match(none.err, /key missing/);
+
+        await writeFile(planFile, saved);
+        const done = await cli(applyArgs);
+        assert.equal(done.code, 0, done.err);
       });
     });
 

@@ -2,6 +2,7 @@
 // are in scripts/access-delta.md, "Undo an import".
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
+import { blockListKeyMark } from "../apps/web/src/access/blocked-people";
 import { parseOnlyUsers } from "../apps/web/src/access/rails-access-delta-canary";
 import {
   databaseUserSha256,
@@ -12,6 +13,7 @@ import {
   type DeltaPlanFile,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import { undoForOps, rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
+import { SUPPRESSION_KEY } from "../apps/web/src/access/rails-access-delta-store";
 import {
   checkUndo,
   UNDO_BATCH_SIZE,
@@ -112,6 +114,22 @@ function counts(check: UndoCheck) {
   };
 }
 
+/**
+ * Another key than the list was written with finds nobody, and then people on it get
+ * back what they had. The import's own key can be the wrong one, so a person decides.
+ */
+async function assertKeyOfImport(reviewed: string | null) {
+  const key = process.env[SUPPRESSION_KEY];
+  // Without a key the undo itself refuses.
+  if (!key || (await blockListKeyMark(key)) === reviewed) return;
+  throw new Error(
+    (reviewed === null
+      ? "the plan doesn't say which key the import looked up the block list with"
+      : `${SUPPRESSION_KEY} isn't the key the import looked up the block list with`) +
+      ". Compare it with the live site's key. If it is the same, add --block-list-key-checked",
+  );
+}
+
 async function main() {
   if (new Date().getTimezoneOffset() !== 0) throw new Error("set TZ=UTC");
   const { values } = parseArgs({
@@ -124,12 +142,13 @@ async function main() {
       "confirm-database": { type: "string" },
       "batch-size": { type: "string" },
       "max-batches": { type: "string" },
+      "block-list-key-checked": { type: "boolean", default: false },
     },
     strict: true,
   });
   if (!values.plan || !values.applied)
     throw new Error(
-      "usage: access:delta:rollback --plan <plan.json> --applied <cursor.json> [--apply --expect-plan <sha> --confirm-database <db>] [--only-users <file>] [--batch-size 10] [--max-batches N]",
+      "usage: access:delta:rollback --plan <plan.json> --applied <cursor.json> [--apply --expect-plan <sha> --confirm-database <db>] [--only-users <file>] [--batch-size 10] [--max-batches N] [--block-list-key-checked]",
     );
   const batchSize = positiveInt(values["batch-size"], "--batch-size") ?? UNDO_BATCH_SIZE;
   if (batchSize > UNDO_MAX_GROUP)
@@ -164,6 +183,7 @@ async function main() {
     cursor.totalOps !== plan.ops.length
   )
     throw new Error("applied cursor belongs to another plan");
+  if (!values["block-list-key-checked"]) await assertKeyOfImport(plan.blockListKeyMark);
   const onlyUsers = values["only-users"]
     ? parseOnlyUsers(await readFile(values["only-users"], "utf8"))
     : undefined;

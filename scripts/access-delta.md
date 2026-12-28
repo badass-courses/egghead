@@ -224,8 +224,10 @@ The target must match runtime, database, host hash and database-user hash. Write
 ```sh
 OUT="$WORK/flip"        # the --out folder of the import you want to undo
 export TZ=UTC EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL"
-# EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the same key as for the import.
+# EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the key the live site has.
 ```
+
+The undo refuses when that isn't the key the import had, or when the plan is too old to say. Compare it with the live site's key. If the two are the same, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in, and add `--block-list-key-checked` to both commands below. For a plan that is too old to say, add it once the two are the same. Never add it without comparing.
 
 Use the same database user as the import. If that one no longer exists, ask the desk: the command refuses any other, and says which part of the target differs. Use the import's own folder, and don't copy the cursor.
 
@@ -374,7 +376,8 @@ Somebody is blocked when their address in Rails is on that list, or the address 
 
 - **`EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is needed for every run,** a dry run and an identity pass too. Without it nobody can be looked up, and the gate fails.
 - **It has to be the key the list was written with, and that is the one the live site has.** With another key nobody is found, and everybody on the list would get their account back. So the gate fails when the list has active entries and nobody in the whole export is on it (`noneMatches`; the summary has a line `block_list_no_match`). Compare the key with the live site's. Only when it is the same one, and really nobody is on the list, pass `--accept-no-block-list-match`.
-- The plan keeps a mark of the key, the start of a fingerprint that says nothing about the key itself. An apply or a resume with another key is refused, and so is a plan from before the mark. Dry-run again for that.
+- The plan keeps a mark of the key, the start of a fingerprint that says nothing about the key itself. An apply or a resume with another key is refused, and so is a plan from before the mark. Dry-run again for that. An undo refuses both too, until a person has compared the key ([Undo an import](#undo-an-import)).
+- **These checks notice a wrong key, but they don't prove the right one.** The proof would be to compare its fingerprint with the one the deletion pass keeps, `egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint`. For that, the import's database user has to be allowed to read that table.
 - **Never change this key without a plan for the rows already on the list.** They hold hashes made with it, so they can't be converted. The live site reads the same list with the same key: with a new one, sign-in, mail and every import stop recognising those people.
 - `proCrossCheck.blocked` lists them (`people`), with `runningPlans` and whether Rails calls them pro with a recent sign-in (`activePro`). `lifted` lists the people whose address is lifted for them.
 - **Lift an address only when the person has asked to come back,** never to get a clean dry run. A lift lets the import write for somebody who asked to be deleted.
