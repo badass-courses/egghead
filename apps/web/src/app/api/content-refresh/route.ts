@@ -11,7 +11,9 @@ import { refreshContent } from "../../../content/content-refresh";
  * Next makes a stored page, it gives up on a cached read after 54 seconds.
  *
  * One time only: Next carries out what `after` clears when all of its work is done,
- * so an earlier clearing in there would wait for the last one.
+ * so an earlier clearing in there would wait for the last one. It does carry out the
+ * same tags a second time, as they were cleared again since
+ * (content-refresh-again.test.ts).
  */
 const AGAIN_AFTER_MS = 60_000;
 /** The work after the answer counts too. */

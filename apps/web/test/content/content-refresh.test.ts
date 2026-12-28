@@ -91,38 +91,75 @@ it("what was saved expires at once, under its old address too; lists follow", as
   expect(logs).toEqual([['{"event":"content.refresh","ids":1,"slugs":2}']]);
 });
 
-/** Every tag a cached reader sets must be cleared by a save, or be named here with the reason. */
-it("no cached reader has a tag that a save forgets", async () => {
-  const known = new Map([
-    ["egghead-content", "on nearly every page: clearing it makes the whole site again"],
-    ["egghead-public-content", "the same for articles and talks; each has its own tag as well"],
-    ["egghead-lesson-static-params", "read while building"],
-    ["egghead-standalone-lesson-static-params", "read while building"],
-    ["egghead-course-static-params", "read while building"],
-    ["egghead-course-lesson-static-params", "read while building"],
-    ["egghead-podcast-show-static-params", "read while building"],
-    ["egghead-podcast-episode-static-params", "read while building"],
-    ["egghead-public-content-static-params", "read while building"],
-    ["egghead-feed:instructor:", "a member feed; renews every hour"],
-    ["egghead-feed:instructor-podcast:", "carries no video; renews every hour"],
-  ]);
+/**
+ * Cached functions that a save doesn't clear, and why. Any other one needs at least
+ * one tag that a save does clear.
+ */
+const NOT_CLEARED = {
+  "read while building": [
+    "getCourseLessonStaticParams",
+    "getCourseStaticParams",
+    "getLessonStaticParams",
+    "getPodcastEpisodeStaticParams",
+    "getPodcastShowStaticParams",
+    "getPublicContentStaticParams",
+    "getStandaloneLessonStaticParams",
+  ],
+  "shows what it's given, so changed content is a new entry": [
+    "ContentIndexPage",
+    "CourseLessonPageStatic",
+    "CoursePageStatic",
+    "LessonEmbedPageStatic",
+    "MarkdownContent",
+    "PodcastEpisodePageStatic",
+    "PodcastShowPageStatic",
+    "PublicContentPage",
+    "StandaloneLessonPageStatic",
+    "StaticMarkdownPage",
+  ],
+  "holds only an address, and has shared tags so that random ones add none": [
+    "findOtherContent",
+    "suffixedArticleSlug",
+  ],
+  "an instructor's feed: a save doesn't name its author": [
+    "cachedInstructorFeedXml",
+    "cachedInstructorPodcastXml",
+  ],
+};
+
+it("a save clears every cached function, or it's named here with the reason", async () => {
   const source = join(import.meta.dirname, "../../src");
-  const code = readdirSync(source, { recursive: true, encoding: "utf8" })
+  const cached = readdirSync(source, { recursive: true, encoding: "utf8" })
     .filter((file) => /\.tsx?$/.test(file) && !/\.test\.tsx?$/.test(file))
-    .map((file) => readFileSync(join(source, file), "utf8"))
-    .join("\n");
-  const calls = Array.from(code.matchAll(/cacheTag\(([^)]*)\)/g), ([call]) => call).join("\n");
-  const tags = Array.from(calls.matchAll(/["`](egghead-[^"`$]*)/g), ([, tag]) => tag ?? "");
-  expect(tags.length).toBeGreaterThan(20);
+    .flatMap((file) => {
+      const code = readFileSync(join(source, file), "utf8");
+      return Array.from(code.matchAll(/^ *["']use cache[^"']*["'];?$/gm), ({ index }) => {
+        const end = code.indexOf("\n}\n", index);
+        const body = code.slice(index, end);
+        const name = Array.from(code.slice(0, index).matchAll(/^.*?function (\w+)/gm)).at(-1)?.[1];
+        // `egghead-lesson:${slug}` counts by what comes before the slug.
+        const tags = Array.from(body.matchAll(/cacheTag\(([^)]*)\)/g), ([, given]) =>
+          Array.from((given ?? "").matchAll(/"([^"]*)"|`([^`$]*)/g), ([, all, start]) => ({
+            all,
+            start,
+          })),
+        ).flat();
+        return { name: name ?? `${file} as a whole`, tags };
+      });
+    });
+  expect(cached.length).toBeGreaterThan(30);
 
   await POST(signed(JSON.stringify(SAVED)));
-  const all = [...cleared({ expire: 0 }), ...cleared("max")];
-  const forgotten = [...new Set(tags)].filter(
-    (tag) =>
-      !known.has(tag) &&
-      !all.some((done) => (tag.endsWith(":") ? done.startsWith(tag) : done === tag)),
-  );
-  expect(forgotten).toEqual([]);
+  const names = mocks.revalidateTag.mock.calls.map(([tag]) => String(tag));
+  const forgotten = cached
+    .filter(
+      ({ tags }) =>
+        !tags.some(({ all, start }) =>
+          start ? names.some((name) => name.startsWith(start)) : names.includes(all ?? ""),
+        ),
+    )
+    .map(({ name }) => name);
+  expect(forgotten.toSorted()).toEqual(Object.values(NOT_CLEARED).flat().toSorted());
 });
 
 it("clears the same tags once more after a minute, for a page that was just being made", async () => {
