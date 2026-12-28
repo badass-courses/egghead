@@ -4897,7 +4897,7 @@ void describe(
         assert.match(undone.stderr, /Left alone: 1 of .*: in_use 1\./);
         const afterUndo = await goOn();
         assert.equal(afterUndo.code, 64);
-        assert.match(afterUndo.stderr, /this import was undone.*NEW --out folder/s);
+        assert.match(afterUndo.stderr, /an undo of this import was started.*NEW --out folder/s);
         await rm(path.join(oldOut, "cursor.json.rollback.json"));
         const withoutFile = await goOn();
         assert.equal(withoutFile.code, 1);
@@ -5280,7 +5280,10 @@ void describe(
         // That plan would create the account again, so it takes a new dry run.
         const stale = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
         assert.equal(stale.code, 64);
-        assert.match(stale.stderr, /--apply: this import was undone.*NEW --out folder/s);
+        assert.match(
+          stale.stderr,
+          /--apply: an undo of this import was started.*NEW --out folder/s,
+        );
         const next = path.join(dir, "plan-2");
         assert.equal(
           (await cli(["--export", file, "--out", next, "--only-users", onlyFile])).code,

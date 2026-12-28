@@ -8,10 +8,13 @@ import {
   hostSha256,
   parseCursor,
   parsePlan,
+  type ApplyCursor,
+  type DeltaPlanFile,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import { undoForOps, rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
 import {
   checkUndo,
+  importedIdsIn,
   UNDO_BATCH_SIZE,
   UNDO_MAX_GROUP,
   undoExitCode,
@@ -57,10 +60,15 @@ function leftAlone({ left, kept, people, rows }: UndoCheck) {
 const seatsToEnd = ({ blockedSeats }: UndoCheck) =>
   blockedSeats.length === 0
     ? ""
-    : `To be ended now, by the desk: ${blockedSeats.length} seats of people on the block list, in teams whose grant is back for the others (blockedSeats). `;
+    : `To be ended now, by the desk: ${blockedSeats.length} seats of people on the block list, in teams with a live grant (blockedSeats). `;
+
+/** Which import this is comes first. Two imports in two folders look the same otherwise. */
+const importIn = (plan: DeltaPlanFile, cursor: ApplyCursor) =>
+  `Import planned ${plan.generatedAt}, ${cursor.appliedOps} of ${plan.ops.length} changes written. `;
 
 /** Before the undo such a seat has to stay: ended now, it counts as a row somebody changed. */
-const firstLook = (check: UndoCheck) =>
+const firstLook = (which: string, check: UndoCheck) =>
+  which +
   leftAlone(check) +
   (check.blockedSeats.length === 0
     ? ""
@@ -80,6 +88,7 @@ function counts(check: UndoCheck) {
     rows: check.rows,
     done: check.done,
     open: {
+      close: check.open.close,
       give: check.open.give,
       swap: check.open.swap,
       rest: check.open.rest,
@@ -127,13 +136,16 @@ async function main() {
   const cursorText = await readFile(applied, "utf8");
   const cursor = parseCursor(cursorText);
   const safety = values.apply ? assertCommerceWritesAllowed() : assertDatabaseUrlForRuntime();
-  if (
-    plan.database !== safety.database ||
-    plan.runtime !== safety.runtime ||
-    plan.hostSha256 !== hostSha256(safety.host) ||
-    plan.databaseUserSha256 !== databaseUserSha256(decodeURIComponent(safety.url.username))
-  )
-    throw new Error("rollback target identity differs from reviewed plan");
+  // Which part differs, never its value.
+  const user = databaseUserSha256(decodeURIComponent(safety.url.username));
+  const differs = Object.entries({
+    database: plan.database !== safety.database,
+    runtime: plan.runtime !== safety.runtime,
+    host: plan.hostSha256 !== hostSha256(safety.host),
+    "database user": plan.databaseUserSha256 !== user,
+  }).flatMap(([part, isOther]) => (isOther ? [part] : []));
+  if (differs.length > 0)
+    throw new Error(`the import went to another target than this one: ${differs.join(", ")}`);
   if (
     values.apply &&
     (values["expect-plan"] !== plan.planSha256 || values["confirm-database"] !== safety.database)
@@ -181,13 +193,15 @@ async function main() {
       );
   };
   const importedAt = Date.parse(plan.generatedAt);
+  const importedIds = importedIdsIn(plan.ops);
+  const which = importIn(plan, cursor);
   let start: UndoCheck | null = null;
   let progress: UndoProgress | null = null;
   try {
     if (!values.apply) {
-      const check = await checkUndo(db, cursor.undoRows, { batchSize, importedAt });
+      const check = await checkUndo(db, cursor.undoRows, { batchSize, importedAt, importedIds });
       await save(checkFile, { start: check });
-      console.log(firstLook(check));
+      console.log(firstLook(which, check));
       report({ start: counts(check) });
       process.exitCode = undoExitCode(check, "check");
       if (process.exitCode === 1) sayRefused(check, checkFile);
@@ -196,10 +210,11 @@ async function main() {
     const result = await undoImport(db, cursor.undoRows, {
       batchSize,
       importedAt,
+      importedIds,
       ...(maxBatches === undefined ? {} : { maxBatches }),
       onStart: (check) => {
         start = check;
-        console.log(firstLook(check));
+        console.log(firstLook(which, check));
       },
       onProgress: async (next) => {
         progress = next;

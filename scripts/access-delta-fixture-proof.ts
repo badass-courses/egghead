@@ -180,7 +180,7 @@ async function main() {
           sourceId,
           raced.id,
         ]);
-      const nothingLeft = { give: 0, swap: 0, rest: 0, remove: 0 };
+      const nothingLeft = { close: 0, give: 0, swap: 0, rest: 0, remove: 0 };
       const passed = await undoImport(db, cursor.undoRows, {
         batchSize: 5,
         onProgress: async ({ batches }) => {

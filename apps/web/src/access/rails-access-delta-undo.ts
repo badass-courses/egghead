@@ -7,11 +7,13 @@
 //
 // The order means nobody who has access both before and after the import is without it at
 // any point where the run can stop:
-//   1. give:   rows whose old state gives more. Everybody then has the best of both states.
-//   2. swap:   rows that give access before and after, but to other people or to something
+//   1. close:  seats the import opened for somebody on the block list. Nothing stays for
+//              their sake, and this way they don't get what comes back for their team.
+//   2. give:   rows whose old state gives more. Everybody then has the best of both states.
+//   3. swap:   rows that give access before and after, but to other people or to something
 //              else. All of them that reach the same people go in one transaction.
-//   3. rest:   rows whose old state gives less or the same.
-//   4. remove: grants the import added, and only then the seats it opened. A grant that is
+//   4. rest:   rows whose old state gives less or the same.
+//   5. remove: grants the import added, and only then the seats it opened. A grant that is
 //              renewed until its turn then still finds the seat it needs.
 //
 // A row that somebody changed since the import stays as it is now: the grant writer moves
@@ -27,7 +29,7 @@ import { z } from "zod";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { entitlements, organizationMemberships, users } from "../db/schema";
 import { blockListLookup } from "./blocked-people";
-import { membershipGrants, SUBSCRIPTION_SOURCE_TYPE } from "./rails-access-delta";
+import { membershipGrants, SUBSCRIPTION_SOURCE_TYPE, type DeltaOp } from "./rails-access-delta";
 import {
   readRows,
   rowHash,
@@ -63,7 +65,7 @@ const GRANT = "egghead_Entitlement";
 /** What the import writes as `memberRoleClearedBy` when it ends a seat. */
 const CLEARED_BY = "rails_access_delta";
 
-export const UNDO_STEPS = ["give", "swap", "rest", "remove"] as const;
+export const UNDO_STEPS = ["close", "give", "swap", "rest", "remove"] as const;
 export type UndoStep = (typeof UNDO_STEPS)[number];
 export type RowRef = Pick<UndoRow, "table" | "id">;
 /** Why a row stays as it is now. */
@@ -106,7 +108,7 @@ export interface UndoCheck {
   /** Everybody the import touched, and those of them with a row in `left` or `kept`. */
   readonly people: { readonly all: number; readonly leftAlone: number };
   readonly blocked: readonly BlockedRow[];
-  /** Seats that give somebody on the block list a grant that comes back for their colleagues. */
+  /** Open seats of people on the block list, in teams with a live grant after this undo. */
   readonly blockedSeats: readonly RowRef[];
   /** Grants whose old end came after the import and has passed by now. They come back ended. */
   readonly endedSince: readonly RowRef[];
@@ -409,6 +411,29 @@ function formerEmailsIn(rows: readonly UndoRow[]): FormerEmails {
 type IsBlocked = (people: readonly ListedPerson[]) => Promise<readonly boolean[]>;
 type InState = Pick<Left, "row" | "now">;
 
+interface RailsId {
+  readonly userId: string | null;
+  readonly railsUserId: string | null;
+}
+/**
+ * The Rails ids the import wrote, by account. The undo takes some of them away again, and a
+ * later look, or a later run, has to know the same people as the first one.
+ */
+export function importedIdsIn(ops: readonly DeltaOp[]): readonly RailsId[] {
+  return ops.flatMap((op): RailsId[] => {
+    if ("entitlement" in op) {
+      const { userId, metadata } = op.entitlement;
+      return [{ userId, railsUserId: text(metadata["railsUserId"]) }];
+    }
+    if ("membership" in op) {
+      const { userId, fields } = op.membership;
+      return [{ userId, railsUserId: text(fields["legacyRailsUserId"]) }];
+    }
+    if (op.kind === "user_create") return [{ userId: op.user.id, railsUserId: op.railsUserId }];
+    return "railsUserId" in op ? [{ userId: op.userId, railsUserId: op.railsUserId }] : [];
+  });
+}
+
 /** The accounts a row names, now or before. */
 const namedIn = (item: InState) =>
   item.row.table === USER ? [item.row.id] : textsIn(statesOf(item), "userId");
@@ -420,6 +445,7 @@ async function blockedAccounts(
   items: readonly InState[],
   formerEmails: FormerEmails,
   isBlocked: IsBlocked,
+  importedIds: readonly RailsId[] = [],
 ): Promise<ReadonlySet<string>> {
   const wanted = [...new Set(ids)];
   const accounts = new Map<string, { email: string; railsUserId: string | null }>();
@@ -436,6 +462,7 @@ async function blockedAccounts(
       railsIds.set(id, (railsIds.get(id) ?? new Set<string>()).add(railsUserId));
   };
   for (const [id, account] of accounts) add(id, account.railsUserId);
+  for (const { userId, railsUserId } of importedIds) add(userId, railsUserId);
   for (const item of items)
     for (const image of statesOf(item)) {
       if (item.row.table === USER) add(item.row.id, text(image["legacyRailsUserId"]));
@@ -455,21 +482,20 @@ async function blockedAccounts(
 }
 
 /**
- * The seats a grant finds in the team it goes back to, once the undo is through. A row of
- * the import counts as it was before, and one that stays or was never touched as it is now.
+ * The seats a grant finds in its team in this state, once the undo is through. A row of the
+ * import counts as it was before, and one that stays or was never touched as it is now.
  */
 function holdersOf(
-  item: InState,
+  grant: RowImage | null,
   membersOf: MembersOf,
   seatIds: ReadonlySet<string>,
   staying: ReadonlySet<string>,
 ): readonly Seat[] {
   const isPutBack = ({ id }: Seat) => seatIds.has(id) && !staying.has(rowKey({ table: SEAT, id }));
-  return textsIn(item.row.before === null ? [] : [item.row.before], "organizationId").flatMap(
-    (team) =>
-      (membersOf.get(team) ?? []).filter(
-        (seat) => seat.isOpen && (seat.at === "before") === isPutBack(seat),
-      ),
+  return textsIn(grant === null ? [] : [grant], "organizationId").flatMap((team) =>
+    (membersOf.get(team) ?? []).filter(
+      (seat) => seat.isOpen && (seat.at === "before") === isPutBack(seat),
+    ),
   );
 }
 
@@ -593,6 +619,8 @@ interface Whole {
   readonly formerEmails: FormerEmails;
   /** The keys of the import's rows that stay as they are now, whatever the reason. */
   readonly staying: ReadonlySet<string>;
+  /** Who is on the block list, by all rows of the import. One batch may not have the id. */
+  readonly blockedIds: ReadonlySet<string>;
 }
 interface Prepared {
   readonly whole: Whole;
@@ -669,7 +697,7 @@ async function prepare(
   const formerEmails = formerEmailsIn(rows);
   const everybodyIn = (list: readonly InState[]) =>
     new Set(list.flatMap((item) => (item.row.table === USER ? [item.row.id] : peopleOf(item))));
-  const blockedIds = await blockedAccounts(db, [...everybodyIn(all)], all, formerEmails, (people) =>
+  const isBlocked: IsBlocked = (people) =>
     Promise.all(
       people.map(async ({ emails, railsUserIds }) => {
         const verdicts = await Promise.all(
@@ -681,7 +709,14 @@ async function prepare(
         );
         return verdicts.includes("blocked");
       }),
-    ),
+    );
+  const blockedIds = await blockedAccounts(
+    db,
+    [...everybodyIn(all)],
+    all,
+    formerEmails,
+    isBlocked,
+    options.importedIds,
   );
   const isBlockedId = (id: string) => blockedIds.has(id);
 
@@ -697,7 +732,12 @@ async function prepare(
   };
   const seatIds = idsIn(rows, SEAT);
   const grantIds = idsIn(rows, GRANT);
-  const holders = (item: InState) => holdersOf(item, membersOf, seatIds, staying);
+  const holders = (item: InState) => holdersOf(item.row.before, membersOf, seatIds, staying);
+  /** Who got in through this grant before the import, whatever happened to their seat since. */
+  const heldBefore = ({ row }: Planned) =>
+    row.table === GRANT
+      ? holdersOf(row.before, membersOf, seatIds, new Set()).map((seat) => seat.userId)
+      : [];
   const notRestored: Planned[] = [];
   const withhold = () => {
     const blocked = blockedAmong(open(), blockedIds, holders);
@@ -733,7 +773,8 @@ async function prepare(
     // block list, but a grant that names them and their team can stay for a colleague.
     const waiting = new Set(
       [
-        ...[...left, ...notRestored].filter((item) => gaveMore(item, nowMs)).map(peopleOf),
+        ...left.filter((item) => gaveMore(item, nowMs)).map(peopleOf),
+        ...notRestored.filter((item) => gaveMore(item, nowMs)).map(heldBefore),
         // A row that moved and stays isn't given back to those who had it.
         ...kept.filter((item) => item.step === "swap").map(had),
       ]
@@ -753,14 +794,21 @@ async function prepare(
     if (row.table === USER && free.includes(row.id)) return free.indexOf(row.id);
     return free.length + Number(row.table === SEAT);
   };
-  const toWrite = open();
+  const isToClose = ({ row, now, step }: Planned) =>
+    step === "remove" && row.table === SEAT && isBlockedId(text(now["userId"]) ?? "");
+  const toWrite = open().map(
+    (item): Planned =>
+      isToClose(item) ? Object.assign({}, item, { step: "close" as const }) : item,
+  );
   const inStep = (step: UndoStep) =>
     toWrite.filter((item) => item.step === step).toSorted((a, b) => rank(a) - rank(b));
   const groups = swapGroups(inStep("swap"), membersOf);
   const covering = new Map<string, UndoRow[]>();
-  // Rows that already give less than before are known. All others may get worse meanwhile.
-  const known = new Set(left.filter((item) => gaveMore(item, nowMs)).map(({ row }) => rowKey(row)));
-  for (const item of all.filter(({ row }) => row.before !== null && !known.has(rowKey(row))))
+  // Rows that already give less than before are seen to. All others may get worse meanwhile.
+  const seenTo = new Set(
+    left.filter((item) => gaveMore(item, nowMs)).map(({ row }) => rowKey(row)),
+  );
+  for (const item of all.filter(({ row }) => row.before !== null && !seenTo.has(rowKey(row))))
     for (const id of new Set(peopleOf(item)))
       covering.set(id, [...(covering.get(id) ?? []), item.row]);
   const reliedOn = (batch: readonly Planned[]) => {
@@ -783,20 +831,22 @@ async function prepare(
   /** What gives access again after this undo, or already does. */
   const back = all.filter(({ row }) => row.before !== null && !staying.has(rowKey(row)));
   const importedAt = options.importedAt;
+  // The import's grants as they are after this undo, whether they come back or stay.
   const seatsOfBlocked = new Set(
-    back
-      .filter(({ row }) => row.table === GRANT && row.before !== null)
-      .filter(({ row }) => gives(GRANT, row.before ?? {}, nowMs).until !== NEVER)
-      .flatMap((item) =>
-        holders(item).flatMap((seat) => (blockedIds.has(seat.userId) ? [seat.id] : [])),
-      ),
+    all
+      .filter(({ row }) => row.table === GRANT)
+      .map(({ row, now }) => (staying.has(rowKey(row)) ? now : row.before))
+      .filter((grant) => grant !== null && gives(GRANT, grant, nowMs).until !== NEVER)
+      .flatMap((grant) => holdersOf(grant, membersOf, seatIds, staying))
+      .flatMap((seat) => (blockedIds.has(seat.userId) ? [seat.id] : [])),
   );
   return {
-    whole: { all: rows, nowMs, formerEmails, staying },
+    whole: { all: rows, nowMs, formerEmails, staying, blockedIds },
     check: {
       rows: rows.length,
       done,
       open: {
+        close: inStep("close").length,
         give: inStep("give").length,
         swap: inStep("swap").length,
         rest: inStep("rest").length,
@@ -908,7 +958,7 @@ async function writeBatch(
   db: EggheadDatabase,
   { rows, reliesOn }: Batch,
   columns: Columns,
-  { all, nowMs, formerEmails, staying }: Whole,
+  { all, nowMs, formerEmails, staying, blockedIds: known }: Whole,
 ) {
   const key = suppressionKey();
   return db.transaction(async (tx) => {
@@ -966,14 +1016,15 @@ async function writeBatch(
     const stayingNow = new Set([...staying, ...changed.map(rowKey)]);
     const seatIds = idsIn(all, SEAT);
     const grantIds = idsIn(all, GRANT);
-    const holders = (item: InState) => holdersOf(item, membersOf, seatIds, stayingNow);
-    const blockedIds = await blockedAccounts(
+    const holders = (item: InState) => holdersOf(item.row.before, membersOf, seatIds, stayingNow);
+    const blockedNow = await blockedAccounts(
       tx,
       open.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
       open,
       formerEmails,
       (people) => peopleBlocked(tx, people, key),
     );
+    const blockedIds = new Set([...known, ...blockedNow]);
     const blocked = blockedAmong(open, blockedIds, holders);
     // The start check had nobody on the block list here. Others may depend on their rows.
     if ([...blocked.values()].some(({ restored }) => restored === "nothing"))
@@ -1000,6 +1051,8 @@ export interface UndoOptions {
   readonly maxGroup?: number;
   /** When the import read the database, in ms: which old ends have passed since. */
   readonly importedAt?: number;
+  /** See `importedIdsIn`: with the plan's own ids, every run knows who is on the block list. */
+  readonly importedIds?: readonly RailsId[];
   /** Stop after this many committed batches; the same call goes on from there. */
   readonly maxBatches?: number;
   readonly now?: () => number;
@@ -1116,9 +1169,9 @@ export async function undoImport(
         `something moved ${inARow} times in a row before a batch could be written`,
         { cause: moved },
       );
-    const blocked = new Map(
-      [...progress.blocked, ...next.check.blocked].map((row) => [rowKey(row), row]),
-    );
+    // What stays now isn't put back, whatever an earlier look said.
+    const stillBack = progress.blocked.filter((row) => !next.whole.staying.has(rowKey(row)));
+    const blocked = new Map([...stillBack, ...next.check.blocked].map((row) => [rowKey(row), row]));
     progress = { ...progress, left: rowsIn(next.batches), blocked: [...blocked.values()] };
     return goOn(next, inARow);
   };

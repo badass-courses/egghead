@@ -526,7 +526,7 @@ async function main() {
   if (mode === "resume" && !existingCursor) usage(`--resume: no cursor.json in ${outDir}`);
   if (mode !== "dry-run" && (await undoHasStarted(cursorPath))) {
     usage(
-      `--${mode}: this import was undone, or its undo is running (${undoFileOf(cursorPath)}); dry-run into a NEW --out folder`,
+      `--${mode}: an undo of this import was started (${undoFileOf(cursorPath)}); dry-run into a NEW --out folder`,
     );
   }
   const analysisNowMs = analysisClockMs(railsExport, nowOverride);
