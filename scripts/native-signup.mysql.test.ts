@@ -160,19 +160,20 @@ void test("a parked intent issues nothing and keeps its row", async () => {
   assert.equal((await intent(id))?.state, "parked");
 });
 
-void test("the marker sweep deletes only expired email-limit markers, however many there are", async () => {
-  const past = new Date(NOW.getTime() - 60_000);
+void test("the marker sweep deletes only email-limit markers that expired a day ago, however many there are", async (t) => {
+  const past = new Date(NOW.getTime() - DAY - 60_000);
   const later = new Date(NOW.getTime() + 60_000);
   const insert = (rows: readonly (readonly [string, string, Date])[]) =>
     db.query("INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES ?", [rows]);
   const all = async () => {
     const [rows] = await db.query(
-      "SELECT CONCAT(identifier, ' ', token) AS mark FROM egghead_VerificationToken WHERE identifier NOT LIKE 'signup-checkout:%' ORDER BY mark",
+      "SELECT CONCAT(identifier, ' ', token) AS mark FROM egghead_VerificationToken WHERE identifier NOT LIKE 'signup-checkout:%'",
     );
     return z
       .array(z.object({ mark: z.string() }))
       .parse(rows)
-      .map((row) => row.mark);
+      .map((row) => row.mark)
+      .toSorted((a, b) => (a < b ? -1 : 1));
   };
   const before = await all();
   const kept: [string, string, Date][] = [
@@ -183,6 +184,15 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
     ]),
     // One address with an expired marker and a live one keeps the live one.
     [sendWindowIdentifier("signin-link-send", hmac(902)), "sent-2", later],
+    // Expired for less than a day: another clock may still call it live.
+    [
+      sendWindowIdentifier("payment-note-send", hmac(907)),
+      "sent-1",
+      new Date(NOW.getTime() - DAY + 60_000),
+    ],
+    // Only looks like a marker. The writer wouldn't delete it.
+    ["signin-link-send:odd", "sent-1", past],
+    [sendWindowIdentifier("signin-link-send", hmac(908)).toUpperCase(), "sent-1", past],
     // Nothing that isn't an email limit, expired or not.
     [`signup-link:${hmac(903)}`, "user-1", past],
     ["someone@example.invalid", "hashed", past],
@@ -202,7 +212,14 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
     ),
   ]);
   const checkout = hmac(906);
-  issued(await issue(checkout, new Date(NOW.getTime() - 2 * DAY)));
+  const odd = Array.from({ length: 100 }, (_, index) => `team-invite-send:odd-${index}`);
+  t.after(async () => {
+    await db.query("DELETE FROM egghead_VerificationToken WHERE identifier IN (?)", [
+      [...kept.map(([identifier]) => identifier), ...odd, signupCheckoutIdentifier(checkout)],
+    ]);
+    await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [checkout]);
+  });
+  issued(await issue(checkout, new Date(NOW.getTime() - 3 * DAY)));
   // A capped run says so, and the next one takes the rest.
   const batches = SEND_WINDOW_PURPOSES.length;
   assert.deepEqual(await sweepSendMarkers(writer, NOW, 1), { batches, complete: false });
@@ -217,13 +234,16 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
   assert.equal((await tokens(checkout)).length, 1);
   // Nothing left: one look at each kind.
   assert.deepEqual(await sweepSendMarkers(writer, NOW), { batches, complete: true });
-  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier IN (?)", [
-    kept.map(([identifier]) => identifier),
+  // A whole batch of rows it can't delete ends that kind, says so, and the others go on.
+  await insert([
+    ...odd.map((identifier) => [identifier, "sent", past] as const),
+    [sendWindowIdentifier("signup-form-send", hmac(905)), "sent-1", past],
   ]);
-  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
-    signupCheckoutIdentifier(checkout),
-  ]);
-  await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [checkout]);
+  assert.deepEqual(await sweepSendMarkers(writer, NOW), { batches, complete: false });
+  assert.deepEqual(
+    (await all()).filter((mark) => !mark.startsWith("team-invite-send:odd-")),
+    [...before, ...marks].toSorted((a, b) => (a < b ? -1 : 1)),
+  );
 });
 
 const sweep = (at: Date, afterCandidates?: () => Promise<void>) =>

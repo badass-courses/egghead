@@ -410,6 +410,7 @@ it("the registered daily job sweeps, then releases on the real writer with the r
     },
     markers: { kind: "swept", ...sweepResult(true) },
   });
+  expect(io.markers).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
   expect(steps).toEqual([
     "sweep-native-signup-intents",
     "release-expired-signup-sessions",

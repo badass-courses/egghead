@@ -81,6 +81,17 @@ describe("the daily sweep of email-limit markers", () => {
   const AT = "2026-12-28 00:00:00.000";
   const marker = `signin-link-send:${"a".repeat(64)}`;
   const outside = "Statement outside the membership writer";
+  it("knows every kind of limit", () => {
+    expect(SEND_WINDOW_PURPOSES).toEqual([
+      "team-invite-send",
+      "signup-held-send",
+      "checkout-link-send",
+      "signin-link-send",
+      "payment-note-send",
+      "signup-form-send",
+    ]);
+  });
+
   it("looks for a limit's own markers and nothing else", () => {
     for (const purpose of SEND_WINDOW_PURPOSES)
       expect(membershipQuery(find, [`${purpose}:%`, AT, 100]).options.sql).toBe(find);

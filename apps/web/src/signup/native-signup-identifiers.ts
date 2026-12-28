@@ -51,6 +51,12 @@ export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: s
   return `${purpose}:${identityHmac}`;
 }
 
+const SEND_WINDOW_IDENTIFIER = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}):[0-9a-f]{64}$`);
+/** Exactly the form sendWindowIdentifier gives a real HMAC. */
+export function isSendWindowIdentifier(value: unknown): value is string {
+  return typeof value === "string" && SEND_WINDOW_IDENTIFIER.test(value);
+}
+
 /** Anyone can start one by typing an address, so it is never that person's activity. */
 export function isSendWindowRow(row: Readonly<Record<string, unknown>>): boolean {
   const { identifier } = row;

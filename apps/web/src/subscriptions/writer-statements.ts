@@ -1,4 +1,5 @@
 import {
+  isSendWindowIdentifier,
   SEND_WINDOW_PURPOSES,
   SIGNUP_CHECKOUT_TOKEN_NAMESPACE,
 } from "../signup/native-signup-identifiers";
@@ -206,18 +207,20 @@ export function allowedMembershipStatement(sql: string) {
 // 64 lowercase hex to delete them.
 const SIGNUP_CHECKOUT_IDENTIFIER = new RegExp(`^${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}[0-9a-f]{64}$`);
 const MARKER_PATTERN = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}):%$`);
-const MARKER_IDENTIFIER = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}):[0-9a-f]{64}$`);
 const markerIdentifierBinds = new Map<
   string,
-  { readonly pattern: RegExp; readonly count: (binds: number) => number }
+  { readonly allows: (value: unknown) => boolean; readonly count: (binds: number) => number }
 >([
   [
     "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?",
-    { pattern: MARKER_PATTERN, count: () => 1 },
+    {
+      allows: (value) => typeof value === "string" && MARKER_PATTERN.test(value),
+      count: () => 1,
+    },
   ],
   [
     "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?) and `egghead_VerificationToken`.`expires` < ?)",
-    { pattern: MARKER_IDENTIFIER, count: (binds) => binds - 1 },
+    { allows: isSendWindowIdentifier, count: (binds) => binds - 1 },
   ],
 ]);
 const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[]>([
@@ -252,10 +255,7 @@ export function allowedMembershipBinds(sql: string, values: readonly unknown[]) 
   const marker = markerIdentifierBinds.get(template);
   if (marker) {
     const named = values.slice(0, marker.count(values.length));
-    return (
-      named.length > 0 &&
-      named.every((value) => typeof value === "string" && marker.pattern.test(value))
-    );
+    return named.length > 0 && named.every((value) => marker.allows(value));
   }
   const identifiers = tokenIdentifierBinds.get(template);
   if (!identifiers) return true;
