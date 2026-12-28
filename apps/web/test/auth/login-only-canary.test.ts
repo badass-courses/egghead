@@ -2921,6 +2921,8 @@ it("a sign-in link's first request, sent up to three times, spends nothing and s
   expect([...fixture.tokens.keys()]).toEqual(tokens);
   expect(fixture.sessions.size).toBe(0);
   await Promise.all(places.map((finish) => finish?.() ?? Promise.resolve()));
+  // Another site's form isn't even sent back.
+  expect((await once("POST", button, form, "https://evil.example.test")).status).toBe(403);
   // Then each link still works, once.
   expect(tokens).toContain(linkRow);
   expect((await request(emailed)).headers.get("location")).toBe(`${BASE}/profile`);
