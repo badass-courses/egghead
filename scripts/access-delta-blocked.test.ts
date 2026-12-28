@@ -66,6 +66,8 @@ const hold = (snapshot: CbSnapshot, railsUserIds: readonly string[] = [PERSON]):
   blocked: { ...NOBODY_BLOCKED, railsUserIds },
 });
 const accept = { acceptBlockedPeople: railsIdListSha256([PERSON]) };
+/** The yes that fits when nobody is on the block list. */
+const acceptNobody = { acceptBlockedPeople: railsIdListSha256([]) };
 const failures = (result: Pick<Run, "source" | "analysis">, inputs = {}) =>
   receipt(result, inputs).gate.failures;
 /** Everything CourseBuilder has for one person: account, seats and grants. */
@@ -214,6 +216,23 @@ void describe("somebody blocked stays exactly as they are", () => {
     };
     const mine = [{ railsUserId: PERSON, at: at(5) }];
     assert.deepEqual(access(until(at(9))), { gains: mine, losses: [], sharedGains: [] });
+    // Longer than one more end date: only the first moment is listed.
+    const longest = { ...before.entitlements[0], id: "somebody-else", expiresAt: at(7) };
+    const withSeven = {
+      ...before,
+      entitlements: before.entitlements.flatMap((row, index) =>
+        index === 0 ? [row, Object.assign({}, row, longest, { deletedAt: at(-1) })] : [row],
+      ),
+    };
+    const long = {
+      ...before,
+      entitlements: before.entitlements.map((row) => Object.assign({}, row, { expiresAt: at(9) })),
+    };
+    assert.deepEqual(blockedAccess(accounts, hold(withSeven), long, NOW), {
+      gains: mine,
+      losses: [],
+      sharedGains: [],
+    });
     // Beyond the last end date there is.
     assert.deepEqual(access(until(null)), { gains: mine, losses: [], sharedGains: [] });
     const sooner = [{ railsUserId: PERSON, at: at(2) }];
@@ -497,9 +516,13 @@ void describe("the gate says who is left out", () => {
     assert.deepEqual(shared?.railsUserIds, [PERSON, OTHER]);
     assert.ok((shared?.opKeys.length ?? 0) > 0);
     assert.deepEqual(analysis.blockedOps.onBlocked, [], "not called a bug");
-    const said = failures({ source: paid, analysis }, accept).join();
-    assert.match(said, /1 CourseBuilder accounts could belong to .* \(users 301 and 302\)/);
-    assert.doesNotMatch(said, /This is a bug/);
+    // Also when nobody gains anything by it.
+    const noGain = { ...analysis, blockedAccess: { gains: [], losses: [], sharedGains: [] } };
+    for (const from of [analysis, noGain]) {
+      const said = failures({ source: paid, analysis: from }, accept).join();
+      assert.match(said, /1 CourseBuilder accounts could belong to .* \(users 301 and 302\)/);
+      assert.doesNotMatch(said, /This is a bug/);
+    }
     // Both on the list: then it is theirs either way, and there is nothing to ask.
     const both = blockedOps(same, [], hold({ ...EMPTY, users: [unlinked] }, people));
     assert.deepEqual(both.onShared, []);
@@ -656,7 +679,7 @@ void describe("the gate says who is left out", () => {
       const theirs = reach(analysis.plan.ops).map((op) => op.key);
       assert.ok(theirs.length > 0);
       assert.deepEqual(analysis.blockedOps.onEmptied, isEmptied ? theirs : []);
-      const said = failures({ source: later, analysis }, accept).join();
+      const said = failures({ source: later, analysis }, acceptNobody).join();
       assert.equal(/an account that an erasure emptied/.test(said), isEmptied);
     }
   });
@@ -691,12 +714,14 @@ void describe("the gate says who is left out", () => {
   });
 
   void test("what the apply would refuse fails the dry run", () => {
-    const result = run([team("active", at(30), [OTHER])], EMPTY, { people, pro: [OTHER] });
+    const lines = [team("active", at(30), [OTHER])];
+    const result = run(lines, hold(EMPTY), { people, pro: [OTHER] });
+    assert.deepEqual(failures(result, accept), [], "nothing else is in the way");
     const key = result.plan.ops[0]?.key ?? "";
     const none = { railsUserIds: [], opKeys: [], accountOpKeys: [] };
     for (const [refused, next] of [
       [{ opKeys: [key] }, /1 ops are for an address on the block list .*Dry-run again; if/],
-      [{ railsUserIds: [PERSON] }, /1 people came onto the block list .*Dry-run again/],
+      [{ railsUserIds: [OTHER] }, /1 people came onto the block list .*Dry-run again/],
       [{ accountOpKeys: [key] }, /1 ops are for an account that is gone, .*report the others/],
       [{}, null],
     ] as const) {

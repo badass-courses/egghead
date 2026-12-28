@@ -282,15 +282,14 @@ export function blockedAccess(
       if (!changes.has(userId)) changes.set(userId, moment);
     }
   }
-  const blocked = new Set(before.blocked.railsUserIds);
-  // Somebody with two accounts is listed once, from the first change.
+  // Somebody with two accounts is listed once, from the first change. An account that
+  // isn't shared belongs to blocked people only.
   const changeList = (changes: ReadonlyMap<string, number>) => {
     const first = new Map<string, number>();
     for (const { cbUserId, railsUserIds, isShared } of accounts) {
       const moment = changes.get(cbUserId);
       if (moment === undefined || isShared) continue;
-      for (const id of railsUserIds)
-        if (blocked.has(id)) first.set(id, Math.min(moment, first.get(id) ?? moment));
+      for (const id of railsUserIds) first.set(id, Math.min(moment, first.get(id) ?? moment));
     }
     return [...first].map(([railsUserId, moment]) => ({ railsUserId, at: isoTime(moment) }));
   };
