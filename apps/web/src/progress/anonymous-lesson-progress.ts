@@ -5,7 +5,8 @@ import { getLessonById } from "../content/lesson";
 import { completeCourseIfFinished } from "./course-progress";
 import { completeNewResourcesForUser } from "./resource-progress";
 
-export const ANONYMOUS_LESSON_LIMIT = 3;
+/** How many finished lessons a signed-out browser keeps for sign-in. Not a viewing limit. */
+const ANONYMOUS_LESSON_LIMIT = 3;
 
 const ANONYMOUS_LESSON_COOKIE = "egghead-anonymous-completions-v1";
 const ANONYMOUS_LESSON_COOKIE_MAX_AGE = 60 * 60 * 24 * 15;
@@ -91,15 +92,6 @@ export async function recordAnonymousLessonCompletion(
   hold({ member, lessonIds: [...lessonIds, resourceId] });
 
   return { status: "recorded" };
-}
-
-export async function anonymousLessonAccess(resourceId: string) {
-  const completedLessonIds = await readAnonymousCompletedLessonIds();
-
-  return {
-    canWatch:
-      completedLessonIds.length < ANONYMOUS_LESSON_LIMIT || completedLessonIds.includes(resourceId),
-  };
 }
 
 /** Save the lessons this browser watched signed out to the member, in two calls.

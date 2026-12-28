@@ -1,5 +1,6 @@
 import { isMembershipApex } from "../../membership-host";
 import { headers } from "next/headers";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
@@ -186,6 +187,15 @@ async function AccountState({
           <Button className="w-full" type="submit" variant="yolk">
             Send my sign-in link
           </Button>
+          {isMembershipApex() ? (
+            <p className="text-sm text-muted-foreground">
+              We only send a link to an address that has an account. New to egghead?{" "}
+              <Link className="underline" href="/pricing">
+                See membership plans
+              </Link>
+              .
+            </p>
+          ) : null}
         </form>
       ) : null}
 

@@ -385,6 +385,15 @@ function apex() {
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
 }
 
+it("on egghead.io, sign-in says who gets a link and where new people go", async () => {
+  const note = "We only send a link to an address that has an account.";
+  expect(await login("/")).not.toContain(note);
+  apex();
+  const html = await login("/some-course/some-lesson");
+  expect(html).toContain(note);
+  expect(html).toMatch(/href="\/pricing"[^>]*>See membership plans</);
+});
+
 it("opens bare apex pricing, preserving the plan and eligibility through sign-in", async () => {
   apex();
   expect(await page({})).toContain(individualSignIn("annual"));
