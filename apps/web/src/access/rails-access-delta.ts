@@ -2520,6 +2520,17 @@ function teamOf(row: CbEntitlement): string | null {
   return row.organizationId ?? (typeof bridged === "string" ? bridged : null);
 }
 
+/** Also without a seat: an owner can have the `pro` role and no seat. */
+function membersByTeam(snapshot: CbSnapshot): ReadonlyMap<string | null, readonly CbMembership[]> {
+  const membersOf = new Map<string | null, CbMembership[]>();
+  for (const membership of snapshot.memberships) {
+    const members = membersOf.get(membership.organizationId);
+    if (members) members.push(membership);
+    else membersOf.set(membership.organizationId, [membership]);
+  }
+  return membersOf;
+}
+
 /**
  * Rails ids of everybody whose `pro` role can come from a plan that isn't Rails'
  * to date, with those plan ids. A plan the export doesn't have: everybody with a
@@ -2539,13 +2550,7 @@ function peopleOnWriterPlans(
   const railsIdByUser = new Map(
     snapshot.users.map((user) => [user.id, user.legacyRailsUserId] as const),
   );
-  // Also without a seat: an owner can have the `pro` role and no seat.
-  const membersOf = new Map<string | null, CbMembership[]>();
-  for (const membership of snapshot.memberships) {
-    const members = membersOf.get(membership.organizationId);
-    if (members) members.push(membership);
-    else membersOf.set(membership.organizationId, [membership]);
-  }
+  const membersOf = membersByTeam(snapshot);
   const people = new Map<string, string[]>();
   const add = (id: string, planId: string) =>
     people.set(id, [...new Set([...(people.get(id) ?? []), planId])].toSorted());
@@ -2595,6 +2600,9 @@ function peopleOnWriterPlans(
  * without a seat, and each plan only a grant knows, open or closed. Rails says
  * nothing about how one of those ended. A grant is theirs by the Rails id on it or by
  * its account, also an account that is linked to nobody and only has their address.
+ * So is a team's grant of a plan the export doesn't have, by a seat of theirs there. A
+ * closed seat counts too: it can have closed with the plan, and then nothing else says
+ * that they were on it. One too many means at most that somebody isn't given the grant.
  */
 function carryPlansOf(
   list: CarryList,
@@ -2622,18 +2630,27 @@ function carryPlansOf(
   for (const [railsUserId, userIds] of input.accounts) {
     for (const userId of userIds) push(byAccount, userId, railsUserId);
   }
+  /** By the Rails id on a grant or a seat, or by its account. */
+  const addOwner = (named: unknown, userId: string | null, planId: string) => {
+    add(named, planId);
+    if (userId === null) return;
+    add(railsIdByUser.get(userId), planId);
+    // Two people can have the address of one account. A name on the row settles whose it is.
+    if (typeof named === "string" && /^[1-9]\d*$/.test(named)) return;
+    for (const railsUserId of byAccount.get(userId) ?? []) add(railsUserId, planId);
+  };
+  const membersOf = membersByTeam(snapshot);
   const withGrant = new Set<string>();
   const withOpenGrant = new Set<string>();
   for (const row of snapshot.entitlements) {
     if (row.sourceType !== SUBSCRIPTION_SOURCE_TYPE) continue;
     withGrant.add(row.sourceId);
     if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
-    add(row.metadata["railsUserId"], row.sourceId);
-    if (row.userId === null) continue;
-    add(railsIdByUser.get(row.userId), row.sourceId);
-    // Two people can have the address of one account. A name on the grant settles whose it is.
-    if (typeof row.metadata["railsUserId"] === "string") continue;
-    for (const railsUserId of byAccount.get(row.userId) ?? []) add(railsUserId, row.sourceId);
+    addOwner(row.metadata["railsUserId"], row.userId, row.sourceId);
+    if (row.organizationId === null || subscriptions.has(row.sourceId)) continue;
+    for (const { fields, userId } of membersOf.get(row.organizationId) ?? []) {
+      addOwner(fields["legacyRailsUserId"], userId, row.sourceId);
+    }
   }
   for (const [railsUserId, planIds] of input.planPeople) {
     for (const planId of planIds) add(railsUserId, planId);

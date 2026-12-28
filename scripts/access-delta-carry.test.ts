@@ -574,6 +574,70 @@ void describe("every plan of theirs has to be over", () => {
     assert.deepEqual(reasons(run([elsewhere], mapped(teamOnly), { ...quiet, carry: seen })), []);
   });
 
+  void test("a team's closed grant is a plan of everybody with a seat there, also a closed one", () => {
+    const before = ended();
+    const source = railsExport([elsewhere], NOW, people, [PERSON]);
+    type Seat = CbSnapshot["memberships"][number];
+    /** Only the team's grant is left of the plan, and `change` says what their seat is like. */
+    const check = (
+      change: (seat: Seat) => Partial<Seat>,
+      more: Partial<CbSnapshot> = {},
+      { from = source, list = carry } = {},
+    ) => {
+      const { entitlements } = edit(before, () => ({ deletedAt: at(-2) }));
+      const snapshot = {
+        ...before,
+        entitlements: entitlements.filter((row) => row.userId === null),
+        memberships: before.memberships.map((seat) => Object.assign({}, seat, change(seat))),
+        ...more,
+      };
+      assert.equal(snapshot.entitlements.length, 1);
+      return analyze(from, snapshot, NOW, {
+        carryBarePro: parseCarryBarePro(list.join("\n")),
+      }).carryProblems.map((entry) => entry.reason);
+    };
+    assert.deepEqual(
+      check(() => ({})),
+      ["plan_not_over"],
+    );
+    assert.deepEqual(
+      check(() => ({}), {}, { list: seen }),
+      [],
+      "named",
+    );
+    // A closed seat can have closed with the plan, so it doesn't say that they weren't on it.
+    const closed = before.memberships.map(({ fields, ...seat }) =>
+      Object.assign(seat, { fields: { ...fields, hasAccountMemberRole: false } }),
+    );
+    assert.deepEqual(
+      check(() => ({}), { memberships: closed }),
+      ["plan_not_over"],
+    );
+    // A plan in the export has its people there. They aren't on it any more.
+    const running = railsExport([plan("active", at(40), [OTHER])], NOW, people, [PERSON]);
+    assert.deepEqual(
+      check(() => ({}), { memberships: closed }, { from: running }),
+      [],
+    );
+    // Their Rails id can be on the seat alone or on the account alone, or on neither.
+    const users = before.users.map((user) => Object.assign({}, user, { legacyRailsUserId: null }));
+    const named =
+      (legacyRailsUserId: string | null) =>
+      ({ fields }: Seat) => ({ fields: { ...fields, legacyRailsUserId } });
+    assert.deepEqual(
+      check(() => ({}), { users }),
+      ["plan_not_over"],
+    );
+    assert.deepEqual(check(named(null)), ["plan_not_over"]);
+    assert.deepEqual(check(named(null), { users }), ["plan_not_over"], "only their address");
+    assert.deepEqual(check(named(OTHER), { users }), [], "somebody else's seat");
+    // A seat in another team makes nothing theirs.
+    assert.deepEqual(
+      check(() => ({ organizationId: "another-team" })),
+      [],
+    );
+  });
+
   void test("a closed grant on an account that only has their address is a plan of theirs too", () => {
     const source = railsExport([elsewhere], NOW, people, [PERSON]);
     /** What stops them when the closed grant names `onGrant`, on an account linked to `linked`. */
@@ -584,12 +648,14 @@ void describe("every plan of theirs has to be over", () => {
       }));
       const account = { legacyRailsUserId: linked, email: `u${PERSON}@example.test` };
       const users = before.users.map((user) => Object.assign({}, user, account));
-      return analyze(source, { ...before, users }, NOW, {
+      // No seat: that makes it theirs too, and this is about the grant alone.
+      return analyze(source, { ...before, users, memberships: [] }, NOW, {
         carryBarePro: parseCarryBarePro(list.join("\n")),
       }).carryProblems.map((entry) => entry.reason);
     };
     assert.deepEqual(check(null, null), ["plan_not_over"]);
     assert.deepEqual(check(null, null, seen), [], "named, and not called somebody else's");
+    assert.deepEqual(check("", null), ["plan_not_over"], "an empty id names nobody");
     assert.deepEqual(check(OTHER, PERSON), ["plan_not_over"], "linked to them: whoever it names");
     // Somebody else's name is on the grant, or the account is linked to them.
     assert.deepEqual(check(OTHER, null), []);
