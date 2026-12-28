@@ -14,8 +14,9 @@ GitHub account. Those are in the private files.
 ## The rules
 
 - A member is matched by their Rails account number, never by address.
-- Rails is right about links until sign-in moves here. **One thing beats it:** a
-  member who turned GitHub off on the new site stays off.
+- Rails was right about every link until egghead.io moved to the new site. Since then
+  it is right only about a link that changed on Rails after the last run. **One thing
+  beats it:** a member who turned GitHub off on the new site stays off.
 - One GitHub account can be linked to one member. If several Rails accounts have
   it, the link stays where it is, or a person decides. **A linked account that has
   Pro always keeps it,** even if nobody has used that account lately.
@@ -44,7 +45,7 @@ GitHub account. Those are in the private files.
   CUSTODY="/full/path/to/the/private/custody/folder"
   DATABASE="the database name"
   BRANCH="the branch name"
-  SITE="https://egghead-web.vercel.app"
+  SITE="https://egghead.io"
   umask 077
   PRIVATE="$(mktemp -d "${CUSTODY:?}/github-links-XXXXXX")"
   ```
@@ -54,8 +55,10 @@ GitHub account. Those are in the private files.
 
 ## Match the links to Rails
 
-**Run it again right before GitHub sign-in goes on, even if it has run before.** Until
-then, members keep linking and unlinking GitHub on the existing site. Each run needs
+**Do one more dry run within the 24 hours before GitHub sign-in goes on: steps 1 to 3,
+with a new export.** Nothing on the new site leads to Rails any more, but Rails still
+answers, and a member can still change their GitHub link there. **Apply only what step 3
+allows.** If that is nothing, don't apply, and GitHub sign-in can go on. An apply needs
 its own export, plan and approval, all within 24 hours of step 1.
 
 The first real run was on December 25, 2026. It did exactly what its plan said and
@@ -112,6 +115,21 @@ links picked at random matched Rails. The counts are in its private folder.
    **Stop if `remove` is more than a handful.** It should only be members who
    changed something on the existing site lately. A large number means the export or
    the database is the wrong one.
+
+   **Then a person reads every line under `removals`, `moves` and `additions`.** A line
+   may be applied only if one of these is true:
+   - Its `why` is `disconnected`. The member turned GitHub off here.
+   - It is under `moves`, or its `why` is `decided`. A person settled it in step 4.
+   - **The link changed on Rails after the last run.** Compare `updated_at` on that Rails
+     account with `railsTakenAt` in the `plan.json` of the last run that was applied. If
+     `updated_at` is older, the link hasn't changed. If it is newer, the link may have,
+     but other changes move it too. For a `missing` one, also check that the member could
+     have had the link at the last run: they were on the new site, not erased,
+     suppressed or banned, and hadn't turned GitHub off. If they couldn't, that is why it
+     shows up now. **If you can't tell, it doesn't count as changed.**
+
+   **The tool applies the whole plan or none of it.** If one line may not be applied,
+   don't apply the plan. Ask Piston and Lockjaw. Don't edit `plan.json`.
 
 4. **Decide the shared ones and the different addresses.** `people` in `plan.json`
    lists each case, with the Rails account number and new-site id of every account
@@ -172,8 +190,9 @@ already done counts as `already`.
 **After a crash, the database is right and the receipt may be one line short.** Each
 change is recorded just after it is made. The next run records that one as `already`.
 
-**Don't run this job once Rails is no longer where members change their GitHub
-link.** It would put old links back.
+**Don't apply a plan just because it has something in it.** Rails is no longer where
+members manage their account, so an old link there could come back. Once GitHub sign-in
+is on, the tool refuses.
 
 ## Undo one change
 
