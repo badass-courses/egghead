@@ -5137,8 +5137,10 @@ async function returningBuyer(signedOut: boolean) {
     /** The next page opens, but its answer never arrives. The `earlier` release asked
      * for it without the plan in the way back. */
     loseAnswer: "" as "" | "today" | "earlier",
-    /** A page takes a moment to open, so another click can arrive meanwhile. */
-    slow: false,
+    /** Called as each request for a page arrives. */
+    arrived: () => {},
+    /** Stripe opens no page until this is over, so another click can arrive meanwhile. */
+    held: Promise.resolve(),
   };
   /** Every order builder opened on Stripe's page: its key, and what it asked for. */
   const opened: Array<{ key: string; form: URLSearchParams }> = [];
@@ -5205,6 +5207,7 @@ async function returningBuyer(signedOut: boolean) {
   async function create(request: Request) {
     const orderKey = request.headers.get("idempotency-key") ?? "";
     const form = new URLSearchParams(await request.text());
+    stripeState.arrived();
     if (running.has(orderKey))
       return Response.json(
         { error: { type: "invalid_request_error", code: "idempotency_key_in_use" } },
@@ -5212,7 +5215,7 @@ async function returningBuyer(signedOut: boolean) {
       );
     running.add(orderKey);
     try {
-      if (stripeState.slow) await new Promise((resolve) => setTimeout(resolve, 150));
+      await stripeState.held;
       const lost = stripeState.loseAnswer;
       if (lost) {
         stripeState.loseAnswer = "";
@@ -6029,8 +6032,15 @@ describe.each([
       });
       expect([f.opened.length, f.payable()]).toEqual([1, []]);
       const asked = Math.floor(Date.now() / 1000);
-      vi.setSystemTime(Date.now() + 121_000);
       onTestFinished(() => void vi.useRealTimers());
+      // The first request may still be on its way for almost two minutes.
+      vi.setSystemTime(Date.now() + 110_000);
+      expect(await f.buy("/courses/synthetic")).toEqual({
+        status: "refused",
+        reason: "checkout-pending",
+      });
+      expect(f.opened).toHaveLength(1);
+      vi.setSystemTime(Date.now() + 11_000);
       const other = await f.buy("/courses/synthetic");
       expect(other).toMatchObject({ status: "ready" });
       // Web never learned of the first page, so it stays open at Stripe until its 35
@@ -6056,8 +6066,20 @@ describe.each([
   ])("two clicks at once, with %s, never open two pages", async (_choice, second) => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
-    f.stripeState.slow = true;
-    const answers = await Promise.allSettled([f.buy(), f.buy(second)]);
+    const bothThere = gate();
+    const opens = gate();
+    let arrivals = 0;
+    f.stripeState.arrived = () => {
+      arrivals += 1;
+      if (arrivals === 2) bothThere.open();
+    };
+    f.stripeState.held = opens.passed;
+    const clicks = [f.buy(), f.buy(second)];
+    // Stripe holds the first page until the other click has reached it too, or has its answer.
+    await Promise.race([bothThere.passed, Promise.any(clicks).catch(() => {})]);
+    expect([arrivals > 0, f.opened]).toEqual([true, []]);
+    opens.open();
+    const answers = await Promise.allSettled(clicks);
     // One click can fail or be told to wait. Whoever gets a page gets the same one.
     const urls = answers.flatMap((answer) =>
       answer.status === "fulfilled" && answer.value.status === "ready" ? [answer.value.url] : [],
@@ -6222,7 +6244,8 @@ describe.each([
     f.stripeState.deleted = true;
     const causes = refusalLog("billing-elsewhere");
     expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
-    // Its record is gone, and with it the intent that would prove whose plan it was.
+    // Its record is gone, and with it the intent that would prove whose plan it was. For
+    // someone signed in, `owes` also stands for a customer that nobody can sell on.
     expect(causes()).toEqual([signedOut ? "unmatched-plan" : "owes"]);
     expect([f.opened, f.toBuilder]).toEqual([[], []]);
   });

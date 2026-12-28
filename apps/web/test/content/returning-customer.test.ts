@@ -20,7 +20,9 @@ function ask(input: {
   signupIntentId?: string;
   saved?: boolean;
   email?: string;
+  buyer?: { id: string; email: string } | undefined;
 }) {
+  const buyer = input.buyer ?? user;
   const customer = {
     id: "cus_synthetic",
     email: input.email ?? user.email,
@@ -28,14 +30,15 @@ function ask(input: {
     metadata: input.metadata,
   };
   // Stripe makes a new customer, with what it was just told.
-  const create = vi.fn(async (made: { email: string; metadata: Record<string, string> }) => ({
-    ...made,
-    id: "cus_new",
-    livemode: true,
-  }));
+  const create = vi.fn(
+    async (
+      made: { email: string; metadata: Record<string, string> },
+      _options: { idempotencyKey: string },
+    ) => ({ ...made, id: "cus_new", livemode: true }),
+  );
   const row = {
     id: "mapping",
-    userId: user.id,
+    userId: buyer.id,
     merchantAccountId: "merchant",
     identifier: customer.id,
     status: 1,
@@ -43,11 +46,11 @@ function ask(input: {
   };
   const saved: string[] = [];
   const answer = getCheckoutCustomer({
-    user,
+    user: buyer,
     merchantAccountId: "merchant",
     live: true,
     signupIntentId: input.signupIntentId,
-    findCustomerOwner: async () => ({ userId: user.id }),
+    findCustomerOwner: async () => ({ userId: buyer.id }),
     adapter: {
       getMerchantCustomerForUserId: async () => (input.saved === false ? null : row),
       createMerchantCustomer: async ({ identifier }) => {
@@ -90,9 +93,22 @@ it("makes a new customer in their own name when we have none saved", async () =>
   expect(await answer).toBe("cus_new");
   expect(create).toHaveBeenCalledExactlyOnceWith(
     { email: user.email, metadata: membershipCustomerMetadata(user.id) },
-    expect.anything(),
+    { idempotencyKey: expect.stringMatching(/^membership-customer-[0-9a-f]{64}-cb-born$/) },
   );
   expect(saved).toEqual(["cus_new"]);
+});
+
+// Stripe answers a repeated key with the customer it already made.
+it("asks for the same new customer on every click, and never for another buyer's", async () => {
+  const keyFor = async (buyer?: { id: string; email: string }) => {
+    const { answer, create } = ask({ metadata: guest, saved: false, buyer });
+    await answer;
+    return create.mock.calls.map(([, options]) => options.idempotencyKey);
+  };
+  const first = await keyFor();
+  expect(first).toHaveLength(1);
+  expect(await keyFor()).toEqual(first);
+  expect(await keyFor({ ...user, id: "another-buyer" })).not.toEqual(first);
 });
 
 it("stops on a customer that names another user, whatever the intent", async () => {
