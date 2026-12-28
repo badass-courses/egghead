@@ -435,6 +435,13 @@ function peopleOf(op: DeltaOp, owner: Person | undefined): readonly Person[] {
 /** `blocked`: somebody on the block list. `account`: it is gone, was emptied or has no address. */
 type OpProblem = "blocked" | "account";
 
+/** Ops that only close a row, and so give nobody anything. */
+const CLOSING_KINDS: ReadonlySet<DeltaOp["kind"]> = new Set([
+  "membership_revoke",
+  "entitlement_revoke",
+  "entitlement_expire",
+]);
+
 /** The one rule for the dry run, the check before the first write, and each batch. */
 async function opProblem(
   op: DeltaOp,
@@ -447,7 +454,9 @@ async function opProblem(
   // An erasure deletes the account. Only the op that makes one may find none.
   if (written?.userId != null && account === undefined && op.kind !== "user_create")
     return "account";
-  // Closing a row that is left of a deleted account gives nobody anything.
+  // What is left of a deleted account may be closed, and nothing else.
+  if (!CLOSING_KINDS.has(op.kind) && others.some(({ userId }) => !accounts.has(userId ?? "")))
+    return "account";
   const theirs = others.flatMap(({ userId, railsUserId }) => {
     const found = accounts.get(userId ?? "");
     return found === undefined
@@ -1372,7 +1381,8 @@ export interface ApplyOptions {
 
 /** Run one batch's writes in order inside its transaction. */
 async function writeInOrder(writer: Writer, batch: readonly DeltaOp[], now: Date) {
-  // The rows are locked by now, and no two ops of a plan write the same one.
+  // A plain read will do: the rows are locked and as reviewed by now (checkUndoBaseline),
+  // so none has changed hands since. No two ops of a plan write the same one.
   const owners = await readRowOwners(writer, batch, DEFAULT_READ_OPTIONS);
   await inOrder(batch, (op) => writeOp(writer, op, now, owners.get(op.key)));
 }

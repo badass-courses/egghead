@@ -87,6 +87,7 @@ import {
   blockedOps,
   blockedPeople,
   accountsOfBlocked,
+  type AccessChange,
   type BlockedAccess,
   type BlockedAccount,
   type BlockedOps,
@@ -1494,6 +1495,8 @@ export interface ReceiptContext {
   readonly appliedOps?: readonly DeltaOp[];
   /** On a resume: the reviewed plan's other removals, before and after the stop. */
   readonly reviewedOtherRemovals?: readonly ManagedOtherRemoval[];
+  /** On a resume: who the reviewed plan says loses access, before and after the stop. */
+  readonly reviewedBlockedLosses?: readonly AccessChange[];
   /** Backed-`pro` counts from the previous run's receipt, for the growth alarm. */
   readonly previousBackingCounts: Partial<Record<string, number>> | null;
 }
@@ -1960,16 +1963,28 @@ export function buildReceipt(
   const blockedOnManaged = analysis.blockedPeople.filter(
     (person) => person.managedSubscriptionIds.length > 0,
   );
+  const reviewedLosses = context.reviewedBlockedLosses ?? [];
+  const blockedLosses = [
+    ...reviewedLosses,
+    ...analysis.blockedAccess.losses.filter(
+      (loss) => !reviewedLosses.some((known) => known.railsUserId === loss.railsUserId),
+    ),
+  ];
   const blocked = {
     /** False: there was no key to look anybody up with. */
     checked: blockList.checked,
-    ...heldList(analysis.blockedPeople.map((person) => person.railsUserId)),
+    count: analysis.blockedPeople.length,
+    // One yes for who is left alone and for who loses access by this plan.
+    sha256: railsIdListSha256([
+      ...analysis.blockedPeople.map((person) => person.railsUserId),
+      ...blockedLosses.map((loss) => `loses:${loss.railsUserId}`),
+    ]),
     acceptedSha256: gate.acceptBlockedPeople,
     withRunningPlan: blockedRunning.length,
     onColleaguesPlan: blockedOnSeats.length,
     withOpenGrants: blockedWithOpen.length,
     ops: analysis.blockedOps,
-    access: analysis.blockedAccess,
+    access: { ...analysis.blockedAccess, losses: blockedLosses },
     refusedAtApply: analysis.refusedAtApply,
     onPaidManagedTeams: {
       count: blockedOnManaged.length,
@@ -2066,7 +2081,7 @@ export function buildReceipt(
   if (refusedAtApply.accountOpKeys.length > 0) {
     failures.push(
       `an apply would refuse this plan before its first write: ${refusedAtApply.accountOpKeys.length} ops are for an account that is gone, was emptied by an erasure or has no address (proCrossCheck.blocked.refusedAtApply.accountOpKeys). ` +
-        "Give an account that only lacks its address the one Rails has, then dry-run again; report the others",
+        "Dry-run again. If an account still only lacks its address, give it the one Rails has, but not when that person is on the block list or is being erased; report the others",
     );
   }
   if (blocked.withRunningPlan > 0) {
@@ -2077,7 +2092,9 @@ export function buildReceipt(
           ? ""
           : `Other people are on the plans of ${onPlansWithOthers.length} of them (runningPlansWithOthers: users ${onPlansWithOthers
               .map((person) => person.railsUserId)
-              .join(", ")}): don't end those, give the plan another owner in Rails. `) +
+              .join(
+                ", ",
+              )}): don't end those, give the plan another owner in Rails and take this person off it. `) +
         "Then export and dry-run again",
     );
   }
