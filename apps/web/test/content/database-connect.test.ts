@@ -227,6 +227,19 @@ it("a visitor waits less than mysql2's own 10 seconds, a build less than Next al
   expect(await limit()).toMatchObject({ connectTimeout: 10_000 });
 });
 
+it("waits before each new try, longer than asked by a part that differs", async () => {
+  const db = await database("hang up", "hang up", "greet");
+  const port = await db.listen();
+  // Half of the pause on top, here for both.
+  vi.spyOn(performance, "now").mockReturnValue(1.0005);
+  const tries = [40, 80, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
+  const start = Date.now();
+  const connection = await connectMysql(options(port), tries);
+  connection.destroy();
+  // 60 and 120, less a millisecond or two for each timer.
+  expect(Date.now() - start).toBeGreaterThanOrEqual(175);
+});
+
 it("pauses without Math.random, which would stop a prerender, and says it was a build", async () => {
   vi.stubEnv("NEXT_PHASE", "phase-production-build");
   const db = await database("hang up", "greet");
