@@ -40,6 +40,7 @@ jobs:
       inngest-sync: ${{ steps.paths.outputs.inngest-sync }}
       web-build: ${{ steps.paths.outputs.web-build }}
       types: ${{ steps.paths.outputs.types }}
+      quick-checks: ${{ steps.paths.outputs.quick-checks }}
     steps:
       # The pull request merged into main, and the main it was merged into.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,6 +186,17 @@ jobs:
               "pnpm-workspace.yaml" \
               ".github/workflows/types.yml" \
               ".github/workflows/merge-ready.yml")"
+            # Some of these tests read the workflows and the files at the root.
+            echo "quick-checks=$(changed \
+              "apps/**" \
+              "packages/**" \
+              "scripts/**" \
+              "patches/**" \
+              ".github/workflows/**" \
+              "*.json" \
+              "*.yaml" \
+              "*.yml" \
+              "*.toml")"
           } | tee -a "$GITHUB_OUTPUT"
 
   db-tests:
@@ -212,12 +224,17 @@ jobs:
     if: needs.changes.outputs.types == 'true'
     uses: ./.github/workflows/types.yml
 
+  quick-checks:
+    needs: changes
+    if: needs.changes.outputs.quick-checks == 'true'
+    uses: ./.github/workflows/quick-checks.yml
+
   # Without always() it would be skipped after a failure, and GitHub counts a
   # skipped check as passed.
   result:
     name: ${{ github.base_ref == 'main' && 'merge-ready' || 'not for main' }}
     if: always()
-    needs: [changes, db-tests, builder-schema, inngest-sync, web-build, types]
+    needs: [changes, db-tests, builder-schema, inngest-sync, web-build, types, quick-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -231,6 +248,7 @@ jobs:
             inngest-sync ${{ needs.changes.outputs.inngest-sync }} ${{ needs.inngest-sync.result }}
             web-build ${{ needs.changes.outputs.web-build }} ${{ needs.web-build.result }}
             types ${{ needs.changes.outputs.types }} ${{ needs.types.result }}
+            quick-checks ${{ needs.changes.outputs.quick-checks }} ${{ needs.quick-checks.result }}
         run: |
           ready=true
           if [ "$CHANGES" != success ]; then
