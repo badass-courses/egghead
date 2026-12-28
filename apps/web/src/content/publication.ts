@@ -1,16 +1,7 @@
+import { BLOCKED_VISIBILITY_VALUES } from "@egghead/core/publication";
 import { stringField, type JsonFields } from "./fields";
 
 export const LESSON_STATIC_PARAM_LIMIT = 500;
-
-const BLOCKED_VISIBILITY_VALUES = [
-  "archived",
-  "deleted",
-  "draft",
-  "private",
-  "trash",
-  "trashed",
-  "unpublished",
-] as const;
 
 function jsonString(alias: string, key: string) {
   return `JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.${key}'))`;

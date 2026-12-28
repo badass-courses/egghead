@@ -27,7 +27,7 @@ export function MetadataFieldAccess({ form }: { form: UseFormReturn<any> }) {
 			render={({ field }) => (
 				<FormItem className="px-5">
 					<FormLabel>Access</FormLabel>
-					<Select onValueChange={field.onChange} defaultValue={field.value}>
+					<Select onValueChange={field.onChange} value={field.value}>
 						<FormControl>
 							<SelectTrigger>
 								<SelectValue placeholder="Choose state" />

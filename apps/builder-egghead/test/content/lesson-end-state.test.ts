@@ -34,8 +34,9 @@ vi.mock("@/db", () => ({
     transaction: async (work: (tx: object) => Promise<void>) =>
       work({ delete: () => ({ where: vi.fn() }) }),
   },
-  courseBuilderAdapter: { updateContentResourceFields: vi.fn(), getVideoResource: vi.fn() },
+  courseBuilderAdapter: { getVideoResource: vi.fn() },
 }));
+vi.mock("@/lib/posts/save-fields", () => ({ savePostFields: vi.fn() }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
 
 const { deletePostFromDatabase, writePostUpdateToDatabase } =

@@ -7,7 +7,7 @@ import { OTHER_WRITERS, TELLS_EGGHEAD } from "./post-writers";
 
 const src = new URL("../../src/", import.meta.url);
 const WRITE =
-  /\.(?:insert|update|delete)\(\s*(?:contentResource|contentResourceResource|contentResourceTag|contentResourceTagTable|contentContributions)\s*\)|\bupdateContentResourceFields\(|\bcreateContentResource\(/g;
+  /\.(?:insert|update|delete)\(\s*(?:contentResource|contentResourceResource|contentResourceTag|contentResourceTagTable|contentContributions)\s*\)|\b(?:updateContentResourceFields|savePostFields)\(|\bcreateContentResource\(/g;
 const TOP_LEVEL =
   /^(?:export )?(?:default )?(?:async )?(?:function|const|let) (\w+)/gm;
 

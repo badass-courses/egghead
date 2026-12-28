@@ -33,6 +33,7 @@ import {
 import { last } from '@coursebuilder/nodash'
 
 import { logger } from '../utils/logger'
+import { siteAccess } from './site-access'
 import type { MinimalPost } from './types'
 
 function livePost() {
@@ -58,6 +59,24 @@ function withLiveChildren<
 				!deletedAt && resource && !resource.deletedAt,
 		),
 	}
+}
+
+/**
+ * The parsed posts, with `access` as it applies on egghead.io. The field alone can
+ * say something else, and an editor must see what their lesson really does.
+ */
+async function withSiteAccess(
+	posts: Post[],
+	stored: Parameters<typeof siteAccess>[0],
+): Promise<Post[]> {
+	const access = await siteAccess(stored)
+	return posts.map((post) => ({
+		...post,
+		fields: {
+			...post.fields,
+			access: access.get(post.id) ?? post.fields.access,
+		},
+	}))
 }
 
 /**
@@ -144,7 +163,10 @@ export async function getPost(slug: string): Promise<Post | null> {
 		return null
 	}
 
-	const post = parsedPost.data
+	const [post = parsedPost.data] = await withSiteAccess(
+		[parsedPost.data],
+		[postData],
+	)
 
 	if (!post.currentVersionId) {
 		await createNewPostVersion(post)
@@ -405,7 +427,7 @@ export async function getAllPosts(
 		return []
 	}
 
-	return postsParsed.data
+	return withSiteAccess(postsParsed.data, posts)
 }
 
 /**
@@ -470,7 +492,7 @@ export async function getAllPostsForUser(
 		return []
 	}
 
-	return postsParsed.data
+	return withSiteAccess(postsParsed.data, posts)
 }
 
 /**
