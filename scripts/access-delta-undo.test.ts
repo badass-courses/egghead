@@ -3200,18 +3200,38 @@ void describe(
         const untouched = await images();
         const planFile = path.join(dir, "plan.json");
         const saved = await readFile(planFile, "utf8");
-        const other = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" };
-        const checked = "--block-list-key-checked";
-        const refuses = async (env: Readonly<Record<string, string>>, why: RegExp) => {
-          const runs = await Promise.all([[], applyArgs].map((args) => cli(args, env)));
+        const otherKey = "another-synthetic-key";
+        const other = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: otherKey };
+        const [mine, others] = (
+          await Promise.all([KEY, otherKey].map((key) => blockListKeyMark(key)))
+        ).map((mark) => ["--block-list-key-checked", mark]);
+        assert.ok(mine && others);
+        const refusesWith = async (
+          yes: readonly string[],
+          env: Readonly<Record<string, string>>,
+          why: RegExp,
+        ) => {
+          const runs = await Promise.all(
+            [yes, [...yes, ...applyArgs]].map((args) => cli(args, env)),
+          );
+          const right = env === other ? others : mine;
           for (const refused of runs) {
             assert.equal(refused.code, 1);
             assert.match(refused.err, why);
-            assert.match(refused.err, /Compare it with the live site's key\. .*, add --block-list/);
+            assert.match(refused.err, /First compare it with the live site's key .* Only if it is/);
+            assert.ok(refused.err.includes(`pass ${right.join(" ")}`));
             assert.doesNotMatch(refused.err, /another-synthetic|fixture-key/);
           }
-          assert.equal((await cli([checked], env)).code, 0);
         };
+        const refuses = async (env: Readonly<Record<string, string>>, why: RegExp) => {
+          await refusesWith([], env, why);
+          // Compared in one shell, and the command runs in another.
+          const [right, wrong] = env === other ? [others, mine] : [mine, others];
+          await refusesWith(wrong, env, /was given for another EGGHEAD_ERASURE_/);
+          assert.equal((await cli(right, env)).code, 0);
+        };
+        // Also when the import found somebody, and no yes would be needed.
+        await refusesWith(others, {}, /was given for another EGGHEAD_ERASURE_/);
         await refuses(other, /isn't the key the import looked up the block list with/);
         // From before the mark: nobody can tell, whichever key it is.
         await writeFile(planFile, saved.replace(/"blockListKeyMark":"[0-9a-f]{16}"/, '"older":0'));
@@ -3227,12 +3247,12 @@ void describe(
         assert.deepEqual(await images(), untouched);
         await assert.rejects(readFile(undoFile), /ENOENT/);
         // The switch says the key was compared. It doesn't replace one.
-        const none = await cli([checked], { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "" });
+        const none = await cli(mine, { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "" });
         assert.equal(none.code, 1);
         assert.match(none.err, /key missing/);
 
         await writeFile(planFile, foundNobody);
-        const done = await cli([checked, ...applyArgs]);
+        const done = await cli([...mine, ...applyArgs]);
         assert.equal(done.code, 0, done.err);
         assert.match(done.out, /"written":1/);
         assert.notDeepEqual(await images(), untouched);

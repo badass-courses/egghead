@@ -2938,7 +2938,7 @@ void describe(
       const more = needsList
         ? ["--exhausted", await emptyExhaustedList(exportFile)]
         : script === "scripts/access-delta-rollback.ts"
-          ? ["--block-list-key-checked"]
+          ? ["--block-list-key-checked", await markOf("synthetic-access-fixture-key")]
           : [];
       return cliAsGiven([...args, ...more], env, script);
     }

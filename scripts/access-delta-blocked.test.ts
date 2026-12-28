@@ -835,7 +835,7 @@ void describe("the gate says who is left out", () => {
         if (stops)
           assert.match(
             says().join(),
-            /has 1 entries .*First compare it .* pass --accept-no-block-list-match mark-of-this-key$/,
+            /has 1 entries .*First compare it .* into a NEW --out folder.* pass --accept-no-block-list-match mark-of-this-key$/,
           );
         // Said for the key somebody compared, and this is another one.
         const [other, ...others] = says({ acceptNoBlockListMatch: "mark-of-another" });

@@ -118,23 +118,30 @@ function counts(check: UndoCheck) {
  * Another key than the list was written with finds nobody, and then people on it get
  * back what they had. The import's own key can be the wrong one, so a person decides.
  * Only an import that found somebody on the list shows that its key was the right one.
+ * The yes names the key it is for: the next command can run in a shell with another one.
  */
-async function assertKeyOfImport({
-  blockListKeyMark: reviewed,
-  blockedRailsUserIds,
-}: DeltaPlanFile) {
+async function assertKeyOfImport(
+  { blockListKeyMark: reviewed, blockedRailsUserIds }: DeltaPlanFile,
+  checked: string | undefined,
+) {
   const key = process.env[SUPPRESSION_KEY];
   // Without a key the undo itself refuses.
   if (!key) return;
-  const isSame = (await blockListKeyMark(key)) === reviewed;
-  if (isSame && blockedRailsUserIds.length > 0) return;
-  const why = isSame
-    ? `${SUPPRESSION_KEY} is the import's key, but the import left nobody alone for the block list, so nothing shows that it is the right one`
-    : reviewed === null
-      ? "the plan doesn't say which key the import looked up the block list with"
-      : `${SUPPRESSION_KEY} isn't the key the import looked up the block list with`;
+  const mark = await blockListKeyMark(key);
+  if (checked === mark) return;
+  if (checked === undefined && mark === reviewed && blockedRailsUserIds.length > 0) return;
+  const why =
+    checked !== undefined
+      ? `--block-list-key-checked was given for another ${SUPPRESSION_KEY} than this run has`
+      : mark === reviewed
+        ? `${SUPPRESSION_KEY} is the import's key, but the import left nobody alone for the block list, so nothing shows that it is the right one`
+        : reviewed === null
+          ? "the plan doesn't say which key the import looked up the block list with"
+          : `${SUPPRESSION_KEY} isn't the key the import looked up the block list with`;
   throw new Error(
-    `${why}. Compare it with the live site's key. If it is the same, add --block-list-key-checked`,
+    `${why}. First compare it with the live site's key (scripts/access-delta.md says how). ` +
+      "If it is another one, set the live one and run the same command again. " +
+      `Only if it is the same, pass --block-list-key-checked ${mark}`,
   );
 }
 
@@ -150,13 +157,13 @@ async function main() {
       "confirm-database": { type: "string" },
       "batch-size": { type: "string" },
       "max-batches": { type: "string" },
-      "block-list-key-checked": { type: "boolean", default: false },
+      "block-list-key-checked": { type: "string" },
     },
     strict: true,
   });
   if (!values.plan || !values.applied)
     throw new Error(
-      "usage: access:delta:rollback --plan <plan.json> --applied <cursor.json> [--apply --expect-plan <sha> --confirm-database <db>] [--only-users <file>] [--batch-size 10] [--max-batches N] [--block-list-key-checked]",
+      "usage: access:delta:rollback --plan <plan.json> --applied <cursor.json> [--apply --expect-plan <sha> --confirm-database <db>] [--only-users <file>] [--batch-size 10] [--max-batches N] [--block-list-key-checked <key mark>]",
     );
   const batchSize = positiveInt(values["batch-size"], "--batch-size") ?? UNDO_BATCH_SIZE;
   if (batchSize > UNDO_MAX_GROUP)
@@ -191,7 +198,7 @@ async function main() {
     cursor.totalOps !== plan.ops.length
   )
     throw new Error("applied cursor belongs to another plan");
-  if (!values["block-list-key-checked"]) await assertKeyOfImport(plan);
+  await assertKeyOfImport(plan, values["block-list-key-checked"]);
   const onlyUsers = values["only-users"]
     ? parseOnlyUsers(await readFile(values["only-users"], "utf8"))
     : undefined;

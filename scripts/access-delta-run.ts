@@ -2062,7 +2062,7 @@ export function buildReceipt(
   // In an identity pass too: it writes addresses.
   if (!blocked.checked) {
     failures.push(
-      "nobody was looked up on the block list, because EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set; set it and dry-run again",
+      "nobody was looked up on the block list, because EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set; set it and run the same command again",
     );
   }
   if (gate.acceptNoBlockListMatch !== null && !blocked.acceptedNoneMatches) {
@@ -2074,7 +2074,7 @@ export function buildReceipt(
     failures.push(
       `the block list has ${blocked.entries} entries and nobody in the export is on it (proCrossCheck.blocked.noneMatches). ` +
         "That is what a wrong EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY looks like. First compare it with the live site's (scripts/access-delta.md says how). " +
-        "If it is another one, set the live one and dry-run again. " +
+        "If it is another one, set the live one and dry-run again into a NEW --out folder. " +
         `Only if it is the same, pass --accept-no-block-list-match ${blockList.keyMark}`,
     );
   }

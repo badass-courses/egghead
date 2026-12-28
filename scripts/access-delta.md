@@ -235,11 +235,11 @@ export TZ=UTC EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL"
 # EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the key the live site has.
 ```
 
-The undo refuses in three cases. For each, first [compare your key with the live site's](#compare-the-key-without-showing-it). Never add `--block-list-key-checked` without comparing.
+The undo refuses in three cases. For each, first [compare your key with the live site's](#compare-the-key-without-showing-it). Only if they are the same, add `--block-list-key-checked <key mark>` to both commands below; the refusal names the mark. That yes is for this one key, and with another key it is refused. If they aren't the same, set the live site's key and run the undo again.
 
-- **It isn't the key the import had.** If yours is the live site's, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in. Then add `--block-list-key-checked` to both commands below.
+- **It isn't the key the import had.** If yours is the live site's, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in. Then add the flag. If yours isn't the live site's, set the live one and run the undo again.
 - **The plan is too old to say which key it was.** Add the flag once the two are the same.
-- **It is the import's key, but the import found nobody on the block list to leave alone.** Then nothing shows that the key was right: the import and the undo can have the same wrong one. Add the flag once the two are the same. If they aren't, set the live site's, and the first case applies.
+- **It is the import's key, but the import found nobody on the block list to leave alone.** Then nothing shows that the key was right: the import and the undo can have the same wrong one. Add the flag once the two are the same. If you have to set the live site's key instead, the first case applies.
 
 Use the same database user as the import. If that one no longer exists, ask the desk: the command refuses any other, and says which part of the target differs. Use the import's own folder, and don't copy the cursor.
 
@@ -429,7 +429,7 @@ Print the start of its hash in the shell that has it:
 printf %s "$EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY" | sha256sum | cut -c1-12
 ```
 
-Ask whoever keeps the live site's secrets to do the same with the live key, and compare the 12 characters. One space or line end more makes it another key. Never send the key itself.
+Ask whoever keeps the live site's secrets to do the same with the live key, and compare the 12 characters. One space or line end more makes it another key. `e3b0c44298fc` means that the key is empty in that shell. These 12 characters aren't the key mark that the commands name, and can't be compared with it. Never send the key itself.
 
 ### People a person checked
 
