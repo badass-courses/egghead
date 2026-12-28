@@ -6,7 +6,7 @@ Set **`EGGHEAD_FREE_MODE=1`** on the public `apps/web` deployment to make publis
 
 ## Gates changed
 
-- `src/content/lesson-page.tsx`: published lessons return the access reason `free` before session, entitlement or anonymous-completion checks. Covers standalone, course-linked and embedded lessons, both Mux and fallback HLS/DASH players. Bypasses the three-lesson anonymous sign-in wall. Fallback and resolved lesson facts show Free. Non-published lessons cannot play on this public surface in free mode.
+- `src/content/lesson-page.tsx`: published lessons return the access reason `free` before session or entitlement checks. Covers standalone, course-linked and embedded lessons, both Mux and fallback HLS/DASH players. Fallback and resolved lesson facts show Free. Non-published lessons cannot play on this public surface in free mode.
 - `src/content/course-page.tsx`: published course pages show Free rather than Pro. Their lesson players use the same lesson access decision.
 - `src/feeds/response.ts`: existing member feeds, including MP4 download enclosures, no longer require a token or membership in free mode. Publication filters, 404/503 handling and private caching remain intact. Private caching avoids sharing URLs that still carry legacy credentials.
 - `src/app/pricing/page.tsx` and `actions.ts`: pricing and direct subscription checkout actions redirect to `/courses` before user, catalog or commerce reads.
@@ -22,7 +22,7 @@ Set **`EGGHEAD_FREE_MODE=1`** on the public `apps/web` deployment to make publis
 - `src/content/public-resource-page.tsx`: published non-lesson videos already play without a payment or sign-in gate.
 - `src/content/lesson-mux-player.tsx`, `lesson.ts` and `src/feeds/feeds.ts`: already use **public, unsigned Mux playback IDs** and unsigned HLS/MP4 URLs. There is no token-minting route to open to anonymous users, and no anonymous JWT test applies. No asset policies or IDs change.
 - `src/coursebuilder/current-user.ts`, `src/access/evaluate.ts`, subscription ownership, billing/webhooks and support readbacks: unchanged. Free playback skips their access decision; it does not rewrite membership records or claim that everyone has a paid subscription. Billing pause/cancellation is separate operational work, not performed by this flag.
-- Anonymous progress cookies remain bounded to three completions. They no longer restrict playback in free mode; sign-in still lets people save more progress. Authenticated profile/team/progress operations still require identity because they operate on a person's account, not because viewing requires it.
+- Anonymous progress cookies remain bounded to three completions. They never restrict playback, in free mode or outside it; sign-in still lets people save more progress. Authenticated profile/team/progress operations still require identity because they operate on a person's account, not because viewing requires it.
 - Legacy-host member feeds still return 410; the public host serves the free feeds. Legacy routing is separate work. The inventory's proposed `/api/lessons/[slug]/download` and course ZIP download routes have no implemented public handler here; existing downloadable media is in RSS enclosures.
 - Sign-in, erasure controls and existing billing-management controls remain available. There is no public upgrade/paywall component beyond the lesson gate and the sales surfaces listed above.
 

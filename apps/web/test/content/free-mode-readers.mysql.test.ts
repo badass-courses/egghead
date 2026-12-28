@@ -12,10 +12,6 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: vi.fn(),
   getCurrentUserFromRequest: vi.fn(),
 }));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: vi.fn(),
-}));
 vi.mock("../../src/content/lesson-html-video", () => ({ LessonHtmlVideo: vi.fn() }));
 vi.mock("../../src/content/lesson-mux-player", () => ({ LessonMuxPlayer: vi.fn() }));
 vi.mock("../../src/progress/lesson-progress-provider", () => ({ LessonProgressProvider: vi.fn() }));
