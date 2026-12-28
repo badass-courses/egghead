@@ -104,6 +104,7 @@ async function settled(answer: () => Promise<Response> | Response) {
 const later = () => vi.setSystemTime(Date.now() + MINUTE);
 
 const MEMBER = { account: expect.stringMatching(/^Synthetic\s+Pro$/), pricing: false };
+const UNKNOWN = { account: "Account", pricing: false };
 const SIGNED_OUT = { account: "Sign in", pricing: true };
 const FAILED_FIRST = { account: "Sign in", pricing: false };
 
@@ -126,7 +127,27 @@ afterEach(() => {
 
 it("claims nothing before the first answer", () => {
   request.mockReturnValue(new Promise(() => {}));
-  expect(header()).toEqual({ account: "Account", pricing: false });
+  expect(header()).toEqual(UNKNOWN);
+  // Not when it is drawn again either, with the check still open.
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it("a check cut short by going to another page counts as no answer at all", async () => {
+  request.mockImplementationOnce(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      }),
+  );
+  header();
+  request.mockReturnValueOnce(new Promise(() => {}));
+  page.pathname = "/courses";
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(request.mock.calls.map(([, init]) => init?.signal?.aborted)).toEqual([true, false]);
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledTimes(2);
 });
 
 it.each(failures)("a member stays a member when a later check fails: %s", async (_how, failed) => {
@@ -199,8 +220,11 @@ it("a claim that fails leaves the header alone and refreshes nothing", async () 
   expect(page.router.refresh).not.toHaveBeenCalled();
 });
 
-it("a failed check claims nothing, whatever its headers say", async () => {
-  const failed = new Response(null, { status: 500, headers: { "X-Egghead-Claim-Lessons": "1" } });
-  await settled(() => failed);
+it("a failed check claims nothing, whatever its body and headers say", async () => {
+  const failed = Response.json(
+    { displayName: "Synthetic", hasProSubscription: true },
+    { status: 500, headers: { "X-Egghead-Claim-Lessons": "1" } },
+  );
+  expect(await settled(() => failed)).toEqual(FAILED_FIRST);
   expect(methods()).toEqual(["GET"]);
 });
