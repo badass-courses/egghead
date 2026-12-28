@@ -97,16 +97,37 @@ for (const value of ["1", undefined, "0", "true"]) {
     await stream.allReady;
     const login = await new Response(stream).text();
     const email = renderToStaticMarkup(<CheckYourEmailPage />);
-    for (const html of [login, email]) {
-      expect(html).not.toContain(pausedCopy);
-      expect(html).not.toContain('href="mailto:support@egghead.io"');
-    }
+    for (const html of [login, email]) expect(html).not.toContain(pausedCopy);
+    expect(login).not.toContain('href="mailto:support@egghead.io"');
     {
       expect(login).toContain("Sign-in is temporarily unavailable.");
-      expect(email).toContain("Use the link in the email to finish signing in.");
+      expect(email).toContain("If we have an account for that address");
     }
   });
 }
+
+it("check-your-email promises a link only to an address with an account, and says what to do next", () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "0");
+  const html = renderToStaticMarkup(<CheckYourEmailPage />);
+  expect(
+    html
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  ).toBe(
+    [
+      "One more step",
+      "Check your email",
+      "If we have an account for that address, a sign-in link is on its way. It works once.",
+      "It can take a minute. If nothing arrives, check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
+      "Still nothing? Email support@egghead.io and we’ll look for your account.",
+      "You can watch a few free lessons without signing in.",
+    ].join(" "),
+  );
+  expect(html).toContain('href="mailto:support@egghead.io"');
+  // No request input: the page can't tell one address from another.
+  expect(CheckYourEmailPage).toHaveLength(0);
+});
 
 for (const status of [
   "anonymous_saved",
