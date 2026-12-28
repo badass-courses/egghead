@@ -1893,6 +1893,16 @@ describe("a guest's team click that arrives again", () => {
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
   });
 
+  it("for other seats never ends on a page for the old ones", async () => {
+    const checkout = await start("annual", 5, true);
+    // Nobody is closing that page, so after the wait they get to choose again.
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink, 6)).toBe(
+        teamPricing({ interval: "annual", quantity: 6 }) + "&error=checkout-retry",
+      );
+    });
+  }, 20_000);
+
   it("after the page ran out, asks for a new review and closes nothing itself", async () => {
     const checkout = await start("annual", 5, true);
     checkout.lapse();
@@ -1927,7 +1937,8 @@ describe("a guest's team click that arrives again", () => {
       );
     await age(100);
     expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
-    await age(20);
+    // The end is kept in whole seconds, rounded, so go one past it.
+    await age(21);
     expect(await checkout.clickLink(checkout.spentLink)).toBe(used);
   });
 
