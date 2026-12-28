@@ -2071,6 +2071,19 @@ describe("a guest's team click that arrives again", () => {
     expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
   });
 
+  it("after the payment, asks about it first, so nothing that changed since hides it", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.pay();
+    await untouched(checkout, async () => {
+      // The price is no longer sold, or the address now leads elsewhere.
+      fixture.product.mockResolvedValueOnce(undefined);
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+      expect(await checkout.clickLink(checkout.spentLink, 5, "rails")).toBe(thanks);
+      expect(await checkout.clickLink(checkout.spentLink, 6)).toBe(thanks);
+    });
+    fixture.product.mockReset();
+  });
+
   it("after the delivery, says no payment is needed", async () => {
     const checkout = await start("annual", 5, true);
     await fulfill(checkout, "paid");
@@ -2093,10 +2106,6 @@ describe("a guest's team click that arrives again", () => {
     const refused = refusalLog();
     expect(await checkout.clickLink(link, 6)).toBe(thanks);
     expect(await checkout.clickLink(link, 6)).toBe(thanks);
-    // Paid is asked first, so nothing that changed since can hide it.
-    fixture.product.mockResolvedValueOnce(undefined);
-    expect(await checkout.clickLink(link)).toBe(thanks);
-    expect(await checkout.clickLink(link, 5, "rails")).toBe(thanks);
     expect(refused()).toEqual([]);
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
     expect((await checkout.intentRow())?.state).toBe("pay_open");
