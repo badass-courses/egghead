@@ -1131,6 +1131,7 @@ type StripeSession = import("../apps/web/src/signup/native-signup-checkout").Sig
 function fakeStripe(
   hooks: {
     beforeCreate?: () => Promise<void>;
+    beforeRetrieve?: () => Promise<void>;
     afterCreate?: () => void;
     /** A builder that drops the expiry: Stripe then applies its own 24 hours. */
     dropsExpiry?: boolean;
@@ -1179,7 +1180,13 @@ function fakeStripe(
     hooks.afterCreate?.();
     return id;
   };
-  return { sessions, create, expire, alerts };
+  const retrieve = async (id: string) => {
+    await hooks.beforeRetrieve?.();
+    const found = sessions.find((session) => session.id === id);
+    if (!found) throw new Error("No such session");
+    return found;
+  };
+  return { sessions, create, expire, retrieve, alerts };
 }
 
 // The floor and every reserved expiry read the same clock, Date.now():
@@ -1206,11 +1213,7 @@ function click(
     readonly route?: "existing_cb_account";
   } = {},
 ) {
-  const retrieve = async (id: string) => {
-    const found = stripe.sessions.find((session) => session.id === id);
-    if (!found) throw new Error("No such session");
-    return found;
-  };
+  const { retrieve } = stripe;
   const route = async () => ({ kind: shown.route ?? "cb_new" }) as const;
   return (linkToken: string) =>
     continueSignupCheckout(
@@ -1347,17 +1350,21 @@ void test("three of the same click at once: one session, and all three get it", 
 
 void test("the same click twice while an expired session is being replaced: both get the new one", async () => {
   const id = hmac(7203);
-  const holds = { on: false };
+  // The first click is slow both to look at the old session and to make the new one,
+  // so the second sees the old one on record, then none.
+  const slow = { looks: 0, creates: 0 };
+  const hold = async (kind: keyof typeof slow) => {
+    if (slow[kind]-- > 0) await new Promise((resolve) => setTimeout(resolve, 60));
+  };
   const stripe = fakeStripe({
-    beforeCreate: async () => {
-      if (holds.on) await new Promise((resolve) => setTimeout(resolve, 120));
-    },
+    beforeRetrieve: () => hold("looks"),
+    beforeCreate: () => hold("creates"),
   });
   await click(stripe, NOW)(issued(await issue(id)));
   const [old] = stripe.sessions;
   assert.ok(old);
   stripe.sessions[0] = { ...old, status: "expired" };
-  holds.on = true;
+  Object.assign(slow, { looks: 1, creates: 1 });
   const link = issued(await issue(id, minutes(1)));
   const send = click(stripe, minutes(1));
   const answers = await Promise.all([send(link), send(link)]);
