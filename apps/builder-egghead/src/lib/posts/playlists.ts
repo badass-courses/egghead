@@ -35,6 +35,7 @@ import {
 	PositionInputSchema,
 } from './position-input'
 import { getPost } from './read'
+import { refreshWeb } from './refresh-web'
 import {
 	requireManagedStructureMoves,
 	requireManagedStructureRows,
@@ -48,9 +49,11 @@ function courseBuilderStructure() {
 	return local
 }
 
-async function refreshParents(ids: string[]) {
+/** `removed` is no longer in any of them, so nothing leads to it from there. */
+async function refreshParents(ids: string[], removed: string[] = []) {
 	const parents = new Set(ids)
 	invalidatePosts(parents)
+	refreshWeb([...parents, ...removed])
 	await Promise.all([...parents].map((id) => refreshCourseChildren(id)))
 }
 
@@ -194,7 +197,7 @@ export const removePostFromCoursePost = async ({
 		// A removed lesson is no longer discoverable from the parent.
 		const child = rows.get(postId)
 		await Promise.all([
-			refreshParents([resourceOfId]),
+			refreshParents([resourceOfId], [postId]),
 			child?.type === 'section'
 				? refreshCourseChildren(postId)
 				: child?.type === 'post'

@@ -41,6 +41,7 @@ import {
 } from '../posts-new-query'
 import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
 import { getPost } from './read'
+import { refreshWeb } from './refresh-web'
 import {
 	deletePostFromDatabase,
 	writePostUpdateToDatabase,
@@ -214,7 +215,10 @@ async function changeCourseBuilderTag(
 	})
 	revalidateTag('posts', 'max')
 	if (resource.type === 'event') revalidateTag('events', 'max')
-	if (resource.type === 'post') await refreshPostInTypeSense(postId)
+	if (resource.type === 'post') {
+		refreshWeb([postId])
+		await refreshPostInTypeSense(postId)
+	}
 }
 
 /**
@@ -390,6 +394,7 @@ export async function updatePostInstructor(postId: string, userId: string) {
 				.where(eq(contentResource.id, postId))
 		})
 		revalidateTag('posts', 'max')
+		refreshWeb([postId])
 		await refreshPostInTypeSense(postId)
 		return
 	}

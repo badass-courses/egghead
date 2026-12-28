@@ -19,7 +19,9 @@ const h = vi.hoisted(() => ({
 	stored: vi.fn<() => InsertedInvite | undefined>(),
 	commit: vi.fn(),
 	lookup: vi.fn(),
+	refresh: vi.fn(),
 }))
+vi.mock('@/lib/posts/refresh-web', () => ({ refreshWebNow: h.refresh }))
 vi.mock('server-only', () => ({}))
 vi.mock('@/env.mjs', () => ({ env: {} }))
 vi.mock('@/server/with-skill', () => ({ withSkill: (handler: unknown) => handler }))
@@ -78,6 +80,7 @@ const retained = [
 	'instructor-invite-completed',
 	'video-resource-attached',
 	'video-resource-detached',
+	'video-web-refresh',
 	'calendar-sync',
 	'post-event-purchase-calendar-sync',
 ]
@@ -303,3 +306,17 @@ if (process.env.SWITCHB_REHEARSAL) {
 		expect(h.slack).not.toHaveBeenCalled()
 	})
 }
+
+it('refreshes the lesson of an uploaded or transcribed video, and tries again after a failure', async () => {
+	await serve('true')
+	h.refresh.mockResolvedValueOnce(true)
+	await invoke('video-web-refresh', { videoResourceId: 'video_1' })
+	expect(h.refresh.mock.calls).toEqual([[['video_1']]])
+	h.refresh.mockResolvedValueOnce(false)
+	await expect(
+		invoke('video-web-refresh', { videoResourceId: 'video_1' }),
+	).rejects.toThrow('did not take')
+	h.refresh.mockClear()
+	await invoke('video-web-refresh', { videoResourceId: null })
+	expect(h.refresh).not.toHaveBeenCalled()
+})
