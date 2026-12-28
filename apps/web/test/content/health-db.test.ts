@@ -8,6 +8,7 @@ vi.mock("next/server", async (original) => ({
 // Only the driver is a stand-in: which database is refused stays real.
 vi.mock("mysql2/promise", () => ({ default: { createConnection: io.connect } }));
 
+import { GET as site } from "../../src/app/.well-known/coursebuilder-app/route";
 import { GET as entry } from "../../src/app/api/route";
 import { GET } from "../../src/app/api/health/db/route";
 
@@ -78,6 +79,18 @@ it("doesn't ask a database that isn't meant for this site", async () => {
     log: ['{"event":"health.db.failed","code":null}'],
   });
   expect(io.connect).not.toHaveBeenCalled();
+});
+
+it("tells which site this is and its address, and nothing else", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.example.test/");
+  const response = site(
+    new Request("https://elsewhere.example.test/.well-known/coursebuilder-app"),
+  );
+  expect(await response.json()).toEqual({
+    id: "egghead",
+    displayName: "egghead",
+    baseUrl: "https://egghead.example.test",
+  });
 });
 
 it("has no list of addresses at /api", async () => {
