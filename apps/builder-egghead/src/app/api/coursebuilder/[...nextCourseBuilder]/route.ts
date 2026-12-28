@@ -1,15 +1,28 @@
-import {
-	GET as cbGet,
-	POST as cbPost,
-} from '@/coursebuilder/course-builder-config'
+import { handlers } from '@/coursebuilder/course-builder-config'
 import { verifyTranscriptionCallbacks } from '@/coursebuilder/transcription-callback-guard'
 import { env } from '@/env.mjs'
-import { withSkill } from '@/server/with-skill'
+import type { NextRequest } from 'next/server'
 
-// Transcription callbacks must carry a valid signature, checked before
-// CourseBuilder's handler runs; every other request passes through
-// (sec-20261214-049).
-export const POST = withSkill(
-	verifyTranscriptionCallbacks(cbPost, () => env.NEXTAUTH_SECRET),
+/**
+ * The one CourseBuilder route the builder uses: Deepgram brings a transcript
+ * here. Matched on the whole path. The package's other routes are closed, for
+ * editors too, and so is any it adds later.
+ */
+const TRANSCRIPT_CALLBACK = '/api/coursebuilder/webhook/deepgram'
+
+const closed = () => new Response(null, { status: 404 })
+
+// The callback must carry a valid signature, checked before CourseBuilder's
+// handler runs (sec-20261214-049).
+const transcriptCallback = verifyTranscriptionCallbacks(
+	handlers.POST,
+	() => env.NEXTAUTH_SECRET,
 )
-export const GET = withSkill(cbGet)
+
+export const GET = closed
+
+export async function POST(request: NextRequest) {
+	return new URL(request.url).pathname === TRANSCRIPT_CALLBACK
+		? transcriptCallback(request)
+		: closed()
+}
