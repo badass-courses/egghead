@@ -2576,7 +2576,8 @@ function peopleOnWriterPlans(
  * For people on `--carry-bare-pro`: which of their plans aren't over, and which
  * named plans aren't theirs. Every plan counts: each line in the export, with or
  * without a seat, and each plan only a grant knows, open or closed. Rails says
- * nothing about how one of those ended.
+ * nothing about how one of those ended. A grant is theirs by the Rails id on it or by
+ * its account, also an account that is linked to nobody and only has their address.
  */
 function carryPlansOf(
   list: CarryList,
@@ -2585,6 +2586,8 @@ function carryPlansOf(
     readonly plans: WriterPlans;
     readonly subscriptions: ReadonlyMap<string, RailsSubscription>;
     readonly planPeople: ReadonlyMap<string, readonly string[]>;
+    /** Every account of theirs here, none of them linked to somebody else. */
+    readonly accounts: ReadonlyMap<string, ReadonlySet<string>>;
     readonly nowMs: number;
   },
 ): (railsUserId: string) => CarryPlans {
@@ -2598,6 +2601,10 @@ function carryPlansOf(
     for (const member of sub.members) add(member.railsUserId, planId);
   }
   const railsIdByUser = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
+  const byAccount = new Map<string, string[]>();
+  for (const [railsUserId, userIds] of input.accounts) {
+    for (const userId of userIds) push(byAccount, userId, railsUserId);
+  }
   const withGrant = new Set<string>();
   const withOpenGrant = new Set<string>();
   for (const row of snapshot.entitlements) {
@@ -2605,7 +2612,11 @@ function carryPlansOf(
     withGrant.add(row.sourceId);
     if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
     add(row.metadata["railsUserId"], row.sourceId);
-    if (row.userId !== null) add(railsIdByUser.get(row.userId), row.sourceId);
+    if (row.userId === null) continue;
+    add(railsIdByUser.get(row.userId), row.sourceId);
+    // Two people can have the address of one account. A name on the grant settles whose it is.
+    if (typeof row.metadata["railsUserId"] === "string") continue;
+    for (const railsUserId of byAccount.get(row.userId) ?? []) add(railsUserId, row.sourceId);
   }
   for (const [railsUserId, planIds] of input.planPeople) {
     for (const planId of planIds) add(railsUserId, planId);
@@ -2762,6 +2773,7 @@ export function computeDeltaPlan(
       plans,
       subscriptions: subscriptionsById,
       planPeople,
+      accounts: ownAccounts(accountsOf(railsExport, snapshot, new Set(carryList.keys())), snapshot),
       nowMs,
     }),
     giveNotSignedIn: options.carryNotSignedIn ?? false,

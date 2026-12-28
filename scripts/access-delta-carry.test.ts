@@ -564,6 +564,27 @@ void describe("every plan of theirs has to be over", () => {
     assert.deepEqual(reasons(run([elsewhere], mapped(teamOnly), { ...quiet, carry: seen })), []);
   });
 
+  void test("a closed grant on an account that only has their address is a plan of theirs too", () => {
+    const source = railsExport([elsewhere], NOW, people, [PERSON]);
+    /** What stops them when the closed grant names `onGrant`, on an account linked to `linked`. */
+    const check = (onGrant: string | null, linked: string | null, list = carry) => {
+      const before = edit(ended(), (row) => ({
+        deletedAt: at(-2),
+        metadata: { ...row.metadata, railsUserId: onGrant },
+      }));
+      const account = { legacyRailsUserId: linked, email: `u${PERSON}@example.test` };
+      const users = before.users.map((user) => Object.assign({}, user, account));
+      return analyze(source, { ...before, users }, NOW, {
+        carryBarePro: parseCarryBarePro(list.join("\n")),
+      }).carryProblems.map((entry) => entry.reason);
+    };
+    assert.deepEqual(check(null, null), ["plan_not_over"]);
+    assert.deepEqual(check(null, null, seen), [], "named, and not called somebody else's");
+    // Somebody else's name is on the grant, or the account is linked to them.
+    assert.deepEqual(check(OTHER, null), []);
+    assert.deepEqual(check(null, OTHER), ["identity_unresolved"], "no plan of theirs");
+  });
+
   void test("naming one plan says nothing about another", () => {
     const second = subscription("9502", "7502", "past_due", 1, at(-900), [
       member("8509", PERSON, { member: true, owner: true }),
