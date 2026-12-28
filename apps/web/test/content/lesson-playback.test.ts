@@ -72,8 +72,8 @@ beforeEach(() => {
     contentAccess: { granted: false, reason: "denied" },
   });
   mocks.headers.mockResolvedValue(new Headers());
-  // This browser has finished three lessons signed out, as many as it keeps.
-  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
+  // This browser has finished four lessons signed out, as many as it keeps.
+  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three","four"]' }) });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -185,7 +185,7 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
 }
 
 for (const value of ["1", undefined, "0", "true"]) {
-  it(`flag ${value}: a free lesson plays signed out after three finished lessons`, async () => {
+  it(`flag ${value}: a free lesson plays signed out after four finished lessons`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
     mocks.ready.mockReturnValue(true);
     const { html, lesson } = await playback({ state: "published", isProContent: false });

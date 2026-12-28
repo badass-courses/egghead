@@ -1,6 +1,11 @@
 import { connection } from "next/server";
 
-import { getCurrentUserWithAccess } from "../../../coursebuilder/current-user";
+import { isReadOnlyBeta } from "../../../runtime";
+import {
+  claimAnonymousLessonCompletions,
+  hasLessonsToSaveFor,
+} from "../../../progress/anonymous-lesson-progress";
+import { getCurrentUser, getCurrentUserWithAccess } from "../../../coursebuilder/current-user";
 import { navAccountResponse, navAccountState } from "../../../coursebuilder/nav-account";
 
 // Per-request on purpose: connection() keeps this handler out of the build's
@@ -10,5 +15,26 @@ import { navAccountResponse, navAccountState } from "../../../coursebuilder/nav-
 // Signed out is a normal 200 with the anonymous shape, not a 401.
 export async function GET() {
   await connection();
-  return navAccountResponse(navAccountState(await getCurrentUserWithAccess()));
+  const account = await getCurrentUserWithAccess();
+  const response = navAccountResponse(navAccountState(account));
+  if (account && !isReadOnlyBeta() && (await hasLessonsToSaveFor(account.userId))) {
+    response.headers.set("X-Egghead-Claim-Lessons", "1");
+  }
+  return response;
+}
+
+// Sign-in may return to any page. Keep the account read side-effect free and
+// recheck the session on both the binding request and the database write.
+export async function POST(request: Request) {
+  if (
+    request.headers.get("sec-fetch-site") !== "same-origin" ||
+    request.headers.get("X-Egghead-Claim-Lessons") !== "1" ||
+    isReadOnlyBeta()
+  ) {
+    return new Response(null, { status: 403 });
+  }
+  const user = await getCurrentUser();
+  if (!user?.id) return new Response(null, { status: 401 });
+  const { callAgain } = await claimAnonymousLessonCompletions(user.id);
+  return new Response(null, { status: callAgain ? 202 : 204 });
 }
