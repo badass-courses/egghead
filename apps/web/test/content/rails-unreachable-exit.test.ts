@@ -176,7 +176,6 @@ vi.mock("../../src/progress/resource-progress", () => ({
   readCompletedResourceIdsForUser: async () => [],
 }));
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 4,
   readAnonymousCompletedLessonIds: async () => [],
   hasLessonsToSaveFor: async () => false,
 }));
