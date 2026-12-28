@@ -55,10 +55,14 @@ function buyer(signedOut: boolean) {
 		livemode: true,
 		url: 'https://billing.stripe.com/p/session/synthetic',
 	})
+	/** The second plan, running beside the ended first one. */
+	const current = { ...plan, id: portal.subscriptionId, metadata: f.order.metadata, status: 'active', ended_at: null }
 	return {
 		...f,
 		record,
 		plan,
+		current,
+		running: () => f.plans.mockResolvedValue({ has_more: false, data: [current, plan] }),
 		buy: { ...sale, ...named },
 		close: { ...expire, ...named },
 		manage: { ...portal, ...named },
@@ -79,6 +83,8 @@ it.each(both)('sells a second plan on %s once the first has ended', async (_, si
 	expect(isUserOrder(params.subscription_data.metadata, userId)).toBe(true)
 	for (const status of ['open', 'uncollectible', 'draft'])
 		expect(f.invoices).toHaveBeenCalledWith({ customer: f.record.id, status, limit: 1 })
+	// Stripe leaves ended plans out unless it is asked for all of them.
+	expect(f.plans).toHaveBeenCalledWith({ customer: f.record.id, status: 'all', limit: 100 })
 	// Nothing is written on the customer itself.
 	expect(f.createCustomer).not.toHaveBeenCalled()
 })
@@ -94,6 +100,17 @@ it('sells again after an ended team order of their own, and reads no invoices wi
 	})
 	expect((await f.send(f.buy)).status).toBe(200)
 	expect(f.invoices).not.toHaveBeenCalled()
+})
+
+it.each(both)('sells a third plan on %s once both earlier ones are over', async (_, signedOut) => {
+	const f = buyer(signedOut)
+	const second = { ...f.plan, id: 'sub_second', metadata: f.order.metadata }
+	f.plans.mockResolvedValue({ has_more: false, data: [second, f.plan] })
+	expect((await f.send(f.buy)).status).toBe(200)
+	// A list cut short may leave out the one that still runs.
+	f.plans.mockResolvedValue({ has_more: true, data: [second, f.plan] })
+	expect((await f.send(f.buy)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledOnce()
 })
 
 it.each(both)('refuses a second plan on %s while anything else is there', async (_, signedOut) => {
@@ -115,10 +132,11 @@ it.each(both)('refuses a second plan on %s while anything else is there', async 
 		{ ...f.plan, metadata: {} },
 		{ ...f.plan, livemode: false },
 	]
-	for (const plan of plans) {
-		f.plans.mockResolvedValueOnce({ has_more: false, data: [f.plan, plan] })
-		expect((await f.send(f.buy)).status, JSON.stringify(plan)).toBe(503)
-	}
+	for (const plan of plans)
+		for (const data of [[plan], [f.plan, plan]]) {
+			f.plans.mockResolvedValueOnce({ has_more: false, data })
+			expect((await f.send(f.buy)).status, JSON.stringify(data)).toBe(503)
+		}
 	expect(f.open).not.toHaveBeenCalled()
 })
 
@@ -143,9 +161,20 @@ it.each(both)('refuses a second plan on %s while money is owed', async (_, signe
 it('takes a customer only as what it is: named by user, or by exactly this intent', async () => {
 	const signedIn = buyer(false)
 	const signedOut = buyer(true)
+	// Each request goes through with the right customer, so only the customer refuses.
+	for (const f of [signedIn, signedOut]) {
+		expect((await f.send(f.buy)).status).toBe(200)
+		expect((await f.send(f.close)).status).toBe(200)
+		f.running()
+		expect((await f.send(f.manage)).status).toBe(200)
+		for (const call of [f.open, f.shut, f.openPortal]) call.mockClear()
+	}
 	const refused = async (f: typeof signedIn, extra: object) => {
-		for (const request of [f.buy, f.close, f.manage])
-			expect((await f.send({ ...request, ...extra })).status).toBe(503)
+		f.running()
+		expect((await f.send({ ...f.close, ...extra })).status).toBe(503)
+		expect((await f.send({ ...f.manage, ...extra })).status).toBe(503)
+		f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
+		expect((await f.send({ ...f.buy, ...extra })).status).toBe(503)
 	}
 	// The customer names the user, but web sent an intent.
 	await refused(signedIn, { signupIntentId: intentId })
@@ -174,17 +203,14 @@ it.each(both)('expires the second checkout on %s', async (_, signedOut) => {
 
 it.each(both)('opens Manage for the second plan on %s, beside the ended one', async (_, signedOut) => {
 	const f = buyer(signedOut)
-	const current = {
-		...f.plan,
-		id: portal.subscriptionId,
-		metadata: f.order.metadata,
-		status: 'active',
-		ended_at: null,
-	}
+	const { current } = f
 	const show = (...data: object[]) => f.plans.mockResolvedValueOnce({ has_more: false, data })
 	show(current, f.plan)
 	expect((await f.send(f.manage)).status).toBe(200)
-	expect(f.openPortal).toHaveBeenCalledOnce()
+	// Looser than a sale on purpose: a canceled plan without its end date never hides the bill.
+	show(current, { ...f.plan, ended_at: null })
+	expect((await f.send(f.manage)).status).toBe(200)
+	expect(f.openPortal).toHaveBeenCalledTimes(2)
 	// The first plan again: a page opens for it only on the signed-out path.
 	if (signedOut) {
 		show({ ...f.plan, id: current.id }, { ...f.plan, id: 'sub_other' })
@@ -198,5 +224,5 @@ it.each(both)('opens Manage for the second plan on %s, beside the ended one', as
 		show(current, other)
 		expect((await f.send(f.manage)).status).toBe(503)
 	}
-	expect(f.openPortal).toHaveBeenCalledOnce()
+	expect(f.openPortal).toHaveBeenCalledTimes(2)
 })

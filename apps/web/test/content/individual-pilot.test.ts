@@ -727,14 +727,15 @@ function returning(own: object[] = [ownEnded], old: object[] = []) {
   const charges = vi.fn().mockResolvedValue({ data: [{ disputed: false }], has_more: false });
   Object.assign(api.stripe.charges, { list: charges });
   api.list.mockResolvedValue({ data: old.length > 0 ? [{ id: "old" }] : [], has_more: false });
-  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
-    data: id === customer.id ? own : old,
+  // As Stripe does, ended plans are left out unless all are asked for.
+  api.subscriptions.mockImplementation(async (query: { customer: string; status?: string }) => ({
+    data: query.status === "all" ? (query.customer === customer.id ? own : old) : [],
     has_more: false,
   }));
   api.read.mockImplementation(async (id: string) => ({ id, balance: 0 }));
   const read = (owner?: { userId: string; signupIntentId?: string }, paid?: string) =>
     billingOverlap(api.stripe, "buyer@example.test", customer.id, paid, undefined, owner);
-  return { ...api, charges, read };
+  return { ...api, charges, read, records: api.read };
 }
 it.each([
   ["a signed-in purchase", ownStamp, signedIn],
@@ -772,9 +773,20 @@ it.each([
     { ...signedOut, signupIntentId: otherIntent },
   ],
 ])("%s on their customer is still a conflict", async (_name, patch, owner) => {
-  const api = returning([ownEnded, { ...ownEnded, id: "sub_other", ...patch }]);
-  expect(await api.read(owner)).toBe("overlap");
-  expect(api.charges).not.toHaveBeenCalled();
+  const other = { ...ownEnded, id: "sub_other", ...patch };
+  // Alone, and beside one that is fine.
+  await mapInOrder([[other], [ownEnded, other]], async (plans) => {
+    const api = returning(plans);
+    expect(await api.read(owner)).toBe("overlap");
+    expect(api.charges).not.toHaveBeenCalled();
+  });
+});
+it("two ended plans of their own are no other billing either, unless the list is cut short", async () => {
+  const both = [ownEnded, { ...ownEnded, id: "sub_second", metadata: guestStamp }];
+  const api = returning(both);
+  expect(await api.read(signedOut)).toBe("none");
+  api.subscriptions.mockResolvedValue({ data: both, has_more: true });
+  expect(await api.read(signedOut)).toBe("overlap");
 });
 it("holds their own ended plan while anything is owed or was ever disputed", async () => {
   const api = returning();
@@ -808,6 +820,12 @@ it("an old-site plan beside their own ended one is still routed", async () => {
   // Only their own customer's charges are asked for, as today.
   expect(api.charges).toHaveBeenCalledOnce();
   expect(api.charges).toHaveBeenCalledWith({ customer: customer.id, limit: 100 });
+  // What the old customer owes counts too.
+  api.records.mockImplementation(async (id: string) => ({ id, balance: id === "old" ? 100 : 0 }));
+  expect(await api.read(signedIn)).toBe("owes");
+  // One of theirs on another customer is no exception: routing is asked about it.
+  const elsewhere = returning([ownEnded], [{ ...ownEnded, id: "sub_old", customer: "old" }]);
+  expect(await elsewhere.read(signedIn)).toBe("ended");
   const oldOnly = returning([], [endedPlan]);
   expect(await oldOnly.read(signedIn)).toBe("ended");
   expect(oldOnly.charges).not.toHaveBeenCalled();
@@ -817,13 +835,19 @@ it("an old-site plan beside their own ended one is still routed", async () => {
 it("opens Manage for a second plan on a signed-out purchase's customer, by our own rows", async () => {
   const api = fixture();
   const record = { ...customer, metadata: signupGuestCustomerMetadata(intentId) };
-  const first = { ...plan, id: "sub_first", status: "canceled", metadata: guestStamp };
+  const first = { ...endedPlan, id: "sub_first", customer: customer.id, metadata: guestStamp };
   api.read.mockResolvedValue(record);
   api.subscriptions.mockResolvedValue({ data: [plan, first], has_more: false });
   const open = (ours: boolean) =>
     membershipPortal(api.stripe, customer.id, plan.id, "account", undefined, async () => ours);
   expect(await open(true)).toBe(portalSession.url);
   expect(await open(false)).toBeNull();
+  // Looser than a sale on purpose: a canceled plan without its end date never hides the bill.
+  api.subscriptions.mockResolvedValueOnce({
+    data: [plan, { ...first, ended_at: null }],
+    has_more: false,
+  });
+  expect(await open(true)).toBe(portalSession.url);
   // A caller that brings no proof gets no page.
   expect(await membershipPortal(api.stripe, customer.id, plan.id, "account")).toBeNull();
   const beside = [
