@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
@@ -14,7 +15,10 @@ import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
-import { identityTokenIdentifiers } from "../src/signup/native-signup-identifiers";
+import {
+  identityTokenIdentifiers,
+  sendWindowIdentifier,
+} from "../src/signup/native-signup-identifiers";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
@@ -635,6 +639,112 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(await together(2, start)).toBe(2);
     expect(await together(2, start)).toBe(1);
     expect(await together(8, at(start, 16))).toBe(3);
+    warned.mockRestore();
+  });
+
+  it("requests at the same moment that hit a database deadlock still share three", async () => {
+    const warned = warnings();
+    const now = new Date();
+    const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ?? "";
+    // MySQL only renews this list when nobody has read it for a tenth of a second.
+    const waiting = async () =>
+      Number(
+        (
+          await rows(
+            "SELECT COUNT(*) AS n FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'",
+          )
+        )[0]?.["n"],
+      );
+    const untilWaiting = (count: number) =>
+      vi.waitFor(async () => expect(await waiting()).toBe(count), {
+        interval: 150,
+        timeout: 5_000,
+      });
+    // A real deadlock, every time: eight requests wait to write the first marker while
+    // another transaction holds it. That one is undone, all eight may go on at once,
+    // and MySQL ends all but one of them.
+    const burst = async (round: number) => {
+      const email = `limit-deadlock-${round}-${RUN}@example.invalid`;
+      await untilWaiting(0);
+      const holder = await pool().getConnection();
+      try {
+        await holder.beginTransaction();
+        await holder.query(
+          "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, 'sent-1', ?)",
+          [sendWindowIdentifier("signin-link-send", await suppressionHmac(email, key)), now],
+        );
+        const answers = Promise.all(
+          Array.from({ length: 8 }, () => allowEmail(auth(), "signin", email, now)),
+        );
+        await untilWaiting(8);
+        await holder.rollback();
+        return (await answers).filter(Boolean).length;
+      } finally {
+        await holder.rollback();
+        holder.release();
+      }
+    };
+    const allowed = await mapInOrder(
+      Array.from({ length: 10 }, (_, round) => round),
+      burst,
+    );
+    expect(allowed).toEqual(Array.from({ length: 10 }, () => 3));
+    const lines = warned.mock.calls.map(([line]) => String(line));
+    expect(lines.filter((line) => line.includes("email-limit-unavailable"))).toEqual([]);
+    warned.mockRestore();
+  }, 30_000);
+
+  it("a deadlock starts again from the read, four times at most; no other failure is tried again", async () => {
+    const now = new Date();
+    const base = auth();
+    const real = base.execute.bind(base);
+    const { tokenByIdentifier, createToken } = AUTH_QUERY_FINGERPRINTS;
+    let asked: string[] = [];
+    /** The first `times` tries to save a marker fail with this code. */
+    const failing = (code: string, times: number) => {
+      asked = [];
+      let left = times;
+      return new Proxy(base, {
+        get: (target, property) =>
+          property === "execute"
+            ? async (...args: Parameters<typeof real>) => {
+                const [statement] = args;
+                const sql = typeof statement === "string" ? statement : statement.sql;
+                asked.push(sql);
+                if (sql === createToken && left-- > 0)
+                  throw Object.assign(new Error("synthetic"), { code });
+                return real(...args);
+              }
+            : Reflect.get(target, property),
+      });
+    };
+    const warned = warnings();
+    const email = `limit-retry-${RUN}@example.invalid`;
+    expect(await allowEmail(failing("ER_LOCK_DEADLOCK", 3), "signin", email, now)).toBe(true);
+    expect(asked).toEqual(Array.from({ length: 4 }, () => [tokenByIdentifier, createToken]).flat());
+    // It was counted: two are left.
+    const more = () => allowEmail(base, "signin", email, now);
+    expect([await more(), await more(), await more()]).toEqual([true, true, false]);
+    expect(warned.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+    ]);
+
+    // After the last try the email goes, as when the markers can't be saved at all.
+    const line = '[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}';
+    warned.mockClear();
+    const other = `other-${email}`;
+    expect(await allowEmail(failing("ER_LOCK_DEADLOCK", 9), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(8);
+    await expect(
+      reserveSend(failing("ER_LOCK_DEADLOCK", 9), "signup-held-send", other, now),
+    ).rejects.toBeInstanceOf(SendWindowError);
+    expect(asked).toHaveLength(8);
+    // A lock that takes too long already kept someone waiting.
+    expect(await allowEmail(failing("ER_LOCK_WAIT_TIMEOUT", 1), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(await allowEmail(failing("ECONNRESET", 1), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(warned.mock.calls).toEqual([[line], [line], [line]]);
     warned.mockRestore();
   });
 
