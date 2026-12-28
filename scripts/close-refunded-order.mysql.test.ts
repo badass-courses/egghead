@@ -1359,6 +1359,9 @@ void test("someone else's ended plan on their customer stops a new one", async (
   held.state.plans.push({
     ...held.plan,
     id: `sub_else${held.n}`,
+    // Over in every way but whose it is.
+    status: "canceled",
+    ended_at: secondsAgo(3600),
     metadata: { ...held.plan.metadata, userId: "someone-else" },
   });
   const done = await (await close(held)).apply();
@@ -1475,6 +1478,19 @@ for (const [failing, warning] of [
     assert.deepEqual(done.buyAgain, { address: "unread" });
     assert.ok(printed.some((line) => line.includes(`warning=${warning} `)));
   });
+void test("a customer Stripe no longer finds never hides the close", async () => {
+  const { held } = await liveBuyer();
+  const { apply } = await close(held);
+  held.state.before = async (read) => {
+    if (read === "customers.retrieve" && (await auditOf(held)).length > 0)
+      throw outage({ code: "resource_missing" });
+  };
+  printed.length = 0;
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "unread" });
+  assert.ok(printed.some((line) => line.includes('alert=plan-customer-missing {"read":"owner"}')));
+});
 // Three checks look at the customer: whose plans these are, what they owe, and checkout's
 // own. The first two say so when they fail. Failing each look in turn proves the third.
 void test("when only checkout's own look at their customer fails, that is no answer either", async () => {

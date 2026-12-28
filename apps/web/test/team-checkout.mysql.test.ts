@@ -77,6 +77,7 @@ import {
   checkoutAnnouncer,
   handleCheckoutSessionCompleted,
   runCheckoutCreation,
+  alertOnCheckoutRetriesExhausted,
 } from "../src/inngest/stripe-subscription";
 import {
   builderTeamCheckout,
@@ -131,7 +132,7 @@ import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
 import { FixedMessageError, SubscriptionDataError } from "../src/subscriptions/alerts";
-import { EndedPlanUnreadError } from "../src/subscriptions/pilot";
+import { EndedPlanUnreadError, MissingCustomerError } from "../src/subscriptions/pilot";
 import { NonRetriableError } from "inngest";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
@@ -5116,10 +5117,11 @@ async function returningBuyer(signedOut: boolean) {
     /** The one path Stripe refuses to show. */
     unread: "",
     /** Closing a page goes wrong: Stripe refuses, or it closes and the answer gets
-     * lost on the way to builder or to web. */
-    closing: "" as "" | "refused" | "lost to builder" | "lost to web",
-    /** Stripe has no such customer. */
-    missing: false,
+     * lost on the way to builder or to web. Or they pay just before it arrives. */
+    closing: "" as "" | "refused" | "lost to builder" | "lost to web" | "paid first",
+    /** Stripe has no such customer: from the start, or only by the time their plans
+     * are listed. */
+    missing: "" as "" | "always" | "later",
     /** The customer was deleted at Stripe. */
     deleted: false,
     /** The next page opens, but its answer never arrives. The `earlier` release asked
@@ -5232,7 +5234,11 @@ async function returningBuyer(signedOut: boolean) {
       const url = new URL(request.url);
       const path = url.pathname.replace("/v1/", "");
       const [last = ""] = path.split("/").toReversed();
-      if (stripeState.missing && path === `customers/${customerId}`)
+      if (
+        stripeState.missing &&
+        ((path === `customers/${customerId}` && stripeState.missing === "always") ||
+          url.searchParams.get("customer") === customerId)
+      )
         return Response.json(
           { error: { type: "invalid_request_error", code: "resource_missing" } },
           { status: 404 },
@@ -5246,7 +5252,10 @@ async function returningBuyer(signedOut: boolean) {
         if (last === "expire") {
           if (stripeState.closing === "refused")
             return Response.json({ error: { type: "api_error" } }, { status: 500 });
-          expect(session["status"]).toBe("open");
+          if (stripeState.closing === "paid first")
+            Object.assign(session, { status: "complete", payment_status: "paid", url: null });
+          if (session["status"] !== "open")
+            return Response.json({ error: { type: "invalid_request_error" } }, { status: 400 });
           Object.assign(session, { status: "expired", url: null });
           if (stripeState.closing === "lost to builder")
             throw new TypeError("synthetic lost answer");
@@ -5371,6 +5380,7 @@ async function returningBuyer(signedOut: boolean) {
     sessions.set(session.id, { ...session, customer: customer(), subscription: asStripe(plan) });
     return { session, plan };
   }
+  let delivered: unknown;
   /** Web's delivery runs on a paid order. */
   async function pay(paid: PaidOrder, sub: string) {
     const { session } = charge(paid, sub);
@@ -5382,6 +5392,7 @@ async function returningBuyer(signedOut: boolean) {
       livemode: true,
       data: { object: session },
     };
+    delivered = event;
     return runCheckoutCreation(
       event,
       {
@@ -5587,6 +5598,8 @@ async function returningBuyer(signedOut: boolean) {
       Object.assign(plan, { status, ended_at: null });
     },
     pay,
+    /** Stripe's event for the last paid order. */
+    delivered: () => delivered,
     /** They pay on the page that was opened last, and web hasn't heard yet. */
     payPage(sub: string) {
       const page = sessions.get(`cs_live_again${opened.length - 1}${id}`);
@@ -5615,10 +5628,16 @@ const someoneElses = async (f: ReturningBuyer) => ({
   userId: "someone-else",
 });
 
-/** What another person's signed-out purchase stamps: an intent, and no user. */
-function strangersGuestPlan(f: ReturningBuyer) {
+/** What another person's signed-out purchase stamps: an intent, and no user. We know
+ * that purchase, and whose it was. */
+async function strangersGuestPlan(f: ReturningBuyer) {
+  const signupIntentId = randomUUID();
+  await f.pool.query(
+    "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, userId, expiresAt) VALUES (?, ?, 'fulfilled', 1, ?, UTC_TIMESTAMP(3) + INTERVAL 1 DAY)",
+    [randomBytes(32).toString("hex"), signupIntentId, `stranger-${f.id}`],
+  );
   const { metadata } = hostedSignupCheckout({
-    signupIntentId: randomUUID(),
+    signupIntentId,
     productId: PRO_PRODUCT,
     priceId: `${PRO_PRODUCT}-annual`,
     country: "US",
@@ -5797,6 +5816,40 @@ describe.each([
       f.stripeState.unread = "";
       expect(await f.pay(order, f.second)).toMatchObject({ status: "active", seatCount: 1 });
       expect(await f.seat(f.second)).toBe(true);
+    },
+  );
+
+  it.each([
+    // The first read of the customer fails, before anybody asks about plans.
+    ["always", []],
+    ["later", ['[egghead-subscriptions] alert=plan-customer-missing {"read":"plans"}']],
+  ] as const)(
+    "alarms Support when Stripe can't find a paid order's customer (%s)",
+    async (missing, lines) => {
+      const f = await returningBuyer(signedOut);
+      await f.end(f.first)();
+      const order = await f.order();
+      f.stripeState.missing = missing;
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => errors.mockRestore());
+      const error = await f.pay(order, f.second).catch((failed: unknown) => failed);
+      if (missing === "later") expect(error).toBeInstanceOf(MissingCustomerError);
+      else expect(error).toMatchObject({ code: "resource_missing" });
+      expect(error).not.toBeInstanceOf(NonRetriableError);
+      expect(errors.mock.calls).toEqual(lines.map((line) => [line]));
+      // Inngest tries again, and then says that somebody paid.
+      await alertOnCheckoutRetriesExhausted({
+        error,
+        event: { data: { event: { data: { stripeEvent: f.delivered() } } } },
+      });
+      const detail = {
+        sessionSuffix: checkoutSupportReference(`cs_live_${f.second}`),
+        reason: "retries-exhausted",
+      };
+      expect(errors).toHaveBeenLastCalledWith(
+        `[egghead-subscriptions] alert=paid-checkout-without-access ${JSON.stringify(detail)}`,
+      );
+      expect(await f.seat(f.second)).toBe(false);
     },
   );
 
@@ -6074,8 +6127,20 @@ describe.each([
       reason: "billing-elsewhere",
     });
     expect(causes()).toEqual(["stripe-history"]);
-    // Paid a moment later, after the billing check: the close finds it out.
+    // Paid a moment later, after the billing check: builder reads the page first.
     f.plans.pop();
+    expect(await f.buy("/courses/synthetic")).toEqual({
+      status: "refused",
+      reason: "checkout-pending",
+    });
+    expect(f.statuses()).toEqual(["complete"]);
+  });
+
+  it("opens no second page when they pay just before the close, and Stripe refuses it", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    f.stripeState.closing = "paid first";
     expect(await f.buy("/courses/synthetic")).toEqual({
       status: "refused",
       reason: "checkout-pending",
@@ -6101,7 +6166,7 @@ describe.each([
     ],
     [
       "another signed-out purchase's ended plan is on their customer",
-      (f: ReturningBuyer) => beside(f, strangersGuestPlan(f)),
+      async (f: ReturningBuyer) => beside(f, await strangersGuestPlan(f)),
       "stripe",
     ],
     ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe"],
@@ -6160,7 +6225,7 @@ describe.each([
   it("sends them to Support when Stripe doesn't have their customer", async () => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
-    f.stripeState.missing = true;
+    f.stripeState.missing = "always";
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     onTestFinished(() => errors.mockRestore());
     const causes = refusalLog();
