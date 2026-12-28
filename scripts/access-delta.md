@@ -245,7 +245,9 @@ A second person compares all four with the record of the import that has to go.
 
 **3. Read the line that starts with `Import planned`,** as described below. It has the same date and number of changes, and then how much is left alone. Above 5 percent, stop and ask the desk.
 
-**4. The real run.** Paste the hash and the database name that the second person approved. Don't let the shell read them from the file, because then they always match:
+**4. Is everybody it calls blocked really that person?** If `blockedPeople` in the output isn't 0, the private file `$OUT/cursor.json.rollback-check.json` has their account ids under `blockedPeople`. For each one, a person looks up the account and compares its address and name with the erasure request. If the import linked somebody to the wrong Rails id, the undo takes them for the person who has that id, and ends their access. If one doesn't fit, stop and ask the desk.
+
+**5. The real run.** Paste the hash and the database name that the second person approved. Don't let the shell read them from the file, because then they always match:
 
 ```sh
 pnpm access:delta:rollback --plan "$OUT/plan.json" --applied "$OUT/cursor.json" --apply \
@@ -254,7 +256,7 @@ pnpm access:delta:rollback --plan "$OUT/plan.json" --applied "$OUT/cursor.json" 
 
 Was the import a canary with `--only-users`? Then add the same `--only-users <file>` to both commands. An import made with another file is refused.
 
-**5. Look at the exit code** (`echo $?`) and go on with the table below.
+**6. Look at the exit code** (`echo $?`) and go on with the table below.
 
 **What comes back, and what stays:**
 
@@ -262,7 +264,7 @@ Was the import a canary with `--only-users`? Then add the same `--only-users <fi
 - **People and teams the import created stay**, and the private file lists them. Without a grant they give nothing, the next import finds them again by their Rails id, and somebody may have bought something with such an account since.
 - A sign-in since the import counts as no change: `emailVerified` may have got a date or a later one, and it keeps that. When the undo gives somebody their old address back, that address also gets its own old date back, because the new one is proof for the other address. An earlier or an empty date is a change like any other. An import from before this rule has no hash for it in its cursor, so there a sign-in leaves that person's row alone.
 - **A row that changed since the import stays as it is now**, for example because the plan renewed: that date is newer than the import. If the row now gives less than before the import, the people it reaches also lose nothing else in this undo, and they still get what gives them more. A row that gives as much as before, or more, holds nothing back.
-- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. The exception is a grant of theirs that names their team too: it lets the whole team in, so it stays when a colleague may lose nothing else. All of it is listed. A grant that the import moved from somebody else to them goes back. The grant of a team comes back when somebody who has a seat there after the undo is not on the list. A seat the import added or opened for somebody on the list ends, also when their team is in use. A seat the import moved from one team to another stays where it is, because its old state would give them a seat too. Every open seat of theirs in a team with a live grant of the import is listed (`blockedSeats`).
+- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. The exception is a grant of theirs that names their team too: it lets the whole team in, so it stays when a colleague may lose nothing else. All of it is listed. A grant that the import moved from somebody else to them goes back. The grant of a team comes back when somebody who has a seat there after the undo is not on the list. A seat the import added or opened for somebody on the list ends, also when their team is in use. A seat the import moved from one team to another stays where it is, because its old state would give them a seat too. Every open seat of theirs in a team with a live grant of the import is listed (`blockedSeats`). So is every other open seat or live grant that the undo put back (`blockedStillIn`): they came onto the list after that, or the import had only made it longer.
 
 **The order.** Nobody who has access both before and after the import is without it at any point where the run can stop:
 
@@ -272,7 +274,7 @@ Was the import a canary with `--only-users`? Then add the same `--only-users <fi
 4. `rest`: rows whose old state gives less or the same.
 5. `remove`: first the grants the import added, then the other seats it opened. A grant that is renewed until its turn then still finds its seats.
 
-**The line `Import planned … Left alone: …`** says which import this is, how many of its changes were written, how many rows and people would be left alone, out of how many, and why. **Above about 5 percent of either, stop and ask the desk before `--apply`.** A few renewals are normal. Many changed rows mean that something else wrote to them, and then most people don't get their old access back from this command. The real run prints the same line before it writes. If it also names seats that have to be ended after the undo, leave them alone until then: a seat you end now counts as a row somebody changed.
+**The line `Import planned … Left alone: …`** says which import this is, how many of its changes were written, how many rows and people would be left alone, out of how many, and why. **Above about 5 percent of either, stop and ask the desk before `--apply`.** A few renewals are normal. Many changed rows mean that something else wrote to them, and then most people don't get their old access back from this command. The real run prints the same line before it writes. If it also names seats and grants that have to be ended after the undo, leave them alone until then: one you end now counts as a row somebody changed.
 
 The private file `<cursor>.rollback-check.json` (a dry run) or `<cursor>.rollback.json` names every row. In `left`, rows that gave more before the import come first (`gaveMore`), because somebody could be missing access there:
 
@@ -283,7 +285,7 @@ The private file `<cursor>.rollback-check.json` (a dry run) or `<cursor>.rollbac
 
 `kept` has the rows that stay because of those: taking them away could leave somebody without access they had before. `endedSince` has grants whose old end has passed since the import. They come back, and they give nothing any more.
 
-Every batch locks its rows and looks at all of this again. When something moved, that batch writes nothing, and the command looks at everything again and goes on. After five times in a row without a batch in between, it stops with exit 3. **To go on after a stop, run the same command again.** What is left is read from the database, not from the file. Every run takes the Rails ids the import wrote from `plan.json`, so it finds the same people on the block list, also when the grant with that id is gone already.
+Every batch locks its rows and looks at all of this again. When something moved, that batch writes nothing, and the command looks at everything again and goes on. After five times in a row without a batch in between, it stops with exit 3. **To go on after a stop, run the same command again.** What is left is read from the database, not from the file. Every run takes the addresses and Rails ids the import wrote from `plan.json`, so it finds the same people on the block list, also when the row that had them is gone or put back already.
 
 | Exit | What it means                                                                                                                                                                                                                            | What to do                                                                                                                                                                                         |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -297,7 +299,7 @@ Every batch locks its rows and looks at all of this again. When something moved,
 
 **Never give access back to somebody on the block list,** also when their plan still runs at Stripe. They asked to be erased. Take that plan to the desk. Those rows have `blocked: true`.
 
-1. `blockedSeats`: to the desk, first of all. That person has access through their team now, and each of these seats has to be ended.
+1. `blockedSeats` and `blockedStillIn`: to the desk, first of all. These people have access now, through their team or a grant of their own, and each of these rows has to be ended.
 2. Every other row that stayed and is about somebody on the block list: to the desk, **to end what still gives access, never to give anything back.** These are the rows in `left` and `kept` with `blocked: true`, and those in `blocked` with `restored: "nothing"`. A seat the import moved to another team is among the last ones. A row in `kept` lets a colleague in too: the colleague needs their own access back first, and then it has to be ended.
 
 The other steps are only for rows with `blocked: false`:

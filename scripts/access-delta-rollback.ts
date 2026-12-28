@@ -14,7 +14,6 @@ import {
 import { undoForOps, rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
 import {
   checkUndo,
-  importedIdsIn,
   UNDO_BATCH_SIZE,
   UNDO_MAX_GROUP,
   undoExitCode,
@@ -57,28 +56,35 @@ function leftAlone({ left, kept, people, rows }: UndoCheck) {
   );
 }
 
-const seatsToEnd = ({ blockedSeats }: UndoCheck) =>
-  blockedSeats.length === 0
+/** What still lets people on the block list in once the undo is through. Empty: nothing. */
+const stillLetsIn = ({ blockedSeats, blockedStillIn }: UndoCheck) =>
+  blockedSeats.length + blockedStillIn.length === 0
     ? ""
-    : `To be ended now, by the desk: ${blockedSeats.length} seats of people on the block list, in teams with a live grant (blockedSeats). `;
+    : `${blockedSeats.length + blockedStillIn.length} seats and grants of people on the block list ` +
+      `(blockedSeats ${blockedSeats.length}, blockedStillIn ${blockedStillIn.length})`;
+
+const toEndNow = (check: UndoCheck) =>
+  stillLetsIn(check) === "" ? "" : `To be ended now, by the desk: ${stillLetsIn(check)}. `;
 
 /** Which import this is comes first. Two imports in two folders look the same otherwise. */
 const importIn = (plan: DeltaPlanFile, cursor: ApplyCursor) =>
   `Import planned ${plan.generatedAt}, ${cursor.appliedOps} of ${plan.ops.length} changes written. `;
 
-/** Before the undo such a seat has to stay: ended now, it counts as a row somebody changed. */
+/** Before the undo they have to stay: ended now, one counts as a row somebody changed. */
 const firstLook = (which: string, check: UndoCheck) =>
   which +
   leftAlone(check) +
-  (check.blockedSeats.length === 0
+  (stillLetsIn(check) === ""
     ? ""
-    : ` After the undo, ${check.blockedSeats.length} seats of people on the block list have to be ended (blockedSeats). Don't do it yet.`);
+    : ` After the undo, the desk has to end ${stillLetsIn(check)}. Don't do it yet.`);
 
 /** Counts only, each one named here: the ids are in the private file. */
 function counts(check: UndoCheck) {
   const { left, blocked, stay } = check;
   return {
+    blockedPeople: check.blockedPeople.length,
     blockedSeats: check.blockedSeats.length,
+    blockedStillIn: check.blockedStillIn.length,
     left: byReason(left),
     leftThatGaveMore: left.filter((row) => row.gaveMore).length,
     leftOfBlocked: left.filter((row) => row.blocked).length,
@@ -193,13 +199,13 @@ async function main() {
       );
   };
   const importedAt = Date.parse(plan.generatedAt);
-  const importedIds = importedIdsIn(plan.ops);
+  const { ops } = plan;
   const which = importIn(plan, cursor);
   let start: UndoCheck | null = null;
   let progress: UndoProgress | null = null;
   try {
     if (!values.apply) {
-      const check = await checkUndo(db, cursor.undoRows, { batchSize, importedAt, importedIds });
+      const check = await checkUndo(db, cursor.undoRows, { ops, batchSize, importedAt });
       await save(checkFile, { start: check });
       console.log(firstLook(which, check));
       report({ start: counts(check) });
@@ -208,9 +214,9 @@ async function main() {
       return;
     }
     const result = await undoImport(db, cursor.undoRows, {
+      ops,
       batchSize,
       importedAt,
-      importedIds,
       ...(maxBatches === undefined ? {} : { maxBatches }),
       onStart: (check) => {
         start = check;
@@ -243,7 +249,7 @@ async function main() {
     } else if (process.exitCode === 2) {
       console.error(
         `access-delta-rollback: finished, but not everybody has their access of before the import. ` +
-          `${leftAlone(result.end)} ${seatsToEnd(result.end)}Look at "end" in ${undoFile}`,
+          `${leftAlone(result.end)} ${toEndNow(result.end)}Look at "end" in ${undoFile}`,
       );
     }
   } catch (error) {

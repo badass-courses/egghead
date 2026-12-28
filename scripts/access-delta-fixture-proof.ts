@@ -163,7 +163,7 @@ async function main() {
       console.log(`Seed/apply: ${cursor.appliedOps} ops, ${cursor.undoRows.length} touched rows`);
       const afterApplyRows = await snapshot();
       const afterApply = rowHash(afterApplyRows);
-      const review = await checkUndo(db, cursor.undoRows);
+      const review = await checkUndo(db, cursor.undoRows, { ops: plan.ops });
       assert.deepEqual([review.refused, review.left, review.kept], [[], [], []]);
       assert.equal(rowHash(await snapshot()), afterApply, "dry run stable");
       // A row somebody edits while the undo runs stays as it is, and the rest goes on.
@@ -182,6 +182,7 @@ async function main() {
         ]);
       const nothingLeft = { close: 0, give: 0, swap: 0, rest: 0, remove: 0 };
       const passed = await undoImport(db, cursor.undoRows, {
+        ops: plan.ops,
         batchSize: 5,
         onProgress: async ({ batches }) => {
           if (batches.length === 1) await edit("raced-fixture");
@@ -196,7 +197,7 @@ async function main() {
       assert.deepEqual(kept, [{ sourceId: "raced-fixture" }], "the edit stays");
       // Only this rehearsal may put its own edit back.
       await edit(source.sourceId);
-      const undone = await undoImport(db, cursor.undoRows);
+      const undone = await undoImport(db, cursor.undoRows, { ops: plan.ops });
       assert.ok(undone.end);
       assert.deepEqual(undone.end.open, nothingLeft);
       assert.deepEqual([undone.end.refused, undone.end.left, undone.end.kept], [[], [], []]);

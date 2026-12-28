@@ -28,9 +28,13 @@ import {
   type UndoRow,
 } from "../apps/web/src/access/rails-access-delta-rollback";
 import {
-  importedIdsIn,
+  checkUndo,
   undoExitCode,
+  undoImport,
+  UndoRowChangedError,
+  UndoStoppedError,
   type UndoCheck,
+  type UndoOptions,
   type UndoStep,
 } from "../apps/web/src/access/rails-access-delta-undo";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
@@ -208,6 +212,16 @@ const leftIn = (check: UndoCheck | null | undefined) =>
 const keptIn = (check: UndoCheck | null | undefined) => check?.kept.map(({ id }) => id).toSorted();
 const restoredIn = (rows: UndoCheck["blocked"]) =>
   rows.map(({ id, restored }) => `${id} ${restored}`);
+const idsOf = (rows: readonly { readonly id: string }[] = []) => rows.map(({ id }) => id);
+type Database = Parameters<typeof undoImport>[0];
+type SomeOptions = Omit<UndoOptions, "ops"> & Partial<Pick<UndoOptions, "ops">>;
+/** `ops` has to be given, and only a few tests are about it. */
+const undo = {
+  checkUndo: (db: Database, rows: readonly UndoRow[], options: SomeOptions) =>
+    checkUndo(db, rows, { ops: [], ...options }),
+  undoImport: (db: Database, rows: readonly UndoRow[], options: SomeOptions) =>
+    undoImport(db, rows, { ops: [], ...options }),
+};
 const seatFields = z.object({
   hasAccountMemberRole: z.boolean(),
   memberRoleClearedBy: z.string().optional(),
@@ -221,8 +235,10 @@ void test("the exit code: refused, stopped, somebody has to look, or as before",
     left: [],
     kept: [],
     people: { all: 1, leftAlone: 0 },
+    blockedPeople: ["p1"],
     blocked: [],
     blockedSeats: [],
+    blockedStillIn: [],
     endedSince: [],
     stay: [{ table: "egghead_User", id: "made" }],
     refused: [],
@@ -242,6 +258,7 @@ void test("the exit code: refused, stopped, somebody has to look, or as before",
     { left: [{ ...row, reason: "changed", gaveMore: false, blocked: false }] },
     { kept: [{ ...row, blocked: false }] },
     { blockedSeats: [{ table: "egghead_OrganizationMembership", id: "s1" }] },
+    { blockedStillIn: [row] },
     ...(["close", "give", "swap", "rest", "remove"] as const).map((step) => ({
       open: { ...clean.open, [step]: 1 },
     })),
@@ -251,51 +268,6 @@ void test("the exit code: refused, stopped, somebody has to look, or as before",
   // `less`: their old state is back, because it only takes what the import gave. So that is
   // as before, and nobody has to look.
   assert.equal(undoExitCode(clean, { ...clean, blocked: [{ ...row, restored: "less" }] }), 0);
-});
-
-void test("the Rails ids an import wrote, by account", () => {
-  const user = {
-    id: "made",
-    email: "made@example.test",
-    name: "made",
-    role: "user",
-    fields: {},
-    emailVerified: null,
-    image: null,
-    createdAt: null,
-  };
-  const membership = {
-    id: "s1",
-    organizationId: "t1",
-    userId: "p3",
-    invitedById: "p3",
-    role: "member",
-    fields: { legacyRailsUserId: "93" },
-    createdAt: null,
-  };
-  const entitlement = {
-    id: "g1",
-    entitlementType: "egghead_all_access_subscription",
-    userId: "p4",
-    organizationId: null,
-    organizationMembershipId: null,
-    sourceType: "rails_gift",
-    sourceId: "g1",
-    metadata: { railsUserId: "94" },
-    expiresAt: null,
-    createdAt: null,
-  };
-  const ops: DeltaOp[] = [
-    { kind: "user_create", key: "1", railsUserId: "91", user },
-    { kind: "user_link", key: "2", railsUserId: "92", userId: "p2" },
-    { kind: "membership_create", key: "3", membership, reasons: [] },
-    { kind: "entitlement_grant", key: "4", entitlement, reasons: [] },
-    { kind: "entitlement_revoke", key: "5", entitlementId: "g2" },
-  ];
-  assert.deepEqual(
-    importedIdsIn(ops).map(({ userId, railsUserId }) => `${userId} ${railsUserId}`),
-    ["made 91", "p2 92", "p3 93", "p4 94"],
-  );
 });
 
 void test("an import stops once its undo has started, whatever else is wrong with that file", async () => {
@@ -389,10 +361,8 @@ void describe(
   "undo an import in batches",
   { skip: mysqlUrl ? false : "set ACCESS_DELTA_MYSQL_URL" },
   () => {
-    type Undo = typeof import("../apps/web/src/access/rails-access-delta-undo");
     type Store = typeof import("../apps/web/src/access/rails-access-delta-store");
     type Evaluate = typeof import("../apps/web/src/access/evaluate");
-    let undo: Undo;
     let store: Store;
     let evaluate: Evaluate;
     let run: typeof import("./access-delta-run");
@@ -416,7 +386,6 @@ void describe(
       process.env["DATABASE_URL"] = url;
       process.env["EGGHEAD_RUNTIME"] = "local";
       process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = KEY;
-      undo = await import("../apps/web/src/access/rails-access-delta-undo");
       store = await import("../apps/web/src/access/rails-access-delta-store");
       evaluate = await import("../apps/web/src/access/evaluate");
       run = await import("./access-delta-run");
@@ -1068,13 +1037,13 @@ void describe(
               return Reflect.get(target, property, receiver);
             return () => {
               failures++;
-              return Promise.reject(new undo.UndoRowChangedError("moved"));
+              return Promise.reject(new UndoRowChangedError("moved"));
             };
           },
         });
       await assert.rejects(
         undo.undoImport(failing([1, 2, 3, 4, 5, 6]), rows, { now }),
-        undo.UndoStoppedError,
+        UndoStoppedError,
       );
       assert.equal(failures, 6);
       assert.deepEqual(await images(), importedRows);
@@ -2140,7 +2109,7 @@ void describe(
         },
       );
       await blockP1();
-      const importedIds = undo.importedIdsIn([
+      const ops: DeltaOp[] = [
         {
           kind: "entitlement_grant",
           key: "4:entitlement_grant:added",
@@ -2158,10 +2127,10 @@ void describe(
           },
           reasons: [],
         },
-      ]);
+      ];
       await [1, 2].reduce(async (previous, time) => {
         await previous;
-        const { end } = await undo.undoImport(db, gone, { now, importedIds });
+        const { end } = await undo.undoImport(db, gone, { now, ops });
         assert.deepEqual(
           [end?.blocked.map(({ id, restored }) => [id, restored]), end?.open],
           [[["closed", "nothing"]], nothingLeft],
@@ -2169,6 +2138,142 @@ void describe(
         );
         assert.equal((await access()).get("p1")?.size, 0, `run ${time}`);
       }, Promise.resolve());
+    });
+
+    void test("access that was back before somebody came onto the list is listed", async () => {
+      const [p1, p2] = [person("p1"), person("p2")];
+      const world = (deletedAt: string | null): World => ({
+        egghead_User: [p1, p2],
+        egghead_Organization: [team("t1"), team("t2")],
+        egghead_OrganizationMembership: [
+          seat("s1", "p1", "t1", deletedAt === null),
+          seat("s2", "p1", "t2", deletedAt === null),
+        ],
+        egghead_Entitlement: [
+          grant("g1", { userId: "p1", deletedAt }),
+          grant("g2", { userId: "p2", deletedAt }),
+          // Before the import it had ended already.
+          grant("ended", { userId: "p1", expiresAt: deletedAt === null ? PAST : LATER }),
+          grant("teams", { organizationId: "t2", deletedAt }),
+        ],
+      });
+      const rows = await imported(world(null), world(PAST));
+      const first = await undo.undoImport(db, rows, { now });
+      assert.deepEqual([first.end?.blockedPeople, first.end?.blockedStillIn], [[], []]);
+      assert.equal(first.end && undoExitCode(first.start, first.end), 0);
+      await blockAddress("p1@example.test");
+      const { start, end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual([end?.blockedPeople, end?.blocked, end?.open], [["p1"], [], nothingLeft]);
+      // The seat in t2 is already in the other list.
+      assert.deepEqual(
+        [idsOf(end?.blockedStillIn).toSorted(), idsOf(end?.blockedSeats)],
+        [["g1", "s1"], ["s2"]],
+      );
+      assert.equal(end && undoExitCode(start, end), 2);
+
+      // Their old state is back, because it gives less. It runs all the same.
+      await query("DELETE FROM egghead_ErasureSuppression");
+      const until = (expiresAt: string): World => ({
+        ...onlyPerson(p1),
+        egghead_Entitlement: [grant("g1", { userId: "p1", expiresAt })],
+      });
+      const shorter = await imported(until(SOONER), until(LATER));
+      await blockAddress("p1@example.test");
+      const less = await undo.undoImport(db, shorter, { now });
+      assert.deepEqual(restoredIn(less.start.blocked), ["g1 less"]);
+      // Also in the first look, which says what will be so.
+      for (const check of [less.start, less.end])
+        assert.deepEqual([idsOf(check?.blockedStillIn), check?.blockedSeats], [["g1"], []]);
+      assert.equal(less.end && undoExitCode(less.start, less.end), 2);
+    });
+
+    void test("somebody who comes onto the list during the undo, by an id only another row has", async () => {
+      const other = (expiresAt: string) =>
+        grant("other", { userId: "p1", metadata: { railsUserId: "77" }, expiresAt });
+      const rows = await imported(
+        {
+          ...onlyPerson(person("p1")),
+          egghead_Entitlement: [grant("closed", { userId: "p1" }), other(PAST)],
+        },
+        {
+          ...onlyPerson(person("p1")),
+          egghead_Entitlement: [grant("closed", { userId: "p1", deletedAt: PAST }), other(LATER)],
+        },
+      );
+      const { start, progress, end } = await undo.undoImport(db, rows, {
+        batchSize: 1,
+        now,
+        onProgress: async ({ batches }) => {
+          if (batches.length === 0) await blockAddress("p1@example.test", "91");
+        },
+      });
+      assert.deepEqual([start.blockedPeople, end?.blockedPeople], [[], ["p1"]]);
+      assert.deepEqual(
+        progress.batches.map(({ step }) => step),
+        ["rest"],
+      );
+      assert.deepEqual(
+        [restoredIn(end?.blocked ?? []), end?.blockedStillIn],
+        [["closed nothing"], []],
+      );
+      assert.equal((await access()).get("p1")?.size, 0);
+    });
+
+    void test("somebody blocked by the address the import gave them, after a run put the old one back", async () => {
+      const world = (email: string, seats: readonly Row[]): World => ({
+        egghead_User: [person("p1", { email })],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: [],
+      });
+      const rows = await imported(
+        world("p1@example.test", []),
+        world("new1@example.test", [seat("s1", "p1", "t1")]),
+      );
+      await query(
+        "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+      );
+      const ops: DeltaOp[] = [
+        {
+          kind: "user_email_update",
+          key: "1:user_email_update:p1",
+          userId: "p1",
+          railsUserId: "91",
+          email: "new1@example.test",
+          previousEmail: "p1@example.test",
+        },
+      ];
+      const first = await undo.undoImport(db, rows, { now, ops });
+      assert.deepEqual(leftIn(first.end), ["s1 in_use"]);
+      const [p1] = await query("SELECT email FROM egghead_User");
+      assert.equal(p1?.["email"], "p1@example.test");
+      await blockAddress("new1@example.test");
+      const { end } = await undo.undoImport(db, rows, { now, ops });
+      assert.deepEqual([end?.blockedPeople, end?.left, end?.open], [["p1"], [], nothingLeft]);
+      assert.equal((await access()).get("p1")?.size, 0);
+    });
+
+    void test("somebody who comes off the list during the undo gets theirs back, and it says so", async () => {
+      const world = (deletedAt: string | null): World => ({
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: [
+          grant("g1", { userId: "p1", deletedAt }),
+          grant("g2", { userId: "p2", deletedAt }),
+        ],
+      });
+      const rows = await imported(world(null), world(PAST));
+      await blockAddress("p1@example.test");
+      const { start, progress, end } = await undo.undoImport(db, rows, {
+        now,
+        onProgress: async ({ batches }) => {
+          if (batches.length === 1) await query("DELETE FROM egghead_ErasureSuppression");
+        },
+      });
+      assert.deepEqual(restoredIn(start.blocked), ["g1 nothing"]);
+      assert.deepEqual([progress.blocked, progress.written, end?.blocked], [[], 2, []]);
+      assert.equal((await access()).get("p1")?.size, 1);
     });
 
     void test("a row of somebody blocked that stays after all is no longer called put back", async () => {
@@ -2984,17 +3089,26 @@ void describe(
       });
       const rows = await imported(world(null), world(PAST));
       await blockAddress("p1@example.test");
-      await commandLineFor(rows, async ({ applyArgs, cli }) => {
+      await commandLineFor(rows, async ({ applied, applyArgs, cli }) => {
         const dry = await cli([]);
         const real = await cli(applyArgs);
         assert.deepEqual([dry.code, real.code], [0, 2], real.err);
         for (const { out } of [dry, real])
           assert.match(
             out,
-            /^Import planned [\dT:.-]+Z, (\d+) of \1 changes written\. Left alone: 0 of .*\. After the undo, 1 seats .* \(blockedSeats\)\. Don't do it yet\.\n/,
+            /^Import planned [\dT:.-]+Z, (\d+) of \1 changes written\. Left alone: 0 of .*\. After the undo, the desk has to end 1 seats and grants .* \(blockedSeats 1, blockedStillIn 0\)\. Don't do it yet\.\n/,
           );
-        assert.match(real.err, /To be ended now, by the desk: 1 seats/);
+        assert.match(
+          real.err,
+          /To be ended now, by the desk: 1 seats and grants .* \(blockedSeats 1, blockedStillIn 0\)\. /,
+        );
         assert.doesNotMatch(real.err, /yet/);
+        // Whom it takes for blocked is for a person to check. The output only has the number.
+        assert.match(dry.out, /"start":\{"blockedPeople":1,/);
+        assert.match(
+          await readFile(`${applied}.rollback-check.json`, "utf8"),
+          /"blockedPeople": \[\s*"p1"\s*\]/,
+        );
       });
     });
 
