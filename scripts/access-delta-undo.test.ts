@@ -387,6 +387,82 @@ void describe(
       assert.ok(largest > 1);
     });
 
+    void test("a new grant goes only after the old one is back", async () => {
+      const world = (grants: readonly Row[]): World => ({
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: grants,
+      });
+      const fresh = grant("g2", { userId: "p1" });
+      const cases: [string, Row, Row, string[]][] = [
+        [
+          "the import closed the old one",
+          grant("g1", { userId: "p1" }),
+          grant("g1", { userId: "p1", deletedAt: PAST }),
+          ["give", "remove"],
+        ],
+        [
+          "the import gave the old one to somebody else",
+          grant("g1", { userId: "p1" }),
+          grant("g1", { userId: "p2" }),
+          ["swap", "remove"],
+        ],
+      ];
+      await cases.reduce(async (previous, [what, old, changed, steps]) => {
+        await previous;
+        const rows = await imported(world([old]), world([changed, fresh]));
+        const result = await undo.undoImport(db, rows, {
+          batchSize: 1,
+          now,
+          onProgress: async () => {
+            assert.equal((await access()).get("p1")?.size, 1, `${what}: p1 is covered`);
+          },
+        });
+        assert.deepEqual(
+          result.progress.batches.map(({ step }) => step),
+          steps,
+          what,
+        );
+        assert.deepEqual(result.end?.open, nothingLeft, what);
+      }, Promise.resolve());
+    });
+
+    void test("grants that only a team seat connects change together, also when the seat comes back first", async () => {
+      const shared = {
+        egghead_User: [person("p1"), person("p2"), person("p3")],
+        egghead_Organization: TEAMS.map(team),
+      };
+      // Before: p1 is covered by team t1. After: by a grant that was p2's.
+      const was: World = {
+        ...shared,
+        egghead_OrganizationMembership: [seat("s1", "p1", "t1")],
+        egghead_Entitlement: [grant("g1", { userId: "p2" }), grant("g2", { organizationId: "t1" })],
+      };
+      const seats: [string, Row][] = [
+        ["the seat never moved", seat("s1", "p1", "t1")],
+        ["the seat is closed in another team now", seat("s1", "p1", "t2", false)],
+      ];
+      await seats.reduce(async (previous, [what, seatNow]) => {
+        await previous;
+        const is: World = {
+          ...shared,
+          egghead_OrganizationMembership: [seatNow],
+          egghead_Entitlement: [grant("g1", { userId: "p1" }), grant("g2", { userId: "p3" })],
+        };
+        const rows = await imported(was, is);
+        const result = await undo.undoImport(db, rows, {
+          batchSize: 1,
+          now,
+          onProgress: async () => {
+            assert.equal((await access()).get("p1")?.size, 1, `${what}: p1 is covered`);
+          },
+        });
+        assert.equal(result.start.largestGroup, 2, what);
+        assert.deepEqual(result.end?.open, nothingLeft, what);
+      }, Promise.resolve());
+    });
+
     void test("rows that trade places for one person change in one transaction, whatever the batch size", async () => {
       const shared = {
         egghead_User: [person("p1"), person("p2")],
