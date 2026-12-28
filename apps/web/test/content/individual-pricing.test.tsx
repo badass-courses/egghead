@@ -310,6 +310,7 @@ it.each([
     expect(html).not.toContain("Back to pricing");
   },
 );
+const LESSON = "/lessons/intro~123";
 /** Where the page sends somebody who presses the button in a tab from before. */
 async function pressed(fields: FormData) {
   mocks.start.mockResolvedValue({ status: "refused", reason: "existing" });
@@ -331,7 +332,7 @@ it.each([
     mocks.current.mockResolvedValue({ id: "own", status });
     mocks.coverage.mockResolvedValue(access);
     const fields = form("monthly", 25);
-    fields.set("returnTo", "/lessons/intro~123");
+    fields.set("returnTo", LESSON);
     const { url, html } = await pressed(fields);
     expect(Object.fromEntries(url.searchParams)).toEqual({
       checkout: "individual",
@@ -345,20 +346,30 @@ it.each([
     // The form of the plain page, without either.
     const plain = form("monthly", 25);
     plain.delete("checkout");
-    expect((await pressed(plain)).url.search).toBe("");
+    const back = await pressed(plain);
+    expect(back.url.search).toBe("");
+    expect(back.html).toContain(says);
+    expect(back.html).not.toContain('name="priceId"');
   },
 );
-it("any other refusal comes back with its reason, from the plain page too", async () => {
+it.each([
+  ["the individual page", {}, "?checkout=individual&plan=monthly&"],
+  ["the plain page", { checkout: null }, "?"],
+  [
+    "the plain page, from a lesson",
+    { checkout: null, returnTo: LESSON },
+    "?checkout=individual&plan=monthly&returnTo=%2Flessons%2Fintro~123&",
+  ],
+  ["a plan we don't know", { priceId: "price_unknown" }, "?checkout=individual&"],
+])("any other refusal comes back with its reason: %s", async (_where, changes, address) => {
   mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
   mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-retry" });
-  const individual = form("monthly", 25);
-  await expect(startSubscriptionCheckout(individual)).rejects.toThrow(
-    new Error("redirect:/pricing?checkout=individual&plan=monthly&error=checkout-retry"),
-  );
-  const plain = form("monthly", 25);
-  plain.delete("checkout");
-  await expect(startSubscriptionCheckout(plain)).rejects.toThrow(
-    new Error("redirect:/pricing?error=checkout-retry"),
+  const fields = form("monthly", 25);
+  for (const [name, value] of Object.entries(changes))
+    if (value === null) fields.delete(name);
+    else fields.set(name, value);
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    new Error(`redirect:/pricing${address}error=checkout-retry`),
   );
 });
 const NOTICE = /<output[^>]*>([^<]*)<\/output>/;
