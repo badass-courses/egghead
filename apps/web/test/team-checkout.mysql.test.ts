@@ -4566,6 +4566,9 @@ async function returningBuyer(signedOut: boolean) {
     disputed: false,
     /** The list Stripe refuses to show. */
     unread: "",
+    /** The next page opens, but its answer never arrives. An earlier release asked
+     * for it: without the plan in the way back. */
+    openedBefore: false,
   };
   /** Every order builder opened on Stripe's page: its key, and what it asked for. */
   const opened: Array<{ key: string; form: URLSearchParams }> = [];
@@ -4631,13 +4634,21 @@ async function returningBuyer(signedOut: boolean) {
       const [last = ""] = path.split("/").toReversed();
       if (path === stripeState.unread)
         return Response.json({ error: { type: "invalid_request_error" } }, { status: 403 });
-      if (path === "checkout/sessions" && request.method === "POST")
-        return Response.json(
-          open(
-            request.headers.get("idempotency-key") ?? "",
-            new URLSearchParams(await request.text()),
-          ),
-        );
+      if (path === "checkout/sessions" && request.method === "POST") {
+        const orderKey = request.headers.get("idempotency-key") ?? "";
+        const form = new URLSearchParams(await request.text());
+        if (stripeState.openedBefore) {
+          stripeState.openedBefore = false;
+          form.set("cancel_url", (form.get("cancel_url") ?? "").replace("&plan=annual", ""));
+          open(orderKey, form);
+          throw new TypeError("synthetic lost answer");
+        }
+        // Stripe answers a known key only for exactly the same request.
+        const known = opened.find((row) => row.key === orderKey);
+        if (known && known.form.toString() !== form.toString())
+          return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
+        return Response.json(open(orderKey, form));
+      }
       if (path.startsWith("checkout/sessions/")) {
         const session = sessions.get(path.split("/")[2] ?? "");
         assert.ok(session);
@@ -5251,6 +5262,44 @@ describe.each([
       false,
       true,
     ]);
+  });
+
+  it("goes back from Stripe to the plan they chose", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    expect(f.opened[0]?.form.get("cancel_url")).toBe(
+      `${MEMBERSHIP_ORIGIN}/pricing?checkout=individual&plan=annual&cancelled=1`,
+    );
+  });
+
+  it("opens the page an earlier release opened, when its answer was lost", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.openedBefore = true;
+    await expect(f.buy()).rejects.toThrow("Membership payments are unavailable");
+    expect(await f.buy()).toEqual({
+      status: "ready",
+      url: expect.stringContaining("https://checkout.stripe.com/c/pay/"),
+    });
+    expect(f.opened).toHaveLength(1);
+    expect(f.opened[0]?.form.get("cancel_url")).not.toContain("plan=");
+    expect(f.statuses()).toEqual(["open"]);
+  });
+
+  it("sells nothing more while a paid second plan is held", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    const order = f.placed();
+    // They dispute the first plan's payment while Stripe's page is open.
+    f.stripeState.disputed = true;
+    await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+    const causes = refusalLog("billing-elsewhere");
+    expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
+    // The payment they made still runs at Stripe, so nothing more is sold.
+    expect(causes()).toEqual(["stripe-history"]);
+    expect(f.opened).toHaveLength(1);
   });
 
   it("a second click opens the same page, and a changed choice closes it first", async () => {

@@ -1340,6 +1340,14 @@ hours. Builder refuses a session that would close at any other time.
   the same key, and Stripe refuses the changed request: that buyer sees a
   checkout error until the two minutes pass. Nobody is charged twice.
 
+**Back on Stripe's page leads to pricing with the chosen plan** (`plan` in the
+address). Builder's older releases left it out. If web asks again for a page one of
+those opened, Stripe refuses the new request under that key, and builder then sends
+the old one, exactly as it was (`openCheckout`). Both use one key, so there is never a
+second page. An older builder can't do this the other way: after a rollback, a buyer
+whose page was opened by the newer one, but whose answer got lost, sees a checkout
+error until that attempt is over. Nobody is charged twice.
+
 For versioned payments, routine cleanup clears expired email and deletes only
 resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
 Opening, open, paid-pending and parked attempts keep their lock. Erasure

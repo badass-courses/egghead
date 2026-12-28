@@ -150,6 +150,7 @@ export function fixture(interval: ProInterval = 'annual') {
 		country: 'US',
 		token: id,
 		live: true,
+		plan: interval,
 	})
 	const session = {
 		id: expire.sessionId,
@@ -298,6 +299,7 @@ export function signupFixture() {
 		stripePriceId: 'price_annual',
 		customerId: guest.id,
 		origin: MEMBERSHIP_ORIGIN,
+		plan: 'annual',
 	})
 	const session = {
 		...f.session,
