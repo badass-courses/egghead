@@ -7013,10 +7013,9 @@ void describe(
       await expectAll("deleted", every(erased), (kind) =>
         WHO_AN_OP_IS_ABOUT[kind] === "whose row it closes" ? null : "account",
       );
-      // The rows it keeps are on an account of their own.
+      // The rows it keeps are on an account of their own, known by its id whatever its address.
       await query(
-        "INSERT INTO egghead_User (id, email, name, role, fields) VALUES ('erased', ?, 'Erased', 'user', '{}')",
-        [erased],
+        "INSERT INTO egghead_User (id, email, name, role, fields) VALUES ('erased', 'kept@example.test', 'Erased', 'user', '{}')",
       );
       await query("UPDATE egghead_Entitlement SET userId = 'erased' WHERE userId = ?", [id]);
       await query("UPDATE egghead_OrganizationMembership SET userId = 'erased' WHERE userId = ?", [
