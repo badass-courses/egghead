@@ -13,11 +13,8 @@ import {
   planSha256,
   databaseUserSha256,
 } from "../apps/web/src/access/rails-access-delta-plan";
-import {
-  captureUndo,
-  rollbackRows,
-  rowHash,
-} from "../apps/web/src/access/rails-access-delta-rollback";
+import { captureUndo, rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
+import { checkUndo, undoImport } from "../apps/web/src/access/rails-access-delta-undo";
 import { applyDeltaOps } from "../apps/web/src/access/rails-access-delta-store";
 import { analyzeDatabase } from "./access-delta-run";
 import {
@@ -129,9 +126,8 @@ async function main() {
         const result: Record<string, unknown> = {};
         await Promise.all(
           FIXTURE_TABLES.map(async (table) => {
-            const [rows] = await pool.query(
-              `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
-            );
+            // The first column is the key in all of them.
+            const [rows] = await pool.query(`SELECT * FROM \`${table}\` ORDER BY 1`);
             result[table] = rows;
           }),
         );
@@ -145,7 +141,7 @@ async function main() {
         concurrency: 1,
         consistent: false,
       });
-      const undoRows = await captureUndo(db, analysis.plan.ops);
+      let undoRows = await captureUndo(db, analysis.plan.ops);
       const plan = {
         exportSha256: rails.sha256,
         database: options.database,
@@ -167,46 +163,71 @@ async function main() {
       console.log(`Seed/apply: ${cursor.appliedOps} ops, ${cursor.undoRows.length} touched rows`);
       const afterApplyRows = await snapshot();
       const afterApply = rowHash(afterApplyRows);
-      assert.equal((await rollbackRows(db, cursor.undoRows)).applied, false);
+      const review = await checkUndo(db, cursor.undoRows, { ops: plan.ops });
+      assert.deepEqual([review.refused, review.left, review.kept], [[], [], []]);
       assert.equal(rowHash(await snapshot()), afterApply, "dry run stable");
-      // Race proof: an edit to any post-apply row refuses the whole rollback.
-      const first = cursor.undoRows.find(
-        (row) => row.table === "egghead_User" && row.before === null,
-      );
-      assert.ok(first);
-      await pool.query("UPDATE egghead_User SET name = 'raced fixture' WHERE id = ?", [first.id]);
-      await assert.rejects(rollbackRows(db, cursor.undoRows, true), /changed since apply/);
-      // Restore our own deliberate edit exactly, then run the undo.
-      const post = await captureUndo(db, plan.ops);
-      const changed = post.find((row) => row.table === first.table && row.id === first.id);
-      assert.ok(changed?.before);
-      const originalName = plan.ops.find(
-        (op) => op.kind === "user_create" && op.user.id === first.id,
-      );
-      assert.ok(originalName?.kind === "user_create");
-      const savedUsers = z
-        .array(z.record(z.string(), z.unknown()))
-        .parse(afterApplyRows["egghead_User"]);
-      const savedUser = savedUsers.find((row) => row["id"] === first.id);
-      assert.ok(savedUser);
-      await pool.query("UPDATE egghead_User SET name = ?, updatedAt = ? WHERE id = ?", [
-        originalName.user.name,
-        savedUser["updatedAt"],
-        first.id,
+      // A row somebody edits while the undo runs stays as it is, and the rest goes on.
+      const grants = cursor.undoRows.filter((row) => row.table === "egghead_Entitlement");
+      const raced = grants.at(-1);
+      assert.ok(raced);
+      const [found] = await pool.query("SELECT sourceId FROM egghead_Entitlement WHERE id = ?", [
+        raced.id,
       ]);
-      await pool.query(
-        "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById,role,fields) VALUES ('topup-new-reference',?,?,?,?, '{}')",
-        [seed.organizations[0]?.id, first.id, first.id, "member"],
+      const [source] = z.array(z.object({ sourceId: z.string() })).parse(found);
+      assert.ok(source);
+      const edit = (sourceId: string) =>
+        pool.query("UPDATE egghead_Entitlement SET sourceId = ? WHERE id = ?", [
+          sourceId,
+          raced.id,
+        ]);
+      const nothingLeft = { close: 0, give: 0, swap: 0, rest: 0, remove: 0 };
+      const passed = await undoImport(db, cursor.undoRows, {
+        ops: plan.ops,
+        batchSize: 5,
+        onProgress: async ({ batches }) => {
+          if (batches.length === 1) await edit("raced-fixture");
+        },
+      });
+      assert.deepEqual(passed.start.left, []);
+      assert.deepEqual(passed.end?.open, nothingLeft);
+      assert.equal(passed.end.left.find(({ id }) => id === raced.id)?.reason, "changed");
+      const [kept] = await pool.query("SELECT sourceId FROM egghead_Entitlement WHERE id = ?", [
+        raced.id,
+      ]);
+      assert.deepEqual(kept, [{ sourceId: "raced-fixture" }], "the edit stays");
+      // Only this rehearsal may put its own edit back.
+      await edit(source.sourceId);
+      const undone = await undoImport(db, cursor.undoRows, { ops: plan.ops });
+      assert.ok(undone.end);
+      assert.deepEqual(undone.end.open, nothingLeft);
+      assert.deepEqual([undone.end.refused, undone.end.left, undone.end.kept], [[], [], []]);
+      const created = new Set(
+        cursor.undoRows.filter((row) => row.before === null).map((row) => row.id),
       );
-      const withReference = rowHash(await snapshot());
-      await assert.rejects(rollbackRows(db, cursor.undoRows, true), /new references/);
-      assert.equal(rowHash(await snapshot()), withReference, "refused rollback is atomic");
-      await pool.query(
-        "DELETE FROM egghead_OrganizationMembership WHERE id = 'topup-new-reference'",
+      const ids = z.array(z.object({ id: z.unknown() }).passthrough());
+      const left = Object.entries(await snapshot()).map(([table, rows]) => [
+        table,
+        ids.parse(rows).filter((row) => !created.has(String(row.id))),
+      ]);
+      assert.equal(
+        rowHash(Object.fromEntries(left)),
+        rowHash(before),
+        "every row that was there matches the seed",
       );
-      await rollbackRows(db, cursor.undoRows, true);
-      assert.equal(rowHash(await snapshot()), rowHash(before), "all four tables match row for row");
-      console.log("Rollback: all four touched tables match seed row for row; raced edit refused");
+      console.log(
+        `Undo: ${passed.progress.batches.length} batches, longest ${Math.max(...passed.progress.batches.map(({ ms }) => ms))} ms; ` +
+          `${undone.end.stay.length} people and teams stay; a raced edit was left alone`,
+      );
+      // The plan would create those people again, so the next import has a plan of its own.
+      const again = await analyzeDatabase(db, rails, Date.parse(NOW_ISO), {
+        pageSize: 3,
+        chunkSize: 2,
+        concurrency: 1,
+        consistent: false,
+      });
+      plan.ops = again.plan.ops;
+      plan.planSha256 = planSha256(again.plan.ops);
+      undoRows = await captureUndo(db, again.plan.ops);
       const second = await apply();
       assert.ok(second.complete);
       console.log(`Apply again: ${second.appliedOps} ops; PASS`);

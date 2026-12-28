@@ -1,4 +1,4 @@
-import { contentReturnPath } from "@egghead/core/content-return";
+import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
 import type { Metadata } from "next";
@@ -6,7 +6,7 @@ import Link from "next/link";
 import { headers } from "next/headers";
 import { SHARE_PICTURE } from "../../content/share-picture";
 import { MembershipPicker } from "./membership-picker";
-import { TEAM_INQUIRY } from "../../subscriptions/team-pricing";
+import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
 import { isEggheadFreeMode } from "../../free-mode";
@@ -20,7 +20,7 @@ import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { productionWriterRequested } from "../../subscriptions/production";
-import { PRO_PRODUCT, proOffer } from "../../subscriptions/public-offer";
+import { proOffer } from "../../subscriptions/public-offer";
 import { OVER_CAPACITY_HEADING, overCapacityCopy } from "../../subscriptions/over-capacity-copy";
 import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
@@ -51,17 +51,6 @@ const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 type PricingProps = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
-
-function UnavailableMembership() {
-  return (
-    <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">
-      <h2 className="text-xl font-black">Membership options are unavailable.</h2>
-      <p className="font-semibold text-muted-foreground">
-        No active recurring membership prices are configured. Please try again later.
-      </p>
-    </div>
-  );
-}
 
 function ClosedMembershipPricing({
   returnTo,
@@ -177,26 +166,8 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   // An old classic link means plain pricing. It can't loop: on the apex, no
   // signup email points here (native-signup-start.ts).
   const plain = selector === undefined || selector === "classic";
-  if (teamsOpen && plain && !query["session_id"]) {
-    const products = await getActiveMembershipProducts();
-    if (!products.some((product) => product.id === PRO_PRODUCT)) return <UnavailableMembership />;
-    // Keep all values so review can reject duplicate or competing offers.
-    const offer = new URLSearchParams();
-    for (const key of ["coupon", "ppp"]) {
-      const value = query[key];
-      if (typeof value === "string") offer.append(key, value);
-      else for (const item of value ?? []) offer.append(key, item);
-    }
-    return (
-      <MembershipPicker
-        offerQuery={offer.size ? "&" + offer.toString() : ""}
-        initialPlan={individualPlan(query["plan"]) ?? "annual"}
-        returnTo={returnTo}
-      />
-    );
-  }
-  if (!team && individual && selector !== "individual" && !(apex && plain))
-    return <ClosedMembershipPricing />;
+  const forOne = selector === "individual" || (teamsOpen && plain);
+  if (!team && individual && !forOne && !(apex && plain)) return <ClosedMembershipPricing />;
   if (typeof query["session_id"] === "string")
     redirect(checkoutConfirmation(query["session_id"], returnTo));
   const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
@@ -216,7 +187,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     checkoutAvailable && process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1";
   const guestDiscountsAvailable = discountsAvailable && !team && nativeSignup;
   const country =
-    (discountsAvailable && user?.id && selector === "individual") || guestDiscountsAvailable
+    (discountsAvailable && user?.id && forOne) || guestDiscountsAvailable
       ? discountCountry(await headers())
       : null;
   const teamRegion = team ? teamCountry(await headers()) : "";
@@ -326,6 +297,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     <section className={subscriptionPanelClassName}>
       <header className="grid gap-3 text-center">
         <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
+        {/* The team page would only tell a team's owner that they have access. */}
+        {showsPlans && teamsOpen && !teamSubscription ? (
+          <MembershipPicker
+            team={team}
+            otherPlan={
+              team
+                ? individualPricing(requested, "start", returnTo)
+                : TEAM_PRICING + (requested ? "&plan=" + requested : "") + returnQuery(returnTo)
+            }
+          />
+        ) : null}
       </header>
       {notice ? (
         <output className="text-center text-sm font-semibold text-muted-foreground">
@@ -414,7 +396,12 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           />
         </div>
       ) : (
-        <UnavailableMembership />
+        <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">
+          <h2 className="text-xl font-black">Membership options are unavailable.</h2>
+          <p className="font-semibold text-muted-foreground">
+            No active recurring membership prices are configured. Please try again later.
+          </p>
+        </div>
       )}
     </section>
   );
