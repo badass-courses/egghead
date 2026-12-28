@@ -132,7 +132,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
        --apply --expect-plan <changes.planSha256> --confirm-database <database> [--batch-size 10]
    ```
 
-   `--apply` writes exactly `$WORK/flip/plan.json`, in batches of `--batch-size` ops (default 10), one transaction each. The default is small because PlanetScale ends a transaction after 20 seconds: a batch of 100 ran past that and rolled back, and 10 stayed well inside it. When a batch is ended that way, nothing of it was written, and the batches before it stay; run again with `--resume` and a smaller `--batch-size`. If that refuses with `row changed since review`, make a new dry run (see [When a run is refused](#when-a-run-is-refused)). The apply receipt records each batch's wall time (`apply.timing`), so check the longest one (`maxMs`) before you raise the size. It refuses when:
+   `--apply` writes exactly `$WORK/flip/plan.json`, in batches of `--batch-size` ops (default 10), one transaction each. The default is small because PlanetScale ends a transaction after 20 seconds: a batch of 100 ran past that and rolled back, and 10 stayed well inside it. When a batch is ended that way, nothing of it was written, and the batches before it stay; run again with `--resume` and a smaller `--batch-size`. The apply receipt records each batch's wall time (`apply.timing`), so check the longest one (`maxMs`) before you raise the size. It refuses when:
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
@@ -183,9 +183,9 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
 
 ### When a run is refused
 
-**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), a `PlanEndMovedError` (the grant writer moved a plan's end, for example for a renewal, while the apply was about to give a new member that end; that batch rolled back), `row changed since review: …; replan` on a `--resume` right after a batch was cut off (the private cursor already had that batch's rows as written, and the database never got them; nothing is broken, but this plan can't go on), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
+**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), a `PlanEndMovedError` (the grant writer moved a plan's end, for example for a renewal, while the apply was about to give a new member that end; that batch rolled back), `row changed since review: …; replan` (somebody changed a row this batch was about to write, so nothing of it was written), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
 
-**Two members whose addresses move on.** If one member moves to a new address and another one takes the address they left, no plan has both changes and the gate refuses. Set the first member's address in CourseBuilder to the one Rails has by hand, then dry-run again: the second change is then in the plan.
+**Two members whose addresses move on.** If one member moves to a new address and another one takes the address they left, no plan has both changes and the gate refuses. An address decides who can sign in, so a person settles the first one by hand, in this order: find the CourseBuilder account by its Rails id, not by name or address; check that no other account has the new address and that the gate didn't name this person as on the block list; then set that one address to the one Rails has. Dry-run again: the second change is then in the plan.
 
 ## Canary and rollback
 
@@ -223,40 +223,59 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 - Every row the import changed gets back all the columns it had, times and JSON included. Grants the import added are deleted, and seats it added are ended the way the import ends one.
 - **People and teams the import created stay**, and the private file lists them. Without a grant they give nothing, the next import finds them again by their Rails id, and somebody may have bought something with such an account since.
-- A sign-in since the import counts as no change: `emailVerified` may have got a date or a later one, and it keeps that. An earlier or an empty date is a change like any other. An import from before this rule has no hash for it in its cursor, so there a sign-in refuses the undo.
-- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. All of it is listed.
+- A sign-in since the import counts as no change: `emailVerified` may have got a date or a later one, and it keeps that. When the undo gives somebody their old address back, that address also gets its own old date back, because the new one is proof for the other address. An earlier or an empty date is a change like any other. An import from before this rule has no hash for it in its cursor, so there a sign-in leaves that person's row alone.
+- **A row that changed since the import stays as it is now**, for example because the plan renewed: that date is newer than the import. If the row now gives less than before the import, the people it reaches also lose nothing else in this undo, and they still get what gives them more.
+- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. All of it is listed. The grant of a team comes back when somebody in it is not on the list, and the seats of those who are come first in the output (`blockedSeats`).
 
 **The order.** Nobody who has access both before and after the import is without it at any point where the run can stop:
 
 1. `give`: rows whose old state gives more.
-2. `swap`: rows that gave access to somebody or something else. Those that reach the same people change in one transaction, also when that is more than a batch. Above 40 rows the start check refuses.
+2. `swap`: rows that gave access to somebody or something else. Those that reach the same people change in one transaction, also when that is more than a batch.
 3. `rest`: rows whose old state gives less or the same.
 4. `remove`: what the import added.
 
-**It starts with a check of every row and writes nothing if one is in the way.** The private file `<cursor>.rollback-check.json` (a dry run) or `<cursor>.rollback.json` names all of them, with the reason:
+**First dry-run, and read the first line.** It says how many rows and people would be left alone, out of how many, and why. **Above about 5 percent of either, stop and ask the desk before `--apply`.** A few renewals are normal. Many changed rows mean that something else wrote to them, and then most people don't get their old access back from this command. The real run prints the same line before it writes.
 
-- `changed`: the row is neither as before the import nor as the import left it;
+The private file `<cursor>.rollback-check.json` (a dry run) or `<cursor>.rollback.json` names every row. In `left`, rows that gave more before the import come first (`gaveMore`), because somebody could be missing access there:
+
+- `changed`: the row is neither as before the import nor as the import left it, or it is gone;
 - `team_handed_over`: CourseBuilder runs that team now;
 - `address_taken`: somebody else has the address this person had;
-- `group_too_large`: more than 40 rows would have to change at once.
+- `in_use`: a seat the import added, in a team with a live grant that this undo doesn't settle, for example because the import never touched it.
 
-Every batch locks its rows and looks at all of this again. **To go on after a stop, run the same command again.** What is left is read from the database, not from the file.
+`kept` has the rows that stay because of those: taking them away could leave somebody without access they had before. `endedSince` has grants whose old end has passed since the import. They come back, and they give nothing any more.
 
-| Exit | What it means                                                                                    | What to do                                                       |
-| ---- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
-| 0    | Every row is as before the import. The accounts and teams it created stayed.                     | Nothing.                                                         |
-| 1    | Refused before the first batch; this run wrote nothing.                                          | Settle every row in the private file, then run it again.         |
-| 2    | Finished, but some rows are not as before: people on the block list, or rows that changed since. | Look at `end` in the private file and decide about each one.     |
-| 3    | Stopped partway, by `--max-batches` or because a row changed. The batches before it stay.        | Dry-run to see what is in the way, settle it, then run it again. |
-| 75   | A lock conflict, a timeout or a lost connection. That batch wrote nothing.                       | Run the same command again.                                      |
+Every batch locks its rows and looks at all of this again. When something moved, that batch writes nothing, and the command looks at everything again and goes on. After five times in a row without a batch in between, it stops with exit 3. **To go on after a stop, run the same command again.** What is left is read from the database, not from the file.
 
-If the connection is lost right at a commit, that batch may have been written after all. The next run sees that by itself.
+| Exit | What it means                                                                                                                                                             | What to do                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 0    | Everybody has their access of before the import, and the accounts and teams it created stayed. For a dry run it only means the real run can start: nothing is undone yet. | After a real run: the comparison below.            |
+| 1    | Refused before the first batch; this run wrote nothing.                                                                                                                   | Read the message. For `group_too_large` see below. |
+| 2    | Finished, but some rows stayed as they are, or somebody is on the block list.                                                                                             | Go through the list, see below.                    |
+| 3    | Stopped partway: `--max-batches`, something that kept moving, an import that is still writing, or an error. The batches before it stay.                                   | Dry-run to see what is left, then run it again.    |
+| 75   | A lock conflict, a timeout or a lost connection. That batch normally wrote nothing. If the connection went right at a commit it may have; the next run sees that itself.  | Run the same command again.                        |
 
-The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, an undo of 1,696 changes took eight minutes. Ten rows took about three seconds, at most five; forty took about ten.
+**After exit 2, go through the list in the private file (`end`), in this order:**
 
-**After an undo, always make a new dry run before you import again.** The old plan would create the same people a second time, so it is refused.
+1. `blockedSeats`: end each seat by hand. That person asked to be erased and would have access through their team.
+2. `left` with `gaveMore`: look up the plan at Stripe. If it runs and the person is without access, repair their grant through the grant writer. If it ended, the row is right.
+3. `team_handed_over`: leave it, CourseBuilder decides there. `in_use`: the seat gives access through a grant that stays. End it by hand only if that person doesn't belong in the team.
+4. `address_taken`: ask the desk. Two accounts claim one address, and a person has to say whose it is.
+5. The rest of `left` and `kept`: these people have at least what they had. Nothing is urgent, but `kept` can be more than they paid for, so write down who it is.
 
-Lifecycle: `reviewed -> prepared (undo proof saved inside the batch transaction) -> committed (cursor advanced) -> rollback reviewed -> rolled back`. A crash between prepare and commit leaves the rows of that batch as they were. Resume writes them again, and an undo has nothing to do for them. A row in neither state refuses both.
+**Never edit a row back to an old state, and never remove a handover marker, to make the undo run.** A renewal, a purchase or a handover is newer than the import and must stay. No option skips a row, because the undo already leaves such rows alone by itself.
+
+**`group_too_large`** means more than 40 rows would have to change in one transaction, and PlanetScale could end that. Nothing is written for anybody. Don't work around it by changing rows. Give the list to the desk: the limit is `UNDO_MAX_GROUP`, and raising it needs a timing on a test database first, because forty rows took about ten of the 20 seconds.
+
+**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and settle what it finds.
+
+**One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks: the undo stops with exit 3 when the import's cursor changes, and `--resume` refuses once an undo has started (`<cursor>.rollback.json`).
+
+**Never apply or resume the old plan after an undo.** Always make a new dry run in a new folder.
+
+The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, an undo of 1,696 changes took eight minutes. Ten rows took about three seconds, at most five; forty took about ten. `--batch-size` can be 40 at most.
+
+Lifecycle: `reviewed -> prepared (undo proof saved inside the batch transaction) -> committed (cursor advanced) -> rollback reviewed -> rolled back`. A crash between prepare and commit leaves the rows of that batch as they were. Resume writes them again, and an undo has nothing to do for them. When the commit landed and only its answer was lost, resume finds the rows as written and goes on. A row in neither state refuses a resume, and an undo leaves it alone.
 
 See [the no-sends proof](./access-delta-no-sends.md) for each checked trigger and its source. Before live apply, the desk must confirm the target's DB triggers as well; only the disposable branch was inspected here.
 

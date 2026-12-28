@@ -90,7 +90,9 @@ export async function readRows(
 ) {
   const found = new Map<string, RowImage>();
   const chunks = ORDER.flatMap((table) => {
-    const group = rows.filter((row) => row.table === table);
+    const group = rows
+      .filter((row) => row.table === table)
+      .toSorted((one, other) => (one.id < other.id ? -1 : one.id > other.id ? 1 : 0));
     return Array.from({ length: Math.ceil(group.length / 500) }, (_, index) => ({
       table,
       ids: group.slice(index * 500, (index + 1) * 500),

@@ -741,34 +741,51 @@ async function updateUserEmail(
   }
 }
 
+export interface ListedPerson {
+  readonly emails: readonly string[];
+  /** Every Rails account they go by. A lift counts only if it is for all of them. */
+  readonly railsUserIds: readonly (string | null)[];
+}
 /**
- * Whether an address is on the block list and not lifted for this Rails account, read
- * inside the transaction that writes. No address to look up is never permission.
+ * Whether each of them is on the block list by one of their addresses. One read with a
+ * lock: it sees the list as it is now, and an erasure that adds or changes one of these
+ * rows waits for this transaction.
  */
-export async function addressBlocked(
-  reader: Reader,
-  email: string,
-  railsUserId: string | null,
+export async function peopleBlocked(
+  writer: Writer,
+  people: readonly ListedPerson[],
   key: string,
-) {
-  if (normalizeSuppressionEmail(email) === "") return true;
-  const hmac = await suppressionHmac(email, key);
-  const read = () =>
-    reader
-      .select(blockListColumns)
-      .from(erasureSuppression)
-      .where(eq(erasureSuppression.hmac, hmac))
-      .limit(1);
-  if ((await read()).length === 0) return false;
-  // An erasure ends the lift before it deletes anything. The shared lock makes it
-  // wait for this transaction, so it then finds whatever was written.
-  const [row] = await read().for("share");
-  return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
+): Promise<boolean[]> {
+  const emails = [...new Set(people.flatMap((person) => person.emails))].filter(
+    (email) => normalizeSuppressionEmail(email) !== "",
+  );
+  if (emails.length === 0) return people.map(() => true);
+  const hmacs = await Promise.all(emails.map((email) => suppressionHmac(email, key)));
+  const hmacOf = new Map(emails.map((email, index) => [email, hmacs[index] ?? ""]));
+  const rows = await writer
+    .select(blockListColumns)
+    .from(erasureSuppression)
+    .where(inArray(erasureSuppression.hmac, [...new Set(hmacs)].toSorted()))
+    .for("share");
+  const listed = new Map(rows.map((row) => [row.hmac, blockListRow(row)]));
+  return people.map(
+    (person) =>
+      // No address to look up is never permission.
+      person.emails.length === 0 ||
+      person.emails.some((email) => {
+        if (normalizeSuppressionEmail(email) === "") return true;
+        const row = listed.get(hmacOf.get(email) ?? "");
+        return (
+          row !== undefined &&
+          !person.railsUserIds.every((id) => storedLiftOpensFor(row, id, Date.now()))
+        );
+      }),
+  );
 }
 
 /**
- * The last look at the block list before an op writes. A lift counts only for the
- * op's own Rails account, and an op without one is refused.
+ * The last look at the block list, inside the transaction that writes. A lift counts
+ * only for the op's own Rails account, and an op without one is refused.
  */
 async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
   const key = process.env[SUPPRESSION_KEY];
@@ -783,7 +800,22 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     if (row) emails.push(row.email);
   }
   const verdicts = await Promise.all(
-    [...new Set(emails)].map((email) => addressBlocked(writer, email, railsUserId, key)),
+    [...new Set(emails)].map(async (email) => {
+      // No address to look up is never permission.
+      if (normalizeSuppressionEmail(email) === "") return true;
+      const hmac = await suppressionHmac(email, key);
+      const read = () =>
+        writer
+          .select(blockListColumns)
+          .from(erasureSuppression)
+          .where(eq(erasureSuppression.hmac, hmac))
+          .limit(1);
+      if ((await read()).length === 0) return false;
+      // An erasure ends the lift before it deletes anything. The shared lock makes it
+      // wait for this transaction, so it then finds whatever was written.
+      const [row] = await read().for("share");
+      return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
+    }),
   );
   if (verdicts.some(Boolean))
     throw new Error("Erasure suppression matched; access batch rolled back");

@@ -530,6 +530,18 @@ async function main() {
     );
   }
   if (mode === "resume" && !existingCursor) usage(`--resume: no cursor.json in ${outDir}`);
+  // access:delta:rollback writes this file before its first batch.
+  if (
+    mode === "resume" &&
+    (await stat(`${cursorPath}.rollback.json`).then(
+      () => true,
+      () => false,
+    ))
+  ) {
+    usage(
+      `--resume: this import was undone, or its undo is running (${cursorPath}.rollback.json); dry-run into a NEW --out folder`,
+    );
+  }
   const analysisNowMs = analysisClockMs(railsExport, nowOverride);
   const analyzeOptions = {
     pass,

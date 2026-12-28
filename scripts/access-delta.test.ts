@@ -4862,6 +4862,47 @@ void describe(
         assert.equal(drifted.code, 1);
         assert.match(drifted.stderr, /ops the saved plan does not have.*NEW --out folder/s);
 
+        // So does a row of the batch that is written, put back to what it was: --resume
+        // would skip its op.
+        await query("DELETE FROM egghead_Entitlement WHERE id = 'eh_entitlement_cli_drift'");
+        const goOn = () => resume(old, oldOut, ["--expect-plan", oldSha, "--max-export-age", "4h"]);
+        const half = parseCursor(await readFile(path.join(oldOut, "cursor.json"), "utf8"));
+        const putBack = half.undoRows?.find(
+          (row) => row.table === "egghead_User" && row.before === null,
+        );
+        assert.ok(putBack);
+        await query("DELETE FROM egghead_User WHERE id = ?", [putBack.id]);
+        const skipped = await goOn();
+        assert.equal(skipped.code, 1);
+        assert.match(skipped.stderr, /\(1 ops the saved plan does not have\)/);
+
+        // And an undo, by the file it leaves. Without that file the check above still refuses.
+        const undone = await cliRaw(
+          [
+            "--plan",
+            path.join(oldOut, "plan.json"),
+            "--applied",
+            path.join(oldOut, "cursor.json"),
+            "--apply",
+            "--expect-plan",
+            oldSha,
+            "--confirm-database",
+            database,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        // A seat in a team whose grant this half never reached stays.
+        assert.equal(undone.code, 2, undone.stderr);
+        assert.match(undone.stderr, /Left alone: 1 of .*: in_use 1\./);
+        const afterUndo = await goOn();
+        assert.equal(afterUndo.code, 64);
+        assert.match(afterUndo.stderr, /this import was undone.*NEW --out folder/s);
+        await rm(path.join(oldOut, "cursor.json.rollback.json"));
+        const withoutFile = await goOn();
+        assert.equal(withoutFile.code, 1);
+        assert.match(withoutFile.stderr, /ops the saved plan does not have/);
+
         // The collision way out: a NEW --out dry run, then apply that plan.
         await resetToJuly();
         const collisionExport = await writeExportIn(dir, "collide.jsonl", novemberData(), 60_000);

@@ -14,11 +14,7 @@ import {
   databaseUserSha256,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import { captureUndo, rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
-import {
-  checkUndo,
-  undoImport,
-  UndoRowChangedError,
-} from "../apps/web/src/access/rails-access-delta-undo";
+import { checkUndo, undoImport } from "../apps/web/src/access/rails-access-delta-undo";
 import { applyDeltaOps } from "../apps/web/src/access/rails-access-delta-store";
 import { analyzeDatabase } from "./access-delta-run";
 import {
@@ -169,10 +165,9 @@ async function main() {
       const afterApplyRows = await snapshot();
       const afterApply = rowHash(afterApplyRows);
       const review = await checkUndo(db, cursor.undoRows);
-      assert.deepEqual(review.refused, []);
+      assert.deepEqual([review.refused, review.left, review.kept], [[], [], []]);
       assert.equal(rowHash(await snapshot()), afterApply, "dry run stable");
-      // An edit to any row stops the undo before it writes, and one made while it runs stops
-      // it at that batch.
+      // A row somebody edits while the undo runs stays as it is, and the rest goes on.
       const grants = cursor.undoRows.filter((row) => row.table === "egghead_Entitlement");
       const raced = grants.at(-1);
       assert.ok(raced);
@@ -186,29 +181,26 @@ async function main() {
           sourceId,
           raced.id,
         ]);
-      await edit("raced-fixture");
-      const refused = await undoImport(db, cursor.undoRows);
-      assert.deepEqual(
-        refused.start.refused.map(({ id, reason }) => [id, reason]),
-        [[raced.id, "changed"]],
-      );
-      assert.equal(refused.end, null);
-      await edit(source.sourceId);
-      assert.equal(rowHash(await snapshot()), afterApply, "a refused undo writes nothing");
-      await assert.rejects(
-        undoImport(db, cursor.undoRows, {
-          batchSize: 5,
-          onProgress: async ({ batches }) => {
-            if (batches.length === 1) await edit("raced-fixture");
-          },
-        }),
-        UndoRowChangedError,
-      );
+      const nothingLeft = { give: 0, swap: 0, rest: 0, remove: 0 };
+      const passed = await undoImport(db, cursor.undoRows, {
+        batchSize: 5,
+        onProgress: async ({ batches }) => {
+          if (batches.length === 1) await edit("raced-fixture");
+        },
+      });
+      assert.deepEqual(passed.start.left, []);
+      assert.deepEqual(passed.end?.open, nothingLeft);
+      assert.equal(passed.end.left.find(({ id }) => id === raced.id)?.reason, "changed");
+      const [kept] = await pool.query("SELECT sourceId FROM egghead_Entitlement WHERE id = ?", [
+        raced.id,
+      ]);
+      assert.deepEqual(kept, [{ sourceId: "raced-fixture" }], "the edit stays");
+      // Only this rehearsal may put its own edit back.
       await edit(source.sourceId);
       const undone = await undoImport(db, cursor.undoRows);
       assert.ok(undone.end);
-      assert.deepEqual(undone.end.open, { give: 0, swap: 0, rest: 0, remove: 0 });
-      assert.deepEqual(undone.end.refused, []);
+      assert.deepEqual(undone.end.open, nothingLeft);
+      assert.deepEqual([undone.end.refused, undone.end.left, undone.end.kept], [[], [], []]);
       const created = new Set(
         cursor.undoRows.filter((row) => row.before === null).map((row) => row.id),
       );
@@ -223,8 +215,8 @@ async function main() {
         "every row that was there matches the seed",
       );
       console.log(
-        `Undo: ${undone.progress.batches.length} batches, longest ${Math.max(...undone.progress.batches.map(({ ms }) => ms))} ms; ` +
-          `${undone.end.stay.length} people and teams stay; raced edits refused`,
+        `Undo: ${passed.progress.batches.length} batches, longest ${Math.max(...passed.progress.batches.map(({ ms }) => ms))} ms; ` +
+          `${undone.end.stay.length} people and teams stay; a raced edit was left alone`,
       );
       // The plan would create those people again, so the next import has a plan of its own.
       const again = await analyzeDatabase(db, rails, Date.parse(NOW_ISO), {
