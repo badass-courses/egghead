@@ -5,8 +5,9 @@ import { setTimeout as pause } from "node:timers/promises";
 export const BUILD_OPEN = 3;
 
 /** A few reads open a second connection while they hold the first, so waiting without
- * an end could block them all. After this long a read goes ahead. With the longest
- * connect, that is 48 of the 54 seconds Next gives a cached read. */
+ * an end could block them all. After this long a read goes ahead. With a server that never
+ * answers, that is 48 seconds for one connection. Next gives a cached read 54, so a read
+ * that needs two, one after the other, can still run out of time. */
 export const BUILD_WAIT_MS = 10_000;
 
 /** Turns for `most` holders at once. `take` resolves with the way to give the turn

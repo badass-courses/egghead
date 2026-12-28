@@ -1,19 +1,26 @@
 import { once } from "node:events";
 import { createServer, type Server, type Socket } from "node:net";
+import { TLSSocket } from "node:tls";
 import mysql2 from "mysql2";
 import mysql from "mysql2/promise";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "../../src/db/build-turns";
-import { BUILD_TRIES, LIVE_TRIES, connectMysql, connectWithRetries } from "../../src/db/connect";
+import { BUILD_PLAN, LIVE_PLAN, connectMysql, connectWithRetries } from "../../src/db/connect";
 import { createEggheadMysqlConnection } from "../../src/db/local-docker";
 
 // A lost connect gets two more tries. The server here is a real one on a real port, so
 // mysql2 and the network decide what each failure looks like.
 
-type Answer = "greet" | "silent" | "hang up" | "bad tls";
+type Answer = "greet" | "silent" | "hang up" | "stall" | "bad tls" | "tls";
 const PASSWORD = "synthetic";
-const quick = [1, 2, 3].map(() => ({ limitMs: 60, pauseMs: 1 }));
+const quick = { tries: [1, 2, 3].map(() => ({ limitMs: 60, pauseMs: 1 })), budgetMs: 5000 };
+/** TLS without a certificate, so no key has to stand here. */
+const ANONYMOUS = {
+  ciphers: "AECDH-AES256-SHA:@SECLEVEL=0",
+  maxVersion: "TLSv1.2",
+  rejectUnauthorized: false,
+} as const;
 const open: Array<{ server: Server; sockets: Set<Socket> }> = [];
 let warnings: ReturnType<typeof vi.spyOn>;
 
@@ -47,21 +54,49 @@ function tlsGreeting() {
   return Buffer.concat([Buffer.from([body.length, 0, 0, 0]), body]);
 }
 
+/** Takes the login over TLS, whoever it is, and closes at the next word. */
+function greetOverTls(socket: Socket) {
+  socket.write(tlsGreeting());
+  socket.once("data", (asked: Buffer) => {
+    socket.pause();
+    // The wish for TLS is one packet of 36 bytes. The rest is TLS already.
+    if (asked.length > 36) socket.unshift(asked.subarray(36));
+    const secure = new TLSSocket(socket, { isServer: true, ...ANONYMOUS });
+    secure.on("error", () => {});
+    secure.once("data", () => {
+      secure.write(Buffer.from([7, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]));
+      secure.once("data", () => secure.end());
+    });
+  });
+}
+
 /** Answers each connect as told, and the last way from then on. */
 async function database(...answers: Answer[]) {
   const sockets = new Set<Socket>();
   const statements: string[] = [];
   /** What the server does with a statement. */
-  const behaviour = { dropStatements: false };
+  const behaviour = { dropStatements: false, ignoreGoodbye: false };
   let connects = 0;
-  const server = createServer((socket) => {
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.on("error", () => {});
+    socket.on("end", () => {
+      if (!behaviour.ignoreGoodbye) socket.end();
+    });
     const answer = answers[Math.min(connects, answers.length - 1)];
     connects += 1;
     if (answer === "silent") return;
     if (answer === "hang up") {
       socket.end();
+      return;
+    }
+    if (answer === "tls") {
+      greetOverTls(socket);
+      return;
+    }
+    if (answer === "stall") {
+      socket.write(tlsGreeting());
+      setTimeout(() => socket.end(), 150);
       return;
     }
     if (answer === "bad tls") {
@@ -185,6 +220,52 @@ it.each([
   expect(warnings).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["ETIMEDOUT", 3],
+  ["ECONNREFUSED", 3],
+  ["ECONNRESET", 3],
+  ["EHOSTUNREACH", 3],
+  ["ENETUNREACH", 3],
+  ["EAI_AGAIN", 3],
+  ["EPIPE", 3],
+  ["PROTOCOL_CONNECTION_LOST", 3],
+  ["ENOTFOUND", 1],
+  ["ER_ACCESS_DENIED_ERROR", 1],
+  ["ER_BAD_DB_ERROR", 1],
+  ["ER_CON_COUNT_ERROR", 1],
+  ["HANDSHAKE_SSL_ERROR", 1],
+])("%s: %i tries", async (code, tries) => {
+  const connect = vi
+    .spyOn(mysql, "createConnection")
+    .mockRejectedValue(Object.assign(new Error("synthetic"), { code }));
+  await expect(connectWithRetries(options(1), quick)).rejects.toMatchObject({ code });
+  expect(connect).toHaveBeenCalledTimes(tries);
+});
+
+it("starts no new try once the time is used up, however the server spent it", async () => {
+  // It greets, so mysql2 waits without a limit. Then it says nothing, and hangs up.
+  const db = await database("stall");
+  const port = await db.listen();
+  const lost = { code: "PROTOCOL_CONNECTION_LOST" };
+  await expect(
+    connectWithRetries(options(port), { ...quick, budgetMs: 100 }),
+  ).rejects.toMatchObject(lost);
+  expect(db.connects()).toBe(1);
+  expect(warnings).not.toHaveBeenCalled();
+  await expect(connectWithRetries(options(port), quick)).rejects.toMatchObject(lost);
+  expect(db.connects()).toBe(4);
+});
+
+it("a build's page gets a second try, too", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("hang up", "greet");
+  point(await db.listen());
+  const connection = await createEggheadMysqlConnection();
+  connection.destroy();
+  expect(db.connects()).toBe(2);
+  expect(warnings.mock.calls).toEqual([line("PROTOCOL_CONNECTION_LOST", 2, true)]);
+});
+
 it("never tries again once a statement was sent", async () => {
   vi.stubEnv("EGGHEAD_DB_READ_ONLY", "session");
   const db = await database("greet");
@@ -214,12 +295,17 @@ it("makes the session read-only on the connection that worked, and once", async 
 });
 
 /** The longest a caller can wait: every limit, and every pause at its longest. */
-const longest = (tries: typeof LIVE_TRIES) =>
+const longest = ({ tries }: typeof LIVE_PLAN) =>
   tries.reduce((total, { limitMs, pauseMs }) => total + limitMs + 2 * pauseMs, 0);
 
 it("a visitor waits less than mysql2's own 10 seconds, a build less than Next allows", async () => {
-  expect(longest(LIVE_TRIES)).toBe(9800);
-  expect(longest(BUILD_TRIES) + BUILD_WAIT_MS).toBe(48_000);
+  expect(longest(LIVE_PLAN)).toBe(9800);
+  expect(LIVE_PLAN.budgetMs).toBe(10_000);
+  // The slowest greeting that still gets through.
+  expect(LIVE_PLAN.tries.at(-1)?.limitMs).toBe(5000);
+  expect(longest(BUILD_PLAN)).toBe(38_000);
+  expect(BUILD_PLAN.budgetMs).toBe(38_000);
+  expect(BUILD_WAIT_MS).toBe(10_000);
   const connect = vi
     .spyOn(mysql, "createConnection")
     .mockRejectedValue(Object.assign(new Error("synthetic"), { code: "ER_SYNTHETIC" }));
@@ -238,8 +324,9 @@ it("waits before each new try, longer than asked by a part that differs", async 
   // Half of the pause on top, here for both.
   vi.spyOn(performance, "now").mockReturnValue(1.0005);
   const tries = [40, 80, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
+  const plan = { tries, budgetMs: 5000 };
   const start = Date.now();
-  const connection = await connectWithRetries(options(port), tries);
+  const connection = await connectWithRetries(options(port), plan);
   connection.destroy();
   // 60 and 120, less a millisecond or two for each timer.
   expect(Date.now() - start).toBeGreaterThanOrEqual(175);
@@ -283,6 +370,38 @@ it("a build opens a few connections at a time, and each one that closes lets the
   await Promise.all(reads);
   for (const connection of held) connection.destroy();
   await settle();
+});
+
+it("a connection dropped here gives its turn back, even if the server never answers", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("greet");
+  db.behaviour.ignoreGoodbye = true;
+  const port = await db.listen();
+  const held = await Promise.all(
+    Array.from({ length: BUILD_OPEN }, async () => connectMysql(options(port))),
+  );
+  const next = connectMysql(options(port));
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN);
+  for (const connection of held) connection.destroy();
+  (await next).destroy();
+  expect(db.connects()).toBe(BUILD_OPEN + 1);
+});
+
+it("a connection over TLS keeps its turn until it is closed", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("tls");
+  const secure = options(await db.listen(), { ssl: ANONYMOUS });
+  const held = await Promise.all(
+    Array.from({ length: BUILD_OPEN }, async () => connectMysql(secure)),
+  );
+  const next = connectMysql(secure);
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN);
+  await held[0]?.end();
+  (await next).destroy();
+  expect(db.connects()).toBe(BUILD_OPEN + 1);
+  for (const connection of held.slice(1)) connection.destroy();
 });
 
 it("a build's failed connect gives its turn back", async () => {
