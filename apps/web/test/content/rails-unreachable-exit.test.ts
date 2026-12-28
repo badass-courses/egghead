@@ -1,5 +1,6 @@
 // Switch A outage rehearsal. Only synthetic rows cross the Auth.js, MySQL and
 // payment boundaries. Install before importing web, including module initializers.
+import { expectHeld } from "./held-order";
 import {
   hostedMembershipCheckout,
   hostedTeamCheckout,
@@ -1261,8 +1262,10 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         has_more: false,
       }));
       railsAliveAgain(reason);
-      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
-        "Checkout needs billing review",
+      await expectHeld(
+        () => fulfillMembershipCheckout(signed, snapshot, expanded),
+        signed.id,
+        "stripe-history",
       );
       expect(store.subscriptions).toHaveLength(0);
     },
@@ -1295,8 +1298,10 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     async (reason) => {
       const { store, signed, expanded, snapshot } = await stampedOrder();
       railsAliveAgain(reason);
-      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
-        "Checkout needs billing review",
+      await expectHeld(
+        () => fulfillMembershipCheckout(signed, snapshot, expanded),
+        signed.id,
+        "stripe-history",
       );
       expect(store.subscriptions).toHaveLength(0);
     },
@@ -1306,8 +1311,10 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     ports.identity.mockImplementation(() =>
       readers(Date.now() - 72 * 60 * 60 * 1000 - 60_000, true),
     );
-    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
-      "Checkout needs billing review",
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, expanded),
+      signed.id,
+      "stripe-history",
     );
     expect(store.subscriptions).toHaveLength(0);
   });
@@ -1418,9 +1425,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       has_more: false,
     }));
     const drifted = { ...expanded, customer: { ...customer, email: driftedEmail } };
-    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-      code: "checkout-billing-overlap",
-    });
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, drifted),
+      signed.id,
+      "payer-address",
+    );
     expect(store.subscriptions).toHaveLength(0);
     // The same plan under no address the buyer paid with is no overlap.
     const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
@@ -1477,6 +1486,12 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         expect(
           await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
         ).toEqual({ ok: false, code: "checkout-billing-overlap" });
+        await expectHeld(
+          () => fulfillMembershipCheckout(signed, snapshot, expanded),
+          signed.id,
+          // An index it can't read is routing's own refusal, not a failed read.
+          failing.startsWith("legacy index") ? "stripe-history" : "old-site-unread",
+        );
         expect(store.subscriptions).toHaveLength(0);
       } finally {
         db.select = original;
@@ -1518,9 +1533,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       has_more: false,
     }));
     const drifted = { ...expanded, customer: { ...customer, email: mixedCase } };
-    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-      code: "checkout-billing-overlap",
-    });
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, drifted),
+      signed.id,
+      "payer-address",
+    );
     expect(store.subscriptions).toHaveLength(0);
   });
   // PR 230 r6 (Astra B1): with case-only drift both spellings can reach the
@@ -1574,9 +1591,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       const { store, signed, snapshot, drifted } = await caseDriftedReturner([
         { ...endedRailsPlan, id: "sub_payer_only", customer: "cus_payer_only", ...plan },
       ]);
-      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-        code: "checkout-billing-overlap",
-      });
+      await expectHeld(
+        () => fulfillMembershipCheckout(signed, snapshot, drifted),
+        signed.id,
+        "payer-address",
+      );
       expect(store.subscriptions).toHaveLength(0);
     },
   );
@@ -1590,9 +1609,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         const page = (await listing?.(query)) ?? { data: [], has_more: false };
         return query?.email === cut ? { ...page, has_more: true } : page;
       });
-      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-        code: "checkout-billing-overlap",
-      });
+      await expectHeld(
+        () => fulfillMembershipCheckout(signed, snapshot, drifted),
+        signed.id,
+        side === "account" ? "too-many-customers" : "payer-address",
+      );
       expect(store.subscriptions).toHaveLength(0);
     },
   );
@@ -1621,9 +1642,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
             : [],
       has_more: false,
     }));
-    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-      code: "checkout-billing-overlap",
-    });
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, drifted),
+      signed.id,
+      "stripe-history",
+    );
     expect(store.subscriptions).toHaveLength(0);
   });
   // PR 230 r7 (Astra B1): the review cap counts every distinct customer
@@ -1705,9 +1728,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         payerOnly,
         payerEmail,
       );
-      await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
-        code: "checkout-billing-overlap",
-      });
+      await expectHeld(
+        () => fulfillMembershipCheckout(signed, snapshot, drifted),
+        signed.id,
+        "payer-address",
+      );
       expect(store.subscriptions).toHaveLength(0);
     },
   );
@@ -1730,9 +1755,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       has_more: false,
     }));
     ports.identity.mockImplementation(() => readers(Date.now(), true));
-    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toMatchObject({
-      code: "checkout-billing-overlap",
-    });
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, expanded),
+      signed.id,
+      "ended-since-start",
+    );
     expect(store.subscriptions).toHaveLength(0);
   });
   // Nit 2: an ordinary buyer whose Stripe address drifted still fulfils.
