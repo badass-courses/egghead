@@ -541,6 +541,11 @@ parses requests strictly, so web on the new request against an older
 builder refuses that checkout until builder catches up. It refuses only:
 nothing is charged and nothing is granted.
 
+Roll back the other way round: web first, then builder. With `returnTo` on
+`signup-checkout`, wait 35 minutes in between, until every page that was opened with a
+lesson has expired. Someone whose answer got lost asks for their page again, and an older
+builder can't repeat a request with a lesson in it, so they wouldn't get to it.
+
 ## Native signup for signed-out buyers (default off)
 
 `EGGHEAD_NATIVE_SIGNUP_ENABLED=1` on egghead-web lets a signed-out buyer start

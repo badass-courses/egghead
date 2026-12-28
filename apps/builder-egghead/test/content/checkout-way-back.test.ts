@@ -155,7 +155,7 @@ function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signed
 		key: base.key,
 		expiresAt,
 		back: apex + '/pricing?checkout=individual&plan=annual&cancelled=1' + back,
-		send: () => f.send({ ...request, apex: true, discount, expiresAt }, discountLive),
+		send: (more: object = {}) => f.send({ ...request, apex: true, discount, expiresAt, ...more }, discountLive),
 	}
 }
 const returnTo = '&returnTo=%2Flessons%2Fintro~123'
@@ -374,6 +374,27 @@ it.each([
 	expect(f.open.mock.calls.map(([, options]) => options)).toEqual(Array(3).fill({ idempotencyKey: f.key }))
 	expect(f.pages.mock.calls).toEqual([[{ customer: guest.id, limit: 10 }]])
 	expect(f.stripe.orders.size).toBe(1)
+})
+
+it('repeats the first order whole, with its discount and its end time, for someone back from another lesson', async () => {
+	const f = everything(signedOut(), signup, '')
+	const stripe = remembering(f.session)
+	f.open.mockImplementation(stripe.open)
+	f.pages.mockImplementation(async () => ({
+		data: [...stripe.orders.values()].map((order) => ({ ...f.session, ...(order as object) })),
+		has_more: false,
+	}))
+	for (const lesson of [one, two]) {
+		const reply = await f.send({ returnTo: lesson })
+		expect(reply.status).toBe(200)
+		expect(await reply.json()).toMatchObject({ id: f.session.id, url: f.session.url })
+	}
+	const orders = f.open.mock.calls.map(([order]) => order)
+	expect(orders.map((order) => order.cancel_url)).toEqual([one, two, one].map((lesson) => f.back + backTo(lesson)))
+	expect(orders[0]).toMatchObject({ discounts: [{ coupon: 'synthetic' }], expires_at: f.expiresAt })
+	expect(orders[2]).toStrictEqual(orders[0])
+	expect(f.open.mock.calls.map(([, options]) => options)).toEqual(Array(3).fill({ idempotencyKey: f.key }))
+	expect(stripe.orders.size).toBe(1)
 })
 
 it('goes by the attempt: a page from an earlier one, expired since, is not in the way', async () => {
