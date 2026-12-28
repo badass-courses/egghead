@@ -98,10 +98,17 @@ function pricingNotice(
   signupFormError: boolean,
   guestOfferChanged: boolean,
   /** What really stands below the notice: the plans, the email form of a signed-out
-   * buyer, or the link back to pricing. */
-  below: { readonly plans: boolean; readonly email: boolean; readonly startAgain: boolean },
+   * buyer, the link back to pricing, or a payment problem. */
+  below: {
+    readonly plans: boolean;
+    readonly email: boolean;
+    readonly startAgain: boolean;
+    readonly paymentProblem: boolean;
+  },
 ) {
-  const error = query["error"];
+  // With a payment problem there is no checkout to try again. Paying twice is still a risk.
+  const error =
+    below.paymentProblem && !saysBillingElsewhere(query["error"]) ? undefined : query["error"];
   if (team) {
     if (error === "changed")
       return below.plans
@@ -297,6 +304,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     plans: showsPlans,
     email: showsPlans && nativeSignup && !query["resume"],
     startAgain: startAgain && checkBilling && !settled,
+    paymentProblem: panel === "payment-problem",
   });
 
   return (

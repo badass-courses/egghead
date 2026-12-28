@@ -68,7 +68,7 @@ const ACCESS = "Your account already has access.";
 const PLANS = 'aria-label="Subscription options"';
 const TO_PROFILE = /<a [^>]*href="\/profile"[^>]*>Check your membership<\/a>/;
 
-async function page(query: Record<string, string> = {}) {
+async function page(query: Record<string, string | string[]> = {}) {
   const errors: unknown[] = [];
   const stream = await renderToReadableStream(
     PricingPage({ searchParams: Promise.resolve(query) }),
@@ -125,6 +125,52 @@ it.each([
 ])("payment failed and access gone: names the problem and the way on (%s)", async (_how, query) => {
   mocks.current.mockResolvedValue({ id: "own", status: "past_due" });
   expectProblem(await page(query));
+});
+
+const notice = (html: string) => /<output[^>]*>([^<]*)<\/output>/.exec(html)?.[1];
+
+it.each([
+  ["checkout-retry"],
+  ["checkout-pending"],
+  ["missing-email"],
+  ["checkout"],
+  [["checkout", "checkout-retry"]],
+])("tells nobody with a payment problem to try checkout again (%j)", async (code) => {
+  mocks.current.mockResolvedValue({ id: "own", status: "past_due" });
+  const pages = await Promise.all(
+    [{}, { checkout: "individual" }, { checkout: "team" }].map((query) =>
+      page({ ...query, error: code }),
+    ),
+  );
+  for (const html of pages) {
+    expectProblem(html);
+    expect(notice(html)).toBeUndefined();
+  }
+  // Somebody without a subscription still reads it.
+  mocks.current.mockResolvedValue(null);
+  expect(notice(await page({ error: code }))).toBeDefined();
+});
+
+it.each([["billing-elsewhere"], [["checkout", "billing-elsewhere"]]])(
+  "still warns about paying again beside a payment problem (%j)",
+  async (code) => {
+    mocks.current.mockResolvedValue({ id: "own", status: "past_due" });
+    const html = await page({ error: code });
+    expectProblem(html);
+    expect(notice(html)).toBe(
+      "You may already have an egghead subscription. Check your membership or contact support before paying again.",
+    );
+  },
+);
+
+it("only says that checkout was cancelled, with no plan to choose", async () => {
+  mocks.current.mockResolvedValue({ id: "own", status: "past_due" });
+  const pages = await Promise.all(
+    [{}, { checkout: "team" }, { error: "checkout-retry" }].map((query) =>
+      page({ ...query, cancelled: "1" }),
+    ),
+  );
+  expect(pages.map(notice)).toEqual(Array(3).fill("Checkout cancelled."));
 });
 
 it("says the same to the owner of a team, with no way to more seats", async () => {
