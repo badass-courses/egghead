@@ -85,19 +85,25 @@ function pricingNotice(
   const error = query["error"];
   if (team) {
     if (error === "changed")
-      return "Your quote has changed. Review the new total before continuing.";
+      return below.plans
+        ? "Your quote has changed. Review the new total before continuing."
+        : "Your quote has changed.";
     if (error === "invalid-seats") return null;
     if (error === "expired")
       return "This link has expired. Confirm your email again for a new link.";
     if (query["expired"])
-      return "Your previous checkout has closed. Review your team plan to continue.";
+      return below.plans
+        ? "Your previous checkout has closed. Review your team plan to continue."
+        : "Your previous checkout has closed.";
     if (query["cancelled"])
       return below.plans
         ? "Checkout cancelled. Review your team and billing interval before continuing."
         : "Checkout cancelled.";
   }
   if (guestOfferChanged)
-    return "Your offer has changed or expired. Review the current price and confirm your email again to continue.";
+    return below.plans
+      ? "Your offer has changed or expired. Review the current price and confirm your email again to continue."
+      : "Your offer has changed or expired.";
   if (signupFormError)
     return error === "invalid-email"
       ? "Enter a valid email address."
@@ -115,7 +121,12 @@ function pricingNotice(
     return below.plans
       ? "Checkout cancelled. Choose a billing option to try again."
       : "Checkout cancelled.";
-  return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
+  // The error is in the address, so refreshing the page would only show it again.
+  if (error)
+    return `We couldn’t start checkout. Please try again ${
+      below.startAgain ? "from pricing" : "in a few minutes"
+    }.`;
+  return null;
 }
 
 async function ResolvedPricingState({ searchParams }: PricingProps) {

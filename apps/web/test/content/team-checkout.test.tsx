@@ -299,6 +299,43 @@ it("defaults to two and preserves Builder's cancellation URL", async () => {
   expect(again).toContain('id="native-signup-email"');
   expect(f.open).not.toHaveBeenCalled();
 });
+it.each([
+  [
+    "cancelled",
+    { cancelled: "1" },
+    "Checkout cancelled.",
+    " Review your team and billing interval before continuing.",
+  ],
+  [
+    "a closed checkout",
+    { expired: "1" },
+    "Your previous checkout has closed.",
+    " Review your team plan to continue.",
+  ],
+  [
+    "a new quote",
+    { error: "changed" },
+    "Your quote has changed.",
+    " Review the new total before continuing.",
+  ],
+])(
+  "%s: the notice asks for a review only with the plan below it",
+  async (_case, back, says, review) => {
+    const read = async () => {
+      const html = await page({ interval: "annual", quantity: "5", ...back });
+      const notice = /<output[^>]*>([^<]*)<\/output>/.exec(html)?.[1];
+      return { notice, plan: html.includes('name="quotedCents"') };
+    };
+    expect(await read()).toEqual({ notice: says + review, plan: true });
+    // They got access another way meanwhile.
+    f.subscription.mockResolvedValue({ id: "own" });
+    expect(await read()).toEqual({ notice: says, plan: false });
+    // Or nothing is on sale.
+    f.subscription.mockResolvedValue(null);
+    f.products.mockResolvedValue([]);
+    expect(await read()).toEqual({ notice: says, plan: false });
+  },
+);
 it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(
   "refuses %s without clamping",
   async (quantity) => {
