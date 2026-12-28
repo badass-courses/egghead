@@ -1330,11 +1330,16 @@ much as `paid_pending`.
 turn a buyer away. It has the `reason`, which decides what they see, and the `cause`,
 which rule it was. It never has an address or an id. Signed out, an individual
 checkout logs only `stripe-history` and `owes`; a team checkout logs the `team-*`
-causes.
+causes or routing's reason.
 
-A team checkout also asks sign-up routing about every buyer's address, signed out
-too. If routing refuses, its own reason is the `cause`: one of the routing rows
-below, `suppressed`, or `flag_off` while sign-up is off.
+A team checkout asks sign-up routing about every buyer's address, signed out too.
+If routing refuses, its own reason is the `cause`: `suppressed` or one of the routing
+rows below. There, ignore "The account has no Rails id": the address is checked
+whether or not there is an account or a Rails id.
+
+Not logged here: a team buyer sent to sign in because their address has an account,
+one sent back because their individual checkout is still pending
+(`error=checkout-pending`), and a signed-out one stopped because sign-up is off.
 
 | `cause`                                                                                                    | What it means                                                                                                                                                                                                                |
 | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1358,7 +1363,7 @@ below, `suppressed`, or `flag_off` while sign-up is off.
 | `team-identity`                                                                                            | A signed-in team buyer whose address no longer leads to an account here.                                                                                                                                                     |
 | `team-earlier-checkout`                                                                                    | A team checkout by someone whose own individual checkout can't be settled first: it was paid, or it still could be.                                                                                                          |
 | `team-previous-session`                                                                                    | Their earlier team checkout couldn't be closed, most likely because it was just paid. Look for that payment before they pay again.                                                                                           |
-| `team-not-opened`                                                                                          | Stripe opened the page, but the order had changed meanwhile, or team sales had just been switched off.                                                                                                                       |
+| `team-not-opened`                                                                                          | Stripe opened the page, but the order had changed meanwhile, or team sales had just been switched off. Check for a payment before they pay again.                                                                            |
 
 An account made by a purchase here or a team invite has no Rails id, so the import
 knows nothing about it. That's why it is also checked by address, with the reads
