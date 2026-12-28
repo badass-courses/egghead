@@ -24,7 +24,6 @@ import {
   blockListKeyMark,
   blockListLookup,
   findBlocked,
-  isActiveEntry,
   isEmptiedAccount,
   isEmptiedAddress,
   type BlockedPeople,
@@ -362,7 +361,7 @@ async function readBlocked(
   );
   return {
     ...found,
-    activeEntries: rows.filter(isActiveEntry).length,
+    entries: rows.length,
     keyMark: await blockListKeyMark(key),
   };
 }

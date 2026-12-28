@@ -23,8 +23,8 @@ export interface BlockedPeople {
   readonly railsUserIds: readonly string[];
   /** Rails ids on the block list whose every address is lifted for them. */
   readonly liftedRailsUserIds: readonly string[];
-  /** Entries nobody lifted, or that were erased again since. */
-  readonly activeEntries: number;
+  /** Everything on the list. A lifted entry counts: it still blocks every other Rails account. */
+  readonly entries: number;
   /** Tells one key from another and nothing else. Null without a key. */
   readonly keyMark: string | null;
 }
@@ -33,7 +33,7 @@ export const BLOCK_LIST_NOT_CHECKED: BlockedPeople = {
   checked: false,
   railsUserIds: [],
   liftedRailsUserIds: [],
-  activeEntries: 0,
+  entries: 0,
   keyMark: null,
 };
 export const NOBODY_BLOCKED: BlockedPeople = { ...BLOCK_LIST_NOT_CHECKED, checked: true };
@@ -45,12 +45,12 @@ export async function blockListKeyMark(key: string): Promise<string> {
 
 /**
  * The list has entries and nobody in the whole export is on it. With another key than the
- * list was written with, it looks exactly like this, and everybody on it would be let in.
+ * list was written with it looks exactly like this, and people on it would be let in.
  */
 export function noneMatches(blocked: BlockedPeople): boolean {
   return (
     blocked.checked &&
-    blocked.activeEntries > 0 &&
+    blocked.entries > 0 &&
     blocked.railsUserIds.length + blocked.liftedRailsUserIds.length === 0
   );
 }
@@ -70,7 +70,6 @@ export function isEmptiedAccount(user: { readonly id: string; readonly email: st
 }
 
 export type BlockListRow = StoredLift & { readonly hmac: string };
-export const isActiveEntry = (row: StoredLift) => row.liftedAt === null || row.reErasedAt !== null;
 type Verdict = "clear" | "lifted" | "blocked";
 
 /** What the block list says about an address, for one Rails account. */

@@ -139,8 +139,11 @@ const gateInputsSchema = z.object({
   acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
   acceptBlockedPeople: z.string().nullable().default(null),
-  /** A person checked the key: really nobody in the export is on the block list. */
-  acceptNoBlockListMatch: z.boolean().default(false),
+  /**
+   * The mark of the key a person compared: really nobody in the export is on the block
+   * list. Older plans: null.
+   */
+  acceptNoBlockListMatch: z.string().nullable().default(null),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */
@@ -164,10 +167,16 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** Names of the gate inputs that differ (key order inside records ignored). */
+/**
+ * Names of the gate inputs that differ (key order inside records ignored). One may be added
+ * after the review: the list can get its first entry while an import is halfway, and the
+ * resume has to be able to go on. The gate still refuses a yes for another key.
+ */
 export function gateInputsDiff(reviewed: GateInputs, now: GateInputs): string[] {
   const fields = Object.keys(gateInputsSchema.shape).filter(
-    (field): field is keyof GateInputs => field in reviewed,
+    (field): field is keyof GateInputs =>
+      field in reviewed &&
+      !(field === "acceptNoBlockListMatch" && reviewed.acceptNoBlockListMatch === null),
   );
   return fields.filter((field) => canonical(reviewed[field]) !== canonical(now[field]));
 }

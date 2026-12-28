@@ -136,7 +136,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
-   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-carry-not-signed-in`, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-no-block-list-match`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
+   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-carry-not-signed-in`, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields. Only `--accept-no-block-list-match` may be added later: somebody can come onto the block list while an import is halfway;
    - the export is older than `--max-export-age` (default `2h`; accepts `90m`, `2h`, `1d`) or dated in the future;
    - a fresh read of CourseBuilder no longer produces the same plan, or other rows and seats are left to the grant writer than in the reviewed run (`writerPlans.kept.sha256`);
    - the gate fails.
@@ -235,7 +235,11 @@ export TZ=UTC EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL"
 # EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the key the live site has.
 ```
 
-The undo refuses when that isn't the key the import had, or when the plan is too old to say. Compare it with the live site's key. If the two are the same, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in, and add `--block-list-key-checked` to both commands below. For a plan that is too old to say, add it once the two are the same. Never add it without comparing.
+The undo refuses in three cases. For each, first [compare your key with the live site's](#compare-the-key-without-showing-it). Never add `--block-list-key-checked` without comparing.
+
+- **It isn't the key the import had.** If yours is the live site's, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in. Then add `--block-list-key-checked` to both commands below.
+- **The plan is too old to say which key it was.** Add the flag once the two are the same.
+- **It is the import's key, but the import found nobody on the block list to leave alone.** Then nothing shows that the key was right: the import and the undo can have the same wrong one. Add the flag once the two are the same. If they aren't, set the live site's, and the first case applies.
 
 Use the same database user as the import. If that one no longer exists, ask the desk: the command refuses any other, and says which part of the target differs. Use the import's own folder, and don't copy the cursor.
 
@@ -383,8 +387,8 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 Somebody is blocked when their address in Rails is on that list, or the address of a CourseBuilder account of theirs. A lift opens an address for exactly the Rails account it was made for, and not after a new erasure.
 
 - **`EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is needed for every run,** a dry run and an identity pass too. Without it nobody can be looked up, and the gate fails.
-- **It has to be the key the list was written with, and that is the one the live site has.** With another key nobody is found, and everybody on the list would get their account back. So the gate fails when the list has active entries and nobody in the whole export is on it (`noneMatches`; the summary has a line `block_list_no_match`). Compare the key with the live site's. Only when it is the same one, and really nobody is on the list, pass `--accept-no-block-list-match`.
-- The plan keeps a mark of the key, the start of a fingerprint that says nothing about the key itself. An apply or a resume with another key is refused, and so is a plan from before the mark. Dry-run again for that. An undo refuses both too, until a person has compared the key ([Undo an import](#undo-an-import)).
+- **It has to be the key the list was written with, and that is the one the live site has.** With another key nobody is found, and everybody on the list whose address is still in the export, or on an account of somebody in it, would be let in again. So the gate fails when the list has entries, lifted ones too, and nobody in the whole export is on it (`noneMatches`; the summary has a line `block_list_no_match`). [Compare the key with the live site's](#compare-the-key-without-showing-it) first. Only when it is the same one, and really nobody is on the list, pass `--accept-no-block-list-match <key mark>`; the failure names the mark. That yes is for this one key: with another key it is refused, and so it never carries over to a run where nobody compared. If the list gets its first entry while an import is halfway, a resume asks for the same yes, and you can add it there.
+- The plan keeps a mark of the key, the start of a one-way fingerprint. It doesn't give away a long random key, but somebody who has it can test guesses, so the plan stays private. An apply or a resume with another key is refused. If the reviewed run had the live site's key, set that one and run the same command again; if it had another one, dry-run again in a new folder. A plan from before the mark is refused too: dry-run again. An undo refuses in more cases, until a person has compared the key ([Undo an import](#undo-an-import)).
 - **These checks notice a wrong key, but they don't prove the right one.** The proof would be to compare its fingerprint with the one the deletion pass keeps, `egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint`. For that, the import's database user has to be allowed to read that table.
 - **Never change this key without a plan for the rows already on the list.** They hold hashes made with it, so they can't be converted. The live site reads the same list with the same key: with a new one, sign-in, mail and every import stop recognising those people.
 - `proCrossCheck.blocked` lists them (`people`), with `runningPlans` and whether Rails calls them pro with a recent sign-in (`activePro`). `lifted` lists the people whose address is lifted for them.
@@ -416,6 +420,16 @@ The saved plan names them (`blockedRailsUserIds`). Before its first write, an ap
 An address that is lifted for one Rails account and also new in the same plan can pass the dry run and still stop a later batch. Nothing is written for it; dry-run again.
 
 Adding many addresses to the list and a batch can also wait for each other. MySQL then ends one of the two, and that one has written nothing. If it is the import, it exits 75: go on with `--resume`. If it is the command that adds the addresses, run it again. The deletion pass keeps that person for a later pass.
+
+#### Compare the key without showing it
+
+Print the start of its hash in the shell that has it:
+
+```sh
+printf %s "$EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY" | sha256sum | cut -c1-12
+```
+
+Ask whoever keeps the live site's secrets to do the same with the live key, and compare the 12 characters. One space or line end more makes it another key. Never send the key itself.
 
 ### People a person checked
 

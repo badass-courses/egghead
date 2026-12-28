@@ -3040,6 +3040,8 @@ void describe(
             })),
             runtime: "local",
             blockListKeyMark: await blockListKeyMark(KEY),
+            // Somebody was found with that key, so it was the right one.
+            blockedRailsUserIds: ["90001"],
           }),
         );
         await writeFile(applied, JSON.stringify(cursor));
@@ -3188,7 +3190,7 @@ void describe(
       });
     });
 
-    void test("the command refuses another key than the import had, unless a person checked it", async () => {
+    void test("the command refuses a key that nothing shows to be right, unless a person checked it", async () => {
       const world = (deletedAt: string | null): World => ({
         ...onlyPerson(person("p1")),
         egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
@@ -3214,6 +3216,14 @@ void describe(
         // From before the mark: nobody can tell, whichever key it is.
         await writeFile(planFile, saved.replace(/"blockListKeyMark":"[0-9a-f]{16}"/, '"older":0'));
         await refuses({}, /the plan doesn't say which key the import/);
+        // The same key, and the import found nobody with it: both can have the wrong one.
+        const foundNobody = saved.replace(
+          '"blockedRailsUserIds":["90001"]',
+          '"blockedRailsUserIds":[]',
+        );
+        assert.notEqual(foundNobody, saved);
+        await writeFile(planFile, foundNobody);
+        await refuses({}, /is the import's key, but the import left nobody alone/);
         assert.deepEqual(await images(), untouched);
         await assert.rejects(readFile(undoFile), /ENOENT/);
         // The switch says the key was compared. It doesn't replace one.
@@ -3221,9 +3231,14 @@ void describe(
         assert.equal(none.code, 1);
         assert.match(none.err, /key missing/);
 
-        await writeFile(planFile, saved);
-        const done = await cli(applyArgs);
+        await writeFile(planFile, foundNobody);
+        const done = await cli([checked, ...applyArgs]);
         assert.equal(done.code, 0, done.err);
+        assert.match(done.out, /"written":1/);
+        assert.notDeepEqual(await images(), untouched);
+        // Nothing to compare when the import found somebody with this very key.
+        await writeFile(planFile, saved);
+        assert.equal((await cli(applyArgs)).code, 0);
       });
     });
 

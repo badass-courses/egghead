@@ -9,7 +9,6 @@ import {
   BLOCK_LIST_NOT_CHECKED,
   blockListLookup,
   findBlocked,
-  isActiveEntry,
   NOBODY_BLOCKED,
   type BlockedPeople,
   type BlockListRow,
@@ -812,26 +811,36 @@ void describe("the gate says who is left out", () => {
   void test("a list with entries that nobody in the export is on needs a yes of its own", () => {
     const cases: readonly (readonly [Partial<BlockedPeople>, boolean])[] = [
       [{}, false],
-      [{ activeEntries: 1 }, true],
-      [{ activeEntries: 1, railsUserIds: [PERSON] }, false],
+      [{ entries: 1 }, true],
+      [{ entries: 1, railsUserIds: [PERSON] }, false],
       // A lifted address was found too, so the key is right.
-      [{ activeEntries: 1, liftedRailsUserIds: [PERSON] }, false],
-      [{ activeEntries: 1, checked: false }, false],
+      [{ entries: 1, liftedRailsUserIds: [PERSON] }, false],
+      [{ entries: 1, checked: false }, false],
     ];
     for (const pass of ["full", "identity"] as const) {
       for (const [more, stops] of cases) {
         const source = railsExport([]);
-        const snapshot = { ...EMPTY, blocked: { ...NOBODY_BLOCKED, ...more } };
+        const blocked = { ...NOBODY_BLOCKED, keyMark: "mark-of-this-key", ...more };
+        const snapshot = { ...EMPTY, blocked };
         const analysis = analyze(source, snapshot, NOW, { pass });
         const { proCrossCheck } = receipt({ source, analysis });
         assert.equal(proCrossCheck.blocked.noneMatches, stops);
         const says = (inputs = {}) =>
           failures({ source, analysis }, inputs).filter((failure) =>
             failure.includes("--accept-no-block-list-match"),
-          ).length;
-        assert.equal(says(), stops ? 1 : 0);
-        assert.equal(says(acceptNobody), stops ? 1 : 0, "the yes to a list is another yes");
-        assert.equal(says({ acceptNoBlockListMatch: true }), 0);
+          );
+        assert.equal(says().length, stops ? 1 : 0);
+        assert.equal(says(acceptNobody).length, stops ? 1 : 0, "the yes to a list is another yes");
+        assert.deepEqual(says({ acceptNoBlockListMatch: "mark-of-this-key" }), []);
+        if (stops)
+          assert.match(
+            says().join(),
+            /has 1 entries .*First compare it .* pass --accept-no-block-list-match mark-of-this-key$/,
+          );
+        // Said for the key somebody compared, and this is another one.
+        const [other, ...others] = says({ acceptNoBlockListMatch: "mark-of-another" });
+        assert.match(other ?? "", /was given for another EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY/);
+        assert.equal(others.length, stops ? 1 : 0);
       }
     }
   });
@@ -987,12 +996,6 @@ void describe("who counts as blocked", () => {
       lookup,
     );
     assert.deepEqual(found, { checked: true, railsUserIds: [PERSON], liftedRailsUserIds: [] });
-  });
-
-  void test("an entry counts until it is lifted, and again after a new erasure", () => {
-    assert.equal(isActiveEntry(none), true);
-    assert.equal(isActiveEntry(lift), false);
-    assert.equal(isActiveEntry({ ...lift, reErasedAt: at(-1) }), true);
   });
 
   void test("a lift opens it for exactly that Rails account, and not after a new erasure", async () => {

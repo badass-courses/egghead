@@ -359,6 +359,10 @@ async function writeExportIn(
   return file;
 }
 
+/** What a plan keeps of the block list's key, and the yes to a list that nobody is on. */
+const markOf = async (used: string) => (await suppressionKeyFingerprint(used)).slice(0, 16);
+const keyChecked = (mark: string) => ["--accept-no-block-list-match", mark];
+
 /** Stop after this many changes, one per batch. */
 const oneByOne = (count: string) => ["--batch-size", "1", "--max-batches", count];
 
@@ -2644,6 +2648,13 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       },
     });
     assert.deepEqual(gateInputsDiff(base, reordered), []);
+    // Only this yes may come after the review, and it can't be changed or dropped.
+    const yes = (acceptNoBlockListMatch: string | null) =>
+      Object.assign({}, base, { acceptNoBlockListMatch });
+    assert.deepEqual(gateInputsDiff(base, yes("a")), []);
+    assert.deepEqual(gateInputsDiff(yes("a"), yes("a")), []);
+    assert.deepEqual(gateInputsDiff(yes("a"), yes("b")), ["acceptNoBlockListMatch"]);
+    assert.deepEqual(gateInputsDiff(yes("a"), base), ["acceptNoBlockListMatch"]);
     const text = serializePlan({
       exportSha256: railsExport.sha256,
       database: "fixture_test",
@@ -2923,11 +2934,13 @@ void describe(
         !args.includes("--exhausted") &&
         !args.includes("--identity-pass") &&
         exportFile !== undefined;
-      return cliAsGiven(
-        needsList ? [...args, "--exhausted", await emptyExhaustedList(exportFile)] : args,
-        env,
-        script,
-      );
+      // Nobody in these fixtures is on the block list, so an undo asks whether the key is right.
+      const more = needsList
+        ? ["--exhausted", await emptyExhaustedList(exportFile)]
+        : script === "scripts/access-delta-rollback.ts"
+          ? ["--block-list-key-checked"]
+          : [];
+      return cliAsGiven([...args, ...more], env, script);
     }
 
     /** The CLI as a child process against the fixture database, exactly these flags. */
@@ -6720,11 +6733,16 @@ void describe(
         const otherKey = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" };
         const lost = await dry("lost", partly, otherKey);
         assert.match(lost.stderr, /blocked_people 0 left alone/);
-        assert.match(lost.stderr, /block_list_no_match .* has 1 active entries; check the key/);
-        assert.match(await failuresIn("lost"), /pass --accept-no-block-list-match/);
-        const yes = await dry("lost", [...partly, "--accept-no-block-list-match"], otherKey);
+        assert.match(lost.stderr, /block_list_no_match .* has 1 entries; check the key/);
+        const otherMark = await markOf("another-synthetic-key");
+        assert.ok((await failuresIn("lost")).includes(keyChecked(otherMark).join(" ")));
+        const yes = await dry("lost", [...partly, ...keyChecked(otherMark)], otherKey);
         assert.match(yes.stderr, /block_list_no_match .*; accepted, the key was checked/);
         assert.doesNotMatch(await failuresIn("lost"), /--accept-no-block-list-match/);
+        // The yes was for the key somebody compared, and this is another one.
+        const reused = await dry("lost", [...partly, ...keyChecked(await markOf(key))], otherKey);
+        assert.match(reused.stderr, /block_list_no_match .*; check the key/);
+        assert.match(await failuresIn("lost"), /was given for another EGGHEAD_ERASURE_/);
 
         const planned = path.join(dir, "left", "plan.json");
         const applyArgs = [
@@ -6813,8 +6831,8 @@ void describe(
         checked: true,
         railsUserIds: blocked,
         liftedRailsUserIds: ["172", "176"],
-        // 171, 174 again since its lift, and 175.
-        activeEntries: 3,
+        // The lifted ones too: each still blocks every other Rails account.
+        entries: 6,
         keyMark: (await suppressionKeyFingerprint("synthetic-access-fixture-key")).slice(0, 16),
       });
       const { ops } = await planFor(renewed);
@@ -6840,6 +6858,93 @@ void describe(
         ids.user("176"),
       ]);
       assert.equal(user176?.["email"], "u176@example.test");
+    });
+
+    void test("blocked people: a resume can say yes to a list that got its first entry since", async () => {
+      await teamInDatabase(["170", "171"]);
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-blocked-first-"));
+      try {
+        const clock = Date.now();
+        const day = (days: number) => new Date(clock + days * 86_400_000).toISOString();
+        const people = ["170", "171"];
+        const lines = [
+          ...people.map((person) => railsUser(person)),
+          subscription(
+            "95170",
+            "75170",
+            "active",
+            2,
+            day(60),
+            people.map((person) =>
+              member(`85${person}`, person, { member: true, owner: person === "170" }),
+            ),
+          ),
+        ].map((line) => JSON.stringify(line));
+        const file = await writeExportIn(
+          dir,
+          "renewed.jsonl",
+          [...novemberData(), ...lines],
+          0,
+          () => clock,
+        );
+        const chosen = path.join(dir, "only.txt");
+        await writeFile(chosen, "170\n171\n");
+        const out = path.join(dir, "out");
+        const go = (extra: readonly string[], env: Record<string, string> = {}) =>
+          cliRaw(
+            [
+              "--export",
+              file,
+              "--only-users",
+              chosen,
+              ...FIXTURE_ACCEPT_ARGS,
+              "--out",
+              out,
+              ...extra,
+            ],
+            env,
+          );
+        const dry = await go([]);
+        assert.match(dry.stderr, /gate pass/, dry.stderr);
+        const { ops } = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        assert.ok(ops.length > 1);
+        const plan = ["--expect-plan", await planShaIn(out), "--confirm-database", database];
+        const stopped = await go([...plan, "--apply", ...oneByOne("1")]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+
+        // Erased now, and not in this export. The key is right, and nothing shows it.
+        await block("somebody-else@example.test");
+        const other = "another-synthetic-key";
+        const [mark, otherMark] = await Promise.all([
+          markOf("synthetic-access-fixture-key"),
+          markOf(other),
+        ]);
+        const goOn = [...plan, "--resume"];
+        const yes = (used: string) => [...goOn, ...keyChecked(used)];
+        const refuses = async (
+          args: readonly string[],
+          env: Record<string, string>,
+          whys: readonly RegExp[],
+        ) => {
+          const refused = await go(args, env);
+          assert.equal(refused.code, 1, refused.stderr);
+          for (const why of whys) assert.match(refused.stderr, why);
+          assert.doesNotMatch(refused.stderr, /gate inputs differ/);
+        };
+        const lookedUpWith = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: other };
+        await refuses(goOn, {}, [new RegExp(`pass --accept-no-block-list-match ${mark}`)]);
+        await refuses(yes(otherMark), {}, [/was given for another EGGHEAD_ERASURE_/]);
+        // Another key stays refused, with the yes for that one too.
+        await refuses(yes(otherMark), lookedUpWith, [
+          /isn't the key the reviewed dry run .*If it had another one, dry-run into a NEW --out/,
+        ]);
+        const done = await go(yes(mark));
+        assert.equal(done.code, 0, done.stderr);
+        const cursor = parseCursor(await readFile(path.join(out, "cursor.json"), "utf8"));
+        assert.deepEqual([cursor.complete, cursor.appliedOps], [true, ops.length]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("blocked people: a loss needs its own yes, and a resume after it still has it", async () => {
