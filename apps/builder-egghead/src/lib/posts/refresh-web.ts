@@ -67,13 +67,34 @@ async function pagesOf(saved: string[]) {
 		)
 }
 
+/**
+ * For a delete that removes the row and its links: nothing finds these pages
+ * afterwards. Read them first and pass them to `refreshWeb` once it's done.
+ */
+export async function pagesBeforeDelete(id: string) {
+	if (!live()) return []
+	try {
+		return await pagesOf([id])
+	} catch {
+		// The delete itself goes on.
+		failed()
+		return []
+	}
+}
+
+type Pages = Awaited<ReturnType<typeof pagesOf>>
+
 /** How many requests it took, and how many of them egghead.io didn't take. */
-export async function refreshWebNow(saved: string[], oldSlugs: string[] = []) {
+export async function refreshWebNow(
+	saved: string[],
+	oldSlugs: string[] = [],
+	deleted: Pages = [],
+) {
 	if (!live()) return { requests: 0, missed: 0 }
 	const key = contentRefreshKey(process.env.SUBSCRIPTION_BUILDER_HMAC_KEY)
 	// Not quietly: without it, no save would reach egghead.io.
 	if (!key) throw new Error('SUBSCRIPTION_BUILDER_HMAC_KEY is missing or malformed')
-	const pages = await pagesOf(saved)
+	const pages = [...deleted, ...(await pagesOf(saved))]
 	const requests = contentRefreshes(
 		pages.map(({ id }) => id),
 		[...oldSlugs, ...pages.flatMap(({ slug }) => slug ?? [])],
@@ -92,15 +113,20 @@ const failed = (counts = {}) =>
 
 /**
  * Call this once per save, after the write is committed, with the ids of what was
- * saved. An address the post no longer has must be passed too. It runs after the
+ * saved. An address the post no longer has must be passed too, and the pages of a
+ * row that is gone (`pagesBeforeDelete`). It runs after the
  * answer, so a save never waits for egghead.io and never fails because of it.
  */
-export function refreshWeb(saved: string[], oldSlugs: string[] = []) {
+export function refreshWeb(
+	saved: string[],
+	oldSlugs: string[] = [],
+	deleted: Pages = [],
+) {
 	if (!live()) return
 	try {
 		after(async () => {
 			try {
-				const result = await refreshWebNow(saved, oldSlugs)
+				const result = await refreshWebNow(saved, oldSlugs, deleted)
 				if (result.missed) failed(result)
 			} catch {
 				failed()

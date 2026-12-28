@@ -92,6 +92,7 @@ const pages = (...ids: string[]) => ({
 
 describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () => {
   let refreshWeb: typeof import("@/lib/posts/refresh-web").refreshWeb;
+  let pagesBeforeDelete: typeof import("@/lib/posts/refresh-web").pagesBeforeDelete;
   let refreshWebNow: typeof import("@/lib/posts/refresh-web").refreshWebNow;
 
   beforeAll(async () => {
@@ -110,7 +111,7 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
       await pool.query(statement.replace("egghead_", prefix + "_"));
       tables.push(`${prefix}_${name}`);
     }
-    ({ refreshWeb, refreshWebNow } = await import("@/lib/posts/refresh-web"));
+    ({ pagesBeforeDelete, refreshWeb, refreshWebNow } = await import("@/lib/posts/refresh-web"));
 
     const add = (id: string, type: string, deleted = false) =>
       pool.query(
@@ -142,6 +143,9 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     await link("other", "gone", true);
     await link("inside", "video");
     await link("video", "raw-transcript-video");
+    for (const id of ["keeper", "removed", "closed", "left"]) await add(id, "post");
+    await link("keeper", "removed");
+    await link("closed", "left");
     await add("long", "post");
     for (let i = 0; i < 40; i++) {
       await add(`part_${i}`, "post");
@@ -197,6 +201,39 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     expect(await refreshWebNow(["other", "alone"], ["alone~old"])).toMatchObject({ missed: 0 });
     const { ids, slugs } = pages("other", "elsewhere", "gone", "alone");
     expect(await asked()).toEqual({ ids, slugs: [...slugs, "alone~old"].toSorted() });
+  });
+
+  it("a row that is removed: the pages read before go along, with the course it was in", async () => {
+    const remove = (table: string, column: string, id: string) =>
+      pool.query(`DELETE FROM ${prefix}_${table} WHERE ${column} = ?`, [id]);
+    const lesson = await pagesBeforeDelete("removed");
+    await remove("ContentResource", "id", "removed");
+    expect(await refreshWebNow(["removed"], [], lesson)).toMatchObject({ missed: 0 });
+    expect(await asked()).toEqual(pages("removed", "keeper"));
+    // The link from its course is still there, so that one is found without them.
+    requests.length = 0;
+    await refreshWebNow(["removed"], ["removed~x"]);
+    expect(await asked()).toEqual({ ids: ["keeper"], slugs: ["keeper~x", "removed~x"] });
+    // A removed course takes its links along. Its lessons are known from before.
+    requests.length = 0;
+    const course = await pagesBeforeDelete("closed");
+    await remove("ContentResourceResource", "resourceOfId", "closed");
+    await remove("ContentResource", "id", "closed");
+    refreshWeb(["closed"], [], course);
+    await mocks.after.mock.calls[0]?.[0]();
+    expect(await asked()).toEqual(pages("closed", "left"));
+    expect(logs).toEqual([]);
+  });
+
+  it("a failed read before a delete is one line, and the delete goes on", async () => {
+    const query = vi.spyOn(pool, "query").mockRejectedValue(new Error("private"));
+    expect(await pagesBeforeDelete("alone")).toEqual([]);
+    query.mockRestore();
+    expect(logs).toEqual([[JSON.stringify({ event: "builder_web_refresh_failed" })]]);
+    vi.stubEnv("VERCEL_ENV", "preview");
+    statements.length = 0;
+    expect(await pagesBeforeDelete("alone")).toEqual([]);
+    expect(statements).toEqual([]);
   });
 
   it("a long course takes several requests", async () => {
