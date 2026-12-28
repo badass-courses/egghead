@@ -13,10 +13,14 @@ export function noteSessionReadFailed() {
   if (read) read.failed = true;
 }
 
-/** The only trace such a failure leaves. A fixed line: never an address, id or error text. */
+/** The one line a failed read leaves. Fixed text: never an address, id or error text. */
 export function sessionReadFailed(kind: SessionReadFailure) {
-  console.error(`[auth] A session could not be read kind=${kind}`);
   noteSessionReadFailed();
+  try {
+    console.error(`[auth] A session could not be read kind=${kind}`);
+  } catch {
+    // The storage calls this while a sign-in runs. A console that can't write mustn't stop it.
+  }
 }
 
 /** Runs `work`, and says whether a session read failed inside it. Each call has its own answer. */

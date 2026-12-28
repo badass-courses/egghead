@@ -30,6 +30,7 @@ const fixture = vi.hoisted(() => ({
   cookies: new Map<string, string>(),
   responseHeaders: new Headers(),
   headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
+  headersError: null as Error | null,
   failSql: false,
   failOn: (_sql: string): boolean => false,
   failTokenInsert: false,
@@ -80,7 +81,10 @@ vi.mock("../../src/subscriptions/write-policy", async (importOriginal) => {
   };
 });
 vi.mock("next/headers", () => ({
-  headers: async () => fixture.headers,
+  headers: async () => {
+    if (fixture.headersError) throw fixture.headersError;
+    return fixture.headers;
+  },
   cookies: async () => {
     const { ResponseCookies } = await import("next/dist/compiled/@edge-runtime/cookies");
     const jar = new ResponseCookies(fixture.responseHeaders);
@@ -281,6 +285,7 @@ beforeEach(async () => {
   fixture.cookies.clear();
   fixture.responseHeaders.delete("set-cookie");
   fixture.headers.delete("cookie");
+  fixture.headersError = null;
   fixture.failSql = false;
   fixture.failOn = () => false;
   fixture.failTokenInsert = false;
@@ -931,6 +936,18 @@ describe("the account check when a session can't be read", () => {
     expect(await check()).toEqual(UNREAD_ANSWER);
     vi.stubEnv("AUTH_URL", BASE);
     expect(await check()).toEqual(MEMBER_ANSWER);
+    expect(logs).toEqual([[`${UNREAD}other`]]);
+  });
+
+  it("Next stopping a page it only tries out leaves no line", async () => {
+    const { DynamicServerError } = await import("next/dist/client/components/hooks-server-context");
+    const { getCurrentUser } = await import("../../src/coursebuilder/current-user");
+    fixture.headersError = new DynamicServerError("headers");
+    expect(await getCurrentUser()).toBeNull();
+    expect(logs).toEqual([]);
+    fixture.headersError = new Error(MEMBER);
+    expect(await getCurrentUser()).toBeNull();
+    expect(logs).toEqual([[`${UNREAD}other`]]);
   });
 
   it("a missing setting is a failure, not a visitor", async () => {
