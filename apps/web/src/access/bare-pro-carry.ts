@@ -3,8 +3,8 @@
 // `rails_bare_pro_active` grant as a recently active bare `pro` holder. The
 // import trusts nothing on the list: it checks each name itself. What it can't
 // see is whether a plan is over at Stripe, so the list names the plans that person
-// saw are: `canceled` there, or a stand-in with a made-up number that never was at
-// Stripe.
+// checked are over: `canceled` there, or a stand-in with a made-up number that
+// never was at Stripe.
 //
 // Pure: no database and no clock of its own.
 
@@ -88,7 +88,7 @@ export function parseCarryBarePro(text: string): CarryList {
   const wrong = lines.findIndex((line) => !/^[1-9]\d*(?: [1-9]\d*)*$/.test(line));
   if (wrong !== -1) {
     throw new Error(
-      `--carry-bare-pro line ${wrong + 1}: expected a Rails user id, then the ids of their plans that are over, with single spaces`,
+      `--carry-bare-pro line ${wrong + 1}: expected a Rails user id, then the ids of their plans that a person checked are over (canceled at Stripe, or a stand-in; see access-delta.md), with single spaces`,
     );
   }
   const people = lines.map((line) => {
@@ -105,8 +105,8 @@ export function parseCarryBarePro(text: string): CarryList {
 /**
  * Whether a plan is behind them for good. An open grant of it, a renewal Stripe
  * gave up on, or a period Rails has as running, says no whatever the list says.
- * Otherwise a person saw that it is over, or it is Rails' own to date and its
- * period ended long ago.
+ * Otherwise a person checked that it is over, at Stripe or as a stand-in, or it is
+ * Rails' own to date and its period ended long ago.
  */
 export function planIsOver(
   plan: {

@@ -40,6 +40,11 @@ export function isEmptiedAddress(email: string | null): boolean {
   return email !== null && (isErasureSentinelUser({ email }) || isRailsScrubbedEmail(email));
 }
 
+/** An account that an erasure emptied, or the one that keeps the rows of erased people. */
+export function isEmptiedAccount(user: { readonly id: string; readonly email: string }): boolean {
+  return isErasureSentinelUser(user) || isEmptiedAddress(user.email);
+}
+
 export type BlockListRow = StoredLift & { readonly hmac: string };
 type Verdict = "clear" | "lifted" | "blocked";
 

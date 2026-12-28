@@ -33,6 +33,8 @@ import {
   assertHeldNotOrphaned,
   opPerson,
   computeDeltaPlan,
+  DELTA_OP_KINDS,
+  type DeltaOpKind,
 } from "../apps/web/src/access/rails-access-delta";
 import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import {
@@ -90,6 +92,7 @@ import {
   type DeltaAnalysis,
   VerificationReadError,
 } from "./access-delta-run";
+import { opsOfEveryKind, WHO_AN_OP_IS_ABOUT } from "./access-delta-scenario.fixtures";
 
 const NOW_MS = Date.parse(NOW_ISO);
 const EXPORT_ANCHOR_ISO = "2026-11-19T11:00:00.000Z";
@@ -6649,6 +6652,9 @@ void describe(
           [ids.user("152")],
         );
         assert.deepEqual(await verified(), [[], 0, "152 has_other_access"]);
+        const bought = await write(carry, "--resume");
+        assert.equal(bought.code, 1);
+        assert.match(bought.stderr, /has_other_access 1/);
         await query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_152'");
         await query(
           "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_bare_pro_active' AND userId = ?",
@@ -6771,16 +6777,21 @@ void describe(
       const go = (cursor: ApplyCursor, held: readonly string[] = [], saveCursor = async () => {}) =>
         applyAll(ops, cursor, { batchSize: 1, blockedRailsUserIds: held, saveCursor }, renewed);
       // Between the dry run and the apply, by either address.
-      const last = ops.findLastIndex((op) => reaches(op, "171"));
-      assert.ok(last > 0);
+      const theirs = ops.filter((op) => reaches(op, "171")).length;
+      assert.ok(theirs > 0);
       await block("u171@example.test");
       const untouched = await image();
       await assert.rejects(
         go(cursorFor(ops)),
-        /1 people in the export .* doesn't hold them, and [1-9]\d* ops .* refused before writes/,
+        new RegExp(
+          `1 people in the export .* doesn't hold them, ${theirs} ops .* refused before writes`,
+        ),
       );
       // A plan that holds them by name and writes for them anyway is refused too.
-      await assert.rejects(go(cursorFor(ops), ["171"]), /matched: 0 people .* and [1-9]\d* ops/);
+      await assert.rejects(
+        go(cursorFor(ops), ["171"]),
+        new RegExp(`matched: 0 people .* them, ${theirs} ops`),
+      );
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
       Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
       try {
@@ -6883,28 +6894,28 @@ void describe(
       };
       const refused = (held: readonly string[], entry: DeltaOp = op) =>
         store.blockListRefusals(db, renewed, [entry], new Set(held), SMALL);
-      const clear = { railsUserIds: [], opKeys: [] };
+      const clear = { railsUserIds: [], opKeys: [], accountOpKeys: [] };
       assert.deepEqual(await refused([]), clear);
       assert.deepEqual(await refused([], nameless), clear, "nothing to lift, nothing to name");
-      assert.deepEqual(await refused(["171"]), { railsUserIds: [], opKeys: [op.key] });
+      assert.deepEqual(await refused(["171"]), { ...clear, opKeys: [op.key] });
 
       await block("u171@example.test", { to: "171" });
       assert.deepEqual(await refused([]), clear);
-      assert.deepEqual(await refused([], nameless), { railsUserIds: [], opKeys: [op.key] });
+      assert.deepEqual(await refused([], nameless), { ...clear, opKeys: [op.key] });
       await block("u171@example.test");
-      assert.deepEqual(await refused([]), { railsUserIds: ["171"], opKeys: [op.key] });
+      assert.deepEqual(await refused([]), { ...clear, railsUserIds: ["171"], opKeys: [op.key] });
 
       // An account without an address: the first check and the batch say the same.
       await query("DELETE FROM egghead_ErasureSuppression");
       await query("UPDATE egghead_User SET email = ' ' WHERE id = ?", [ids.user("171")]);
-      assert.deepEqual(await refused([]), { railsUserIds: [], opKeys: [op.key] });
+      assert.deepEqual(await refused([]), { ...clear, accountOpKeys: [op.key] });
       await assert.rejects(
         store.applyDeltaOps(db, [op], cursorFor([op]), {
           batchSize: 1,
           now,
           saveCursor: async () => {},
         }),
-        /matched; access batch rolled back/,
+        /or has no address; access batch rolled back/,
       );
 
       // A new account is checked by the address it is made with.
@@ -6927,7 +6938,124 @@ void describe(
       await block("made@example.test");
       assert.deepEqual((await refused([], make))?.opKeys, [make.key]);
       const analysis = await run.analyzeDatabase(db, renewed, NOW_MS, SMALL);
-      assert.ok(analysis.refusedAtApply.opKeys.length > 0, "the dry run asks the same");
+      assert.deepEqual(
+        analysis.refusedAtApply.accountOpKeys.toSorted(),
+        analysis.plan.ops
+          .filter((entry) => reaches(entry, "171"))
+          .map((entry) => entry.key)
+          .toSorted(),
+        "the dry run asks the same",
+      );
+    });
+
+    void test("blocked people: every kind of op is seen before the first write and in its batch", async () => {
+      const renewed = await teamInDatabase(["170", "171"]);
+      const id = ids.user("171");
+      const [grant] = await query("SELECT id FROM egghead_Entitlement WHERE userId = ?", [id]);
+      const [seat] = await query(
+        "SELECT id, organizationId FROM egghead_OrganizationMembership WHERE userId = ?",
+        [id],
+      );
+      const every = (madeEmail: string) =>
+        opsOfEveryKind({
+          userId: id,
+          railsUserId: "171",
+          email: "u171@example.test",
+          grantId: String(grant?.["id"]),
+          seatId: String(seat?.["id"]),
+          organizationId: String(seat?.["organizationId"]),
+          madeEmail,
+        });
+      const image = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const erased = "erased@users.invalid";
+      type Seen = "blocked" | "account" | null;
+      /** By kind: what both checks say. */
+      const expectAll = async (
+        what: string,
+        ops: Readonly<Record<DeltaOpKind, DeltaOp>>,
+        expected: (kind: DeltaOpKind) => Seen,
+      ) => {
+        const untouched = await image();
+        await DELTA_OP_KINDS.reduce(async (previous, kind) => {
+          await previous;
+          const op = ops[kind];
+          const seen = WHO_AN_OP_IS_ABOUT[kind] === "nobody" ? null : expected(kind);
+          const found = await store.blockListRefusals(db, renewed, [op], new Set(), SMALL);
+          assert.deepEqual(
+            [found?.opKeys, found?.accountOpKeys],
+            [seen === "blocked" ? [op.key] : [], seen === "account" ? [op.key] : []],
+            `${what}: ${kind}`,
+          );
+          if (seen === null) return;
+          await assert.rejects(
+            store.applyDeltaOps(db, [op], cursorFor([op]), {
+              batchSize: 1,
+              now,
+              saveCursor: async () => {},
+            }),
+            seen === "blocked" ? /matched; access batch rolled back/ : /or has no address; access/,
+            `${what}: ${kind}`,
+          );
+        }, Promise.resolve());
+        assert.deepEqual(await image(), untouched, `${what}: nothing written`);
+      };
+      await expectAll("nobody listed", every("made@example.test"), () => null);
+      await block("u171@example.test");
+      await block("made@example.test");
+      await expectAll("listed", every("made@example.test"), () => "blocked");
+      await query("DELETE FROM egghead_ErasureSuppression");
+      await query("UPDATE egghead_User SET email = ? WHERE id = ?", [erased, id]);
+      await expectAll("emptied", every(erased), () => "account");
+
+      // An erasure deletes the account. What is left of it may still be closed.
+      await query("SET FOREIGN_KEY_CHECKS = 0");
+      await query("DELETE FROM egghead_User WHERE id = ?", [id]);
+      await expectAll("deleted", every(erased), (kind) =>
+        WHO_AN_OP_IS_ABOUT[kind] === "whose row it closes" ? null : "account",
+      );
+      // The rows it keeps are on an account of their own.
+      await query(
+        "INSERT INTO egghead_User (id, email, name, role, fields) VALUES ('erased', ?, 'Erased', 'user', '{}')",
+        [erased],
+      );
+      await query("UPDATE egghead_Entitlement SET userId = 'erased' WHERE userId = ?", [id]);
+      await query("UPDATE egghead_OrganizationMembership SET userId = 'erased' WHERE userId = ?", [
+        id,
+      ]);
+      await expectAll("kept", every(erased), () => "account");
+    });
+
+    void test("blocked people: a grant moves neither from nor to somebody on the list", async () => {
+      const renewed = await teamInDatabase(["170", "171"]);
+      const [grant] = await query("SELECT id FROM egghead_Entitlement WHERE userId = ?", [
+        ids.user("171"),
+      ]);
+      const { entitlement_update: op } = opsOfEveryKind({
+        userId: ids.user("170"),
+        railsUserId: "170",
+        email: "",
+        grantId: String(grant?.["id"]),
+        seatId: "",
+        organizationId: "",
+        madeEmail: "",
+      });
+      const says = async (held: readonly string[] = []) => {
+        const found = await store.blockListRefusals(db, renewed, [op], new Set(held), SMALL);
+        return (found?.opKeys.length ?? 0) > 0;
+      };
+      assert.equal(await says(), false);
+      assert.equal(await says(["171"]), true, "it is their grant now");
+      await block("u171@example.test");
+      assert.equal(await says(), true);
+      // The row doesn't have to name the account: 171's own link does.
+      await query("UPDATE egghead_Entitlement SET metadata = '{}' WHERE id = ?", [grant?.["id"]]);
+      await block("u171@example.test", { to: "171" });
+      assert.equal(await says(), false, "lifted for exactly them");
+      await block("u171@example.test", { to: "170" });
+      assert.equal(await says(), true);
+      await query("DELETE FROM egghead_ErasureSuppression");
+      await block("u170@example.test");
+      assert.equal(await says(), true);
     });
 
     /** One op that gives 171 a later end, and what applies it alone. */
@@ -6970,6 +7098,34 @@ void describe(
         await block("u171@example.test");
         await other.rollback();
         assert.match(String(await missing), /matched; access batch rolled back/);
+
+        // A new row that isn't committed yet: only a lock makes the batch wait for it.
+        await query("DELETE FROM egghead_ErasureSuppression");
+        await other.beginTransaction();
+        await other.query(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')",
+          [await suppressionHmac("u171@example.test", blockKey)],
+        );
+        const uncommitted = write();
+        await waitFor(() => lockWaiting("%egghead_ErasureSuppression%for share%"));
+        await other.commit();
+        assert.match(String(await uncommitted), /matched; access batch rolled back/);
+
+        // They get a new address while the batch waits, and that one is listed.
+        await query("DELETE FROM egghead_ErasureSuppression");
+        await other.beginTransaction();
+        await other.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [rowId]);
+        const moved = write();
+        await waitFor(() => lockWaiting("%egghead_Entitlement%for update%"));
+        await block("moved171@example.test");
+        await query("UPDATE egghead_User SET email = 'moved171@example.test' WHERE id = ?", [
+          ids.user("171"),
+        ]);
+        await other.rollback();
+        assert.match(String(await moved), /matched; access batch rolled back/);
+        await query("UPDATE egghead_User SET email = 'u171@example.test' WHERE id = ?", [
+          ids.user("171"),
+        ]);
 
         // The same with a lift that ends, still uncommitted when the batch gets there.
         await block("u171@example.test", { to: "171" });

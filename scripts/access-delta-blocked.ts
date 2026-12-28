@@ -1,11 +1,10 @@
 // What a person has to know about the people an import leaves alone because they
 // are on the block list, and a second look that the plan really does.
-import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
-import { isEmptiedAddress } from "../apps/web/src/access/blocked-people";
+import { isEmptiedAccount, isEmptiedAddress } from "../apps/web/src/access/blocked-people";
 import {
   accountsOf,
   opPerson,
-  ownAccounts,
+  opRow,
   proHoldersSignedIn,
   railsTimestampToIso,
   subscriptionPaidThrough,
@@ -22,8 +21,12 @@ export interface BlockedPerson {
    * themselves: `plan:<id>` that they own or have alone, or `legacy_subscription:<id>`.
    */
   readonly runningPlans: readonly string[];
-  /** Their seats on a colleague's plan like that. Ending it would hit the colleague. */
+  /** Those of them that other people are on too. Ending one would hit those people. */
+  readonly runningPlansWithOthers: readonly string[];
+  /** Their seats on a plan like that which Rails doesn't show as theirs. */
   readonly seatsOnRunningPlans: readonly string[];
+  /** Those of them for which Rails shows no owner at all. */
+  readonly seatsWithoutOwner: readonly string[];
   /** Managed teams they are on that are paid beyond it. The team pays there, not they. */
   readonly managedSubscriptionIds: readonly string[];
   /** Other grants and purchases without an end, or with one ahead. For information. */
@@ -45,6 +48,8 @@ export function blockedPeople(
   const seats = new Map<string, Set<string>>();
   const managed = new Map<string, Set<string>>();
   const open = new Map<string, Set<string>>();
+  const withOthers = new Set<string>();
+  const ownerless = new Set<string>();
   const add = (to: Map<string, Set<string>>, railsUserId: string, plan: string) => {
     if (!blocked.has(railsUserId)) return;
     to.set(railsUserId, (to.get(railsUserId) ?? new Set<string>()).add(plan));
@@ -55,14 +60,13 @@ export function blockedPeople(
   };
   for (const sub of railsExport.subscriptions) {
     if (!subscriptionPaidThrough(sub, nowMs) && !isAhead(sub.currentPeriodEnd)) continue;
+    const plan = `plan:${sub.railsAccountSubscriptionId}`;
     const isAlone = new Set(sub.members.map((member) => member.railsUserId)).size === 1;
+    if (!isAlone) withOthers.add(plan);
+    if (!sub.members.some((member) => member.hasOwnerRole)) ownerless.add(plan);
     // Also an owner without a seat: they may be the one paying.
     for (const member of sub.members)
-      add(
-        member.hasOwnerRole || isAlone ? running : seats,
-        member.railsUserId,
-        `plan:${sub.railsAccountSubscriptionId}`,
-      );
+      add(member.hasOwnerRole || isAlone ? running : seats, member.railsUserId, plan);
   }
   const isOpen = (date: string | null) => date === null || isAhead(date);
   for (const grant of railsExport.backingGrants) {
@@ -87,27 +91,21 @@ export function blockedPeople(
     const own = from === seats ? running.get(railsUserId) : undefined;
     return [...(from.get(railsUserId) ?? [])].filter((plan) => !own?.has(plan)).toSorted();
   };
-  return railsUserIds.map((railsUserId) => ({
-    railsUserId,
-    runningPlans: listOf(running, railsUserId),
-    seatsOnRunningPlans: listOf(seats, railsUserId),
-    managedSubscriptionIds: listOf(managed, railsUserId),
-    openGrants: listOf(open, railsUserId),
-    activePro: lately.get(railsUserId) === true,
-  }));
+  return railsUserIds.map((railsUserId) => {
+    const runningPlans = listOf(running, railsUserId);
+    const seatsOnRunningPlans = listOf(seats, railsUserId);
+    return {
+      railsUserId,
+      runningPlans,
+      runningPlansWithOthers: runningPlans.filter((plan) => withOthers.has(plan)),
+      seatsOnRunningPlans,
+      seatsWithoutOwner: seatsOnRunningPlans.filter((plan) => ownerless.has(plan)),
+      managedSubscriptionIds: listOf(managed, railsUserId),
+      openGrants: listOf(open, railsUserId),
+      activePro: lately.get(railsUserId) === true,
+    };
+  });
 }
-
-/** The row or seat an op writes, if it writes one. */
-const rowOf = (op: DeltaOp) =>
-  "entitlementId" in op
-    ? op.entitlementId
-    : "membershipId" in op
-      ? op.membershipId
-      : "entitlement" in op
-        ? op.entitlement.id
-        : "membership" in op
-          ? op.membership.id
-          : null;
 
 /** Keys of the ops for these people or accounts, or that close or change a row or seat of theirs. */
 function opsTouching(
@@ -130,7 +128,7 @@ function opsTouching(
   return ops
     .filter((op) => {
       const { userId, railsUserId } = opPerson(op);
-      return isTheirs(userId, railsUserId) || rows.has(rowOf(op) ?? "");
+      return isTheirs(userId, railsUserId) || rows.has(opRow(op)?.id ?? "");
     })
     .map((op) => op.key);
 }
@@ -152,6 +150,42 @@ export interface BlockedOps {
   readonly onEmptied: readonly string[];
 }
 
+/** An account here that somebody blocked could be, with everybody in the export who could. */
+export interface BlockedAccount {
+  readonly cbUserId: string;
+  readonly railsUserIds: readonly string[];
+  /** Somebody who isn't blocked could be it too. */
+  readonly isShared: boolean;
+}
+export function accountsOfBlocked(
+  railsExport: Pick<RailsAccessExport, "users">,
+  snapshot: CbSnapshot,
+): readonly BlockedAccount[] {
+  const blocked = new Set(snapshot.blocked.railsUserIds);
+  if (blocked.size === 0) return [];
+  const linkedTo = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
+  const owners = new Map<string, string[]>();
+  const everybody = new Set([...railsExport.users.map((user) => user.railsUserId), ...blocked]);
+  for (const [railsUserId, userIds] of accountsOf(railsExport, snapshot, everybody)) {
+    for (const userId of userIds) {
+      const owner = linkedTo.get(userId) ?? null;
+      if (owner === null || owner === railsUserId)
+        owners.set(userId, [...(owners.get(userId) ?? []), railsUserId]);
+    }
+  }
+  return [...owners]
+    .filter(([, people]) => people.some((id) => blocked.has(id)))
+    .map(([cbUserId, railsUserIds]) => ({
+      cbUserId,
+      railsUserIds,
+      isShared: railsUserIds.some((id) => !blocked.has(id)),
+    }));
+}
+
+const bringsPlaceholder = (op: DeltaOp) =>
+  (op.kind === "user_create" && isEmptiedAddress(op.user.email)) ||
+  (op.kind === "user_email_update" && isEmptiedAddress(op.email));
+
 /** Written apart from the plan's own hold, so a slip there shows here. */
 export function blockedOps(
   railsExport: Pick<RailsAccessExport, "users">,
@@ -159,50 +193,28 @@ export function blockedOps(
   snapshot: CbSnapshot,
 ): BlockedOps {
   const blocked = new Set(snapshot.blocked.railsUserIds);
-  const linkedTo = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
-  const owners = new Map<string, string[]>();
-  if (blocked.size > 0) {
-    const everybody = new Set(railsExport.users.map((user) => user.railsUserId));
-    for (const [railsUserId, userIds] of accountsOf(railsExport, snapshot, everybody)) {
-      for (const userId of userIds) {
-        const owner = linkedTo.get(userId) ?? null;
-        if (owner === null || owner === railsUserId)
-          owners.set(userId, [...(owners.get(userId) ?? []), railsUserId]);
-      }
-    }
-  }
-  const theirs = [...owners].filter(([, people]) => people.some((id) => blocked.has(id)));
-  const isShared = (people: readonly string[]) => people.some((id) => !blocked.has(id));
-  const own = new Set(theirs.flatMap(([userId, people]) => (isShared(people) ? [] : [userId])));
+  const theirs = accountsOfBlocked(railsExport, snapshot);
+  const own = new Set(theirs.flatMap((account) => (account.isShared ? [] : [account.cbUserId])));
 
   const emptiedPeople = new Set(
     railsExport.users.flatMap((user) => (isEmptiedAddress(user.email) ? [user.railsUserId] : [])),
   );
   const emptiedAccounts = new Set(
-    snapshot.users.flatMap((user) =>
-      isEmptiedAddress(user.email) || isErasureSentinelUser(user) ? [user.id] : [],
-    ),
+    snapshot.users.flatMap((user) => (isEmptiedAccount(user) ? [user.id] : [])),
   );
-  const isForEmptied = (op: DeltaOp) => {
-    const { userId, railsUserId } = opPerson(op);
-    const written =
-      op.kind === "user_create" ? op.user.email : op.kind === "user_email_update" ? op.email : null;
-    return (
-      (userId !== null && emptiedAccounts.has(userId)) ||
-      (railsUserId !== null && emptiedPeople.has(railsUserId)) ||
-      isEmptiedAddress(written)
-    );
-  };
+  const onEmptied = new Set(opsTouching(ops, snapshot, emptiedAccounts, emptiedPeople));
   return {
     onBlocked: blocked.size === 0 ? [] : opsTouching(ops, snapshot, own, blocked),
     onShared: theirs
-      .filter(([, people]) => isShared(people))
-      .map(([cbUserId, railsUserIds]) => ({
+      .filter((account) => account.isShared)
+      .map(({ cbUserId, railsUserIds }) => ({
         cbUserId,
         railsUserIds,
         opKeys: opsTouching(ops, snapshot, new Set([cbUserId]), new Set()),
       })),
-    onEmptied: ops.filter(isForEmptied).map((op) => op.key),
+    onEmptied: ops
+      .filter((op) => onEmptied.has(op.key) || bringsPlaceholder(op))
+      .map((op) => op.key),
   };
 }
 
@@ -211,42 +223,43 @@ export interface AccessChange {
   readonly railsUserId: string;
   readonly at: string;
 }
+/** The same for an account that could also be somebody else's. */
+export interface SharedAccessChange {
+  readonly cbUserId: string;
+  readonly railsUserIds: readonly string[];
+  readonly at: string;
+}
+export interface BlockedAccess {
+  readonly gains: readonly AccessChange[];
+  readonly losses: readonly AccessChange[];
+  readonly sharedGains: readonly SharedAccessChange[];
+}
 
-const changeList = (changes: ReadonlyMap<string, number>): AccessChange[] =>
-  [...changes].map(([railsUserId, moment]) => ({
-    railsUserId,
-    at: new Date(moment).toISOString(),
-  }));
+const isoTime = (moment: number) => new Date(moment).toISOString();
 
 /**
  * Pro access of the blocked people before and after the plan, from any row, also a
- * team's own through a seat they still have. Looked at now, just before each end
- * date, and after the last one: between two of those nothing changes.
+ * team's own through a seat they still have. Looked at now and at each end date from
+ * now on: between two of those nothing changes, because no grant has a start.
  */
 export function blockedAccess(
-  railsExport: Pick<RailsAccessExport, "users">,
+  accounts: readonly BlockedAccount[],
   before: CbSnapshot,
   after: CbSnapshot,
   nowMs: number,
-): { readonly gains: readonly AccessChange[]; readonly losses: readonly AccessChange[] } {
-  const people = new Set(before.blocked.railsUserIds);
-  const accounts = ownAccounts(accountsOf(railsExport, before, people), before);
-  const railsIdOf = new Map(
-    [...accounts].flatMap(([railsUserId, userIds]) =>
-      [...userIds].map((userId) => [userId, railsUserId] as const),
-    ),
-  );
-  const userIds = [...railsIdOf.keys()];
-  if (userIds.length === 0) return { gains: [], losses: [] };
+): BlockedAccess {
+  const userIds = accounts.map((account) => account.cbUserId);
+  if (userIds.length === 0) return { gains: [], losses: [], sharedGains: [] };
+  const wanted = new Set(userIds);
   const around = (state: CbSnapshot): CbSnapshot => {
-    const memberships = state.memberships.filter((row) => railsIdOf.has(row.userId));
+    const memberships = state.memberships.filter((row) => wanted.has(row.userId));
     const teams = new Set(memberships.map((row) => row.organizationId));
     return {
       ...state,
       memberships,
       entitlements: state.entitlements.filter(
         (row) =>
-          (row.userId !== null && railsIdOf.has(row.userId)) ||
+          (row.userId !== null && wanted.has(row.userId)) ||
           (row.organizationId !== null && teams.has(row.organizationId)),
       ),
     };
@@ -255,7 +268,7 @@ export function blockedAccess(
   const ends = [...was.entitlements, ...will.entitlements].flatMap((row) =>
     row.expiresAt === null ? [] : [Date.parse(row.expiresAt)],
   );
-  const moments = [...new Set([nowMs, ...ends.map((end) => end - 1), Math.max(nowMs, ...ends) + 1])]
+  const moments = [...new Set([nowMs, ...ends])]
     .filter((moment) => moment >= nowMs)
     .toSorted((a, b) => a - b);
   const gains = new Map<string, number>();
@@ -263,11 +276,32 @@ export function blockedAccess(
   for (const moment of moments) {
     const had = usersWithAllAccess(was, userIds, moment);
     const has = usersWithAllAccess(will, userIds, moment);
-    for (const [userId, railsUserId] of railsIdOf) {
+    for (const userId of userIds) {
       if (had.has(userId) === has.has(userId)) continue;
       const changes = has.has(userId) ? gains : losses;
-      if (!changes.has(railsUserId)) changes.set(railsUserId, moment);
+      if (!changes.has(userId)) changes.set(userId, moment);
     }
   }
-  return { gains: changeList(gains), losses: changeList(losses) };
+  const blocked = new Set(before.blocked.railsUserIds);
+  // Somebody with two accounts is listed once, from the first change.
+  const changeList = (changes: ReadonlyMap<string, number>) => {
+    const first = new Map<string, number>();
+    for (const { cbUserId, railsUserIds, isShared } of accounts) {
+      const moment = changes.get(cbUserId);
+      if (moment === undefined || isShared) continue;
+      for (const id of railsUserIds)
+        if (blocked.has(id)) first.set(id, Math.min(moment, first.get(id) ?? moment));
+    }
+    return [...first].map(([railsUserId, moment]) => ({ railsUserId, at: isoTime(moment) }));
+  };
+  return {
+    gains: changeList(gains),
+    losses: changeList(losses),
+    sharedGains: accounts.flatMap(({ cbUserId, railsUserIds, isShared }) => {
+      const moment = gains.get(cbUserId);
+      return isShared && moment !== undefined
+        ? [{ cbUserId, railsUserIds, at: isoTime(moment) }]
+        : [];
+    }),
+  };
 }

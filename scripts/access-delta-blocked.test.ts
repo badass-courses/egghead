@@ -14,6 +14,7 @@ import {
 } from "../apps/web/src/access/blocked-people";
 import {
   computeDeltaPlan,
+  DELTA_OP_KINDS,
   membershipGrants,
   opPerson,
   simulateApply,
@@ -26,7 +27,7 @@ import {
   parsePlan,
   serializePlan,
 } from "../apps/web/src/access/rails-access-delta-plan";
-import { blockedOps } from "./access-delta-blocked";
+import { accountsOfBlocked, blockedAccess, blockedOps } from "./access-delta-blocked";
 import {
   analysisForUsers,
   analyze,
@@ -38,10 +39,12 @@ import {
   EMPTY,
   hasPro,
   NOW,
+  opsOfEveryKind,
   PERSON,
   railsExport,
   receipt,
   run,
+  WHO_AN_OP_IS_ABOUT,
   type Line,
   type Run,
 } from "./access-delta-scenario.fixtures";
@@ -63,7 +66,8 @@ const hold = (snapshot: CbSnapshot, railsUserIds: readonly string[] = [PERSON]):
   blocked: { ...NOBODY_BLOCKED, railsUserIds },
 });
 const accept = { acceptBlockedPeople: railsIdListSha256([PERSON]) };
-const failures = (result: Run, inputs = {}) => receipt(result, inputs).gate.failures;
+const failures = (result: Pick<Run, "source" | "analysis">, inputs = {}) =>
+  receipt(result, inputs).gate.failures;
 /** Everything CourseBuilder has for one person: account, seats and grants. */
 function rowsOf(snapshot: CbSnapshot, person = PERSON) {
   const accounts = snapshot.users.filter((user) => user.legacyRailsUserId === person);
@@ -82,8 +86,24 @@ const managed = (end: string, person = PERSON): Line => ({
   ...backingGrant("managed_subscription", "7702", person, { currentPeriodEnd: end }),
   heldReason: null,
 });
-const isLiveTeam = (snapshot: CbSnapshot) =>
-  snapshot.entitlements.some((row) => row.userId === null && row.deletedAt === null);
+const until = (expiresAt: string | null) => () => ({ expiresAt });
+const withAddress = (source: Run["source"], email = "same@example.test") => ({
+  ...source,
+  users: source.users.map((user) => Object.assign({}, user, { email })),
+});
+const planOf = (...members: ReturnType<typeof member>[]) =>
+  subscription("9501", "7501", "active", members.length, at(30), members);
+const seatOf = (person: string, owner: boolean, id = `85${person}`) =>
+  member(id, person, { member: !owner, owner });
+const planIf = (yes: boolean) => (yes ? ["plan:9501"] : []);
+const newAddress = (email: string): DeltaOp => ({
+  kind: "user_email_update",
+  key: "1:moves",
+  userId: "somebody",
+  railsUserId: PERSON,
+  email,
+  previousEmail: "before@example.test",
+});
 const bought = (sellableId: string, expiresAt: string | null): Line => ({
   kind: "purchase",
   railsSellablePurchaseId: `88${sellableId}`,
@@ -125,23 +145,27 @@ void describe("somebody blocked stays exactly as they are", () => {
           : user,
       ),
     };
-    const next: readonly (readonly Line[])[] = [
-      [team("active", at(60))],
-      [team("canceled", at(-40))],
-      [team("active", at(60), [OTHER])],
-      [],
+    // The team's own row goes on when it renews, and their seat here still leads to it:
+    // beyond their own grant, which ends in 30 days.
+    const longer = [{ railsUserId: PERSON, at: at(30) }];
+    const next: readonly (readonly [readonly Line[], typeof longer])[] = [
+      [[team("active", at(60))], longer],
+      [[team("canceled", at(-40))], []],
+      [[team("active", at(60), [OTHER])], longer],
+      [[], []],
     ];
-    for (const lines of next) {
+    for (const [lines, gains] of next) {
       const free = run(lines, drifted, { people });
       assert.ok(reach(free.plan.ops).length > 0, "without the hold they would change");
       const result = run(lines, hold(drifted), { people });
       assert.deepEqual(rowsOf(result.after), rowsOf(drifted));
       assert.deepEqual(result.analysis.blockedOps.onBlocked, []);
-      // The team's own row goes on when it renews, and their seat here still leads to it.
-      const renews = lines.length > 0 && isLiveTeam(result.after);
-      assert.equal(result.analysis.blockedAccess.gains.length, renews ? 1 : 0);
-      assert.deepEqual(result.analysis.blockedAccess.losses, [], "their own row stays");
-      assert.equal(/would get Pro access, or keep it longer/.test(failures(result).join()), renews);
+      assert.deepEqual(result.analysis.blockedAccess, { gains, losses: [], sharedGains: [] });
+      // No yes gets past it.
+      assert.deepEqual(
+        failures(result, accept).filter((failure) => /would get Pro access/.test(failure)).length,
+        gains.length,
+      );
       assert.equal(
         failures(result, accept).some((failure) => failure.includes("over-granted")),
         false,
@@ -172,8 +196,32 @@ void describe("somebody blocked stays exactly as they are", () => {
     assert.deepEqual(result.analysis.blockedAccess, {
       gains: [],
       losses: [{ railsUserId: PERSON, at: at(0) }],
+      sharedGains: [],
     });
+    assert.match(failures(result).join(), /1 lose Pro access by this plan .*: users 301;/);
     assert.deepEqual(failures(result, accept), [], "a loss stops nothing");
+  });
+
+  void test("access that differs only later is found, with the moment it starts", () => {
+    const before = run([team("active", at(5))], EMPTY, { people }).after;
+    const accounts = accountsOfBlocked(railsExport([], NOW, people), hold(before));
+    const access = (change: (row: CbSnapshot["entitlements"][number]) => object) => {
+      const after = {
+        ...before,
+        entitlements: before.entitlements.map((row) => Object.assign({}, row, change(row))),
+      };
+      return blockedAccess(accounts, hold(before), after, NOW);
+    };
+    const mine = [{ railsUserId: PERSON, at: at(5) }];
+    assert.deepEqual(access(until(at(9))), { gains: mine, losses: [], sharedGains: [] });
+    // Beyond the last end date there is.
+    assert.deepEqual(access(until(null)), { gains: mine, losses: [], sharedGains: [] });
+    const sooner = [{ railsUserId: PERSON, at: at(2) }];
+    assert.deepEqual(access(until(at(2))), { gains: [], losses: sooner, sharedGains: [] });
+    assert.deepEqual(
+      access(() => ({})),
+      { gains: [], losses: [], sharedGains: [] },
+    );
   });
 
   void test("an account found by its address alone is theirs too", () => {
@@ -211,9 +259,13 @@ void describe("somebody blocked stays exactly as they are", () => {
       ),
     };
     assert.equal(named(moved).length, 1);
+    // The same people in the export, only without the hold.
+    const free = run([], moved, { people }).after;
+    assert.notDeepEqual(named(free), named(moved), "without the hold it would change");
+    // And taking them out of the export alone would end it.
     const without = railsExport([], NOW, [OTHER]);
-    const free = simulateApply(moved, analyze(without, moved, NOW).plan.ops, at(0));
-    assert.notDeepEqual(named(free), named(moved), "without the hold it would end");
+    const gone = simulateApply(moved, analyze(without, moved, NOW).plan.ops, at(0));
+    assert.notDeepEqual(named(gone), named(moved));
     const result = run([], hold(moved), { people });
     assert.deepEqual(named(result.after), named(moved));
     assert.deepEqual(result.analysis.blockedOps.onBlocked, []);
@@ -352,12 +404,48 @@ void describe("the gate says who is left out", () => {
     assert.deepEqual(blocked.people[0]?.seatsOnRunningPlans, ["plan:9501"]);
     assert.deepEqual(blocked.people[0]?.runningPlans, []);
     assert.deepEqual([blocked.withRunningPlan, blocked.onColleaguesPlan], [0, 1]);
-    assert.match(failures(result, accept).join(), /Don't end the plan, it isn't theirs/);
+    assert.match(
+      failures(result, accept).join(),
+      /Don't end the plan: Rails shows somebody else as its owner\. .* if they have asked to come back/,
+    );
     assert.doesNotMatch(failures(result, accept).join(), /have a running plan in Rails/);
     // Whoever owns it is the one who may be paying.
     const owner = run([team("active", at(30))], hold(EMPTY, [OTHER]), { people });
     assert.deepEqual(owner.analysis.blockedPeople[0]?.runningPlans, ["plan:9501"]);
+    assert.deepEqual(owner.analysis.blockedPeople[0]?.runningPlansWithOthers, ["plan:9501"]);
     assert.deepEqual(owner.analysis.blockedPeople[0]?.seatsOnRunningPlans, []);
+    assert.match(
+      failures(owner, { acceptBlockedPeople: railsIdListSha256([OTHER]) }).join(),
+      /only if nobody else is on it, .* Other people are on the plans of 1 of them \(runningPlansWithOthers: users 302\): don't end those/,
+    );
+  });
+
+  void test("whose a plan is: alone on it, twice on it, and nobody shown as the owner", () => {
+    const cases: readonly (readonly [Line, readonly string[], boolean, boolean])[] = [
+      // The plan, whether it counts as theirs, others on it, no owner shown.
+      [planOf(seatOf(PERSON, false)), ["own"], false, false],
+      [planOf(seatOf(PERSON, false), seatOf(PERSON, false, "8599")), ["own"], false, false],
+      [planOf(seatOf(PERSON, false), seatOf(PERSON, true, "8599")), ["own"], false, false],
+      [
+        planOf(seatOf(PERSON, false), seatOf(PERSON, true, "8599"), seatOf(OTHER, false)),
+        ["own"],
+        true,
+        false,
+      ],
+      [planOf(seatOf(PERSON, false), seatOf(OTHER, false)), ["seat"], false, true],
+      [planOf(seatOf(PERSON, false), seatOf(OTHER, true)), ["seat"], false, false],
+    ];
+    for (const [line, as, others, ownerless] of cases) {
+      const result = run([line], hold(EMPTY), { people });
+      const [person] = result.analysis.blockedPeople;
+      assert.deepEqual(person?.runningPlans, planIf(as.includes("own")));
+      assert.deepEqual(person?.seatsOnRunningPlans, planIf(as.includes("seat")));
+      assert.deepEqual(person?.runningPlansWithOthers, planIf(others));
+      assert.deepEqual(person?.seatsWithoutOwner, planIf(ownerless));
+      const said = failures(result, accept).join();
+      assert.equal(/Other people are on the plans/.test(said), others);
+      assert.equal(/shows no owner at all for 1 of them/.test(said), ownerless);
+    }
   });
 
   void test("grants without an end and purchases are named, and stop nothing", () => {
@@ -367,12 +455,21 @@ void describe("the gate says who is left out", () => {
       backingGrant("gift", "7902", PERSON, { expiresAt: at(-9) }),
       bought("77", null),
       bought("78", at(-9)),
+      bought("79", at(9)),
+      // Its period is over, whatever the grant says.
+      backingGrant("legacy_subscription", "7802", PERSON, {
+        currentPeriodEnd: at(-9).slice(0, 10),
+      }),
+      // A team without a date isn't known to be paid.
+      { ...backingGrant("managed_subscription", "7702", PERSON), heldReason: null },
     ];
     const result = run(lines, hold(EMPTY), { pro: [] });
     assert.deepEqual(result.analysis.blockedPeople[0]?.openGrants, [
       "gift:7901",
       "legacy_subscription:7801",
+      "managed_subscription:7702",
       "purchase:Playlist:77",
+      "purchase:Playlist:79",
     ]);
     assert.match(failures(result).join(), /1 have other grants or purchases .*: users 301;/);
     assert.deepEqual(failures(result, accept), []);
@@ -400,16 +497,136 @@ void describe("the gate says who is left out", () => {
     assert.deepEqual(shared?.railsUserIds, [PERSON, OTHER]);
     assert.ok((shared?.opKeys.length ?? 0) > 0);
     assert.deepEqual(analysis.blockedOps.onBlocked, [], "not called a bug");
-    const said = receipt({ source: paid, analysis }).gate.failures.join();
+    const said = failures({ source: paid, analysis }, accept).join();
     assert.match(said, /1 CourseBuilder accounts could belong to .* \(users 301 and 302\)/);
     assert.doesNotMatch(said, /This is a bug/);
+    // Both on the list: then it is theirs either way, and there is nothing to ask.
+    const both = blockedOps(same, [], hold({ ...EMPTY, users: [unlinked] }, people));
+    assert.deepEqual(both.onShared, []);
+    // Nothing planned for it: it doesn't stop the run.
+    const idle = analyze(same, hold({ ...EMPTY, users: [unlinked] }), NOW);
+    const quiet = { ...idle, plan: { ...idle.plan, ops: [] } };
+    const none = {
+      ...quiet,
+      blockedOps: blockedOps(same, [], quiet.snapshot),
+      blockedAccess: { gains: [], losses: [], sharedGains: [] },
+    };
+    assert.equal(none.blockedOps.onShared.length, 1);
+    assert.doesNotMatch(failures({ source: same, analysis: none }, accept).join(), /could belong/);
     // Linked to the other one, it is theirs alone.
     const linked = Object.assign({}, unlinked, { legacyRailsUserId: OTHER });
     const settled = analyze(paid, hold({ ...EMPTY, users: [linked] }), NOW);
     assert.deepEqual(settled.blockedOps.onShared, []);
   });
 
-  void test("nothing is written for an account an erasure emptied, here or in Rails", () => {
+  void test("a shared account that only gains by a team's own row needs a person too", () => {
+    const { after } = run([team("active", at(5))], EMPTY, { people });
+    // Their account here has Rails' address of both, no link, and a seat but no own grant.
+    const users = after.users
+      .filter((user) => user.legacyRailsUserId === PERSON)
+      .map((user) =>
+        Object.assign({}, user, { legacyRailsUserId: null, email: "same@example.test" }),
+      );
+    const seatOnly = {
+      ...after,
+      users,
+      memberships: after.memberships.filter((row) => row.userId === ids.user(PERSON)),
+      entitlements: after.entitlements.filter((row) => row.userId === null),
+    };
+    const accounts = accountsOfBlocked(withAddress(railsExport([], NOW, people)), hold(seatOnly));
+    const renewed = {
+      ...seatOnly,
+      entitlements: seatOnly.entitlements.map((row) =>
+        Object.assign({}, row, { expiresAt: at(60) }),
+      ),
+    };
+    const access = blockedAccess(accounts, hold(seatOnly), renewed, NOW);
+    assert.deepEqual(access, {
+      gains: [],
+      losses: [],
+      sharedGains: [{ cbUserId: ids.user(PERSON), railsUserIds: people, at: at(5) }],
+    });
+    const source = withAddress(railsExport([], NOW, people));
+    const analysis = {
+      ...analyze(source, hold(seatOnly), NOW),
+      blockedAccess: access,
+      blockedOps: blockedOps(source, [], hold(seatOnly)),
+    };
+    const said = failures({ source, analysis }, accept).join();
+    assert.match(said, /could belong to .* gives them Pro access: .* \(users 301 and 302\)/);
+    assert.doesNotMatch(said, /would get Pro access, or keep it longer/, "not called theirs");
+  });
+
+  void test("a run for chosen people looks at the access its own ops give", () => {
+    const before = run([team("active", at(5))], EMPTY, { people }).after;
+    const renewal = run([team("active", at(60))], hold(before), { people }).analysis;
+    assert.equal(renewal.blockedAccess.gains.length, 1);
+    // A colleague's own grant names the team as well, and reaches everybody on it.
+    const other = renewal.plan.ops.filter((op) => op.kind !== "entitlement_extend");
+    assert.ok(other.length < renewal.plan.ops.length);
+    const only = analysisForUsers({ ...renewal, plan: { ...renewal.plan, ops: other } }, people);
+    assert.deepEqual(only.blockedAccess.gains, [], "the renewal isn't in this run");
+    // The other way round: the whole plan gives and takes, this run only gives.
+    const even = { ...renewal, blockedAccess: { gains: [], losses: [], sharedGains: [] } };
+    assert.deepEqual(analysisForUsers(even, people).blockedAccess.gains, [
+      { railsUserId: PERSON, at: at(5) },
+    ]);
+  });
+
+  void test("every kind of op is seen by every check, or says why not", () => {
+    const { after } = run([team("active", at(30))], EMPTY, { people });
+    const account = after.users.find((user) => user.legacyRailsUserId === PERSON);
+    const [grant] = own(after);
+    const seat = after.memberships.find((row) => row.userId === ids.user(PERSON));
+    assert.ok(account && grant && seat?.organizationId);
+    const { organizationId } = seat;
+    const source = railsExport([], NOW, people);
+    const every = (email: string) =>
+      opsOfEveryKind({
+        userId: account.id,
+        railsUserId: PERSON,
+        email,
+        grantId: grant.id,
+        seatId: seat.id,
+        organizationId,
+        madeEmail: "erased@users.invalid",
+      });
+    assert.deepEqual(Object.keys(WHO_AN_OP_IS_ABOUT).toSorted(), DELTA_OP_KINDS.toSorted());
+    // Emptied here, known by the address or by the account alone.
+    const emptied = {
+      ...after,
+      users: [Object.assign({}, account, { email: "erased@users.invalid" })],
+    };
+    const shared = {
+      ...after,
+      users: [Object.assign({}, account, { legacyRailsUserId: null, email: "same@example.test" })],
+    };
+    const same = withAddress(source);
+    for (const kind of DELTA_OP_KINDS) {
+      const seen = WHO_AN_OP_IS_ABOUT[kind] === "nobody" ? [] : [`1:${kind}`];
+      const op: DeltaOp = every(account.email)[kind];
+      // `user_create` makes an account of its own, so only its address can say anything.
+      const reached = kind === "user_create" ? [] : seen;
+      assert.deepEqual(blockedOps(source, [op], hold(after)).onBlocked, reached, kind);
+      assert.deepEqual(blockedOps(source, [op], emptied).onEmptied, seen, kind);
+      assert.deepEqual(blockedOps(same, [op], hold(shared)).onShared[0]?.opKeys, reached, kind);
+    }
+  });
+
+  void test("the placeholder address alone is enough, and so is the account that keeps erased rows", () => {
+    const source = railsExport([]);
+    const emptiedBy = (op: DeltaOp, snapshot = EMPTY) =>
+      blockedOps(source, [op], snapshot).onEmptied;
+    assert.deepEqual(emptiedBy(newAddress("new@example.test")), []);
+    assert.deepEqual(emptiedBy(newAddress("user_301_0a1b2c3d@example.com")), ["1:moves"]);
+    const [some] = run([]).after.users;
+    assert.ok(some);
+    const keeper = Object.assign({}, some, { id: "erased", email: "kept@example.test" });
+    const forKeeper = { ...newAddress("new@example.test"), userId: "erased" };
+    assert.deepEqual(emptiedBy(forKeeper, { ...EMPTY, users: [keeper] }), ["1:moves"]);
+  });
+
+  void test("ops for an account an erasure emptied, here or in Rails, fail the gate", () => {
     const lines = [team("active", at(30), [PERSON])];
     const source = railsExport(lines);
     const { after } = run(lines);
@@ -422,7 +639,7 @@ void describe("the gate says who is left out", () => {
       users: after.users.map((user) => Object.assign({}, user, { email })),
     });
     const placeholder = "user_301_0a1b2c3d@example.com";
-    for (const [from, snapshot, count] of [
+    for (const [from, snapshot, isEmptied] of [
       [inRails(placeholder), EMPTY, true],
       [inRails(placeholder.toUpperCase()), after, true],
       [inRails("erased@users.invalid"), EMPTY, true],
@@ -436,9 +653,11 @@ void describe("the gate says who is left out", () => {
         subscriptions: railsExport([team("active", at(60), [PERSON])]).subscriptions,
       };
       const analysis = analyze(later, snapshot, NOW);
-      assert.equal(analysis.blockedOps.onEmptied.length > 0, count);
-      const said = receipt({ source: later, analysis }).gate.failures.join();
-      assert.equal(/an account that an erasure emptied/.test(said), count);
+      const theirs = reach(analysis.plan.ops).map((op) => op.key);
+      assert.ok(theirs.length > 0);
+      assert.deepEqual(analysis.blockedOps.onEmptied, isEmptied ? theirs : []);
+      const said = failures({ source: later, analysis }, accept).join();
+      assert.equal(/an account that an erasure emptied/.test(said), isEmptied);
     }
   });
 
@@ -474,20 +693,23 @@ void describe("the gate says who is left out", () => {
   void test("what the apply would refuse fails the dry run", () => {
     const result = run([team("active", at(30), [OTHER])], EMPTY, { people, pro: [OTHER] });
     const key = result.plan.ops[0]?.key ?? "";
-    for (const [refusedAtApply, count] of [
-      [{ railsUserIds: [], opKeys: [key] }, 1],
-      [{ railsUserIds: [PERSON], opKeys: [] }, 1],
-      [{ railsUserIds: [], opKeys: [] }, 0],
+    const none = { railsUserIds: [], opKeys: [], accountOpKeys: [] };
+    for (const [refused, next] of [
+      [{ opKeys: [key] }, /1 ops are for an address on the block list .*Dry-run again; if/],
+      [{ railsUserIds: [PERSON] }, /1 people came onto the block list .*Dry-run again/],
+      [{ accountOpKeys: [key] }, /1 ops are for an account that is gone, .*report the others/],
+      [{}, null],
     ] as const) {
-      const analysis = { ...result.analysis, refusedAtApply };
-      const said = receipt({ source: result.source, analysis }).gate.failures;
-      assert.equal(
-        said.filter((failure) => failure.includes("before its first write")).length,
-        count,
+      const analysis = { ...result.analysis, refusedAtApply: { ...none, ...refused } };
+      const said = failures({ source: result.source, analysis }, accept).filter((failure) =>
+        failure.includes("before its first write"),
       );
+      assert.equal(said.length, next === null ? 0 : 1);
+      if (next !== null) assert.match(said.join(), next);
     }
-    const all = { ...result.analysis, refusedAtApply: { railsUserIds: [], opKeys: [key] } };
-    assert.deepEqual(analysisForUsers(all, [PERSON]).refusedAtApply.opKeys, []);
+    const refusedAtApply = { railsUserIds: [], opKeys: [key], accountOpKeys: [key] };
+    const chosen = analysisForUsers({ ...result.analysis, refusedAtApply }, [PERSON]);
+    assert.deepEqual(chosen.refusedAtApply, none);
   });
 
   void test("without the key nobody was looked up, so nothing passes", () => {
@@ -543,7 +765,7 @@ void describe("the gate says who is left out", () => {
         ...analyze(from, hold(snapshot), NOW),
         blockedOps: { onBlocked: found, onShared: [], onEmptied: [] },
       };
-      assert.match(receipt({ source: from, analysis }).gate.failures.join(), /ops touch people/);
+      assert.match(failures({ source: from, analysis }, accept).join(), /ops touch people/);
     }
   });
 

@@ -960,6 +960,17 @@ export function opPerson(op: DeltaOp): {
   }
 }
 
+/** The grant or seat an op writes. Null for an account or an organization. */
+export function opRow(
+  op: DeltaOp,
+): { readonly table: "entitlement" | "membership"; readonly id: string } | null {
+  if ("entitlementId" in op) return { table: "entitlement", id: op.entitlementId };
+  if ("entitlement" in op) return { table: "entitlement", id: op.entitlement.id };
+  if ("membershipId" in op) return { table: "membership", id: op.membershipId };
+  if ("membership" in op) return { table: "membership", id: op.membership.id };
+  return null;
+}
+
 /** The export as if these people weren't in it. Their teams stay, with everybody else. */
 export function withoutPeople(
   railsExport: RailsAccessExport,

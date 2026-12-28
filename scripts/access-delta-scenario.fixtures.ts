@@ -5,6 +5,8 @@ import {
   parseRailsAccessExport,
   simulateApply,
   type CbSnapshot,
+  type DeltaOp,
+  type DeltaOpKind,
 } from "../apps/web/src/access/rails-access-delta";
 import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
@@ -150,3 +152,134 @@ export function receipt(
     reviewedOtherRemovals,
   });
 }
+
+/** One op of every kind for one account. A new kind doesn't compile until it is in here. */
+export function opsOfEveryKind(who: {
+  readonly userId: string;
+  readonly railsUserId: string;
+  readonly email: string;
+  readonly grantId: string;
+  readonly seatId: string;
+  readonly organizationId: string;
+  /** The address of the account `user_create` makes. */
+  readonly madeEmail: string;
+}): Readonly<Record<DeltaOpKind, DeltaOp>> {
+  const { userId, railsUserId } = who;
+  const membership = {
+    id: who.seatId,
+    organizationId: who.organizationId,
+    userId,
+    invitedById: userId,
+    role: "member" as const,
+    createdAt: null,
+    fields: { legacyRailsUserId: railsUserId, hasAccountMemberRole: true },
+  };
+  const entitlement = {
+    id: who.grantId,
+    entitlementType: "egghead_all_access_subscription" as const,
+    userId,
+    organizationId: null,
+    organizationMembershipId: null,
+    sourceType: "rails_gift" as const,
+    sourceId: who.grantId,
+    metadata: { railsUserId },
+    expiresAt: null,
+    createdAt: null,
+  };
+  const reasons = ["made up"];
+  return {
+    user_create: {
+      kind: "user_create",
+      key: "1:user_create",
+      railsUserId: "9901",
+      user: {
+        id: "made",
+        email: who.madeEmail,
+        name: "Made Up",
+        role: "user",
+        fields: { legacyRailsUserId: "9901" },
+        emailVerified: null,
+        image: null,
+        createdAt: null,
+      },
+    },
+    user_link: { kind: "user_link", key: "1:user_link", userId, railsUserId },
+    user_email_update: {
+      kind: "user_email_update",
+      key: "1:user_email_update",
+      userId,
+      railsUserId,
+      email: "new@example.test",
+      previousEmail: who.email,
+    },
+    organization_create: {
+      kind: "organization_create",
+      key: "1:organization_create",
+      organization: { id: "made-team", name: "Made Up", fields: {}, createdAt: null },
+    },
+    membership_create: {
+      kind: "membership_create",
+      membership,
+      key: "1:membership_create",
+      reasons,
+    },
+    membership_update: {
+      kind: "membership_update",
+      membership,
+      key: "1:membership_update",
+      reasons,
+    },
+    membership_revoke: {
+      kind: "membership_revoke",
+      key: "1:membership_revoke",
+      membershipId: who.seatId,
+    },
+    entitlement_grant: {
+      kind: "entitlement_grant",
+      entitlement,
+      key: "1:entitlement_grant",
+      reasons,
+    },
+    entitlement_extend: {
+      kind: "entitlement_extend",
+      entitlement,
+      key: "1:entitlement_extend",
+      reasons,
+    },
+    entitlement_update: {
+      kind: "entitlement_update",
+      entitlement,
+      key: "1:entitlement_update",
+      reasons,
+    },
+    entitlement_revoke: {
+      kind: "entitlement_revoke",
+      key: "1:entitlement_revoke",
+      entitlementId: who.grantId,
+    },
+    entitlement_expire: {
+      kind: "entitlement_expire",
+      key: "1:entitlement_expire",
+      entitlementId: who.grantId,
+    },
+  };
+}
+
+/** What a check goes by. Every check that looks for somebody has to see all but the last. */
+export const WHO_AN_OP_IS_ABOUT: Readonly<
+  Record<DeltaOpKind, "whom it writes for" | "whose row it closes" | "nobody">
+> = {
+  user_create: "whom it writes for",
+  user_link: "whom it writes for",
+  user_email_update: "whom it writes for",
+  membership_create: "whom it writes for",
+  membership_update: "whom it writes for",
+  entitlement_grant: "whom it writes for",
+  entitlement_extend: "whom it writes for",
+  entitlement_update: "whom it writes for",
+  membership_revoke: "whose row it closes",
+  entitlement_revoke: "whose row it closes",
+  entitlement_expire: "whose row it closes",
+  // Only a team's name. Nobody is on it before the ops for its seats.
+  organization_create: "nobody",
+};

@@ -86,6 +86,9 @@ import {
   blockedAccess,
   blockedOps,
   blockedPeople,
+  accountsOfBlocked,
+  type BlockedAccess,
+  type BlockedAccount,
   type BlockedOps,
   type BlockedPerson,
 } from "./access-delta-blocked";
@@ -219,8 +222,12 @@ export interface DeltaAnalysis {
   readonly blockedPeople: readonly BlockedPerson[];
   /** Ops that touch one of them anyway, or an account an erasure emptied. The gate fails on any. */
   readonly blockedOps: BlockedOps;
+  /** The moment it was made for. */
+  readonly nowMs: number;
+  /** The accounts here that one of them could be. */
+  readonly blockedAccounts: readonly BlockedAccount[];
   /** Pro access that one of them gains or loses by the plan. The gate fails on a gain. */
-  readonly blockedAccess: ReturnType<typeof blockedAccess>;
+  readonly blockedAccess: BlockedAccess;
   /** What an apply would refuse before its first write. Only a read of the database knows. */
   readonly refusedAtApply: BlockListRefusals;
   /** Active Pro holders without any live grant after this plan, and not on that list. None in an identity pass. */
@@ -906,9 +913,17 @@ export function analysisForUsers(
       ),
       onEmptied: inRun(analysis.blockedOps.onEmptied),
     },
+    // Of this run's ops alone, for everybody on the list: a team's renewal can reach them.
+    blockedAccess: blockedAccess(
+      analysis.blockedAccounts,
+      analysis.snapshot,
+      simulateApply(analysis.snapshot, ops, new Date(analysis.nowMs).toISOString()),
+      analysis.nowMs,
+    ),
     refusedAtApply: {
       ...analysis.refusedAtApply,
       opKeys: inRun(analysis.refusedAtApply.opKeys),
+      accountOpKeys: inRun(analysis.refusedAtApply.accountOpKeys),
     },
   };
 }
@@ -1151,6 +1166,7 @@ export function analyze(
     seatClearsByUpdate +
     subscriptionExpires +
     datesMovedEarlier;
+  const blockedAccounts = accountsOfBlocked(railsExport, snapshot);
   const threshold = Math.max(
     50,
     Math.ceil((plan.activeOwnedEntitlements + plan.activeRailsSeatFlags) * 0.01),
@@ -1173,8 +1189,10 @@ export function analyze(
     carriedWithGrant: carriedWithGrant(railsExport, plan, simulated, nowMs),
     blockedPeople: blockedPeople(railsExport, snapshot, nowMs, options.bareProActiveDays),
     blockedOps: blockedOps(railsExport, plan.ops, snapshot),
-    blockedAccess: blockedAccess(railsExport, snapshot, simulated, nowMs),
-    refusedAtApply: { railsUserIds: [], opKeys: [] },
+    nowMs,
+    blockedAccounts,
+    blockedAccess: blockedAccess(blockedAccounts, snapshot, simulated, nowMs),
+    refusedAtApply: { railsUserIds: [], opKeys: [], accountOpKeys: [] },
     activeWithoutAccess: active.without,
     partlyServed: active.partly,
     paidWithoutAccess:
@@ -1931,7 +1949,14 @@ export function buildReceipt(
     (person) => person.seatsOnRunningPlans.length > 0,
   );
   const blockedWithOpen = analysis.blockedPeople.filter((person) => person.openGrants.length > 0);
-  const sharedInPlan = analysis.blockedOps.onShared.filter((account) => account.opKeys.length > 0);
+  const sharedGains = new Set(analysis.blockedAccess.sharedGains.map(({ cbUserId }) => cbUserId));
+  const sharedInPlan = analysis.blockedOps.onShared.filter(
+    (account) => account.opKeys.length > 0 || sharedGains.has(account.cbUserId),
+  );
+  const onPlansWithOthers = blockedRunning.filter(
+    (person) => person.runningPlansWithOthers.length > 0,
+  );
+  const withoutOwner = blockedOnSeats.filter((person) => person.seatsWithoutOwner.length > 0);
   const blockedOnManaged = analysis.blockedPeople.filter(
     (person) => person.managedSubscriptionIds.length > 0,
   );
@@ -2001,12 +2026,12 @@ export function buildReceipt(
   }
   if (analysis.blockedOps.onBlocked.length > 0) {
     failures.push(
-      `${analysis.blockedOps.onBlocked.length} ops touch people on the block list. This is a bug: do not apply`,
+      `${analysis.blockedOps.onBlocked.length} ops touch people on the block list. This is a bug: do not apply, and report it`,
     );
   }
   if (sharedInPlan.length > 0) {
     failures.push(
-      `${sharedInPlan.length} CourseBuilder accounts could belong to somebody on the block list or to somebody else, and the plan writes to them: ${sharedInPlan
+      `${sharedInPlan.length} CourseBuilder accounts could belong to somebody on the block list or to somebody else, and the plan writes to them or gives them Pro access: ${sharedInPlan
         .map((account) => `${account.cbUserId} (users ${account.railsUserIds.join(" and ")})`)
         .join(", ")}. A person has to say whose each one is and link it, then dry-run again`,
     );
@@ -2014,32 +2039,56 @@ export function buildReceipt(
   if (analysis.blockedOps.onEmptied.length > 0) {
     failures.push(
       `${analysis.blockedOps.onEmptied.length} ops are for an account that an erasure emptied, or bring the address it leaves ` +
-        "(proCrossCheck.blocked.ops.onEmptied); find out why Rails still has something for them, then export and dry-run again",
+        "(proCrossCheck.blocked.ops.onEmptied). Never put the old address back: find what Rails or this site still has for them, have that removed there, then export and dry-run again",
     );
   }
   if (blocked.access.gains.length > 0) {
     failures.push(
       `${blocked.access.gains.length} people on the block list would get Pro access, or keep it longer, through a seat they still have here: users ${blocked.access.gains
         .map((change) => change.railsUserId)
-        .join(", ")} (proCrossCheck.blocked.access.gains). Settle that seat, then dry-run again`,
+        .join(
+          ", ",
+        )} (proCrossCheck.blocked.access.gains). Take that person's seat away on this site and leave the team's own grant alone, then dry-run again`,
     );
   }
-  if (blocked.refusedAtApply.railsUserIds.length + blocked.refusedAtApply.opKeys.length > 0) {
+  const { refusedAtApply } = blocked;
+  if (refusedAtApply.railsUserIds.length > 0) {
     failures.push(
-      `an apply would refuse this plan before its first write: ${blocked.refusedAtApply.railsUserIds.length} people came onto the block list while it was made, ` +
-        `and ${blocked.refusedAtApply.opKeys.length} ops are for somebody on it or for an account without an address (proCrossCheck.blocked.refusedAtApply)`,
+      `an apply would refuse this plan before its first write: ${refusedAtApply.railsUserIds.length} people came onto the block list while it was made (proCrossCheck.blocked.refusedAtApply.railsUserIds). Dry-run again`,
+    );
+  }
+  if (refusedAtApply.opKeys.length > 0) {
+    failures.push(
+      `an apply would refuse this plan before its first write: ${refusedAtApply.opKeys.length} ops are for an address on the block list (proCrossCheck.blocked.refusedAtApply.opKeys). ` +
+        "Dry-run again; if they are still there, somebody's address is lifted and the op doesn't name their Rails account, so report it",
+    );
+  }
+  if (refusedAtApply.accountOpKeys.length > 0) {
+    failures.push(
+      `an apply would refuse this plan before its first write: ${refusedAtApply.accountOpKeys.length} ops are for an account that is gone, was emptied by an erasure or has no address (proCrossCheck.blocked.refusedAtApply.accountOpKeys). ` +
+        "Give an account that only lacks its address the one Rails has, then dry-run again; report the others",
     );
   }
   if (blocked.withRunningPlan > 0) {
     failures.push(
-      `${blocked.withRunningPlan} people on the block list have a running plan in Rails (runningPlans in proCrossCheck.blocked.people), and this import would leave them out. ` +
-        "No flag accepts that: find out what they asked for, lift their address or end their plan, then export and dry-run again",
+      `${blocked.withRunningPlan} people on the block list have a running plan in Rails (runningPlans in proCrossCheck.blocked.people). ` +
+        "No flag accepts that: find out what they asked for. End a plan only if nobody else is on it, and lift their address only if they have asked to come back. " +
+        (onPlansWithOthers.length === 0
+          ? ""
+          : `Other people are on the plans of ${onPlansWithOthers.length} of them (runningPlansWithOthers: users ${onPlansWithOthers
+              .map((person) => person.railsUserId)
+              .join(", ")}): don't end those, give the plan another owner in Rails. `) +
+        "Then export and dry-run again",
     );
   }
   if (blocked.onColleaguesPlan > 0) {
     failures.push(
-      `${blocked.onColleaguesPlan} people on the block list have a seat on a running plan that somebody else owns (seatsOnRunningPlans in proCrossCheck.blocked.people). ` +
-        "No flag accepts that. Don't end the plan, it isn't theirs: take their seat away in Rails or lift their address, then export and dry-run again",
+      `${blocked.onColleaguesPlan} people on the block list have a seat on a running plan that other people are on (seatsOnRunningPlans in proCrossCheck.blocked.people). ` +
+        `No flag accepts that. Don't end the plan: Rails ${
+          withoutOwner.length === 0
+            ? "shows somebody else as its owner"
+            : `doesn't show this person as its owner, and shows no owner at all for ${withoutOwner.length} of them (seatsWithoutOwner)`
+        }. Take their seat away in Rails, or lift their address if they have asked to come back, then export and dry-run again`,
     );
   }
   if (blocked.count > 0 && blocked.sha256 !== blocked.acceptedSha256) {
@@ -2059,6 +2108,12 @@ export function buildReceipt(
             ? ""
             : `${blockedWithOpen.length} have other grants or purchases that haven't ended (openGrants): users ${blockedWithOpen
                 .map((person) => person.railsUserId)
+                .join(", ")}; `
+        }${
+          blocked.access.losses.length === 0
+            ? ""
+            : `${blocked.access.losses.length} lose Pro access by this plan (access.losses): users ${blocked.access.losses
+                .map((change) => change.railsUserId)
                 .join(", ")}; `
         }check the list, then pass --accept-blocked-people with its sha256`,
     );
