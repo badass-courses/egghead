@@ -4,6 +4,7 @@ import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing
 import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
+import { SHARE_PICTURE } from "../../content/share-picture";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
@@ -28,11 +29,22 @@ import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./sub
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
+const title = "Membership pricing";
+const description = "Plans and prices for an egghead membership, for yourself or your team.";
+
 export const metadata: Metadata = {
-  title: "Membership pricing | egghead",
-  description: "Plans and prices for an egghead membership, for yourself or your team.",
+  title: `${title} | egghead`,
+  description,
   alternates: { canonical: "https://egghead.io/pricing" },
+  openGraph: {
+    title,
+    description,
+    url: "https://egghead.io/pricing",
+    type: "website",
+    images: [SHARE_PICTURE],
+  },
 };
+
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 
 type PricingProps = {

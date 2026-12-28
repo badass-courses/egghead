@@ -1,6 +1,7 @@
 /**
- * What a shared link shows on Slack or X, for example. Every content page has egghead's own
- * picture: it says nothing about the lesson, so it can't show what a paid one keeps back.
+ * What a shared link shows on Slack or X, for example. Every public page with
+ * tags for sharing has egghead's own picture: it says nothing about a lesson, so it can't show
+ * what a paid one keeps back.
  *
  * Next replaces a page's `openGraph` as a whole, so each page that has one names this itself.
  * From `images` it also makes the tags for X, with the large card.

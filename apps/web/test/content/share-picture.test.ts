@@ -1,13 +1,5 @@
-// What Slack or X reads on a content page. These are the finished tags as Next writes them,
-// because Next replaces a nested `openGraph` as a whole and makes the tags for X from it.
+// What Slack or X reads on a content page.
 import type { Metadata } from "next";
-import { createMetadataElements } from "next/dist/lib/metadata/metadata-elements";
-import {
-  accumulateMetadata,
-  createSelectedMetadata,
-} from "next/dist/lib/metadata/resolve-metadata";
-import { createElement, Fragment } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
@@ -18,14 +10,6 @@ const io = vi.hoisted(() => ({
 }));
 
 vi.mock("server-only", () => ({}));
-// The mock above is for our own files. Next's are loaded by Node itself, which needs the same.
-await vi.hoisted(async () => {
-  const { createRequire, Module } = await import("node:module");
-  const load = createRequire(createRequire(import.meta.url).resolve("next/package.json"));
-  const nothing = new Module(load.resolve("server-only"));
-  nothing.loaded = true;
-  load.cache[nothing.id] = nothing;
-});
 vi.mock("next/font/google", () => ({ Nunito: () => ({}), Caveat: () => ({}) }));
 vi.mock("../../src/app/site-nav-with-account", () => ({ SiteNavWithAccount: () => null }));
 vi.mock("../../src/content/course", () => ({
@@ -73,53 +57,9 @@ import { metadata as layout } from "../../src/app/layout";
 import { metadata as home } from "../../src/app/page";
 import { type ContentIndexFamily, contentIndexMetadata } from "../../src/content/content-index";
 import { getPublicContentMetadata } from "../../src/content/public-route";
+import { finishedTags, PICTURE_TAGS } from "./finished-tags";
 
-const PICTURE =
-  "https://res.cloudinary.com/dg3gyk0gu/image/upload/v1632239045/og-image-assets/egghead-og-image.png";
-
-/** The tags of a page inside the layout, by name. A name that comes twice fails. */
-async function tagsOf(page: Metadata) {
-  const files = {
-    icon: [],
-    apple: [],
-    openGraph: undefined,
-    twitter: undefined,
-    manifest: undefined,
-  };
-  const all = await accumulateMetadata(
-    "/page",
-    [
-      [layout, files],
-      [page, files],
-    ],
-    Promise.resolve("/page"),
-    { trailingSlash: false, isStaticMetadataRouteFile: false },
-  );
-  const html = renderToStaticMarkup(
-    createElement(Fragment, null, ...createMetadataElements(createSelectedMetadata(all))),
-  );
-  const tags = [
-    ...[...html.matchAll(/<title>([^<]*)<\/title>/g)].map(([, text]) => ["title", text]),
-    ...[...html.matchAll(/<link rel="([^"]*)" href="([^"]*)"/g)].map(([, name, to]) => [name, to]),
-    ...[...html.matchAll(/<meta (?:name|property)="([^"]*)" content="([^"]*)"/g)].map(
-      ([, name, text]) => [name, text],
-    ),
-  ];
-  expect(new Set(tags.map(([name]) => name)).size).toBe(tags.length);
-  return Object.fromEntries(tags);
-}
-
-const picture = {
-  "og:image": PICTURE,
-  "og:image:width": "1200",
-  "og:image:height": "628",
-  "og:image:alt": "egghead.io",
-  "twitter:card": "summary_large_image",
-  "twitter:image": PICTURE,
-  "twitter:image:width": "1200",
-  "twitter:image:height": "628",
-  "twitter:image:alt": "egghead.io",
-};
+const tagsOf = (page: Metadata) => finishedTags(layout, page);
 
 /** Everything a page says about itself, with a poster it must not show. */
 const page = (title: string, more: object = {}) => ({
@@ -188,14 +128,14 @@ const about = (title: string) => ({
 it.each([...kinds, ...podcasts])("a shared %s shows egghead's picture", async (...kind) => {
   const [, read, title, store] = kind;
   store(false);
-  expect(await tagsOf(await read())).toEqual({ ...about(title), ...picture });
+  expect(await tagsOf(await read())).toEqual({ ...about(title), ...PICTURE_TAGS });
 });
 
 it.each(kinds)("an unlisted %s still stays out of search", async (_, read, title, store) => {
   store(true);
   expect(await tagsOf(await read())).toEqual({
     ...about(title),
-    ...picture,
+    ...PICTURE_TAGS,
     robots: "noindex, follow",
   });
 });
@@ -213,15 +153,15 @@ const families: [ContentIndexFamily, string][] = [
 it.each(families)("the list of every %s shows it too", async (family, path) => {
   const metadata = contentIndexMetadata(family);
   const tags = await tagsOf(metadata);
-  expect(tags).toMatchObject({ ...picture, canonical: `https://egghead.io${path}` });
+  expect(tags).toMatchObject({ ...PICTURE_TAGS, canonical: `https://egghead.io${path}` });
   expect(tags["og:url"]).toBe(`https://egghead.io${path}`);
-  expect(tags.title).toBe(`${tags["og:title"]} | egghead`);
+  expect(tags["title"]).toBe(`${tags["og:title"]} | egghead`);
   expect(tags["twitter:title"]).toBe(tags["og:title"]);
 });
 
 it("the home page keeps its own words", async () => {
   expect(await tagsOf(home)).toMatchObject({
-    ...picture,
+    ...PICTURE_TAGS,
     "og:title": "egghead.io - Learn Web Development from Expert Developers",
     "og:site_name": "egghead.io",
     "og:type": "website",
