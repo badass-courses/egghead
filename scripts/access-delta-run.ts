@@ -82,6 +82,7 @@ import {
   carryProblems,
   type ActiveWithoutAccess,
 } from "./access-delta-active-access";
+import { noneMatches } from "../apps/web/src/access/blocked-people";
 import {
   blockedAccess,
   blockedOps,
@@ -1298,6 +1299,8 @@ export interface ApplyPreconditions {
   readonly freshPlanSha256: string;
   /** The rows and seats left to the grant writer (`keptForWriterSha256`). Null: an older plan. */
   readonly keptForWriter: { readonly reviewed: string | null; readonly now: string };
+  /** Which key the block list was read with (`blockListKeyMark`). Null: an older plan, or no key. */
+  readonly keyMark: { readonly reviewed: string | null; readonly now: string | null };
   /**
    * What the fresh plan must be: the reviewed plan's sha for `--apply`. For
    * `--resume`, the fresh ops must all be in the plan's unapplied tail
@@ -1367,6 +1370,17 @@ export function applyRefusals(input: ApplyPreconditions): string[] {
   } else if (input.keptForWriter.reviewed !== input.keptForWriter.now) {
     refusals.push(
       `the grants and seats left to the grant writer changed since the reviewed dry run; ${NEW_OUT_ADVICE}`,
+    );
+  }
+  if (input.keyMark.reviewed === null) {
+    refusals.push(
+      `the saved plan is from an older version, without a mark of the block list's key; ${NEW_OUT_ADVICE}`,
+    );
+  } else if (input.keyMark.reviewed !== input.keyMark.now) {
+    refusals.push(
+      "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't the key the reviewed dry run looked people up with; " +
+        "set the one the live site has. If the reviewed run had that one, run the same command again. " +
+        `If it had another one, ${NEW_OUT_ADVICE}`,
     );
   }
   if (!input.gate.pass) {
@@ -1577,6 +1591,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptCarryNotSignedIn: null,
       acceptActiveWithoutAccess: null,
       acceptBlockedPeople: null,
+      acceptNoBlockListMatch: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
       allowBackingGrowth: false,
@@ -1977,6 +1992,12 @@ export function buildReceipt(
   const blocked = {
     /** False: there was no key to look anybody up with. */
     checked: blockList.checked,
+    /** Entries on the list, and whether nobody in the whole export is on it. */
+    entries: blockList.entries,
+    noneMatches: noneMatches(blockList),
+    /** The yes names the key it is for (`blockListKeyMark`). */
+    acceptedNoneMatches:
+      blockList.keyMark !== null && gate.acceptNoBlockListMatch === blockList.keyMark,
     count: analysis.blockedPeople.length,
     // One yes for who is left alone and for who loses access by this plan. Without the
     // dates: the receipt and the message show those.
@@ -2041,7 +2062,20 @@ export function buildReceipt(
   // In an identity pass too: it writes addresses.
   if (!blocked.checked) {
     failures.push(
-      "nobody was looked up on the block list, because EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set; set it and dry-run again",
+      "nobody was looked up on the block list, because EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set; set it and run the same command again",
+    );
+  }
+  if (gate.acceptNoBlockListMatch !== null && !blocked.acceptedNoneMatches) {
+    failures.push(
+      "--accept-no-block-list-match was given for another EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY than this run has",
+    );
+  }
+  if (blocked.noneMatches && !blocked.acceptedNoneMatches) {
+    failures.push(
+      `the block list has ${blocked.entries} entries and nobody in the export is on it (proCrossCheck.blocked.noneMatches). ` +
+        "That is what a wrong EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY looks like. First compare it with the live site's (scripts/access-delta.md says how). " +
+        "If it is another one, set the live one and dry-run again into a NEW --out folder. " +
+        `Only if it is the same, pass --accept-no-block-list-match ${blockList.keyMark}`,
     );
   }
   if (analysis.blockedOps.onBlocked.length > 0) {

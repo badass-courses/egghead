@@ -1,3 +1,5 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import { membershipDestination } from "@egghead/core/membership-offer";
 import { z } from "zod";
 import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
 import { sendEmail } from "../coursebuilder/email-delivery";
@@ -32,11 +34,24 @@ export type NativeSignupWelcomeDeps = {
   readonly now: () => Date;
 };
 
-/** Where the welcome click lands: the sign-in button, then home or the team roster. No email in the URL. */
-export function welcomeSignInUrl(origin: string, secret: string, team = false) {
+/** The lesson the buyer came from: only the address Stripe's page led back to has it.
+ * Undefined for anything else, and never an error, so it can't cost anyone the mail. */
+export function paidReturn(session: unknown): string | undefined {
+  const paid = z.object({ success_url: z.string() }).safeParse(session);
+  if (!paid.success || !URL.canParse(paid.data.success_url)) return undefined;
+  const { origin, pathname, searchParams } = new URL(paid.data.success_url);
+  const lessons = searchParams.getAll("returnTo");
+  if (!membershipDestination(origin) || pathname !== "/signup/thanks" || lessons.length !== 1)
+    return undefined;
+  return contentReturnPath(lessons[0]) ?? undefined;
+}
+
+/** Where the welcome click lands: the sign-in button, then the team roster, the lesson
+ * they came from, or home. No email in the URL. */
+export function welcomeSignInUrl(origin: string, secret: string, team = false, returnTo?: string) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
-  url.searchParams.set("next", team ? "/team" : "/");
+  url.searchParams.set("next", team ? "/team" : (contentReturnPath(returnTo) ?? "/"));
   return url.href;
 }
 
@@ -52,6 +67,7 @@ export async function sendNativeSignupWelcome(
   userId: string,
   deps: NativeSignupWelcomeDeps = runtimeNativeSignupWelcomeDeps(),
   team = false,
+  returnTo?: string,
 ): Promise<WelcomeOutcome> {
   if (!deps.authEnabled()) {
     console.info(SIGNUP_WELCOME_SKIPPED);
@@ -69,7 +85,7 @@ export async function sendNativeSignupWelcome(
         kind: "welcome",
         to: email,
         from: deps.from(),
-        url: welcomeSignInUrl(await deps.signInOrigin(), secret, team),
+        url: welcomeSignInUrl(await deps.signInOrigin(), secret, team, returnTo),
       }),
     );
     return "sent";
@@ -85,10 +101,11 @@ export async function welcomeAnnouncedSignup(
     readonly userId: string;
     readonly signup?: "native" | undefined;
     readonly team?: boolean | undefined;
+    readonly returnTo?: string | undefined;
   },
   run: (name: string, work: () => Promise<WelcomeOutcome>) => Promise<WelcomeOutcome>,
   send: (userId: string) => Promise<WelcomeOutcome> = (id) =>
-    sendNativeSignupWelcome(id, undefined, rows.team === true),
+    sendNativeSignupWelcome(id, undefined, rows.team === true, rows.returnTo),
 ): Promise<WelcomeOutcome | "not-native"> {
   if (rows.signup !== "native") return "not-native";
   return run("send native signup welcome", () => send(rows.userId));

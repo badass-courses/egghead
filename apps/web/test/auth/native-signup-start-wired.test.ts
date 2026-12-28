@@ -313,15 +313,20 @@ it("the lesson is no part of what tells one press or one purchase from another",
       return continueNativeSignupCheckout(data).catch(String);
     });
   expect(await pressed()).toEqual(lessons.map(() => `Error: redirect:${payment}`));
-  const [bought, ...others] = fixture.opened.mock.calls;
+  const [bought] = fixture.opened.mock.calls;
   expect(bought).toHaveLength(2);
-  expect(others).toEqual([bought, bought]);
+  // Only where Stripe sends them back differs.
+  const { returnTo: _first, ...purchase } = bought?.[1] ?? {};
+  expect(purchase).toMatchObject({ plan: "annual", priceId: "egghead-pro-annual" });
+  expect(fixture.opened.mock.calls).toEqual(
+    lessons.map((returnTo) => [bought?.[0], { ...purchase, returnTo }]),
+  );
   // So does the same click again, which finds the page the first one opened.
   fixture.link = false;
   fixture.repeat.mockResolvedValue({ kind: "redirect", url: payment });
   expect(await pressed()).toEqual(lessons.map(() => `Error: redirect:${payment}`));
   const found = fixture.repeat.mock.calls.map(([link, selection]) => [link, selection]);
-  expect(found).toEqual(lessons.map(() => ["one-link", bought?.[1]]));
+  expect(found).toEqual(lessons.map(() => ["one-link", purchase]));
   expect(fixture.opened).toHaveBeenCalledTimes(3);
 });
 
@@ -350,7 +355,8 @@ it("an address that is no lesson is dropped, and the email or the purchase goes 
     expect(await pressed()).toBe("Error: redirect:/signup/checkout?expired=1");
     fixture.link = true;
   });
-  expect(fixture.opened).toHaveBeenCalledTimes(invalidReturns.length);
+  const asked = fixture.opened.mock.calls.map(([, selection]) => selection.returnTo);
+  expect(asked).toEqual(invalidReturns.map(() => null));
 });
 
 it("the email keeps the lesson they came from, whichever link it has", async () => {
