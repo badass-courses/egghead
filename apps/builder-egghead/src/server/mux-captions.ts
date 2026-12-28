@@ -68,7 +68,8 @@ export async function serveMuxCaptions(
 		console.warn(
 			JSON.stringify({
 				event: 'mux.captions.refused',
-				reason: secret ? 'missing, invalid or expired signature' : 'no secret configured',
+				// Fixed codes, the same as for a transcript callback.
+				reason: secret ? 'bad_signature' : 'no_secret',
 			}),
 		)
 		return notFound()

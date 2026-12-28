@@ -154,6 +154,20 @@ describe("signed caption route", () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it("logs a refusal as a fixed code, without the address", async () => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const lookup = async () => "never";
+    await serveMuxCaptions(signed("video_live"), SECRET, lookup, exp + 1);
+    await serveMuxCaptions(`${SITE}/api/mux/captions?videoResourceId=video_live`, SECRET, lookup, NOW);
+    await serveMuxCaptions(signed("video_live"), undefined, lookup, NOW);
+    expect(log.mock.calls.flat()).toEqual([
+      '{"event":"mux.captions.refused","reason":"bad_signature"}',
+      '{"event":"mux.captions.refused","reason":"bad_signature"}',
+      '{"event":"mux.captions.refused","reason":"no_secret"}',
+    ]);
+    log.mockRestore();
+  });
+
   it("answers 404 for a draft post, a slug, a deleted video and a video with no SRT, even when signed", async () => {
     // post_draft carries an SRT and the slug "video_live"; neither may leak.
     for (const id of ["post_draft", "video_gone", "video_no_srt", "missing"]) {
