@@ -7,6 +7,7 @@ import {
   mysqlSignupRouteReaders,
   resolveMembershipIdentity,
   SignupRouteReadFailed,
+  type RailsRouteReason,
   type SignupRoute,
   type SignupRouteReaders,
 } from "../signup/signup-route";
@@ -130,6 +131,14 @@ export async function lapsedReturnerCleared(
   readers: LapsedReturnerReaders,
   now: number,
 ): Promise<boolean> {
+  const emailNormalized = routableEmail(email);
+  if (emailNormalized === null) return false;
+  const route = await resolveMembershipIdentity({ emailNormalized, now }, readers);
+  return routeClears(route, buyer, emailNormalized, readers);
+}
+
+/** The address as routing keys it, or null for one it can't look up. */
+function routableEmail(email: string): string | null {
   const emailNormalized = normalizeSuppressionEmail(email);
   // ASCII is checked before lowercasing too: U+212A KELVIN SIGN lowercases to "k".
   if (
@@ -138,9 +147,34 @@ export async function lapsedReturnerCleared(
     !isAsciiEmail(emailNormalized) ||
     normalizeLegacyIdentityEmail(emailNormalized) !== emailNormalized
   )
-    return false;
+    return null;
+  return emailNormalized;
+}
+
+/** Why an account the import never linked may not buy, or null when it may. */
+export type UnlinkedRefusal =
+  | RailsRouteReason
+  /** Routing can't look this address up. */
+  | "address_unsupported"
+  /** Routing finds no account stored under exactly this address. */
+  | "account_not_found";
+
+/**
+ * An account with no Rails id: made by a purchase here or a team invite.
+ * paysOnOldSite finds plans through the import, so it can't see one that the
+ * same person has on the old site. This asks by address instead, with routing's
+ * own reads. Read failures throw a value-free SignupRouteReadFailed.
+ */
+export async function unlinkedBuyerRefusal(
+  email: string,
+  readers: SignupRouteReaders,
+  now: number,
+): Promise<UnlinkedRefusal | null> {
+  const emailNormalized = routableEmail(email);
+  if (emailNormalized === null) return "address_unsupported";
   const route = await resolveMembershipIdentity({ emailNormalized, now }, readers);
-  return routeClears(route, buyer, emailNormalized, readers);
+  if (route.kind === "rails") return route.reason;
+  return route.kind === "existing_cb_account" ? null : "account_not_found";
 }
 
 /** The billing check's answer: `lapsed` is a clearance that needed routing. */

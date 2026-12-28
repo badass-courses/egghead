@@ -11,7 +11,8 @@ import { z } from "zod";
 import { expireStripeSubscriptionCheckoutSession } from "../coursebuilder/stripe-provider";
 import { getEggheadDatabase } from "../db/adapter";
 import { knownErrorCode } from "../db/known-error-code";
-import { getMembershipDatabase } from "./database";
+import { getMembershipDatabase, getMembershipSqlClient } from "./database";
+import { mysqlSignupRouteReaders } from "../signup/signup-route";
 import {
   users,
   organization as organizationTable,
@@ -34,6 +35,7 @@ import {
   checkoutSupportReference,
   logFingerprint,
   reportSubscriptionReceipt,
+  reportSubscriptionWarning,
   FixedMessageError,
   safeErrorSummary,
 } from "./alerts";
@@ -47,6 +49,7 @@ import { PRO_PRODUCT } from "./public-offer";
 import {
   checkoutBilling,
   runtimeLapsedReturnerReaders,
+  unlinkedBuyerRefusal,
   type CheckoutBilling,
 } from "./lapsed-returner";
 import { resolveProPrice } from "./volume-price";
@@ -314,48 +317,62 @@ export async function verifyHostedMembershipPrice({
   return { stripePrice, merchantProduct };
 }
 
+/** Refuse a signed-in buyer, and log which rule did it. Never an address or an id. */
+function refuseBuyer<Reason extends string>(reason: Reason, cause: string) {
+  reportSubscriptionWarning("checkout-refused", { reason, cause });
+  return { status: "refused", reason } as const;
+}
+
 export async function membershipBuyerRefusal(user: { id: string; email: string }) {
   await assertCheckoutNotErasureSentinel(user);
-  if (!user.email || !z.email().safeParse(user.email).success) {
-    return { status: "refused", reason: "missing-email" } as const;
-  }
+  if (!user.email || !z.email().safeParse(user.email).success)
+    return refuseBuyer("missing-email", "missing-email");
   if (await runtimeSuppressionCheck("access")(user.email))
-    return { status: "refused", reason: "contact-support" } as const;
+    return refuseBuyer("contact-support", "suppressed");
+  // Set when the import never linked this account, so it knows nothing about it.
+  let unlinked = false;
   if (productionWriterRequested()) {
-    // Login-only links establish control of the inbox. Only the imported,
-    // verified account behind that session is eligible for a first payment.
+    // Login-only links establish control of the inbox. Only the verified
+    // account behind that session may pay, under the address it has now.
     const [account] = await getEggheadDatabase()
       .select({
         email: users.email,
         verified: users.emailVerified,
-        imported: users.legacyRailsUserId,
+        railsUserId: users.legacyRailsUserId,
       })
       .from(users)
       .where(eq(users.id, user.id))
       .limit(1);
-    if (!account?.verified || !account.imported || account.email !== user.email)
-      return { status: "refused", reason: "contact-support" } as const;
+    if (!account?.verified) return refuseBuyer("contact-support", "unverified");
+    if (account.email !== user.email) return refuseBuyer("contact-support", "address-changed");
+    unlinked = !account.railsUserId;
   }
   // They've paid already, and access is still on its way. Support finishes it.
   // Read before access: a delivery gives access and closes the order in one
   // step, so one that lands between the reads is seen by whichever comes next.
-  if (await buyerHasHeldPayment(user.email))
-    return { status: "refused", reason: "contact-support" } as const;
+  if (await buyerHasHeldPayment(user.email)) return refuseBuyer("contact-support", "held-payment");
   const currentSubscription = await getCurrentSubscriptionForUser(user.id);
-  if (currentSubscription) {
-    return { status: "refused", reason: "existing" } as const;
-  }
-  if (await hasLibraryAccess(user.id))
-    return { status: "refused", reason: "already-covered" } as const;
+  if (currentSubscription) return refuseBuyer("existing", "current-plan");
+  if (await hasLibraryAccess(user.id)) return refuseBuyer("already-covered", "library-access");
   // Someone can pay on the old site without library access: a team's owner without
   // a seat, or a payment that failed. The billing check further on goes by the
   // account's address, and Stripe may have another.
   try {
-    if (await paysOnOldSite(user.id))
-      return { status: "refused", reason: "billing-elsewhere" } as const;
+    if (await paysOnOldSite(user.id)) return refuseBuyer("billing-elsewhere", "old-site-plan");
+    // That goes by what the import linked. Without a link, ask by address.
+    if (unlinked) {
+      const refused = await unlinkedBuyerRefusal(
+        user.email,
+        mysqlSignupRouteReaders(getMembershipSqlClient()),
+        Date.now(),
+      );
+      if (refused === "live_rails_subscription") return refuseBuyer("billing-elsewhere", refused);
+      if (refused === "index_unavailable") return refuseBuyer("checkout-retry", refused);
+      if (refused) return refuseBuyer("contact-support", refused);
+    }
   } catch (error) {
     console.error("[billing] Old-site plan was not read", knownErrorCode(error));
-    return { status: "refused", reason: "checkout-retry" } as const;
+    return refuseBuyer("checkout-retry", "old-site-unread");
   }
 
   return null;
@@ -492,7 +509,7 @@ export async function createMembershipCheckout(input: {
       { kind: "signed-in", userId: user.id },
       { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders },
     );
-    if (billing === "refused") return { status: "refused", reason: "billing-elsewhere" } as const;
+    if (billing === "refused") return refuseBuyer("billing-elsewhere", "stripe-history");
     await membershipPortalConfiguration(payments.stripe);
   }
   const { organization } = await ensurePersonalOrganization({

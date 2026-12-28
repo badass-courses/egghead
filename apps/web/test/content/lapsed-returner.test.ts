@@ -24,6 +24,7 @@ import {
   checkoutBillingRefused,
   exactAccountId,
   lapsedReturnerCleared,
+  unlinkedBuyerRefusal,
   type LapsedReturnerReaders,
 } from "../../src/subscriptions/lapsed-returner";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
@@ -82,6 +83,19 @@ it("clears a lapsed Rails payer whom routing would send to CB", async () => {
   expect(await lapsedReturnerCleared(" Returner@Example.invalid ", guest, readers(), now)).toBe(
     true,
   );
+});
+it("an account without a Rails id is asked about by an address routing can key", async () => {
+  const known = readers({ hits: lapsedHit, ...own });
+  expect(await unlinkedBuyerRefusal(" Returner@Example.invalid ", known, now)).toBeNull();
+  // U+212A KELVIN SIGN lowercases to a plain "k".
+  expect(await unlinkedBuyerRefusal("\u212Aim@example.invalid", known, now)).toBe(
+    "address_unsupported",
+  );
+  // No account under exactly this address: never a clearance.
+  expect(await unlinkedBuyerRefusal(email, readers({ hits: lapsedHit }), now)).toBe(
+    "account_not_found",
+  );
+  expect(await unlinkedBuyerRefusal(email, readers(), now)).toBe("account_not_found");
 });
 it("routing reads the clock it is given", async () => {
   const fresh = readers({ completedAt: now - 60_000 });

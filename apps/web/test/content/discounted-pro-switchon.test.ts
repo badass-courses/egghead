@@ -18,8 +18,17 @@ const ports = vi.hoisted(() => ({
   session: vi.fn(),
   organization: vi.fn(),
   oldSite: vi.fn(),
+  unlinked: vi.fn(),
 }));
 vi.mock("../../src/subscriptions/imported-billing", () => ({ paysOnOldSite: ports.oldSite }));
+vi.mock("../../src/subscriptions/lapsed-returner", async (original) => ({
+  ...(await original<object>()),
+  unlinkedBuyerRefusal: ports.unlinked,
+}));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: vi.fn(),
+  getMembershipSqlClient: vi.fn(),
+}));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
     throw new Error("redirect:" + path);
@@ -82,7 +91,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   }),
 }));
 const buyer = { id: "buyer", email: "buyer@example.test" };
-const verified = { email: buyer.email, verified: new Date(), imported: 42 };
+const verified = { email: buyer.email, verified: new Date(), railsUserId: 42 };
 const row = {
   selection: "coupon:SAVE",
   interval: "monthly",
@@ -155,7 +164,6 @@ it("parks the erased identity before a suppression lookup", async () => {
 });
 it.each([
   ["unverified", [{ ...verified, verified: null }]],
-  ["unimported", [{ ...verified, imported: null }]],
   ["changed email", [{ ...verified, email: "changed@example.test" }]],
   ["missing account", []],
 ] as const)("holds %s buyers for support", async (_label, accounts) => {
@@ -164,6 +172,21 @@ it.each([
   expect(ports.list).not.toHaveBeenCalled();
 });
 const billing = "/pricing?checkout=individual&plan=monthly&error=billing-elsewhere";
+it("asks about unimported buyers by address, and about no one else", async () => {
+  // Past the account checks, the unread customer history refuses the sale.
+  ports.list.mockResolvedValue({ has_more: true, data: [] });
+  await refused(billing);
+  expect(ports.unlinked).not.toHaveBeenCalled();
+  expect(ports.list).toHaveBeenCalledOnce();
+  ports.account.mockResolvedValue([{ ...verified, railsUserId: null }]);
+  ports.unlinked.mockResolvedValue("live_rails_subscription");
+  await refused(billing);
+  expect(ports.unlinked.mock.lastCall?.[0]).toBe(buyer.email);
+  expect(ports.list).toHaveBeenCalledOnce();
+  ports.unlinked.mockResolvedValue(null);
+  await refused(billing);
+  expect(ports.list).toHaveBeenCalledTimes(2);
+});
 it.each(["active", "past_due", "canceled"])(
   "keeps %s Rails billing out of a second checkout",
   async (status) => {
