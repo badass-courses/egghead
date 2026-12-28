@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { z } from "zod";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -4656,17 +4657,19 @@ void describe(
         );
         const applied =
           typeof receipt === "object" && receipt !== null ? Reflect.get(receipt, "apply") : null;
-        assert.equal(
-          typeof applied === "object" && applied !== null
-            ? Reflect.get(applied, "batchSize")
-            : null,
-          100,
-        );
-        const timing =
-          typeof applied === "object" && applied !== null ? Reflect.get(applied, "timing") : null;
-        assert.ok(
-          typeof timing === "object" && timing !== null && Reflect.get(timing, "batches") === 1,
-        );
+        // No --batch-size: ten ops a transaction, so PlanetScale's 20 seconds are enough.
+        const written = z
+          .object({
+            batchSize: z.number(),
+            cursor: z.object({ totalOps: z.number() }),
+            timing: z.object({ perBatch: z.array(z.object({ ops: z.number() })) }),
+          })
+          .parse(applied);
+        assert.equal(written.batchSize, 10);
+        assert.ok(written.cursor.totalOps > 10, "the plan needs more than one batch");
+        const sizes = written.timing.perBatch.map(({ ops }) => ops);
+        assert.deepEqual(new Set(sizes.slice(0, -1)), new Set([10]));
+        assert.equal(sizes.length, Math.ceil(written.cursor.totalOps / 10));
 
         // #11: an X->Y move plus a new signup on X fails the full gate; the identity pass clears it.
         await resetToJuly();
