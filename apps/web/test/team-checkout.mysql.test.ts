@@ -5124,6 +5124,10 @@ async function returningBuyer(signedOut: boolean) {
     missing: "" as "" | "always" | "later",
     /** The customer was deleted at Stripe. */
     deleted: false,
+    /** A plan that Stripe's list doesn't show yet. */
+    unlisted: "",
+    /** How often their plans were listed. */
+    listed: 0,
     /** The next page opens, but its answer never arrives. The `earlier` release asked
      * for it without the plan in the way back. */
     loseAnswer: "" as "" | "today" | "earlier",
@@ -5279,9 +5283,12 @@ async function returningBuyer(signedOut: boolean) {
       if (path === "subscriptions") {
         expect(url.searchParams.get("customer")).toBe(customerId);
         const status = url.searchParams.get("status");
-        const shown = plans.filter((plan) =>
-          status ? status === "all" || plan.status === status : plan.status !== "canceled",
-        );
+        stripeState.listed += 1;
+        const shown = plans
+          .filter(({ id: planId }) => planId !== stripeState.unlisted)
+          .filter((plan) =>
+            status ? status === "all" || plan.status === status : plan.status !== "canceled",
+          );
         return stripeList(shown.map(asStripe));
       }
       if (path.startsWith("subscriptions/")) {
@@ -5789,6 +5796,20 @@ describe.each([
       warnings.mockRestore();
     },
   );
+
+  it("holds the second plan at once beside an ended one that names nobody, listed or not", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const order = await f.order();
+    f.stripeState.unlisted = f.second;
+    // Without that plan, delivery waits until Stripe lists the payment.
+    await expect(f.pay(order, f.second)).rejects.toThrow("Membership payment not visible yet");
+    expect(await hasCheckoutReceipt("held", f.second)).toBe(false);
+    beside(f, {});
+    f.stripeState.listed = 0;
+    await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+    expect(f.stripeState.listed).toBe(1);
+  });
 
   // The same ended plan with their own name on it is no reason to hold.
   it("delivers beside another ended plan of their own", async () => {

@@ -928,7 +928,12 @@ void test("both emailed links keep the lesson beside the offer, and a team's has
     next: "/pricing?checkout=individual&plan=monthly&resume=1&returnTo=%2Fcourses%2Freact%2Fintro&ppp=1",
   });
   const team = { quote: undefined, team: { interval: "monthly", quantity: 5 } };
-  assert.equal("returnTo" in (await link({ kind: "cb_new" }, team)), false);
+  const forTeam = await Promise.all([
+    link({ kind: "cb_new" }, team),
+    link({ kind: "existing_cb_account" }, team),
+  ]);
+  assert.match(forTeam[1]?.["next"] ?? "", /team/);
+  for (const query of forTeam) assert.doesNotMatch(JSON.stringify(query), /returnTo/);
 });
 
 // The sign-in link is built on the sign-in origin (the one its click checks),
