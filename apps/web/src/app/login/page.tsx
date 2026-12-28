@@ -1,4 +1,5 @@
 import { isMembershipApex } from "../../membership-host";
+import type { Metadata } from "next";
 import { headers } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -17,6 +18,12 @@ import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
 export const maxDuration = 300;
+
+export const metadata: Metadata = {
+  title: "Sign in | egghead",
+  description: "Sign in to your egghead account.",
+  robots: { index: false, follow: false },
+};
 
 type LoginSearchParams = {
   callbackUrl?: string | string[];
