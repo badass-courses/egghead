@@ -14,7 +14,10 @@ import { LessonAccessExperience, LessonPlayerExperience } from "../../src/conten
 // gated playback SQL run against the imported live-schema fixtures.
 const viewer = vi.hoisted(() => ({ member: false }));
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
+  cookies: async () => new Map(),
+}));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => (viewer.member ? { id: "member" } : null),
   getCurrentUserFromRequest: async () => ({
