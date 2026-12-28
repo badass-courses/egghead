@@ -436,8 +436,6 @@ export async function openSignupCheckout(
 /** Production wiring: the membership writer's guarded primary pool. */
 export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
   const sql = getMembershipSqlClient();
-  const route = (emailNormalized: string) =>
-    resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql));
   return {
     settleTeam: async (linkToken, now) => {
       const services = getMembershipServices();
@@ -448,16 +446,24 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
       return settleGuestTeamAttempt(services, linkToken, now);
     },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
-    repeat: async (linkToken, selection, now) => {
+    repeat: async (linkToken, selection, now, route) => {
       const services = getMembershipServices();
       if (!services) return null;
       return repeatedSignupCheckout(selection, {
         live: services.configuration.live,
         click: () => repeatedSignupClick(getMembershipDatabase(), { linkToken, now }),
-        retrieve: async (sessionId) =>
-          readSession(await services.payments.stripe.checkout.sessions.retrieve(sessionId)),
+        // One try each: the next look is the retry.
+        retrieve: async (sessionId, limitMs) =>
+          readSession(
+            await services.payments.stripe.checkout.sessions.retrieve(
+              sessionId,
+              {},
+              { timeout: limitMs, maxNetworkRetries: 0 },
+            ),
+          ),
         route,
         pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        clock: () => performance.now(),
       });
     },
     lostOffer: async (linkToken, now) =>
@@ -465,7 +471,8 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
     takeForReissue: (linkToken, now) =>
       takeLinkForReissue(getMembershipDatabase(), { linkToken, now }),
     reissue: (input) => sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps()),
-    route,
+    route: (emailNormalized) =>
+      resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
     restart: ({ emailNormalized, plan }) =>
       deferSignupStart({ emailNormalized, plan, origin }, runtimeSignupStartDeps),
     open: (claimed, selection) => openSignupCheckout(claimed, selection),

@@ -3806,20 +3806,32 @@ it("the same Continue click again reads the recorded session at Stripe and leads
     expires_at: Math.floor(sessionExpiresAt.getTime() / 1000),
   };
   const asked: string[] = [];
+  const faults: (() => Promise<Response>)[] = [];
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       asked.push(`${request.method} ${new URL(request.url).pathname}`);
-      return Response.json(session);
+      const fault = faults.shift();
+      if (!fault) return Response.json(session);
+      // Like fetch, end when Stripe's client gives up.
+      return Promise.race([
+        fault(),
+        new Promise<never>((_, reject) => {
+          request.signal.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError")),
+          );
+        }),
+      ]);
     },
   );
   const paymentsAdapter = new MembershipStripePaymentAdapter({
     stripeToken: "rk_live_synthetic",
     stripeWebhookSecret: "synthetic",
   });
+  // This client would try again by itself.
   paymentsAdapter.stripe = new Stripe("rk_live_synthetic", {
     httpClient: http,
-    maxNetworkRetries: 0,
+    maxNetworkRetries: 2,
   });
   fixture.services.mockReturnValue({
     configuration: { live: true, productId: PRO_PRODUCT },
@@ -3834,7 +3846,20 @@ it("the same Continue click again reads the recorded session at Stripe and leads
   // Read only, and only that session.
   const read = `GET /v1/checkout/sessions/${sessionId}`;
   expect(asked).toEqual([read, read]);
-});
+  // Stripe never answers one read and refuses the next. The third look finds it.
+  session.status = "open";
+  asked.length = 0;
+  faults.push(
+    () => new Promise(() => {}),
+    async () => Response.json({ error: { message: "busy" } }, { status: 429 }),
+  );
+  const began = performance.now();
+  expect(await guestClickToStripe(link.linkToken)).toEqual({ kind: "redirect", url });
+  // Two seconds for the silent read, and half a second before each new look.
+  expect(performance.now() - began).toBeGreaterThan(2900);
+  expect(performance.now() - began).toBeLessThan(6000);
+  expect(asked).toEqual([read, read, read]);
+}, 15_000);
 
 it("keeps guest individual checkout off line_items through MembershipStripePaymentAdapter and fulfills cleanly on MySQL", async () => {
   const price = { ...proFixturePrice("annual"), livemode: true };

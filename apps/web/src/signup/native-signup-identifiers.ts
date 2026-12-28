@@ -14,6 +14,9 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   "sent-1" to "sent-3" where three are allowed. It limits one kind of mail to
  *   an address (coursebuilder/send-window.ts).
  */
+/** How long a spent link still leads its own click's repeats to the same checkout. */
+export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
+
 export const SIGNUP_CHECKOUT_TOKEN_NAMESPACE = "signup-checkout:";
 export const SIGNUP_LINK_TOKEN_NAMESPACE = "signup-link:";
 

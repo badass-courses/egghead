@@ -10,6 +10,7 @@ import type {
   RepeatedSignupClick,
   SignupCheckoutOrder,
 } from "./native-signup-intent-store";
+import { SIGNUP_CLICK_REPEAT_MS } from "./native-signup-identifiers";
 import type { SignupRoute } from "./signup-route";
 import type { SignupQuote } from "./signup-discount";
 
@@ -65,6 +66,7 @@ export type SignupCheckoutDeps = {
     linkToken: unknown,
     selection: SignupCheckoutSelection,
     now: Date,
+    route: SignupCheckoutDeps["route"],
   ) => Promise<SignupCheckoutOutcome | null>;
   /** A discounted link issued while this guest's team attempt held the row, so
    * its offer was never stored (quotedLinkLostOffer). Read only. */
@@ -132,7 +134,9 @@ export async function continueSignupCheckout(
   const claimed = await deps.claim(input.linkToken, deps.now());
   if (!claimed)
     return (
-      (await deps.repeat(input.linkToken, input.selection, deps.now())) ?? { kind: "link_invalid" }
+      (await deps.repeat(input.linkToken, input.selection, deps.now(), deps.route)) ?? {
+        kind: "link_invalid",
+      }
     );
   const route = await deps.route(claimed.emailNormalized);
   if (!NATIVE_ROUTES.has(route.kind)) {
@@ -186,18 +190,23 @@ async function reissueLostOffer(
   return sent === "sent" ? { kind: "check_email" } : { kind: "refused", reason: "checkout-retry" };
 }
 
-/** How often, and how many times, a repeat looks for the first click's session. */
+/** A repeat looks this often for the first click's session, */
 export const REPEAT_LOOK_MS = 500;
-export const REPEAT_LOOKS = 17;
+/** and in all, reads included, for this long. */
+export const REPEAT_WAIT_MS = 8000;
+/** One of its Stripe reads may take this long. */
+export const REPEAT_READ_MS = 2000;
 
 export type SignupRepeatPorts = {
   readonly live: boolean;
   /** repeatedSignupClick, as of the moment this repeat arrived. */
   readonly click: () => Promise<RepeatedSignupClick | null>;
-  /** Stripe's current view. */
-  readonly retrieve: (sessionId: string) => Promise<SignupStripeSession>;
+  /** Stripe's current view, or an error after `limitMs`. */
+  readonly retrieve: (sessionId: string, limitMs: number) => Promise<SignupStripeSession>;
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
   readonly pause: (ms: number) => Promise<void>;
+  /** Milliseconds that only go forward. */
+  readonly clock: () => number;
 };
 
 /**
@@ -206,23 +215,31 @@ export type SignupRepeatPorts = {
  * payment page exists. This only reads: it opens, closes and replaces nothing.
  * - paid: already paid;
  * - the recorded session is open, this intent's and at the price on the button:
- *   that one;
+ *   that one. A route that isn't a native signup got its email instead
+ *   (`check_email`), like the first click;
  * - otherwise the first click may still be opening it, or replacing an earlier one
- *   that expired or was for another plan. Look again for up to eight seconds;
- * - still opening after that: a route that isn't a native signup got its email
- *   (`check_email`), any other is `checkout-pending`;
+ *   that expired or was for another plan, or Stripe didn't answer. Look again for up
+ *   to eight seconds;
+ * - still opening, or no answer from Stripe: `check_email` for such a route, any
+ *   other is `checkout-pending`;
  * - anything else: null, and the link has expired.
  */
 export async function repeatedSignupCheckout(
   selection: SignupCheckoutSelection,
   ports: SignupRepeatPorts,
-  looks = REPEAT_LOOKS,
+  deadline = ports.clock() + REPEAT_WAIT_MS,
 ): Promise<SignupCheckoutOutcome | null> {
   const click = await ports.click();
   if (!click) return null;
   if (click.state === "paid") return refused("already-paid");
-  if (click.state === "open") {
-    const session = await ports.retrieve(click.sessionId);
+  const left = () => deadline - ports.clock();
+  const session =
+    click.state === "open"
+      ? await ports
+          .retrieve(click.sessionId, Math.max(1, Math.min(REPEAT_READ_MS, Math.floor(left()))))
+          .catch(() => null)
+      : null;
+  if (click.state === "open" && session) {
     if (session.id !== click.sessionId || session.livemode !== ports.live)
       throw new Error("Invalid Stripe checkout session");
     const ours =
@@ -234,15 +251,21 @@ export async function repeatedSignupCheckout(
       session.url &&
       session.metadataPriceId === selection.priceId &&
       String(session.totalCents) === selection.quotedCents &&
-      !closesSoon(session)
-    )
-      return { kind: "redirect", url: session.url };
+      !closesSoon(session, MIN_REPEAT_SECONDS)
+    ) {
+      if (click.emailNormalized === null) return null;
+      const route = await ports.route(click.emailNormalized);
+      return NATIVE_ROUTES.has(route.kind)
+        ? { kind: "redirect", url: session.url }
+        : { kind: "check_email" };
+    }
   }
-  if (looks > 1) {
+  // Time for a pause and another look.
+  if (left() >= 2 * REPEAT_LOOK_MS) {
     await ports.pause(REPEAT_LOOK_MS);
-    return repeatedSignupCheckout(selection, ports, looks - 1);
+    return repeatedSignupCheckout(selection, ports, deadline);
   }
-  if (click.state !== "opening") return null;
+  if (session) return null;
   if (click.emailNormalized !== null) {
     const route = await ports.route(click.emailNormalized);
     if (!NATIVE_ROUTES.has(route.kind)) return { kind: "check_email" };
@@ -341,9 +364,11 @@ const MAX_NEW_ATTEMPTS = 2;
  * One about to close is replaced instead.
  */
 const MIN_REUSE_SECONDS = 10 * 60;
-/** Under that, unless a card was tried there. */
-function closesSoon(session: SignupStripeSession) {
-  return !session.paymentStarted && session.expiresAt < Date.now() / 1000 + MIN_REUSE_SECONDS;
+/** The first click chose its session by that limit, and its repeat comes later. */
+const MIN_REPEAT_SECONDS = MIN_REUSE_SECONDS - SIGNUP_CLICK_REPEAT_MS / 1000;
+/** Under the limit, unless a card was tried there. */
+function closesSoon(session: SignupStripeSession, limit: number) {
+  return !session.paymentStarted && session.expiresAt < Date.now() / 1000 + limit;
 }
 /** Clock skew plus a create already on its way, past the last moment Stripe accepts one. */
 const CREATE_SETTLE_SECONDS = 60;
@@ -435,7 +460,7 @@ export async function openSignupSession(
       session.metadataPriceId !== order.priceId ||
       session.metadataStripePriceId !== order.stripePriceId;
     if (otherPrice && !own) return refused("checkout-pending");
-    if (otherPrice || (closesSoon(session) && own)) {
+    if (otherPrice || (closesSoon(session, MIN_REUSE_SECONDS) && own)) {
       if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }
