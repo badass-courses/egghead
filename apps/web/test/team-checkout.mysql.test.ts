@@ -6066,22 +6066,28 @@ describe.each([
   ])("two clicks at once, with %s, never open two pages", async (_choice, second) => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
+    const oneThere = gate();
     const bothThere = gate();
     const opens = gate();
     let arrivals = 0;
     f.stripeState.arrived = () => {
       arrivals += 1;
-      if (arrivals === 2) bothThere.open();
+      (arrivals === 1 ? oneThere : bothThere).open();
     };
     f.stripeState.held = opens.passed;
     const clicks = [f.buy(), f.buy(second)];
-    // Stripe holds the first page until the other click has reached it too, or has its answer.
-    await Promise.race([bothThere.passed, Promise.any(clicks).catch(() => {})]);
-    expect([arrivals > 0, f.opened]).toEqual([true, []]);
+    const answers = Promise.allSettled(clicks);
+    // Stripe holds the first page until the other click has reached it too, or has its
+    // answer. That answer can come before the first click gets to Stripe.
+    await oneThere.passed;
+    await Promise.race([
+      bothThere.passed,
+      ...clicks.map(async (click) => void (await Promise.allSettled([click]))),
+    ]);
+    expect(f.opened).toEqual([]);
     opens.open();
-    const answers = await Promise.allSettled(clicks);
     // One click can fail or be told to wait. Whoever gets a page gets the same one.
-    const urls = answers.flatMap((answer) =>
+    const urls = (await answers).flatMap((answer) =>
       answer.status === "fulfilled" && answer.value.status === "ready" ? [answer.value.url] : [],
     );
     expect(new Set(urls)).toEqual(new Set(f.payable()));
