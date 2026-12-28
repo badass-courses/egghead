@@ -2955,6 +2955,37 @@ it("a sign-in link with the marker already on it works at once, and a HEAD spend
   expect(fixture.sessions.size).toBe(2);
   assertPrivateLogs();
 });
+const LESSON = `${BASE}/lessons/intro?a=1&b=two%20words%26more`;
+it.each<[string, (link: URL) => string, string]>([
+  [
+    "two tokens, of which the last one counts",
+    (link) => link.href.replace("?", "?token=earlier&"),
+    `${BASE}/profile`,
+  ],
+  [
+    "a slash at the end",
+    (link) => link.href.replace("/postmark?", "/postmark/?"),
+    `${BASE}/profile`,
+  ],
+  [
+    "an encoded address to go to",
+    (link) => {
+      link.searchParams.set("callbackUrl", LESSON);
+      return link.href;
+    },
+    LESSON,
+  ],
+])("a sign-in link with %s comes through the first request unchanged", async (_, change, ends) => {
+  await signIn(MEMBER);
+  const link = change(new URL(capturedLink()));
+  const back = (await once("GET", link)).headers.get("location");
+  expect(back).toBe(`/api/auth/callback/postmark${link.slice(link.indexOf("?"))}&again=1`);
+  expect(fixture.sessions.size).toBe(0);
+  const signedIn = await once("GET", `${BASE}${back}`);
+  expect(signedIn.headers.get("location")).toBe(ends);
+  expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
 it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
   const linkRow = await seedSignInLink();
   const { NextRequest } = await import("next/server");
@@ -3014,6 +3045,9 @@ it("native signup link: a cross-site or non-canary click reads and burns nothing
   expect(forged.status).toBe(403);
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
   expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
+  // At once, not after a first request.
+  const off = await once("POST", `${BASE}/signin/link/continue`, `t=${LINK_SECRET}`);
+  expect(off.headers.get("location")).toBe(`${BASE}/login`);
   expect(fixture.sql).toHaveLength(0);
   expect(fixture.tokens.has(linkRow)).toBe(true);
   expect(fixture.sessions.size).toBe(0);

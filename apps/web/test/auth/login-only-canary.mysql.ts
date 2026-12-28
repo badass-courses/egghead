@@ -238,6 +238,7 @@ async function request(
   if (runAfter) await flushAfter();
   // An emailed link's first request sends the browser back once. Do as it does.
   const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && /[?&]again=/.test(req.url)) throw new Error("Sent back twice");
   return again ? request(new URL(again, req.url).href, body, jar, runAfter) : response;
 }
 async function signIn(email: string, runAfter = true) {
