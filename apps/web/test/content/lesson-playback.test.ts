@@ -72,8 +72,8 @@ beforeEach(() => {
     contentAccess: { granted: false, reason: "denied" },
   });
   mocks.headers.mockResolvedValue(new Headers());
-  // This browser has finished three lessons signed out.
-  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
+  // This browser has finished four lessons signed out, as many as it keeps.
+  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three","four"]' }) });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -186,32 +186,21 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
 }
 
 for (const value of ["1", undefined, "0", "true"]) {
-  it(`flag ${value}: a free lesson plays signed out after three finished lessons`, async () => {
+  it(`flag ${value}: a free lesson plays signed out after four finished lessons`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
     mocks.ready.mockReturnValue(true);
     const { html, lesson } = await playback({ state: "published", isProContent: false });
     expect(html).toBe("lesson-video");
     const facts = renderToStaticMarkup(await LessonFactsExperience({ lesson }));
     expect(facts).toContain('data-access-reason="free"');
-    expect(mocks.cookies).toHaveBeenCalledTimes(value === "1" ? 0 : 1);
+    // Nothing about the visitor is asked.
+    expect(mocks.cookies).not.toHaveBeenCalled();
     expect(mocks.headers).not.toHaveBeenCalled();
     expect(mocks.currentUser).not.toHaveBeenCalled();
     expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
     expectNoCommerceOrEntitlementReads();
   });
 }
-
-it("shows a sign-in overlay after four completions and resumes the course lesson after login", async () => {
-  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three","four"]' }) });
-  const fields = { isProContent: false, muxPlaybackId: "synthetic-playback" };
-  const { html, lessonReads } = await playback(fields, true);
-  expect(html).toContain("Sign in to continue learning");
-  expect(html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
-  expect(html).not.toContain("synthetic-playback");
-  expect(mocks.execute).toHaveBeenCalledTimes(lessonReads);
-  mocks.currentUser.mockResolvedValue({ id: "learner" });
-  expect((await playback(fields, true)).html).toContain("mux-video");
-});
 
 it.each([
   ["no transcript", {}, false],

@@ -9,6 +9,7 @@ import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
+import { invalidReturns } from "../content/invalid-returns";
 
 const EMAIL = "buyer-wired@example.invalid";
 /** The marks take a moment to save, so a flow that doesn't wait for one shows. */
@@ -31,7 +32,8 @@ const fixture = vi.hoisted(() => ({
   issue: vi.fn(),
   link: true,
   opened: vi.fn(),
-  restarted: vi.fn(),
+  repeat: vi.fn(),
+  lostOffer: false,
 }));
 
 vi.mock("next/server", async (importOriginal) => ({
@@ -139,20 +141,32 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
   return { ...actual, runtimeSignupStartDeps: deps };
 });
 
-vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
-  runtimeSignupCheckoutDeps: () => ({
-    settleTeam: async () => "proceed",
-    claim: async () => (fixture.link ? { emailNormalized: EMAIL } : null),
-    repeat: async () => null,
-    restart: fixture.restarted,
-    lostOffer: async () => false,
-    takeForReissue: async () => null,
-    reissue: async () => "refused",
-    route: async () => fixture.route,
-    open: fixture.opened,
-    now: () => new Date(),
+vi.mock("../../src/subscriptions/database", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getMembershipSqlClient: () => ({
+    query: async () => {
+      throw new Error("no database here");
+    },
   }),
 }));
+vi.mock("../../src/signup/native-signup-checkout-runtime", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../src/signup/native-signup-checkout-runtime")>();
+  return {
+    ...actual,
+    // The database and Stripe are made up. `restart` and `reissue` are the real ones.
+    runtimeSignupCheckoutDeps: (origin: string) => ({
+      ...actual.runtimeSignupCheckoutDeps(origin),
+      settleTeam: async () => "proceed",
+      claim: async () => (fixture.link ? { emailNormalized: EMAIL } : null),
+      repeat: fixture.repeat,
+      lostOffer: async () => fixture.lostOffer,
+      takeForReissue: async () => EMAIL,
+      route: async () => fixture.route,
+      open: fixture.opened,
+    }),
+  };
+});
 
 const { continueNativeSignupCheckout } = await import("../../src/app/signup/checkout/actions");
 
@@ -194,12 +208,6 @@ it("the button on the emailed page takes the lesson along wherever it sends the 
   const without = buttonForm();
   without.delete("priceId");
   expect(await pressed(without)).toBe(`Error: redirect:${PRICING}${KEPT}&error=invalid-product`);
-  // They have an account by now: the new email brings them back to it too.
-  fixture.route = { kind: "existing_cb_account" };
-  expect(await pressed()).toBe("Error: redirect:/pricing/check-email");
-  expect(fixture.restarted).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ emailNormalized: EMAIL, plan: "annual", returnTo: LESSON }),
-  );
   fixture.ready = false;
   expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}`);
 });
@@ -225,13 +233,125 @@ async function drainAfter() {
   await tasks.reduce((previous, task) => previous.then(task), Promise.resolve());
 }
 
-/** The address in the one email that went out. */
+/** The address in the one email that went out, the same in its text and its HTML. */
 function mailed() {
   const [mail, ...more] = fixture.sent.splice(0);
   const link = mail && /https:\/\/\S+/.exec(mail.text)?.[0];
   if (!link || more.length) throw new Error("Expected one email with a link");
+  const inHtml = [...mail.html.matchAll(/href="([^"]*)"/g)].map(([, href = ""]) =>
+    href.replaceAll("&amp;", "&"),
+  );
+  expect(inHtml).toEqual([link]);
   return new URL(link).searchParams;
 }
+const SAVE = {
+  selection: "coupon:SAVE",
+  interval: "annual",
+  coupon: "synthetic-provider-id",
+  duration: { kind: "once" },
+  amount: { percentOff: 20 },
+  expiresAt: null,
+};
+/** That offer on sale now, as the form posts it. */
+function discounted(data: FormData) {
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([SAVE]));
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
+  if (!offer || offer === "unavailable") throw new Error("Missing offer");
+  data.set("discountSelection", offer.selection);
+  data.set("discountKey", offer.key);
+  data.set("quotedCents", String(offer.total));
+  return data;
+}
+
+it("a new email that the button sends keeps the lesson, with and without a lost offer", async () => {
+  const pressed = async (data: FormData, lesson?: string) => {
+    if (lesson) data.set("returnTo", lesson);
+    expect(await continueNativeSignupCheckout(data).catch(String)).toBe(
+      "Error: redirect:/pricing/check-email",
+    );
+    await drainAfter();
+    return Object.fromEntries([...mailed()].filter(([name]) => name !== "t"));
+  };
+  // They have an account by now.
+  fixture.route = { kind: "existing_cb_account" };
+  const next = `${PRICING}&resume=1`;
+  expect(await pressed(buttonForm(), LESSON)).toEqual({ next: next + KEPT });
+  expect(await pressed(buttonForm())).toEqual({ next });
+  // Their link lost its offer, so the click sends another with the offer in it.
+  fixture.route = { kind: "cb_new" };
+  fixture.lostOffer = true;
+  const again = { plan: "annual", coupon: "SAVE" };
+  expect(await pressed(discounted(buttonForm()), LESSON)).toEqual({ ...again, returnTo: LESSON });
+  expect(await pressed(discounted(buttonForm()))).toEqual(again);
+  expect(fixture.opened).not.toHaveBeenCalled();
+});
+
+it("the lesson is no part of what tells one press or one purchase from another", async () => {
+  const lessons = [LESSON, "/courses/react/intro", null];
+  // One press of the form, sent again by the browser: one email, with the first one's lesson.
+  await mapInOrder(["cb_new", "existing_cb_account"] as const, async (kind) => {
+    fixture.route = { kind };
+    await mapInOrder(lessons, async (lesson) => {
+      const data = form();
+      data.set("press", `${kind}-one-press`);
+      if (lesson) data.set("returnTo", lesson);
+      expect(await submit(data)).toBe("redirect:/pricing/check-email");
+      await drainAfter();
+    });
+    expect(mailed().toString()).toContain("intro");
+  });
+  // The button on the emailed page asks for the same purchase, whatever the lesson.
+  fixture.route = { kind: "cb_new" };
+  const payment = "https://checkout.stripe.com/c/pay/synthetic";
+  fixture.opened.mockResolvedValue({ kind: "opened", session: { url: payment } });
+  const pressed = () =>
+    mapInOrder(lessons, async (lesson) => {
+      const data = buttonForm();
+      data.set("t", "one-link");
+      if (lesson) data.set("returnTo", lesson);
+      return continueNativeSignupCheckout(data).catch(String);
+    });
+  expect(await pressed()).toEqual(lessons.map(() => `Error: redirect:${payment}`));
+  const [bought, ...others] = fixture.opened.mock.calls;
+  expect(bought).toHaveLength(2);
+  expect(others).toEqual([bought, bought]);
+  // So does the same click again, which finds the page the first one opened.
+  fixture.link = false;
+  fixture.repeat.mockResolvedValue({ kind: "redirect", url: payment });
+  expect(await pressed()).toEqual(lessons.map(() => `Error: redirect:${payment}`));
+  const found = fixture.repeat.mock.calls.map(([link, selection]) => [link, selection]);
+  expect(found).toEqual(lessons.map(() => ["one-link", bought?.[1]]));
+  expect(fixture.opened).toHaveBeenCalledTimes(3);
+});
+
+it("an address that is no lesson is dropped, and the email or the purchase goes on", async () => {
+  const payment = "https://checkout.stripe.com/c/pay/synthetic";
+  fixture.opened.mockResolvedValue({ kind: "opened", session: { url: payment } });
+  await mapInOrder(invalidReturns, async (value) => {
+    const [start, button] = [form(), buttonForm()];
+    for (const data of [start, button]) data.set("returnTo", value);
+    const mail = async (kind: "cb_new" | "existing_cb_account") => {
+      fixture.route = { kind };
+      expect(await submit(start)).toBe("redirect:/pricing/check-email");
+      await drainAfter();
+      return Object.fromEntries([...mailed()].filter(([name]) => name !== "t"));
+    };
+    expect(await mail("cb_new")).toEqual({ plan: "annual" });
+    expect(await mail("existing_cb_account")).toEqual({ next: `${PRICING}&resume=1` });
+    const pressed = () => continueNativeSignupCheckout(button).catch(String);
+    // By then they have an account, so the click sends an email of its own.
+    expect(await pressed()).toBe("Error: redirect:/pricing/check-email");
+    await drainAfter();
+    expect(mailed().get("next")).toBe(`${PRICING}&resume=1`);
+    fixture.route = { kind: "cb_new" };
+    expect(await pressed()).toBe(`Error: redirect:${payment}`);
+    fixture.link = false;
+    expect(await pressed()).toBe("Error: redirect:/signup/checkout?expired=1");
+    fixture.link = true;
+  });
+  expect(fixture.opened).toHaveBeenCalledTimes(invalidReturns.length);
+});
 
 it("the email keeps the lesson they came from, whichever link it has", async () => {
   const start = async (...lessons: string[]) => {
@@ -297,8 +417,9 @@ beforeEach(() => {
   fixture.issue.mockClear();
   fixture.route = { kind: "cb_new" };
   fixture.link = true;
+  fixture.lostOffer = false;
   fixture.opened.mockReset();
-  fixture.restarted.mockReset();
+  fixture.repeat.mockReset().mockResolvedValue(null);
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -550,15 +671,7 @@ it("the sales switch and the flag stop a start before any identity work", async 
 });
 
 it("stores the validated quote and emails only the public discount selection", async () => {
-  const row = {
-    selection: "coupon:SAVE",
-    interval: "annual",
-    coupon: "synthetic-provider-id",
-    duration: { kind: "once" },
-    amount: { percentOff: 20 },
-    expiresAt: null,
-  };
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([SAVE]));
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
   const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
@@ -571,17 +684,17 @@ it("stores the validated quote and emails only the public discount selection", a
   await drainAfter();
   expect(fixture.issue).toHaveBeenCalledWith(
     expect.objectContaining({
-      quote: { selection: row.selection, key: offer.key, interval: "annual", total: 12000 },
+      quote: { selection: SAVE.selection, key: offer.key, interval: "annual", total: 12000 },
     }),
   );
   const message = fixture.sent[0]?.text ?? "";
   expect(message).toMatch(/\/signup\/checkout\?t=[^&\s]+&plan=annual&coupon=SAVE\n/);
-  for (const secret of [EMAIL, offer.key, row.coupon, "SAVE", "12000"])
+  for (const secret of [EMAIL, offer.key, SAVE.coupon, "SAVE", "12000"])
     expect(message.replace("&coupon=SAVE", "")).not.toContain(secret);
   data.set("quotedCents", "1");
   expect(await submit(data)).toContain("offer-changed");
   data.set("quotedCents", "12000");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...row, duration: { kind: "forever" } }]));
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...SAVE, duration: { kind: "forever" } }]));
   expect(await submit(data)).toContain("offer-changed");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", undefined);
   expect(await submit(data)).toContain("offer-changed");
