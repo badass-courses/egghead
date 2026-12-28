@@ -12,7 +12,7 @@ import {
   parentCourseRouteContextsForLessonIds,
   type ParentCourseRouteContext,
 } from "../content/lesson-route-context";
-import { publishedResourceSql } from "../content/publication";
+import { publishedResourceSql, routeableLessonResourceSql } from "../content/publication";
 import {
   collectionPath,
   legacyPublicContentPath,
@@ -198,6 +198,20 @@ const PROFILE_RESOURCE_FAMILY_SQL = `
   )
 `;
 
+/**
+ * What a learner finished counts and shows while its page still opens. A retired
+ * lesson keeps its page; every other family has one only while it is published.
+ */
+const OPEN_COMPLETION_SQL = `
+  AND (
+    (TRUE ${publishedResourceSql("resource")})
+    OR (
+      ${PROFILE_RESOURCE_FAMILY_SQL} = CAST('lesson' AS BINARY)
+      ${routeableLessonResourceSql("resource")}
+    )
+  )
+`;
+
 export const ROUTABLE_PROFILE_COMPLETION_SQL = `
   AND JSON_TYPE(JSON_EXTRACT(resource.fields, '$.slug')) = 'STRING'
   AND LOWER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.slug')))) NOT IN ('', 'null')
@@ -219,7 +233,7 @@ export const PUBLISHED_COMPLETION_STATS_SQL = `
    AND resource.deletedAt IS NULL
   WHERE progress.userId = ?
     AND progress.completedAt IS NOT NULL
-    ${publishedResourceSql("resource")}
+    ${OPEN_COMPLETION_SQL}
 `;
 
 export const PUBLISHED_LEARNING_DAYS_SQL = `
@@ -231,7 +245,7 @@ export const PUBLISHED_LEARNING_DAYS_SQL = `
   WHERE progress.userId = ?
     AND progress.completedAt IS NOT NULL
     AND ${PROFILE_RESOURCE_FAMILY_SQL} IN (CAST('lesson' AS BINARY), CAST('course' AS BINARY))
-    ${publishedResourceSql("resource")}
+    ${OPEN_COMPLETION_SQL}
   ORDER BY completionDay DESC
 `;
 
@@ -331,7 +345,7 @@ async function readPublishedCompletions(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${familyFilterSql}
         ORDER BY progress.completedAt DESC, progress.resourceId ASC
@@ -420,7 +434,7 @@ async function readPublishedCompletionPage(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${filterSql}
       `,
@@ -444,7 +458,7 @@ async function readPublishedCompletionPage(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${filterSql}
         ORDER BY progress.completedAt ${orderSql}, progress.resourceId ASC
