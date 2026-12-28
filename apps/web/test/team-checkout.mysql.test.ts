@@ -4542,7 +4542,13 @@ async function returningBuyer(signedOut: boolean) {
     metadata: Record<string, string>;
   };
   const plans: Plan[] = [];
-  const stripeState = { invoices: [] as string[], balance: 0, disputed: false, chargesDown: false };
+  const stripeState = {
+    invoices: [] as string[],
+    balance: 0,
+    disputed: false,
+    /** The list Stripe refuses to show. */
+    unread: "",
+  };
   /** Every order builder opened on Stripe's page: its key, and what it asked for. */
   const opened: Array<{ key: string; form: URLSearchParams }> = [];
   let customerMetadata: Record<string, string> = {};
@@ -4605,6 +4611,8 @@ async function returningBuyer(signedOut: boolean) {
       const url = new URL(request.url);
       const path = url.pathname.replace("/v1/", "");
       const [last = ""] = path.split("/").toReversed();
+      if (path === stripeState.unread)
+        return Response.json({ error: { type: "invalid_request_error" } }, { status: 403 });
       if (path === "checkout/sessions" && request.method === "POST")
         return Response.json(
           open(
@@ -4645,17 +4653,17 @@ async function returningBuyer(signedOut: boolean) {
         return Response.json(asStripe(plan));
       }
       if (path === `products/${product.id}`) return Response.json(product);
-      if (path === "invoices")
+      if (path === "invoices") {
+        expect(url.searchParams.get("customer")).toBe(customerId);
         return stripeList(
           stripeState.invoices
             .filter((status) => status === url.searchParams.get("status"))
             .map((status) => ({ id: "in_synthetic", status })),
         );
+      }
       if (path === "charges") {
         expect(url.searchParams.get("customer")).toBe(customerId);
-        return stripeState.chargesDown
-          ? Response.json({ error: { type: "invalid_request_error" } }, { status: 403 })
-          : stripeList([{ id: "ch_synthetic", disputed: stripeState.disputed }]);
+        return stripeList([{ id: "ch_synthetic", disputed: stripeState.disputed }]);
       }
       if (path.startsWith("billing_portal/configurations/")) return Response.json(portalProfile);
       if (path === "billing_portal/sessions") {
@@ -4904,6 +4912,7 @@ async function returningBuyer(signedOut: boolean) {
     userId,
     customerId,
     customerMetadata,
+    plans,
     stripeState,
     pool,
     id,
@@ -4917,6 +4926,31 @@ async function returningBuyer(signedOut: boolean) {
     toBuilder,
     portalAsked,
   };
+}
+
+type ReturningBuyer = Awaited<ReturnType<typeof returningBuyer>>;
+
+/** One more ended plan on their customer, listed before their own. */
+const beside = (f: ReturningBuyer, metadata: Record<string, string>) =>
+  f.plans.unshift({ id: `sub_beside${f.id}`, status: "canceled", ended_at: 1, metadata });
+
+/** The second order is paid and held: no seat, and Support hears of it. The alert names
+ * the order, and its receipt and the one its later billing events find are both kept. */
+async function heldSecond(f: ReturningBuyer, reason: string, attempt: () => Promise<unknown>) {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(await attempt()).toEqual({ status: "skipped", reason });
+    const session = `cs_live_${f.second}`;
+    const detail = { sessionSuffix: checkoutSupportReference(session), reason };
+    expect(errors).toHaveBeenCalledWith(
+      `[egghead-subscriptions] alert=paid-checkout-without-access ${JSON.stringify(detail)}`,
+    );
+    expect(await f.seat(f.second)).toBe(false);
+    expect(await hasCheckoutReceipt("access-alarm", session)).toBe(true);
+    expect(await hasCheckoutReceipt("held", f.second)).toBe(true);
+  } finally {
+    errors.mockRestore();
+  }
 }
 
 /** Until delivery's locking read of this customer is on the server and waits. */
@@ -4993,60 +5027,82 @@ describe.each([
     expect([await f.seat(f.first), await f.seat(f.second)]).toEqual([false, true]);
   });
 
+  const state = (change: Partial<ReturningBuyer["stripeState"]>) => (f: ReturningBuyer) =>
+    Object.assign(f.stripeState, change);
   it.each([
     ["the first plan still runs", null, "stripe-history"],
-    ["the first plan left an open invoice", { invoices: ["open"] }, "owes"],
-    ["the customer has a debit balance", { balance: 100 }, "owes"],
-    ["a payment was disputed", { disputed: true }, "disputed"],
+    [
+      "Stripe gives the first plan no end date",
+      (f: ReturningBuyer) => f.plans.forEach((plan) => Object.assign(plan, { ended_at: null })),
+      "stripe-history",
+    ],
+    [
+      "someone else's ended plan is on their customer",
+      async (f: ReturningBuyer) =>
+        beside(f, { ...(await f.order()).metadata, userId: "someone-else" }),
+      "stripe-history",
+    ],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe-history"],
+    ["the first plan left an open invoice", state({ invoices: ["open"] }), "owes"],
+    ["the first plan left a draft invoice", state({ invoices: ["draft"] }), "owes"],
+    [
+      "the first plan left an uncollectible invoice",
+      state({ invoices: ["uncollectible"] }),
+      "owes",
+    ],
+    ["the customer has a debit balance", state({ balance: 100 }), "owes"],
+    ["a payment was disputed", state({ disputed: true }), "disputed"],
   ] as const)(
     "holds the second plan, and tells Support, when %s",
-    async (_reason, state, cause) => {
+    async (_reason, change, cause) => {
       const f = await returningBuyer(signedOut);
-      if (state) {
+      if (change) {
         await f.end(f.first)();
-        Object.assign(f.stripeState, state);
+        await change(f);
       }
-      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const order = await f.order();
       const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
-      expect(await f.pay(await f.order(), f.second)).toEqual({
-        status: "skipped",
-        reason: "checkout-billing-overlap",
-      });
-      expect(await f.seat(f.second)).toBe(false);
-      // The alert names the order, and the line beside it says why.
-      const session = `cs_live_${f.second}`;
-      const sessionSuffix = checkoutSupportReference(session);
-      const detail = { sessionSuffix, reason: "checkout-billing-overlap" };
-      expect(errors).toHaveBeenCalledWith(
-        `[egghead-subscriptions] alert=paid-checkout-without-access ${JSON.stringify(detail)}`,
-      );
+      await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+      // The line beside the alert says why.
+      const sessionSuffix = checkoutSupportReference(`cs_live_${f.second}`);
       const line = `[egghead-subscriptions] warning=checkout-held ${JSON.stringify({ sessionSuffix, cause })}`;
       expect(
         warnings.mock.calls.filter(([text]) => String(text).includes("checkout-held")),
       ).toEqual([[line]]);
-      errors.mockRestore();
       warnings.mockRestore();
-      // Both are kept, too: the order's, and the one its later billing events find.
-      expect(await hasCheckoutReceipt("access-alarm", session)).toBe(true);
-      expect(await hasCheckoutReceipt("held", f.second)).toBe(true);
     },
   );
 
-  it("tries again when the charges can't be read, and delivers once they can", async () => {
+  // The same ended plan with their own name on it is no reason to hold.
+  it("delivers beside another ended plan of their own", async () => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
-    f.stripeState.chargesDown = true;
-    const order = await f.order();
-    const failed = await f.pay(order, f.second).catch((error: unknown) => error);
-    expect(failed).toBeInstanceOf(ChargesUnreadError);
-    // Inngest gives up at once on this one, whatever wraps it.
-    expect(failed).not.toBeInstanceOf(NonRetriableError);
-    expect(await f.seat(f.second)).toBe(false);
-    expect(await hasCheckoutReceipt("held", f.second)).toBe(false);
-    f.stripeState.chargesDown = false;
-    expect(await f.pay(order, f.second)).toMatchObject({ status: "active", seatCount: 1 });
+    beside(f, (await f.order()).metadata);
+    expect(await f.pay(await f.order(), f.second)).toMatchObject({ status: "active" });
     expect(await f.seat(f.second)).toBe(true);
   });
+
+  it.each([
+    ["charges", ChargesUnreadError],
+    ["invoices", Stripe.errors.StripeError],
+  ] as const)(
+    "tries again when the %s can't be read, and delivers once they can",
+    async (list, kind) => {
+      const f = await returningBuyer(signedOut);
+      await f.end(f.first)();
+      f.stripeState.unread = list;
+      const order = await f.order();
+      const failed = await f.pay(order, f.second).catch((error: unknown) => error);
+      expect(failed).toBeInstanceOf(kind);
+      // Inngest gives up at once on this one, whatever wraps it.
+      expect(failed).not.toBeInstanceOf(NonRetriableError);
+      expect(await f.seat(f.second)).toBe(false);
+      expect(await hasCheckoutReceipt("held", f.second)).toBe(false);
+      f.stripeState.unread = "";
+      expect(await f.pay(order, f.second)).toMatchObject({ status: "active", seatCount: 1 });
+      expect(await f.seat(f.second)).toBe(true);
+    },
+  );
 
   // Checkout opens in its own PR. Until then every way in refuses, as before.
   it("still sells them nothing, signed in", async () => {
@@ -5098,16 +5154,15 @@ describe.each([
     expect([f.opened, f.toBuilder]).toEqual([[], []]);
   });
 
-  it("holds the second plan when our row for the customer is gone", async () => {
+  it.each([
+    ["gone", "DELETE FROM egghead_MerchantCustomer WHERE identifier=?"],
+    ["switched off", "UPDATE egghead_MerchantCustomer SET status=0 WHERE identifier=?"],
+  ])("holds the second plan when our row for the customer is %s", async (_state, change) => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
     const order = await f.order();
-    await f.pool.query("DELETE FROM egghead_MerchantCustomer WHERE identifier=?", [f.customerId]);
-    expect(await f.pay(order, f.second)).toEqual({
-      status: "skipped",
-      reason: "checkout-buyer-unverified",
-    });
-    expect(await f.seat(f.second)).toBe(false);
+    await f.pool.query(change, [f.customerId]);
+    await heldSecond(f, "checkout-buyer-unverified", () => f.pay(order, f.second));
   });
 
   it("waits for a change of the customer's owner, and then holds", async () => {
@@ -5121,17 +5176,18 @@ describe.each([
         `other-${f.id}`,
         f.customerId,
       ]);
-      const delivery = f.pay(order, f.second);
-      await untilCustomerLock(f.pool, f.customerId);
-      await other.query("COMMIT");
-      expect(await delivery).toEqual({
-        status: "skipped",
-        reason: "checkout-buyer-unverified",
+      await heldSecond(f, "checkout-buyer-unverified", async () => {
+        const [held] = await Promise.all([
+          f.pay(order, f.second),
+          untilCustomerLock(f.pool, f.customerId).then(() => other.query("COMMIT")),
+        ]);
+        return held;
       });
     } finally {
+      // Nothing is left to undo unless the wait above failed.
+      await other.query("ROLLBACK");
       other.release();
     }
-    expect(await f.seat(f.second)).toBe(false);
   });
 
   it("never delivers to anyone but the customer's owner", async () => {
@@ -5143,15 +5199,42 @@ describe.each([
       "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
       [other, email],
     );
-    expect(await f.pay(await f.order(other, email), f.second)).toEqual({
-      status: "skipped",
-      reason: "checkout-buyer-unverified",
-    });
+    const order = await f.order(other, email);
+    await heldSecond(f, "checkout-buyer-unverified", () => f.pay(order, f.second));
     expect(await hasCheckoutSeat(other, checkoutSubscriptionId(f.second), f.second)).toBe(false);
-    expect(await f.seat(f.second)).toBe(false);
     expect(await getMembershipBillingPortalUrl(other)).toBeNull();
     expect(f.portalAsked).toEqual([]);
   });
+});
+
+// Our rows naming someone else are not enough when Stripe's customer names its user.
+it("never opens a named customer's bill for anyone else", async () => {
+  const f = await returningBuyer(false);
+  await f.end(f.first)();
+  await f.pay(await f.order(), f.second);
+  const other = `other-${f.id}`;
+  await f.pool.query(
+    "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+    [other, `${other}@example.invalid`],
+  );
+  const rowsName = async (id: string) => {
+    await f.pool.query(
+      "UPDATE egghead_Subscription SET fields=JSON_SET(fields,'$.ownerId',?) WHERE id=?",
+      [id, checkoutSubscriptionId(f.second)],
+    );
+    await f.pool.query("UPDATE egghead_MerchantCustomer SET userId=? WHERE identifier=?", [
+      id,
+      f.customerId,
+    ]);
+  };
+  await rowsName(other);
+  expect((await getBillingSubscriptionForUser(other))?.id).toBe(checkoutSubscriptionId(f.second));
+  expect(await getMembershipBillingPortalUrl(other)).toBeNull();
+  expect([f.portalAsked, f.toBuilder]).toEqual([[], []]);
+  await rowsName(f.userId);
+  expect(await getMembershipBillingPortalUrl(f.userId)).toBe(
+    "https://billing.stripe.com/p/session/synthetic",
+  );
 });
 
 // A customer from a signed-out purchase names nobody, so our own rows decide whose

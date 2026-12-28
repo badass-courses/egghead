@@ -269,9 +269,10 @@ sends builder the intent. Builder then accepts only the customer with exactly th
 intent, and on it only ended plans that carry the intent or name this user. Delivery
 goes by our customer row, which it locks.
 
-**Two running plans on such a customer have no Manage page.** Our checkout can't
-cause that: it sells the second plan only once the first is over. A plan made by hand
-can, and canceling it doesn't bring the page back. Bring that case to Piston.
+**Two running plans on such a customer have no Manage page.** Our checkout shouldn't
+cause that, but two paid pages can. Once the extra plan is canceled, Manage works again.
+A plan made by hand without our stamps still blocks it after it is canceled: bring that
+case to Piston.
 
 ## Before taking a real sale
 
@@ -504,16 +505,16 @@ For an individual order paid by someone with an account, the log has
 `warning=checkout-held` beside that alarm, with the same `sessionSuffix`. Its `cause`
 says which check it was:
 
-| `cause`              | What it means                                                                                                                                                                 |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stripe-history`     | Another plan that isn't over, or one on their customer that wasn't theirs. Or a past old-site plan that routing doesn't clear, which includes an identity index it can't use. |
-| `owes`               | Their other plans are over, but one of the customers has an open, draft or uncollectible invoice or a debit balance.                                                          |
-| `disputed`           | Their earlier plan here is over, but a payment on that customer was disputed once, or there are too many payments to check. Don't release it as a mere unpaid invoice.        |
-| `ended-since-start`  | An old-site plan showed up as ended after they started, so nobody had checked it.                                                                                             |
-| `payer-address`      | They paid with another address, and there is a plan under that one, or more customers than we check.                                                                          |
-| `too-many-customers` | Their own address has more Stripe customers than we check.                                                                                                                    |
-| `old-site-unread`    | The old-site check failed. Look it up by hand.                                                                                                                                |
-| `imported-access`    | They have old-site access already.                                                                                                                                            |
+| `cause`              | What it means                                                                                                                                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stripe-history`     | Another plan that isn't over: their first plan here still running, say, so they are paying twice. Or one on their customer that wasn't theirs. Or a past old-site plan that routing doesn't clear, which includes an identity index it can't use. |
+| `owes`               | Their other plans are over, but one of the customers has an open, draft or uncollectible invoice or a debit balance, or was deleted in Stripe.                                                                                                    |
+| `disputed`           | Their earlier plan here is over, but a payment on that customer was disputed once, or there are more than 100 payments, too many to check. Don't release it as a mere unpaid invoice.                                                             |
+| `ended-since-start`  | An old-site plan showed up as ended after they started, so nobody had checked it.                                                                                                                                                                 |
+| `payer-address`      | They paid with another address, and there is a plan under that one, or more customers than we check.                                                                                                                                              |
+| `too-many-customers` | Their own address has more Stripe customers than we check.                                                                                                                                                                                        |
+| `old-site-unread`    | The old-site check failed. Look it up by hand.                                                                                                                                                                                                    |
+| `imported-access`    | They have old-site access already.                                                                                                                                                                                                                |
 
 Deploy builder before web for any change that adds a field to a builder
 membership request (`lapsedReturner` on `checkout`, for one). The builder

@@ -774,10 +774,18 @@ it.each([
   ],
 ])("%s on their customer is still a conflict", async (_name, patch, owner) => {
   const other = { ...ownEnded, id: "sub_other", ...patch };
-  // Alone, and beside one that is fine.
-  await mapInOrder([[other], [ownEnded, other]], async (plans) => {
+  const second = { ...plan, id: "sub_second" };
+  const lists = [
+    // Alone, and beside one that is fine.
+    { plans: [other] },
+    { plans: [ownEnded, other] },
+    // At delivery, beside the plan they just paid for.
+    { plans: [second, other], paid: second.id },
+    { plans: [second, other, ownEnded], paid: second.id },
+  ];
+  await mapInOrder(lists, async ({ plans, paid }) => {
     const api = returning(plans);
-    expect(await api.read(owner)).toBe("overlap");
+    expect(await api.read(owner, paid)).toBe("overlap");
     expect(api.charges).not.toHaveBeenCalled();
   });
 });
@@ -788,10 +796,14 @@ it("two ended plans of their own are no other billing either, unless the list is
   api.subscriptions.mockResolvedValue({ data: both, has_more: true });
   expect(await api.read(signedOut)).toBe("overlap");
 });
-it("holds their own ended plan while anything is owed or was ever disputed", async () => {
-  const api = returning();
+it.each([
+  ["before a sale", [ownEnded], undefined],
+  ["at delivery", [{ ...plan, id: "sub_second" }, ownEnded], "sub_second"],
+])("%s, their own ended plan counts while money is owed or was disputed", async (...row) => {
+  const [, plans, paid] = row;
+  const api = returning(plans);
   api.invoices.mockResolvedValueOnce({ data: [{ id: "in_open" }], has_more: false });
-  expect(await api.read(signedIn)).toBe("owes");
+  expect(await api.read(signedIn, paid)).toBe("owes");
   expect(api.charges).not.toHaveBeenCalled();
   const pages = [
     { data: [{ disputed: false }, { disputed: true }], has_more: false },
@@ -800,9 +812,9 @@ it("holds their own ended plan while anything is owed or was ever disputed", asy
     { data: [{ disputed: false }], has_more: true },
   ];
   const answers = pages.map((page) => {
-    const disputed = returning();
+    const disputed = returning(plans);
     disputed.charges.mockResolvedValue(page);
-    return disputed.read(signedIn);
+    return disputed.read(signedIn, paid);
   });
   expect(await Promise.all(answers)).toEqual(pages.map(() => "disputed"));
 });
@@ -813,6 +825,17 @@ it("a charge read that fails is its own error, never a clearance", async () => {
   const failed = await api.read(signedIn).catch((error: unknown) => error);
   expect(failed).toBeInstanceOf(ChargesUnreadError);
   expect(failed).toMatchObject({ message: "The customer's charges could not be read", cause });
+});
+it("any other billing read that fails is an error too, never an answer", async () => {
+  const second = { ...plan, id: "sub_second" };
+  const outage = new Error("synthetic outage");
+  await mapInOrder(["invoices", "records", "subscriptions"] as const, async (failing) => {
+    const api = returning([second, ownEnded]);
+    api[failing].mockRejectedValueOnce(outage);
+    await expect(api.read(signedIn, second.id)).rejects.toBe(outage);
+    // Once Stripe answers, so does the read.
+    expect(await api.read(signedIn, second.id)).toBe("none");
+  });
 });
 it("an old-site plan beside their own ended one is still routed", async () => {
   const api = returning([ownEnded], [endedPlan]);

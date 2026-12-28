@@ -63,6 +63,7 @@ function buyer(signedOut: boolean) {
 		plan,
 		current,
 		running: () => f.plans.mockResolvedValue({ has_more: false, data: [current, plan] }),
+		alone: () => f.plans.mockResolvedValue({ has_more: false, data: [current] }),
 		buy: { ...sale, ...named },
 		close: { ...expire, ...named },
 		manage: { ...portal, ...named },
@@ -133,7 +134,8 @@ it.each(both)('refuses a second plan on %s while anything else is there', async 
 		{ ...f.plan, livemode: false },
 	]
 	for (const plan of plans)
-		for (const data of [[plan], [f.plan, plan]]) {
+		// Alone, and before or after one that is fine.
+		for (const data of [[plan], [f.plan, plan], [plan, f.plan]]) {
 			f.plans.mockResolvedValueOnce({ has_more: false, data })
 			expect((await f.send(f.buy)).status, JSON.stringify(data)).toBe(503)
 		}
@@ -161,17 +163,22 @@ it.each(both)('refuses a second plan on %s while money is owed', async (_, signe
 it('takes a customer only as what it is: named by user, or by exactly this intent', async () => {
 	const signedIn = buyer(false)
 	const signedOut = buyer(true)
-	// Each request goes through with the right customer, so only the customer refuses.
+	// Each request goes through with the right customer.
 	for (const f of [signedIn, signedOut]) {
 		expect((await f.send(f.buy)).status).toBe(200)
 		expect((await f.send(f.close)).status).toBe(200)
 		f.running()
+		expect((await f.send(f.manage)).status).toBe(200)
+		f.alone()
 		expect((await f.send(f.manage)).status).toBe(200)
 		for (const call of [f.open, f.shut, f.openPortal]) call.mockClear()
 	}
 	const refused = async (f: typeof signedIn, extra: object) => {
 		f.running()
 		expect((await f.send({ ...f.close, ...extra })).status).toBe(503)
+		expect((await f.send({ ...f.manage, ...extra })).status).toBe(503)
+		// The one plan here names the user, so nothing but the customer can refuse.
+		f.alone()
 		expect((await f.send({ ...f.manage, ...extra })).status).toBe(503)
 		f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
 		expect((await f.send({ ...f.buy, ...extra })).status).toBe(503)
