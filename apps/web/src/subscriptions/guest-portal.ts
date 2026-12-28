@@ -1,3 +1,5 @@
+import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { guestCustomerIntent, isGuestOrder, type PlanOwner } from "@egghead/core/own-plan";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { NATIVE_SIGNUP_MARK } from "@egghead/core/membership-offer";
 import { z } from "zod";
@@ -34,6 +36,34 @@ export async function ownsNativePlan(
     !isErasureSentinelUser({ id: owner.userId, email: owner.email }) &&
     (await activeUser(db, input.userId))
   );
+}
+
+/**
+ * How to recognise this buyer's own ended plans on their saved customer. A customer
+ * from a signed-out purchase names only that purchase's intent. The intent counts
+ * once our own rows say this user owns the ended plan it made there. Without that
+ * proof the plan is somebody else's as far as checkout can tell.
+ */
+export async function buyerPlanOwner(
+  stripe: StripePaymentAdapter["stripe"],
+  /** Asked for only on a signed-out purchase's customer. */
+  db: () => RenewalSql,
+  userId: string,
+  customerId: string | undefined,
+): Promise<PlanOwner> {
+  if (customerId === undefined) return { userId };
+  const customer = await stripe.customers.retrieve(customerId);
+  const signupIntentId = customer.deleted ? null : guestCustomerIntent(customer.metadata);
+  if (signupIntentId === null) return { userId };
+  const plans = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "canceled",
+    limit: 100,
+  });
+  const first = plans.data.find((plan) => isGuestOrder(plan.metadata, signupIntentId));
+  return first && (await ownsNativePlan({ userId, customerId, subscriptionId: first.id }, db()))
+    ? { userId, signupIntentId }
+    : { userId };
 }
 
 /**

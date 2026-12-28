@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 import type { MerchantPort } from "@coursebuilder/core/ports/merchant";
 import { z } from "zod";
-import { isMembershipCustomer } from "./pilot";
+import { isOwnCustomer } from "@egghead/core/own-plan";
 import { FixedMessageError } from "./alerts";
 import { cbBornCustomerMetadata, readOwnerMarker } from "@egghead/core/owner-timeline";
 import { checkoutCustomerDecision } from "./ownership/routing";
@@ -51,6 +51,9 @@ export async function getCheckoutCustomer(input: {
   customers: Customers;
   /** Lookup by immutable Stripe id, not the returning actor's user id. */
   findCustomerOwner(customerId: string): Promise<{ userId: string } | null>;
+  /** The saved customer came from this buyer's own signed-out purchase
+   * (buyerPlanOwner), so it names the purchase's intent and no user. */
+  signupIntentId?: string | undefined;
   /** Epoch seconds; defaults to now. */
   now?: number;
 }) {
@@ -119,7 +122,12 @@ export async function getCheckoutCustomer(input: {
   if (
     (site !== "egghead" && site !== "egghead.io") ||
     customer.metadata["client_id"] ||
-    (live && !isMembershipCustomer(customer.metadata, user.id))
+    (live &&
+      !isOwnCustomer(customer.metadata, {
+        userId: user.id,
+        // Only a customer our own row ties to this buyer.
+        signupIntentId: mapping ? input.signupIntentId : undefined,
+      }))
   )
     throw new CheckoutCustomerRefusedError("unverified_site");
   if (live && customer.email !== email) throw new CheckoutCustomerRefusedError("unverified_site");

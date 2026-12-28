@@ -20,6 +20,8 @@ import {
   verifyHostedMembershipPrice,
 } from "./checkout";
 import { membershipCheckoutOrigin } from "./configuration";
+import { getEggheadMysqlPool } from "../db/local-docker";
+import { buyerPlanOwner } from "./guest-portal";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
 import { membershipPortalConfiguration, strictBilling } from "./pilot";
@@ -286,7 +288,12 @@ async function continueTeamCheckout(input: {
     ? await findMembershipCustomer(services.db, user.id, volume.merchantProduct.merchantAccountId)
     : null;
   const resuming = "sessionId" in decision;
-  const billing = resuming ? "none" : await strictBilling(stripe, email, mapping?.identifier);
+  const owner = user
+    ? await buyerPlanOwner(stripe, getEggheadMysqlPool, user.id, mapping?.identifier)
+    : undefined;
+  const billing = resuming
+    ? "none"
+    : await strictBilling(stripe, email, mapping?.identifier, undefined, undefined, owner);
   if (billing !== "none") return refuseBilling(billing);
   await membershipPortalConfiguration(stripe);
   const actor =
@@ -307,7 +314,14 @@ async function continueTeamCheckout(input: {
     if (!result || typeof result === "string") return refuse("previous-session");
     // Only now, because a card declined on this session leaves an unfinished
     // subscription, which would otherwise count as other billing.
-    const other = await strictBilling(stripe, email, mapping?.identifier, undefined, result.tried);
+    const other = await strictBilling(
+      stripe,
+      email,
+      mapping?.identifier,
+      undefined,
+      result.tried,
+      owner,
+    );
     if (other !== "none") return refuseBilling(other);
   }
   const opened = await builderTeamCheckout({

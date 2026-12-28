@@ -8,6 +8,7 @@ import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
+import { buyerPlanOwner } from "../apps/web/src/subscriptions/guest-portal";
 import { checkoutBilling } from "../apps/web/src/subscriptions/lapsed-returner";
 import { customersReached, hasOverlappingBilling } from "../apps/web/src/subscriptions/pilot";
 import { readPaymentPin } from "../apps/web/src/subscriptions/team-attempt";
@@ -258,12 +259,18 @@ export async function readBuyAgain(
       return { address: "payment_held", individual: false, team: false };
     const userId = (await accountsAt(db, emailNormalized))[0] ?? null;
     const [customerId] = await savedCustomers(db, userId === null ? [] : [userId]);
+    const owner = userId ? await buyerPlanOwner(stripe, () => db, userId, customerId) : undefined;
     const [billing, otherBilling] = await Promise.all([
       checkoutBilling(
         stripe,
         emailNormalized,
         userId ? { kind: "signed-in", userId } : { kind: "guest" },
-        { customerId, now, readers: () => ({ ...readers, cbUserIdForEmail: async () => userId }) },
+        {
+          customerId,
+          now,
+          owner,
+          readers: () => ({ ...readers, cbUserIdForEmail: async () => userId }),
+        },
       ),
       hasOverlappingBilling(stripe, emailNormalized, customerId),
     ]);
