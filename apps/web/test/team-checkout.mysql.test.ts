@@ -3853,12 +3853,17 @@ it("the same Continue click again reads the recorded session at Stripe and leads
     () => new Promise(() => {}),
     async () => Response.json({ error: { message: "busy" } }, { status: 429 }),
   );
+  const retrieve = vi.spyOn(paymentsAdapter.stripe.checkout.sessions, "retrieve");
   const began = performance.now();
   expect(await guestClickToStripe(link.linkToken)).toEqual({ kind: "redirect", url });
   // Two seconds for the silent read, and half a second before each new look.
   expect(performance.now() - began).toBeGreaterThan(2900);
   expect(performance.now() - began).toBeLessThan(6000);
   expect(asked).toEqual([read, read, read]);
+  // Each look asks once, whatever the client's own setting.
+  expect(retrieve.mock.calls).toEqual(
+    [1, 2, 3].map(() => [sessionId, {}, { timeout: 2000, maxNetworkRetries: 0 }]),
+  );
 }, 15_000);
 
 it("keeps guest individual checkout off line_items through MembershipStripePaymentAdapter and fulfills cleanly on MySQL", async () => {
