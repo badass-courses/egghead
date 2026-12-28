@@ -221,6 +221,13 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
         return true;
       }
     },
+    /** The held note's own limit, reserveSend, counted with this start's other slots. */
+    reserve: async (email: string, now: Date): Promise<boolean> => {
+      const window = { slots: [SEND_TOKEN], ms: SEND_WINDOW_MS };
+      const marker = await takeSlot(client, "signup-held-send", email, now, window);
+      if (marker) taken = [...taken, marker];
+      return marker !== null;
+    },
     /** This request's email has gone, or may have. Never throws. */
     sent: async (now: Date): Promise<void> => {
       if (!press) return;
