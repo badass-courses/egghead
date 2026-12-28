@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { expect, it } from 'vitest'
+import { z } from 'zod'
 import {
 	apex,
 	apexLive,
@@ -373,6 +374,45 @@ it.each([
 	expect(f.open.mock.calls.map(([, options]) => options)).toEqual(Array(3).fill({ idempotencyKey: f.key }))
 	expect(f.pages.mock.calls).toEqual([[{ customer: guest.id, limit: 10 }]])
 	expect(f.stripe.orders.size).toBe(1)
+})
+
+it('goes by the attempt: a page from an earlier one, expired since, is not in the way', async () => {
+	const f = signupFixture()
+	const pages: Record<string, unknown>[] = []
+	const orders = new Map<string, unknown>()
+	// As at Stripe: one customer and one page per key, and each customer's own pages.
+	const customers = new Map<string, object>()
+	f.createCustomer.mockImplementation(async (_details: object, { idempotencyKey }: { idempotencyKey: string }) => {
+		const made = customers.get(idempotencyKey) ?? { ...guest, balance: 0, id: `cus_guest${customers.size + 1}` }
+		customers.set(idempotencyKey, made)
+		return made
+	})
+	f.readCustomer.mockImplementation(async (customer: string) => ({ ...guest, balance: 0, id: customer }))
+	f.open.mockImplementation(async (order: Record<string, unknown>, { idempotencyKey }: { idempotencyKey: string }) => {
+		const known = orders.get(idempotencyKey)
+		if (known && !isDeepStrictEqual(known, order)) throw stripeError('StripeIdempotencyError')
+		orders.set(idempotencyKey, order)
+		const own = pages.find((page) => page['customer'] === order['customer'])
+		if (own) return { ...own, status: 'open' }
+		const page = { ...f.signupSession, ...order, id: `cs_live_guest${pages.length + 1}` }
+		pages.push(page)
+		return page
+	})
+	f.pages.mockImplementation(async ({ customer }: { customer: string }) => ({
+		data: pages.filter((page) => page['customer'] === customer),
+		has_more: false,
+	}))
+	const send = async (attempt: number, returnTo: string) => {
+		const reply = await f.send({ ...signup, attempt, returnTo }, signupLive)
+		return [reply.status, z.object({ id: z.string() }).parse(await reply.json()).id]
+	}
+	expect(await send(2, one)).toEqual([200, 'cs_live_guest1'])
+	Object.assign(pages[0] ?? {}, { status: 'expired', url: null })
+	// The next attempt's answer is lost, and they come back from another lesson.
+	expect(await send(3, two)).toEqual([200, 'cs_live_guest2'])
+	expect(await send(3, one)).toEqual([200, 'cs_live_guest2'])
+	expect(f.pages.mock.calls).toEqual([[{ customer: 'cus_guest2', limit: 10 }]])
+	expect(pages.map((page) => page['cancel_url'])).toEqual([one, two].map((lesson) => now + backTo(lesson)))
 })
 
 const listed = { cancel_url: now + backTo(one) }

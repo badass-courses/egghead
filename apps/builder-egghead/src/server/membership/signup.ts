@@ -52,8 +52,9 @@ export async function signupCustomer(
 
 /** The way back of the page this attempt already has. The buyer can come from another
  * lesson the second time, and web keeps no record of the first one: it is only in the
- * page's own address. The customer is this attempt's alone, so its one page is the one
- * the key made. Anything unclear is null, and no page is handed out.
+ * page's own address. The customer is made under this attempt's key, so its one page is
+ * the one the attempt made: an earlier attempt's is on another customer. Anything
+ * unclear is null, and no page is handed out.
  */
 async function firstWayBack(
 	stripe: Client,
