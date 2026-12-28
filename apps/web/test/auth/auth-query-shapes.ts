@@ -100,6 +100,16 @@ export function compileAuthQueryShapes() {
         ),
       )
       .toSQL().sql,
+    deleteTokenExpiring: db
+      .delete(schema.verificationTokens)
+      .where(
+        and(
+          eq(schema.verificationTokens.identifier, id),
+          eq(schema.verificationTokens.token, id),
+          eq(schema.verificationTokens.expires, at),
+        ),
+      )
+      .toSQL().sql,
     userByIdForUpdate: db
       .select()
       .from(schema.users)
