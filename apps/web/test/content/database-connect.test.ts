@@ -252,8 +252,13 @@ it("starts no new try once the time is used up, however the server spent it", as
   ).rejects.toMatchObject(lost);
   expect(db.connects()).toBe(1);
   expect(warnings).not.toHaveBeenCalled();
+  // All tries count together: 150 ms leave time for a second one, 300 for no third.
+  await expect(
+    connectWithRetries(options(port), { ...quick, budgetMs: 200 }),
+  ).rejects.toMatchObject(lost);
+  expect(db.connects()).toBe(3);
   await expect(connectWithRetries(options(port), quick)).rejects.toMatchObject(lost);
-  expect(db.connects()).toBe(4);
+  expect(db.connects()).toBe(6);
 });
 
 it("a build's page gets a second try, too", async () => {
