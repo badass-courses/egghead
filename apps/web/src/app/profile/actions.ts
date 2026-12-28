@@ -88,7 +88,6 @@ export async function updateProfileName(formData: FormData) {
   if (!saved) redirect("/profile?error=name-not-saved");
 
   revalidatePath("/profile");
-  revalidatePath(`/profile/${encodeURIComponent(currentUser.id)}`);
   redirect("/profile?updated=name");
 }
 

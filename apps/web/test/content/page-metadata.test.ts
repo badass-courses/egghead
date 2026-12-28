@@ -51,7 +51,7 @@ const FROM_CONTENT = [
   "/lessons/[slug]",
   "/lessons/[slug]/embed",
   "/podcasts/[slug]",
-  "/profile/[publicId]",
+  "/profile/share/[token]",
   "/q/[[...all]]",
   "/success-stories/[slug]",
   "/talks/[slug]",
@@ -60,6 +60,9 @@ const FROM_CONTENT = [
 
 /** These only redirect. */
 const REDIRECTS = ["/blog/[slug]"];
+
+/** Nothing is here. */
+const EMPTY = ["/profile/[publicId]"];
 
 /** Someone's own pages, steps of a sign-in or a purchase, and local tools. */
 const PRIVATE = [
@@ -95,9 +98,17 @@ it("every page is in one of the lists", () => {
   const pages = readdirSync(app, { recursive: true, encoding: "utf8" })
     .filter((file) => path.basename(file) === "page.tsx")
     .map((file) => path.join("/", path.dirname(file)));
-  expect([...PUBLIC, ...FROM_CONTENT, ...REDIRECTS, ...PRIVATE].toSorted()).toEqual(
+  expect([...PUBLIC, ...FROM_CONTENT, ...REDIRECTS, ...EMPTY, ...PRIVATE].toSorted()).toEqual(
     pages.toSorted(),
   );
+});
+
+// Every page without its own would get them, the private ones too.
+it("the layout around all pages says nothing about search and names no address", async () => {
+  const { metadata } = await import("../../src/app/layout");
+  expect(metadata).not.toHaveProperty("robots");
+  expect(metadata).not.toHaveProperty("alternates");
+  expect(metadata).not.toHaveProperty("openGraph.url");
 });
 
 describe("a public page has a title, a description and an address of its own", async () => {

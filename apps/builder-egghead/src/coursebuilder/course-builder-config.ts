@@ -31,6 +31,6 @@ export const courseBuilderConfig: NextCourseBuilderConfig = {
 }
 
 export const {
-	handlers: { POST, GET },
+	handlers,
 	coursebuilder,
 } = NextCourseBuilder(courseBuilderConfig)

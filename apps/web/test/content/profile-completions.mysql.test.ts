@@ -9,6 +9,7 @@ import {
   getPrivateLearningProgress,
   getPublicLearnerProfile,
 } from "../../src/profile/data";
+import { sharedProfilePath } from "../../src/profile/share-link";
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 
@@ -218,7 +219,14 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
   });
 
   it("shows the public profile the same lessons and counts", async () => {
-    const profile = await getPublicLearnerProfile(member);
+    vi.stubEnv("SUBSCRIPTION_BUILDER_HMAC_KEY", "a1".repeat(32));
+    const token = sharedProfilePath(member)?.replace("/profile/share/", "") ?? "";
+    const [profile, unmarked] = await Promise.all([
+      getPublicLearnerProfile(token),
+      getPublicLearnerProfile(member),
+    ]);
+    vi.unstubAllEnvs();
+    expect(unmarked).toBeNull();
     expect(profile?.learning).toMatchObject({
       lessonCount: shownLessons.length,
       courseCount: 1,

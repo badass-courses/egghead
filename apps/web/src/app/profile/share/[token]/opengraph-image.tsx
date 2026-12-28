@@ -1,7 +1,8 @@
 import { EggoMark } from "@egghead/ui/eggo-mark";
+import { notFound } from "next/navigation";
 import { ImageResponse } from "next/og";
 
-import { getPublicLearnerProfile, getPublicProfileGravatarUrl } from "../../../profile/data";
+import { getPublicLearnerProfile, getPublicProfileGravatarUrl } from "../../../../profile/data";
 
 export const alt = "Egghead learner profile";
 export const size = { width: 1200, height: 630 };
@@ -18,20 +19,12 @@ function avatarBackgroundStyle(avatarUrl: string | null) {
   return avatarUrl ? { backgroundImage: `url("${avatarUrl}")` } : {};
 }
 
-export default async function OpenGraphImage({
-  params,
-}: {
-  params: Promise<{ publicId: string }>;
-}) {
-  const { publicId } = await params;
-  const profile = await getPublicLearnerProfile(publicId);
-  const gravatarUrl = profile?.avatarUrl
-    ? null
-    : profile
-      ? await getPublicProfileGravatarUrl(publicId)
-      : null;
-  const avatarUrl = profile?.avatarUrl ?? gravatarUrl;
-  const displayName = imageDisplayName(profile?.displayName ?? "Egghead learner");
+export default async function OpenGraphImage({ params }: { params: Promise<{ token: string }> }) {
+  const { token } = await params;
+  const profile = await getPublicLearnerProfile(token);
+  if (!profile) notFound();
+  const avatarUrl = profile.avatarUrl ?? (await getPublicProfileGravatarUrl(token));
+  const displayName = imageDisplayName(profile.displayName);
 
   return new ImageResponse(
     <div

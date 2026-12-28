@@ -50,7 +50,6 @@ export type CompletionHistoryMonth = {
 };
 
 export type PublicLearnerProfile = {
-  publicId: string;
   displayName: string;
   avatarUrl: string | null;
   memberSince: string | null;
@@ -119,6 +118,18 @@ export function safePublicAvatarUrl(value: string | null): string | null {
   } catch {
     return null;
   }
+}
+
+/** Not a Gravatar address, also inside another one: it is made from the email address. */
+function sharedPicture(image: string | null): string | null {
+  const url = safePublicAvatarUrl(image);
+  return url && /gravatar/i.test(url) ? null : url;
+}
+
+/** A name can be any text, so also an address. */
+function sharedName(name: string | null): string {
+  const shown = name?.trim();
+  return !shown || shown.includes("@") ? "Egghead learner" : shown;
 }
 
 const UTC_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -221,9 +232,8 @@ export function projectPublicLearnerProfile(
   );
 
   return {
-    publicId: user.id,
-    displayName: user.name?.trim() || "Egghead learner",
-    avatarUrl: safePublicAvatarUrl(user.image),
+    displayName: sharedName(user.name),
+    avatarUrl: sharedPicture(user.image),
     memberSince: user.createdAt ? monthLabel(user.createdAt) : null,
     learning: {
       lessonCount:
