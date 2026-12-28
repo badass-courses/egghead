@@ -228,7 +228,7 @@ void test("the exit code: refused, stopped, somebody has to look, or as before",
   const looks: readonly Partial<UndoCheck>[] = [
     refused,
     { left: [{ ...row, reason: "changed", gaveMore: false, blocked: false }] },
-    { kept: [row] },
+    { kept: [{ ...row, blocked: false }] },
     { blockedSeats: [{ table: "egghead_OrganizationMembership", id: "s1" }] },
     ...(["give", "swap", "rest", "remove"] as const).map((step) => ({
       open: { ...clean.open, [step]: 1 },
@@ -703,6 +703,10 @@ void describe(
           egghead_Entitlement: [
             grant("g1", { userId: "p1", expiresAt: LATER }),
             grant("g2", { userId: "p2", expiresAt: SOONER }),
+            ...["p1", "p2"].flatMap((userId) => [
+              grant(`longer-${userId}`, { userId, expiresAt: SOONER }),
+              grant(`other-${userId}`, { userId, metadata: { restrictedToCountry: "IN" } }),
+            ]),
           ],
         },
         {
@@ -713,19 +717,39 @@ void describe(
             grant("g2", { userId: "p2" }),
             grant("g3", { userId: "p1" }),
             grant("g4", { userId: "p2" }),
+            ...["p1", "p2"].flatMap((userId) => [
+              grant(`longer-${userId}`, { userId, expiresAt: LATER }),
+              grant(`other-${userId}`, { userId }),
+            ]),
           ],
         },
       );
       await writerMoves("g1", PAST);
       const { end } = await undo.undoImport(db, rows, { now });
-      assert.deepEqual([leftIn(end), keptIn(end)], [["g1 changed gave more"], ["g3"]]);
+      // Also what the import made longer or wider.
+      assert.deepEqual(
+        [leftIn(end), keptIn(end)],
+        [["g1 changed gave more"], ["g3", "longer-p1", "other-p1"]],
+      );
       assert.equal(end?.people.leftAlone, 1);
-      const grants = await query("SELECT id FROM egghead_Entitlement ORDER BY id");
+      const grants = await query(
+        "SELECT id, expiresAt, metadata FROM egghead_Entitlement ORDER BY id",
+      );
       assert.deepEqual(
         grants.map(({ id }) => id),
-        ["g1", "g2", "g3"],
+        ["g1", "g2", "g3", "longer-p1", "longer-p2", "other-p1", "other-p2"],
         "p2 is as before",
       );
+      const ofBoth = ["p1", "p2"].map((userId) => [
+        grants.find(({ id }) => id === `longer-${userId}`)?.["expiresAt"],
+        /restrictedToCountry/.test(
+          JSON.stringify(grants.find(({ id }) => id === `other-${userId}`)?.["metadata"]),
+        ),
+      ]);
+      assert.deepEqual(ofBoth, [
+        [new Date(`${LATER}Z`), false],
+        [new Date(`${SOONER}Z`), true],
+      ]);
       assert.deepEqual(
         [...(await access())].map(([, what]) => what.size),
         [1, 1],
@@ -1453,6 +1477,89 @@ void describe(
         },
       ]);
       assert.deepEqual([end?.kept, end?.open], [[], nothingLeft]);
+    });
+
+    void test("what stays in the team of somebody blocked stays for a colleague, never for them", async () => {
+      const shared = {
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: [seat("s1", "p1", "t1"), seat("s2", "p2", "t1")],
+      };
+      // A seat's grant names the person and the team, so it lets the whole team in.
+      const added = [
+        grant("of-p1", { userId: "p1", organizationId: "t1" }),
+        grant("of-team", { organizationId: "t1" }),
+      ];
+      const undone = async (changed: string) => {
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(
+          { ...shared, egghead_Entitlement: [grant("own", { userId: changed, expiresAt: LATER })] },
+          { ...shared, egghead_Entitlement: [grant("own", { userId: changed }), ...added] },
+        );
+        await writerMoves("own", PAST);
+        await blockAddress("p1@example.test");
+        const { end } = await undo.undoImport(db, rows, { now });
+        assert.deepEqual([leftIn(end), end?.open], [["own changed gave more"], nothingLeft]);
+        return [
+          end?.kept.map(({ id, blocked }) => [id, blocked]),
+          (await access()).get("p2")?.size,
+        ];
+      };
+      // p2's plan ended meanwhile, and these two are all they have.
+      assert.deepEqual(await undone("p2"), [
+        [
+          ["of-p1", true],
+          ["of-team", false],
+        ],
+        1,
+      ]);
+      // It was p1's own plan: p2 had nothing before the import either.
+      assert.deepEqual(await undone("p1"), [[], 0]);
+    });
+
+    void test("a seat this undo ends is no reason to bring a team's grant back", async () => {
+      const s1 = seat("s1", "p1", "t1");
+      const world = (deletedAt: string | null, seats: readonly Row[]): World => ({
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: [grant("g1", { organizationId: "t1", deletedAt })],
+      });
+      const rows = await imported(world(null, [s1]), world(PAST, [s1, seat("s2", "p2", "t1")]));
+      await blockAddress("p1@example.test");
+      const { end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual(
+        [end?.blocked.map(({ id, restored }) => [id, restored]), end?.blockedSeats, end?.open],
+        [[["g1", "nothing"]], [], nothingLeft],
+      );
+      assert.deepEqual(
+        [...(await access())].map(([, what]) => what.size),
+        [0, 0],
+      );
+    });
+
+    void test("in the list, whoever may be missing something comes first", async () => {
+      const world = (expiresAt: string | null): World => ({
+        egghead_User: ["p1", "p2", "p3"].map((id) => person(id)),
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: ["1", "2", "3"].map((n) =>
+          grant(`g${n}`, { userId: `p${n}`, expiresAt }),
+        ),
+      });
+      const rows = await imported(world(SOONER), world(LATER));
+      await writerMoves("g1", null);
+      await writerMoves("g2", PAST);
+      await writerMoves("g3", null);
+      const { end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual(
+        end?.left.map(({ id, gaveMore }) => [id, gaveMore]),
+        [
+          ["g2", true],
+          ["g1", false],
+          ["g3", false],
+        ],
+      );
     });
 
     void test("a lift counts only when it is for every Rails account of theirs", async () => {

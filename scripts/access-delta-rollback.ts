@@ -73,6 +73,7 @@ function counts(check: UndoCheck) {
     leftThatGaveMore: left.filter((row) => row.gaveMore).length,
     leftOfBlocked: left.filter((row) => row.blocked).length,
     kept: check.kept.length,
+    keptOfBlocked: check.kept.filter((row) => row.blocked).length,
     people: { all: check.people.all, leftAlone: check.people.leftAlone },
     rows: check.rows,
     done: check.done,

@@ -82,6 +82,8 @@ export interface LeftRow extends RowRef {
   /** It is about somebody on the block list. */
   readonly blocked: boolean;
 }
+/** `blocked`: it names somebody on the block list, and stays for a colleague of theirs. */
+export type KeptRow = RowRef & { readonly blocked: boolean };
 export type UndoRefusal =
   /** Too many rows that would have to be put back at once. */
   "group_too_large";
@@ -96,7 +98,7 @@ export interface UndoCheck {
   /** Rows that stay as they are now. Those that gave more before the import come first. */
   readonly left: readonly LeftRow[];
   /** Rows that would take something from somebody who doesn't get all they had back. They stay too. */
-  readonly kept: readonly RowRef[];
+  readonly kept: readonly KeptRow[];
   /** Everybody the import touched, and those of them with a row in `left` or `kept`. */
   readonly people: { readonly all: number; readonly leftAlone: number };
   readonly blocked: readonly BlockedRow[];
@@ -605,7 +607,8 @@ function keepFor(
   peopleOf: (item: Planned) => readonly string[],
   isBlockedId: (id: string) => boolean,
 ) {
-  // The block list goes first: nothing stays for the sake of somebody on it.
+  // Nothing stays for the sake of somebody on the block list. A grant that names them and
+  // their team can stay for a colleague, who gets in through it as well.
   const waiting = new Set(notBack.flat().filter((id) => !isBlockedId(id)));
   const kept = new Set<Planned>();
   const takers = open.filter(takesAway);
@@ -613,9 +616,7 @@ function keepFor(
   while (before !== kept.size) {
     before = kept.size;
     for (const item of takers) {
-      const named = textsIn(imagesOf(item), "userId");
-      const isOwn = named.length > 0 && named.every(isBlockedId);
-      if (kept.has(item) || isOwn || !peopleOf(item).some((id) => waiting.has(id))) continue;
+      if (kept.has(item) || !peopleOf(item).some((id) => waiting.has(id))) continue;
       kept.add(item);
       if (item.step !== "swap") continue;
       for (const id of peopleOf(item)) if (!isBlockedId(id)) waiting.add(id);
@@ -740,6 +741,8 @@ async function prepare(
       (batch) => ({ step, rows: batch.map(({ row }) => row), reliesOn: reliedOn(batch) }),
     ),
   );
+  const isBlockedItem = (item: Pick<Left, "row" | "now">) =>
+    namedIn(item).some((id) => blockedIds.has(id));
   const leftKeys = new Set([...left, ...kept].map(({ row }) => rowKey(row)));
   /** What gives access again after this undo, or already does. */
   const back = all.filter(
@@ -775,11 +778,11 @@ async function prepare(
           Object.assign(refOf(item), {
             reason: item.reason,
             gaveMore: gaveMore(item, nowMs),
-            blocked: namedIn(item).some((id) => blockedIds.has(id)),
+            blocked: isBlockedItem(item),
           }),
         )
         .toSorted((a, b) => Number(b.gaveMore) - Number(a.gaveMore)),
-      kept: [...kept].map(refOf),
+      kept: [...kept].map((item) => Object.assign(refOf(item), { blocked: isBlockedItem(item) })),
       people: {
         all: everybodyIn(all).size,
         leftAlone: everybodyIn([...left, ...kept]).size,

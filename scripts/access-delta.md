@@ -225,7 +225,7 @@ The target must match runtime, database, host hash and database-user hash. Write
 - **People and teams the import created stay**, and the private file lists them. Without a grant they give nothing, the next import finds them again by their Rails id, and somebody may have bought something with such an account since.
 - A sign-in since the import counts as no change: `emailVerified` may have got a date or a later one, and it keeps that. When the undo gives somebody their old address back, that address also gets its own old date back, because the new one is proof for the other address. An earlier or an empty date is a change like any other. An import from before this rule has no hash for it in its cursor, so there a sign-in leaves that person's row alone.
 - **A row that changed since the import stays as it is now**, for example because the plan renewed: that date is newer than the import. If the row now gives less than before the import, the people it reaches also lose nothing else in this undo, and they still get what gives them more.
-- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. All of it is listed. The grant of a team comes back when somebody in it is not on the list, and the seats of those who are come first in the output (`blockedSeats`).
+- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. The exception is a grant of theirs that names their team too: it lets the whole team in, so it stays when a colleague may lose nothing else. All of it is listed. The grant of a team comes back when somebody in it is not on the list, and the seats of those who are come first in the output (`blockedSeats`).
 
 **The order.** Nobody who has access both before and after the import is without it at any point where the run can stop:
 
@@ -261,7 +261,8 @@ Every batch locks its rows and looks at all of this again. When something moved,
 2. `left` with `gaveMore`: look up the plan at Stripe. If it runs and the person is without access, repair their grant through the grant writer. If it ended, the row is right.
 3. `team_handed_over`: leave it, CourseBuilder decides there. `in_use`: the seat gives access through a grant that stays. End it by hand only if that person doesn't belong in the team.
 4. `address_taken`: ask the desk. Two accounts claim one address, and a person has to say whose it is.
-5. The rest of `left` and `kept`: these people have at least what they had. Nothing is urgent, but `kept` can be more than they paid for, so write down who it is.
+5. `kept` with `blocked`: the import added it for somebody on the block list, and a colleague gets in through it too. Give the colleague their own access back first, then end it by hand.
+6. The rest of `left` and `kept`: these people have at least what they had. Nothing is urgent, but `kept` can be more than they paid for, so write down who it is.
 
 **Never edit a row back to an old state, and never remove a handover marker, to make the undo run.** A renewal, a purchase or a handover is newer than the import and must stay. No option skips a row, because the undo already leaves such rows alone by itself.
 
