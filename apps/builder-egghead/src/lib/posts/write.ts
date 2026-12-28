@@ -119,7 +119,8 @@ export async function createPost(input: NewPost) {
  * Performs authorization check and handles revalidation
  *
  * `chosenAccess` is what the author picked. It counts even if it already applies:
- * a lesson that is paid because of its course can be set to paid for itself.
+ * a lesson that is paid because of its course can be set to paid for itself, by a
+ * caller that passes it. The editor's form only passes a value it didn't show.
  */
 export async function updatePost(
 	input: ClientPostUpdate,

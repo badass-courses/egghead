@@ -183,6 +183,14 @@ const PLACES: Record<string, Place> = {
     parents: ["live-course"],
     twins: [{ isProContent: false, state: undefined }],
   },
+  "in a course, with a twin whose state is null": {
+    parents: ["live-course"],
+    twins: [{ isProContent: false, state: null }],
+  },
+  "in a course, with a twin whose visibility is null": {
+    parents: ["live-course"],
+    twins: [{ isProContent: false, visibility: null, visibilityState: null }],
+  },
   "with a twin, on its own": { twins: [{ isProContent: true }] },
 };
 
@@ -399,7 +407,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const saving = updatePost({ id, fields: { title: "Another title" } });
       await vi.waitFor(async () => {
         const [waiting] = await pool.query<mysql.RowDataPacket[]>(
-          "SELECT 1 FROM performance_schema.data_lock_waits",
+          `SELECT 1 FROM performance_schema.data_lock_waits wait
+             JOIN performance_schema.data_locks held
+               ON held.ENGINE_LOCK_ID = wait.REQUESTING_ENGINE_LOCK_ID
+            WHERE held.OBJECT_SCHEMA = DATABASE()`,
         );
         expect(waiting).toHaveLength(1);
       }, 10_000);
@@ -419,6 +430,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         slug,
       });
     } finally {
+      // Does nothing after the commit.
+      await other.rollback();
       other.release();
     }
   }, 30_000);
@@ -428,7 +441,9 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     mocks.meanwhile.mockImplementationOnce(async () => {
       await save(id, { access: "pro" });
     });
-    await save(id, { body: "new" });
+    // Sent along as it was shown, so it's no choice, whatever applies by then.
+    expect(await shown(id)).toBe("free");
+    await save(id, { body: "new", access: "free" });
     expect(await stored(id)).toMatchObject({ body: "new", access: "pro", isProContent: true });
     expect(await site(id)).toBe("pro");
     // The save of the text went to Rails first, and left the access alone there too.
@@ -447,7 +462,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     }
   }, 60_000);
 
-  it("the same for a course", async () => {
+  it.each([
+    ["without the access", false],
+    ["with the access that was shown", true],
+  ])("the same for a course, its text saved %s", async (_, sent) => {
     const wrong: object[] = [];
     const MARKED: Fields[] = [
       { accessState: "free", access: "pro" },
@@ -460,13 +478,13 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       { visibility: "unlisted" },
     ];
     for (const [index, marks] of MARKED.entries()) {
-      const id = `course-${index}`;
+      const id = `course-${index}-${sent}`;
       await insert(id, "post", { postType: "course", eggheadPlaylistId: index + 1, ...marks });
       const page = async () => (await getCourseBySlug(id))?.access;
       const [before, was] = [await stored(id), await page()];
       if ((await shown(id)) !== was) wrong.push({ marks, was, shown: await shown(id) });
       mocks.rails.mockClear();
-      await save(id, { body: "new" });
+      await save(id, { body: "new", ...(sent && { access: was }) });
       const after = await stored(id);
       if (
         railsAccess().length !== 1 ||

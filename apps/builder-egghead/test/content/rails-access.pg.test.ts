@@ -22,7 +22,7 @@ vi.mock("@/lib/posts/read", () => ({ getPost: vi.fn() }));
 vi.mock("@/lib/egghead/auth", () => ({ getEggheadUserProfile: vi.fn() }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
 
-const { updateEggheadLesson } = await import("@/lib/egghead/lesson");
+const { createEggheadLesson, updateEggheadLesson } = await import("@/lib/egghead/lesson");
 const { createEggheadCourse, updateEggheadPlaylist } = await import("@/lib/egghead/course");
 
 const saved = {
@@ -47,7 +47,8 @@ describe.skipIf(!pgUrl)("who may watch, in Rails", () => {
       CREATE TABLE lessons (
         id serial PRIMARY KEY, title varchar, slug varchar, guid varchar, summary text,
         state varchar, visibility_state varchar DEFAULT 'hidden', duration integer,
-        current_video_hls_url varchar,
+        current_video_hls_url varchar, instructor_id integer, resource_type varchar,
+        created_at timestamp,
         published boolean DEFAULT false, published_at timestamp, updated_at timestamp,
         is_pro_content boolean DEFAULT false, free_forever boolean DEFAULT false
       );
@@ -88,6 +89,20 @@ describe.skipIf(!pgUrl)("who may watch, in Rails", () => {
     expect(await save()).toMatchObject({ is_pro_content: false, free_forever: true });
   });
 
+  it("a new lesson is paid", async () => {
+    const id = await createEggheadLesson({
+      title: "A lesson",
+      slug: "a-lesson~abc",
+      guid: "abc",
+      instructorId: 5,
+    });
+    expect(await row("lessons", "is_pro_content, free_forever", id)).toEqual({
+      title: "A lesson",
+      is_pro_content: true,
+      free_forever: false,
+    });
+  });
+
   it("a course: paid when it's made, then what was chosen", async () => {
     const { id: eggheadPlaylistId } = await createEggheadCourse({
       title: "A course",
@@ -96,6 +111,8 @@ describe.skipIf(!pgUrl)("who may watch, in Rails", () => {
     });
     const access = () => row("playlists", "access_state", eggheadPlaylistId);
     expect(await access()).toEqual({ title: "A course", access_state: "pro" });
+    await updateEggheadPlaylist({ ...saved, eggheadPlaylistId });
+    expect(await access()).toEqual({ title: "New title", access_state: "pro" });
     await updateEggheadPlaylist({ ...saved, eggheadPlaylistId, accessState: "free" });
     expect(await access()).toEqual({ title: "New title", access_state: "free" });
     await updateEggheadPlaylist({ ...saved, eggheadPlaylistId });
