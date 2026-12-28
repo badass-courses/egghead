@@ -65,6 +65,14 @@ const completions = [
     day: "2025-09-01",
     shown: false,
   },
+  // In no list, but the member did finish it.
+  {
+    id: "unlisted",
+    type: "lesson",
+    fields: { visibility: "unlisted" },
+    day: "2025-08-02",
+    shown: true,
+  },
   { id: "course", type: "course", fields: {}, day: "2025-08-01", shown: true },
   // Only a lesson keeps its page when it retires.
   {
@@ -170,8 +178,9 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
       emailAuthConfigured: true,
     });
     expect(profile?.learning).toMatchObject({ lessonCount: shownLessons.length, courseCount: 1 });
+    // The six newest.
     expect(profile?.learning.recentlyCompleted.map(({ resourceId }) => resourceId)).toEqual(
-      shownAll,
+      shownAll.slice(0, 6),
     );
     expect(profile?.learning.recentlyCompleted[1]).toMatchObject({
       title: "Title of retired",

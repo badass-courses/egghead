@@ -86,6 +86,8 @@ so numeric `course_feed` ids return 404.
   rows Rails had hidden. It only narrows; a CB `hidden` still hides. The same
   rule picks an instructor's indexed playlists.
 - blocked visibility values are always excluded
+- the pro feed and the instructor feed leave out `visibility = unlisted`. A
+  course feed keeps such a lesson, as the course's page does
 
 Rails `Lesson.without_series` is `series_id IN (0, NULL)`. Only the legacy
 Series model set `series_id`; CB courses are Rails playlists, so lessons in CB
