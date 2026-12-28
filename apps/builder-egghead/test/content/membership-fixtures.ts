@@ -289,17 +289,17 @@ export const guest = {
 	livemode: true,
 	metadata: signupGuestCustomerMetadata(intentId),
 }
-export function signupFixture() {
-	const f = fixture()
+export function signupFixture(interval: ProInterval = 'annual') {
+	const f = fixture(interval)
 	const params = hostedSignupCheckout({
 		signupIntentId: intentId,
 		productId: 'egghead-pro',
-		priceId: 'egghead-pro-annual',
+		priceId: 'egghead-pro-' + interval,
 		country: 'US',
-		stripePriceId: 'price_annual',
+		stripePriceId: 'price_' + interval,
 		customerId: guest.id,
 		origin: MEMBERSHIP_ORIGIN,
-		plan: 'annual',
+		plan: interval,
 	})
 	const session = {
 		...f.session,

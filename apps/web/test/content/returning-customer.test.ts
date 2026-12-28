@@ -2,7 +2,7 @@ import {
   membershipCustomerMetadata,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   CheckoutCustomerRefusedError,
   getCheckoutCustomer,
@@ -27,6 +27,12 @@ function ask(input: {
     livemode: true,
     metadata: input.metadata,
   };
+  // Stripe makes a new customer, with what it was just told.
+  const create = vi.fn(async (made: { email: string; metadata: Record<string, string> }) => ({
+    ...made,
+    id: "cus_new",
+    livemode: true,
+  }));
   const row = {
     id: "mapping",
     userId: user.id,
@@ -35,7 +41,8 @@ function ask(input: {
     status: 1,
     createdAt: null,
   };
-  return getCheckoutCustomer({
+  const saved: string[] = [];
+  const answer = getCheckoutCustomer({
     user,
     merchantAccountId: "merchant",
     live: true,
@@ -43,39 +50,58 @@ function ask(input: {
     findCustomerOwner: async () => ({ userId: user.id }),
     adapter: {
       getMerchantCustomerForUserId: async () => (input.saved === false ? null : row),
-      createMerchantCustomer: async () => row,
+      createMerchantCustomer: async ({ identifier }) => {
+        saved.push(identifier);
+        return { ...row, identifier };
+      },
     },
     customers: {
       retrieve: async () => customer,
-      create: async () => customer,
-      update: async () => customer,
+      create,
+      update: () => Promise.reject(new Error("A live customer is never changed")),
     },
-  }).catch((error: unknown) =>
-    error instanceof CheckoutCustomerRefusedError ? error.reason : "error",
-  );
+  }).catch((error: unknown) => {
+    if (error instanceof CheckoutCustomerRefusedError) return error.reason;
+    throw error;
+  });
+  return { answer, create, saved };
 }
 
 it("sells on the customer of their own signed-out purchase", async () => {
-  expect(await ask({ metadata: guest, signupIntentId: intent })).toBe("cus_synthetic");
+  const { answer, create } = ask({ metadata: guest, signupIntentId: intent });
+  expect(await answer).toBe("cus_synthetic");
+  expect(create).not.toHaveBeenCalled();
 });
 
 it.each([
   ["nobody proved the purchase was theirs", { metadata: guest }],
   ["it names another purchase", { metadata: guest, signupIntentId: otherIntent }],
-  ["no row here ties it to them", { metadata: guest, signupIntentId: intent, saved: false }],
   [
     "it has another address",
     { metadata: guest, signupIntentId: intent, email: "other@example.invalid" },
   ],
 ])("refuses when %s", async (_reason, input) => {
-  expect(await ask(input)).toBe("unverified_site");
+  expect(await ask(input).answer).toBe("unverified_site");
+});
+
+// Without a row here nothing ties the old customer to them, so it isn't even read.
+it("makes a new customer in their own name when we have none saved", async () => {
+  const { answer, create, saved } = ask({ metadata: guest, signupIntentId: intent, saved: false });
+  expect(await answer).toBe("cus_new");
+  expect(create).toHaveBeenCalledExactlyOnceWith(
+    { email: user.email, metadata: membershipCustomerMetadata(user.id) },
+    expect.anything(),
+  );
+  expect(saved).toEqual(["cus_new"]);
 });
 
 it("stops on a customer that names another user, whatever the intent", async () => {
   const metadata = membershipCustomerMetadata("someone-else");
-  expect(await ask({ metadata, signupIntentId: intent })).toBe("error");
+  await expect(ask({ metadata, signupIntentId: intent }).answer).rejects.toThrow(
+    "Stripe customer does not belong to this account and mode",
+  );
 });
 
 it("still sells on a customer that names them", async () => {
-  expect(await ask({ metadata: membershipCustomerMetadata(user.id) })).toBe("cus_synthetic");
+  expect(await ask({ metadata: membershipCustomerMetadata(user.id) }).answer).toBe("cus_synthetic");
 });

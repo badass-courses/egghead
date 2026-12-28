@@ -1,9 +1,13 @@
+import { isDeepStrictEqual } from 'node:util'
+import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
+import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { expect, it } from 'vitest'
 import {
 	apex,
 	apexLive,
 	apexProfile,
 	fixture,
+	guest,
 	id,
 	intentId,
 	live,
@@ -15,20 +19,18 @@ import {
 
 // Back on Stripe's page leads to pricing with the chosen plan. An order that an
 // earlier release opened has the address without the plan, and must still open.
-const before = 'https://egghead-web.vercel.app/pricing?checkout=individual&cancelled=1'
 const now = 'https://egghead-web.vercel.app/pricing?checkout=individual&plan=annual&cancelled=1'
-const stripeError = (type: string) => Object.assign(new Error('synthetic'), { type })
+const stripeError = (type: string, more: object = {}) => Object.assign(new Error('synthetic'), { type, ...more })
 
-type Order = { cancel_url: string }
 /** Stripe's memory of a key: the same request gets the same page, any other an error. */
 function remembering(session: object) {
-	const orders = new Map<string, string>()
+	const orders = new Map<string, unknown>()
 	return {
 		orders,
-		open: async (order: Order, { idempotencyKey }: { idempotencyKey: string }) => {
-			const known = orders.get(idempotencyKey)
-			if (known !== undefined && known !== JSON.stringify(order)) throw stripeError('StripeIdempotencyError')
-			orders.set(idempotencyKey, JSON.stringify(order))
+		open: async (order: object, { idempotencyKey }: { idempotencyKey: string }) => {
+			if (orders.has(idempotencyKey) && !isDeepStrictEqual(orders.get(idempotencyKey), order))
+				throw stripeError('StripeIdempotencyError')
+			orders.set(idempotencyKey, order)
 			return session
 		},
 	}
@@ -55,24 +57,178 @@ function signedOut() {
 	}
 }
 
+// What the release before this one sent, copied from its own requests. Never build
+// these from today's code: Stripe knows only the exact old ones.
+const cardOnly = {
+	mode: 'subscription',
+	payment_method_types: ['card'],
+	line_items: [{ price: 'price_annual', quantity: 1 }],
+}
+const oldUserTags = {
+	site: 'egghead.io',
+	country: 'US',
+	productId: 'egghead-pro',
+	priceId: 'egghead-pro-annual',
+	userId: 'user_synthetic',
+	organizationId: 'egghead-personal-org:synthetic',
+	bulk: 'false',
+	egghead_owner: 'cb',
+	egghead_checkout: 'membership-v1',
+	egghead_checkout_id: '0171fbbe-645d-44b0-b159-eea87485c685',
+}
+const oldGuestTags = {
+	site: 'egghead.io',
+	country: 'US',
+	productId: 'egghead-pro',
+	priceId: 'egghead-pro-annual',
+	stripePriceId: 'price_annual',
+	bulk: 'false',
+	egghead_owner: 'cb',
+	egghead_checkout: 'membership-v1',
+	egghead_checkout_id: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+	signup: 'native',
+	signup_intent_id: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+}
+const oldDiscount = {
+	egghead_discount:
+		'{"selection":"sale","interval":"annual","coupon":"synthetic","expiresAt":null,"duration":{"kind":"repeating","months":15},"amount":{"percentOff":20},"country":"US","subtotal":15000,"total":12000}',
+}
+const discountRow = {
+	selection: 'sale',
+	interval: 'annual',
+	coupon: 'synthetic',
+	amount: { percentOff: 20 },
+	duration: { kind: 'repeating', months: 15 },
+	expiresAt: null,
+}
+const discountLive = {
+	...apexLive,
+	EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
+	EGGHEAD_PRO_DISCOUNTS: JSON.stringify([discountRow]),
+}
+const coupon = {
+	id: 'synthetic',
+	valid: true,
+	livemode: true,
+	redeem_by: null,
+	amount_off: null,
+	currency: null,
+	percent_off: 20,
+	duration: 'repeating',
+	duration_in_months: 15,
+}
+/** Everything a request can carry: a discount, an expiry, the live site, and signed in
+ * also a lesson to return to and an old-site plan that is over. */
+function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signedOut>, request: object, back: string) {
+	const f = fixture()
+	const guestOrder = base.session.customer === guest.id
+	f.getProfile.mockResolvedValue(apexProfile)
+	f.readCoupon.mockResolvedValue(coupon)
+	if (guestOrder) {
+		f.createCustomer.mockResolvedValue({ ...guest, balance: 0 })
+		f.readCustomer.mockResolvedValue({ ...guest, balance: 0 })
+	}
+	const terms = resolveDiscount('sale', 'annual', 'US', discountLive)
+	if (!terms) throw new Error('Missing discount')
+	const expiresAt = Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS
+	const session = {
+		...base.session,
+		created: 1234,
+		expires_at: expiresAt,
+		payment_method_types: ['card'],
+		metadata: {
+			...(guestOrder ? { ...oldGuestTags, signup_attempt: '2' } : { ...oldUserTags, egghead_lapsed_returner: '1' }),
+			...oldDiscount,
+		},
+		amount_subtotal: 15000,
+		amount_total: 12000,
+		total_details: { amount_discount: 3000, amount_tax: 0 },
+	}
+	const discount = { selection: 'sale', key: discountKey(terms) }
+	return {
+		open: f.open,
+		session,
+		key: base.key,
+		expiresAt,
+		back: apex + '/pricing?checkout=individual&plan=annual&cancelled=1' + back,
+		send: () => f.send({ ...request, apex: true, discount, expiresAt }, discountLive),
+	}
+}
+const returnTo = '&returnTo=%2Flessons%2Fintro~123'
+
 it.each([
-	['signed in', signedIn],
-	['signed out', signedOut],
-] as const)('opens the page an earlier release opened, %s', async (_who, buyer) => {
+	[
+		'signed in',
+		() => ({ ...signedIn(), expiresAt: 0, back: now }),
+		() => ({
+			...cardOnly,
+			customer: 'cus_synthetic',
+			client_reference_id: 'user_synthetic',
+			metadata: oldUserTags,
+			subscription_data: { metadata: oldUserTags },
+			success_url: 'https://egghead-web.vercel.app/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: 'https://egghead-web.vercel.app/pricing?checkout=individual&cancelled=1',
+		}),
+	],
+	[
+		'signed out',
+		() => ({ ...signedOut(), expiresAt: 0, back: now }),
+		() => ({
+			...cardOnly,
+			customer: 'cus_guest',
+			client_reference_id: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+			metadata: oldGuestTags,
+			subscription_data: { metadata: oldGuestTags },
+			success_url: 'https://egghead-web.vercel.app/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: 'https://egghead-web.vercel.app/pricing?checkout=individual&cancelled=1',
+		}),
+	],
+	[
+		'signed in, with everything a request can carry',
+		() => everything(signedIn(), { ...sale, returnTo: '/lessons/intro~123', lapsedReturner: true }, returnTo),
+		(expiresAt: number) => ({
+			...cardOnly,
+			expires_at: expiresAt,
+			discounts: [{ coupon: 'synthetic' }],
+			customer: 'cus_synthetic',
+			client_reference_id: 'user_synthetic',
+			metadata: { ...oldUserTags, ...oldDiscount, egghead_lapsed_returner: '1' },
+			subscription_data: { metadata: { ...oldUserTags, ...oldDiscount } },
+			success_url:
+				'https://egghead.io/thanks/subscription?session_id={CHECKOUT_SESSION_ID}&returnTo=%2Flessons%2Fintro~123',
+			cancel_url: 'https://egghead.io/pricing?checkout=individual&cancelled=1&returnTo=%2Flessons%2Fintro~123',
+		}),
+	],
+	[
+		'signed out, with everything a request can carry',
+		() => everything(signedOut(), signup, ''),
+		(expiresAt: number) => ({
+			...cardOnly,
+			expires_at: expiresAt,
+			discounts: [{ coupon: 'synthetic' }],
+			customer: 'cus_guest',
+			client_reference_id: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+			metadata: { ...oldGuestTags, signup_attempt: '2', ...oldDiscount },
+			subscription_data: { metadata: { ...oldGuestTags, signup_attempt: '2', ...oldDiscount } },
+			success_url: 'https://egghead.io/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: 'https://egghead.io/pricing?checkout=individual&cancelled=1',
+		}),
+	],
+] as const)('opens the page an earlier release opened, %s', async (_who, buyer, order) => {
 	const f = buyer()
+	const old = order(f.expiresAt)
 	const stripe = remembering(f.session)
-	const old = { ...f.order, cancel_url: before }
-	stripe.orders.set(f.key, JSON.stringify(old))
+	stripe.orders.set(f.key, old)
 	f.open.mockImplementation(stripe.open)
 	const reply = await f.send()
 	expect(reply.status).toBe(200)
 	expect(await reply.json()).toMatchObject({ id: f.session.id, url: f.session.url })
 	// The old request goes out exactly as it was, and under the same key.
 	expect(f.open.mock.calls).toStrictEqual([
-		[{ ...f.order, cancel_url: now }, { idempotencyKey: f.key }],
+		[{ ...old, cancel_url: f.back }, { idempotencyKey: f.key }],
 		[old, { idempotencyKey: f.key }],
 	])
-	expect(stripe.orders).toEqual(new Map([[f.key, JSON.stringify(old)]]))
+	expect(stripe.orders).toEqual(new Map([[f.key, old]]))
 })
 
 it.each([
@@ -94,7 +250,7 @@ it.each([
 ] as const)('hands out no page when Stripe refuses both requests, %s', async (_who, buyer) => {
 	const f = buyer()
 	const stripe = remembering(f.session)
-	const other = JSON.stringify({ ...f.order, line_items: [] })
+	const other = { ...f.order, line_items: [] }
 	stripe.orders.set(f.key, other)
 	f.open.mockImplementation(stripe.open)
 	expect((await f.send()).status).toBe(503)
@@ -109,6 +265,8 @@ it.each([
 	const f = buyer()
 	const errors = [
 		stripeError('StripeInvalidRequestError'),
+		// The first request with this key is still running at Stripe.
+		stripeError('StripeInvalidRequestError', { code: 'idempotency_key_in_use', statusCode: 409 }),
 		stripeError('StripeConnectionError'),
 		new Error('StripeIdempotencyError'),
 	]
@@ -119,7 +277,7 @@ it.each([
 	}
 })
 
-it('names the plan that was bought, on either site and beside a lesson to return to', async () => {
+it('names the plan that was bought, on either site, signed out too, and beside a lesson to return to', async () => {
 	for (const interval of ['annual', 'quarterly', 'monthly'] as const) {
 		const plan = { priceId: 'egghead-pro-' + interval, stripePriceId: 'price_' + interval }
 		const f = fixture(interval)
@@ -128,6 +286,11 @@ it('names the plan that was bought, on either site and beside a lesson to return
 		expect((await f.send(request, apexLive)).status).toBe(200)
 		expect(f.open.mock.calls[0]?.[0].cancel_url).toBe(
 			`${apex}/pricing?checkout=individual&plan=${interval}&cancelled=1&returnTo=%2Flessons%2Fintro~123`
+		)
+		const signedOutPlan = signupFixture(interval)
+		expect((await signedOutPlan.send({ ...signup, ...plan }, signupLive)).status).toBe(200)
+		expect(signedOutPlan.open.mock.calls[0]?.[0].cancel_url).toBe(
+			`https://egghead-web.vercel.app/pricing?checkout=individual&plan=${interval}&cancelled=1`
 		)
 	}
 })
