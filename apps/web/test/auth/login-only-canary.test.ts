@@ -2999,6 +2999,7 @@ it("a sign-in link's first request, sent up to three times, spends nothing and s
   fixture.cookies.clear();
   // Every place for a sign-in is taken, and it answers all the same.
   const places = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  expect(admitLoginOnlyRequest()).toBeNull();
   const query = emailed.slice(emailed.indexOf("?"));
   const invented = `?token=invalid&email=${encodeURIComponent(UNKNOWN)}`;
   const cases = [
@@ -3524,6 +3525,7 @@ it("team invite: the join button's first request, sent up to three times, spends
   fixture.sql.length = 0;
   // Every place for a sign-in is taken, and it answers all the same.
   const places = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  expect(admitLoginOnlyRequest()).toBeNull();
   const invented = { t: LINK_SECRET_43, invite: "invented" };
   const answers = await Promise.all(
     [{ t, invite: token }, invented].flatMap((form) => [1, 2, 3].map(() => joinOnce(form))),
@@ -3531,6 +3533,8 @@ it("team invite: the join button's first request, sent up to three times, spends
   for (const answer of answers) {
     expect(answer.status).toBe(307);
     expect(answer.headers.get("location")).toBe("/team/invite/join?again=1");
+    // The page's policy stays. With `no-referrer` the browser would send no origin next.
+    expect(answer.headers.get("referrer-policy")).toBeNull();
     expect(answer.headers.get("cache-control")).toBe("no-store");
     expect(answer.headers.getSetCookie()).toEqual([]);
   }

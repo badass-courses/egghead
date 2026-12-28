@@ -6,6 +6,7 @@
     "./course-access": "./src/course-access.ts",
     "./content-return": "./src/content-return.ts",
     "./membership-offer": "./src/membership-offer.ts",
+    "./own-plan": "./src/own-plan.ts",
     "./team-offer": "./src/team-offer.ts",
     "./session-billing": "./src/session-billing.ts",
     "./checkout-session": "./src/checkout-session.ts",

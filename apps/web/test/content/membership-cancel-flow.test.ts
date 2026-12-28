@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   direct: vi.fn(),
   adopted: vi.fn(),
   guest: vi.fn(),
+  owns: vi.fn(async (_plan: object, _db: object) => true),
   row: vi.fn(),
   pool: { execute: vi.fn() },
 }));
@@ -44,6 +45,7 @@ vi.mock("../../src/subscriptions/adopted-portal", () => ({ adoptedOwnerPortal: a
 vi.mock("../../src/subscriptions/guest-portal", async (actual) => ({
   ...(await actual<typeof import("../../src/subscriptions/guest-portal")>()),
   guestOwnerPortal: api.guest,
+  ownsNativePlan: api.owns,
 }));
 const guestStamp = { signup: "native", signup_intent_id: "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" };
 
@@ -105,6 +107,7 @@ describe("membership cancel flow", () => {
       "sub_fixture",
       "buyer",
       "cancel",
+      expect.any(Function),
     );
     expect(api.adopted).not.toHaveBeenCalled();
   });
@@ -199,6 +202,23 @@ describe("membership cancel flow", () => {
     await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
     expect(api.portal).not.toHaveBeenCalled();
   });
+
+  // Their first plan was bought signed out and has ended; the second names the user.
+  // The customer still doesn't, so Manage and Cancel ask our own rows who owns it.
+  it.each([undefined, "cancel" as const])(
+    "lets the portal ask our rows who owns the plan (flow %s)",
+    async (flow) => {
+      production();
+      member({ status: "past_due", metadata: { userId: "buyer" } });
+      await getMembershipBillingPortalUrl("buyer", flow);
+      const ask: unknown = api.portal.mock.calls[0]?.[5];
+      expect(typeof ask === "function" && (await ask())).toBe(true);
+      expect(api.owns).toHaveBeenCalledWith(
+        { userId: "buyer", customerId: "cus_fixture", subscriptionId: "sub_fixture" },
+        api.pool,
+      );
+    },
+  );
 
   // Only the production writer runs the adopted and teammate checks and pins the
   // cancel profile, so nothing else may open the cancel flow.

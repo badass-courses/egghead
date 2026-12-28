@@ -12,6 +12,7 @@ import {
   stringField,
 } from "./fields";
 import {
+  isUnlisted,
   LESSON_STATIC_PARAM_LIMIT,
   publishedResourceSql,
   routeableLessonResourceSql,
@@ -70,6 +71,7 @@ export type CourseForPage = {
   body: string | null;
   state: string | null;
   visibilityState: string | null;
+  unlisted: boolean;
   access: CourseAccess;
   instructorName: string | null;
   instructorImage: string | null;
@@ -319,6 +321,7 @@ export async function readCourseBySlug(slug: string): Promise<CourseForPage | nu
       body: markdownField(fields),
       state: stringField(fields, "state"),
       visibilityState: stringField(fields, "visibilityState"),
+      unlisted: isUnlisted(fields),
       access: courseAccessFromFields(fields),
       instructorName: instructorName(fields) ?? course.creatorName,
       instructorImage: instructorImage(fields) ?? course.creatorImage,

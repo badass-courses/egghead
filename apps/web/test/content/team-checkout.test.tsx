@@ -30,6 +30,7 @@ const f = vi.hoisted(() => ({
   defer: vi.fn(),
   inbox: vi.fn(),
   route: vi.fn(),
+  repeated: vi.fn(),
   reserve: vi.fn(),
   advance: vi.fn(),
   settle: vi.fn(),
@@ -140,6 +141,7 @@ vi.mock("../../src/subscriptions/individual-settle", () => ({
 vi.mock("../../src/subscriptions/team-attempt-store", () => ({
   reservePaymentAttempt: f.reserve,
   advancePaymentAttempt: f.advance,
+  repeatedTeamClick: f.repeated,
 }));
 vi.mock("../../src/subscriptions/builder-payments", async (original) => ({
   ...(await original<object>()),
@@ -291,8 +293,49 @@ it("defaults to two and preserves Builder's cancellation URL", async () => {
   const guest = await page({ interval: "quarterly", quantity: "30", cancelled: "1" });
   expect(guest).toContain("$1,770.00 every 3 months");
   expect(guest).toContain('id="native-signup-email"');
+  // The same for a repeated click whose first one took too long.
+  const again = await page({ interval: "quarterly", quantity: "30", error: "checkout-retry" });
+  expect(again).toContain("Please try again in a few minutes.");
+  expect(again).toContain('id="native-signup-email"');
   expect(f.open).not.toHaveBeenCalled();
 });
+it.each([
+  [
+    "cancelled",
+    { cancelled: "1" },
+    "Checkout cancelled.",
+    " Review your team and billing interval before continuing.",
+  ],
+  [
+    "a closed checkout",
+    { expired: "1" },
+    "Your previous checkout has closed.",
+    " Review your team plan to continue.",
+  ],
+  [
+    "a new quote",
+    { error: "changed" },
+    "Your quote has changed.",
+    " Review the new total before continuing.",
+  ],
+])(
+  "%s: the notice asks for a review only with the plan below it",
+  async (_case, back, says, review) => {
+    const read = async () => {
+      const html = await page({ interval: "annual", quantity: "5", ...back });
+      const notice = /<output[^>]*>([^<]*)<\/output>/.exec(html)?.[1];
+      return { notice, plan: html.includes('name="quotedCents"') };
+    };
+    expect(await read()).toEqual({ notice: says + review, plan: true });
+    // They got access another way meanwhile.
+    f.subscription.mockResolvedValue({ id: "own" });
+    expect(await read()).toEqual({ notice: says, plan: false });
+    // Or nothing is on sale.
+    f.subscription.mockResolvedValue(null);
+    f.products.mockResolvedValue([]);
+    expect(await read()).toEqual({ notice: says, plan: false });
+  },
+);
 it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(
   "refuses %s without clamping",
   async (quantity) => {
@@ -400,8 +443,15 @@ it("settles an old individual checkout before reserving a signed-in team", async
   });
   // The individual flow's own words. As for any pending checkout, no form is offered.
   const html = await page(Object.fromEntries(new URL(pending, origin).searchParams));
-  expect(html).toContain("Another checkout is still open or being processed. Try again shortly.");
+  expect(html).toContain(
+    "Another checkout is still open or being processed. Try again in a few minutes.",
+  );
   expect(html).not.toContain("Subscribe for");
+  // Only a member is sent here. If they lost their session since, a new email link isn't the way.
+  f.user.mockResolvedValueOnce(null);
+  const signedOut = await page(Object.fromEntries(new URL(pending, origin).searchParams));
+  expect(signedOut).toContain('href="/profile"');
+  expect(signedOut).not.toContain("Back to pricing");
   f.settle.mockResolvedValue("support");
   const refused = refusals();
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
@@ -762,6 +812,8 @@ it("does not turn an expired guest link into an individual or an unverified sale
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
     teamPricing(choice) + "&error=expired",
   );
+  // Asked once whether the same click had just spent it. It hadn't.
+  expect(f.repeated).toHaveBeenCalledOnce();
   expect(f.reserve).not.toHaveBeenCalled();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(teamSignIn(choice));

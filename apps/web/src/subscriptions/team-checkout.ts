@@ -1,10 +1,11 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
-import { checkedTeamQuote, type TeamQuoteV1 } from "@egghead/core/team-offer";
+import { checkedTeamQuote, teamOrderKey, type TeamQuoteV1 } from "@egghead/core/team-offer";
 import { eq } from "drizzle-orm";
 import { getEggheadDatabase } from "../db/adapter";
 import { organizationMemberships } from "../db/schema";
+import { REPEAT_LOOK_MS, REPEAT_WAIT_MS } from "../signup/native-signup-checkout";
 import { teamSignupInbox } from "../signup/native-signup-intent-store";
-import { nativeSignupStartAvailable } from "../signup/native-signup-runtime";
+import { nativeSignupStartAvailable, signupIdentityHmac } from "../signup/native-signup-runtime";
 import { mysqlSignupRouteReaders, resolveMembershipIdentity } from "../signup/signup-route";
 import {
   builderTeamCheckout,
@@ -24,12 +25,14 @@ import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
 import { membershipPortalConfiguration, strictBilling } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
-import { reportCheckoutRefused, safeErrorSummary } from "./alerts";
+import { reportSubscriptionWarning, safeErrorSummary } from "./alerts";
+import { type CheckoutRefusalCause, reportCheckoutRefused } from "./checkout-refusal-log";
 import { settleIndividualReservation } from "./individual-settle";
 import type { PaymentAttempt } from "./team-attempt";
 import {
   advancePaymentAttempt,
   releaseUnpinnedAttempt,
+  repeatedTeamClick,
   reservePaymentAttempt,
 } from "./team-attempt-store";
 import { teamPricing, teamSignIn } from "./team-pricing";
@@ -41,7 +44,7 @@ type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 const support = "/checkout/support";
 
 /** Where a buyer our checks turn away goes. The log names the rule, once per click. */
-function sendToSupport(cause: string) {
+function sendToSupport(cause: CheckoutRefusalCause) {
   reportCheckoutRefused("contact-support", cause);
   return support;
 }
@@ -148,6 +151,91 @@ async function settlePrevious(
   });
 }
 
+/** What sells this quote now, or where the buyer goes when nothing does. */
+async function teamCatalogue(quote: TeamQuoteV1) {
+  const services = getMembershipServices();
+  if (!services?.configuration.live) return support;
+  const product = await getActiveMembershipProduct(quote.product);
+  const price = product?.prices.find((row) => row.id === quote.localPrice);
+  return price ? { services, price } : teamPricing(quote) + "&error=changed";
+}
+
+/**
+ * A guest's click whose link is already spent. If the same click spent it moments ago
+ * (repeatedTeamClick), this leads where that one does, and otherwise it is null. It
+ * reserves, opens and closes nothing:
+ * - the order is paid: the thanks page, which says no payment is needed;
+ * - its page has closed: review the team plan again;
+ * - its page is open for these seats: the first click's own checks once more, then that
+ *   page. The row may have no address left, so the address is the one on the page's
+ *   customer, and it must be this buyer's;
+ * - the first click is still at work, or a read failed: look again for up to eight
+ *   seconds, then `checkout-retry`. The team page then asks for their email again, and
+ *   a new link leads to the same page.
+ */
+async function repeatedTeamCheckout(
+  linkToken: string,
+  quote: TeamQuoteV1,
+  requestOrigin: string | null,
+): Promise<string | null> {
+  const db = getMembershipDatabase();
+  const arrived = new Date();
+  const deadline = performance.now() + REPEAT_WAIT_MS;
+  const closed = teamPricing(quote) + "&expired=1";
+  const paid = "/signup/thanks";
+  const look = async (failure: unknown = null): Promise<string | null> => {
+    const click = await repeatedTeamClick(db, { linkToken, now: arrived });
+    if (!click) return null;
+    if (click.state === "paid") return paid;
+    if (click.state === "closed") return closed;
+    // An order for other seats blocked that click, and blocks this one.
+    if (click.state === "opening" && click.orderKey !== teamOrderKey(quote)) return null;
+    let failed = failure;
+    // A page for other seats is being closed by the first click.
+    if (click.state === "open" && click.attempt.pin.orderKey === teamOrderKey(quote))
+      try {
+        const { attempt, sessionId } = click;
+        const catalogue = await teamCatalogue(quote);
+        if (typeof catalogue === "string") return catalogue;
+        const { stripe } = catalogue.services.payments;
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        if (session.status === "complete") return paid;
+        if (session.status === "expired") return closed;
+        const { customer } = session;
+        const buyer =
+          typeof customer === "string" ? await stripe.customers.retrieve(customer) : null;
+        const email = buyer && !buyer.deleted ? buyer.email : null;
+        if (
+          !email ||
+          (await signupIdentityHmac(normalizeSuppressionEmail(email))) !== attempt.identityHmac
+        )
+          return null;
+        const outcome = await continueTeamCheckout({
+          ...catalogue,
+          decision: { kind: "inspect", attempt, sessionId },
+          user: null,
+          identity: { kind: "guest", linkToken },
+          email,
+          quote,
+          requestOrigin,
+        });
+        return outcome.url;
+      } catch (error) {
+        failed = error;
+      }
+    if (deadline - performance.now() >= 2 * REPEAT_LOOK_MS) {
+      await new Promise((resolve) => setTimeout(resolve, REPEAT_LOOK_MS));
+      return look(failed);
+    }
+    if (failed) {
+      const { type, code } = safeErrorSummary(failed);
+      reportSubscriptionWarning("team-repeat-unread", { type, code });
+    }
+    return teamPricing(quote) + "&error=checkout-retry";
+  };
+  return look();
+}
+
 export async function openTeamCheckout(input: {
   buyer: Buyer;
   quote: TeamQuoteV1;
@@ -164,14 +252,14 @@ export async function openTeamCheckout(input: {
   if (!user && !nativeSignupStartAvailable(process.env)) return support;
   const email =
     "user" in buyer ? buyer.user.email : await teamSignupInbox(db, buyer.linkToken, new Date());
-  if (!email) return teamPricing(quote) + "&error=expired";
+  const repeated = async () =>
+    "linkToken" in buyer ? repeatedTeamCheckout(buyer.linkToken, quote, requestOrigin) : null;
+  if (!email) return (await repeated()) ?? teamPricing(quote) + "&error=expired";
   const refused = user && (await ownerRefusal(user, quote));
   if (refused) return refused;
-  const services = getMembershipServices();
-  if (!services?.configuration.live) return support;
-  const product = await getActiveMembershipProduct(quote.product);
-  const price = product?.prices.find((row) => row.id === quote.localPrice);
-  if (!price) return teamPricing(quote) + "&error=changed";
+  const catalogue = await teamCatalogue(quote);
+  if (typeof catalogue === "string") return catalogue;
+  const { services, price } = catalogue;
   const identity =
     "linkToken" in buyer
       ? { kind: "guest" as const, linkToken: buyer.linkToken }
@@ -193,6 +281,8 @@ export async function openTeamCheckout(input: {
     order: { kind: "team", quote },
     now: new Date(),
   });
+  if (decision.kind === "link-unusable")
+    return (await repeated()) ?? sendToSupport("team-attempt-blocked");
   if (decision.kind === "blocked") return sendToSupport("team-attempt-blocked");
   // A refusal from here on must not strand the attempt it just reserved. Only an
   // attempt that never pinned its Stripe expiry is given back.
@@ -242,7 +332,10 @@ type TeamRefusal =
 
 /** Back to a page of ours, which says why itself. */
 const sendBack = (refusal: TeamRefusal, url: string) => ({ url, refusal });
-const refuse = (refusal: TeamRefusal, cause: string) => ({ url: sendToSupport(cause), refusal });
+const refuse = (refusal: TeamRefusal, cause: CheckoutRefusalCause) => ({
+  url: sendToSupport(cause),
+  refusal,
+});
 
 /** A team is sold only to someone with no other plan. The log keeps apart someone
  * whose earlier plans are all over: Support sets their team up by hand. */
@@ -251,7 +344,7 @@ function refuseBilling(billing: "ended" | "overlap") {
 }
 
 async function continueTeamCheckout(input: {
-  decision: Exclude<Awaited<ReturnType<typeof reservePaymentAttempt>>, { kind: "blocked" }>;
+  decision: Extract<Decision, { attempt: PaymentAttempt }>;
   user: { id: string; email: string } | null;
   identity:
     | { kind: "guest"; linkToken: string }

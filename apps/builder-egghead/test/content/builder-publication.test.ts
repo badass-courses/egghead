@@ -6,6 +6,7 @@ import { getAbility } from "../../src/ability";
 import { DELETE, GET, PUT } from "../../src/app/api/posts/route";
 import { POST as replaceTags } from "../../src/app/api/tags/[postId]/route";
 import {
+  contentContributions,
   contentResource,
   contentResourceResource,
   contentResourceTag,
@@ -20,6 +21,7 @@ import {
   removeTagFromPost,
   setPrimaryTagToPost,
   updatePost,
+  updatePostInstructor,
 } from "../../src/lib/posts/write";
 import {
   addResourceToResource,
@@ -28,6 +30,7 @@ import {
   updateResourcePosition,
   updateResourcePositions,
 } from "../../src/lib/posts/playlists";
+import { TELLS_EGGHEAD } from "./post-writers";
 import { courseAccessFromFields } from "../../../web/src/content/course-access";
 import {
   lessonExplicitlyProFromFields,
@@ -47,8 +50,12 @@ const mocks = vi.hoisted(() => ({
   updateFields: vi.fn(),
   transaction: vi.fn(),
   refreshWeb: vi.fn(),
+  pagesBeforeDelete: vi.fn(),
 }));
-vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: mocks.refreshWeb }));
+vi.mock("@/lib/posts/refresh-web", () => ({
+  pagesBeforeDelete: mocks.pagesBeforeDelete,
+  refreshWeb: mocks.refreshWeb,
+}));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({
   unstable_cache: (read: unknown) => read,
@@ -60,14 +67,14 @@ vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.blocked } }));
-vi.hoisted(() => {
-  if (!process.env.SWITCHB_REHEARSAL)
-    vi.doMock("@/db/eggheadPostgres", () => ({
-      eggheadPgQuery: mocks.blocked,
-      getEggheadPostgresClient: mocks.blocked,
-    }));
-});
 const legacy = vi.hoisted(() => ({
+  eggheadPgQuery: vi.fn(),
+  getEggheadToken: vi.fn(),
+  updateEggheadPlaylist: vi.fn(),
+  endEggheadLesson: vi.fn(),
+  setLessonPublishedAt: vi.fn(),
+  syncEggheadResourceInstructor: vi.fn(),
+  writeLegacyTaggingsToEgghead: vi.fn(),
   determineEggheadAccess: vi.fn(),
   determineEggheadLessonState: vi.fn(),
   determineEggheadVisibilityState: vi.fn(),
@@ -75,18 +82,21 @@ const legacy = vi.hoisted(() => ({
   createEggheadLessonVersion: vi.fn(),
   getEggheadUserProfile: vi.fn<() => Promise<{ id: number }>>(mocks.blocked),
 }));
+vi.hoisted(() => {
+  if (!process.env.SWITCHB_REHEARSAL)
+    vi.doMock("@/db/eggheadPostgres", () => ({
+      eggheadPgQuery: legacy.eggheadPgQuery,
+      getEggheadPostgresClient: mocks.blocked,
+    }));
+});
 vi.mock("@/lib/egghead", () => ({
   ...legacy,
-  getEggheadToken: mocks.blocked,
   getEggheadResource: mocks.blocked,
-  updateEggheadPlaylist: mocks.blocked,
-  endEggheadLesson: mocks.blocked,
   endEggheadPlaylist: mocks.blocked,
-  setLessonPublishedAt: mocks.blocked,
   setPlaylistPublishedAt: mocks.blocked,
   clearLessonPublishedAt: mocks.blocked,
   clearPlaylistPublishedAt: mocks.blocked,
-  writeLegacyTaggingsToEgghead: mocks.blocked,
+  buildTracklistReorderQuery: () => ({ sql: "", params: [] }),
 }));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: mocks.blocked }));
 vi.mock("@/lib/typesense/client", () => ({
@@ -138,6 +148,7 @@ const tables = [
   contentResourceResource,
   contentResourceTag,
   contentResourceVersion,
+  contentContributions,
   tag,
 ];
 type Table = (typeof tables)[number];
@@ -201,6 +212,20 @@ function database() {
       contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
       contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
       contentResourceTag: { findMany: findMany(contentResourceTag) },
+      contentContributions: { findMany: findMany(contentContributions) },
+      contributionTypes: { findFirst: () => ({ id: "author" }) },
+      users: {
+        findFirst: () => ({
+          id: "next",
+          roles: [
+            {
+              active: true,
+              deletedAt: null,
+              role: { name: "contributor", active: true, deletedAt: null },
+            },
+          ],
+        }),
+      },
       tag: {
         findMany: findMany(tag),
         findFirst: (query: Query) => findMany(tag)(query)[0],
@@ -271,8 +296,15 @@ function seedSectionAndTags() {
       fields: { id: 1, name: id, label: null, description: null, slug: id },
     });
 }
-function signIn(id = "writer") {
-  const user = { id, roles: [{ id: "role", name: "contributor", active: true, description: null }] };
+/** The mode that writes to Rails too. Rails takes everything. */
+function useRails() {
+  vi.stubEnv("BUILDER_CB_POSTS", undefined);
+  for (const call of Object.values(legacy)) call.mockReset();
+  legacy.getEggheadUserProfile.mockResolvedValue({ id: 77 });
+  vi.stubGlobal("fetch", async () => Response.json({}));
+}
+function signIn(id = "writer", role = "contributor") {
+  const user = { id, roles: [{ id: "role", name: role, active: true, description: null }] };
   const ability = getAbility({ user });
   mocks.session.mockResolvedValue({ session: { user }, ability });
   mocks.device.mockResolvedValue({ user, ability });
@@ -596,65 +628,114 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(resource("lesson")).toBeDefined();
   });
 
-  it("tells egghead.io once about each save, after it's stored", async () => {
-    seedSectionAndTags();
-    const told = async (save: () => Promise<unknown>) => {
+  // Live runs the old mode, which writes to Rails as well.
+  describe.each(["new", "old"])("tells egghead.io, in the %s mode,", (mode) => {
+    const old = mode === "old";
+    const page = { id: "lesson", slug: "lesson~abc" };
+    beforeEach(() => {
+      seedSectionAndTags();
+      rows(contentResourceTag).push({
+        ...defaults,
+        contentResourceId: "lesson",
+        tagId: "topic",
+        position: 0,
+      });
       mocks.refreshWeb.mockReset();
-      await save();
-      expect(mocks.refreshWeb).toHaveBeenCalledTimes(1);
-      return mocks.refreshWeb.mock.calls[0];
+      mocks.pagesBeforeDelete.mockResolvedValue([page]);
+      if (old) useRails();
+    });
+    const savers: Record<(typeof TELLS_EGGHEAD)[number], () => Promise<unknown>> = {
+      writePostUpdateToDatabase: () => updatePost(edit("lesson", { title: "Renamed" }), "publish"),
+      updatePostTags: async () => {
+        // The route answers a failed write with a 500.
+        if ((await bulk(rows(tag).slice(1, 2))).status !== 200) throw new Error("write failed");
+      },
+      addTagToPost: () => addTagToPost("lesson", "other"),
+      setPrimaryTagToPost: () => setPrimaryTagToPost("lesson", "topic"),
+      removeTagFromPost: () => removeTagFromPost("lesson", "topic"),
+      updatePostInstructor: async () => {
+        signIn("staff", "admin");
+        await updatePostInstructor("lesson", "next");
+      },
+      addResourceToResource: add,
+      updateResourcePosition: () => updateResourcePosition(move),
+      updateResourcePositions: () => updateResourcePositions([move]),
+      removePostFromCoursePost: remove,
+      removeSection: () => removeSection("section", "/posts"),
+      deletePostFromDatabase: () => deletePost("lesson"),
     };
-    // The address follows the title, so the old one goes along.
-    const old = fields("lesson").slug;
-    expect(await told(() => updatePost(edit("lesson", { title: "Renamed" }), "publish"))).toEqual([
-      ["lesson"],
-      [old],
-    ]);
-    expect(fields("lesson").slug).not.toBe(old);
-    expect(await told(() => updatePost(edit(), "unpublish"))).toEqual([
-      ["lesson"],
-      [expect.stringContaining("renamed")],
-    ]);
-    expect(await told(() => bulk(rows(tag).slice(0, 1)))).toEqual([["lesson"]]);
-    expect(await told(() => addTagToPost("lesson", "other"))).toEqual([["lesson"]]);
-    expect(await told(() => setPrimaryTagToPost("lesson", "other"))).toEqual([["lesson"]]);
-    expect(await told(() => removeTagFromPost("lesson", "other"))).toEqual([["lesson"]]);
-    expect(await told(add)).toEqual([["course"]]);
-    // Both courses, and through them everything in them.
-    expect(await told(() => updateResourcePosition(move))).toEqual([["course", "next"]]);
-    expect(
-      await told(() =>
-        updateResourcePositions([
-          { ...move, currentParentResourceId: "next", parentResourceId: "course" },
-        ]),
-      ),
-    ).toEqual([["next", "course"]]);
-    // Nothing leads from the course to a lesson that was taken out.
-    expect(await told(remove)).toEqual([["course", "lesson"]]);
-    expect(await told(() => removeSection("section", "/posts"))).toEqual([["section"]]);
-    expect(await told(() => deletePost("lesson"))).toEqual([["lesson"]]);
-    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+    const lesson = [["lesson"]];
+    const both = [["course", "next"]];
+    const told: Record<string, unknown[]> = {
+      // The address follows the title, so the old one goes along.
+      writePostUpdateToDatabase: [["lesson"], ["lesson~abc"]],
+      addResourceToResource: [["course"]],
+      updateResourcePosition: both,
+      updateResourcePositions: both,
+      // Nothing leads from the course to a lesson that was taken out.
+      removePostFromCoursePost: [["course", "lesson"]],
+      // The old mode removes the row, so its pages were read before.
+      removeSection: old ? [["section"], [], [page]] : [["section"]],
+      deletePostFromDatabase: old ? [["lesson"], ["lesson~abc"], [page]] : lesson,
+    };
+
+    const stored = () => JSON.stringify(tables.map(rows));
+
+    it.each(TELLS_EGGHEAD)("once, after it's stored: %s", async (name) => {
+      if (name !== "addResourceToResource") link("course", "lesson");
+      const before = stored();
+      let then = before;
+      mocks.refreshWeb.mockImplementation(() => {
+        then = stored();
+      });
+      await savers[name]();
+      expect(mocks.refreshWeb.mock.calls).toEqual([told[name] ?? lesson]);
+      expect(then).not.toBe(before);
+    });
+
+    it.each(TELLS_EGGHEAD)("nothing when the write fails: %s", async (name) => {
+      failWrites = true;
+      await expect(savers[name]()).rejects.toThrow("write failed");
+      expect(mocks.refreshWeb).not.toHaveBeenCalled();
+    });
   });
 
-  it("tells egghead.io nothing when the write fails", async () => {
+  it("tells egghead.io about a save although Rails failed after it", async () => {
     seedSectionAndTags();
-    expect((await bulk(rows(tag).slice(0, 1))).status).toBe(200);
-    mocks.refreshWeb.mockReset();
-    failWrites = true;
-    expect((await bulk([])).status).toBe(500);
-    for (const save of [
-      () => updatePost(edit(), "publish"),
-      () => addTagToPost("lesson", "other"),
-      () => setPrimaryTagToPost("lesson", "topic"),
-      () => removeTagFromPost("lesson", "topic"),
-      add,
-      () => updateResourcePosition(move),
-      () => updateResourcePositions([move]),
-      remove,
-      () => removeSection("section", "/posts"),
-      () => deletePost("lesson"),
-    ])
-      await expect(save(), save.toString()).rejects.toThrow("write failed");
+    useRails();
+    link("course", "lesson");
+    const failed = async (save: () => Promise<unknown>) => {
+      mocks.refreshWeb.mockReset();
+      await save().catch(() => {});
+      expect(mocks.refreshWeb, save.toString()).toHaveBeenCalledTimes(1);
+    };
+    const down = new Error("Rails is down");
+    legacy.createEggheadLessonVersion.mockRejectedValue(down);
+    await failed(() => updatePost(edit("lesson", { title: "Renamed" })));
+    expect(fields("lesson").title).toBe("Renamed");
+    legacy.writeLegacyTaggingsToEgghead.mockRejectedValue(down);
+    await failed(() => addTagToPost("lesson", "topic"));
+    await failed(() => removeTagFromPost("lesson", "topic"));
+    await failed(() => bulk(rows(tag).slice(0, 1)));
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 500 }));
+    await failed(remove);
+    await failed(add);
+    legacy.eggheadPgQuery.mockRejectedValue(down);
+    await failed(() => updateResourcePositions([move]));
+    // This one is taken back. The refresh runs after the answer, so after that.
+    signIn("staff", "admin");
+    legacy.syncEggheadResourceInstructor.mockRejectedValue(down);
+    await failed(() => updatePostInstructor("lesson", "next"));
+    expect(resource("lesson")?.createdById).toBe("writer");
+  });
+
+  it("tells egghead.io nothing when Rails refuses before the save", async () => {
+    useRails();
+    legacy.updateEggheadLesson.mockRejectedValue(new Error("Rails is down"));
+    legacy.endEggheadLesson.mockRejectedValue(new Error("Rails is down"));
+    await expect(updatePost(edit("lesson", { title: "Renamed" }))).rejects.toThrow("Rails is down");
+    await expect(deletePost("lesson")).rejects.toThrow("Rails is down");
+    expect(fields("lesson").title).toBe("lesson");
     expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
