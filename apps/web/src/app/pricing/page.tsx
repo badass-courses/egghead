@@ -236,6 +236,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       !signupFormError &&
       !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
     : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
+  // A guest pays only through an emailed link, and its click finds or finishes the
+  // checkout they already have. This one's link is spent, so show the way to a new one.
+  const startAgain =
+    nativeSignup &&
+    !team &&
+    interrupted &&
+    query["error"] !== "billing-elsewhere" &&
+    query["resume"] === undefined;
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -295,6 +303,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <ClosedMembershipPricing />
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
+          {startAgain ? (
+            <Link className="underline" href={individualPricing(requested, "start", returnTo)}>
+              Back to pricing
+            </Link>
+          ) : null}
           <Link className="underline" href="/profile">
             Check your membership
           </Link>

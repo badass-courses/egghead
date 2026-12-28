@@ -25,7 +25,7 @@ export default function CheckYourEmailPage() {
           </a>{" "}
           and we’ll look for your account.
         </p>
-        <p>You can watch a few free lessons without signing in.</p>
+        <p>Free lessons play without signing in.</p>
       </div>
     </Container>
   );
