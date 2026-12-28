@@ -9,6 +9,7 @@ import {
   ConsumedTeamInviteLink,
   mintLoginOnlyTokenForClaimedInvite,
 } from "../server/login-only-token";
+import { signInHop } from "../signup/signin-hop";
 import { parseSignInLinkSecret } from "../signup/signin-link";
 import { runtimeSignInOrigin } from "../signup/signin-origin";
 import {
@@ -76,7 +77,8 @@ function boundInvite(value: unknown): { token: string; invite: BoundTeamInvite }
 /**
  * POST /team/invite/join: the button on an invitee's emailed link.
  *
- * The link row is burned first, for exactly the signed invite presented with
+ * The first request only sends the browser back here (signInHop). On the second, the
+ * link row is burned first, for exactly the signed invite presented with
  * it: another address, a copy-link invite (no address) or a used link finds
  * nothing. The claim then seats the invited address under the team's row
  * lock, creating its account if it has none. Only then is a login-only pair
@@ -96,6 +98,8 @@ export async function handleTeamInviteJoinPost(
   if (!teamInviteSignInAvailable()) return to(origin, "/login");
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+  const hop = signInHop(request, "/team/invite/join");
+  if (hop) return hop;
   const finish = admitLoginOnlyRequest();
   if (!finish)
     return Response.json(

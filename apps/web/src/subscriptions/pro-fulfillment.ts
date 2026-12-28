@@ -1,5 +1,6 @@
 import { matchesDiscountPayment } from "@egghead/discounts/stripe";
 import { z } from "zod";
+import { guestCustomerIntent } from "@egghead/core/own-plan";
 import { isMembershipCustomer } from "./pilot";
 import { PRO_PRODUCT, proInterval, proSeatCents } from "./public-offer";
 
@@ -81,7 +82,10 @@ export function matchesProPurchase(
     metadata.userId === subscription.metadata.userId &&
     metadata.organizationId === subscription.metadata.organizationId &&
     metadata.priceId === subscription.metadata.priceId &&
-    isMembershipCustomer(customer.metadata, metadata.userId) &&
+    // A signed-out purchase's customer names no user. Delivery then goes by our own
+    // customer row, read under lock (storeMembershipCheckoutRows).
+    (isMembershipCustomer(customer.metadata, metadata.userId) ||
+      guestCustomerIntent(customer.metadata) !== null) &&
     amount_subtotal === proSeatCents(cadence, quantity) * quantity &&
     (metadata.egghead_discount !== undefined || subscription.metadata.egghead_discount !== undefined
       ? quantity === 1 && matchesDiscountPayment(expanded, cadence, live)

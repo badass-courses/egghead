@@ -13,6 +13,7 @@ import {
 	videoResourceAttached,
 	videoResourceDetached,
 } from './functions/video-resource-attached'
+import { videoWebRefresh } from './functions/video-web-refresh'
 
 // serve() takes a synchronous snapshot. Load the old handlers only on a
 // deployment that still serves them, preserving its IDs and registration order.
@@ -39,6 +40,7 @@ export const inngestConfig = {
 		instructorInviteCompleted,
 		videoResourceAttached,
 		videoResourceDetached,
+		videoWebRefresh,
 		calendarSync,
 		postEventPurchase,
 	],

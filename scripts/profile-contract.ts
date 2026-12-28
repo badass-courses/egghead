@@ -533,7 +533,7 @@ const checks = [
   assertDeepEqual(
     "public projection has only the named top-level contract",
     Object.keys(publicProjection),
-    ["publicId", "displayName", "avatarUrl", "memberSince", "learning"],
+    ["displayName", "avatarUrl", "memberSince", "learning"],
   ),
   assertNotIncludes(
     "public projection omits email",

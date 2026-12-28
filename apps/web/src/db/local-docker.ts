@@ -1,5 +1,6 @@
 import mysql from "mysql2/promise";
 import { getEnv } from "../env";
+import { connectMysql } from "./connect";
 import { getEggheadRuntime, isReadOnlyBeta, type EggheadRuntime } from "../runtime";
 
 export { getEggheadRuntime, type EggheadRuntime } from "../runtime";
@@ -53,6 +54,10 @@ function isPlanetScaleDatabase(input: { host: string }) {
   return input.host.endsWith(".connect.psdb.cloud") || input.host === "aws.connect.psdb.cloud";
 }
 
+/** The message names the host, so a log line that anyone may cause takes the code instead. */
+const refusedUrl = (message: string) =>
+  Object.assign(new Error(message), { code: "DATABASE_URL_REFUSED" });
+
 export function assertDatabaseUrlForRuntime(rawUrl = getDatabaseUrl()): DatabaseSafety {
   const runtime = getEggheadRuntime();
   const { url, host, database } = parseDatabaseUrl(rawUrl);
@@ -66,19 +71,19 @@ export function assertDatabaseUrlForRuntime(rawUrl = getDatabaseUrl()): Database
     !isReadOnlyBeta() && ((runtime === "local" && localDockerOnly) || productionDatabaseAllowed);
 
   if (runtime === "local" && !localDockerOnly) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing non-local MySQL URL in local runtime: host=${host} database=${database}`,
     );
   }
 
   if (runtime === "beta" && !betaDatabaseAllowed) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing beta MySQL URL without approved PlanetScale beta runtime: host=${host} database=${database}`,
     );
   }
 
   if (runtime === "production" && !productionDatabaseAllowed) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing production MySQL URL outside PlanetScale: host=${host} database=${database}`,
     );
   }
@@ -232,7 +237,7 @@ export async function createEggheadMysqlConnection() {
   const rawUrl = getDatabaseUrl();
   assertDatabaseUrlForRuntime(rawUrl);
   const readOnly = getDatabaseReadOnlyMode() ?? (isReadOnlyBeta() ? "guard" : null);
-  const connection = await mysql.createConnection(mysqlConnectionOptionsFromUrl(rawUrl));
+  const connection = await connectMysql(mysqlConnectionOptionsFromUrl(rawUrl));
   if (!readOnly) return connection;
   if (readOnly === "session") {
     try {
@@ -247,51 +252,4 @@ export async function createEggheadMysqlConnection() {
 
 export function createLocalMysqlConnection() {
   return createEggheadMysqlConnection();
-}
-
-export async function getRuntimeDbProof() {
-  let connection: mysql.Connection | null = null;
-
-  try {
-    const rawUrl = getDatabaseUrl();
-    const safety = assertDatabaseUrlForRuntime(rawUrl);
-    connection = await mysql.createConnection(mysqlConnectionOptionsFromUrl(rawUrl));
-    const [rows] = await connection.query("SELECT 1 AS ok");
-
-    return {
-      ok: true,
-      runtime: safety.runtime,
-      localDockerOnly: safety.localDockerOnly,
-      betaDatabaseAllowed: safety.betaDatabaseAllowed,
-      productionDatabaseAllowed: safety.productionDatabaseAllowed,
-      host: safety.host,
-      database: safety.database,
-      query: Array.isArray(rows) ? rows[0] : null,
-      commerceWritesAllowed: safety.commerceWritesAllowed,
-    };
-  } catch (error) {
-    let runtime: EggheadRuntime | "unsupported" = "unsupported";
-
-    try {
-      runtime = getEggheadRuntime();
-    } catch {
-      runtime = "unsupported";
-    }
-
-    return {
-      ok: false,
-      runtime,
-      localDockerOnly: runtime === "local",
-      betaDatabaseAllowed: false,
-      productionDatabaseAllowed: false,
-      error: error instanceof Error ? error.message : String(error),
-      commerceWritesAllowed: false,
-    };
-  } finally {
-    await connection?.end().catch(() => undefined);
-  }
-}
-
-export function getLocalDockerDbProof() {
-  return getRuntimeDbProof();
 }

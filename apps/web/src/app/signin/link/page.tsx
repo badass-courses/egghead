@@ -3,7 +3,10 @@ import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { parseSignInLinkSecret, signInLinkNext } from "../../../signup/signin-link";
 
-export const metadata = { title: "Sign in | egghead" };
+export const metadata = {
+  title: "Sign in | egghead",
+  robots: { index: false, follow: false },
+};
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 

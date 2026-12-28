@@ -17,6 +17,7 @@ import { ProgressViewControls } from "./progress-view-controls";
 export const metadata: Metadata = {
   title: "Your learning progress | egghead",
   description: "Review your completed egghead lessons, courses, and learning activity.",
+  robots: { index: false, follow: false },
 };
 
 type CompletionMonth = {

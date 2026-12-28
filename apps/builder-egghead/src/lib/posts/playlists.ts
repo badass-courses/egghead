@@ -35,6 +35,7 @@ import {
 	PositionInputSchema,
 } from './position-input'
 import { getPost } from './read'
+import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import {
 	requireManagedStructureMoves,
 	requireManagedStructureRows,
@@ -48,9 +49,11 @@ function courseBuilderStructure() {
 	return local
 }
 
-async function refreshParents(ids: string[]) {
+/** `removed` is no longer in any of them, so nothing leads to it from there. */
+async function refreshParents(ids: string[], removed: string[] = []) {
 	const parents = new Set(ids)
 	invalidatePosts(parents)
+	refreshWeb([...parents, ...removed])
 	await Promise.all([...parents].map((id) => refreshCourseChildren(id)))
 }
 
@@ -194,7 +197,7 @@ export const removePostFromCoursePost = async ({
 		// A removed lesson is no longer discoverable from the parent.
 		const child = rows.get(postId)
 		await Promise.all([
-			refreshParents([resourceOfId]),
+			refreshParents([resourceOfId], [postId]),
 			child?.type === 'section'
 				? refreshCourseChildren(postId)
 				: child?.type === 'post'
@@ -204,6 +207,7 @@ export const removePostFromCoursePost = async ({
 		return result
 	}
 
+	refreshWeb([resourceOfId, postId])
 	try {
 		const post = await getPost(postId)
 		const coursePost = await getPost(resourceOfId)
@@ -389,6 +393,7 @@ export const addResourceToResource = async (rawInput: {
 		resourceId: childId,
 		position: parentResource.resources.length,
 	})
+	refreshWeb([parentResource.id])
 
 	const resourceResource = db.query.contentResourceResource.findFirst({
 		where: and(
@@ -469,7 +474,10 @@ export const updateResourcePosition = async ({
 		)
 
 	if (local) await refreshParents([currentParentResourceId, parentResourceId])
-	else revalidateTag('posts', 'max')
+	else {
+		refreshWeb([currentParentResourceId, parentResourceId])
+		revalidateTag('posts', 'max')
+	}
 
 	return result
 }
@@ -568,16 +576,20 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 		return true
 	})
 
-	if (local) {
-		await refreshParents(
+	const parents = [
+		...new Set(
 			moves.flatMap((move) => [
 				move.currentParentResourceId,
 				move.parentResourceId,
 			]),
-		)
+		),
+	]
+	if (local) {
+		await refreshParents(parents)
 		return result
 	}
 
+	refreshWeb(parents)
 	return reorderEggheadPlaylistItems(
 		input,
 		input[0]?.currentParentResourceId ?? '',
@@ -605,7 +617,9 @@ export async function removeSection(
 		revalidatePath(pathToRevalidate)
 		return true
 	}
+	const pages = await pagesBeforeDelete(sectionId)
 	await db.delete(contentResource).where(eq(contentResource.id, sectionId))
+	refreshWeb([sectionId], [], pages)
 
 	revalidatePath(pathToRevalidate)
 	return await db

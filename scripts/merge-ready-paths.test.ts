@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { z } from "zod";
 import {
   databaseSuites,
   dependencyNames,
@@ -86,6 +87,8 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
     "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
+    "apps/builder-egghead/test/content/refresh-web.mysql.test.ts",
+    "apps/builder-egghead/test/content/site-access.mysql.test.ts",
     // A schema file the loader script gets as an argument.
     "apps/builder-egghead/test/fixtures/live-schema.sql",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
@@ -98,6 +101,29 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "packages/workshop-catalog/integration/mysql.test.ts",
     "scripts/mysql-schema-load.ts",
   ]);
+});
+
+void test("merge-ready runs every step of `pnpm check`", () => {
+  const { scripts } = z
+    .object({ scripts: z.record(z.string(), z.string()) })
+    .parse(JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")));
+  const called = [
+    ...readFileSync(path.join(ROOT, ".github/workflows/merge-ready.yml"), "utf8").matchAll(
+      /uses: \.\/(\S+\.yml)/g,
+    ),
+  ].map(([, file = ""]) => readFileSync(path.join(ROOT, file), "utf8"));
+  const run = new Set(
+    called
+      .flatMap(runCommands)
+      .flatMap(({ command }) => command.split(/&&|\n/).map((part) => part.trim())),
+  );
+  const steps = (scripts["check"] ?? "").split(" && ");
+  assert.ok(steps.length > 5);
+  assert.deepEqual(
+    steps.filter((step) => !run.has(step)),
+    [],
+    "no workflow runs these: move each into check:quick, or give it a step in a workflow",
+  );
 });
 
 void test("a test with a skip guard is run by db-tests or builder-schema, or says why not", () => {

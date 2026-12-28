@@ -1,5 +1,7 @@
 import { isMembershipApex } from "../../membership-host";
+import type { Metadata } from "next";
 import { headers } from "next/headers";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
@@ -16,6 +18,12 @@ import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
 export const maxDuration = 300;
+
+export const metadata: Metadata = {
+  title: "Sign in | egghead",
+  description: "Sign in to your egghead account.",
+  robots: { index: false, follow: false },
+};
 
 type LoginSearchParams = {
   callbackUrl?: string | string[];
@@ -186,6 +194,15 @@ async function AccountState({
           <Button className="w-full" type="submit" variant="yolk">
             Send my sign-in link
           </Button>
+          {isMembershipApex() ? (
+            <p className="text-sm text-muted-foreground">
+              We only send a link to an address that has an account. New to egghead?{" "}
+              <Link className="underline" href="/pricing">
+                See membership plans
+              </Link>
+              .
+            </p>
+          ) : null}
         </form>
       ) : null}
 

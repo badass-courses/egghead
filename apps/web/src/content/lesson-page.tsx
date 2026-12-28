@@ -15,11 +15,7 @@ import {
 import { isMembershipApex } from "../membership-host";
 import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { individualPricing } from "../subscriptions/individual-pricing";
-import { getCurrentUser, getCurrentUserFromRequest } from "../coursebuilder/current-user";
-import {
-  ANONYMOUS_LESSON_LIMIT,
-  anonymousLessonAccess,
-} from "../progress/anonymous-lesson-progress";
+import { getCurrentUserFromRequest } from "../coursebuilder/current-user";
 import { LessonProgressProvider } from "../progress/lesson-progress-provider";
 import type { CourseForPage } from "./course";
 import { CourseCurriculum, courseDurationLabel } from "./course-lesson-list";
@@ -72,8 +68,6 @@ function LessonFacts({
   accessRequired: boolean;
   lesson: LessonForPage;
 }) {
-  const transcriptState = lesson.hasTranscript || lesson.hasSrt ? "retained" : "needs_source";
-
   return (
     <dl className="egghead-course-facts" aria-label="Lesson facts">
       {lesson.duration ? (
@@ -91,12 +85,12 @@ function LessonFacts({
           {!accessRequired ? "Free" : lesson.isProContent ? "Pro" : "Included"}
         </dd>
       </div>
-      <div>
-        <dt>Transcript</dt>
-        <dd data-transcript-state={transcriptState}>
-          {transcriptState === "retained" ? "Available" : "Needs source"}
-        </dd>
-      </div>
+      {lesson.hasTranscript || lesson.hasSrt ? (
+        <div>
+          <dt>Transcript</dt>
+          <dd>Available</dd>
+        </div>
+      ) : null}
     </dl>
   );
 }
@@ -119,14 +113,13 @@ function LessonAccessFallback({ lesson }: { lesson: LessonForPage }) {
    separate dynamic islands (so the page can place them apart), but they
    share this cached lookup instead of fetching the user twice. */
 const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
-  // Resolve before session, entitlements and the anonymous three-lesson cap.
+  // Resolve before session and entitlements.
   // Public readers still filter publication/visibility before reaching this player.
   if (freeModeLessonAccess(lesson.state)) {
     return {
       accessGranted: true,
       accessReason: "free",
       accessRequired: false,
-      anonymousLimitReached: false,
     };
   }
   const accessRequired = lessonRequiresAccess(lesson);
@@ -147,28 +140,18 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
         (!isMembershipApex() || Boolean(currentUser.user)) &&
         subscriptionCheckoutReady(),
       accessRequired,
-      anonymousLimitReached: false,
     };
   }
 
-  const sessionUser = await getCurrentUser();
-  const anonymousAccess = sessionUser?.id ? null : await anonymousLessonAccess(lesson.id);
-  const accessGranted = Boolean(sessionUser?.id) || anonymousAccess?.canWatch !== false;
-
-  return {
-    accessGranted,
-    accessReason: anonymousAccess?.canWatch === false ? "anonymous_lesson_limit" : "free",
-    accessRequired,
-    anonymousLimitReached: anonymousAccess?.canWatch === false,
-  };
+  // A free lesson plays for everyone, signed in or not, however many they've watched.
+  return { accessGranted: true, accessReason: "free", accessRequired };
 });
 
 export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage }) {
   // Defence in depth: free mode never opens non-published rows. Staff previews
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
-  const { accessGranted, accessRequired, anonymousLimitReached, offerMembership } =
-    await resolveLessonAccess(lesson);
+  const { accessGranted, accessRequired, offerMembership } = await resolveLessonAccess(lesson);
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
   const playback = lesson.hasVideo && accessGranted ? await getLessonPlayback(lesson.id) : null;
@@ -213,14 +196,8 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
         >
           {videoState === "gated" ? (
             <div className="egghead-video-placeholder-content">
-              <p className="egghead-eyebrow">
-                {anonymousLimitReached ? "Keep your progress" : "Access required"}
-              </p>
-              <p>
-                {anonymousLimitReached
-                  ? `You've watched ${ANONYMOUS_LESSON_LIMIT} lessons. Sign in to keep learning and save them to your account.`
-                  : "This lesson is available with an active egghead membership."}
-              </p>
+              <p className="egghead-eyebrow">Access required</p>
+              <p>This lesson is available with an active egghead membership.</p>
               {offerMembership ? (
                 <Link
                   data-access-cta="pro-upgrade"
@@ -230,12 +207,10 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                 </Link>
               ) : (
                 <Link
-                  data-access-cta={
-                    anonymousLimitReached ? "anonymous-limit-login" : "login-or-subscribe"
-                  }
+                  data-access-cta="login-or-subscribe"
                   href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
                 >
-                  {anonymousLimitReached ? "Sign in to keep learning" : "Sign in or subscribe"}
+                  Sign in or subscribe
                 </Link>
               )}
             </div>

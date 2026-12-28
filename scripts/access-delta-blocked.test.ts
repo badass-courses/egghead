@@ -19,6 +19,7 @@ import {
   DELTA_OP_KINDS,
   membershipGrants,
   opPerson,
+  opRow,
   simulateApply,
   withoutPeople,
   type CbSnapshot,
@@ -202,8 +203,31 @@ void describe("somebody blocked stays exactly as they are", () => {
       losses: [{ railsUserId: PERSON, at: at(0) }],
       sharedGains: [],
     });
-    assert.match(failures(result).join(), /1 lose Pro access by this plan .*: users 301;/);
-    assert.deepEqual(failures(result, accept), [], "a loss stops nothing");
+    const theirs = [{ railsUserId: PERSON, at: at(0) }];
+    const withLoss = { acceptBlockedPeople: railsIdListSha256([PERSON, `loses:${PERSON}`]) };
+    const lost = /1 lose Pro access by this plan .*: users 301;/;
+    assert.match(failures(result).join(), lost);
+    assert.match(failures(result, accept).join(), lost, "an old yes doesn't cover a loss");
+    assert.deepEqual(failures(result, withLoss), []);
+
+    // A run for a colleague alone can't take it: it has to name everybody on the team.
+    assert.throws(() => analysisForUsers(result.analysis, [OTHER]), /include every Rails member/);
+    const chosen = { ...result, analysis: analysisForUsers(result.analysis, people) };
+    assert.match(failures(chosen, accept).join(), lost);
+    assert.deepEqual(failures(chosen, withLoss), []);
+
+    // A resume after their team's row has gone: nothing shows the loss now but the plan.
+    const applied = run([], hold(result.after), { people });
+    assert.deepEqual(applied.analysis.blockedAccess.losses, []);
+    const resumed = (reviewed: typeof theirs, from: Pick<Run, "source" | "analysis"> = applied) =>
+      receipt(from, withLoss, [], [], reviewed);
+    assert.deepEqual(resumed(theirs).gate.failures, []);
+    assert.deepEqual(resumed(theirs).proCrossCheck.blocked.access.losses, theirs);
+    assert.equal(resumed([]).gate.failures.length, 1);
+    // Still to come and reviewed: listed once. Never reviewed: it needs a yes of its own.
+    assert.deepEqual(resumed([{ railsUserId: PERSON, at: at(-1) }], result).gate.failures, []);
+    const other = [{ railsUserId: OTHER, at: at(0) }];
+    assert.equal(resumed(other, result).gate.failures.length, 1);
   });
 
   void test("access that differs only later is found, with the moment it starts", () => {
@@ -526,8 +550,9 @@ void describe("the gate says who is left out", () => {
       assert.doesNotMatch(said, /This is a bug/);
     }
     // Both on the list: then it is theirs either way, and there is nothing to ask.
-    const both = blockedOps(same, [], hold({ ...EMPTY, users: [unlinked] }, people));
-    assert.deepEqual(both.onShared, []);
+    const forIt = { ...newAddress("new@example.test"), userId: unlinked.id, railsUserId: "9901" };
+    const both = blockedOps(same, [forIt], hold({ ...EMPTY, users: [unlinked] }, people));
+    assert.deepEqual([both.onShared, both.onBlocked], [[], [forIt.key]]);
     // Nothing planned for it: it doesn't stop the run.
     const idle = analyze(same, hold({ ...EMPTY, users: [unlinked] }), NOW);
     const quiet = { ...idle, plan: { ...idle.plan, ops: [] } };
@@ -580,6 +605,11 @@ void describe("the gate says who is left out", () => {
     const said = failures({ source, analysis }, accept).join();
     assert.match(said, /could belong to .* gives them Pro access: .* \(users 301 and 302\)/);
     assert.doesNotMatch(said, /would get Pro access, or keep it longer/, "not called theirs");
+    // The same from a whole import, also when only the colleague is chosen.
+    const both = withAddress(railsExport([team("active", at(60))], NOW, people));
+    const found = analyze(both, hold(seatOnly), NOW);
+    assert.deepEqual(found.blockedAccess.sharedGains, access.sharedGains);
+    assert.deepEqual(analysisForUsers(found, [OTHER]).blockedAccess, found.blockedAccess);
   });
 
   void test("a run for chosen people looks at the access its own ops give", () => {
@@ -596,6 +626,8 @@ void describe("the gate says who is left out", () => {
     assert.deepEqual(analysisForUsers(even, people).blockedAccess.gains, [
       { railsUserId: PERSON, at: at(5) },
     ]);
+    // A run for the colleague alone can't renew the team: they have to be named as well.
+    assert.throws(() => analysisForUsers(renewal, [OTHER]), /include every Rails member/);
   });
 
   void test("every kind of op is seen by every check, or says why not", () => {
@@ -606,17 +638,18 @@ void describe("the gate says who is left out", () => {
     assert.ok(account && grant && seat?.organizationId);
     const { organizationId } = seat;
     const source = railsExport([], NOW, people);
-    const every = (email: string) =>
+    const theirRows = { grantId: grant.id, seatId: seat.id };
+    const theirAccount = { userId: account.id, railsUserId: PERSON };
+    const every = (who: typeof theirAccount & typeof theirRows) =>
       opsOfEveryKind({
-        userId: account.id,
-        railsUserId: PERSON,
-        email,
-        grantId: grant.id,
-        seatId: seat.id,
+        ...who,
+        email: account.email,
         organizationId,
         madeEmail: "erased@users.invalid",
       });
     assert.deepEqual(Object.keys(WHO_AN_OP_IS_ABOUT).toSorted(), DELTA_OP_KINDS.toSorted());
+    const aboutNobody = DELTA_OP_KINDS.filter((kind) => WHO_AN_OP_IS_ABOUT[kind] === "nobody");
+    assert.deepEqual(aboutNobody, ["organization_create"]);
     // Emptied here, known by the address or by the account alone.
     const emptied = {
       ...after,
@@ -627,15 +660,27 @@ void describe("the gate says who is left out", () => {
       users: [Object.assign({}, account, { legacyRailsUserId: null, email: "same@example.test" })],
     };
     const same = withAddress(source);
+    // By the account it writes for, and by the row it changes: either one is enough.
+    const byAccount = every({ ...theirAccount, grantId: "new-grant", seatId: "new-seat" });
+    const byRow = every({ ...theirRows, userId: ids.user(OTHER), railsUserId: OTHER });
     for (const kind of DELTA_OP_KINDS) {
-      const seen = WHO_AN_OP_IS_ABOUT[kind] === "nobody" ? [] : [`1:${kind}`];
-      const op: DeltaOp = every(account.email)[kind];
-      // `user_create` makes an account of its own, so only its address can say anything.
-      const reached = kind === "user_create" ? [] : seen;
-      assert.deepEqual(blockedOps(source, [op], hold(after)).onBlocked, reached, kind);
-      assert.deepEqual(blockedOps(source, [op], emptied).onEmptied, seen, kind);
-      assert.deepEqual(blockedOps(same, [op], hold(shared)).onShared[0]?.opKeys, reached, kind);
+      const about = WHO_AN_OP_IS_ABOUT[kind];
+      for (const [op, isSeen] of [
+        [byAccount[kind], about === "whom it writes for"],
+        [byRow[kind], opRow(byRow[kind]) !== null],
+      ] as const) {
+        // `user_create` makes an account of its own, so only its address can say anything.
+        const reached = isSeen && kind !== "user_create" ? [op.key] : [];
+        const emptiedToo = isSeen || kind === "user_create" ? [op.key] : [];
+        assert.deepEqual(blockedOps(source, [op], hold(after)).onBlocked, reached, kind);
+        assert.deepEqual(blockedOps(source, [op], emptied).onEmptied, emptiedToo, kind);
+        assert.deepEqual(blockedOps(same, [op], hold(shared)).onShared[0]?.opKeys, reached, kind);
+      }
     }
+    // An account made for them is theirs by the Rails id alone. By their address alone
+    // the check before the first write finds it, which looks addresses up.
+    const made = { ...byAccount.user_create, railsUserId: PERSON };
+    assert.deepEqual(blockedOps(source, [made], hold(after)).onBlocked, [made.key]);
   });
 
   void test("the placeholder address alone is enough, and so is the account that keeps erased rows", () => {
@@ -737,6 +782,8 @@ void describe("the gate says who is left out", () => {
     const refusedAtApply = { railsUserIds: [], opKeys: [key], accountOpKeys: [key] };
     const chosen = analysisForUsers({ ...result.analysis, refusedAtApply }, [PERSON]);
     assert.deepEqual(chosen.refusedAtApply, none);
+    const mine = analysisForUsers({ ...result.analysis, refusedAtApply }, [OTHER]);
+    assert.deepEqual(mine.refusedAtApply, refusedAtApply);
   });
 
   void test("without the key nobody was looked up, so nothing passes", () => {
@@ -846,18 +893,24 @@ void describe("the gate says who is left out", () => {
       generatedAt: at(0),
       ops: [],
       blockedRailsUserIds: [PERSON],
+      blockedLosses: [{ railsUserId: PERSON, at: at(5) }],
     });
     const saved = parsePlan(text);
     assert.deepEqual(saved.blockedRailsUserIds, [PERSON]);
+    assert.deepEqual(saved.blockedLosses, [{ railsUserId: PERSON, at: at(5) }]);
     assert.deepEqual(gateInputsDiff(saved.gateInputs, defaultGateInputs()), [
       "acceptBlockedPeople",
     ]);
-    const file: { gateInputs: Record<string, unknown>; blockedRailsUserIds?: unknown } =
-      JSON.parse(text);
+    const file: {
+      gateInputs: Record<string, unknown>;
+      blockedRailsUserIds?: unknown;
+      blockedLosses?: unknown;
+    } = JSON.parse(text);
     Reflect.deleteProperty(file, "blockedRailsUserIds");
+    Reflect.deleteProperty(file, "blockedLosses");
     Reflect.deleteProperty(file.gateInputs, "acceptBlockedPeople");
     const older = parsePlan(JSON.stringify(file));
-    assert.deepEqual(older.blockedRailsUserIds, []);
+    assert.deepEqual([older.blockedRailsUserIds, older.blockedLosses], [[], []]);
     assert.deepEqual(gateInputsDiff(older.gateInputs, defaultGateInputs()), []);
   });
 });

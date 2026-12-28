@@ -19,6 +19,7 @@ import {
   defaultGateInputs,
   railsIdListSha256,
   type DeltaAnalysis,
+  type ReceiptContext,
 } from "./access-delta-run";
 
 export const NOW = Date.parse("2026-11-19T11:00:00.000Z");
@@ -137,6 +138,7 @@ export function receipt(
   inputs = {},
   appliedOps: Run["plan"]["ops"] = [],
   reviewedOtherRemovals: readonly ManagedOtherRemoval[] = [],
+  reviewedBlockedLosses: ReceiptContext["reviewedBlockedLosses"] = [],
 ) {
   return buildReceipt(result.source, result.analysis, {
     mode: "dry-run",
@@ -150,6 +152,7 @@ export function receipt(
     previousBackingCounts: {},
     appliedOps,
     reviewedOtherRemovals,
+    reviewedBlockedLosses,
   });
 }
 

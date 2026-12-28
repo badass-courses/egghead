@@ -25,6 +25,10 @@ import {
   SIGNIN_LINK_TTL_MS,
   signInLinkNext,
 } from "../apps/web/src/signup/signin-link";
+import {
+  assertPostmarkAccepted,
+  EmailRefusedError,
+} from "../apps/web/src/coursebuilder/email-delivery";
 import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
@@ -34,6 +38,7 @@ import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   continueSignupCheckout,
+  repeatedSignupCheckout,
   openSignupSession,
   type SignupSessionPorts,
   type SignupStripeSession,
@@ -58,6 +63,8 @@ const HMAC = "c".repeat(64);
 const ORIGIN = "https://egghead.example";
 const LINK = "11111111-2222-4333-8444-555555555555.secretsecretsecretsecretsecretsecretsecr000";
 
+/** The marks take a moment to save, so a flow that doesn't wait for one shows. */
+const save = () => new Promise((resolve) => setTimeout(resolve, 5));
 function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = {}) {
   const calls: string[] = [];
   const deps: SignupStartPlanDeps = {
@@ -84,6 +91,18 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
     },
     allowEmail: async (kind, email) => {
       calls.push(`limit:${kind}:${email === EMAIL}`);
+      return true;
+    },
+    emailSent: async () => {
+      await save();
+      calls.push("marked sent");
+    },
+    giveBackEmail: async () => {
+      await save();
+      calls.push("given back");
+    },
+    firstRequest: async (press, email) => {
+      calls.push(`press:${press}:${email === EMAIL}`);
       return true;
     },
     issueCheckoutLink: async (input) => {
@@ -971,6 +990,13 @@ void test("accept: the confirmed, normalised email only; errors name the field, 
     ok: true,
     emailNormalized: EMAIL,
   });
+  const press = "1799999999999-abc123";
+  const accepted = (value: string) =>
+    acceptSignupStart(form({ email: EMAIL, confirmed: "1", press: value }));
+  assert.deepEqual(accepted(press), { ok: true, emailNormalized: EMAIL, press });
+  // Without a usable name the request still counts, like one from an older page.
+  for (const odd of ["", "short", "x".repeat(65), "1799999999999 abc"])
+    assert.deepEqual(accepted(odd), { ok: true, emailNormalized: EMAIL });
   assert.deepEqual(acceptSignupStart(form({ email: EMAIL })), { ok: false, error: "unconfirmed" });
   assert.deepEqual(acceptSignupStart(form({ email: EMAIL, confirmed: "yes" })), {
     ok: false,
@@ -1106,6 +1132,10 @@ function checkoutDeps(
       calls.push(`claim:${token === LINK}`);
       return claimed;
     },
+    repeat: async (token) => {
+      calls.push(`repeat:${token === LINK}`);
+      return null;
+    },
     route: async (email) => {
       calls.push(`route:${email === EMAIL}`);
       return route;
@@ -1223,7 +1253,7 @@ void test("checkout click: an unusable link touches nothing else", async () => {
   assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
     kind: "link_invalid",
   });
-  assert.deepEqual(calls, ["team:false", "claim:false"]);
+  assert.deepEqual(calls, ["team:false", "claim:false", "repeat:false"]);
 });
 
 void test("checkout click: a team checkout that can't be settled yet waits, and the link is not spent", async () => {
@@ -1278,6 +1308,110 @@ void test("checkout click: a refusal records nothing", async () => {
     reason: "already-paid",
   });
   assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("the same click again waits for the first one's page, but eight seconds in all", async () => {
+  const opening = { state: "opening", emailNormalized: EMAIL } as const;
+  /** The page is there from look `ready` on. Every look at the row takes `row` ms, and
+   * every read of the session `stripe` ms and of the order `prices` ms, or its limit if
+   * that comes first. */
+  const wait = async (ready: number, row = 0, stripe = 0, prices = 0) => {
+    let at = 1_000_000;
+    let looks = 0;
+    const limits: number[] = [];
+    const orders: number[] = [];
+    const unread: unknown[] = [];
+    const late = new Error("Request timed out");
+    const outcome = await repeatedSignupCheckout(SELECTION, {
+      live: false,
+      click: async () => {
+        at += row;
+        return ++looks < ready
+          ? opening
+          : {
+              state: "open",
+              emailNormalized: EMAIL,
+              intentId: INTENT,
+              sessionId: "cs_x",
+              clickedAt: new Date(),
+            };
+      },
+      retrieve: async (id, limitMs) => {
+        limits.push(limitMs);
+        at += Math.min(stripe, limitMs);
+        if (stripe >= limitMs) throw late;
+        return page(id);
+      },
+      order: async (_session, limitMs) => {
+        orders.push(limitMs);
+        at += Math.min(prices, limitMs);
+        if (prices >= limitMs) throw late;
+        return { priceId: SELECTION.priceId, stripePriceId: "price_x", country: "US" };
+      },
+      unread: (error) => unread.push(error),
+      route: async () => ({ kind: "cb_new" }),
+      pause: async (ms) => {
+        at += ms;
+      },
+      clock: () => at,
+    });
+    // One report for a repeat that a read error left without an answer, none otherwise.
+    const errors = outcome?.kind === "refused" && limits.length > 0 ? [late] : [];
+    assert.deepEqual(unread, errors);
+    return { outcome, looks, limits, orders, took: at - 1_000_000 };
+  };
+  const page = (id: string): SignupStripeSession => ({
+    ...stripeSession(),
+    id,
+    url: "https://checkout.example/cs_x",
+    status: "open",
+    clientReferenceId: INTENT,
+    metadataIntentId: INTENT,
+    metadataPriceId: SELECTION.priceId,
+    metadataStripePriceId: "price_x",
+    totalCents: 2500,
+    expiresAt: Date.now() / 1000 + CHECKOUT_SESSION_SECONDS,
+  });
+  const redirect = { kind: "redirect", url: "https://checkout.example/cs_x" };
+  const pending = { kind: "refused", reason: "checkout-pending" };
+  // Twice a second.
+  assert.deepEqual(await wait(1), {
+    outcome: redirect,
+    looks: 1,
+    limits: [2000],
+    orders: [4000],
+    took: 0,
+  });
+  assert.deepEqual(await wait(16), {
+    outcome: redirect,
+    looks: 16,
+    limits: [500],
+    orders: [500],
+    took: 7500,
+  });
+  assert.deepEqual(await wait(17), {
+    outcome: pending,
+    looks: 16,
+    limits: [],
+    orders: [],
+    took: 7500,
+  });
+  // Slow reads of the row and of Stripe count too.
+  const slowRow = await wait(99, 600);
+  assert.deepEqual(slowRow.outcome, pending);
+  assert.equal(slowRow.took, 7 * 1100 - 500);
+  const slowStripe = await wait(1, 0, 3100);
+  assert.deepEqual(slowStripe.outcome, pending);
+  assert.deepEqual(slowStripe.limits, [2000, 2000, 2000, 500]);
+  assert.equal(slowStripe.took, 8000);
+  // So do slow reads of the price and the product, with a limit of their own.
+  const slowPrices = await wait(1, 0, 100, 5000);
+  assert.deepEqual(slowPrices.outcome, pending);
+  assert.deepEqual(slowPrices.orders, [4000, 3300]);
+  assert.equal(slowPrices.took, 8000);
+  // Even a look that starts too late asks for a limit Stripe's client accepts.
+  assert.deepEqual((await wait(1, 9000.5, 0)).limits, [1]);
+  assert.deepEqual((await wait(1, 6500.5, 0)).limits, [1499]);
 });
 
 void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {
@@ -1372,6 +1506,7 @@ function stripeWorld(
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
+      totalCents: 2500,
       expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       paymentStarted: false,
       livemode: false,
@@ -2285,6 +2420,7 @@ function stripeSession(): SignupStripeSession {
     metadataIntentId: null,
     metadataPriceId: null,
     metadataStripePriceId: null,
+    totalCents: null,
     expiresAt: 0,
     paymentStarted: false,
     livemode: false,
@@ -2610,9 +2746,48 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
   assert.deepEqual(sent.sent, ["continue_checkout:true"]);
   // Where delivery is switched off it logs the mail instead: the same as sent.
   assert.equal((await sendNow({ kind: "cb_new" }, "suppressed")).result, "sent");
-  // An erased address, or a read-only beta: nothing went.
-  assert.equal((await sendNow({ kind: "cb_new" }, "erased")).result, "refused");
-  assert.equal((await sendNow({ kind: "cb_new" }, "disabled")).result, "refused");
+  assert.equal(sent.calls.includes("given back"), false);
+  // An erased address, or a read-only beta: nothing went, so nothing counts.
+  await mapInOrder(["erased", "disabled"], async (status) => {
+    const none = await sendNow({ kind: "cb_new" }, status);
+    assert.equal(none.result, "refused");
+    assert.equal(none.calls.at(-1), "given back");
+  });
+});
+
+const failsWith = (message: string) => () => Promise.reject(new Error(message));
+const refusedDelivery = async () => Promise.reject(new EmailRefusedError(422));
+void test("send now: an email that certainly didn't go isn't counted", async () => {
+  const start = async (fail: () => Promise<never>, at: "link" | "delivery") => {
+    const { deps, calls } = fakeDeps(
+      { kind: "cb_new" },
+      at === "link" ? { issueCheckoutLink: fail } : {},
+    );
+    await assert.rejects(
+      sendSignupStartNow(
+        { emailNormalized: EMAIL, plan: "annual", quote: NOW_QUOTE, origin: ORIGIN },
+        deps,
+        at === "delivery" ? fail : async () => ({ status: "sent" }),
+      ),
+      /synthetic|status 422/,
+    );
+    return calls.filter((call) => call === "given back" || call === "marked sent");
+  };
+  assert.deepEqual(await start(failsWith("synthetic"), "link"), ["given back"]);
+  assert.deepEqual(await start(refusedDelivery, "delivery"), ["marked sent", "given back"]);
+  // No answer: it may have gone.
+  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent"]);
+});
+
+const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 300, status });
+void test("only a refusal from the mail service proves an email didn't go", () => {
+  assert.doesNotThrow(answer(200));
+  for (const status of [401, 406, 422, 429]) assert.throws(answer(status), EmailRefusedError);
+  for (const status of [408, 500, 503])
+    assert.throws(
+      answer(status),
+      (error: unknown) => error instanceof Error && !(error instanceof EmailRefusedError),
+    );
 });
 
 void test("send now: any other route sends nothing here, and the buyer starts again from pricing", async () => {
@@ -2625,6 +2800,7 @@ void test("send now: any other route sends nothing here, and the buyer starts ag
       const other = await sendNow(route, "sent");
       assert.equal(other.result, "refused");
       assert.deepEqual(other.sent, []);
+      assert.equal(other.calls.at(-1), "given back");
     },
   );
   // Paid meanwhile: the payment note isn't sent from a checkout click either.

@@ -48,6 +48,7 @@ export async function teamAction(
     await deferSignupStart(
       {
         emailNormalized: accepted.emailNormalized,
+        press: accepted.press,
         plan: selection.interval,
         team: selection,
         origin: getSiteUrl(),

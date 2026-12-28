@@ -9,6 +9,7 @@ import {
   getPrivateLearningProgress,
   getPublicLearnerProfile,
 } from "../../src/profile/data";
+import { sharedProfilePath } from "../../src/profile/share-link";
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 
@@ -29,6 +30,7 @@ const completions = [
   },
   { id: "draft", type: "lesson", fields: { state: "draft" }, day: "2026-03-07", shown: false },
   { id: "no-state", type: "lesson", fields: { state: undefined }, day: "2026-03-06", shown: true },
+  { id: "course", type: "course", fields: {}, day: "2026-03-05", shown: true },
   // The only one of its month.
   {
     id: "retired-earlier",
@@ -65,7 +67,14 @@ const completions = [
     day: "2025-09-01",
     shown: false,
   },
-  { id: "course", type: "course", fields: {}, day: "2025-08-01", shown: true },
+  // In no list, but the member did finish it.
+  {
+    id: "unlisted",
+    type: "lesson",
+    fields: { visibility: "unlisted" },
+    day: "2025-08-02",
+    shown: true,
+  },
   // Only a lesson keeps its page when it retires.
   {
     id: "retired-course",
@@ -170,8 +179,9 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
       emailAuthConfigured: true,
     });
     expect(profile?.learning).toMatchObject({ lessonCount: shownLessons.length, courseCount: 1 });
+    // The six newest.
     expect(profile?.learning.recentlyCompleted.map(({ resourceId }) => resourceId)).toEqual(
-      shownAll,
+      shownAll.slice(0, 6),
     );
     expect(profile?.learning.recentlyCompleted[1]).toMatchObject({
       title: "Title of retired",
@@ -186,7 +196,7 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
       lessonCount: shownLessons.length,
       courseCount: 1,
       totalCount: shownAll.length,
-      // March and February 2026, and the course's August.
+      // March and February 2026, and the unlisted lesson's August.
       activeMonthCount: 3,
       // Two retired days count, and the draft's day ends it.
       currentStreakDays: 3,
@@ -209,7 +219,14 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
   });
 
   it("shows the public profile the same lessons and counts", async () => {
-    const profile = await getPublicLearnerProfile(member);
+    vi.stubEnv("SUBSCRIPTION_BUILDER_HMAC_KEY", "a1".repeat(32));
+    const token = sharedProfilePath(member)?.replace("/profile/share/", "") ?? "";
+    const [profile, unmarked] = await Promise.all([
+      getPublicLearnerProfile(token),
+      getPublicLearnerProfile(member),
+    ]);
+    vi.unstubAllEnvs();
+    expect(unmarked).toBeNull();
     expect(profile?.learning).toMatchObject({
       lessonCount: shownLessons.length,
       courseCount: 1,

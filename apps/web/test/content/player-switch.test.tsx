@@ -38,10 +38,6 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => ({ id: "synthetic-user" }),
   getCurrentUserFromRequest: vi.fn(),
 }));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: vi.fn(),
-}));
 vi.mock("../../src/content/lesson-progress-read", () => ({ getLessonProgressSnapshot: vi.fn() }));
 vi.mock("../../src/content/lesson-progress-status", () => ({ LessonProgressStatus: () => null }));
 vi.mock("../../src/content/lesson-playback", () => ({ getLessonPlayback: h.playback }));
@@ -81,6 +77,7 @@ function syntheticLesson(id: string): LessonForPage {
     hasSrt: false,
     state: "published",
     visibilityState: null,
+    unlisted: false,
     hasVideo: true,
     videoPosterUrl: null,
     videoResourceId: null,
@@ -109,6 +106,7 @@ function talkPage(videoHlsUrl: string) {
       description: "",
       body: null,
       canonicalPath: "/synthetic-talk",
+      unlisted: false,
       imageUrl: null,
       mediaUrl: null,
       videoHlsUrl,

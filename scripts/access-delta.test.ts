@@ -32,6 +32,7 @@ import {
   type DeltaOp,
   assertHeldNotOrphaned,
   opPerson,
+  opRow,
   computeDeltaPlan,
   DELTA_OP_KINDS,
   type DeltaOpKind,
@@ -370,6 +371,26 @@ async function managedEndsIn(out: string, name: string) {
   return { ends: value.backingGrants.managedEnds, clock: value.analysisClock };
 }
 
+const idsIn = (rows: unknown) =>
+  new Set(
+    z
+      .array(z.object({ id: z.unknown() }))
+      .catch([])
+      .parse(rows)
+      .map(({ id }) => id),
+  );
+
+/** The rows of `later` that `earlier` has too, and every grant: an undo leaves people and teams. */
+function thoseIn(earlier: Record<string, unknown>[], later: Record<string, unknown>[]) {
+  return later.map(({ table, rows }, index) => ({
+    table,
+    rows:
+      Array.isArray(rows) && /_(?:User|Organization|OrganizationMembership)$/.test(String(table))
+        ? rows.filter((row) => idsIn(earlier[index]?.["rows"]).has(Reflect.get(row, "id")))
+        : rows,
+  }));
+}
+
 /** The plan sha a dry run saved in `out`. */
 async function planShaIn(out: string) {
   return parsePlan(await readFile(path.join(out, "plan.json"), "utf8")).planSha256;
@@ -398,6 +419,9 @@ function oldPlanLine(match: Parameters<typeof backingGrant>[4], id = "7801") {
   const dates = { currentPeriodEnd: "2026-11-30" };
   return JSON.stringify(backingGrant("legacy_subscription", id, "103", dates, match));
 }
+
+const writesFor = (kind: DeltaOpKind) => WHO_AN_OP_IS_ABOUT[kind] === "whom it writes for";
+const closes = (kind: DeltaOpKind) => WHO_AN_OP_IS_ABOUT[kind] === "whose row it closes";
 
 void describe("CLI fixture clock", () => {
   void test("is the identity at the November export anchor", async () => {
@@ -4861,6 +4885,47 @@ void describe(
         assert.equal(drifted.code, 1);
         assert.match(drifted.stderr, /ops the saved plan does not have.*NEW --out folder/s);
 
+        // So does a row of the batch that is written, put back to what it was: --resume
+        // would skip its op.
+        await query("DELETE FROM egghead_Entitlement WHERE id = 'eh_entitlement_cli_drift'");
+        const goOn = () => resume(old, oldOut, ["--expect-plan", oldSha, "--max-export-age", "4h"]);
+        const half = parseCursor(await readFile(path.join(oldOut, "cursor.json"), "utf8"));
+        const putBack = half.undoRows?.find(
+          (row) => row.table === "egghead_User" && row.before === null,
+        );
+        assert.ok(putBack);
+        await query("DELETE FROM egghead_User WHERE id = ?", [putBack.id]);
+        const skipped = await goOn();
+        assert.equal(skipped.code, 1);
+        assert.match(skipped.stderr, /\(1 ops the saved plan does not have\)/);
+
+        // And an undo, by the file it leaves. Without that file the check above still refuses.
+        const undone = await cliRaw(
+          [
+            "--plan",
+            path.join(oldOut, "plan.json"),
+            "--applied",
+            path.join(oldOut, "cursor.json"),
+            "--apply",
+            "--expect-plan",
+            oldSha,
+            "--confirm-database",
+            database,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        // A seat in a team whose grant this half never reached stays.
+        assert.equal(undone.code, 2, undone.stderr);
+        assert.match(undone.stderr, /Left alone: 1 of .*: in_use 1\./);
+        const afterUndo = await goOn();
+        assert.equal(afterUndo.code, 64);
+        assert.match(afterUndo.stderr, /an undo of this import was started.*NEW --out folder/s);
+        await rm(path.join(oldOut, "cursor.json.rollback.json"));
+        const withoutFile = await goOn();
+        assert.equal(withoutFile.code, 1);
+        assert.match(withoutFile.stderr, /ops the saved plan does not have/);
+
         // The collision way out: a NEW --out dry run, then apply that plan.
         await resetToJuly();
         const collisionExport = await writeExportIn(dir, "collide.jsonl", novemberData(), 60_000);
@@ -5169,78 +5234,6 @@ void describe(
       }
     });
 
-    void test("top-up: rollback ignores Vitess copies, refuses app references, restores and reapplies", async () => {
-      await resetToJuly();
-      const undo = await import("../apps/web/src/access/rails-access-delta-rollback");
-      const beforeUndo = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
-      const undoRows = await undo.captureUndo(db, analysis.plan.ops);
-      const applyWithProof = () =>
-        store.applyDeltaOps(db, analysis.plan.ops, cursorFor(analysis.plan.ops), {
-          batchSize: 20,
-          undoRows,
-          now,
-          saveCursor: async (saved) => {
-            assert.ok(saved.undoRows);
-          },
-        });
-      const cursor = await applyWithProof();
-      assert.ok(cursor.undoRows);
-      const afterApply = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-      await undo.rollbackRows(db, cursor.undoRows);
-      assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), afterApply);
-      const created = cursor.undoRows.find(
-        (row) => row.table === "egghead_User" && row.before === null,
-      );
-      assert.ok(created);
-      const suffix = createHash("sha256")
-        .update(`${process.pid}:${Date.now()}`)
-        .digest("hex")
-        .slice(0, 12);
-      const copyTables = [`_vt_vrp_${suffix}_`, `_vt_other_${suffix}`];
-      // Neither an egghead_ allowlist nor an unescaped LIKE '_vt_%' may hide this app table.
-      const appTable = `avt_reference_${suffix}`;
-      const ownedTables: string[] = [];
-      try {
-        await [...copyTables, appTable].reduce(async (previous, table) => {
-          await previous;
-          await query(
-            `CREATE TABLE \`${table}\` (userId varchar(191), invitedById varchar(191), organizationId varchar(191), organizationMembershipId varchar(191))`,
-          );
-          ownedTables.push(table);
-        }, Promise.resolve());
-        await Promise.all(
-          copyTables.map(async (table) => {
-            await query(
-              `INSERT INTO \`${table}\` (userId, invitedById, organizationId, organizationMembershipId) SELECT userId, userId, organizationId, organizationMembershipId FROM egghead_Entitlement`,
-            );
-            assert.ok(
-              (await query(`SELECT userId FROM \`${table}\` WHERE userId = ?`, [created.id]))
-                .length > 0,
-              "Vitess copy contains a reference to a created user",
-            );
-          }),
-        );
-        await query(`INSERT INTO \`${appTable}\` (userId) VALUES (?)`, [created.id]);
-        const withReference = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-        await assert.rejects(undo.rollbackRows(db, cursor.undoRows, true), /new references/);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), withReference);
-        assert.equal((await query(`SELECT userId FROM \`${appTable}\``)).length, 1);
-        await query(`DELETE FROM \`${appTable}\``);
-        // Leave both Vitess copies populated: only real app references should block undo.
-        await undo.rollbackRows(db, cursor.undoRows, true);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), beforeUndo);
-        await Promise.all(
-          copyTables.map(async (table) => {
-            assert.ok((await query(`SELECT userId FROM \`${table}\``)).length > 0);
-          }),
-        );
-        assert.equal((await applyWithProof()).complete, true);
-      } finally {
-        await Promise.all(ownedTables.map((table) => query(`DROP TABLE \`${table}\``)));
-      }
-    });
-
     void test("top-up: CLI canary apply, guarded rollback, and apply again", async () => {
       await resetToJuly();
       const dir = await mkdtemp(path.join(tmpdir(), "access-delta-canary-"));
@@ -5299,10 +5292,37 @@ void describe(
           database,
         ]);
         assert.equal(rolled.code, 0, rolled.stderr);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), beforeCanary);
-        assert.equal((await rollback([])).code, 1, "a second rollback cannot delete anything");
-        const again = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
+        // The account stays without the grant. Everything else is as before.
+        const afterUndo = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        assert.deepEqual(thoseIn(beforeCanary, afterUndo), beforeCanary);
+        assert.equal(
+          (await query("SELECT id FROM egghead_User WHERE id = ?", [ids.user("121")])).length,
+          1,
+        );
+        assert.equal((await rollback([])).code, 0, "a second look finds nothing to do");
+        // That plan would create the account again, so it takes a new dry run.
+        const stale = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
+        assert.equal(stale.code, 64);
+        assert.match(
+          stale.stderr,
+          /--apply: an undo of this import was started.*NEW --out folder/s,
+        );
+        const next = path.join(dir, "plan-2");
+        assert.equal(
+          (await cli(["--export", file, "--out", next, "--only-users", onlyFile])).code,
+          0,
+        );
+        const again = await apply(file, next, [
+          "--expect-plan",
+          await planShaIn(next),
+          "--only-users",
+          onlyFile,
+        ]);
         assert.equal(again.code, 0, again.stderr);
+        const grants = await query("SELECT id FROM egghead_Entitlement WHERE userId = ?", [
+          ids.user("121"),
+        ]);
+        assert.equal(grants.length, 1);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -5450,7 +5470,11 @@ void describe(
           "scripts/access-delta-rollback.ts",
         );
         assert.equal(undone.code, 0, undone.stderr);
-        assert.deepEqual(await images(), july, "back to before the first import");
+        assert.deepEqual(
+          thoseIn(july, await images()),
+          july,
+          "every row of before the first import, and no grant more",
+        );
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -6818,6 +6842,90 @@ void describe(
       assert.equal(user176?.["email"], "u176@example.test");
     });
 
+    void test("blocked people: a loss needs its own yes, and a resume after it still has it", async () => {
+      await teamInDatabase(["170", "171"]);
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-blocked-loss-"));
+      try {
+        // 171 has the team's seat and nothing else, and the team is gone from Rails.
+        await query(
+          "UPDATE egghead_Entitlement SET deletedAt = ? WHERE sourceId = '95170' AND userId IS NOT NULL",
+          [now()],
+        );
+        // Something of 170's that closes last, so a stop after the team's row leaves a rest.
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('eh_entitlement_zz', 'egghead_all_access_subscription', ?, 'rails_legacy_subscription', '78170:170', ?)",
+          [ids.user("170"), JSON.stringify({ railsUserId: "170" })],
+        );
+        const clock = Date.now();
+        await query("UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceId = '95170'", [
+          new Date(clock + 40 * 86_400_000),
+        ]);
+        await block("u171@example.test");
+        const lines = ["170", "171"].map((person) => JSON.stringify(railsUser(person)));
+        const file = await writeExportIn(
+          dir,
+          "gone.jsonl",
+          [...novemberData(), ...lines],
+          0,
+          () => clock,
+        );
+        const chosen = path.join(dir, "only.txt");
+        await writeFile(chosen, "170\n171\n");
+        const out = path.join(dir, "out");
+        const yes = (...entries: string[]) => [
+          "--accept-blocked-people",
+          run.railsIdListSha256(entries),
+        ];
+        const go = (...extra: string[]) =>
+          cliRaw([
+            "--export",
+            file,
+            "--only-users",
+            chosen,
+            ...FIXTURE_ACCEPT_ARGS,
+            "--out",
+            out,
+            ...extra,
+          ]);
+        const said = async (name: string) => {
+          const written: {
+            gate: { failures: string[] };
+            proCrossCheck: { blocked: { access: { losses: unknown } } };
+          } = JSON.parse(await readFile(path.join(out, name), "utf8"));
+          return {
+            failures: written.gate.failures.join(),
+            losses: written.proCrossCheck.blocked.access.losses,
+          };
+        };
+        assert.match((await go(...yes("171"))).stderr, /gate FAIL/);
+        const asked = await said("receipt.json");
+        assert.match(asked.failures, /1 lose Pro access by this plan .*: users 171;/);
+        const accept = yes("171", "loses:171");
+        assert.match((await go(...accept)).stderr, /gate pass/);
+
+        // Stopped right after the team's own grant, which is what takes it.
+        const { ops } = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const [grant] = await query(
+          "SELECT id FROM egghead_Entitlement WHERE sourceId = '95170' AND userId IS NULL",
+        );
+        const at = ops.findIndex((op) => opRow(op)?.id === grant?.["id"]);
+        assert.ok(at >= 0 && at < ops.length - 1);
+        const plan = ["--expect-plan", await planShaIn(out), "--confirm-database", database];
+        const stopped = await go(...accept, ...plan, "--apply", ...oneByOne(String(at + 1)));
+        assert.equal(stopped.code, 3, stopped.stderr);
+        assert.equal(
+          (await runtimeAccess(ids.user("171"), 555, Date.now() + 60_000)).granted,
+          false,
+        );
+        const done = await go(...accept, ...plan, "--resume");
+        assert.equal(done.code, 0, done.stderr);
+        const resumed = await said("resume-receipt.json");
+        assert.deepEqual(resumed, { failures: "", losses: asked.losses });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     void test("blocked people: somebody new on the list stops the apply before it writes, and the next batch", async () => {
       const renewed = await teamInDatabase(["170", "171", "172"]);
       const { ops } = await planFor(renewed);
@@ -7005,12 +7113,13 @@ void describe(
       await block("made@example.test");
       assert.deepEqual((await refused([], make))?.opKeys, [make.key]);
       const analysis = await run.analyzeDatabase(db, renewed, NOW_MS, SMALL);
+      const theirKeys = analysis.plan.ops
+        .filter((entry) => reaches(entry, "171"))
+        .map((entry) => entry.key);
+      assert.ok(theirKeys.length > 0);
       assert.deepEqual(
         analysis.refusedAtApply.accountOpKeys.toSorted(),
-        analysis.plan.ops
-          .filter((entry) => reaches(entry, "171"))
-          .map((entry) => entry.key)
-          .toSorted(),
+        theirKeys.toSorted(),
         "the dry run asks the same",
       );
     });
@@ -7023,16 +7132,26 @@ void describe(
         "SELECT id, organizationId FROM egghead_OrganizationMembership WHERE userId = ?",
         [id],
       );
-      const every = (madeEmail: string) =>
+      assert.ok(grant && seat);
+      const [grantId, seatId] = [String(grant["id"]), String(seat["id"])];
+      const opsFor = (
+        person: string,
+        rows: { grantId: string; seatId: string },
+        madeEmail = "made@example.test",
+      ) =>
         opsOfEveryKind({
-          userId: id,
-          railsUserId: "171",
-          email: "u171@example.test",
-          grantId: String(grant?.["id"]),
-          seatId: String(seat?.["id"]),
-          organizationId: String(seat?.["organizationId"]),
+          userId: ids.user(person),
+          railsUserId: person,
+          email: `u${person}@example.test`,
+          ...rows,
+          organizationId: String(seat["organizationId"]),
           madeEmail,
         });
+      const every = (madeEmail: string) => opsFor("171", { grantId, seatId }, madeEmail);
+      // Only the account is 171's, or only the row: each is enough.
+      const byAccount = opsFor("171", { grantId: "new-grant", seatId: "new-seat" });
+      const byRow = opsFor("170", { grantId, seatId }, "nobody@example.test");
+      const hasRow = (kind: DeltaOpKind) => opRow(byRow[kind]) !== null;
       const image = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
       const erased = "erased@users.invalid";
       type Seen = "blocked" | "account" | null;
@@ -7066,29 +7185,81 @@ void describe(
         }, Promise.resolve());
         assert.deepEqual(await image(), untouched, `${what}: nothing written`);
       };
-      await expectAll("nobody listed", every("made@example.test"), () => null);
+      const theirs = every("made@example.test");
+      await expectAll("nobody listed", theirs, () => null);
+      await expectAll("nobody listed, by the account", byAccount, () => null);
+      await expectAll("nobody listed, by the row", byRow, () => null);
       await block("u171@example.test");
       await block("made@example.test");
-      await expectAll("listed", every("made@example.test"), () => "blocked");
+      await expectAll("listed", theirs, () => "blocked");
+      await expectAll("listed, by the account", byAccount, (kind) =>
+        writesFor(kind) ? "blocked" : null,
+      );
+      await expectAll("listed, by the row", byRow, (kind) => (hasRow(kind) ? "blocked" : null));
       await query("DELETE FROM egghead_ErasureSuppression");
       await query("UPDATE egghead_User SET email = ? WHERE id = ?", [erased, id]);
       await expectAll("emptied", every(erased), () => "account");
-
-      // An erasure deletes the account. What is left of it may still be closed.
-      await query("SET FOREIGN_KEY_CHECKS = 0");
-      await query("DELETE FROM egghead_User WHERE id = ?", [id]);
-      await expectAll("deleted", every(erased), (kind) =>
-        WHO_AN_OP_IS_ABOUT[kind] === "whose row it closes" ? null : "account",
+      // `made@example.test` is nobody's now, so the new account is fine.
+      const madeAside = (kind: DeltaOpKind) => writesFor(kind) && kind !== "user_create";
+      await expectAll("emptied, by the account", byAccount, (kind) =>
+        madeAside(kind) ? "account" : null,
       );
-      // The rows it keeps are on an account of their own, known by its id whatever its address.
+      await expectAll("emptied, by the row", byRow, (kind) => (hasRow(kind) ? "account" : null));
+
+      // The rows an erasure keeps are on an account of their own, known by its id whatever
+      // its address. 171 is an ordinary account here, so only that one can say no.
+      const give = async (userId: string) => {
+        await query("UPDATE egghead_Entitlement SET userId = ? WHERE id = ?", [userId, grantId]);
+        await query("UPDATE egghead_OrganizationMembership SET userId = ? WHERE id = ?", [
+          userId,
+          seatId,
+        ]);
+      };
+      await query("UPDATE egghead_User SET email = 'u171@example.test' WHERE id = ?", [id]);
       await query(
         "INSERT INTO egghead_User (id, email, name, role, fields) VALUES ('erased', 'kept@example.test', 'Erased', 'user', '{}')",
       );
-      await query("UPDATE egghead_Entitlement SET userId = 'erased' WHERE userId = ?", [id]);
-      await query("UPDATE egghead_OrganizationMembership SET userId = 'erased' WHERE userId = ?", [
-        id,
-      ]);
-      await expectAll("kept", every(erased), () => "account");
+      await give("erased");
+      await expectAll("kept", theirs, (kind) => (hasRow(kind) ? "account" : null));
+
+      // An erasure deletes the account. What is left of it may be closed, and nothing else.
+      await give(id);
+      await query("DELETE FROM egghead_User WHERE id = ?", [id]);
+      await expectAll("deleted", every(erased), (kind) => (closes(kind) ? null : "account"));
+      await expectAll("deleted, by the account", byAccount, (kind) =>
+        madeAside(kind) ? "account" : null,
+      );
+      await expectAll("deleted, by the row", byRow, (kind) =>
+        hasRow(kind) && !closes(kind) ? "account" : null,
+      );
+      await DELTA_OP_KINDS.filter(closes).reduce(async (previous, kind) => {
+        await previous;
+        const op = theirs[kind];
+        const isOpen = async () => {
+          const [row] =
+            opRow(op)?.table === "membership"
+              ? await query(
+                  "SELECT JSON_EXTRACT(fields, '$.hasAccountMemberRole') = CAST('true' AS JSON) AS stillOpen FROM egghead_OrganizationMembership WHERE id = ?",
+                  [seatId],
+                )
+              : await query(
+                  "SELECT deletedAt IS NULL AND expiresAt > ? AS stillOpen FROM egghead_Entitlement WHERE id = ?",
+                  [now(), grantId],
+                );
+          return row?.["stillOpen"] === 1;
+        };
+        await query(
+          "UPDATE egghead_Entitlement SET deletedAt = NULL, expiresAt = '2027-02-01' WHERE id = ?",
+          [grantId],
+        );
+        assert.equal(await isOpen(), true, `open before: ${kind}`);
+        await store.applyDeltaOps(db, [op], cursorFor([op]), {
+          batchSize: 1,
+          now,
+          saveCursor: async () => {},
+        });
+        assert.equal(await isOpen(), false, `closed: ${kind}`);
+      }, Promise.resolve());
     });
 
     void test("blocked people: a grant moves neither from nor to somebody on the list", async () => {

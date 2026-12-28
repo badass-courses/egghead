@@ -1512,6 +1512,9 @@ function racingStart(
       classicSells: () => classicSells,
       reserveSend: async () => true,
       allowEmail: async () => true,
+      emailSent: async () => {},
+      giveBackEmail: async () => {},
+      firstRequest: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),
       issueSignInLink: async ({ userId }) => {
@@ -1557,9 +1560,11 @@ void test("M7: a start that read no account before fulfilment committed leaves t
   });
   assert.equal(
     (
-      await rows("SELECT identifier FROM egghead_VerificationToken WHERE identifier = ?", [
-        `signup-checkout:${buyer.identityHmac}`,
-      ])
+      await rows(
+        // The paid click leaves its two-minute mark; no new link beside it.
+        "SELECT identifier FROM egghead_VerificationToken WHERE identifier = ? AND token NOT LIKE 'used:%'",
+        [`signup-checkout:${buyer.identityHmac}`],
+      )
     ).length,
     0,
   );
@@ -1822,6 +1827,7 @@ async function clickAfter(
       lostOffer: (token, now) => store.quotedLinkLostOffer(writer, String(token), now),
       settleTeam: async () => "proceed",
       claim: (linkToken, now) => store.claimSignupCheckoutLink(writer, { linkToken, now }),
+      repeat: async () => assert.fail("repeated"),
       takeForReissue: async () => assert.fail("reissued"),
       reissue: async () => assert.fail("reissued"),
       route: (email) => resolvePaidSignupRouteForTest(email, routeReaders),

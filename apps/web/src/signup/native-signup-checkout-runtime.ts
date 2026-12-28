@@ -1,7 +1,7 @@
 import { MIN_STRIPE_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
 import { matchesDiscountSession } from "@egghead/discounts/stripe";
-import { currentSignupDiscount } from "./signup-discount";
+import { currentSignupDiscount, pinSignupQuote, type SignupQuote } from "./signup-discount";
 import {
   checkSignupCustomer,
   hostedSignupCheckout,
@@ -12,9 +12,11 @@ import {
 import {
   checkoutSupportReference,
   FixedMessageError,
-  reportCheckoutRefused,
   reportSubscriptionAlert,
+  reportSubscriptionWarning,
+  safeErrorSummary,
 } from "../subscriptions/alerts";
+import { reportCheckoutRefused } from "../subscriptions/checkout-refusal-log";
 import {
   builderSignupCheckout,
   expireBuilderSignupCheckout,
@@ -32,11 +34,14 @@ import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
   openSignupSession,
+  repeatedSignupCheckout,
+  within,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
   type SignupCheckoutOpen,
   type SignupCheckoutSelection,
+  type SignupRefused,
   type SignupSessionPorts,
   type SignupStripeSession,
 } from "./native-signup-checkout";
@@ -49,6 +54,7 @@ import {
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
+  repeatedSignupClick,
   reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
   type FoundSignupSession,
@@ -168,17 +174,18 @@ type StripeSession = Pick<
   | "subscription"
   | "payment_intent"
   | "expires_at"
+  | "amount_total"
   | "livemode"
   | "created"
 >;
 
 function readSession(session: StripeSession): SignupStripeSession {
   const stamp = session.metadata?.["egghead_discount"];
-  const terms = stamp ? readDiscount(stamp, session.created, "checkout") : null;
+  const read = stamp ? readDiscount(stamp, session.created, "checkout") : null;
+  const terms = read && matchesDiscountSession(session, read) ? read : null;
   return {
-    ...(stamp !== undefined
-      ? { discountKey: terms && matchesDiscountSession(session, terms) ? discountKey(terms) : null }
-      : {}),
+    ...(stamp !== undefined ? { discountKey: terms ? discountKey(terms) : null } : {}),
+    ...(terms ? { quote: pinSignupQuote(terms) } : {}),
     id: session.id,
     url: session.url,
     status: session.status,
@@ -187,6 +194,7 @@ function readSession(session: StripeSession): SignupStripeSession {
     metadataPriceId: session.metadata?.["priceId"] ?? null,
     metadataStripePriceId: session.metadata?.["stripePriceId"] ?? null,
     expiresAt: session.expires_at,
+    totalCents: session.amount_total,
     paymentStarted: Boolean(session.subscription ?? session.payment_intent),
     livemode: session.livemode,
   };
@@ -377,22 +385,25 @@ export function signupSessionPorts(
 }
 
 /**
- * Open the guest's hosted session with the same price, catalogue and site
- * checks as the signed-in pilot, plus its overlapping-billing read. Then the
- * claim decides: open one session for a new attempt, reuse the recorded one,
- * or replay the attempt another click owns (openSignupSession). Live sessions
- * need the production writer and go through the builder.
+ * What this click buys: the offer, the catalogue, the price on the button and Stripe's
+ * price and product, with the same checks as the signed-in pilot. Read only. A refusal
+ * says why; a price that no longer matches throws.
  */
-export async function openSignupCheckout(
-  claimed: ClaimedSignupCheckout,
+async function signupOrder(
+  services: Services | null,
   selection: SignupCheckoutSelection,
-  services: Services | null = getMembershipServices(),
-  store: SignupAttemptStore = runtimeSignupAttemptStore(),
-): Promise<SignupCheckoutOpen> {
+  quote: SignupQuote | undefined,
+): Promise<
+  | {
+      readonly kind: "order";
+      readonly order: SignupCheckoutOrder;
+      readonly terms: DiscountTerms | undefined;
+    }
+  | SignupRefused
+> {
   const live = services?.configuration.live ?? false;
   if (!services || (live && !productionWriterRequested()))
     return { kind: "refused", reason: "checkout-closed" };
-  const quote = claimed.quote;
   const country = quote ? (selection.discountCountry ?? "US") : selection.country;
   if (
     quote &&
@@ -417,15 +428,38 @@ export async function openSignupCheckout(
     priceId: price.id,
     volume,
   });
-  return openSignupSession(
-    claimed,
-    {
+  return {
+    kind: "order",
+    order: {
       priceId: price.id,
       stripePriceId: stripePrice.id,
       country,
       ...(quote ? { discountKey: quote.key } : {}),
     },
-    signupSessionPorts(services, claimed.intentId, selection.origin, store, volume.terms),
+    terms: volume.terms,
+  };
+}
+
+/**
+ * Open the guest's hosted session once this click's order holds (signupOrder), with the
+ * signed-in pilot's overlapping-billing read. Then the claim decides: open one session
+ * for a new attempt, reuse the recorded one, or replay the attempt another click owns
+ * (openSignupSession). Live sessions need the production writer and go through the
+ * builder.
+ */
+export async function openSignupCheckout(
+  claimed: ClaimedSignupCheckout,
+  selection: SignupCheckoutSelection,
+  services: Services | null = getMembershipServices(),
+  store: SignupAttemptStore = runtimeSignupAttemptStore(),
+): Promise<SignupCheckoutOpen> {
+  const found = await signupOrder(services, selection, claimed.quote);
+  if (found.kind === "refused") return found;
+  if (!services) return { kind: "refused", reason: "checkout-closed" };
+  return openSignupSession(
+    claimed,
+    found.order,
+    signupSessionPorts(services, claimed.intentId, selection.origin, store, found.terms),
   );
 }
 
@@ -442,6 +476,35 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
       return settleGuestTeamAttempt(services, linkToken, now);
     },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
+    repeat: async (linkToken, selection, now, route) => {
+      const services = getMembershipServices();
+      if (!services) return null;
+      return repeatedSignupCheckout(selection, {
+        live: services.configuration.live,
+        click: () => repeatedSignupClick(getMembershipDatabase(), { linkToken, now }),
+        // One try each: the next look is the retry.
+        retrieve: async (sessionId, limitMs) =>
+          readSession(
+            await services.payments.stripe.checkout.sessions.retrieve(
+              sessionId,
+              {},
+              { timeout: limitMs, maxNetworkRetries: 0 },
+            ),
+          ),
+        route,
+        // An ordinary link's form posts no offer, and the claim dropped the stored one.
+        order: async (session, limitMs) => {
+          const found = await within(limitMs, signupOrder(services, selection, session.quote));
+          return found.kind === "refused" ? found : found.order;
+        },
+        unread: (error) => {
+          const { type, code } = safeErrorSummary(error);
+          reportSubscriptionWarning("signup-repeat-unread", { type, code });
+        },
+        pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        clock: () => performance.now(),
+      });
+    },
     lostOffer: async (linkToken, now) =>
       typeof linkToken === "string" && quotedLinkLostOffer(getMembershipDatabase(), linkToken, now),
     takeForReissue: (linkToken, now) =>
