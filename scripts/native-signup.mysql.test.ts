@@ -1462,10 +1462,11 @@ for (const [name, n, patch] of [
     // The first click goes on only once the repeat has seen the old session, and
     // makes the new one only once the repeat has seen none.
     const hold = { until: "" };
-    const seenBy = async (what: string): Promise<void> => {
+    const seenBy = async (what: string, looks = 1000): Promise<void> => {
       if (!hold.until || seen.includes(what)) return;
+      if (looks === 0) throw new Error(`the repeat never saw ${what}`);
       await new Promise((resolve) => setTimeout(resolve, 5));
-      return seenBy(what);
+      return seenBy(what, looks - 1);
     };
     const stripe = fakeStripe({
       beforeRetrieve: () => seenBy(hold.until),
