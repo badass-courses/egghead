@@ -14,6 +14,7 @@ const FOOTER_COLUMNS = [
       { href: "/courses", label: "Courses" },
       { href: "/lessons", label: "Lessons" },
       { href: "/blog", label: "Articles" },
+      { href: "/pricing", label: "Pricing" },
     ],
   },
   {
@@ -57,6 +58,7 @@ function SocialKey({
 }
 
 export function SiteFooter() {
+  const freeMode = isEggheadFreeMode();
   return (
     <div className="px-(--spacing-gutter) pb-10">
       <footer className="mx-auto max-w-[70rem] overflow-hidden rounded-2xl border bg-surface-grad shadow-card">
@@ -72,7 +74,7 @@ export function SiteFooter() {
               two minutes at a time.
             </p>
 
-            {isEggheadFreeMode() ? (
+            {freeMode ? (
               <p className="text-sm text-muted-foreground">
                 <a className="underline" href="mailto:support@egghead.io">
                   support@egghead.io
@@ -121,15 +123,19 @@ export function SiteFooter() {
             {FOOTER_COLUMNS.map((column) => (
               <nav aria-label={column.label} className="space-y-2.5" key={column.label}>
                 <span className="eyebrow block">{column.label}</span>
-                {column.links.map((link) => (
-                  <Link
-                    className="block rounded-md py-1 text-sm font-bold text-muted-foreground hover:text-foreground"
-                    href={link.href}
-                    key={link.href}
-                  >
-                    {link.label}
-                  </Link>
-                ))}
+                {column.links.map((link) =>
+                  freeMode && link.href === "/pricing" ? null : (
+                    <Link
+                      className="block rounded-md py-1 text-sm font-bold text-muted-foreground hover:text-foreground"
+                      href={link.href}
+                      key={link.href}
+                      // Made for each visitor, so nobody loads it before a click.
+                      prefetch={link.href === "/pricing" ? false : null}
+                    >
+                      {link.label}
+                    </Link>
+                  ),
+                )}
               </nav>
             ))}
           </div>

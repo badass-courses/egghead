@@ -815,7 +815,8 @@ it("a plan that can still bill counts before an ended one that isn't theirs", as
     [[second, strangers, runs], [], second.id],
   ];
   expect(await Promise.all(lists.map(read))).toEqual(lists.map(() => "overlap"));
-  // Held at once, not read again until the payment shows up in Stripe's list.
+  // Held at once, not read again until the payment shows up in Stripe's list
+  // ("holds the second plan at once …" in team-checkout.mysql.test.ts).
   expect(await read([[strangers], [], second.id])).toBe("unmatched");
   expect(await read([[strangers], [{ ...endedPlan, id: "sub_old" }]])).toBe("unmatched");
 });

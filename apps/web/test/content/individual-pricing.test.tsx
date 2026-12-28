@@ -71,6 +71,18 @@ vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks
 vi.mock("../../src/subscriptions/billing", () => ({
   membershipIntervalLabel: (interval: string) => interval,
 }));
+// The real form, and what the pricing page gave it.
+const forms = vi.hoisted(() => new Array<{ readonly returnTo?: string | null }>());
+vi.mock("../../src/app/pricing/native-signup-form", async (importOriginal) => {
+  const { NativeSignupForm } =
+    await importOriginal<typeof import("../../src/app/pricing/native-signup-form")>();
+  return {
+    NativeSignupForm: (props: Parameters<typeof NativeSignupForm>[0]) => {
+      forms.push(props);
+      return NativeSignupForm(props);
+    },
+  };
+});
 vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: mocks.products,
   membershipPrices: (product: { prices: unknown[] }) => product.prices,
@@ -530,6 +542,8 @@ it("the way from sign-in to the plans keeps the lesson, and nothing else", async
   expect(await plans(individualPricing("monthly", "start", lesson))).toBe(kept);
   expect(await plans(individualPricing("monthly", "resume", lesson))).toBe(kept);
   expect(await plans(individualPricing("monthly", "start", lesson) + "&ppp=1")).toBe(kept);
+  // Whichever page names one, only a lesson, a course or a playlist counts.
+  expect(await plans(`/profile?returnTo=${lesson}`)).toBe(kept);
   const others = [
     "/",
     "/profile",
@@ -822,6 +836,26 @@ it("keeps the lesson through plan choice, login, an expired session, checkout an
   expect(await page(query)).toContain('href="' + lesson + '"');
 });
 
+it("the pricing page gives the email form the lesson they came from", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const given = async (query: Record<string, string | string[]>) => {
+    forms.length = 0;
+    expect(await page(query)).toContain('id="native-signup-email"');
+    expect(forms).toHaveLength(1);
+    return forms[0]?.returnTo;
+  };
+  const pages = [{}, { checkout: "individual" }, { checkout: "classic", plan: "monthly" }];
+  await mapInOrder(pages, async (query) => {
+    expect(await given({ ...query, returnTo: lesson })).toBe(lesson);
+    expect(await given(query)).toBeNull();
+    expect(await given({ ...query, returnTo: [lesson, lesson] })).toBeNull();
+  });
+  await mapInOrder(invalidReturns, async (value) => {
+    expect(await given({ returnTo: value })).toBeNull();
+  });
+});
+
 it("the page behind the emailed link keeps the lesson, and so does every way back from it", async () => {
   apex();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
@@ -924,7 +958,10 @@ it.each(invalidReturns)(
       <SignupCheckoutPage searchParams={Promise.resolve({ t: "synthetic", ...query })} />,
     );
     expect(guest).toContain("Continue to payment");
-    expect(guest).not.toMatch(/name="(callbackUrl|next|returnTo)"/);
+    expect(guest).not.toMatch(/callbackUrl|name="next"|returnTo/);
+    const spent = await markup(<SignupCheckoutPage searchParams={Promise.resolve(query)} />);
+    expect(spent).toContain("Back to pricing");
+    expect(spent).not.toContain("returnTo");
     mocks.user.mockResolvedValue({
       id: "buyer",
       email: "buyer@example.invalid",

@@ -61,6 +61,7 @@ jobs:
           {
             echo "db-tests=$(changed \
               "apps/web/src/progress/**" \
+              "apps/web/src/app/api/nav-account/route.ts" \
               "apps/web/src/db/**" \
               "apps/web/test/auth/**" \
               "apps/web/vitest.auth.config.ts" \
