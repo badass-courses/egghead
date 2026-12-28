@@ -283,9 +283,15 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription !== null &&
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
+    // With access of another kind (a gift, lifetime) they have what they came for.
+    paymentProblem: currentSubscription?.status === "past_due" && !libraryAccess,
   });
-  // These three show their own way on, and neither the plans nor the links.
-  const settled = panel === "current" || panel === "over-capacity" || panel === "closed";
+  // These show their own way on, and neither the plans nor the links.
+  const settled =
+    panel === "current" ||
+    panel === "over-capacity" ||
+    panel === "payment-problem" ||
+    panel === "closed";
   const showsPlans = panel === "options" && !checkBilling && !unavailablePlan;
   const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
     plans: showsPlans,
@@ -344,6 +350,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             href="/team"
           >
             Choose who keeps a seat
+          </Link>
+        </div>
+      ) : panel === "payment-problem" ? (
+        <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
+          <p className="font-extrabold">Your membership has a payment problem.</p>
+          {/* The profile asks Stripe, so it can say how to pay this plan. */}
+          <Link
+            className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"
+            href="/profile"
+          >
+            Check your membership
           </Link>
         </div>
       ) : panel === "closed" ? (
