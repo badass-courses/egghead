@@ -228,11 +228,12 @@ async function changeCourseBuilderTag(
 export async function addTagToPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'add')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	await db.insert(contentResourceTagTable).values({
 		contentResourceId: postId,
 		tagId,
 	})
+	if (resource.type === 'post') refreshWeb([postId])
 	await writeLegacyTaggingsToEgghead(postId)
 
 	const post = await db.query.contentResource.findFirst({
@@ -266,7 +267,7 @@ export async function addTagToPost(postId: string, tagId: string) {
 export async function setPrimaryTagToPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'primary')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
 	})
@@ -284,6 +285,7 @@ export async function setPrimaryTagToPost(postId: string, tagId: string) {
 			},
 		})
 		.where(eq(contentResource.id, postId))
+	if (resource.type === 'post') refreshWeb([postId])
 }
 
 /**
@@ -293,7 +295,7 @@ export async function setPrimaryTagToPost(postId: string, tagId: string) {
 export async function removeTagFromPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'remove')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
 	})
@@ -306,6 +308,7 @@ export async function removeTagFromPost(postId: string, tagId: string) {
 				eq(contentResourceTagTable.tagId, tagId),
 			),
 		)
+	if (resource.type === 'post') refreshWeb([postId])
 	await writeLegacyTaggingsToEgghead(postId)
 
 	if (post?.fields?.primaryTagId === tagId) {
@@ -407,6 +410,8 @@ export async function updatePostInstructor(postId: string, userId: string) {
 			createdById: userId,
 		})
 		.where(eq(contentResource.id, postId))
+	// Runs after the answer, so also after the way back below.
+	refreshWeb([postId])
 
 	try {
 		await syncEggheadResourceInstructor(postId, userId)
