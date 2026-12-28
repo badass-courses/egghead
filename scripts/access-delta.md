@@ -154,6 +154,8 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
 
    `--resume` runs every check `--apply` runs: the sha, the export age, the gate, and a fresh read. The fresh read may lack ops the stopped run already applied, but any op it plans that the saved plan does not have refuses the resume. Apply and resume write `apply-receipt.json` and `resume-receipt.json`; they never overwrite the reviewed `receipt.json`.
 
+   **Don't resume a plan that an older version of this command made.** Make a new dry run in a new folder, because an older plan doesn't say who loses access.
+
 ### Order for the last import
 
 1. Close the old checkout, so no new plan starts in Rails.
@@ -385,7 +387,7 @@ Somebody is blocked when their address in Rails is on that list, or the address 
 - **A seat on a running plan with other people stops it too** (`seatsOnRunningPlans`). Don't end that plan: take their seat away in Rails, then export and dry-run again. Usually Rails shows somebody else as the owner. `seatsWithoutOwner` names the plans where it shows nobody, so find out who pays before you change anything.
 - `openGrants` lists their other grants and purchases that haven't ended, such as a course they bought. A `legacy_subscription` there has no end date or one ahead, so check in Stripe that nobody still pays for it. They stop nothing; look at them before you say yes.
 - A seat on a managed team that pays doesn't stop the run, because the team pays and not they. They don't get it, and one they have stays as it is. The gate's message and `onPaidManagedTeams` name each person and team, so look at them before you say yes.
-- For the rest, check the list and pass `--accept-blocked-people <blocked.sha256>`. It covers who is left alone and who loses Pro access by this plan (`access.losses`), so a change in either needs a new yes.
+- For the rest, check the list and pass `--accept-blocked-people <blocked.sha256>`. It covers who is left alone and who loses Pro access by this plan (`access.losses`), so a change in either needs a new yes. The dates aren't part of it: if a resume finds that somebody loses it earlier than reviewed, its receipt shows the earlier date.
 
 The gate also fails, without a flag for it, when:
 
