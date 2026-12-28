@@ -18,6 +18,14 @@ const privateAuthHeaders = [
     source,
     headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
   })),
+  // The address of a shared profile opens it.
+  {
+    source: "/profile/share/:path*",
+    headers: [
+      { key: "Referrer-Policy", value: "strict-origin" },
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+    ],
+  },
   // The invitee join link carries its single-use secret in ?t=.
   {
     source: "/team/invite/:token/join",

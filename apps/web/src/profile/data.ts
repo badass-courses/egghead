@@ -25,7 +25,6 @@ import { gravatarUrlForEmail } from "./gravatar";
 import {
   currentLearningStreakDays,
   ownerScopedNameUpdate,
-  parsePublicProfileId,
   projectPublicLearnerProfile,
   requireProfileOwner,
   type ProfileCompletion,
@@ -39,6 +38,7 @@ import {
   type GithubConnectionState,
   type MemberGithubState,
 } from "./github-disconnect";
+import { openSharedProfile, sharedProfilePath } from "./share-link";
 
 type MysqlConnection = Awaited<ReturnType<typeof createLocalMysqlConnection>>;
 
@@ -102,7 +102,8 @@ export type PrivateAccountProfile = {
   name: string | null;
   email: string;
   memberSince: Date | null;
-  publicProfilePath: string;
+  /** Null when there is no key to make a shared link with. */
+  publicProfilePath: string | null;
   githubConnection: GithubConnectionState;
   /** Existing-member mode's own answer. */
   memberGithub: MemberGithubState;
@@ -577,7 +578,7 @@ export async function getPrivateAccountProfile(input: {
     name: identity.user.name,
     email: identity.user.email,
     memberSince: identity.user.createdAt,
-    publicProfilePath: `/profile/${encodeURIComponent(identity.user.id)}`,
+    publicProfilePath: sharedProfilePath(identity.user.id),
     githubConnection: summarizeGithubConnection(identity.accounts, emailSignInAvailable),
     memberGithub: memberGithubState({
       accounts: identity.accounts,
@@ -629,10 +630,9 @@ export async function getPrivateLearningProgress(input: {
   }
 }
 
-export async function getPublicLearnerProfile(
-  candidatePublicId: string,
-): Promise<PublicLearnerProfile | null> {
-  const publicId = parsePublicProfileId(candidatePublicId);
+/** Only the token of a link its owner shared opens anything (share-link.ts). */
+export async function getPublicLearnerProfile(token: string): Promise<PublicLearnerProfile | null> {
+  const publicId = openSharedProfile(token);
   if (!publicId) return null;
 
   const connection = await createLocalMysqlConnection();
@@ -655,10 +655,9 @@ export async function getPublicLearnerProfile(
   }
 }
 
-export async function getPublicProfileGravatarUrl(
-  candidatePublicId: string,
-): Promise<string | null> {
-  const publicId = parsePublicProfileId(candidatePublicId);
+/** Only for the preview image, which is drawn here: the address is made from their email. */
+export async function getPublicProfileGravatarUrl(token: string): Promise<string | null> {
+  const publicId = openSharedProfile(token);
   if (!publicId) return null;
 
   const connection = await createLocalMysqlConnection();

@@ -46,6 +46,16 @@ const nextConfig: NextConfig = {
         source,
         headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
       })),
+      // A shared profile's address opens it, so it isn't sent on to other sites.
+      // strict-origin for the reason below: a browser keeps this page's policy for the
+      // pages opened from it.
+      {
+        source: "/profile/share/:path*",
+        headers: [
+          { key: "Referrer-Policy", value: "strict-origin" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow" },
+        ],
+      },
       // An invitee's join link carries its single-use secret in ?t=.
       // strict-origin sends only the origin as Referer, never the path or
       // query, and keeps a real Origin on the join form's same-origin POST.

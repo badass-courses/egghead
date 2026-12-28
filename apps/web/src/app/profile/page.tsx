@@ -231,23 +231,25 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               </div>
             </div>
 
-            <div className="grid gap-3 lg:justify-items-start">
-              <div>
-                <h2 className="text-lg font-black">Public learning profile</h2>
-                <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-                  Preview and share the learning activity other people can see.
-                </p>
+            {profile.publicProfilePath ? (
+              <div className="grid gap-3 lg:justify-items-start">
+                <div>
+                  <h2 className="text-lg font-black">Public learning profile</h2>
+                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                    Preview and share your learning activity. Anyone with the link can see it.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Link
+                    className="press inline-flex items-center justify-center rounded-lg border border-border-strong bg-surface-grad px-4 py-2 text-sm font-extrabold text-foreground shadow-btn-ghost"
+                    href={profile.publicProfilePath}
+                  >
+                    View public profile
+                  </Link>
+                  <ShareProfileButton path={profile.publicProfilePath} />
+                </div>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <Link
-                  className="press inline-flex items-center justify-center rounded-lg border border-border-strong bg-surface-grad px-4 py-2 text-sm font-extrabold text-foreground shadow-btn-ghost"
-                  href={profile.publicProfilePath}
-                >
-                  View public profile
-                </Link>
-                <ShareProfileButton path={profile.publicProfilePath} />
-              </div>
-            </div>
+            ) : null}
           </div>
         </header>
 
