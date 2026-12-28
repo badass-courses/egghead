@@ -211,7 +211,8 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
               ) : (
                 <Link
                   data-access-cta="login-or-subscribe"
-                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
+                  // The lesson's lasting address, like "Get Pro": pricing takes no other.
+                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.legacyPath }).toString()}`}
                 >
                   Sign in or subscribe
                 </Link>

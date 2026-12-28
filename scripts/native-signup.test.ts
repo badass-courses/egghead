@@ -905,6 +905,37 @@ for (const [selection, query] of [
   });
 }
 
+void test("both emailed links keep the lesson beside the offer, and a team's has none", async () => {
+  const input = {
+    emailNormalized: EMAIL,
+    plan: "monthly",
+    origin: ORIGIN,
+    quote: { selection: "ppp", key: "a".repeat(64), interval: "monthly", total: 1375 },
+    returnTo: "/courses/react/intro",
+  } as const;
+  const link = async (route: SignupRoute, extra: object = {}) => {
+    const mail = await planSignupStartEmail({ ...input, ...extra }, fakeDeps(route).deps);
+    const { searchParams } = new URL(urlOf(mail) ?? "");
+    searchParams.delete("t");
+    return Object.fromEntries(searchParams);
+  };
+  assert.deepEqual(await link({ kind: "cb_new" }), {
+    plan: "monthly",
+    ppp: "1",
+    returnTo: "/courses/react/intro",
+  });
+  assert.deepEqual(await link({ kind: "existing_cb_account" }), {
+    next: "/pricing?checkout=individual&plan=monthly&resume=1&returnTo=%2Fcourses%2Freact%2Fintro&ppp=1",
+  });
+  const team = { quote: undefined, team: { interval: "monthly", quantity: 5 } };
+  const forTeam = await Promise.all([
+    link({ kind: "cb_new" }, team),
+    link({ kind: "existing_cb_account" }, team),
+  ]);
+  assert.match(forTeam[1]?.["next"] ?? "", /team/);
+  for (const query of forTeam) assert.doesNotMatch(JSON.stringify(query), /returnTo/);
+});
+
 // The sign-in link is built on the sign-in origin (the one its click checks),
 // never input.origin. Checkout and support links stay on input.origin.
 const signInOrigin = async () => "https://auth.egghead.example";
@@ -1121,6 +1152,7 @@ function checkoutDeps(
     },
     reissue: async (input) => {
       calls.push(`reissue:${input.emailNormalized === EMAIL}:${input.plan}:${input.quote.key}`);
+      if (input.returnTo) calls.push(input.returnTo);
       if (lost?.sent === "throws") throw new Error("Postmark is unavailable");
       return lost?.sent ?? "sent";
     },
@@ -1142,6 +1174,7 @@ function checkoutDeps(
     },
     restart: async (input) => {
       calls.push(`restart:${input.emailNormalized === EMAIL}:${input.plan}`);
+      if (input.returnTo) calls.push(input.returnTo);
     },
     open: async (_claimed, selection) => {
       calls.push(`open:${selection.priceId}`);
@@ -1181,6 +1214,16 @@ void test("checkout click: a link that lost its offer is sent a new one, checked
     "take:true",
     `reissue:true:monthly:${QUOTE.key}`,
   ]);
+});
+
+void test("checkout click: a new email sent by the click keeps the lesson", async () => {
+  const returnTo = "/lessons/intro~123";
+  const lost = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {});
+  await continueSignupCheckout({ ...lostClick(), returnTo }, lost.deps);
+  assert.equal(lost.calls.at(-1), returnTo);
+  const moved = checkoutDeps({ kind: "existing_cb_account" });
+  await continueSignupCheckout({ linkToken: LINK, selection: SELECTION, returnTo }, moved.deps);
+  assert.equal(moved.calls.at(-1), returnTo);
 });
 
 void test("checkout click: a lost offer that no longer holds leaves the team checkout alone", async () => {

@@ -1082,7 +1082,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(await checkPlayback("pro-lesson", false)).toContain(
       'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fpro-lesson"',
     );
-    const callback = 'href="/login?callbackUrl=%2Fsynthetic-course%2Fpro-lesson"';
+    const callback = 'href="/login?callbackUrl=%2Flessons%2Fpro-lesson"';
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
     expect(await checkPlayback("pro-lesson", false)).toContain(callback);
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");

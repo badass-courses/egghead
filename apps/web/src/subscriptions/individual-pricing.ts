@@ -20,6 +20,21 @@ export function individualPricing(
   );
 }
 
+/** The lesson or course a submitted form came from, if it names exactly one. */
+export function postedReturn(form: Pick<FormData, "getAll">) {
+  const paths = form.getAll("returnTo");
+  return paths.length === 1 ? contentReturnPath(paths[0]) : null;
+}
+
+/** The plans, for someone on the sign-in page who has no account yet. They came from a
+ * lesson, or from pricing with one to go back to: keep it either way. */
+export function plansFromSignIn(callback: string) {
+  const returnTo =
+    contentReturnPath(callback) ??
+    contentReturnPath(new URLSearchParams(callback.split("?")[1]).get("returnTo"));
+  return returnTo ? individualPricing(null, "start", returnTo) : "/pricing";
+}
+
 export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
