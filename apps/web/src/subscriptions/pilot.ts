@@ -4,7 +4,7 @@ import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provid
 import { z } from "zod";
 import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
-import { FixedMessageError, reportUnreadable } from "./alerts";
+import { FixedMessageError, reportSubscriptionAlert, reportUnreadable } from "./alerts";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import {
   guestCustomerIntent,
@@ -118,7 +118,9 @@ async function historyOver(
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
-      page: await stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      page: await readEndedPlan("plans", () =>
+        stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      ),
     })),
   );
   let foundPurchase = false;
@@ -173,22 +175,34 @@ async function historyOver(
 }
 
 const UNREADABLE = {
+  plans: "plans-unreadable",
   charges: "charges-unreadable",
   invoices: "invoices-unreadable",
   owner: "plan-owner-unreadable",
 } as const;
 
-/** A read about an ended plan failed. That is never a no: not "no dispute", not
- * "nothing owed", not "somebody else's plan". */
+/** A read about a customer's plans failed. That is never a no: not "no plan", not
+ * "no dispute", not "nothing owed", not "somebody else's plan". */
 export class EndedPlanUnreadError extends FixedMessageError {
   readonly unread: keyof typeof UNREADABLE;
   constructor(unread: keyof typeof UNREADABLE, cause: unknown) {
-    super("An ended plan's records could not be read");
+    super("A customer's billing records could not be read");
     this.name = "EndedPlanUnreadError";
     this.unread = unread;
     this.cause = cause;
   }
 }
+
+/** Our rows name a customer that Stripe doesn't have. Asking again won't find it, so
+ * a person has to look. */
+export class MissingCustomerError extends FixedMessageError {
+  constructor() {
+    super("A customer on record is missing at Stripe");
+    this.name = "MissingCustomerError";
+  }
+}
+const missingAtStripe = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "resource_missing";
 
 /** Logged here, so that checkout, delivery and the refund tool all say it. */
 export async function readEndedPlan<T>(
@@ -198,6 +212,10 @@ export async function readEndedPlan<T>(
   try {
     return await read();
   } catch (error) {
+    if (missingAtStripe(error)) {
+      reportSubscriptionAlert("plan-customer-missing", { read: what });
+      throw new MissingCustomerError();
+    }
     reportUnreadable(UNREADABLE[what], error);
     throw new EndedPlanUnreadError(what, error);
   }

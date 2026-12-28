@@ -49,6 +49,7 @@ import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 import { productionWriterRequested } from "./production";
 import {
   EndedPlanUnreadError,
+  MissingCustomerError,
   isIndividualSelection,
   membershipPortalConfiguration,
 } from "./pilot";
@@ -546,6 +547,8 @@ export async function createMembershipCheckout(input: {
       if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
       billing = history;
     } catch (error) {
+      if (error instanceof MissingCustomerError)
+        return refuseBuyer("contact-support", "customer-missing");
       if (!(error instanceof EndedPlanUnreadError)) throw error;
       return refuseBuyer("checkout-retry", `${error.unread}-unread`);
     }

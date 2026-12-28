@@ -20,6 +20,8 @@ export type CheckoutRefusalCause =
   | "library-access"
   | "old-site-plan"
   | "old-site-unread"
+  | "customer-missing"
+  | "plans-unread"
   | "charges-unread"
   | "invoices-unread"
   | "owner-unread"

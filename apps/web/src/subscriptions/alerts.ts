@@ -154,7 +154,8 @@ function stringField(value: object, key: string) {
  * never logged.
  */
 export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
-  "An ended plan's records could not be read",
+  "A customer's billing records could not be read",
+  "A customer on record is missing at Stripe",
   // Receipt delivery, journal and handler
   "Receipt suppression key missing or invalid",
   "Receipt suppression lookup unavailable",
