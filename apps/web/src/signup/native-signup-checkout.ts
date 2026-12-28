@@ -199,6 +199,15 @@ export const REPEAT_READ_MS = 2000;
 /** and checking the order, which reads the price and the product there, this long. */
 export const REPEAT_ORDER_MS = 4000;
 
+/** `work`, or an error after `limitMs`. What was asked goes on, and nobody waits for it. */
+export async function within<Result>(limitMs: number, work: Promise<Result>): Promise<Result> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Checkout check took too long")), limitMs);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 export type SignupRepeatPorts = {
   readonly live: boolean;
   /** repeatedSignupClick, as of the moment this repeat arrived. */
