@@ -5279,7 +5279,8 @@ void describe(
         assert.equal((await rollback([])).code, 0, "a second look finds nothing to do");
         // That plan would create the account again, so it takes a new dry run.
         const stale = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
-        assert.equal(stale.code, 1);
+        assert.equal(stale.code, 64);
+        assert.match(stale.stderr, /--apply: this import was undone.*NEW --out folder/s);
         const next = path.join(dir, "plan-2");
         assert.equal(
           (await cli(["--export", file, "--out", next, "--only-users", onlyFile])).code,
