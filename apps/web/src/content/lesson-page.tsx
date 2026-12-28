@@ -68,8 +68,6 @@ function LessonFacts({
   accessRequired: boolean;
   lesson: LessonForPage;
 }) {
-  const transcriptState = lesson.hasTranscript || lesson.hasSrt ? "retained" : "needs_source";
-
   return (
     <dl className="egghead-course-facts" aria-label="Lesson facts">
       {lesson.duration ? (
@@ -87,12 +85,12 @@ function LessonFacts({
           {!accessRequired ? "Free" : lesson.isProContent ? "Pro" : "Included"}
         </dd>
       </div>
-      <div>
-        <dt>Transcript</dt>
-        <dd data-transcript-state={transcriptState}>
-          {transcriptState === "retained" ? "Available" : "Needs source"}
-        </dd>
-      </div>
+      {lesson.hasTranscript || lesson.hasSrt ? (
+        <div>
+          <dt>Transcript</dt>
+          <dd>Available</dd>
+        </div>
+      ) : null}
     </dl>
   );
 }
