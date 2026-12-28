@@ -296,6 +296,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     <section className={subscriptionPanelClassName}>
       <header className="grid gap-3 text-center">
         <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
+        {showsPlans && teamsOpen ? (
+          <p className="font-semibold">
+            {team ? "Just for you? " : "Buying for a team? "}
+            <Link
+              className="underline"
+              href={team ? individualPricing(requested, "start", returnTo) : TEAM_PRICING}
+            >
+              {team ? "See individual plans" : "See Team Pro plans"}
+            </Link>
+          </p>
+        ) : null}
       </header>
       {notice ? (
         <output className="text-center text-sm font-semibold text-muted-foreground">
@@ -391,17 +402,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           </p>
         </div>
       )}
-      {showsPlans && teamsOpen ? (
-        <p className="text-center font-semibold">
-          {team ? "Just for you? " : "Buying for a team? "}
-          <Link
-            className="underline"
-            href={team ? individualPricing(requested, "start", returnTo) : TEAM_PRICING}
-          >
-            {team ? "See individual plans" : "See Team Pro plans"}
-          </Link>
-        </p>
-      ) : null}
     </section>
   );
 }
