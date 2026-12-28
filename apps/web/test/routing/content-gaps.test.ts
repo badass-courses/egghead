@@ -129,9 +129,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2416 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2445 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2416);
+  assert.equal(total, 2445);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
@@ -161,6 +161,31 @@ void test("the 50 busiest gaps reach their audited exact or nearest-page destina
   for (const row of topGapSamples) {
     assert.equal(candidatePath(row.source), row.destination, row.source);
     assert.ok(resolveAppRoute(row.destination), row.destination);
+  }
+});
+
+void test("55 old courses and lessons reach their successor in one redirect", async () => {
+  const successors = z
+    .record(z.string(), z.string())
+    .parse(
+      JSON.parse(
+        await readFile(new URL("./fixtures/content-gap-successors.json", import.meta.url), "utf8"),
+      ),
+    );
+  const pairs = Object.entries(successors);
+  assert.equal(pairs.length, 55);
+  const sources = CONTENT_GAP_REDIRECTS.map(({ source }) => source);
+  for (const [source, target] of pairs) {
+    assert.equal(sources.filter((path) => path === source).length, 1, `${source} is listed once`);
+    // No rule in front of it, and the list answers before any page does.
+    assert.equal(firstMatch(redirects, source), undefined, source);
+    const response = proxy(new NextRequest(`https://egghead.io${source}`));
+    assert.equal(response.status, 307, source);
+    assert.equal(response.headers.get("location"), `https://egghead.io${target}`, source);
+    assert.equal(candidatePath(target), target, "the target isn't redirected");
+    assert.equal(nativeGraph.nativeRedirects[target], undefined, "not by its page either");
+    assert.ok(nativeGraph.terminalPaths.includes(target), target);
+    assert.ok(resolveAppRoute(target), target);
   }
 });
 
