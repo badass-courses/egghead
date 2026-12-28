@@ -3574,6 +3574,9 @@ it("team invite: the click refuses a foreign origin, and does nothing while the 
   ).toBe(403);
   expect((await clickJoin({ t: LINK_SECRET_43, invite }, claim, null)).status).toBe(403);
   vi.stubEnv("EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED", "0");
+  // At once: there is nothing to come back for.
+  const off = await joinOnce({ t: LINK_SECRET_43, invite });
+  expect([off.status, off.headers.get("location")]).toEqual([303, `${BASE}/login`]);
   expect((await clickJoin({ t: LINK_SECRET_43, invite }, claim)).headers.get("location")).toBe(
     `${BASE}/login`,
   );
