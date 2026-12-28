@@ -5,9 +5,15 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 
 import { getCurrentUser } from "../../coursebuilder/current-user";
-import { sendEmail } from "../../coursebuilder/email-delivery";
+import {
+  type OutboundEmail,
+  sendAccountEmail,
+  sendEmail,
+} from "../../coursebuilder/email-delivery";
 import { getSiteUrl } from "../../coursebuilder/stripe-provider";
 import { getEnv } from "../../env";
+import { mysqlSignupRouteReaders } from "../../signup/signup-route";
+import { getMembershipSqlClient } from "../../subscriptions/database";
 import { getSubscriptionStore } from "../../subscriptions/store";
 import { subscriptionCheckoutQuantitySchema } from "../../subscriptions/team-contracts";
 import {
@@ -144,6 +150,16 @@ export async function claimTeamSeat(formData: FormData) {
   redirect("/team?notice=seat-claimed");
 }
 
+/** A lifted address gets its invitation only for an account it has here. Nobody else on the
+ * block list gets one, and the owner reads the same answer for everybody. */
+async function sendInvitation(email: OutboundEmail) {
+  const options = { apiKey: getEnv("POSTMARK_API_KEY") };
+  const { status } = await sendEmail(email, options);
+  if (status !== "erased") return;
+  if (await mysqlSignupRouteReaders(getMembershipSqlClient()).cbUserExists(email.to))
+    await sendAccountEmail(email, options);
+}
+
 export async function inviteTeamMember(formData: FormData) {
   assertTeamWritesAllowed();
 
@@ -172,16 +188,13 @@ export async function inviteTeamMember(formData: FormData) {
   const inviteUrl = new URL(`/team/invite/${token}`, getSiteUrl()).toString();
 
   try {
-    await sendEmail(
-      {
-        from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead development <no-reply@egghead.local>",
-        to: email.data,
-        subject: "Join your egghead team",
-        text: `You've been invited to an egghead team membership. Sign in with this email address and accept your seat: ${inviteUrl}`,
-        html: `<p>You've been invited to an egghead team membership.</p><p><a href="${inviteUrl}">Accept your team seat</a></p><p>Sign in with the email address that received this invitation.</p>`,
-      },
-      { apiKey: getEnv("POSTMARK_API_KEY") },
-    );
+    await sendInvitation({
+      from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead development <no-reply@egghead.local>",
+      to: email.data,
+      subject: "Join your egghead team",
+      text: `You've been invited to an egghead team membership. Sign in with this email address and accept your seat: ${inviteUrl}`,
+      html: `<p>You've been invited to an egghead team membership.</p><p><a href="${inviteUrl}">Accept your team seat</a></p><p>Sign in with the email address that received this invitation.</p>`,
+    });
   } catch {
     redirect("/team?error=invite-email-failed");
   }

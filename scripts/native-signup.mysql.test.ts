@@ -615,7 +615,7 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
 const minutesAgo = (minutes?: number) =>
   minutes === undefined ? null : new Date(Date.now() - minutes * 60_000);
 
-void test("who the pricing page's form may email when an address was suppressed", async () => {
+void test("who the pricing page's form and an invitation's button may email when an address was suppressed", async () => {
   const previous = { ...process.env };
   const realFetch = globalThis.fetch;
   const sent: { to: string; subject: string }[] = [];
@@ -642,6 +642,8 @@ void test("who the pricing page's form may email when an address was suppressed"
     const { sendEmail, sendAccountEmail } =
       await import("../apps/web/src/coursebuilder/email-delivery");
     const { existingUserId, issueSignInLink } = await import("../apps/web/src/signup/signin-link");
+    const { planTeamInviteSignIn, sendTeamInviteSignInEmail } =
+      await import("../apps/web/src/subscriptions/team-invite-signin");
     const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
     await db.query(
       "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261215T110000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
@@ -687,6 +689,30 @@ void test("who the pricing page's form may email when an address was suppressed"
       const delivery = plan ? (await deliverSignupStartEmail(plan, email)).status : null;
       return { made, delivery, subjects: sent.map((mail) => mail.subject) };
     };
+    /** "Email me a link" on a team invitation to this address: what goes out. */
+    const invited = async (email: string) => {
+      sent.length = 0;
+      const plan = await planTeamInviteSignIn(
+        {
+          inviteToken: "synthetic-invite",
+          invite: { subscriptionId: "synthetic-team", email },
+          origin: "https://egghead.example",
+        },
+        {
+          inviteState: async () => "open",
+          route: (emailNormalized) =>
+            resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, readers),
+          existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
+          holdsSeat: async () => false,
+          issueSignInLink: (input) => issueSignInLink(db, input),
+          issueInviteLink: async () => "synthetic-secret",
+          reserveSend: async () => true,
+          now: () => new Date(),
+        },
+      );
+      if (plan) await sendTeamInviteSignInEmail(plan, email);
+      return [plan?.kind ?? null, sent.length];
+    };
     const account = (id: string, email: string) =>
       db.query("INSERT INTO egghead_User (id, email, name) VALUES (?, ?, 'Synthetic')", [
         id,
@@ -715,10 +741,12 @@ void test("who the pricing page's form may email when an address was suppressed"
       delivery: "sent",
       subjects: ["Continue to your egghead membership"],
     });
+    assert.deepEqual(await invited("nobody@example.invalid"), ["team_invite_join", 1]);
     const open = "lifted-member@example.invalid";
     await account("lifted-member", open);
     await listed(open, { lifted: 5 });
     assert.deepEqual(await start(open), signIn);
+    assert.deepEqual(await invited(open), ["team_invite_sign_in", 1]);
     // We have a payment of theirs: they hear of it, and get no link.
     assert.deepEqual(await start(open, true), {
       made: [],
@@ -752,6 +780,7 @@ void test("who the pricing page's form may email when an address was suppressed"
       await listed(email, row);
       assert.deepEqual(await start(email), nothing, why);
       assert.deepEqual(await start(email, true), nothing, why);
+      assert.deepEqual(await invited(email), [null, 0], why);
       // The sender asks for itself, whatever was planned. Only the plan knows of accounts.
       const mail = { from: "f@example.invalid", to: email, subject: "s", text: "t", html: "h" };
       const { status } = await sendAccountEmail(mail, { apiKey: "synthetic", log: () => {} });
@@ -761,8 +790,10 @@ void test("who the pricing page's form may email when an address was suppressed"
     // Their account was deleted since, with the block or without it.
     await db.query("DELETE FROM egghead_User WHERE id = 'lifted-before'");
     assert.deepEqual(await start(before), nothing);
+    assert.deepEqual(await invited(before), [null, 0]);
 
-    // A lift opens those two emails and no other, not even another one of the form's.
+    // A lift opens those three emails and no other, not even another one of the form's or
+    // the button's.
     sent.length = 0;
     const mail = { from: "f@example.invalid", to: open, subject: "s", text: "t", html: "h" };
     const options = { apiKey: "synthetic", log: () => {} };
@@ -773,6 +804,11 @@ void test("who the pricing page's form may email when an address was suppressed"
       async (kind) =>
         assert.deepEqual(await deliverSignupStartEmail({ kind, url }, open), { status: "erased" }),
     );
+    await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open);
+    await mapInOrder(["team_invite_help", "team_invite_unavailable"] as const, (kind) =>
+      sendTeamInviteSignInEmail({ kind }, open),
+    );
+    assert.deepEqual(sent, []);
     // A block that lands after the plan was made still stops it.
     await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
       await signupIdentityHmac(open),
@@ -780,6 +816,8 @@ void test("who the pricing page's form may email when an address was suppressed"
     assert.deepEqual(await deliverSignupStartEmail({ kind: "sign_in", url }, open), {
       status: "erased",
     });
+    await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open);
+    assert.deepEqual(sent, []);
     // Without the key nobody can be looked up, so nothing goes.
     Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
     const refused = await deliverSignupStartEmail(
