@@ -12,7 +12,8 @@ const MARKER = "again";
  *
  * So the first request only sends the browser back to the same address. It reads and
  * spends nothing, whatever the link is, and can arrive any number of times. The request
- * that spends the link then follows on a connection that has just answered. Null once the
+ * that spends the link then normally follows on a connection that has just answered. A
+ * connection lost during that second request can still waste the link. Null once the
  * marker is there. 307 repeats a POST with its body and Origin.
  */
 export function signInHop(request: Request, path: SignInLinkPath) {
