@@ -7,7 +7,7 @@ import { getEggheadMysqlPool } from "../db/local-docker";
 import { knownErrorCode } from "../db/known-error-code";
 import { stripeSubscriptionGrantsAccess } from "./access";
 import { adoptedOwnerPortal } from "./adopted-portal";
-import { guestOwnerPortal, isGuestPlan } from "./guest-portal";
+import { guestOwnerPortal, isGuestPlan, ownsNativePlan } from "./guest-portal";
 import {
   cancelable,
   getImportedMembership,
@@ -406,20 +406,14 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
           },
           getEggheadMysqlPool(),
         );
-      return flow
-        ? await membershipPortal(
-            membership.paymentsAdapter.stripe,
-            customerId,
-            subscriptionId,
-            userId,
-            flow,
-          )
-        : await membershipPortal(
-            membership.paymentsAdapter.stripe,
-            customerId,
-            subscriptionId,
-            userId,
-          );
+      return await membershipPortal(
+        membership.paymentsAdapter.stripe,
+        customerId,
+        subscriptionId,
+        userId,
+        flow,
+        () => ownsNativePlan({ userId, customerId, subscriptionId }, getEggheadMysqlPool()),
+      );
     }
     // Only the production writer opens the cancel flow: it alone runs the
     // adopted and teammate checks and pins the cancel profile.

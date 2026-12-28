@@ -57,16 +57,6 @@ export function reportSubscriptionWarning(code: string, detail: Detail = {}) {
   console.warn(`[egghead-subscriptions] warning=${code} ${JSON.stringify(detail)}`);
 }
 
-/** A buyer turned away: what they were told, and the rule behind it. A line that
- * can't be logged never changes that answer. */
-export function reportCheckoutRefused(reason: string, cause: string) {
-  try {
-    reportSubscriptionWarning("checkout-refused", { reason, cause });
-  } catch {
-    // The buyer still gets their answer.
-  }
-}
-
 /** Record something worth a human look that does not stop the event. */
 export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
@@ -146,6 +136,7 @@ function stringField(value: object, key: string) {
  * never logged.
  */
 export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
+  "The customer's charges could not be read",
   // Receipt delivery, journal and handler
   "Receipt suppression key missing or invalid",
   "Receipt suppression lookup unavailable",
