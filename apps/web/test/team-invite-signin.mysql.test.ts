@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { z } from "zod";
@@ -24,6 +24,7 @@ import {
   identityTokenIdentifiers,
   sendWindowIdentifier,
 } from "../src/signup/native-signup-identifiers";
+import { deferSignupStart, sendSignupStartNow } from "../src/signup/native-signup-defer";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
@@ -54,6 +55,13 @@ vi.mock("../src/db/auth-database", async () => {
     },
   };
 });
+// The work after the response, run by the test.
+const deferred = vi.hoisted(() => [] as (() => Promise<void>)[]);
+vi.mock("next/server", async (original) => ({
+  ...(await original<object>()),
+  after: (task: () => Promise<void>) => void deferred.push(task),
+}));
+vi.mock("../src/server/beta-auth-storage", () => ({ createDeferredLoginOnlyStorage: () => ({}) }));
 vi.mock("../src/subscriptions/write-policy", async (original) => ({
   ...(await original<object>()),
   assertTeamWritesAllowed: () => localOnly(),
@@ -1027,6 +1035,123 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(await left("checkout")).toEqual([true, true, false, false]);
     expect(await left("payment")).toEqual([true, true, true, false]);
     warned.mockRestore();
+  });
+
+  describe("the whole start, with only the mail service's answer made up", () => {
+    const POSTMARK = "https://api.postmarkapp.com/email";
+    const answers = {
+      "422": async () => new Response(null, { status: 422 }),
+      "408": async () => new Response(null, { status: 408 }),
+      "500": async () => new Response(null, { status: 500 }),
+      "no answer": async () => Promise.reject(new Error("synthetic")),
+    } as const;
+    const people = {
+      "a new address": {
+        route: { kind: "cb_new" },
+        before: async () => {},
+        subject: "Continue to your egghead membership",
+      },
+      "an existing account": {
+        route: { kind: "existing_cb_account" },
+        before: async (email: string) => {
+          await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+            randomUUID(),
+            email,
+          ]);
+        },
+        subject: "Sign in to egghead",
+      },
+      "someone whose payment we have": {
+        route: { kind: "cb_new" },
+        before: async (email: string) => {
+          await pool().query(
+            "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, expiresAt) VALUES (?, ?, 'parked', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 DAY))",
+            [await signupIdentityHmac(email), randomUUID()],
+          );
+        },
+        subject: "We received your egghead payment",
+      },
+    } as const;
+    const cases = Object.entries(people).flatMap(([person, who]) =>
+      Object.entries(answers).map(([answer, reply]) => ({ person, who, answer, reply })),
+    );
+
+    /** One person's starts. `press` is one request, as the form's action starts it: true
+     * when it reached the mail service. */
+    function starts(route: SignupRoute) {
+      const email = `flow-${randomUUID()}@example.invalid`;
+      vi.stubEnv("SEND_EMAILS", "true");
+      vi.stubEnv("POSTMARK_API_KEY", "synthetic");
+      vi.stubEnv("POSTMARK_FROM_EMAIL", "egghead <no-reply@example.invalid>");
+      const post = vi.fn<typeof fetch>(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", post);
+      const warned = warnings();
+      const failed = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => {
+        for (const spy of [warned, failed]) spy.mockRestore();
+        vi.unstubAllGlobals();
+        vi.stubEnv("SEND_EMAILS", undefined);
+      });
+      const input = {
+        emailNormalized: email,
+        plan: "annual",
+        origin: "https://egghead.example",
+      } as const;
+      const own = () => ({
+        ...runtimeSignupStartDeps(),
+        route: async () => route,
+        classicSells: () => false,
+      });
+      const press = async (name: string) => {
+        const already = post.mock.calls.length;
+        await deferSignupStart({ ...input, press: name }, own);
+        await mapInOrder(deferred.splice(0), (task) => task());
+        return post.mock.calls.length - already === 1;
+      };
+      return { email, post, failed, press, input, own };
+    }
+
+    it.each(cases)("$person, and $answer", async ({ who, answer, reply }) => {
+      const { email, post, failed, press } = starts(who.route);
+      await who.before(email);
+      post.mockImplementationOnce(reply);
+      expect(await press("the-first-press-of-it")).toBe(true);
+      expect(failed.mock.calls).toEqual([
+        ["[signup] Native signup email failed alert=signup-email-failed"],
+      ]);
+      // The browser sends the same request again.
+      expect(await press("the-first-press-of-it")).toBe(answer === "422");
+      expect(await press("the-first-press-of-it")).toBe(false);
+      // Three emails that went, or may have, and then no more.
+      const later = ["a-second-press-of-it", "a-third-press-of-it", "a-fourth-press-of-it"];
+      expect(await mapInOrder(later, press)).toEqual([true, true, false]);
+      expect(failed).toHaveBeenCalledOnce();
+      expect(new Set(post.mock.calls.map(([url]) => url))).toEqual(new Set([POSTMARK]));
+      const sent = z.object({ To: z.literal(email), Subject: z.literal(who.subject) });
+      for (const [, request] of post.mock.calls)
+        sent.parse(JSON.parse(z.string().parse(request?.body)));
+    });
+
+    it("someone we can't sell to: only a note that may have gone uses up its five minutes", async () => {
+      const { post, press, input, own } = starts({
+        kind: "rails",
+        reason: "live_rails_subscription",
+      });
+      // A click on an old link sends them back to pricing, with nothing sent.
+      const quote = {
+        selection: "sale",
+        key: "a".repeat(64),
+        interval: "annual",
+        total: 8250,
+      } as const;
+      expect(await sendSignupStartNow({ ...input, quote }, own())).toBe("refused");
+      expect(post).not.toHaveBeenCalled();
+      post.mockImplementationOnce(answers["422"]);
+      expect(await press("the-first-press-of-it")).toBe(true);
+      post.mockImplementationOnce(answers["500"]);
+      expect(await press("a-second-press-of-it")).toBe(true);
+      expect(await press("a-third-press-of-it")).toBe(false);
+    });
   });
 
   it("a slot that can't be given back doesn't keep the press", async () => {

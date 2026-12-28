@@ -45,6 +45,7 @@ import { sequence } from "./erasure-cb-sequence";
 import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
 import {
   identityTokenIdentifiers,
+  isSendWindowRow,
   sendWindowIdentifier,
   signupCheckoutIdentifier,
 } from "../apps/web/src/signup/native-signup-identifiers";
@@ -3938,7 +3939,9 @@ const MARKERS = [
   ["signin-link-send", "sent-1"],
   ["signin-link-send", "sent-3"],
   ["payment-note-send", "sent-1"],
-  ["signup-form-send", "sent"],
+  // A press of the form names its own, and one whose email went has two.
+  ["signup-form-send", sha("held:one-press")],
+  ["signup-form-send", sha("sent:one-press")],
 ] as const;
 const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
   sequence(MARKERS, async ([purpose, token]) => {
@@ -3952,9 +3955,12 @@ const markerRows = async (f: Awaited<ReturnType<typeof setup>>) =>
   (
     await queryRows(
       f.db,
-      "SELECT DISTINCT identifier FROM egghead_VerificationToken WHERE token LIKE 'sent%' ORDER BY identifier",
+      "SELECT DISTINCT identifier FROM egghead_VerificationToken ORDER BY identifier",
     )
-  ).map((row) => z.object({ identifier: z.string() }).parse(row).identifier);
+  )
+    .map((row) => z.object({ identifier: z.string() }).parse(row))
+    .filter(isSendWindowRow)
+    .map((row) => row.identifier);
 void test("send limits: an erased member's markers go, for every address a sign-up linked to them, and nobody else's", async () =>
   fixture(async (f) => {
     await addNativeSignup(f);
