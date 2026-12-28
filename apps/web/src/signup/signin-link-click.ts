@@ -7,6 +7,7 @@ import {
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
+import { signInHop } from "./signin-hop";
 import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
 import { runtimeSignInOrigin } from "./signin-origin";
 
@@ -30,7 +31,8 @@ function verificationFailed(origin: string) {
 /**
  * POST /signin/link/continue: the button on a native-signup sign-in link.
  *
- * The link row is burned first. Its user then gets a login-only token pair,
+ * The first request only sends the browser back here (signInHop). On the second, the link
+ * row is burned first. Its user then gets a login-only token pair,
  * minted in the request phase through the one typed exemption, which refuses
  * the erasure sentinel. The real Auth.js email callback then runs in-process
  * with it and applies the configured eligibility (suppression, user binding),
@@ -49,6 +51,8 @@ export async function handleSignInLinkPost(
   if (!signInLinksAvailable()) return noStore(Response.redirect(new URL("/login", origin), 303));
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+  const hop = signInHop(request, "/signin/link/continue");
+  if (hop) return hop;
   const finish = admitLoginOnlyRequest();
   if (!finish)
     return Response.json(

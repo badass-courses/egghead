@@ -15,6 +15,8 @@ import {
 export const BUILDER_HOST = "https://builder.egghead.io";
 export const MEMBER_PATH = "/api/egghead/membership";
 export const SETUP_PATH = "/api/egghead/membership-setup";
+// Not a payment: signed the same way, with a key of its own (content-refresh.ts).
+export const CONTENT_REFRESH_PATH = "/api/content-refresh";
 export const MAX_REQUEST_BYTES = 4096;
 
 type TeamTerms = {
@@ -139,7 +141,7 @@ export type MembershipRequest =
    */
   | { action: "signup-expire"; signupIntentId: string; sessionId: string };
 
-type Path = typeof MEMBER_PATH | typeof SETUP_PATH;
+type Path = typeof MEMBER_PATH | typeof SETUP_PATH | typeof CONTENT_REFRESH_PATH;
 
 function digest(key: string, path: Path, at: string, requestId: string, body: string) {
   const hash = createHash("sha256").update(body).digest("hex");
