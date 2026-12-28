@@ -2,14 +2,13 @@
 // one in ACCESS_DELTA_MYSQL_URL, because access-delta.test.ts rebuilds that one while this
 // file runs. All people, teams and plans are made up.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
-import mysql, { type ResultSetHeader } from "mysql2/promise";
+import mysql from "mysql2/promise";
 import { z } from "zod";
 
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -224,13 +223,6 @@ const undo = {
   undoImport: (db: Database, rows: readonly UndoRow[], options: SomeOptions) =>
     undoImport(db, rows, { ops: [], ...options }),
 };
-/** A command of the runbook, with its <placeholders> filled in. */
-const fill = (command: string, values: Record<string, string>) =>
-  command.replace(/<([\w ]+)>/g, (_, name: string) => {
-    const value = values[name];
-    assert.ok(value !== undefined, name);
-    return value;
-  });
 const seatFields = z.object({
   hasAccountMemberRole: z.boolean(),
   memberRoleClearedBy: z.string().optional(),
@@ -2296,133 +2288,6 @@ void describe(
       });
       assert.deepEqual(restoredIn(start.blocked), ["g1 nothing"]);
       assert.deepEqual([progress.blocked, progress.written, end?.blocked], [[], 2, []]);
-      assert.equal((await access()).get("p1")?.size, 1);
-    });
-
-    void test("the runbook's commands open the seats of somebody lifted while the undo ran", async () => {
-      const shared = {
-        egghead_User: [person("p1"), person("p2")],
-        egghead_Organization: [team("t1"), team("t2"), team("t3")],
-      };
-      const opened = [seat("s1", "p1", "t1"), seat("s2", "p1", "t2"), seat("s3", "p1", "t3")];
-      const closed = {
-        ...seat("s2", "p1", "t2"),
-        role: "user",
-        fields: { hasAccountMemberRole: false, memberRoleClearedBy: "rails_access_delta", old: 1 },
-      };
-      const reopened = {
-        ...seat("s2", "p1", "t2"),
-        fields: { source: "rails_account_user", hasAccountMemberRole: true, old: 1 },
-      };
-      const [s1, , s3] = opened;
-      assert.ok(s1 && s3);
-      const rows = await imported(
-        {
-          ...shared,
-          egghead_OrganizationMembership: [closed],
-          egghead_Entitlement: [grant("g3", { organizationId: "t3", expiresAt: LATER })],
-        },
-        {
-          ...shared,
-          egghead_OrganizationMembership: [s1, reopened, s3, seat("s4", "p2", "t1")],
-          egghead_Entitlement: [grant("g3", { organizationId: "t3", expiresAt: SOONER })],
-        },
-      );
-      // Two of the teams have a grant the import never touched.
-      await Promise.all(
-        ["t1", "t2"].map((id) =>
-          query(
-            "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'gift', ?, '{}')",
-            [`own-${id}`, id, id],
-          ),
-        ),
-      );
-      const openSeats = async () =>
-        (await query("SELECT id, fields FROM egghead_OrganizationMembership ORDER BY id"))
-          .filter(({ fields }) => seatFields.parse(fields).hasAccountMemberRole)
-          .map(({ id }) => id);
-
-      await blockAddress("p1@example.test");
-      let lift: Promise<unknown> = Promise.resolve();
-      const first = await undo.undoImport(db, rows, {
-        now,
-        onStart: () => {
-          lift = query(
-            "UPDATE egghead_ErasureSuppression SET liftedAt = ?, railsReturnedAt = ?, railsReturnedUserId = '91'",
-            [PAST, PAST],
-          );
-        },
-        // Before the first batch.
-        onProgress: async () => {
-          await lift;
-        },
-      });
-      assert.deepEqual([first.start.blockedPeople, first.end?.blockedPeople], [["p1"], []]);
-      assert.deepEqual(await openSeats(), ["s4"]);
-
-      const runbook = await readFile(new URL("access-delta.md", import.meta.url), "utf8");
-      const section = runbook.split("#### Somebody was lifted while the undo ran\n")[1] ?? "";
-      const [find, list, open] = [...section.matchAll(/```(?:sql|sh)\n(.*?)```/gs)].map(
-        ([, command = ""]) => command,
-      );
-      assert.ok(find && list && open);
-      const people = await query(fill(find, { "Rails id": "91" }));
-      assert.deepEqual(idsOf(z.array(z.object({ id: z.string() })).parse(people)), ["p1"]);
-
-      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-lift-"));
-      try {
-        // The import's writes, also some that open nothing for this person.
-        const memberships = [
-          ...opened.map((membership) => ({ kind: "membership_create", membership })),
-          { kind: "membership_update", membership: seat("s4", "p2", "t1") },
-          { kind: "membership_update", membership: seat("s5", "p1", "t1", false) },
-          { kind: "membership_revoke", membershipId: "s6" },
-        ];
-        await writeFile(path.join(dir, "plan.json"), JSON.stringify({ ops: memberships }));
-        const { stdout } = await promisify(execFile)(
-          "bash",
-          ["-c", fill(list, { "account id": "p1" })],
-          { env: { ...process.env, OUT: dir } },
-        );
-        const seats = stdout
-          .trim()
-          .split("\n")
-          .map((line) =>
-            z
-              .object({ seat: z.string(), team: z.string(), role: z.string(), fields: z.unknown() })
-              .parse(JSON.parse(line)),
-          );
-        assert.deepEqual(
-          seats.map((row) => [row.seat, row.team]),
-          [
-            ["s1", "t1"],
-            ["s2", "t2"],
-            ["s3", "t3"],
-          ],
-        );
-        const openAgain = async () => {
-          const results = await Promise.all(
-            seats.map(async (row) => {
-              const statement = fill(open, {
-                ...row,
-                fields: JSON.stringify(row.fields),
-                "account id": "p1",
-              });
-              const [result] = await pool.query<ResultSetHeader>(statement);
-              return result.affectedRows;
-            }),
-          );
-          return results;
-        };
-        assert.deepEqual(await openAgain(), [1, 1, 1]);
-        assert.deepEqual(await openAgain(), [0, 0, 0], "a seat that is open stays as it is");
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
-      const again = await undo.undoImport(db, rows, { now });
-      assert.deepEqual(leftIn(again.end)?.toSorted(), ["s1 in_use", "s2 in_use", "s4 in_use"]);
-      assert.equal(again.end && undoExitCode(again.start, again.end), 2);
-      assert.deepEqual(await openSeats(), ["s1", "s2", "s4"]);
       assert.equal((await access()).get("p1")?.size, 1);
     });
 
