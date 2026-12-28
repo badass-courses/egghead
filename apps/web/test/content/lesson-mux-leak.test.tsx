@@ -67,6 +67,7 @@ vi.mock("../../src/content/lesson-transcript", () => ({
   getLessonVideoTranscript: async () => null,
 }));
 // Client components ("use client" modules) become markers whose props land in the output.
+vi.mock("skullet/react", () => ({ SkeletonBox: h.client("SkeletonBox") }));
 vi.mock("../../src/content/lesson-mux-player", () => ({
   LessonMuxPlayer: h.client("LessonMuxPlayer"),
 }));

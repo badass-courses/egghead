@@ -1,3 +1,4 @@
+import { WorkshopLoading } from "../../../workshops/workshop-loading";
 import type { Metadata } from "next";
 import { isEggheadFreeMode } from "../../../../free-mode";
 import { notFound } from "next/navigation";
@@ -46,7 +47,7 @@ async function WorkshopDraft({ params }: { params: Promise<{ id: string }> }) {
 
 export default function WorkshopDraftPage(props: { params: Promise<{ id: string }> }) {
   return (
-    <Suspense fallback={<output>Loading workshop…</output>}>
+    <Suspense fallback={<WorkshopLoading />}>
       <WorkshopDraft {...props} />
     </Suspense>
   );
