@@ -1,4 +1,4 @@
-import { allowEmail } from "../coursebuilder/send-window";
+import { emailLimit } from "../coursebuilder/send-window";
 import {
   deferLoginOnlyNotSent,
   deferLoginOnlyToken,
@@ -139,6 +139,7 @@ export function createDeferredLoginOnlyStorage() {
     isSuppressed: createLoginOnlySuppressionCheck(client),
     getUserByEmail: createLoginOnlyEligibilityLookup(client),
   };
+  const limit = emailLimit(client);
   return {
     isSuppressed: reader.isSuppressed,
     getUserByEmail: (email: string) => eligibleUser(email, reader),
@@ -150,13 +151,20 @@ export function createDeferredLoginOnlyStorage() {
         return false;
       }
       // Only a member's address is ever counted. Past the limit no link is made.
-      if (!(await allowEmail(client, "signin", token.identifier, new Date()))) {
+      if (!(await limit.allow("signin", token.identifier, new Date()))) {
         reportSignInEmailNotSent("limit");
         return false;
       }
-      await createLoginOnlyToken(token, userId, client);
+      try {
+        await createLoginOnlyToken(token, userId, client);
+      } catch (error) {
+        await limit.giveBack();
+        throw error;
+      }
       return true;
     },
+    /** The email certainly didn't go, so it doesn't count. */
+    giveBackEmail: limit.giveBack,
   };
 }
 export type DeferredLoginOnlyStorage = ReturnType<typeof createDeferredLoginOnlyStorage>;

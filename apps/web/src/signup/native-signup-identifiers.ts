@@ -12,7 +12,9 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   token = the CB user id it signs in. Erasure finds it as a user reference.
  * - send window: identifier `<purpose>:<identityHmac>`, token = "sent", or
  *   "sent-1" to "sent-3" where three are allowed. It limits one kind of mail to
- *   an address (coursebuilder/send-window.ts).
+ *   an address (coursebuilder/send-window.ts). Under `signup-form-send` the token is
+ *   a SHA-256 made from one press of "Send the link": one while the request is at
+ *   work, one once its email has gone.
  */
 /** How long a spent link still leads its own click's repeats to the same checkout. */
 export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
@@ -36,16 +38,23 @@ export function signupCheckoutIdentifier(identityHmac: string): string {
   return `${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}${identityHmac}`;
 }
 
-const SEND_WINDOW_PURPOSES = [
+export const SEND_WINDOW_PURPOSES = [
   "team-invite-send",
   "signup-held-send",
   "checkout-link-send",
   "signin-link-send",
   "payment-note-send",
+  "signup-form-send",
 ] as const;
 export type SendWindowPurpose = (typeof SEND_WINDOW_PURPOSES)[number];
 export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: string): string {
   return `${purpose}:${identityHmac}`;
+}
+
+const SEND_WINDOW_IDENTIFIER = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}):[0-9a-f]{64}$`);
+/** Exactly the form sendWindowIdentifier gives a real HMAC. */
+export function isSendWindowIdentifier(value: unknown): value is string {
+  return typeof value === "string" && SEND_WINDOW_IDENTIFIER.test(value);
 }
 
 /** Anyone can start one by typing an address, so it is never that person's activity. */

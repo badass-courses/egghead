@@ -19,6 +19,7 @@ let admin: mysql.Connection;
 let serverZone = "";
 let fetches = 0;
 let mailFails = false;
+let mailStatus = 200;
 const GITHUB_ID = 42_000_003;
 let githubEmails = new Array<string>();
 const safeLogs: unknown[][] = [];
@@ -146,6 +147,7 @@ beforeAll(async () => {
     )?.[0];
     if (!link) throw new Error("No synthetic callback link");
     if (mailFails) throw new Error(`${EMAIL} ${link}`);
+    if (mailStatus !== 200) return Response.json({ ErrorCode: 1 }, { status: mailStatus });
     fetches++;
     links.push(link.replaceAll("&amp;", "&"));
     return Response.json({ MessageID: "synthetic" });
@@ -160,6 +162,7 @@ beforeEach(async () => {
   links.length = 0;
   fetches = 0;
   mailFails = false;
+  mailStatus = 200;
   githubEmails = [EMAIL];
   safeLogs.length = 0;
   platform.afterTasks.length = 0;
@@ -652,6 +655,36 @@ it("an address gets three links in the window, the last one still works, and lat
   await signIn(EMAIL);
   expect(fetches).toBe(4);
   expect(await sendMarks()).toBe(3);
+});
+it("a sign-in email the mail service refuses isn't counted; one that may have gone is", async () => {
+  mailStatus = 422;
+  await mapInOrder([1, 2, 3, 4], () => signIn(EMAIL));
+  expect(await sendMarks()).toBe(0);
+  mailStatus = 500;
+  await signIn(EMAIL);
+  mailStatus = 200;
+  mailFails = true;
+  await signIn(EMAIL);
+  expect(await sendMarks()).toBe(2);
+  mailFails = false;
+  expect(fetches).toBe(0);
+  await signIn(EMAIL);
+  await signIn(EMAIL);
+  expect(fetches).toBe(1);
+});
+it("a sign-in link that can't be saved isn't counted", async () => {
+  // The binding row needs its own insert; a trigger refuses only that one.
+  await admin.query(
+    "CREATE TRIGGER refuse_binding BEFORE INSERT ON egghead_VerificationToken FOR EACH ROW BEGIN IF NEW.identifier LIKE 'login-only-user:%' THEN SIGNAL SQLSTATE '45000'; END IF; END",
+  );
+  try {
+    await signIn(EMAIL);
+  } finally {
+    await admin.query("DROP TRIGGER refuse_binding");
+  }
+  expect(fetches).toBe(0);
+  expect(await sendMarks()).toBe(0);
+  expect(await linkRows()).toBe(0);
 });
 it("a send limit's marker can't be used as a sign-in link", async () => {
   await signIn(EMAIL);

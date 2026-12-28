@@ -29,6 +29,13 @@ export type SignupStartPlanDeps = {
   /** Three checkout links, three sign-in links and three payment notes per address
    * in 15 minutes, each counted on its own. */
   readonly allowEmail: (kind: LimitedEmail, emailNormalized: string, now: Date) => Promise<boolean>;
+  /** False when this press of the button has been here already: a browser sent the same
+   * request again, and the first one's email is on its way. */
+  readonly firstRequest: (press: string, emailNormalized: string, now: Date) => Promise<boolean>;
+  /** This start's email goes now, so the same press sends no other. Never throws. */
+  readonly emailSent: () => Promise<void>;
+  /** This start's email certainly didn't go, so it doesn't count. Never throws. */
+  readonly giveBackEmail: () => Promise<void>;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
     readonly quote?: SignupQuote;
@@ -116,7 +123,7 @@ export function signInLinkUrl(
  *
  * The links made here and the payment note have a limit for their address, checked
  * before a link is made. Past it nothing is sent, and the last link emailed still
- * works.
+ * works. Nor is anything sent for a press of the button that was here already.
  */
 export async function planSignupStartEmail(
   input: {
@@ -125,12 +132,22 @@ export async function planSignupStartEmail(
     readonly team?: TeamSelection;
     readonly quote?: SignupQuote;
     readonly origin: string;
+    /** The form's name for this press of "Send the link", when a form started this. */
+    readonly press?: string | undefined;
   },
   deps: SignupStartPlanDeps,
 ): Promise<SignupStartPlan | null> {
+  const started = deps.now();
+  const route = await deps.route(input.emailNormalized);
+  // Taken after that read, so a server that dies in it holds nothing. The seconds count
+  // from before it: a slow read must not hold the press past the browser's next request.
+  if (
+    input.press !== undefined &&
+    !(await deps.firstRequest(input.press, input.emailNormalized, started))
+  )
+    return null;
   const page = (path: string) => new URL(path, input.origin).href;
   const hasPaid = async () => deps.hasHeldPayment(await deps.identityHmac(input.emailNormalized));
-  const route = await deps.route(input.emailNormalized);
   const now = deps.now();
   const signInAs = async (userId: string): Promise<SignupStartPlan> => {
     const secret = await deps.issueSignInLink({ userId, now });

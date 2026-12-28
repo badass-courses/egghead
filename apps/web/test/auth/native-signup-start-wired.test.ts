@@ -4,12 +4,15 @@
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
+import { EmailRefusedError } from "../../src/coursebuilder/email-delivery";
 import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const EMAIL = "buyer-wired@example.invalid";
+/** The marks take a moment to save, so a flow that doesn't wait for one shows. */
+const save = () => new Promise((resolve) => setTimeout(resolve, 5));
 const fixture = vi.hoisted(() => ({
   after: [] as (() => Promise<void>)[],
   events: [] as string[],
@@ -21,7 +24,10 @@ const fixture = vi.hoisted(() => ({
   account: true,
   markerFails: false,
   deliveryFails: false,
+  refused: false,
+  linkFails: false,
   underLimit: true,
+  presses: new Set<string>(),
   issue: vi.fn(),
 }));
 
@@ -55,10 +61,12 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 vi.mock("../../src/server/beta-auth-storage", () => ({
   createDeferredLoginOnlyStorage: () => ({}),
 }));
-vi.mock("../../src/coursebuilder/email-delivery", () => ({
+vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
     fixture.events.push("send");
     if (fixture.deliveryFails) throw new Error("no delivery to " + email.to);
+    if (fixture.refused) throw new EmailRefusedError(422);
     fixture.sent.push(email);
     return { status: "sent" };
   },
@@ -89,7 +97,22 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("limit");
       return fixture.underLimit;
     },
+    emailSent: async () => {
+      await save();
+      fixture.events.push("marked sent");
+    },
+    giveBackEmail: async () => {
+      await save();
+      fixture.events.push("given back");
+    },
+    firstRequest: async (press) => {
+      fixture.events.push("press");
+      const first = !fixture.presses.has(press);
+      fixture.presses.add(press);
+      return first;
+    },
     issueCheckoutLink: async (input) => {
+      if (fixture.linkFails) throw new Error("no link for " + EMAIL);
       fixture.issue(input);
       fixture.events.push("issue");
       return {
@@ -102,6 +125,7 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       return fixture.account ? "user-1" : null;
     },
     issueSignInLink: async () => {
+      if (fixture.linkFails) throw new Error("no link for " + EMAIL);
       fixture.events.push("signin");
       return "s".repeat(43);
     },
@@ -167,7 +191,10 @@ beforeEach(() => {
   fixture.account = true;
   fixture.markerFails = false;
   fixture.deliveryFails = false;
+  fixture.refused = false;
+  fixture.linkFails = false;
   fixture.underLimit = true;
+  fixture.presses.clear();
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -199,7 +226,7 @@ it("every route gets the same response, closed before any identity work or deliv
       expect(fixture.sent).toEqual([]);
       return response;
     }
-    expect(fixture.events.at(-1)).toBe("send");
+    expect(fixture.events.slice(-2)).toEqual(["marked sent", "send"]);
     expect(fixture.sent).toHaveLength(1);
     expect(fixture.sent[0]?.to).toBe(EMAIL);
     expect(fixture.sent[0]?.subject).toBe(subject);
@@ -222,6 +249,77 @@ it("past the limit the response is the same, and no link is made or sent", async
   });
   expect(fixture.sent).toEqual([]);
   expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
+});
+
+it("the same press sent twice by the browser sends one email, and a new press another", async () => {
+  await mapInOrder(["cb_new", "existing_cb_account"] as const, async (kind) => {
+    fixture.route = { kind };
+    fixture.sent.length = 0;
+    const press = async (name?: string) => {
+      const data = form();
+      if (name) data.set("press", name);
+      fixture.events.length = 0;
+      const response = await submit(data);
+      expect(fixture.events).toEqual(["after-scheduled", "response"]);
+      await drainAfter();
+      return [response, fixture.sent.length];
+    };
+    const same = "redirect:/pricing/check-email";
+    expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
+    expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
+    // Nothing was made or counted for it.
+    expect(fixture.events.slice(2)).toEqual(["route", "press"]);
+    expect(await press(`${kind}-press-two`)).toEqual([same, 2]);
+    // A page from before the field.
+    expect(await press()).toEqual([same, 3]);
+    expect(await press()).toEqual([same, 4]);
+  });
+});
+
+it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const failures = [
+    {
+      fault: "linkFails",
+      marked: ["given back"],
+      line: "[signup] Native signup start failed alert=signup-start-failed",
+    },
+    {
+      fault: "refused",
+      marked: ["marked sent", "given back"],
+      line: "[signup] Native signup email failed alert=signup-email-failed",
+    },
+    // No answer from the mail service: it may be on its way.
+    {
+      fault: "deliveryFails",
+      marked: ["marked sent"],
+      line: "[signup] Native signup email failed alert=signup-email-failed",
+    },
+  ] as const;
+  const cases = (["cb_new", "existing_cb_account"] as const).flatMap((kind) =>
+    failures.map((failure) => ({ kind, failure })),
+  );
+  await mapInOrder(cases, async ({ kind, failure: { fault, marked, line } }) => {
+    fixture.route = { kind };
+    fixture.events.length = 0;
+    errors.mockClear();
+    fixture[fault] = true;
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    await drainAfter();
+    fixture[fault] = false;
+    const marks = fixture.events.filter((event) => ["given back", "marked sent"].includes(event));
+    expect(marks).toEqual(marked);
+    expect(errors.mock.calls).toEqual([[line]]);
+  });
+  expect(fixture.sent).toEqual([]);
+  fixture.events.length = 0;
+  await submit();
+  await drainAfter();
+  expect(fixture.sent).toHaveLength(1);
+  // Just before the mail service is asked: a server that dies earlier leaves it unmarked.
+  expect(fixture.events.slice(-2)).toEqual(["marked sent", "send"]);
+  expect(fixture.events).not.toContain("given back");
   errors.mockRestore();
 });
 
