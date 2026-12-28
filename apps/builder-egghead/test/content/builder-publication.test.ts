@@ -336,6 +336,11 @@ const bulk = (tags: Row[]) =>
     }),
     { params: Promise.resolve({ postId: "lesson" }) },
   );
+/** Every field of the lesson that says who can watch it. */
+const accessFields = () =>
+  Object.fromEntries(
+    Object.entries(fields("lesson")).filter(([name]) => /access|free|pro_?content/i.test(name)),
+  );
 const requiresAccess = (courseLinked: boolean) =>
   lessonRequiresAccess({
     courseLinked,
@@ -538,51 +543,60 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     }
   });
 
-  it.each(["lesson", "article", "podcast"])(
-    "never gates a standalone %s on draft defaults",
-    async (type) => {
-      Object.assign(fields("lesson"), { postType: type, freeAccess: false });
-      await updatePost(edit(), "publish");
-      expect(fields("lesson")).toMatchObject({ access: "free", isProContent: false });
-      expect(requiresAccess(false)).toBe(false);
-      expect(documents.get("lesson")?.isProContent).toBe(false);
-    },
-  );
+  it.each(["article", "podcast"])("never marks a standalone %s as paid in search", async (type) => {
+    Object.assign(fields("lesson"), { postType: type, freeAccess: false });
+    await updatePost(edit(), "publish");
+    expect(documents.get("lesson")?.isProContent).toBe(false);
+  });
 
   it.each([true, false])("preserves standalone playback when is_pro_content is %s", async (paid) => {
     Object.assign(fields("lesson"), { state: "published", is_pro_content: paid });
     delete fields("lesson").access;
     expect(requiresAccess(false)).toBe(paid);
-    await updatePost(edit("lesson", { title: "Edited title" }));
-    expect(fields("lesson")).toMatchObject({
-      access: paid ? "pro" : "free",
-      isProContent: paid,
-      freeForever: !paid,
-    });
+    await updatePost({ id: "lesson", fields: { title: "Edited title" } });
+    expect(fields("lesson")).toMatchObject({ title: "Edited title", is_pro_content: paid });
     expect(requiresAccess(false)).toBe(paid);
   });
 
   it("keeps imported paid playback when the editor corrects stale free access to pro", async () => {
     Object.assign(fields("lesson"), { state: "published", access: "free", is_pro_content: true });
     expect(requiresAccess(false)).toBe(true);
+    const before = accessFields();
     await updatePost(edit("lesson", { access: "pro" }));
-    expect(fields("lesson")).toMatchObject({ access: "pro", isProContent: true, freeForever: false });
+    // The editor was shown "pro", so it's no choice, and every mark stays as it was.
+    expect(before).toEqual({ access: "free", is_pro_content: true });
+    expect(accessFields()).toEqual(before);
     expect(requiresAccess(false)).toBe(true);
     expect(documents.get("lesson")?.isProContent).toBe(true);
   });
 
-  it("keeps a new free standalone draft free on save and refuses a new standalone paywall", async () => {
+  it("keeps a new free standalone draft free on save, and lets its author make it paid", async () => {
     fields("lesson").access = "free";
     await updatePost(edit("lesson", { access: "free" }));
     expect(fields("lesson").access).toBe("free");
     await updatePost(edit("lesson", { access: "pro" }), "publish");
-    expect(requiresAccess(false)).toBe(false);
+    expect(requiresAccess(false)).toBe(true);
   });
 
-  it("does not turn the editor default into a paid marker on an unmarked standalone lesson", async () => {
+  it.each([
+    ["only the title", {}, {}],
+    ["with the access that was shown", { body: "new" }, { access: "free" }],
+  ] as const)("does not put a mark on an unmarked standalone lesson: %s", async (_, text, shown) => {
     fields("lesson").state = "published";
     delete fields("lesson").access;
-    await updatePost(edit());
+    expect((await getPost("lesson"))?.fields.access).toBe("free");
+    const before = structuredClone(fields("lesson"));
+    await updatePost({ id: "lesson", fields: { title: "Edited title", ...text, ...shown } });
+    expect(fields("lesson")).toEqual({
+      ...before,
+      ...text,
+      title: "Edited title",
+      slug: "edited-title~abc",
+      visibilityState: "public",
+      firstPublishedAt: expect.any(String),
+      publishedAt: expect.any(String),
+      published_at: expect.any(String),
+    });
     expect(requiresAccess(false)).toBe(false);
   });
 
@@ -601,7 +615,7 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(access).toBe(expected);
     const { visibility } = fields("course");
     await updatePost(edit("course", { title: "Edited course", visibility, access }));
-    expect(fields("course")).toMatchObject({ accessState: expected, freeForever: expected === "free" });
+    expect(fields("course").title).toBe("Edited course");
     expect(courseAccessFromFields(fields("course"))).toBe(expected);
   });
 
@@ -643,8 +657,11 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
         position: 0,
       });
       mocks.refreshWeb.mockReset();
-      mocks.pagesBeforeDelete.mockResolvedValue([page]);
       if (old) useRails();
+      // Only while the row is there, and before Rails hears of it.
+      mocks.pagesBeforeDelete.mockImplementation(async (id: string) =>
+        resource(id) && !legacy.endEggheadLesson.mock.calls.length ? [page] : [],
+      );
     });
     const savers: Record<(typeof TELLS_EGGHEAD)[number], () => Promise<unknown>> = {
       writePostUpdateToDatabase: () => updatePost(edit("lesson", { title: "Renamed" }), "publish"),
@@ -706,28 +723,38 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     seedSectionAndTags();
     useRails();
     link("course", "lesson");
-    const failed = async (save: () => Promise<unknown>) => {
+    /** The save, and the call to Rails that fails in it. */
+    const failed = async (save: () => Promise<unknown>, rails: { mock: { calls: unknown[] } }) => {
       mocks.refreshWeb.mockReset();
+      const before = rails.mock.calls.length;
       await save().catch(() => {});
+      expect(rails.mock.calls.length, save.toString()).toBeGreaterThan(before);
       expect(mocks.refreshWeb, save.toString()).toHaveBeenCalledTimes(1);
     };
     const down = new Error("Rails is down");
     legacy.createEggheadLessonVersion.mockRejectedValue(down);
-    await failed(() => updatePost(edit("lesson", { title: "Renamed" })));
+    await failed(
+      () => updatePost(edit("lesson", { title: "Renamed" })),
+      legacy.createEggheadLessonVersion,
+    );
     expect(fields("lesson").title).toBe("Renamed");
-    legacy.writeLegacyTaggingsToEgghead.mockRejectedValue(down);
-    await failed(() => addTagToPost("lesson", "topic"));
-    await failed(() => removeTagFromPost("lesson", "topic"));
-    await failed(() => bulk(rows(tag).slice(0, 1)));
-    vi.stubGlobal("fetch", async () => new Response(null, { status: 500 }));
-    await failed(remove);
-    await failed(add);
+    const tags = legacy.writeLegacyTaggingsToEgghead.mockRejectedValue(down);
+    await failed(() => addTagToPost("lesson", "topic"), tags);
+    await failed(() => removeTagFromPost("lesson", "topic"), tags);
+    await failed(() => bulk(rows(tag).slice(0, 1)), tags);
+    const http = vi.fn(async () => new Response(null, { status: 500 }));
+    vi.stubGlobal("fetch", http);
+    await failed(remove, http);
+    await failed(add, http);
     legacy.eggheadPgQuery.mockRejectedValue(down);
-    await failed(() => updateResourcePositions([move]));
+    await failed(() => updateResourcePositions([move]), legacy.eggheadPgQuery);
     // This one is taken back. The refresh runs after the answer, so after that.
     signIn("staff", "admin");
     legacy.syncEggheadResourceInstructor.mockRejectedValue(down);
-    await failed(() => updatePostInstructor("lesson", "next"));
+    await failed(
+      () => updatePostInstructor("lesson", "next"),
+      legacy.syncEggheadResourceInstructor,
+    );
     expect(resource("lesson")?.createdById).toBe("writer");
   });
 

@@ -372,7 +372,16 @@ describe("Builder creation", () => {
       expect(action.id).not.toBe(device.id);
       for (const post of [action, device]) {
         expect(post).toMatchObject({ createdById: "writer", fields: { state: "draft", postType } });
-        expect(post.fields.access).toBe(postType === "course" ? "pro" : "free");
+        expect(post.fields.access).toBe("pro");
+        // Every mark. site-access.mysql.test.ts publishes a lesson that has them.
+        expect(rows(contentResource).find((row) => row.id === post.id)?.fields).toMatchObject({
+          accessState: "pro",
+          isProContent: true,
+          is_pro_content: true,
+          freeAccess: false,
+          free_forever: false,
+          freeForever: false,
+        });
         expect(post.fields.eggheadLessonId).toBeUndefined();
         expect(post.fields.eggheadPlaylistId).toBeUndefined();
         expect(post.currentVersionId).toBe(`version~${generateContentHash(post)}`);
