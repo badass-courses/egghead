@@ -3209,7 +3209,8 @@ async function clickJoin(
   claim: Claim,
   origin: string | null = BASE,
   requestBase = BASE,
-) {
+  path = "/team/invite/join",
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const { handleTeamInviteJoinPost } = await import("../../src/subscriptions/team-invite-join");
   const { ConsumedTeamInviteLink, mintLoginOnlyTokenForClaimedInvite } =
@@ -3220,7 +3221,7 @@ async function clickJoin(
   for (const invite of [form.invite ?? []].flat()) body.append("invite", invite);
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
   const response = await handleTeamInviteJoinPost(
-    new NextRequest(`${requestBase}/team/invite/join`, {
+    new NextRequest(`${requestBase}${path}`, {
       method: "POST",
       headers: {
         cookie,
@@ -3242,7 +3243,22 @@ async function clickJoin(
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
-  return response;
+  // The browser posts the same form again, to the address in the answer.
+  const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && path.includes("again=")) throw new Error("Sent back twice");
+  return again ? clickJoin(form, claim, origin, requestBase, again) : response;
+}
+/** One join request as the browser sends it, and what it answers; nothing follows. */
+async function joinOnce(form: Record<string, string>) {
+  const { NextRequest } = await import("next/server");
+  const { POST } = await import("../../src/app/team/invite/join/route");
+  return POST(
+    new NextRequest(`${BASE}/team/invite/join`, {
+      method: "POST",
+      headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(form),
+    }),
+  );
 }
 type InviteFacts = {
   state?: "open" | "full" | "paused" | "closed" | null;
@@ -3334,6 +3350,53 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
   expect(claim).toHaveBeenCalledOnce();
   expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
+
+it("team invite: the join button's first request, sent up to three times, spends nothing", async () => {
+  openInvites();
+  const token = await inviteToken(UNKNOWN);
+  const { mail } = await requestInvite(token, UNKNOWN);
+  const t = new URL(mail[0]?.url ?? "").searchParams.get("t") ?? "";
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const rows = [...fixture.tokens.keys()];
+  fixture.sql.length = 0;
+  // Every place for a sign-in is taken, and it answers all the same.
+  const places = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  const invented = { t: LINK_SECRET_43, invite: "invented" };
+  const answers = await Promise.all(
+    [{ t, invite: token }, invented].flatMap((form) => [1, 2, 3].map(() => joinOnce(form))),
+  );
+  for (const answer of answers) {
+    expect(answer.status).toBe(307);
+    expect(answer.headers.get("location")).toBe("/team/invite/join?again=1");
+    expect(answer.headers.get("cache-control")).toBe("no-store");
+    expect(answer.headers.getSetCookie()).toEqual([]);
+  }
+  expect(fixture.sql).toEqual([]);
+  expect([...fixture.tokens.keys()]).toEqual(rows);
+  expect(joinRows()).toHaveLength(1);
+  await Promise.all(places.map((finish) => finish?.() ?? Promise.resolve()));
+  const claim = creatingClaim();
+  const marked = "/team/invite/join?again=1";
+  // Another site can't get in by setting the marker itself.
+  const forged = await clickJoin(
+    { t, invite: token },
+    claim,
+    "https://evil.example.test",
+    BASE,
+    marked,
+  );
+  expect(forged.status).toBe(403);
+  expect(claim).not.toHaveBeenCalled();
+  // With the marker already there the button works at once, and once.
+  const joined = await clickJoin({ t, invite: token }, claim, BASE, BASE, marked);
+  expect(joined.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
+  expect(joinRows()).toHaveLength(0);
+  const replay = await clickJoin({ t, invite: token }, claim);
+  expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(claim).toHaveBeenCalledOnce();
   assertPrivateLogs();
 });
 
