@@ -2506,6 +2506,52 @@ void describe(
       await blockAddress("p1@example.test", "91");
       assert.deepEqual(await blocked("91"), []);
       assert.deepEqual(await blocked("77"), ["g1"]);
+
+      // An import that never wrote to the account: only the account itself has the id.
+      const without = (deletedAt: string | null): World => ({
+        ...onlyPerson(person("p1")),
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      const rows = await imported(without(null), without(PAST));
+      const { end } = await undo.undoImport(
+        db,
+        rows.filter(({ table }) => table === "egghead_Entitlement"),
+        { now },
+      );
+      assert.deepEqual([end?.blockedPeople, end?.open], [[], nothingLeft]);
+      assert.equal((await access()).get("p1")?.size, 1);
+    });
+
+    void test("no Rails id at all, or one that only a seat has: on the list all the same", async () => {
+      const world = (who: Row, deletedAt: string | null, seats: readonly Row[]): World => ({
+        egghead_User: [who],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      // The seat is closed before and after, so it gives nothing and only has the id.
+      const withId = (role: string) => ({
+        ...seat("s1", "p1", "t1", false),
+        role,
+        fields: { hasAccountMemberRole: false, legacyRailsUserId: "77" },
+      });
+      const cases = [
+        { who: person("p1", { fields: {} }), was: [], is: [], stay: ["g1"] },
+        { who: person("p1"), was: [withId("member")], is: [withId("owner")], stay: ["g1", "s1"] },
+      ];
+      await cases.reduce(async (previous, { who, was, is, stay }) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(world(who, null, was), world(who, PAST, is));
+        await blockAddress("p1@example.test", "91");
+        const { start, end } = await undo.undoImport(db, rows, { now });
+        for (const check of [start, end])
+          assert.deepEqual(
+            [check?.blockedPeople, idsOf(check?.blocked).toSorted()],
+            [["p1"], stay],
+          );
+        assert.deepEqual([end?.open, (await access()).get("p1")?.size], [nothingLeft, 0]);
+      }, Promise.resolve());
     });
 
     void test("a team CourseBuilder took over is left alone, also when that happens in between", async () => {
