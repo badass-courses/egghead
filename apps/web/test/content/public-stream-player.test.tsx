@@ -23,6 +23,7 @@ const talk: PublicContentResource = {
   description: "A synthetic talk",
   body: null,
   canonicalPath: "/synthetic-talk",
+  unlisted: false,
   imageUrl: "https://old-host.example/image.png",
   mediaUrl: null,
   videoHlsUrl: null,

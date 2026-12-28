@@ -4,7 +4,7 @@ import { cacheLife, cacheTag } from "next/cache";
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { descriptionField, fieldsFromJson, stringField } from "./fields";
 import { lessonExplicitlyProSql, lessonFreeForeverSql } from "./lesson-access";
-import { publishedResourceSql } from "./publication";
+import { listedResourceSql, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { collectionPath } from "./routes";
 import { pathForPublicContentFamily, type PublicContentFamily } from "./public-resource";
@@ -228,7 +228,7 @@ export async function getHomeContent(): Promise<HomeContent> {
           ) AS lessonCount
         FROM egghead_ContentResource resource
         WHERE resource.deletedAt IS NULL
-          ${publishedResourceSql("resource")}
+          ${listedResourceSql("resource")}
           AND ${resourceSlugSql} IS NOT NULL
           AND ${resourceSlugSql} != ''
           AND (
@@ -263,7 +263,7 @@ export async function getHomeContent(): Promise<HomeContent> {
           NULL AS lessonCount
         FROM egghead_ContentResource resource
         WHERE resource.deletedAt IS NULL
-          ${publishedResourceSql("resource")}
+          ${listedResourceSql("resource")}
           AND ${resourceSlugSql} IS NOT NULL
           AND ${resourceSlugSql} != ''
           AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.postType')), resource.type) IN (${publicFamilyPlaceholders})
@@ -303,7 +303,7 @@ export async function getHomeContent(): Promise<HomeContent> {
         FROM egghead_ContentResource resource
         WHERE resource.deletedAt IS NULL
           AND resource.type IN ('course', 'lesson', 'post')
-          ${publishedResourceSql("resource")}
+          ${listedResourceSql("resource")}
       `,
     );
     const statsRow = statsRows[0];

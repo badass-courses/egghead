@@ -7,6 +7,7 @@ import {
 	VIDEO_DETACHED_EVENT,
 } from '@/inngest/events/video-attachment'
 import { inngest } from '@/inngest/inngest.server'
+import { refreshWeb } from '@/lib/posts/refresh-web'
 import { requireCanUpdateContent } from '@/server/require-content-update'
 import { requireAttachableVideo } from '@/server/video-parent-access'
 import { and, eq, sql } from 'drizzle-orm'
@@ -125,6 +126,9 @@ export async function attachVideoResourceToPost(
 			videoResourceId,
 		})
 		return false
+	} finally {
+		// Also after a failure: the old video may be gone by then.
+		refreshWeb([postId])
 	}
 }
 
@@ -149,6 +153,8 @@ export async function detachVideoResourceFromPost(
 					eq(contentResourceResource.resourceId, videoResourceId),
 				),
 			)
+
+		refreshWeb([postId])
 
 		console.log('post.video.detached', {
 			postId,
