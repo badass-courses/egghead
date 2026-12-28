@@ -27,8 +27,9 @@ vi.mock("@/lib/egghead", async () => ({
 }));
 vi.mock("@/db", () => ({
   db: { transaction: mocks.deleteRows },
-  courseBuilderAdapter: { updateContentResourceFields: vi.fn(), getVideoResource: vi.fn() },
+  courseBuilderAdapter: { getVideoResource: vi.fn() },
 }));
+vi.mock("@/lib/posts/save-fields", () => ({ savePostFields: vi.fn() }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
 
 const { createEggheadCourse } = await import("@/lib/egghead/course");
@@ -122,6 +123,10 @@ describe.each([
 
   it("removes a course the builder has just made", async () => {
     await createEggheadCourse({ title: "A course", guid: "abc", ownerId: 7 });
+    // As the form shows it. A save says nothing about it unless somebody chose.
+    expect(playlists.prepare("SELECT access_state FROM playlists").all()).toEqual([
+      { access_state: "pro" },
+    ]);
     await end();
     expect(state()).toBe("removed");
   });
