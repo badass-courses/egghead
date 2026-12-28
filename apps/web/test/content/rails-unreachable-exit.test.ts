@@ -1083,12 +1083,16 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(await checkPlayback("pro-lesson", false)).toContain(
       'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fpro-lesson"',
     );
-    const callback = 'href="/login?callbackUrl=%2Flessons%2Fpro-lesson"';
+    // Nothing on sale: they are signed in, so another sign-in wouldn't help them.
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
-    expect(await checkPlayback("pro-lesson", false)).toContain(callback);
+    const paused = await checkPlayback("pro-lesson", false);
+    expect(paused).toContain('<a data-access-cta="browse" href="/courses">Browse courses</a>');
+    expect(paused).not.toContain('href="/login');
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
     viewer(null);
-    expect(await checkPlayback("pro-lesson", false)).toContain(callback);
+    expect(await checkPlayback("pro-lesson", false)).toContain(
+      'href="/login?callbackUrl=%2Flessons%2Fpro-lesson"',
+    );
   });
   it("keeps the lesson through live Builder checkout, cancellation and retry", async () => {
     commerceStore();
