@@ -1488,14 +1488,16 @@ for (const owned of [true, false])
     const done = await (await close(held)).apply();
     assert.deepEqual(done.buyAgain, { address: "ours", individual: owned, team: false });
   });
-void test("a dispute on any payment of theirs stops a new plan", async () => {
-  const { held } = await liveBuyer();
-  // An older payment that isn't part of this order. This order's own is clean.
-  held.state.charges.push({ ...held.charge, id: "ch_older", disputed: true });
-  const done = await (await close(held)).apply();
-  assert.equal(done.state, "closed");
-  assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
-});
+for (const lifted of [false, true])
+  void test(`a dispute on any payment of theirs stops a new plan${lifted ? ", on a lifted address too" : ""}`, async () => {
+    const { held } = await liveBuyer();
+    if (lifted) await blockListed(held.email, "fixture", true);
+    // An older payment that isn't part of this order. This order's own is clean.
+    held.state.charges.push({ ...held.charge, id: "ch_older", disputed: true });
+    const done = await (await close(held)).apply();
+    assert.equal(done.state, "closed");
+    assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
+  });
 for (const [failing, warning] of [
   ["charges.list", "charges-unreadable"],
   ["invoices.list", "invoices-unreadable"],
