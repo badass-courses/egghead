@@ -5,8 +5,8 @@ import { getLessonById } from "../content/lesson";
 import { completeCourseIfFinished } from "./course-progress";
 import { completeNewResourcesForUser } from "./resource-progress";
 
-/** Keep the last allowed completion so signing in transfers all four lessons. */
-export const ANONYMOUS_LESSON_LIMIT = 4;
+/** How many finished lessons a signed-out browser keeps for sign-in. Not a viewing limit. */
+const ANONYMOUS_LESSON_LIMIT = 4;
 
 const ANONYMOUS_LESSON_COOKIE = "egghead-anonymous-completions-v1";
 const ANONYMOUS_LESSON_COOKIE_MAX_AGE = 60 * 60 * 24 * 15;
