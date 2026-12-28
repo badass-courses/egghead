@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PostSchema } from "../../src/lib/posts";
+import { searchResultFromLegacyDocument } from "../../../web/src/content/search";
 
 /** Indexing a post reads its legacy lesson or playlist from the database, never over HTTP. */
 const mocks = vi.hoisted(() => ({
@@ -123,6 +124,22 @@ describe("indexing a published post", () => {
     await expect(upsertPostToTypeSense(make(), "save")).rejects.toThrow(message);
     expect(mocks.upsert).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  ["lesson", "free", true],
+  ["lesson", "pro", false],
+  ["course", "free", false],
+  ["course", "pro", false],
+  ["article", "free", false],
+] as const)("a %s that is %s says so in search", async (postType, access, free) => {
+  tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
+  tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
+  await upsertPostToTypeSense(post({ postType, access, eggheadPlaylistId: PLAYLIST }), "save");
+  const [document] = mocks.upsert.mock.lastCall ?? [];
+  expect(document?.access_state).toBe(postType === "article" ? undefined : access);
+  // egghead.io only marks lessons.
+  expect(searchResultFromLegacyDocument(document)?.free).toBe(free);
 });
 
 it.each([
