@@ -418,6 +418,7 @@ async function request(
   if (options.flushAfter !== false) await flushAfter();
   // An emailed link's first request sends the browser back once. Do as it does.
   const again = res.status === 307 ? res.headers.get("location") : null;
+  if (again && /[?&]again=/.test(req.url)) throw new Error("Sent back twice");
   return again ? request(new URL(again, req.url).href, options) : res;
 }
 async function signIn(email: string, runAfter = true) {
@@ -2615,6 +2616,7 @@ async function clickSignInLink(
   }
   // The browser posts the same form again, to the address in the answer.
   const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && path.includes("again=")) throw new Error("Sent back twice");
   return again ? clickSignInLink(options, again) : response;
 }
 /** A Set-Cookie header without its value: name and every attribute. */
@@ -2939,6 +2941,16 @@ it("a sign-in link with the marker already on it works at once, and a HEAD spend
   expect(marked.status).toBe(302);
   expect(marked.headers.get("location")).toBe(`${BASE}/profile`);
   expect(fixture.sessions.size).toBe(1);
+  // The button's address the same, as before there was a first request.
+  await seedSignInLink();
+  const pressed = await once(
+    "POST",
+    `${BASE}/signin/link/continue?again=1`,
+    new URLSearchParams({ t: LINK_SECRET, next: RESUME }).toString(),
+  );
+  expect(pressed.status).toBe(302);
+  expect(pressed.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(fixture.sessions.size).toBe(2);
   assertPrivateLogs();
 });
 it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
