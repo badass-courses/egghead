@@ -1494,9 +1494,6 @@ void test("the same click after its offer or price stopped holding: refused twic
   const again = click(stripe, minutes(1), { ...ended, seen: looks });
   assert.deepEqual(await again(link), OFFER_ENDED);
   assert.equal(looks.length, 16);
-  // An address that leads elsewhere by now comes first, as it does on the first click.
-  const moved = click(stripe, minutes(1), { ...ended, route: "existing_cb_account" });
-  assert.deepEqual(await moved(link), { kind: "check_email" });
   // Sales are closed: nothing will open, so there is nothing to wait for.
   const closed = { kind: "refused", reason: "checkout-closed" } as const;
   looks.length = 0;
@@ -1514,6 +1511,9 @@ void test("the same click after its offer or price stopped holding: refused twic
     /does not match current Pro pricing/,
   );
   assert.deepEqual(unread, []);
+  // An address that leads elsewhere by now comes first, as it does on the first click.
+  const moved = click(stripe, minutes(1), { checks: changed, route: "existing_cb_account" });
+  assert.deepEqual(await moved(link), { kind: "check_email" });
   // That error isn't for a session with an offer it doesn't charge: nothing to check there.
   const [open] = stripe.sessions;
   assert.ok(open);
