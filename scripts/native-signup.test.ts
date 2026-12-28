@@ -25,10 +25,7 @@ import {
   SIGNIN_LINK_TTL_MS,
   signInLinkNext,
 } from "../apps/web/src/signup/signin-link";
-import {
-  assertPostmarkAccepted,
-  EmailRefusedError,
-} from "../apps/web/src/coursebuilder/email-delivery";
+import { askPostmark, EmailUnansweredError } from "../apps/web/src/coursebuilder/email-delivery";
 import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
@@ -2799,7 +2796,7 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
 });
 
 const failsWith = (message: string) => () => Promise.reject(new Error(message));
-const refusedDelivery = async () => Promise.reject(new EmailRefusedError(422));
+const unanswered = async () => Promise.reject(new EmailUnansweredError("synthetic"));
 void test("send now: an email that certainly didn't go isn't counted", async () => {
   const start = async (fail: () => Promise<never>, at: "link" | "delivery") => {
     const { deps, calls } = fakeDeps(
@@ -2812,25 +2809,37 @@ void test("send now: an email that certainly didn't go isn't counted", async () 
         deps,
         at === "delivery" ? fail : async () => ({ status: "sent" }),
       ),
-      /synthetic|status 422/,
+      /synthetic/,
     );
     return calls.filter((call) => call === "given back" || call === "marked sent");
   };
   assert.deepEqual(await start(failsWith("synthetic"), "link"), ["given back"]);
-  assert.deepEqual(await start(refusedDelivery, "delivery"), ["marked sent", "given back"]);
+  // Refused, or the mail service was never asked.
+  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent", "given back"]);
   // No answer: it may have gone.
-  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent"]);
+  assert.deepEqual(await start(unanswered, "delivery"), ["marked sent"]);
 });
 
-const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 300, status });
-void test("only a refusal from the mail service proves an email didn't go", () => {
-  assert.doesNotThrow(answer(200));
-  for (const status of [401, 406, 422, 429]) assert.throws(answer(status), EmailRefusedError);
-  for (const status of [408, 500, 503])
-    assert.throws(
-      answer(status),
-      (error: unknown) => error instanceof Error && !(error instanceof EmailRefusedError),
-    );
+const asked = (reply: () => Promise<Response>) =>
+  askPostmark(reply).then(
+    () => "sent",
+    (error: unknown) => (error instanceof EmailUnansweredError ? "may have gone" : "didn't go"),
+  );
+void test("only the mail service's own refusal proves that an email it was asked for didn't go", async () => {
+  const answers = [
+    [200, "sent"],
+    [401, "didn't go"],
+    [406, "didn't go"],
+    [408, "may have gone"],
+    [422, "didn't go"],
+    [429, "didn't go"],
+    [500, "may have gone"],
+    [503, "may have gone"],
+  ] as const;
+  await mapInOrder(answers, async ([status, expected]) => {
+    assert.equal(await asked(async () => new Response(null, { status })), expected, `${status}`);
+  });
+  assert.equal(await asked(failsWith("socket hang up")), "may have gone");
 });
 
 void test("send now: any other route sends nothing here, and the buyer starts again from pricing", async () => {
