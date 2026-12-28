@@ -213,12 +213,23 @@ pricing still requires `?checkout=individual`.
 
 ## Buying again after a plan bought here has ended
 
-**Checkout still refuses these members.** Send them to Support until checkout opens
-in its own PR. Delivery, Manage and builder already accept the second plan, so
-checkout can't open before both sides know what to do with one.
+**Today they can't buy again online.** Signed out, their address gets a sign-in
+link. Signed in, the pricing page says they may already have a subscription and to
+contact Support, and the log has `cause: stripe-history`. When one writes in:
 
-The second plan goes on the Stripe customer the member already has. That works
-only when:
+- Trying again won't work, on any device or with another card. Don't ask them to.
+- Don't create a subscription in Stripe or change metadata there. A plan without
+  our stamps blocks that customer's later checkouts and their Manage page.
+- Leave the case with the Egghead desk, which owns it until they can buy again.
+
+Checkout opens in its own change. Delivery, Manage and builder already accept a
+second plan, so none of them has to catch up then.
+
+### What a second plan needs once checkout opens
+
+The second plan is always an individual one: a team is sold only to someone with no
+earlier plan. The plan that ended may have been either. The second goes on the Stripe
+customer the member already has, and only when:
 
 - every other plan on that customer was theirs and is over: `canceled`, with
   Stripe's date for the end. An attempt that expired unpaid doesn't count;
@@ -227,15 +238,33 @@ only when:
   count as disputed.
 
 Refunds don't matter. Builder checks all but the disputes right before it opens
-Stripe's page. Web's delivery checks all of it once the payment is in, and holds a
-paid order that fails for a person, like any other. If Stripe doesn't answer the
-charge read, web retries: a failed read is never "no dispute". The key in `SUBSCRIPTION_STRIPE_READ_KEY` needs to read charges.
+Stripe's page. Web's delivery checks all of it again once they have paid. If the
+order fails a check then, web holds it for someone to review ("Why a paid order is
+held").
+
+**An order that was already open counts too, today.** Someone can have two checkout
+pages open, pay one, see that plan end, and then pay the other. Delivery used to
+hold the second payment. It now delivers it if the rules above are met.
+
+Two Stripe keys need a right for this. Without it, first-time buyers notice nothing:
+
+- `SUBSCRIPTION_STRIPE_READ_KEY` on web reads **charges**. A failed read is never "no
+  dispute", so delivery tries again. If the key lacks the right, trying again doesn't
+  help and the order ends as `paid-checkout-without-access` with
+  `retries-exhausted`. Give the key the right, then replay the failed run.
+- Builder's Stripe key reads **invoices**. Without it, builder refuses the checkout.
+  Confirm it before checkout opens.
 
 A customer from a signed-out purchase has no user id, only that purchase's intent,
-and nothing adds one later. The second plan names the user, the customer still
+and nothing adds one later. The second plan names the user; the customer still
 doesn't. So web proves the owner from its own subscription and customer rows and
-sends builder the intent, and builder accepts only a customer and an ended plan
-with exactly that intent. Delivery goes by our customer row, which it locks.
+sends builder the intent. Builder then accepts only the customer with exactly that
+intent, and on it only ended plans that carry the intent or name this user. Delivery
+goes by our customer row, which it locks.
+
+**Two running plans on such a customer have no Manage page.** Our checkout can't
+cause that: it sells the second plan only once the first is over. A plan made by hand
+can, and canceling it doesn't bring the page back. Bring that case to Piston.
 
 ## Before taking a real sale
 
@@ -459,6 +488,23 @@ The same alarm on a session stamped `egghead_lapsed_returner=1` means a
 lapsed Rails payer's purchase that routing no longer clears at fulfilment
 (Rails alive again, a suppression row, or the legacy index unavailable).
 Check the legacy index and Rails before any repair.
+
+#### Why a paid order is held
+
+For an individual order paid by someone with an account, the log has
+`warning=checkout-held` beside that alarm, with the same `sessionSuffix`. Its `cause`
+says which check it was:
+
+| `cause`              | What it means                                                                                                                                                                 |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stripe-history`     | Another plan that isn't over, or one on their customer that wasn't theirs. Or a past old-site plan that routing doesn't clear, which includes an identity index it can't use. |
+| `owes`               | Their other plans are over, but one of the customers has an open, draft or uncollectible invoice or a debit balance.                                                          |
+| `disputed`           | Their earlier plan here is over, but a payment on that customer was disputed once, or there are too many payments to check. Don't release it as a mere unpaid invoice.        |
+| `ended-since-start`  | An old-site plan showed up as ended after they started, so nobody had checked it.                                                                                             |
+| `payer-address`      | They paid with another address, and there is a plan under that one, or more customers than we check.                                                                          |
+| `too-many-customers` | Their own address has more Stripe customers than we check.                                                                                                                    |
+| `old-site-unread`    | The old-site check failed. Look it up by hand.                                                                                                                                |
+| `imported-access`    | They have old-site access already.                                                                                                                                            |
 
 Deploy builder before web for any change that adds a field to a builder
 membership request (`lapsedReturner` on `checkout`, for one). The builder
