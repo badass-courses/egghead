@@ -32,6 +32,24 @@ export function publishedResourceSql(alias: string) {
   `;
 }
 
+/** An unlisted page opens for whoever has its address, and no list leads to it. */
+export function notUnlistedSql(alias: string) {
+  return `
+    AND LOWER(COALESCE(${jsonString(alias, "visibility")}, 'public')) != 'unlisted'
+  `;
+}
+
+/**
+ * For lists: indexes, home, search, the sitemap. A page, a redirect or a course's
+ * own curriculum uses `publishedResourceSql`, so it still finds what is unlisted.
+ */
+export function listedResourceSql(alias: string) {
+  return `
+    ${publishedResourceSql(alias)}
+    ${notUnlistedSql(alias)}
+  `;
+}
+
 export function routeableLessonResourceSql(alias: string) {
   return `
     AND LOWER(COALESCE(${jsonString(alias, "state")}, 'published')) IN ('published', 'retired')
