@@ -206,8 +206,9 @@ export type SignupRepeatPorts = {
   /** Stripe's current view, or an error after `limitMs`. */
   readonly retrieve: (sessionId: string, limitMs: number) => Promise<SignupStripeSession>;
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
-  /** The order this click would open now, by the first click's own checks (signupOrder),
-   * with the offer the session was made for; or an error after `limitMs`. */
+  /** What the first click's own checks (signupOrder) say now about the offer the session
+   * was made for, or an error after `limitMs`. The clicked link's own offer isn't known
+   * any more: the claim took it off the row. */
   readonly order: (
     session: SignupStripeSession,
     limitMs: number,
@@ -226,14 +227,14 @@ export type SignupRepeatPorts = {
  * - paid: already paid;
  * - the recorded session is open, this intent's and at the price on the button: the
  *   first click's checks once more. A route that isn't a native signup got its email
- *   instead (`check_email`), and an offer or price that no longer holds is refused as
- *   it was there. Then that page, if it sells exactly this order;
+ *   instead (`check_email`), and a price that no longer holds is refused as it was there.
+ *   Then that page, if those checks return its plan and its Stripe Price;
  * - otherwise the first click may still be opening it, or replacing an earlier one
- *   that expired or was for another order, or a read failed. Look again for up to
- *   eight seconds;
- * - then `check_email` for such a route; `checkout-pending` if the first click is still
- *   opening it or a read failed; null for a session that can't be used, and the link
- *   has expired.
+ *   that expired or was for another order or offer, or a read failed. Look again for up
+ *   to eight seconds;
+ * - then `check_email` for such a route; `offer-changed` if the session's offer no longer
+ *   holds; `checkout-pending` if the first click is still opening it or a read failed;
+ *   null for a session that can't be used, and the link has expired.
  */
 export async function repeatedSignupCheckout(
   selection: SignupCheckoutSelection,
@@ -250,6 +251,9 @@ export async function repeatedSignupCheckout(
     if (!click) return null;
     if (click.state === "paid") return refused("already-paid");
     const errors: unknown[] = [];
+    // Of this look. A sale that was extended has a new key, so the first click may be
+    // replacing this session with one under the same sale.
+    let ended: SignupRefused | null = null;
     const failed = (error: unknown) => {
       // One of our own checks said no, as it did to the first click.
       if (error instanceof FixedMessageError) throw error;
@@ -270,6 +274,8 @@ export async function repeatedSignupCheckout(
         ours &&
         session.status === "open" &&
         session.url &&
+        // A stamp it doesn't charge: no offer to check, and the first click replaces it.
+        session.discountKey !== null &&
         String(session.totalCents) === selection.quotedCents &&
         !closesSoon(session, click.clickedAt.getTime())
       ) {
@@ -278,8 +284,10 @@ export async function repeatedSignupCheckout(
         const order = await ports
           .order(session, limit(REPEAT_ORDER_MS))
           .catch((error: unknown) => failed(error));
-        if (order && "kind" in order) return order;
-        if (order && sells(session, order)) return { kind: "redirect", url: session.url };
+        if (order && "kind" in order) {
+          if (order.reason !== "offer-changed") return order;
+          ended = order;
+        } else if (order && sells(session, order)) return { kind: "redirect", url: session.url };
       }
     }
     // Time for a pause and another look.
@@ -289,6 +297,7 @@ export async function repeatedSignupCheckout(
     }
     if (click.emailNormalized !== null && (await elsewhere(click.emailNormalized)))
       return { kind: "check_email" };
+    if (ended) return ended;
     if (errors.length > 0) ports.unread(errors.at(-1));
     return errors.length > 0 || click.state === "opening" ? refused("checkout-pending") : null;
   };
@@ -389,12 +398,14 @@ const MAX_NEW_ATTEMPTS = 2;
  */
 const MIN_REUSE_SECONDS = 10 * 60;
 /** Under that limit when the link was clicked, unless a card was tried there. A repeat
- * asks for the first click's moment, so it judges the session as that one did.
+ * asks for the moment the link was spent, so it judges the session as the first click did
+ * to within a few seconds: that one looks at the clock after its other checks.
  */
 function closesSoon(session: SignupStripeSession, clickedAt: number) {
   return !session.paymentStarted && session.expiresAt < clickedAt / 1000 + MIN_REUSE_SECONDS;
 }
-/** The session charges exactly this order: its plan, its Stripe Price and its offer. */
+/** The session charges exactly this order: its plan, its Stripe Price and its offer. On a
+ * repeat the order's offer is the session's own, so only the first click compares offers. */
 function sells(session: SignupStripeSession, order: SignupCheckoutOrder) {
   return (
     session.discountKey === order.discountKey &&
