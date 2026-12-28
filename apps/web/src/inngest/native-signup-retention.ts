@@ -20,12 +20,14 @@ import {
   sweepNativeSignupIntents,
   type SignupSessionReader,
 } from "../signup/native-signup-intent-store";
+import { sweepSendMarkers } from "../signup/send-marker-sweep";
 import { findSignupSession } from "../signup/native-signup-checkout-runtime";
 import { intentStoreReady } from "../signup/native-signup-runtime";
 
 export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
 export const NATIVE_SIGNUP_RETENTION_FUNCTION_ID = "native-signup-retention";
 export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incomplete";
+export const SEND_MARKER_SWEEP_INCOMPLETE = "send-marker-sweep.incomplete";
 export const STUCK_TEAM_CREATE_ALERT = "native-signup.team-create.stuck";
 /** One Stripe read in the team session check, whatever the client does. */
 export const TEAM_SESSION_READ_TIMEOUT_MS = 8000;
@@ -74,6 +76,27 @@ export async function runNativeSignupRetention(
     throw new FixedMessageError("Native signup retention incomplete");
   }
   reportSubscriptionReceipt("native-signup-retention", { batches: result.batches });
+  return { kind: "swept", ...result } as const;
+}
+
+/** Deletes the expired markers of the email limits. What a run leaves goes with the
+ * next one, so that is an alert and not a failure. */
+export async function runSendMarkerSweep(
+  deps: {
+    readonly writesAllowed: () => boolean;
+    readonly sweep: typeof sweepSendMarkers;
+    readonly now: () => Date;
+  } = {
+    writesAllowed: membershipWritesAllowed,
+    sweep: sweepSendMarkers,
+    now: () => new Date(),
+  },
+) {
+  if (!deps.writesAllowed()) return { kind: "skipped", reason: "writes-blocked" } as const;
+  const result = await deps.sweep(getMembershipDatabase(), deps.now());
+  if (!result.complete)
+    reportSubscriptionAlert(SEND_MARKER_SWEEP_INCOMPLETE, { batches: result.batches });
+  reportSubscriptionReceipt("send-marker-sweep", { batches: result.batches });
   return { kind: "swept", ...result } as const;
 }
 
@@ -328,6 +351,8 @@ export const nativeSignupRetention = inngest.createFunction(
     );
     const stuck = await step.run("count-stuck-team-creates", () => runStuckTeamCreateCount());
     const teamSessions = await step.run("check-open-team-sessions", () => runTeamSessionCheck());
-    return { swept, released, stuck, teamSessions };
+    // Last: a failure here must not hold up the checks on payments.
+    const markers = await step.run("sweep-send-markers", () => runSendMarkerSweep());
+    return { swept, released, stuck, teamSessions, markers };
   },
 );

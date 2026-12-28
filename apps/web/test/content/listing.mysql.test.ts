@@ -5,15 +5,24 @@ import mysql, { type RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getContentIndex } from "../../src/content/content-index";
+import { getCourseBySlug } from "../../src/content/course";
 import { getHomeContent } from "../../src/content/home";
 import { topSearchInstructors } from "../../src/content/instructors";
+import { getLessonById, getLessonBySlug } from "../../src/content/lesson";
+import { getLessonPlayback } from "../../src/content/lesson-playback";
+import { otherContentPath } from "../../src/content/old-lesson-address";
+import { getPublicContentBySlug } from "../../src/content/public-resource";
 import { publishedResourceSql } from "../../src/content/publication";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../src/content/routes";
-import { searchContentPage } from "../../src/content/search";
+import { loadSearchIndexDocuments, searchContentPage } from "../../src/content/search";
+import { getEggheadSitemapEntriesUncached } from "../../src/content/sitemap";
+import { readFeedCourse, readInstructorFeed, readProFeedLessons } from "../../src/feeds/content";
+import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-alias";
 
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 let db: mysql.Connection;
 const queries: { sql: string; params: string[] }[] = [];
+vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 vi.mock("../../src/content/typesense", () => ({ isEggheadTypesenseSearchConfigured: () => false }));
 vi.mock("../../src/db/local-docker", () => ({
@@ -26,6 +35,11 @@ vi.mock("../../src/db/local-docker", () => ({
     end: async () => undefined,
   }),
 }));
+
+/** The rows of the unlisted cases in what a reader returned, without its other rows. */
+const mine = (ids: readonly string[]) =>
+  ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
+const open = (...names: string[]) => names.map((name) => `open-${name}`).toSorted();
 
 async function plan(sql: string, params: string[]) {
   const [rows] = await db.execute<RowDataPacket[]>("EXPLAIN ANALYZE " + sql, params);
@@ -198,5 +212,195 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     if (page.kind !== "page") throw new Error("Expected an article page");
     expect(page.results.map((item) => item.id)).toEqual(["override", "post", "native"]);
     expect(page.pagination.total).toBe(3);
+  });
+
+  describe("what is unlisted", () => {
+    // Each once open to all and once unlisted. One author has a part in all of
+    // them, the other only in what is unlisted.
+    const kinds = [
+      ["lesson", "lesson", {}],
+      ["retired", "lesson", { state: "retired" }],
+      ["video", "post", { postType: "lesson" }],
+      ["linked", "post", { postType: "lesson" }],
+      ["nested", "post", { postType: "lesson" }],
+      ["article", "post", { postType: "article" }],
+      ["talk", "post", { postType: "talk" }],
+      ["class", "post", { postType: "course" }],
+    ] as const;
+    beforeAll(async () => {
+      await db.query("SAVEPOINT unlisted");
+      await db.query(
+        `INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?`,
+        [
+          [
+            ...kinds.flatMap(([name, type, fields]) =>
+              (["open", "quiet"] as const).map((who) => [
+                `${who}-${name}`,
+                type,
+                who,
+                JSON.stringify({
+                  slug: `${who}-${name}`,
+                  title: `${who} ${name}`,
+                  visibility: who === "quiet" ? "Unlisted" : "public",
+                  videoUrl: `https://video.example.invalid/${who}-${name}.m3u8`,
+                  publishedAt: "2026-03-01T00:00:00.000Z",
+                  ...fields,
+                }),
+                "2026-03-01 00:00:00",
+              ]),
+            ),
+            ["part", "section", "open", "{}", "2026-03-01 00:00:00"],
+          ],
+        ],
+      );
+      await db.query(
+        "INSERT INTO egghead_User (id, name, email) VALUES ('open', 'Open Author', 'open@example.invalid'), ('quiet', 'Quiet Author', 'quiet@example.invalid')",
+      );
+      await db.query(`INSERT INTO egghead_ContentContribution (id, userId, contentId, contributionTypeId)
+        SELECT id, 'open', id, 'author' FROM egghead_ContentResource WHERE createdById IN ('open', 'quiet')
+        UNION ALL
+        SELECT CONCAT('own-', id), 'quiet', id, 'author' FROM egghead_ContentResource WHERE createdById = 'quiet'`);
+      await db.query(
+        "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ?",
+        [
+          [
+            ["open-class", "open-linked", 0],
+            ["open-class", "quiet-linked", 1],
+            ["open-class", "part", 2],
+            ["part", "open-nested", 0],
+            ["part", "quiet-nested", 1],
+          ],
+        ],
+      );
+    });
+    afterAll(async () => {
+      if (db) await db.query("ROLLBACK TO SAVEPOINT unlisted");
+    });
+
+    // The totals have one more for each open row, and none for the unlisted ones.
+    it.each([
+      ["lesson", open("lesson", "linked", "nested", "video"), 10_005],
+      ["article", open("article"), 4],
+      ["talk", open("talk"), 3],
+      ["course", open("class"), 3],
+    ] as const)("is not in the %s index, and not in its count", async (family, listed, total) => {
+      const index = await getContentIndex(family);
+      expect(mine(index.items.map(({ id }) => id))).toEqual(listed);
+      expect(index.totalCount).toBe(total);
+    });
+
+    it("is not on the home page, and not in its counts", async () => {
+      const home = await getHomeContent();
+      expect(mine(home.courses.map(({ id }) => id))).toEqual(open("class"));
+      expect(mine(home.resources.map(({ id }) => id))).toEqual(open("article", "talk"));
+      expect(home.stats).toEqual({ courses: 3, lessons: 10_005, articles: 2 });
+    });
+
+    const found = open("article", "class", "lesson", "linked", "nested", "talk", "video");
+    it.each([
+      ["open ", found],
+      ["quiet ", []],
+    ])("is not in search: %s", async (term, expected) => {
+      const page = await searchContentPage({ term });
+      if (page.kind !== "page") throw new Error("Expected a page");
+      expect(mine(page.results.map(({ id }) => id))).toEqual(expected);
+      expect(page.pagination.total).toBe(expected.length);
+    });
+
+    it("is not in the instructor filter or a new search index", async () => {
+      const instructors = await topSearchInstructors();
+      expect(instructors).toContainEqual({ name: "Open Author", resourceCount: 8 });
+      expect(instructors.map(({ name }) => name)).not.toContain("Quiet Author");
+      const documents = await loadSearchIndexDocuments({ limit: 50 });
+      expect(mine(documents.map(({ id }) => id))).toEqual(found);
+    });
+
+    it("is not in the sitemap", async () => {
+      const urls = (await getEggheadSitemapEntriesUncached()).map(({ url }) => url);
+      expect(mine(urls)).toEqual(open(...kinds.map(([name]) => name)));
+      expect(urls).toContain("https://egghead.io/open-class/open-nested");
+    });
+
+    it("is in no feed of new lessons", async () => {
+      const feed = await readProFeedLessons([]);
+      expect(mine(feed.map(({ slug }) => slug))).toEqual(
+        open("lesson", "linked", "nested", "video"),
+      );
+      const own = await readInstructorFeed("open-author");
+      const slugs = own?.entries.map((entry) =>
+        entry.kind === "course" ? entry.course.slug : entry.lesson.slug,
+      );
+      expect(mine(slugs ?? [])).toEqual(open("class", "lesson", "linked", "nested", "video"));
+    });
+
+    it.each([
+      ["quiet-lesson", "/quiet-lesson"],
+      ["quiet-retired", "/quiet-retired"],
+      ["quiet-video", "/quiet-video"],
+      ["quiet-linked", "/open-class/quiet-linked"],
+      ["quiet-nested", "/open-class/quiet-nested"],
+    ])("still opens by its address: %s", async (id, canonicalPath) => {
+      expect(await getLessonById(id)).toMatchObject({ id, canonicalPath, unlisted: true });
+      expect(await getLessonBySlug(id)).toMatchObject({ id, canonicalPath, unlisted: true });
+      // Its video is read on its own, once the page has let the viewer in.
+      expect(await getLessonPlayback(id)).toMatchObject({
+        hlsUrl: `https://video.example.invalid/${id}.m3u8`,
+      });
+    });
+
+    it("opens a course or an article too, and an old address still leads there", async () => {
+      expect(await getCourseBySlug("quiet-class")).toMatchObject({
+        id: "quiet-class",
+        unlisted: true,
+      });
+      expect(await getPublicContentBySlug("quiet-article", ["article"])).toMatchObject({
+        id: "quiet-article",
+        unlisted: true,
+      });
+      expect(await otherContentPath("quiet-talk")).toBe("/quiet-talk");
+      expect(await articleCanonicalPathForLegacySlug("quiet-article")).toBe("/quiet-article");
+    });
+
+    it("says of a public page that it is not unlisted", async () => {
+      expect(await getLessonById("open-lesson")).toMatchObject({ unlisted: false });
+      expect(await getCourseBySlug("open-class")).toMatchObject({ unlisted: false });
+      expect(await getPublicContentBySlug("open-article", ["article"])).toMatchObject({
+        unlisted: false,
+      });
+    });
+
+    it("does not hide a public lesson in an unlisted course", async () => {
+      await db.query("SAVEPOINT inside");
+      try {
+        await db.query(
+          "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ('quiet-class', 'open-lesson', 0)",
+        );
+        expect(await getLessonById("open-lesson")).toMatchObject({
+          canonicalPath: "/quiet-class/open-lesson",
+          unlisted: false,
+        });
+        const index = await getContentIndex("lesson");
+        expect(index.items.map(({ id }) => id)).toContain("open-lesson");
+        const urls = (await getEggheadSitemapEntriesUncached()).map(({ url }) => url);
+        expect(urls).toContain("https://egghead.io/quiet-class/open-lesson");
+        expect(urls).not.toContain("https://egghead.io/quiet-class");
+        const feed = await readProFeedLessons([]);
+        expect(feed.map(({ slug }) => slug)).toContain("open-lesson");
+      } finally {
+        await db.query("ROLLBACK TO SAVEPOINT inside");
+      }
+    });
+
+    it("stays in its course's own list and feed", async () => {
+      const course = await getCourseBySlug("open-class");
+      const inside = ["open-linked", "quiet-linked", "open-nested", "quiet-nested"].toSorted();
+      expect(mine(course?.lessons.map(({ id }) => id) ?? [])).toEqual(inside);
+      expect(course?.lessonCount).toBe(4);
+      const feed = await readFeedCourse("open-class", "playlist");
+      expect(mine(feed?.lessons.map(({ slug }) => slug) ?? [])).toEqual(inside);
+      // The card on the home page counts the lessons right in the course.
+      const card = (await getHomeContent()).courses.find(({ id }) => id === "open-class");
+      expect(card?.lessonCount).toBe(2);
+    });
   });
 });

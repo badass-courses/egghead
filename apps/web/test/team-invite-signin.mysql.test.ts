@@ -3,19 +3,30 @@
 // mint. Run with pnpm subscription:team-proof:mysql-test, which pushes the
 // schema first, on an empty loopback *_test database.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { inspect } from "node:util";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
-import { allowEmail, reserveSend, SendWindowError } from "../src/coursebuilder/send-window";
+import {
+  emailLimit,
+  reserveSend,
+  SendWindowError,
+  type LimitedEmail,
+} from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
-import { identityTokenIdentifiers } from "../src/signup/native-signup-identifiers";
+import {
+  identityTokenIdentifiers,
+  sendWindowIdentifier,
+} from "../src/signup/native-signup-identifiers";
+import { deferSignupStart, sendSignupStartNow } from "../src/signup/native-signup-defer";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
+import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import type { SubscriptionState } from "../src/subscriptions/lifecycle";
@@ -45,6 +56,13 @@ vi.mock("../src/db/auth-database", async () => {
     },
   };
 });
+// The work after the response, run by the test.
+const deferred = vi.hoisted(() => [] as (() => Promise<void>)[]);
+vi.mock("next/server", async (original) => ({
+  ...(await original<object>()),
+  after: (task: () => Promise<void>) => void deferred.push(task),
+}));
+vi.mock("../src/server/beta-auth-storage", () => ({ createDeferredLoginOnlyStorage: () => ({}) }));
 vi.mock("../src/subscriptions/write-policy", async (original) => ({
   ...(await original<object>()),
   assertTeamWritesAllowed: () => localOnly(),
@@ -568,10 +586,21 @@ describe("invitee send window", () => {
   });
 });
 
+/** One request's question. */
+const allowEmail = (
+  client: Parameters<typeof emailLimit>[0],
+  kind: LimitedEmail,
+  email: string,
+  now: Date,
+) => emailLimit(client).allow(kind, email, now);
+/** One request's first question, as production wires it. */
+const firstRequest = (press: string, email: string, now: Date) =>
+  runtimeSignupStartDeps().firstRequest(press, email, now);
 const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
   const at = (start: Date, minutes: number) => new Date(start.getTime() + minutes * MINUTE);
+  const after = (start: Date, seconds: number) => at(start, seconds / 60);
 
   it("three of each kind in 15 minutes, and each slot frees up on its own", async () => {
     const email = `limit-${RUN}@example.invalid`;
@@ -638,6 +667,150 @@ describe("checkout link, sign-in link and payment note limit", () => {
     warned.mockRestore();
   });
 
+  it("requests at the same moment that hit a database deadlock still share three", async () => {
+    const warned = warnings();
+    const now = new Date();
+    const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ?? "";
+    // MySQL only renews this list when nobody has read it for a tenth of a second.
+    const waiting = async () =>
+      Number(
+        (
+          await rows(
+            "SELECT COUNT(*) AS n FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'",
+          )
+        )[0]?.["n"],
+      );
+    const untilWaiting = (count: number) =>
+      vi.waitFor(async () => expect(await waiting()).toBe(count), {
+        interval: 150,
+        timeout: 5_000,
+      });
+    // A real deadlock, every time: eight requests wait to write the first marker while
+    // another transaction holds it. That one is undone, all eight may go on at once,
+    // and MySQL ends all but one of them.
+    const base = auth();
+    const execute = base.execute.bind(base);
+    let deadlocks = 0;
+    const counting = new Proxy(base, {
+      get: (target, property) =>
+        property === "execute"
+          ? (...args: Parameters<typeof execute>) =>
+              execute(...args).catch((error: unknown) => {
+                if (error instanceof Error && "code" in error && error.code === "ER_LOCK_DEADLOCK")
+                  deadlocks++;
+                throw error;
+              })
+          : Reflect.get(target, property),
+    });
+    const burst = async (round: number) => {
+      const email = `limit-deadlock-${round}-${RUN}@example.invalid`;
+      deadlocks = 0;
+      await untilWaiting(0);
+      const holder = await pool().getConnection();
+      try {
+        await holder.beginTransaction();
+        await holder.query(
+          "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, 'sent-1', ?)",
+          [sendWindowIdentifier("signin-link-send", await suppressionHmac(email, key)), now],
+        );
+        const answers = Promise.all(
+          Array.from({ length: 8 }, () => allowEmail(counting, "signin", email, now)),
+        );
+        await untilWaiting(8);
+        await holder.rollback();
+        const allowed = (await answers).filter(Boolean).length;
+        // Without a deadlock this would prove nothing.
+        expect(deadlocks).toBeGreaterThan(0);
+        return allowed;
+      } finally {
+        await holder.rollback();
+        holder.release();
+      }
+    };
+    // The requests are already running while this test holds the lock, which can take
+    // longer than the half second they have. The four tries still count.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    let allowed: number[];
+    try {
+      allowed = await mapInOrder(
+        Array.from({ length: 10 }, (_, round) => round),
+        burst,
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(allowed).toEqual(Array.from({ length: 10 }, () => 3));
+    const lines = warned.mock.calls.map(([line]) => String(line));
+    expect(lines.filter((line) => line.includes("email-limit-unavailable"))).toEqual([]);
+    warned.mockRestore();
+  }, 30_000);
+
+  it("a deadlock starts again from the read, four times at most; no other failure is tried again", async () => {
+    const now = new Date();
+    const base = auth();
+    const real = base.execute.bind(base);
+    const { tokenByIdentifier, createToken } = AUTH_QUERY_FINGERPRINTS;
+    let asked: string[] = [];
+    /** The first `times` tries to save a marker fail with this code. */
+    const failing = (code: string, times: number) => {
+      asked = [];
+      let left = times;
+      return new Proxy(base, {
+        get: (target, property) =>
+          property === "execute"
+            ? async (...args: Parameters<typeof real>) => {
+                const [statement] = args;
+                const sql = typeof statement === "string" ? statement : statement.sql;
+                asked.push(sql);
+                if (sql === createToken && left-- > 0)
+                  throw Object.assign(new Error("synthetic"), { code });
+                return real(...args);
+              }
+            : Reflect.get(target, property),
+      });
+    };
+    const warned = warnings();
+    const email = `limit-retry-${RUN}@example.invalid`;
+    expect(await allowEmail(failing("ER_LOCK_DEADLOCK", 3), "signin", email, now)).toBe(true);
+    expect(asked).toEqual(Array.from({ length: 4 }, () => [tokenByIdentifier, createToken]).flat());
+    // It was counted: two are left.
+    const more = () => allowEmail(base, "signin", email, now);
+    expect([await more(), await more(), await more()]).toEqual([true, true, false]);
+    expect(warned.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+    ]);
+
+    // After the last try the email goes, as when the markers can't be saved at all.
+    const line = '[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}';
+    warned.mockClear();
+    const other = `other-${email}`;
+    expect(await allowEmail(failing("ER_LOCK_DEADLOCK", 9), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(8);
+    await expect(
+      reserveSend(failing("ER_LOCK_DEADLOCK", 9), "signup-held-send", other, now),
+    ).rejects.toBeInstanceOf(SendWindowError);
+    expect(asked).toHaveLength(8);
+    // A lock that takes too long already kept someone waiting.
+    expect(await allowEmail(failing("ER_LOCK_WAIT_TIMEOUT", 1), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(await allowEmail(failing("ECONNRESET", 1), "signin", other, now)).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(warned.mock.calls).toEqual([[line], [line], [line]]);
+
+    // Half a second after the first try no other one starts, however few there were.
+    warned.mockClear();
+    const late = failing("ER_LOCK_DEADLOCK", 1);
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(501);
+    try {
+      expect(await allowEmail(late, "signin", `late-${email}`, now)).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(asked).toEqual([tokenByIdentifier, createToken]);
+    expect(warned.mock.calls).toEqual([[line]]);
+    warned.mockRestore();
+  });
+
   it("lets the email go when the markers can't be read or saved, and names nobody", async () => {
     const email = `limit-lost-${RUN}@example.invalid`;
     const now = new Date();
@@ -683,6 +856,400 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(await allowEmail(without(tokenByIdentifier), "payment", email, now)).toBe(true);
     const four = await mapInOrder([1, 2, 3, 4], () => allowEmail(auth(), "payment", email, now));
     expect(four).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("an email that didn't go gives its own slot back, once", async () => {
+    const email = `limit-back-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const ask = (now: Date) => allowEmail(auth(), "signin", email, now);
+    const failed = emailLimit(auth());
+    expect(await failed.allow("signin", email, start)).toBe(true);
+    expect([await ask(start), await ask(start), await ask(start)]).toEqual([true, true, false]);
+    await failed.giveBack();
+    expect([await ask(start), await ask(start)]).toEqual([true, false]);
+    // Not twice: that slot belongs to the request that took it since.
+    await failed.giveBack();
+    expect(await ask(start)).toBe(false);
+    // Nothing taken, nothing given back.
+    const refused = emailLimit(auth());
+    expect(await refused.allow("signin", email, start)).toBe(false);
+    await refused.giveBack();
+    expect(await ask(start)).toBe(false);
+    warned.mockRestore();
+  });
+
+  it("a late give-back can't free a slot someone took after its marker expired", async () => {
+    const email = `limit-late-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const slow = emailLimit(auth());
+    expect(await slow.allow("payment", email, start)).toBe(true);
+    const ask = () => allowEmail(auth(), "payment", email, at(start, 16));
+    expect([await ask(), await ask(), await ask()]).toEqual([true, true, true]);
+    await slow.giveBack();
+    expect(await ask()).toBe(false);
+    warned.mockRestore();
+  });
+
+  /** The auth pool, where `statement` fails with `code` the first `times` times, after
+   * working `before` times. */
+  const failing = (statement: string, code: string, times: number, before = 0) => {
+    let works = before;
+    const base = auth();
+    const real = base.execute.bind(base);
+    let left = times;
+    return new Proxy(base, {
+      get: (target, property) =>
+        property === "execute"
+          ? async (...args: Parameters<typeof real>) => {
+              const [sql] = args;
+              if ((typeof sql === "string" ? sql : sql.sql) === statement && left > 0) {
+                if (works === 0) {
+                  left -= 1;
+                  throw Object.assign(new Error("synthetic"), { code });
+                }
+                works -= 1;
+              }
+              return real(...args);
+            }
+          : Reflect.get(target, property),
+    });
+  };
+
+  it("one press of the button goes on once, however often the browser sends it", async () => {
+    const email = `press-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const name = `press-${RUN}`;
+    const together = Array.from({ length: 3 }, () => emailLimit(auth()));
+    const answers = await Promise.all(together.map((one) => one.first(name, email, start)));
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    // Still at work, then sent: the browser's next one, ten seconds later, adds nothing.
+    expect(await firstRequest(name, email, after(start, 7.9))).toBe(false);
+    await together[answers.indexOf(true)]?.sent(after(start, 2));
+    expect(await firstRequest(name, email, after(start, 10))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 20))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 121.9))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 123.1))).toBe(true);
+    // Another press, and another address with this name, have nothing to do with it.
+    expect(await firstRequest(`other-${name}`, email, start)).toBe(true);
+    expect(await firstRequest(name, `other-${email}`, start)).toBe(true);
+    // It takes none of the three emails.
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    // Erasure finds it by the address's own hash, and it names neither.
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const marks = await rows(
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE 'signup-form-send:%'",
+    );
+    expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toHaveLength(
+      3,
+    );
+    expect(JSON.stringify(marks)).not.toContain(RUN);
+    warned.mockRestore();
+  });
+
+  it("the browser's next request sends the email when the first one's server died before it", async () => {
+    const email = `press-died-${RUN}@example.invalid`;
+    const start = new Date();
+    const name = `press-died-${RUN}`;
+    expect(await firstRequest(name, email, start)).toBe(true);
+    // Two at once, ten seconds later: one of them sends it, and after that none does.
+    const next = Array.from({ length: 2 }, () => emailLimit(auth()));
+    const answers = await Promise.all(next.map((one) => one.first(name, email, after(start, 10))));
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    await next[answers.indexOf(true)]?.sent(after(start, 11));
+    expect(await firstRequest(name, email, after(start, 20))).toBe(false);
+  });
+
+  it("a press is free again within seconds when its email went but that can't be saved", async () => {
+    const email = `press-unsaved-${RUN}@example.invalid`;
+    const start = new Date();
+    const name = `press-unsaved-${RUN}`;
+    // The first save is the hold, the second says that the email went.
+    const { createToken } = AUTH_QUERY_FINGERPRINTS;
+    const limit = emailLimit(failing(createToken, "ECONNRESET", 1, 1));
+    expect(await limit.first(name, email, start)).toBe(true);
+    await expect(limit.sent(after(start, 1))).resolves.toBeUndefined();
+    expect(await firstRequest(name, email, after(start, 7.9))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 10))).toBe(true);
+  });
+
+  it("a request without a press name marks nothing as sent", async () => {
+    const email = `press-none-${RUN}@example.invalid`;
+    const limit = emailLimit(auth());
+    expect(await limit.allow("checkout", email, new Date())).toBe(true);
+    await limit.sent(new Date());
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const marks = await rows(
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE 'signup-form-send:%'",
+    );
+    expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toEqual([]);
+  });
+
+  it("past forty markers a press goes on without one, and only the email limit counts", async () => {
+    const email = `press-many-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const identifier = sendWindowIdentifier("signup-form-send", await signupIdentityHmac(email));
+    const saved = async () =>
+      (await rows("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [identifier]))
+        .length;
+    const press = async (name: string) => {
+      const limit = emailLimit(auth());
+      const first = await limit.first(name, email, start);
+      if (first) await limit.sent(start);
+      return first;
+    };
+    const names = Array.from({ length: 20 }, (_, index) => `press-many-${index}-${RUN}`);
+    const answers = await mapInOrder(names, press);
+    expect(answers).toEqual(names.map(() => true));
+    expect(await saved()).toBe(40);
+    // It can't tell a repeat of these any more, and still knows the ones it saved.
+    expect([await press(`one-${RUN}`), await press(`one-${RUN}`)]).toEqual([true, true]);
+    expect(await press(names[0] ?? "")).toBe(false);
+    expect(await saved()).toBe(40);
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("one start as production wires it gives back its own press and slots, and nobody else's", async () => {
+    const email = `limit-wired-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const [one, two] = [runtimeSignupStartDeps(), runtimeSignupStartDeps()];
+    expect(await one.firstRequest(`one-${RUN}`, email, now)).toBe(true);
+    expect(await two.firstRequest(`two-${RUN}`, email, now)).toBe(true);
+    expect(await one.allowEmail("checkout", email, now)).toBe(true);
+    // A payment that lands meanwhile: this start then asks for the note.
+    expect(await one.allowEmail("payment", email, now)).toBe(true);
+    expect(await two.allowEmail("checkout", email, now)).toBe(true);
+    await one.giveBackEmail();
+    expect(await firstRequest(`one-${RUN}`, email, now)).toBe(true);
+    expect(await firstRequest(`two-${RUN}`, email, now)).toBe(false);
+    const left = (kind: LimitedEmail) =>
+      mapInOrder([1, 2, 3, 4], () => allowEmail(auth(), kind, email, now));
+    // The other start's slot is still taken.
+    expect(await left("checkout")).toEqual([true, true, false, false]);
+    expect(await left("payment")).toEqual([true, true, true, false]);
+    // Its email went, so its press stays taken when the first few seconds are over.
+    await two.emailSent();
+    expect(await firstRequest(`two-${RUN}`, email, after(now, 10))).toBe(false);
+    warned.mockRestore();
+  });
+
+  describe("the whole start, with only the mail service's answer made up", () => {
+    const POSTMARK = "https://api.postmarkapp.com/email";
+    const answers = {
+      "422": async () => new Response(null, { status: 422 }),
+      "408": async () => new Response(null, { status: 408 }),
+      "500": async () => new Response(null, { status: 500 }),
+      "no answer": async () => Promise.reject(new Error("synthetic")),
+    } as const;
+    const people = {
+      "a new address": {
+        route: { kind: "cb_new" },
+        before: async () => {},
+        subject: "Continue to your egghead membership",
+      },
+      "an existing account": {
+        route: { kind: "existing_cb_account" },
+        before: async (email: string) => {
+          await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+            randomUUID(),
+            email,
+          ]);
+        },
+        subject: "Sign in to egghead",
+      },
+      "someone whose payment we have": {
+        route: { kind: "cb_new" },
+        before: async (email: string) => {
+          await pool().query(
+            "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, expiresAt) VALUES (?, ?, 'parked', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 DAY))",
+            [await signupIdentityHmac(email), randomUUID()],
+          );
+        },
+        subject: "We received your egghead payment",
+      },
+    } as const;
+    const cases = Object.entries(people).flatMap(([person, who]) =>
+      Object.entries(answers).map(([answer, reply]) => ({ person, who, answer, reply })),
+    );
+
+    /** One person's starts. `press` is one request, as the form's action starts it: true
+     * when it reached the mail service. */
+    function starts(route: SignupRoute) {
+      const email = `flow-${randomUUID()}@example.invalid`;
+      vi.stubEnv("SEND_EMAILS", "true");
+      vi.stubEnv("POSTMARK_API_KEY", "synthetic");
+      vi.stubEnv("POSTMARK_FROM_EMAIL", "egghead <no-reply@example.invalid>");
+      const post = vi.fn<typeof fetch>(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", post);
+      const warned = warnings();
+      const failed = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => {
+        for (const spy of [warned, failed]) spy.mockRestore();
+        vi.unstubAllGlobals();
+        vi.stubEnv("SEND_EMAILS", undefined);
+      });
+      const input = {
+        emailNormalized: email,
+        plan: "annual",
+        origin: "https://egghead.example",
+      } as const;
+      const own = () => ({
+        ...runtimeSignupStartDeps(),
+        route: async () => route,
+        classicSells: () => false,
+      });
+      const press = async (name: string) => {
+        const already = post.mock.calls.length;
+        await deferSignupStart({ ...input, press: name }, own);
+        await mapInOrder(deferred.splice(0), (task) => task());
+        return post.mock.calls.length - already === 1;
+      };
+      return { email, post, failed, press, input, own };
+    }
+
+    it.each(cases)("$person, and $answer", async ({ who, answer, reply }) => {
+      const { email, post, failed, press } = starts(who.route);
+      await who.before(email);
+      const identifier = sendWindowIdentifier("signup-form-send", await signupIdentityHmac(email));
+      const marks = async () =>
+        (
+          await rows("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [
+            identifier,
+          ])
+        )
+          .map(({ token }) => token)
+          .toSorted((a, b) => String(a).localeCompare(String(b)));
+      const both = ["held", "sent"]
+        .map((state) => createHash("sha256").update(`${state}:the-first-press-of-it`).digest("hex"))
+        .toSorted((a, b) => a.localeCompare(b));
+      const repeats: boolean[] = [];
+      post.mockImplementationOnce(async () => {
+        // The mail service is slow, and the browser's next request comes meanwhile.
+        const later = after(new Date(), 10);
+        repeats.push(await firstRequest("the-first-press-of-it", email, later));
+        return reply();
+      });
+      expect(await press("the-first-press-of-it")).toBe(true);
+      expect(repeats).toEqual([false]);
+      expect(await marks()).toEqual(answer === "422" ? [] : both);
+      expect(failed.mock.calls).toEqual([
+        ["[signup] Native signup email failed alert=signup-email-failed"],
+      ]);
+      // The browser sends the same request again.
+      expect(await press("the-first-press-of-it")).toBe(answer === "422");
+      expect(await press("the-first-press-of-it")).toBe(false);
+      expect(await marks()).toEqual(both);
+      // Three emails that went, or may have, and then no more.
+      const later = ["a-second-press-of-it", "a-third-press-of-it", "a-fourth-press-of-it"];
+      expect(await mapInOrder(later, press)).toEqual([true, true, false]);
+      expect(failed).toHaveBeenCalledOnce();
+      expect(new Set(post.mock.calls.map(([url]) => url))).toEqual(new Set([POSTMARK]));
+      const sent = z.object({ To: z.literal(email), Subject: z.literal(who.subject) });
+      for (const [, request] of post.mock.calls)
+        sent.parse(JSON.parse(z.string().parse(request?.body)));
+    });
+
+    it("a server that dies after a slow first read leaves the press to the browser's next request", async () => {
+      const { input, own } = starts({ kind: "cb_new" });
+      const start = new Date();
+      let clock = start;
+      const request = (route: () => Promise<SignupRoute>) =>
+        planSignupStartEmail(
+          { ...input, press: "the-first-press-of-it" },
+          { ...own(), route, now: () => clock },
+        );
+      // It made its link, and died before the email.
+      const first = await request(async () => {
+        clock = after(start, 3);
+        return { kind: "cb_new" };
+      });
+      expect(first?.kind).toBe("continue_checkout");
+      clock = after(start, 10);
+      const next = await request(async () => ({ kind: "cb_new" }));
+      expect(next?.kind).toBe("continue_checkout");
+    });
+
+    it("someone we can't sell to: only a note that may have gone uses up its five minutes", async () => {
+      const { post, press, input, own } = starts({
+        kind: "rails",
+        reason: "live_rails_subscription",
+      });
+      // A click on an old link sends them back to pricing, with nothing sent.
+      const quote = {
+        selection: "sale",
+        key: "a".repeat(64),
+        interval: "annual",
+        total: 8250,
+      } as const;
+      expect(await sendSignupStartNow({ ...input, quote }, own())).toBe("refused");
+      expect(post).not.toHaveBeenCalled();
+      post.mockImplementationOnce(answers["422"]);
+      expect(await press("the-first-press-of-it")).toBe(true);
+      post.mockImplementationOnce(answers["500"]);
+      expect(await press("a-second-press-of-it")).toBe(true);
+      expect(await press("a-third-press-of-it")).toBe(false);
+    });
+  });
+
+  it("a slot that can't be given back doesn't keep the press", async () => {
+    const email = `limit-half-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, "ECONNRESET", 1));
+    expect(await limit.first(`half-${RUN}`, email, now)).toBe(true);
+    expect(await limit.allow("signin", email, now)).toBe(true);
+    await limit.giveBack();
+    expect(await firstRequest(`half-${RUN}`, email, now)).toBe(true);
+    const ask = () => allowEmail(auth(), "signin", email, now);
+    expect([await ask(), await ask(), await ask()]).toEqual([true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("a press whose email certainly didn't go counts again, with its slot", async () => {
+    const email = `press-back-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const name = `press-back-${RUN}`;
+    const failed = emailLimit(auth());
+    expect(await failed.first(name, email, start)).toBe(true);
+    expect(await failed.allow("checkout", email, start)).toBe(true);
+    // The browser's second try found the first one still at work, and gives nothing back.
+    const again = emailLimit(auth());
+    expect(await again.first(name, email, start)).toBe(false);
+    await again.giveBack();
+    expect(await emailLimit(auth()).first(name, email, start)).toBe(false);
+    await failed.giveBack();
+    expect(await emailLimit(auth()).first(name, email, start)).toBe(true);
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("a press goes on when its marker can't be saved", async () => {
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.createToken, "ECONNRESET", 1));
+    const email = `press-lost-${RUN}@example.invalid`;
+    expect(await limit.first(`press-lost-${RUN}`, email, new Date())).toBe(true);
+    await expect(limit.giveBack()).resolves.toBeUndefined();
+  });
+
+  it("a give-back that fails is silent, and the slot frees itself later", async () => {
+    const email = `limit-stuck-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, "ECONNRESET", 1));
+    expect(await limit.allow("checkout", email, start)).toBe(true);
+    await expect(limit.giveBack()).resolves.toBeUndefined();
+    const ask = (now: Date) => allowEmail(auth(), "checkout", email, now);
+    expect([await ask(start), await ask(start), await ask(start)]).toEqual([true, true, false]);
+    expect(await ask(at(start, 16))).toBe(true);
     warned.mockRestore();
   });
 

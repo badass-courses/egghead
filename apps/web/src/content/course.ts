@@ -12,6 +12,7 @@ import {
   stringField,
 } from "./fields";
 import {
+  isUnlisted,
   LESSON_STATIC_PARAM_LIMIT,
   publishedResourceSql,
   routeableLessonResourceSql,
@@ -70,6 +71,7 @@ export type CourseForPage = {
   body: string | null;
   state: string | null;
   visibilityState: string | null;
+  unlisted: boolean;
   access: CourseAccess;
   instructorName: string | null;
   instructorImage: string | null;
@@ -222,7 +224,10 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
   cacheLife("hours");
   cacheTag("egghead-content");
   cacheTag(`egghead-course:${slug}`);
-  return readCourseBySlug(slug);
+  const course = await readCourseBySlug(slug);
+  // The address as stored: MySQL finds it in capitals too, and a save names this one.
+  if (course) cacheTag(`egghead-course:${course.slug}`);
+  return course;
 }
 
 /** The same reader without Next cache context, for read-only content tooling. */
@@ -316,6 +321,7 @@ export async function readCourseBySlug(slug: string): Promise<CourseForPage | nu
       body: markdownField(fields),
       state: stringField(fields, "state"),
       visibilityState: stringField(fields, "visibilityState"),
+      unlisted: isUnlisted(fields),
       access: courseAccessFromFields(fields),
       instructorName: instructorName(fields) ?? course.creatorName,
       instructorImage: instructorImage(fields) ?? course.creatorImage,

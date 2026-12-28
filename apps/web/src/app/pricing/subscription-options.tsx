@@ -1,10 +1,10 @@
 "use client";
 
 import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { SubmitButton } from "./submit-button";
 import { TeamFields, TeamTotal } from "./team-review";
 import Link from "next/link";
 import { useState } from "react";
-import { Button } from "@egghead/ui/button";
 
 import { startSubscriptionCheckout } from "./actions";
 import { NativeSignupForm } from "./native-signup-form";
@@ -282,11 +282,11 @@ export function SubscriptionOptions({
             ) : null}
             <input name="quotedCents" type="hidden" value={quotedCents} />
             <input name="quantity" type="hidden" value={quantity} />
-            <Button className="w-full" disabled={!checkoutAvailable} size="lg" type="submit">
+            <SubmitButton className="w-full" disabled={!checkoutAvailable} size="lg">
               {teamPurchase
                 ? `Subscribe for ${quantity} seats`
                 : `Subscribe ${intervalLabel.toLowerCase()}`}
-            </Button>
+            </SubmitButton>
             {!configured ? (
               <p className="text-xs font-semibold text-muted-foreground">
                 Subscription checkout is not configured yet.
@@ -398,9 +398,7 @@ export function TeamOptions({
           {signedIn ? (
             <form action={startSubscriptionCheckout}>
               <TeamFields review={review} />
-              <Button type="submit" size="lg">
-                Subscribe for {review.quantity} seats
-              </Button>
+              <SubmitButton size="lg">Subscribe for {review.quantity} seats</SubmitButton>
             </form>
           ) : nativeSignup ? (
             <NativeSignupForm plan={review.interval} team={review} />

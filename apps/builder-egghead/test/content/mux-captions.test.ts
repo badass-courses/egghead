@@ -9,11 +9,10 @@ import { courseBuilderCoreFunctions } from "@coursebuilder/server";
 import { addSrtToMuxAssetHandler } from "@coursebuilder/video-processing/functions/add-srt-to-mux-asset";
 
 /**
- * Mux captions (G1). CourseBuilder's caption step sent Mux an unsigned
- * /api/coursebuilder/srt/internal URL, which the proxy closes (and which
- * would serve any resource's SRT by id or slug if opened), and deleted the
- * old captions before adding the new track. The builder replaces it with a
- * signed caption route and an add-then-delete Inngest function.
+ * Mux captions (G1). CourseBuilder's caption step sends Mux to a route that is
+ * closed on the builder, and deletes the old captions before adding the new
+ * track. The builder replaces it with a signed caption route and an
+ * add-then-delete Inngest function.
  */
 
 const SECRET = "test-secret-for-captions";

@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
+import { guestCustomerIntent } from "@egghead/core/own-plan";
+import { type CheckoutHoldCause, reportCheckoutHeld } from "./checkout-refusal-log";
 import { checkoutBilling, runtimeLapsedReturnerReaders } from "./lapsed-returner";
 import { customersReached, uncoveredBillingOverlap } from "./pilot";
 import { SignupRouteReadFailed } from "../signup/signup-route";
@@ -78,7 +80,8 @@ export type CheckoutReferences = {
   livemode: boolean;
 };
 
-function billingReview(): never {
+function billingReview(sessionId: string, cause: CheckoutHoldCause): never {
+  reportCheckoutHeld(sessionId, cause);
   throw new SubscriptionDataError("checkout-billing-overlap", "Checkout needs billing review");
 }
 
@@ -163,7 +166,11 @@ export async function fulfillMembershipCheckout(
   // as another purchase at checkout time.
   if (signed.livemode && !(await hasCheckoutReceipt("announcement", signed.id))) {
     const services = getMembershipServices();
-    const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
+    const payer = z
+      .object({
+        customer: z.object({ email: z.email(), metadata: z.record(z.string(), z.string()) }),
+      })
+      .safeParse(expanded);
     if (!services?.configuration.live || !payer.success) holdBuyer();
     // The membership writer allows no plain read of a user by id, only its
     // reviewed locking read (PR 230 r8). Outside a transaction it runs in
@@ -177,7 +184,13 @@ export async function fulfillMembershipCheckout(
       .for("update");
     if (!account) holdBuyer();
     const stripe = services.payments.stripe;
-    const read = { customerId: signed.customer, paidSubscriptionId: signed.subscription };
+    // Their own ended plan is no other billing. The rows below prove the owner.
+    const signupIntentId = guestCustomerIntent(payer.data.customer.metadata) ?? undefined;
+    const read = {
+      customerId: signed.customer,
+      paidSubscriptionId: signed.subscription,
+      owner: { userId, signupIntentId },
+    };
     // Billing is read under both addresses (PR 230 r4): the account's own,
     // which the start checked, and the paying Stripe customer's, where an
     // older plan may still be filed. Any difference in spelling counts, case
@@ -191,8 +204,8 @@ export async function fulfillMembershipCheckout(
     // exclusion see the same set (PR 230 r6). An incomplete listing refuses.
     // Outside the try: it reads Stripe only, and a Stripe error retries.
     const reached = drifted ? await customersReached(stripe, account.email) : undefined;
-    if (reached === null) billingReview();
-    let refused: boolean;
+    if (reached === null) billingReview(signed.id, "too-many-customers");
+    let held: CheckoutHoldCause | null = null;
     try {
       // If either read rejects, the first rejection wins: a Stripe error
       // retries the step, and the retry reads both again, so it converges.
@@ -213,16 +226,19 @@ export async function fulfillMembershipCheckout(
           ? uncoveredBillingOverlap(stripe, payerEmail, new Set([...reached, signed.customer]))
           : false,
       ]);
+      if (typeof own === "object") held = own.refused;
       // An ended history the start didn't stamp appeared between the start
       // and payment: that start never routed it, so hold it, as main did.
-      refused = typeof own === "object" || (own === "lapsed" && !stamped) || uncovered;
+      else if (own === "lapsed" && !stamped) held = "ended-since-start";
+      else if (uncovered) held = "payer-address";
     } catch (error) {
       // A routing read that fails can't clear a paid buyer: hold for the
       // desk, as for any overlap. Stripe read errors still retry.
-      if (error instanceof SignupRouteReadFailed) billingReview();
+      if (error instanceof SignupRouteReadFailed) billingReview(signed.id, "old-site-unread");
       throw error;
     }
-    if (refused || (await hasImportedSubscriptionAccess(userId))) billingReview();
+    if (held) billingReview(signed.id, held);
+    if (await hasImportedSubscriptionAccess(userId)) billingReview(signed.id, "imported-access");
   }
   const price = stripeSub.items.data[0].price;
   return getMembershipDatabase().transaction((tx) =>

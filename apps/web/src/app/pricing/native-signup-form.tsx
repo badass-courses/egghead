@@ -5,11 +5,19 @@ import { useState } from "react";
 import { Button } from "@egghead/ui/button";
 
 import { teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { SubmitButton } from "./submit-button";
 import { TeamFields } from "./team-review";
 import { startNativeSignup } from "./actions";
 import { individualSignIn } from "../../subscriptions/individual-pricing";
 import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
 import type { ProInterval } from "../../subscriptions/public-offer";
+
+/** Names this press of the button, so the server can tell a request the browser sent
+ * twice from one the buyer asked for again. */
+function sendTheLink(form: FormData) {
+  form.set("press", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  return startNativeSignup(form);
+}
 
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
 export function NativeSignupForm({
@@ -28,7 +36,7 @@ export function NativeSignupForm({
   const shown = email.trim();
   if (confirming)
     return (
-      <form action={startNativeSignup} className="grid gap-3">
+      <form action={sendTheLink} className="grid gap-3">
         <input name="email" type="hidden" value={shown} />
         <input name="confirmed" type="hidden" value="1" />
         {discount ? (
@@ -46,9 +54,9 @@ export function NativeSignupForm({
         <p className="text-sm font-semibold">
           We&rsquo;ll email a link to continue to <strong className="break-all">{shown}</strong>.
         </p>
-        <Button className="w-full" size="lg" type="submit">
+        <SubmitButton className="w-full" size="lg">
           Send the link
-        </Button>
+        </SubmitButton>
         <button className="text-sm underline" onClick={() => setConfirming(false)} type="button">
           Use a different email
         </button>

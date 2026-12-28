@@ -9,7 +9,7 @@ import {
 import { currentSignupDiscount, signupDiscountEnabled } from "../../../signup/signup-discount";
 import { headers } from "next/headers";
 import { parseTeamSelection } from "@egghead/core/team-offer";
-import { Button } from "@egghead/ui/button";
+import { ContinueToPaymentButton, SubmitButton } from "../../pricing/submit-button";
 import { TeamFields, TeamTotal } from "../../pricing/team-review";
 import { nativeSignupStartAvailable } from "../../../signup/native-signup-runtime";
 import {
@@ -32,7 +32,10 @@ import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
 
-export const metadata = { title: "Continue to checkout | egghead" };
+export const metadata = {
+  title: "Continue to checkout | egghead",
+  robots: { index: false, follow: false },
+};
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 
@@ -91,7 +94,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         <form action={continueNativeSignupCheckout}>
           <input name="t" type="hidden" value={token} />
           <TeamFields review={review} />
-          <Button type="submit">Continue to payment</Button>
+          <SubmitButton>Continue to payment</SubmitButton>
         </form>
         <Link className="underline" href={pricing}>
           Change seats or billing interval
@@ -187,12 +190,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
             <input name="discountKey" type="hidden" value={current.key} />
           </>
         ) : null}
-        <button
-          className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"
-          type="submit"
-        >
-          Continue to payment
-        </button>
+        <ContinueToPaymentButton />
       </form>
     </>
   );

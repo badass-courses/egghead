@@ -178,6 +178,8 @@ export async function getPodcastShowBySlug(slug: string): Promise<PodcastShowFor
     const showFields = fieldsFromJson(podcastShow.fields);
     const showSlug = stringField(showFields, "slug") ?? slug;
     const showTitle = stringField(showFields, "title") ?? "Untitled podcast";
+    // The address as stored, for when it was asked for in capitals.
+    cacheTag(`egghead-podcast-show:${showSlug}`);
     const show = {
       id: podcastShow.id,
       title: showTitle,
@@ -274,8 +276,10 @@ export async function getPodcastEpisodeBySlug(slug: string): Promise<PodcastEpis
       `,
       [slug],
     );
-    const episode = rows[0];
-    return episode ? podcastEpisodeFromLookup(episode, slug) : null;
+    const episode = rows[0] ? podcastEpisodeFromLookup(rows[0], slug) : null;
+    // The address as stored, for when it was asked for in capitals.
+    if (episode) cacheTag(`egghead-podcast-episode:${episode.slug}`);
+    return episode;
   } finally {
     await connection.end();
   }

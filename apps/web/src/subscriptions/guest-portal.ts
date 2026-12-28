@@ -22,6 +22,20 @@ export function isGuestPlan(metadata: Record<string, string> | null | undefined)
   return metadata?.["signup"] === NATIVE_SIGNUP_MARK && !metadata["userId"];
 }
 
+/** Our own rows name this user as the plan's one native owner on this customer, and
+ * the user is active and not erased. */
+export async function ownsNativePlan(
+  input: Pick<GuestPortalInput, "userId" | "customerId" | "subscriptionId">,
+  db: RenewalSql,
+) {
+  const owner = await renewalRecipient(db, input.subscriptionId, input.customerId);
+  return (
+    owner?.userId === input.userId &&
+    !isErasureSentinelUser({ id: owner.userId, email: owner.email }) &&
+    (await activeUser(db, input.userId))
+  );
+}
+
 /**
  * The portal for someone who bought while signed out. Their Stripe customer and
  * plan carry the signup intent, not a user id, and nothing re-tags them, so the
@@ -42,13 +56,7 @@ export async function guestOwnerPortal(
   db: RenewalSql,
   open: typeof builderPortal = builderPortal,
 ): Promise<string | null> {
-  const owner = await renewalRecipient(db, input.subscriptionId, input.customerId);
-  if (
-    owner?.userId !== input.userId ||
-    isErasureSentinelUser({ id: owner.userId, email: owner.email }) ||
-    !(await activeUser(db, input.userId))
-  )
-    return null;
+  if (!(await ownsNativePlan(input, db))) return null;
   const stamp = z.uuidv4().safeParse(input.planMetadata["signup_intent_id"]);
   if (!stamp.success) return null;
   return open({

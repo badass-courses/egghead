@@ -3,7 +3,7 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { descriptionField, fieldsFromJson, markdownField, stringField } from "./fields";
-import { publishedResourceSql } from "./publication";
+import { isUnlisted, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import {
   canonicalPodcastPath,
@@ -29,6 +29,7 @@ export type PublicContentResource = {
   description: string;
   body: string | null;
   canonicalPath: string;
+  unlisted: boolean;
   imageUrl: string | null;
   mediaUrl: string | null;
   videoHlsUrl: string | null;
@@ -92,6 +93,8 @@ export async function getPublicContentBySlug(
 
     const fields = fieldsFromJson(resource.fields);
     const resourceSlug = stringField(fields, "slug") ?? slug;
+    // The address as stored, for when it was asked for in capitals.
+    cacheTag(`egghead-public-content:${resourceSlug}`);
     const contentResourceKind = stringField(fields, "contentResourceKind");
     const podcastShowSlug = stringField(fields, "podcastShowSlug");
     const path =
@@ -109,6 +112,7 @@ export async function getPublicContentBySlug(
         resource.family === "podcast"
           ? canonicalPodcastPath(resourceSlug, podcastShowSlug, contentResourceKind)
           : pathForPublicContentFamily(resource.family, resourceSlug),
+      unlisted: isUnlisted(fields),
       imageUrl:
         stringField(fields, "imageUrl") ??
         stringField(fields, "image") ??

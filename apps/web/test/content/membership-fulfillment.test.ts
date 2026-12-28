@@ -1,3 +1,4 @@
+import { expectHeld } from "./held-order";
 import { resolveDiscount } from "@egghead/discounts/catalog";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
@@ -141,7 +142,7 @@ it("holds a second payment on Rails between opening checkout and delivery before
         ? [plan]
         : [{ ...plan, id: "sub_old", customer, metadata: { site: "egghead.io" } }],
   }));
-  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  await expectHeld(fulfill, signed.id, "stripe-history");
   expect(calls.transaction).not.toHaveBeenCalled();
 });
 it("holds a paid buyer whose ended plan still owes money, before any grant", async () => {
@@ -157,13 +158,13 @@ it("holds a paid buyer whose ended plan still owes money, before any grant", asy
     has_more: false,
     data: status === "open" ? [{ id: "in_open" }] : [],
   }));
-  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  await expectHeld(fulfill, signed.id, "owes");
   expect(calls.invoices).toHaveBeenCalledWith({ customer: "cus_legacy", status: "open", limit: 1 });
   expect(calls.transaction).not.toHaveBeenCalled();
 });
 it("holds a new imported grant even when only the paid Stripe subscription exists", async () => {
   calls.imported.mockResolvedValue(true);
-  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  await expectHeld(fulfill, signed.id, "imported-access");
   expect(calls.transaction).not.toHaveBeenCalled();
 });
 it("retries a transient history failure and only then starts the local transaction", async () => {
