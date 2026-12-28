@@ -21,8 +21,10 @@ import {
 import { storedLiftOpensFor } from "./account-lift";
 import {
   BLOCK_LIST_NOT_CHECKED,
+  blockListKeyMark,
   blockListLookup,
   findBlocked,
+  isActiveEntry,
   isEmptiedAccount,
   isEmptiedAddress,
   type BlockedPeople,
@@ -348,7 +350,7 @@ async function readBlocked(
   const ids = new Set(railsExport.users.map((user) => user.railsUserId));
   const accounts = accountsOf(railsExport, matched, ids);
   const emailOf = new Map(matched.users.map((user) => [user.id, user.email]));
-  return findBlocked(
+  const found = await findBlocked(
     railsExport.users.map((user) => ({
       railsUserId: user.railsUserId,
       emails: [
@@ -358,6 +360,11 @@ async function readBlocked(
     })),
     blockListLookup(rows, key, Date.now()),
   );
+  return {
+    ...found,
+    activeEntries: rows.filter(isActiveEntry).length,
+    keyMark: await blockListKeyMark(key),
+  };
 }
 
 interface Person {

@@ -9,7 +9,9 @@ import {
   BLOCK_LIST_NOT_CHECKED,
   blockListLookup,
   findBlocked,
+  isActiveEntry,
   NOBODY_BLOCKED,
+  type BlockedPeople,
   type BlockListRow,
 } from "../apps/web/src/access/blocked-people";
 import {
@@ -748,6 +750,33 @@ void describe("the gate says who is left out", () => {
     }
   });
 
+  void test("a list with entries that nobody in the export is on needs a yes of its own", () => {
+    const cases: readonly (readonly [Partial<BlockedPeople>, boolean])[] = [
+      [{}, false],
+      [{ activeEntries: 1 }, true],
+      [{ activeEntries: 1, railsUserIds: [PERSON] }, false],
+      // A lifted address was found too, so the key is right.
+      [{ activeEntries: 1, liftedRailsUserIds: [PERSON] }, false],
+      [{ activeEntries: 1, checked: false }, false],
+    ];
+    for (const pass of ["full", "identity"] as const) {
+      for (const [more, stops] of cases) {
+        const source = railsExport([]);
+        const snapshot = { ...EMPTY, blocked: { ...NOBODY_BLOCKED, ...more } };
+        const analysis = analyze(source, snapshot, NOW, { pass });
+        const { proCrossCheck } = receipt({ source, analysis });
+        assert.equal(proCrossCheck.blocked.noneMatches, stops);
+        const says = (inputs = {}) =>
+          failures({ source, analysis }, inputs).filter((failure) =>
+            failure.includes("--accept-no-block-list-match"),
+          ).length;
+        assert.equal(says(), stops ? 1 : 0);
+        assert.equal(says(acceptNobody), stops ? 1 : 0, "the yes to a list is another yes");
+        assert.equal(says({ acceptNoBlockListMatch: true }), 0);
+      }
+    }
+  });
+
   void test("they are on this list and on no other", () => {
     const lines = [team("active", at(-900))];
     const free = run(lines, EMPTY, { people });
@@ -893,6 +922,12 @@ void describe("who counts as blocked", () => {
       lookup,
     );
     assert.deepEqual(found, { checked: true, railsUserIds: [PERSON], liftedRailsUserIds: [] });
+  });
+
+  void test("an entry counts until it is lifted, and again after a new erasure", () => {
+    assert.equal(isActiveEntry(none), true);
+    assert.equal(isActiveEntry(lift), false);
+    assert.equal(isActiveEntry({ ...lift, reErasedAt: at(-1) }), true);
   });
 
   void test("a lift opens it for exactly that Rails account, and not after a new erasure", async () => {

@@ -139,6 +139,8 @@ const gateInputsSchema = z.object({
   acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
   acceptBlockedPeople: z.string().nullable().default(null),
+  /** A person checked the key: really nobody in the export is on the block list. */
+  acceptNoBlockListMatch: z.boolean().default(false),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */
@@ -224,6 +226,8 @@ const planFile = z.object({
    * anybody else is on it by then. Older plans hold nobody.
    */
   blockedRailsUserIds: z.array(z.string()).default([]),
+  /** Which key they were looked up with (`blockListKeyMark`). Null in older plans. */
+  blockListKeyMark: z.string().nullable().default(null),
 });
 
 const cursorFile = z.object({
@@ -274,6 +278,7 @@ export function serializePlan(input: {
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
   keptForWriterSha256?: string;
   blockedRailsUserIds?: readonly string[];
+  blockListKeyMark?: string | null;
 }): string {
   const file: DeltaPlanFile = {
     format: PLAN_FORMAT,
@@ -292,6 +297,7 @@ export function serializePlan(input: {
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
     keptForWriterSha256: input.keptForWriterSha256 ?? null,
     blockedRailsUserIds: [...(input.blockedRailsUserIds ?? [])],
+    blockListKeyMark: input.blockListKeyMark ?? null,
   };
   return `${JSON.stringify(file)}\n`;
 }

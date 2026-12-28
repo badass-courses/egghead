@@ -54,6 +54,7 @@ import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
 import { undoForOps } from "../apps/web/src/access/rails-access-delta-rollback";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
+import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   CB_NATIVE_LINK_USER,
   CB_NATIVE_STRIPE_USER,
@@ -1027,9 +1028,20 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
       keptForWriter: { reviewed: "k", now: "k" },
+      keyMark: { reviewed: "m", now: "m" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals(base), []);
+    for (const [keyMark, why] of [
+      [{ reviewed: null, now: "m" }, /older version, without a mark of the block list's key/],
+      [{ reviewed: null, now: null }, /older version, without a mark of the block list's key/],
+      [{ reviewed: "m", now: "other" }, /isn't the key the reviewed dry run/],
+      [{ reviewed: "m", now: null }, /isn't the key the reviewed dry run/],
+    ] as const) {
+      const [refusal, ...more] = applyRefusals({ ...base, keyMark });
+      assert.match(refusal ?? "", why);
+      assert.deepEqual(more, []);
+    }
     assert.match(applyRefusals({ ...base, expectPlan: undefined }).join(), /--expect-plan/);
     assert.match(applyRefusals({ ...base, expectPlan: "other" }).join(), /does not match/);
     assert.match(applyRefusals({ ...base, freshPlanSha256: "drift" }).join(), /changed since/);
@@ -1062,6 +1074,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
       keptForWriter: { reviewed: "k", now: "k" },
+      keyMark: { reviewed: "m", now: "m" },
       gate: { pass: true, failures: [] },
     });
     assert.equal(refusals.length, 1);
@@ -1091,6 +1104,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
       keptForWriter: { reviewed: "k", now: "k" },
+      keyMark: { reviewed: "m", now: "m" },
       gate: { pass: true, failures: [] },
     });
     assert.deepEqual(refusals, ["the saved plan was computed against a different database host"]);
@@ -1117,6 +1131,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
       keptForWriter: { reviewed: "k", now: "k" },
+      keyMark: { reviewed: "m", now: "m" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals({ ...base, nowMs: NOW_MS + 119 * 60_000 }), []);
@@ -2074,6 +2089,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       exhaustedCapturedAtMs: null,
       freshPlanSha256: "anything: resume compares ops, not the sha",
       keptForWriter: { reviewed: "k", now: "k" },
+      keyMark: { reviewed: "m", now: "m" },
       resume: { freshOpsOutsidePlan: 0 },
       gate: { pass: true, failures: [] },
     });
@@ -6674,14 +6690,43 @@ void describe(
         const leaving = await dry("left", leave);
         assert.match(leaving.stderr, /blocked_people 1 left alone .*, 0 with a running plan/);
         assert.match(leaving.stderr, /gate pass/);
-        const done = await dry("left", [
+        assert.doesNotMatch(leaving.stderr, /block_list_no_match/);
+
+        // With another key nobody is found, which looks like a list with nobody on it.
+        const otherKey = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "another-synthetic-key" };
+        const lost = await dry("lost", partly, otherKey);
+        assert.match(lost.stderr, /blocked_people 0 left alone/);
+        assert.match(lost.stderr, /block_list_no_match .* has 1 active entries; check the key/);
+        assert.match(await failuresIn("lost"), /pass --accept-no-block-list-match/);
+        const yes = await dry("lost", [...partly, "--accept-no-block-list-match"], otherKey);
+        assert.match(yes.stderr, /block_list_no_match .*; accepted, the key was checked/);
+        assert.doesNotMatch(await failuresIn("lost"), /--accept-no-block-list-match/);
+
+        const planned = path.join(dir, "left", "plan.json");
+        const applyArgs = [
           ...leave,
           "--apply",
           "--expect-plan",
           await planShaIn(path.join(dir, "left")),
           "--confirm-database",
           database,
-        ]);
+        ];
+        const swappedKey = await dry("left", applyArgs, otherKey);
+        assert.equal(swappedKey.code, 1);
+        assert.match(swappedKey.stderr, /isn't the key the reviewed dry run/);
+        // Never the key or its whole fingerprint.
+        const saved = await readFile(planned, "utf8");
+        const mark = parsePlan(saved).blockListKeyMark;
+        assert.match(mark ?? "", /^[0-9a-f]{16}$/);
+        assert.equal(saved.includes(key), false);
+        assert.equal(saved.includes(await suppressionKeyFingerprint(key)), false);
+        await writeFile(planned, saved.replace(`"blockListKeyMark":"${mark}"`, '"unknown":0'));
+        const older = await dry("left", applyArgs);
+        assert.equal(older.code, 1);
+        assert.match(older.stderr, /older version, without a mark of the block list's key/);
+        assert.deepEqual(await rowsOf("151"), rows);
+        await writeFile(planned, saved);
+        const done = await dry("left", applyArgs);
         assert.equal(done.code, 0, done.stderr);
         assert.deepEqual(await rowsOf("151"), rows);
       } finally {
@@ -6744,6 +6789,9 @@ void describe(
         checked: true,
         railsUserIds: blocked,
         liftedRailsUserIds: ["172", "176"],
+        // 171, 174 again since its lift, and 175.
+        activeEntries: 3,
+        keyMark: (await suppressionKeyFingerprint("synthetic-access-fixture-key")).slice(0, 16),
       });
       const { ops } = await planFor(renewed);
       for (const person of people)
