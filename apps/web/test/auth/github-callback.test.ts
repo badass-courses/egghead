@@ -487,10 +487,10 @@ it("outside existing-member mode the handler gets the original request", async (
   expect(seen).toBe(request);
 });
 
-it("beta and standard sign-in keep their checks and plain fetch", () => {
+it("every mode checks state and PKCE, and beta and standard sign-in keep plain fetch", () => {
   const options = { clientId: "synthetic", clientSecret: "synthetic" };
   const standard = createGithubProvider(options).options;
-  expect(standard).not.toHaveProperty("checks");
+  expect(standard).toHaveProperty("checks", ["pkce", "state"]);
   expect(standard?.[customFetch]).toBeUndefined();
   const loginOnly = createGithubProvider({ ...options, findMember }).options;
   expect(loginOnly).toHaveProperty("checks", ["pkce", "state"]);

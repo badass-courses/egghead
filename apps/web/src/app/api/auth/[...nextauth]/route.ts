@@ -1,3 +1,5 @@
+import { NextRequest } from "next/server";
+
 import { isAuthEnabled } from "../../../../coursebuilder/auth-capability";
 import { isLoginOnlyCanary } from "../../../../coursebuilder/login-only-canary";
 import {
@@ -30,14 +32,38 @@ import { GET as authGet, POST as authPost } from "../../../../server/auth";
 // Statically analyzable deployment contract; queue tests pin the shared budget.
 export const maxDuration = 300;
 
-/** Core's error redirect, for a refusal Core never sees. */
-function loginErrorResponse(request: Request, error: string) {
+/** The provider a sign-in address names, or undefined for every other address. */
+function namedProvider(path: string) {
+  return /^\/api\/auth\/+(?:signin|callback)\/+([^/]+)$/.exec(path)?.[1];
+}
+
+let offered: ReadonlySet<string> | undefined;
+
+/**
+ * Whether Auth.js offers a provider of exactly this name; it compares the raw
+ * path segment, case and all. Auth.js is asked once, so there is no second list
+ * to keep. If it can't say, every request goes on to it as before.
+ */
+async function isOffered(request: Request, name: string) {
+  if (!offered) {
+    const providers = new NextRequest(new URL("/api/auth/providers", request.url));
+    const answer = await authGet(providers).catch(() => undefined);
+    if (!answer?.ok) return true;
+    const names: unknown = await answer.json();
+    offered = new Set(Object.keys(Object(names)));
+  }
+  return offered.has(name);
+}
+
+/** Core's redirect to the login page, for a request Core never sees. */
+function loginResponse(request: Request, error?: string) {
   // Mirror next-auth@5.0.0-beta.32 reqWithEnvURL (not publicly exported):
   // select with ?? first, then keep the request origin if it is empty.
   // Core's Verification catch uses this origin, not forwarded headers.
   const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
   const origin = new URL(authUrl || request.url).origin;
-  const location = new URL(`/login?error=${error}`, origin);
+  const location = new URL("/login", origin);
+  if (error) location.searchParams.set("error", error);
   // Core's return-redirect mode is header-driven, including on GET.
   if (request.headers.has("X-Auth-Return-Redirect")) return Response.json({ url: location.href });
   return Response.redirect(location, 302);
@@ -46,6 +72,13 @@ function loginErrorResponse(request: Request, error: string) {
 async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof authGet) {
   const canary = isLoginOnlyCanary();
   const path = new URL(request.url).pathname.replace(/\/+$/, "");
+  // Bots and old bookmarks ask for providers this site doesn't have. Answer
+  // before admission, so they take no place from a member, and before Auth.js,
+  // which logs an error for each. Email sign-in always goes on to Auth.js, so
+  // an emailed link is never caught here and missing mail settings still show.
+  const named = namedProvider(path);
+  if (named && named !== "postmark" && isAuthEnabled() && !(await isOffered(request, named)))
+    return loginResponse(request);
   // These GETs only return configuration/CSRF state; route tests assert no SQL.
   const identityFree =
     request.method === "GET" && ["/api/auth/csrf", "/api/auth/providers"].includes(path);
@@ -54,7 +87,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
   const github = canary && isGithubCallback(path);
   const admit = github ? admitGithubCallback : admitLoginOnlyRequest;
   const finish = canary && !identityFree ? admit() : undefined;
-  if (github && !finish) return loginErrorResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
+  if (github && !finish) return loginResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
   if (canary && !identityFree && !finish)
     return Response.json(
       { error: "Sign-in unavailable" },
@@ -79,7 +112,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
           path === "/api/auth/callback/postmark" &&
           (!query["token"] || !query["email"])
         )
-          return loginErrorResponse(request, "Verification");
+          return loginResponse(request, "Verification");
         if (!canary || !finish) return await handler(request);
         if (github)
           return await withGithubCallbackDeadline(async () => {
@@ -107,7 +140,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
       cancelLoginOnlyRequest();
       if (error instanceof GithubCallbackTimeout) {
         console.error(GITHUB_SIGN_IN_TIMED_OUT);
-        return loginErrorResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
+        return loginResponse(request, GITHUB_SIGN_IN_UNFINISHED_ERROR);
       }
       let classification = { class: "unknown", code: "unknown" };
       let status = 400;
