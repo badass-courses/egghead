@@ -284,6 +284,10 @@ it.each([
     expect(await page(offer)).toContain('id="native-signup-email"');
     mocks.user.mockResolvedValue({ id: "member" });
     expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
+    // Without the form there, the link would lead nowhere new.
+    mocks.user.mockResolvedValue(null);
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+    expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
   },
 );
 it.each([{ error: "billing-elsewhere" }, { resume: "1" }])(
