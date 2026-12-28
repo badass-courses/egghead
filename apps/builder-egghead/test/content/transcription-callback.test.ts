@@ -295,6 +295,23 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
     expectNoWrite();
   });
 
+  it("logs a callback that comes in at another spelling, without its address", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const line = JSON.stringify({
+      event: "transcription.callback.refused",
+      reason: "not the exact callback address",
+    });
+    for (const path of ["webhook/Deepgram", `/${CALLBACK}`, `${CALLBACK}/`]) {
+      expect((await POST(request("POST", path))).status).toBe(404);
+      expect(log.mock.calls, path).toEqual([[line]]);
+      log.mockClear();
+    }
+    // Other closed routes aren't a lost transcript.
+    for (const path of ["webhook/stripe", "checkout", `srt?next=/api/coursebuilder/${CALLBACK}`]) await POST(request("POST", path));
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
   it("answers the callback", async () => {
     const response = await POST(request("POST", CALLBACK));
     expect(response.status).toBe(200);
