@@ -27,6 +27,7 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
 vi.mock("../../src/server/auth", () => ({ signIn: vi.fn(), signOut: vi.fn() }));
 vi.mock("../../src/server/self-service-sign-in", () => ({ signInFromOwnForm: vi.fn() }));
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
+  ANONYMOUS_LESSON_LIMIT: 4,
   readAnonymousCompletedLessonIds: async () => [],
   hasLessonsToSaveFor: async () => false,
 }));

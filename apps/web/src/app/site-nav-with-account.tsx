@@ -1,6 +1,6 @@
 "use client";
 
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -11,10 +11,31 @@ import {
 } from "../coursebuilder/nav-account";
 import { SiteNavView } from "./site-nav";
 
-async function readNavAccount(signal: AbortSignal): Promise<NavAccountState> {
+const postClaim = () =>
+  fetch("/api/nav-account", {
+    method: "POST",
+    headers: { "X-Egghead-Claim-Lessons": "1" },
+  });
+
+async function claimWatchedLessons(refresh: () => void) {
+  const first = await postClaim();
+  const result = first.status === 202 ? await postClaim() : first;
+  if (result.status === 204) refresh();
+}
+
+async function readNavAccount(signal: AbortSignal, refresh: () => void): Promise<NavAccountState> {
   const response = await fetch("/api/nav-account", { cache: "no-store", signal });
   if (!response.ok) return ANONYMOUS_NAV_ACCOUNT;
-  return parseNavAccountState(await response.json()) ?? ANONYMOUS_NAV_ACCOUNT;
+  const account = parseNavAccountState(await response.json()) ?? ANONYMOUS_NAV_ACCOUNT;
+  if (
+    !signal.aborted &&
+    account.displayName !== null &&
+    response.headers.get("X-Egghead-Claim-Lessons") === "1"
+  ) {
+    // A failed claim leaves the cookie for the next account refresh.
+    void claimWatchedLessons(refresh).catch(() => undefined);
+  }
+  return account;
 }
 
 // The account state loads in the browser so no layout reads the session on
@@ -28,6 +49,7 @@ async function readNavAccount(signal: AbortSignal): Promise<NavAccountState> {
 // sign-out are full page loads, so they always start fresh.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [state, setState] = useState<NavAccountState | null>(null);
   const lastStartedAt = useRef<number | null>(null);
 
@@ -41,7 +63,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       lastStartedAt.current = now;
       const current = new AbortController();
       inFlight = current;
-      readNavAccount(current.signal)
+      readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
           if (!current.signal.aborted) setState(account);
           return account;
@@ -65,7 +87,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
         lastStartedAt.current = null;
       }
     };
-  }, [pathname, freeMode]);
+  }, [pathname, freeMode, router]);
 
   if (freeMode || !state)
     return <SiteNavView accountState="unknown" freeMode={freeMode} pathname={pathname} />;

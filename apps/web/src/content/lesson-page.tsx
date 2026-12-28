@@ -15,7 +15,11 @@ import {
 import { isMembershipApex } from "../membership-host";
 import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { individualPricing } from "../subscriptions/individual-pricing";
-import { getCurrentUserFromRequest } from "../coursebuilder/current-user";
+import {
+  ANONYMOUS_LESSON_LIMIT,
+  readAnonymousCompletedLessonIds,
+} from "../progress/anonymous-lesson-progress";
+import { getCurrentUser, getCurrentUserFromRequest } from "../coursebuilder/current-user";
 import {
   CoursePlaybackProvider,
   LessonProgressProvider,
@@ -146,7 +150,6 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
     };
   }
 
-  // A free lesson plays for everyone, signed in or not, however many they've watched.
   return { accessGranted: true, accessReason: "free", accessRequired };
 });
 
@@ -155,6 +158,25 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
   const { accessGranted, accessRequired, offerMembership } = await resolveLessonAccess(lesson);
+  if (lesson.hasVideo && !accessRequired && !isEggheadFreeMode()) {
+    const completed = await readAnonymousCompletedLessonIds();
+    // A member may still have the cookie while the saved lessons are being claimed.
+    if (completed.length >= ANONYMOUS_LESSON_LIMIT && !(await getCurrentUser())?.id) {
+      return (
+        <LessonVideoPlaceholder lesson={lesson} accessState="sign-in-required" videoState="gated">
+          <div className="egghead-video-placeholder-content" aria-live="polite">
+            <h2 className="text-xl font-bold">Sign in to continue learning</h2>
+            <Link
+              data-access-cta="continue-learning"
+              href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
+            >
+              Sign in
+            </Link>
+          </div>
+        </LessonVideoPlaceholder>
+      );
+    }
+  }
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
   const playback = lesson.hasVideo && accessGranted ? await getLessonPlayback(lesson.id) : null;
