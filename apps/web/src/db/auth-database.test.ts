@@ -1,5 +1,8 @@
+import { EventEmitter } from "node:events";
+import { Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "mysql2/promise";
+import type { AuthStatements } from "./auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "./auth-query-fingerprints";
 import { compileAuthQueryShapes } from "../../test/auth/auth-query-shapes";
 import { adapterEmailCases, adapterEmailRows } from "../../test/auth/adapter-email-cases";
@@ -141,7 +144,8 @@ describe("separate auth database capability", () => {
     expect(driver.execute).toHaveBeenCalledOnce();
     // Canary-unset beta keeps its connection setup, but its Date parameters
     // are written as UTC like the canary's: the token readers decode UTC.
-    expect(driver.pool.pool.on).not.toHaveBeenCalled();
+    // Each of the two pools listens for its logins, and for nothing else.
+    expect(driver.pool.pool.on).toHaveBeenCalledTimes(2);
     expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
     expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("queueLimit");
   });
@@ -159,7 +163,7 @@ describe("separate auth database capability", () => {
       getAuthMysqlPool();
     });
     expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
-    const [event, listener] = driver.pool.pool.on.mock.calls[0] ?? [];
+    const [event, listener] = driver.pool.pool.on.mock.lastCall ?? [];
     expect(event).toBe("connection");
     if (typeof listener !== "function") throw new Error("Missing auth connection setup");
     const raw = {
@@ -226,6 +230,89 @@ describe("separate auth database capability", () => {
       expect(driver.createPool).not.toHaveBeenCalled();
     },
   );
+});
+
+const loadPool = async () => {
+  const { AuthTimeLimitError, getAuthMysqlPool } = await import("./auth-database");
+  return { pool: getAuthMysqlPool(), late: new AuthTimeLimitError() };
+};
+const save = async (client: AuthStatements) =>
+  client.execute(AUTH_QUERY_FINGERPRINTS.createSession, ["one", "two", "2030-01-01"]);
+describe("work with a time limit on the auth pool", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("gives back the answer and the connection, and nothing may be asked afterwards", async () => {
+    const { pool } = await loadPool();
+    const kept: AuthStatements[] = [];
+    const answer = await pool.within(2000, async (client) => {
+      kept.push(client);
+      await save(client);
+      return "done";
+    });
+    expect(answer).toBe("done");
+    expect(driver.connection.execute).toHaveBeenCalledOnce();
+    expect(driver.connection.release).toHaveBeenCalledOnce();
+    expect(driver.connection.destroy).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await Promise.allSettled(kept.map(save))).toEqual([
+      { status: "rejected", reason: new Error("Auth connection lease is closed") },
+    ]);
+  });
+
+  it("closes the connection when a statement hangs", async () => {
+    const { pool, late } = await loadPool();
+    driver.connection.execute.mockReturnValueOnce(new Promise<never>(() => {}));
+    const socket = new Socket().on("error", () => {});
+    const inner = Object.assign(new EventEmitter(), { stream: socket });
+    vi.spyOn(driver.pool, "getConnection").mockResolvedValueOnce(
+      Object.assign({ ...driver.connection }, { connection: inner }),
+    );
+    let over = false;
+    const asked = expect(pool.within(2000, save).finally(() => (over = true))).rejects.toThrow(
+      late,
+    );
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(over).toBe(false);
+    expect(driver.connection.destroy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await asked;
+    expect(driver.connection.destroy).toHaveBeenCalledOnce();
+    // For good, and not with a goodbye only.
+    expect(socket.destroyed).toBe(true);
+    expect(driver.connection.release).not.toHaveBeenCalled();
+  });
+
+  it("counts the wait for a connection, and gives one that comes too late back unused", async () => {
+    const { pool, late } = await loadPool();
+    // The connection is there after three seconds.
+    vi.spyOn(driver.pool, "getConnection").mockImplementationOnce(
+      async () => new Promise((come) => setTimeout(come, 3000, driver.connection)),
+    );
+    const work = vi.fn(async () => "done");
+    const asked = expect(pool.within(2000, work)).rejects.toThrow(late);
+    await vi.advanceTimersByTimeAsync(2000);
+    await asked;
+    expect(driver.connection.release).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(driver.connection.release).toHaveBeenCalledOnce();
+    expect(driver.connection.destroy).not.toHaveBeenCalled();
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it("checks each statement as the pool does, and passes an error on", async () => {
+    const { pool } = await loadPool();
+    await expect(
+      pool.within(2000, async (client) => client.execute("DELETE FROM egghead_User")),
+    ).rejects.toThrow("Refusing a statement outside the beta auth capability");
+    expect(driver.connection.execute).not.toHaveBeenCalled();
+    expect(driver.connection.release).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("installed adapter exact-email patch through web's auth writer", () => {
