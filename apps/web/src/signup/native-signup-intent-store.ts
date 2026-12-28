@@ -800,6 +800,8 @@ export type RepeatedSignupClick =
       readonly emailNormalized: string | null;
       readonly intentId: string;
       readonly sessionId: string;
+      /** When the link was spent. */
+      readonly clickedAt: Date;
     }
   | { readonly state: "paid" };
 
@@ -829,7 +831,8 @@ export async function repeatedSignupClick(
       .limit(1);
     if (!intent) return null;
     const used = usedLinkToken(parsed.secretHash);
-    if (!(await signupLinkExpiry(database, intent.identityHmac, used, input.now))) return null;
+    const until = await signupLinkExpiry(database, intent.identityHmac, used, input.now);
+    if (!until) return null;
     if (intent.state === "fulfilled" || isHeldPayment(intent.state)) return { state: "paid" };
     if (intent.state === "opening") return { state: "opening", emailNormalized: intent.email };
     if (intent.state === "session_open" && intent.sessionId !== null)
@@ -838,6 +841,7 @@ export async function repeatedSignupClick(
         emailNormalized: intent.email,
         intentId: parsed.intentId,
         sessionId: intent.sessionId,
+        clickedAt: new Date(until.getTime() - SIGNUP_CLICK_REPEAT_MS),
       };
     return null;
   } catch {

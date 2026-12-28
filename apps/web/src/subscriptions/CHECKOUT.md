@@ -810,14 +810,19 @@ The same click can arrive more than once: a browser resends it by itself when th
 connection drops before the answer comes, up to twice, and people click twice. For
 two minutes after a link is spent, the same link posted again leads to the payment
 page its first click opened (`repeatedSignupCheckout`). That only reads. The session
-must be this intent's, open, for the plan and total on the button, and with eight
-minutes left: the first click asks for ten. If the buyer's address no longer leads to
-a new membership, they get the check-email page like the first click, never the
-payment page. While the first click is still opening or replacing one, or Stripe
-doesn't answer, the repeat looks again. It takes eight seconds at most, and two for
-one Stripe read. Then it says "Another checkout is still open or being processed",
-with a link back to pricing: a new link from there finishes a checkout whose first
-click failed halfway. A paid session answers already paid. In every other case, and for any
+must be this intent's and open, at the total on the button, with ten minutes left when
+the link was spent. The repeat also makes the first click's own checks again, so it
+never leads to a page that click withheld. If the buyer's address no longer leads to a
+new membership, they get the check-email page. If the offer or the price no longer
+holds, they are refused as before. And the session must sell exactly the plan, Stripe
+Price and offer those checks return. While the first click is still opening or
+replacing one, or a read fails, the repeat looks again. It keeps looking for eight
+seconds, and gives the session two and the price and product four. Then it says
+"Another checkout is still open or being processed", with a link back to pricing: a
+new link from there finishes a checkout whose first click failed halfway. If that
+answer follows a failed read, there is one line `warning=signup-repeat-unread` with
+the error's type and code. A single one is a slow moment at Stripe; many mean the key
+or the network needs a look. A paid session answers already paid. In every other case, and for any
 other link, the buyer sees "This link has expired" as before. The mark is a `used:`
 row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
 as a link, and a newer link, an erasure or the retention run removes it.
