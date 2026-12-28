@@ -2,6 +2,7 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import mysql from "mysql2/promise";
 
 import { closeNow } from "../db/close-connection";
+import { createPool } from "../db/create-pool";
 import {
   assertDatabaseUrlForRuntime,
   getEggheadMysqlPool,
@@ -133,7 +134,7 @@ let writer: mysql.Pool | undefined;
 function writerPool() {
   if (getEggheadRuntime() === "local") return getEggheadMysqlPool();
   if (writer) return writer;
-  const pool = mysql.createPool(writerOptions());
+  const pool = createPool(writerOptions());
   pool.pool.on("connection", (connection) => {
     connection.query("SET time_zone = '+00:00'", (error) => {
       if (error) connection.destroy();
