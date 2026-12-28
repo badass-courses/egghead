@@ -2358,9 +2358,10 @@ export class ApplyBatchError extends Error {
   }
 }
 
-function causes(error: unknown, depth = 0): object[] {
+/** The error and what caused it, outermost first. */
+export function errorChain(error: unknown, depth = 0): object[] {
   if (typeof error !== "object" || error === null || depth > 8) return [];
-  return [error, ...causes(Reflect.get(error, "cause"), depth + 1)];
+  return [error, ...errorChain(Reflect.get(error, "cause"), depth + 1)];
 }
 
 /**
@@ -2370,7 +2371,7 @@ function causes(error: unknown, depth = 0): object[] {
  * committed and only verification is left.
  */
 export function lockConflictReport(error: unknown): { exitCode: number; message: string } | null {
-  const chain = causes(error);
+  const chain = errorChain(error);
   const errno = chain
     .map((link) => Reflect.get(link, "errno"))
     .find((value) => value === 1213 || value === 1205);

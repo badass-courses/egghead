@@ -231,6 +231,7 @@ void test("direct SQL write path has no Auth.js, Inngest, mail or marketing call
   for (const file of [
     "../apps/web/src/access/rails-access-delta-store.ts",
     "../apps/web/src/access/rails-access-delta-rollback.ts",
+    "../apps/web/src/access/rails-access-delta-undo.ts",
     "../apps/web/src/db/adapter.ts",
   ]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8");
