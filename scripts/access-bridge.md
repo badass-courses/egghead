@@ -354,7 +354,7 @@ Expiry writers outside this bridge:
   inserts/upserts Rails expiries and scope. It is a competing operator path,
   **not** this erasure-safe runner. Do not run it against this bridge's subjects
   under the bridge's approval.
-- `apps/web/src/access/rails-access-delta-rollback.ts:160-175`: operator rollback
+- `apps/web/src/access/rails-access-delta-undo.ts` (`writeRow`): operator rollback
   can restore a prior expiry with the rest of a captured row. It does not own
   bridge plans; do not use it as an automatic bridge rollback.
 - `apps/web/src/access/cold-projector.ts:200-210`: the claimed-subject recovery
@@ -393,7 +393,8 @@ not rewritten:
 - `scripts/erasure-cb-reads.ts:430-434` and `erasure-cb-model.ts:661-670`:
   erasure relation closure and non-personal organization review holds.
 - `apps/web/src/access/cold-projector.ts:74`, `:202`: recovery scope exclusion.
-- `apps/web/src/access/rails-access-delta-rollback.ts:90`, `:160-175`: complete
+- `apps/web/src/access/rails-access-delta-rollback.ts` (`readRows`) and
+  `rails-access-delta-undo.ts` (`writeRow`): complete
   row/before-image readback and restoration, including organization scope.
 
 The bridge's own planner/SQL adapter also read this field for exact grant
