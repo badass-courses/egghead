@@ -55,12 +55,8 @@ export async function savePost(
 ) {
 	await requireContentEditor()
 	const { access: _shown, ...fields } = input.fields
-	const update = {
-		...input,
-		fields: chosenAccess ? { ...fields, access: chosenAccess } : fields,
-	}
 	try {
-		return { post: await updatePost(update, action) }
+		return { post: await updatePost({ ...input, fields }, action, chosenAccess) }
 	} catch (error) {
 		if (error instanceof PostWriteRefusal) return { refused: error.message }
 		throw error

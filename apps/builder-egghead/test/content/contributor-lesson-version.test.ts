@@ -351,6 +351,24 @@ it("savePost only takes the access the author chose, not the one a page happens 
   expect(await savePost({ id, fields }, "save")).toHaveProperty("post.fields.access", "pro");
   expect(await savePost({ id, fields }, "save", "free")).toHaveProperty("post.fields.access", "free");
   expect(mocks.stored.mock.lastCall?.[1]).toMatchObject({ access: "free", isProContent: false });
+  // Picked again although it applies already: it may only apply because of a course.
+  await savePost({ id, fields }, "save", "free");
+  expect(mocks.stored.mock.lastCall?.[1]).toMatchObject({ access: "free", isProContent: false });
+  await expect(
+    Promise.resolve(Reflect.apply(savePost, undefined, [{ id, fields }, "save", "cheap"])),
+  ).rejects.toThrow("Invalid post update");
+});
+
+it("a PUT with another access than the one that applies is a choice, with the same one it isn't", async () => {
+  ways.api.signIn("writer");
+  const id = existingLesson();
+  const put = async (access: "free" | "pro" | undefined) => {
+    await answer(await PUT(request("PUT", { id, fields: { ...changes("First title"), access } })));
+    return mocks.stored.mock.lastCall?.[1];
+  };
+  expect(await put(undefined)).not.toHaveProperty("access");
+  expect(await put("pro")).not.toHaveProperty("access");
+  expect(await put("free")).toMatchObject({ access: "free", isProContent: false });
 });
 
 it("savePost doesn't dress up other errors as a refusal", async () => {

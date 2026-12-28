@@ -122,11 +122,26 @@ const MARKS: Record<string, Fields> = {
   "oldest free mark": { free_forever: true },
   "oldest free mark is off": { free_forever: false },
   "manifest says free": { freeForever: true },
+  // On live, most lessons have only this one.
+  "the import says free": { freeAccess: true },
+  "the import says paid": { freeAccess: false },
   "marks that aren't true or false": { isProContent: "true", freeAccess: 0 },
 };
 
+/** All of them, as a choice leaves them. */
+const chosen = (access: "free" | "pro") => ({
+  access,
+  accessState: access,
+  isProContent: access === "pro",
+  is_pro_content: access === "pro",
+  freeAccess: access === "free",
+  free_forever: access === "free",
+  freeForever: access === "free",
+});
+
 /** Where the lesson is, and which other rows have its address. */
-const PLACES: Record<string, { parents?: string[]; removed?: boolean; twins?: Fields[] }> = {
+type Place = { parents?: string[]; removed?: boolean; twins?: (Fields & { type?: string })[] };
+const PLACES: Record<string, Place> = {
   "on its own": {},
   "in a course": { parents: ["live-course"] },
   "in a course by a section": { parents: ["live-section"] },
@@ -140,6 +155,10 @@ const PLACES: Record<string, { parents?: string[]; removed?: boolean; twins?: Fi
   "in a draft section": { parents: ["draft-section"] },
   "in a course, with a free twin": { parents: ["live-course"], twins: [{ isProContent: false }] },
   "in a course, with a paid twin": { parents: ["live-course"], twins: [{ is_pro_content: true }] },
+  "in a course, with a free twin of the old kind": {
+    parents: ["live-course"],
+    twins: [{ type: "lesson", isProContent: false, postType: undefined }],
+  },
   "in a course, with twins that disagree": {
     parents: ["live-course"],
     twins: [{ isProContent: false }, { isProContent: true }],
@@ -151,6 +170,18 @@ const PLACES: Record<string, { parents?: string[]; removed?: boolean; twins?: Fi
   "in a course, with a twin that isn't a lesson": {
     parents: ["live-course"],
     twins: [{ isProContent: false, postType: "article" }],
+  },
+  "in a course, with a private twin": {
+    parents: ["live-course"],
+    twins: [{ isProContent: false, visibilityState: "PRIVATE" }],
+  },
+  "in a course, with a twin that has it as text": {
+    parents: ["live-course"],
+    twins: [{ isProContent: "false" }],
+  },
+  "in a course, with a twin that has no state": {
+    parents: ["live-course"],
+    twins: [{ isProContent: false, state: undefined }],
   },
   "with a twin, on its own": { twins: [{ isProContent: true }] },
 };
@@ -194,8 +225,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     await insert(id, type, { postType: "lesson", eggheadLessonId: made, body: "old", ...marks });
     for (const parent of PLACES[place]?.parents ?? [])
       await link(parent, id, PLACES[place]?.removed);
-    for (const [index, fields] of (PLACES[place]?.twins ?? []).entries())
-      await insert(`${id}-twin-${index}`, "post", { postType: "lesson", slug: id, ...fields });
+    for (const [index, { type: kind = "post", ...fields }] of (PLACES[place]?.twins ?? []).entries())
+      await insert(`${id}-twin-${index}`, kind, { postType: "lesson", slug: id, ...fields });
     return id;
   };
   /** What a visitor gets. The address can change with the title. */
@@ -283,7 +314,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     expect([...seen].toSorted()).toEqual(["free", "pro"]);
   }, 120_000);
 
-  it("a save of the text or the title changes nothing about it, here or in Rails", async () => {
+  it.each([
+    ["without the access", false],
+    ["with the access that was shown", true],
+  ])("a save of the text or the title %s changes nothing about it", async (_, sent) => {
     const changed: object[] = [];
     for (const { type, place, marks } of cases) {
       // A twin has the old address, so only the text there.
@@ -291,18 +325,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const id = await lesson(MARKS[marks] ?? {}, place, type);
       const [before, was] = [await stored(id), await site(id)];
       mocks.rails.mockClear();
-      await save(id, { body: "new", ...title });
+      await save(id, { body: "new", ...title, ...(sent && { access: was }) });
       const after = await stored(id);
       expect(after["body"]).toBe("new");
-      const kept = [
-        "access",
-        "accessState",
-        "isProContent",
-        "is_pro_content",
-        "freeAccess",
-        "free_forever",
-        "freeForever",
-      ].every((mark) => after[mark] === before[mark]);
+      const kept = Object.keys(chosen(was)).every((mark) => after[mark] === before[mark]);
       const [now, rails] = [await site(id), railsAccess()];
       if (!kept || now !== was || rails.length !== 1 || rails[0] !== null)
         changed.push({ type, place, marks, was, now, after, rails });
@@ -321,8 +347,13 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         const saved = await save(id, { access });
         const result = [saved.fields.access, await shown(id), await site(id)];
         const rails = railsAccess();
-        if (result.some((now) => now !== access) || rails.join() !== String(access === "pro"))
-          wrong.push({ type, place, marks, access, result, rails });
+        const after = await stored(id);
+        if (
+          result.some((now) => now !== access) ||
+          rails.join() !== String(access === "pro") ||
+          Object.entries(chosen(access)).some(([mark, value]) => after[mark] !== value)
+        )
+          wrong.push({ type, place, marks, access, result, rails, after });
       }
     }
     expect(wrong).toEqual([]);
@@ -333,6 +364,64 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     await save(id, { access: "pro" });
     expect(await site(id)).toBe("pro");
   });
+
+  it("a choice counts although it applied already, for when the course changes", async () => {
+    const id = await lesson({});
+    expect(await shown(id)).toBe("free");
+    mocks.rails.mockClear();
+    await updatePost({ id, fields: { title: "A lesson" } }, "save", "free");
+    expect(await stored(id)).toMatchObject(chosen("free"));
+    expect(railsAccess()).toEqual([false]);
+    await link("live-course", id);
+    expect([await shown(id), await site(id)]).toEqual(["free", "free"]);
+  });
+
+  it("publishing a draft leaves it as the form showed it", async () => {
+    const id = await lesson({ state: "draft", access: "pro" });
+    mocks.rails.mockClear();
+    const fields = { title: "A lesson", state: "published" } as const;
+    expect((await updatePost({ id, fields }, "publish")).fields.access).toBe("pro");
+    expect(await site(id)).toBe("pro");
+    // Rails has it from when the lesson was made.
+    expect(railsAccess()).toEqual([null]);
+  });
+
+  it("waits for a save that is running, and keeps all it changed", async () => {
+    const id = await lesson({ access: "free", summary: "old" });
+    const before = await stored(id);
+    const other = await pool.getConnection();
+    try {
+      await other.beginTransaction();
+      const [[row]] = await other.query<mysql.RowDataPacket[]>(
+        "SELECT fields FROM egghead_ContentResource WHERE id = ? FOR UPDATE",
+        [id],
+      );
+      const saving = updatePost({ id, fields: { title: "Another title" } });
+      await vi.waitFor(async () => {
+        const [waiting] = await pool.query<mysql.RowDataPacket[]>(
+          "SELECT 1 FROM performance_schema.data_lock_waits",
+        );
+        expect(waiting).toHaveLength(1);
+      }, 10_000);
+      const theirs = { ...row?.["fields"], body: "theirs", summary: "theirs", ...chosen("pro") };
+      await other.query("UPDATE egghead_ContentResource SET fields = ? WHERE id = ?", [
+        JSON.stringify(theirs),
+        id,
+      ]);
+      await other.commit();
+      const { slug } = (await saving).fields;
+      expect(await stored(id)).toEqual({
+        ...before,
+        ...chosen("pro"),
+        body: "theirs",
+        summary: "theirs",
+        title: "Another title",
+        slug,
+      });
+    } finally {
+      other.release();
+    }
+  }, 30_000);
 
   it("keeps what someone else chose while this save was running", async () => {
     const id = await lesson({ access: "pro", isProContent: false }, "in a course");
@@ -380,7 +469,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       await save(id, { body: "new" });
       const after = await stored(id);
       if (
-        railsAccess().some((access) => access !== null) ||
+        railsAccess().length !== 1 ||
+        railsAccess()[0] !== null ||
         ["access", "accessState", "freeForever"].some((mark) => after[mark] !== before[mark])
       )
         wrong.push({ marks, after });

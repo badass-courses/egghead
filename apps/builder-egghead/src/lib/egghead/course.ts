@@ -39,6 +39,7 @@ export async function createEggheadCourse(input: {
 		'shared_id',
 		'state',
 		'visibility_state',
+		'access_state',
 		'created_at',
 		'updated_at',
 	]
@@ -53,6 +54,7 @@ export async function createEggheadCourse(input: {
 		guid,
 		EGGHEAD_INITIAL_COURSE_STATE,
 		'hidden',
+		'pro', // as the form shows it: a save only sends what somebody chose
 		new Date(), // created_at
 		new Date(), // updated_at
 	]

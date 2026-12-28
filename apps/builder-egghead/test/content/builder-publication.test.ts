@@ -231,9 +231,10 @@ function database() {
     },
     select: () => ({
       from: (table: Table) => ({
-        where: (where: Predicate) => ({
-          for: () => rows(table).filter(where),
-        }),
+        where: (where: Predicate) => {
+          const found = rows(table).filter(where);
+          return Object.assign(found, { for: () => found });
+        },
       }),
     }),
     insert: (table: Table) => ({
@@ -610,6 +611,9 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     link("section", "lesson");
     Object.assign(fields("course"), { accessState: "pro", access: "free" });
     Object.assign(fields("lesson"), { is_pro_content: true, access: "free", freeForever: true });
+    // The course was paid, so "free" is a choice, and counts.
+    await updatePost(edit("course", { access: "free" }));
+    expect(courseAccessFromFields(fields("course"))).toBe("free");
     await updatePost(edit("course", { access: "pro" }));
     expect(courseAccessFromFields(fields("course"))).toBe("pro");
     expect((await api("publish")).status).toBe(200);

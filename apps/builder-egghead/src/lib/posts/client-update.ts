@@ -85,6 +85,14 @@ async function trustedVideoResourceId(
 }
 
 /**
+ * The access chosen by a caller that sends no choice of its own (`PUT /api/posts`):
+ * one that isn't what applies on egghead.io, which is what `getPost` answers. A
+ * whole old copy sent back counts as one too, as it does for every other field.
+ */
+export const sentAccess = (currentPost: Post, { fields }: ClientPostUpdate) =>
+	fields.access === currentPost.fields.access ? undefined : fields.access
+
+/**
  * Builds the update the writer may trust: allowlisted client fields over the
  * stored values, the stored id, and a vetted videoResourceId.
  */

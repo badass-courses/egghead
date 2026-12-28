@@ -164,16 +164,24 @@ export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 export async function writePostUpdateToDatabase(input: {
 	currentPost?: Post
 	postUpdate: PostUpdate
+	/** Left out, nobody chose it: the save says nothing about it. */
+	chosenAccess?: PostAccess
 	action: PostAction
 	updatedById: string
 }) {
 	requirePublishingOpen()
 	const {
 		currentPost = await getPost(input.postUpdate.id),
-		postUpdate,
+		chosenAccess,
 		action = 'save',
 		updatedById,
 	} = input
+	const postUpdate = chosenAccess
+		? {
+				...input.postUpdate,
+				fields: { ...input.postUpdate.fields, access: chosenAccess },
+			}
+		: input.postUpdate
 
 	if (!currentPost) {
 		throw new Error(`Post with id ${input.postUpdate.id} not found.`)
@@ -186,11 +194,6 @@ export async function writePostUpdateToDatabase(input: {
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
 	const local = usesCourseBuilderPosts()
 	const { eggheadLessonId } = currentPost.fields
-	// getPost says what applies on egghead.io, so anything else was chosen here.
-	const chosenAccess =
-		postUpdate.fields.access === currentPost.fields.access
-			? undefined
-			: postUpdate.fields.access
 	// Set whenever this save needs a version, because the fields hashed below are
 	// the ones stored. The hashes can only differ if someone else's save landed
 	// in between, and that save adds its own version.
@@ -217,7 +220,7 @@ export async function writePostUpdateToDatabase(input: {
 
 	const fields = local
 		? await publicationFields(currentPost, postUpdate, action, postSlug)
-		: legacyFields(currentPost, postUpdate, postSlug, chosenAccess)
+		: legacyFields(postUpdate, postSlug, chosenAccess)
 
 	await savePostFields(currentPost.id, fields)
 
@@ -268,21 +271,16 @@ export async function writePostUpdateToDatabase(input: {
 }
 
 /**
- * A save in which nobody chose the access says nothing about it, neither here nor
+ * Only what was sent, so that it goes over the row as it is when it's saved. A
+ * save in which nobody chose the access says nothing about it, neither here nor
  * in Rails. What getPost showed may be derived, or changed by someone else since.
  */
 function legacyFields(
-	currentPost: Post,
-	postUpdate: PostUpdate,
+	{ fields: { access: _shown, ...sent } }: PostUpdate,
 	slug: string,
 	chosenAccess: PostAccess | undefined,
 ) {
-	const { access: _shown, ...fields } = {
-		...currentPost.fields,
-		...postUpdate.fields,
-		slug,
-	}
-	return { ...fields, ...(chosenAccess && accessMarks(chosenAccess)) }
+	return { ...sent, slug, ...(chosenAccess && accessMarks(chosenAccess)) }
 }
 
 const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]

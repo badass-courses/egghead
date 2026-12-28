@@ -123,6 +123,10 @@ describe.each([
 
   it("removes a course the builder has just made", async () => {
     await createEggheadCourse({ title: "A course", guid: "abc", ownerId: 7 });
+    // As the form shows it. A save says nothing about it unless somebody chose.
+    expect(playlists.prepare("SELECT access_state FROM playlists").all()).toEqual([
+      { access_state: "pro" },
+    ]);
     await end();
     expect(state()).toBe("removed");
   });
