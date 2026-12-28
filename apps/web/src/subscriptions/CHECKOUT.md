@@ -925,6 +925,8 @@ page is this order's, `complete` and `paid`. A completed page without a paid pay
 leads to Support, with `team-previous-session` in the log. Nobody has to report a
 delivery that never comes: `native-signup.team-sessions.paid-undelivered` (below) reads
 Stripe every day. One that came and was refused raises `paid-checkout-without-access`.
+If such a payment is refunded before its delivery, they go on seeing that no payment is
+needed until [the order is closed](../../../../docs/runbooks/close-refunded-order.md).
 
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:
