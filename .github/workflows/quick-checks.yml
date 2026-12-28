@@ -1,0 +1,33 @@
+# The steps of `pnpm check` that no other workflow runs: lint, format, and the unit
+# and contract tests that need no database.
+#
+# `pnpm ci:paths:test` fails when `pnpm check` has a step that no workflow runs.
+name: quick-checks
+
+on:
+  # merge-ready.yml calls this on a pull request that changes one of its paths.
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quick-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEFTHOOK: "0"
+      NEXT_TELEMETRY_DISABLED: "1"
+      TURBO_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:quick
