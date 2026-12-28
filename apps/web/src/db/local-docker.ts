@@ -54,6 +54,10 @@ function isPlanetScaleDatabase(input: { host: string }) {
   return input.host.endsWith(".connect.psdb.cloud") || input.host === "aws.connect.psdb.cloud";
 }
 
+/** The message names the host, so a log line that anyone may cause takes the code instead. */
+const refusedUrl = (message: string) =>
+  Object.assign(new Error(message), { code: "DATABASE_URL_REFUSED" });
+
 export function assertDatabaseUrlForRuntime(rawUrl = getDatabaseUrl()): DatabaseSafety {
   const runtime = getEggheadRuntime();
   const { url, host, database } = parseDatabaseUrl(rawUrl);
@@ -67,19 +71,19 @@ export function assertDatabaseUrlForRuntime(rawUrl = getDatabaseUrl()): Database
     !isReadOnlyBeta() && ((runtime === "local" && localDockerOnly) || productionDatabaseAllowed);
 
   if (runtime === "local" && !localDockerOnly) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing non-local MySQL URL in local runtime: host=${host} database=${database}`,
     );
   }
 
   if (runtime === "beta" && !betaDatabaseAllowed) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing beta MySQL URL without approved PlanetScale beta runtime: host=${host} database=${database}`,
     );
   }
 
   if (runtime === "production" && !productionDatabaseAllowed) {
-    throw new Error(
+    throw refusedUrl(
       `Refusing production MySQL URL outside PlanetScale: host=${host} database=${database}`,
     );
   }

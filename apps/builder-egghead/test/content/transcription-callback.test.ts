@@ -111,6 +111,18 @@ describe("transcription callbacks must be signed (sec-20261214-049)", () => {
     expectNoWrite();
   });
 
+  it("logs a refusal as a fixed code, without the address", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await callback(signed("video_1", now() - 60));
+    mocks.env.NEXTAUTH_SECRET = undefined;
+    await callback(signed("video_1"));
+    expect(log.mock.calls.flat()).toEqual([
+      '{"event":"transcription.callback.refused","reason":"bad_signature"}',
+      '{"event":"transcription.callback.refused","reason":"no_secret"}',
+    ]);
+    log.mockRestore();
+  });
+
   it("refuses a forged signature", async () => {
     expect((await callback(signed("video_1", now() + 3600, "not-the-secret"))).status).toBe(401);
     expectNoWrite();
@@ -293,6 +305,23 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
     }
     expect(mocks.session).not.toHaveBeenCalled();
     expectNoWrite();
+  });
+
+  it("logs a callback that comes in at another spelling, without its address", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const line = JSON.stringify({
+      event: "transcription.callback.refused",
+      reason: "other_address",
+    });
+    for (const path of ["webhook/Deepgram", `/${CALLBACK}`, `${CALLBACK}/`]) {
+      expect((await POST(request("POST", path))).status).toBe(404);
+      expect(log.mock.calls, path).toEqual([[line]]);
+      log.mockClear();
+    }
+    // Other closed routes aren't a lost transcript.
+    for (const path of ["webhook/stripe", "checkout", `srt?next=/api/coursebuilder/${CALLBACK}`]) await POST(request("POST", path));
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
   });
 
   it("answers the callback", async () => {

@@ -12,6 +12,13 @@ import { individualSignIn } from "../../subscriptions/individual-pricing";
 import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
 import type { ProInterval } from "../../subscriptions/public-offer";
 
+/** Names this press of the button, so the server can tell a request the browser sent
+ * twice from one the buyer asked for again. */
+function sendTheLink(form: FormData) {
+  form.set("press", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  return startNativeSignup(form);
+}
+
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
 export function NativeSignupForm({
   plan,
@@ -29,7 +36,7 @@ export function NativeSignupForm({
   const shown = email.trim();
   if (confirming)
     return (
-      <form action={startNativeSignup} className="grid gap-3">
+      <form action={sendTheLink} className="grid gap-3">
         <input name="email" type="hidden" value={shown} />
         <input name="confirmed" type="hidden" value="1" />
         {discount ? (
