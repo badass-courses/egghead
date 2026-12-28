@@ -564,6 +564,7 @@ async function main() {
       previousBackingCounts: previousBacking?.counts ?? null,
       appliedOps,
       reviewedOtherRemovals: resumed?.managedOtherRemovals ?? [],
+      reviewedBlockedLosses: resumed?.blockedLosses ?? [],
     });
     const run: CliReceiptRun = {
       analysisClock: new Date(analysisNowMs).toISOString(),
@@ -616,6 +617,7 @@ async function main() {
           managedOtherRemovals: built.backingGrants.managedEnds.otherRemovals.ops,
           keptForWriterSha256: built.writerPlans.kept.sha256,
           blockedRailsUserIds: analysis.snapshot.blocked.railsUserIds,
+          blockedLosses: built.proCrossCheck.blocked.access.losses,
         }),
       );
       outcome = { planFile: planPath };

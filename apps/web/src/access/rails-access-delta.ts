@@ -949,9 +949,26 @@ export function opPerson(op: DeltaOp): {
         userId: op.entitlement.userId,
         railsUserId: textOrNull(op.entitlement.metadata["railsUserId"]),
       };
-    default:
+    case "organization_create":
+    case "membership_revoke":
+    case "entitlement_revoke":
+    case "entitlement_expire":
       return { userId: null, railsUserId: null };
+    default:
+      // Doesn't compile when a new kind of op doesn't say above whom it writes for.
+      return op satisfies never;
   }
+}
+
+/** The grant or seat an op writes. Null for an account or an organization. */
+export function opRow(
+  op: DeltaOp,
+): { readonly table: "entitlement" | "membership"; readonly id: string } | null {
+  if ("entitlementId" in op) return { table: "entitlement", id: op.entitlementId };
+  if ("entitlement" in op) return { table: "entitlement", id: op.entitlement.id };
+  if ("membershipId" in op) return { table: "membership", id: op.membershipId };
+  if ("membership" in op) return { table: "membership", id: op.membership.id };
+  return null;
 }
 
 /** The export as if these people weren't in it. Their teams stay, with everybody else. */

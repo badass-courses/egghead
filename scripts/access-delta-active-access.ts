@@ -6,6 +6,7 @@ import {
   type CarryProblem,
   type CarryRefusal,
 } from "../apps/web/src/access/bare-pro-carry";
+import { isEmptiedAddress } from "../apps/web/src/access/blocked-people";
 import {
   BARE_PRO_ACTIVE_SOURCE_TYPE,
   accountsOf,
@@ -74,9 +75,11 @@ function carriedAccess(
   // An account emptied by an erasure keeps no address that could be on the block list.
   const emptied = new Set([
     ...railsExport.users
-      .filter((user) => user.email !== null && isErasureSentinelUser(user.email))
+      .filter((user) => isEmptiedAddress(user.email))
       .map((user) => user.railsUserId),
-    ...after.users.filter((user) => isErasureSentinelUser(user)).map((user) => user.id),
+    ...after.users
+      .filter((user) => isErasureSentinelUser(user) || isEmptiedAddress(user.email))
+      .map((user) => user.id),
   ]);
   return [...accounts].map(([railsUserId, ids]) => ({
     railsUserId,
