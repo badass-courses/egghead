@@ -150,7 +150,7 @@ vi.mock("mysql2/promise", () => ({
         } else if (sql.includes("from `egghead_User`")) {
           rows = [...fixture.users.values()].filter((user) =>
             sql.includes("where `egghead_User`.`email`")
-              ? user["email"] === values[0]
+              ? user["email"] === values[0] || user["alsoFoundAs"] === values[0]
               : user["id"] === values[0],
           );
         } else if (sql.startsWith("update `egghead_User`")) {
@@ -2178,6 +2178,37 @@ for (const entry of ["public", "own form"] as const) {
     assertPrivateLogs();
   });
 
+  it(`${entry}: an address that only looks like the stored one counts as no account, blocked or not`, async () => {
+    // MySQL finds this account for the plain spelling too; the lookup drops it.
+    const stored = MEMBER.replace(/[aeiou]/, "\u00e9");
+    expect(stored).not.toBe(MEMBER);
+    const user = fixture.users.get("existing");
+    if (!user) throw new Error("Missing synthetic member");
+    fixture.users.set("existing", { ...user, email: stored, alsoFoundAs: MEMBER });
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    fixture.suppressed.add(await suppressionHmac(stored, KEY));
+    logs.length = 0;
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: an account replaced between the answer and the email counts as no account`, async () => {
+    await ask(MEMBER);
+    const user = fixture.users.get("existing");
+    if (!user) throw new Error("Missing synthetic member");
+    fixture.users.clear();
+    fixture.users.set("replacement", { ...user, id: "replacement" });
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
   it(`${entry}: a failed read keeps its own line and gives no reason`, async () => {
     fixture.failSql = true;
     await ask(MEMBER);
@@ -2195,6 +2226,7 @@ it("a logger that throws changes nothing about a request without an email", asyn
   expect(response.headers.get("location")).toBe(
     `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
   );
+  expect(console.info).toHaveBeenCalledTimes(1);
   expect(sent).toHaveLength(0);
   expect(logs).toEqual([]);
 });
