@@ -4,13 +4,14 @@ import {
   PRO_PRODUCT,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import {
   buyerPlanOwner,
   guestOwnerPortal,
   isGuestPlan,
 } from "../../src/subscriptions/guest-portal";
+import { EndedPlanUnreadError } from "../../src/subscriptions/pilot";
 
 // Someone who bought while signed out: web proves the owner from its own
 // subscription and customer rows before it asks the builder for a session.
@@ -29,6 +30,8 @@ const nativeOwner = (overrides: Record<string, unknown> = {}) => ({
   customerUserId: userId,
   ...overrides,
 });
+/** An ended plan at Stripe that we have no row for. */
+const noRow = "sub_no_row";
 function world({
   native = [nativeOwner()] as unknown[],
   users = [{ role: "user", fields: {} }] as unknown[],
@@ -37,10 +40,11 @@ function world({
   return {
     calls,
     db: {
-      execute: async (sql: string) => {
+      execute: async (sql: string, values: readonly unknown[] = []) => {
         calls.push(sql);
         if (sql.includes("FROM GrantSubscriptionMap")) return [[], []];
-        if (sql.includes("FROM egghead_Subscription")) return [native, []];
+        if (sql.includes("FROM egghead_Subscription"))
+          return [values.includes(noRow) ? [] : native, []];
         if (sql.includes("FROM egghead_User WHERE id = ?")) return [users, []];
         throw new Error("unexpected query");
       },
@@ -150,12 +154,13 @@ const orderTags = (id = intentId) => ({
   productId: PRO_PRODUCT,
   priceId: `${PRO_PRODUCT}-annual`,
 });
-function stripeWith(customer: object, metadata: object = orderTags()) {
+function stripeWith(customer: object, ...plans: Array<{ id: string; metadata: object }>) {
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
   });
-  const list = vi.fn(async () => ({ data: [{ id: "sub_guest", metadata }], has_more: false }));
+  const data = plans.length > 0 ? plans : [{ id: "sub_guest", metadata: orderTags() }];
+  const list = vi.fn(async () => ({ data, has_more: false }));
   Object.assign(stripe.customers, { retrieve: async () => customer });
   Object.assign(stripe.subscriptions, { list });
   return { stripe, list };
@@ -184,17 +189,11 @@ describe("the owner of a saved customer's plans", () => {
   });
 
   it.each([
+    // Each fact alone, with everything else theirs.
+    ["someone else bought the plan", { native: [nativeOwner({ userId: "someone_else" })] }],
     [
-      "another user owns the plan",
-      {
-        native: [
-          nativeOwner({
-            userId: "someone_else",
-            subscriptionFields: { ownerId: "someone_else" },
-            customerUserId: "someone_else",
-          }),
-        ],
-      },
+      "someone else owns the plan",
+      { native: [nativeOwner({ subscriptionFields: { ownerId: "someone_else" } })] },
     ],
     ["the customer row is someone else's", { native: [nativeOwner({ customerUserId: "other" })] }],
     ["the plan has no row here", { native: [] }],
@@ -207,8 +206,46 @@ describe("the owner of a saved customer's plans", () => {
     expect(calls).not.toEqual([]);
   });
 
+  it.each([
+    ["before", [noRow, "sub_guest"]],
+    ["after", ["sub_guest", noRow]],
+  ])("finds their plan with one we have no row for listed %s it", async (_, ids) => {
+    const { stripe } = stripeWith(guest, ...ids.map((id) => ({ id, metadata: orderTags() })));
+    const { db } = world();
+    await expect(buyerPlanOwner(stripe, () => db, userId, "cus_guest")).resolves.toEqual({
+      userId,
+      signupIntentId: intentId,
+    });
+  });
+
+  const outage = Object.assign(new Error("private detail"), { type: "StripeConnectionError" });
+  it.each([
+    ["the customer", () => ({ retrieve: () => Promise.reject(outage) }), {}],
+    ["the plans", () => ({}), { list: () => Promise.reject(outage) }],
+    ["our own rows", () => ({}), {}],
+  ])("says that nothing is known when %s can't be read", async (what, customers, subscriptions) => {
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warned.mockRestore());
+    const { stripe } = stripeWith(guest);
+    Object.assign(stripe.customers, customers());
+    Object.assign(stripe.subscriptions, subscriptions);
+    const { db } = world();
+    if (what === "our own rows") db.execute = () => Promise.reject(outage);
+    const failed = await buyerPlanOwner(stripe, () => db, userId, "cus_guest").catch(
+      (error: unknown) => error,
+    );
+    expect(failed).toBeInstanceOf(EndedPlanUnreadError);
+    expect(failed).toMatchObject({ unread: "owner", cause: outage });
+    expect(warned.mock.calls).toEqual([
+      [
+        '[egghead-subscriptions] warning=plan-owner-unreadable {"name":"Error","type":"StripeConnectionError","code":null}',
+      ],
+    ]);
+  });
+
   it("leaves it out when no ended plan carries that intent", async () => {
-    const { stripe } = stripeWith(guest, orderTags("6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e"));
+    const metadata = orderTags("6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e");
+    const { stripe } = stripeWith(guest, { id: "sub_guest", metadata });
     await expect(buyerPlanOwner(stripe, noDatabase, userId, "cus_guest")).resolves.toEqual({
       userId,
     });

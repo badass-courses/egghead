@@ -172,12 +172,34 @@ async function historyOver(
   };
 }
 
-/** A charge that couldn't be read is never a charge without a dispute. */
-export class ChargesUnreadError extends FixedMessageError {
-  constructor(cause: unknown) {
-    super("The customer's charges could not be read");
-    this.name = "ChargesUnreadError";
+const UNREADABLE = {
+  charges: "charges-unreadable",
+  invoices: "invoices-unreadable",
+  owner: "plan-owner-unreadable",
+} as const;
+
+/** A read about an ended plan failed. That is never a no: not "no dispute", not
+ * "nothing owed", not "somebody else's plan". */
+export class EndedPlanUnreadError extends FixedMessageError {
+  readonly unread: keyof typeof UNREADABLE;
+  constructor(unread: keyof typeof UNREADABLE, cause: unknown) {
+    super("An ended plan's records could not be read");
+    this.name = "EndedPlanUnreadError";
+    this.unread = unread;
     this.cause = cause;
+  }
+}
+
+/** Logged here, so that checkout, delivery and the refund tool all say it. */
+export async function readEndedPlan<T>(
+  what: keyof typeof UNREADABLE,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    reportUnreadable(UNREADABLE[what], error);
+    throw new EndedPlanUnreadError(what, error);
   }
 }
 
@@ -185,11 +207,7 @@ export class ChargesUnreadError extends FixedMessageError {
  * than one page holds need a person, so they count as disputed, and so
  * does a charge that doesn't say. */
 async function everDisputed(stripe: StripeClient, customer: string): Promise<boolean> {
-  const page = await stripe.charges.list({ customer, limit: 100 }).catch((error: unknown) => {
-    // Here, so that checkout, delivery and the refund tool all say it.
-    reportUnreadable("charges-unreadable", error);
-    throw new ChargesUnreadError(error);
-  });
+  const page = await readEndedPlan("charges", () => stripe.charges.list({ customer, limit: 100 }));
   return page.has_more || page.data.some((charge) => !Object.is(charge.disputed, false));
 }
 
@@ -229,8 +247,8 @@ export async function billingOverlap(
     owner,
   );
   if (history.kind !== "ended") return history.kind;
-  const owing = await Promise.all(
-    Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
+  const owing = await readEndedPlan("invoices", () =>
+    Promise.all(Array.from(history.customers, (customer) => stillOwes(stripe, customer))),
   );
   if (owing.some(Boolean)) return "owes";
   if (history.own !== null) {

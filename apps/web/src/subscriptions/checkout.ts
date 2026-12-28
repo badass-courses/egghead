@@ -47,7 +47,11 @@ import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
-import { ChargesUnreadError, isIndividualSelection, membershipPortalConfiguration } from "./pilot";
+import {
+  EndedPlanUnreadError,
+  isIndividualSelection,
+  membershipPortalConfiguration,
+} from "./pilot";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { paysOnOldSite } from "./imported-billing";
 import { PRO_PRODUCT } from "./public-offer";
@@ -174,7 +178,8 @@ export async function closeIndividualCheckout(
   const customer = previous.customer;
   const customerId = typeof customer === "string" ? customer : customer?.id;
   // The session below names this user. Its customer may name only the signed-out
-  // purchase it came from, and builder asks for that intent.
+  // purchase it came from, and builder asks for that intent. Our own rows needn't
+  // prove it here, as they do for a sale: this can only close this user's own page.
   const signupIntentId =
     customer && typeof customer === "object" && !customer.deleted
       ? guestCustomerIntent(customer.metadata)
@@ -525,24 +530,25 @@ export async function createMembershipCheckout(input: {
     // suppression and legacy-index checks also clear the address; the session
     // is then stamped so fulfilment routes again (PR 230 r3). Someone whose own
     // plan here is over buys on the customer they have.
-    owner = await buyerPlanOwner(
-      payments.stripe,
-      getEggheadMysqlPool,
-      user.id,
-      customer?.identifier,
-    );
-    const history = await checkoutBilling(
-      payments.stripe,
-      user.email,
-      { kind: "signed-in", userId: user.id },
-      { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders, owner },
-    ).catch((error: unknown) => {
-      if (!(error instanceof ChargesUnreadError)) throw error;
-      return null;
-    });
-    if (history === null) return refuseBuyer("checkout-retry", "charges-unread");
-    if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
-    billing = history;
+    try {
+      owner = await buyerPlanOwner(
+        payments.stripe,
+        getEggheadMysqlPool,
+        user.id,
+        customer?.identifier,
+      );
+      const history = await checkoutBilling(
+        payments.stripe,
+        user.email,
+        { kind: "signed-in", userId: user.id },
+        { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders, owner },
+      );
+      if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
+      billing = history;
+    } catch (error) {
+      if (!(error instanceof EndedPlanUnreadError)) throw error;
+      return refuseBuyer("checkout-retry", `${error.unread}-unread`);
+    }
     await membershipPortalConfiguration(payments.stripe);
   }
   const { organization } = await ensurePersonalOrganization({

@@ -5,7 +5,7 @@ import { NATIVE_SIGNUP_MARK } from "@egghead/core/membership-offer";
 import { z } from "zod";
 import { activeUser } from "./adopted-portal";
 import { builderPortal } from "./builder-payments";
-import type { PortalFlow } from "./pilot";
+import { readEndedPlan, type PortalFlow } from "./pilot";
 import type { RenewalSql } from "./renewal/journal";
 import { renewalRecipient } from "./renewal/recipient";
 
@@ -41,8 +41,9 @@ export async function ownsNativePlan(
 /**
  * How to recognise this buyer's own ended plans on their saved customer. A customer
  * from a signed-out purchase names only that purchase's intent. The intent counts
- * once our own rows say this user owns the ended plan it made there. Without that
- * proof the plan is somebody else's as far as checkout can tell.
+ * once our own rows say this user owns an ended plan it made there. Without that
+ * proof the plan is somebody else's as far as checkout can tell. A failed read is no
+ * answer at all (EndedPlanUnreadError).
  */
 export async function buyerPlanOwner(
   stripe: StripePaymentAdapter["stripe"],
@@ -52,6 +53,15 @@ export async function buyerPlanOwner(
   customerId: string | undefined,
 ): Promise<PlanOwner> {
   if (customerId === undefined) return { userId };
+  return readEndedPlan("owner", () => planOwnerOn(stripe, db, userId, customerId));
+}
+
+async function planOwnerOn(
+  stripe: StripePaymentAdapter["stripe"],
+  db: () => RenewalSql,
+  userId: string,
+  customerId: string,
+): Promise<PlanOwner> {
   const customer = await stripe.customers.retrieve(customerId);
   const signupIntentId = customer.deleted ? null : guestCustomerIntent(customer.metadata);
   if (signupIntentId === null) return { userId };
@@ -60,10 +70,13 @@ export async function buyerPlanOwner(
     status: "canceled",
     limit: 100,
   });
-  const first = plans.data.find((plan) => isGuestOrder(plan.metadata, signupIntentId));
-  return first && (await ownsNativePlan({ userId, customerId, subscriptionId: first.id }, db()))
-    ? { userId, signupIntentId }
-    : { userId };
+  // Any one of them will do: we may have no row for one, or an older plan.
+  const owned = await Promise.all(
+    plans.data
+      .filter((plan) => isGuestOrder(plan.metadata, signupIntentId))
+      .map((plan) => ownsNativePlan({ userId, customerId, subscriptionId: plan.id }, db())),
+  );
+  return owned.includes(true) ? { userId, signupIntentId } : { userId };
 }
 
 /**

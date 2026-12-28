@@ -232,6 +232,10 @@ then, web holds it for someone to review ("Why a paid order is held").
 Checkout refuses with `owes` or `disputed` in the log. Support settles both by
 hand.
 
+A credit on their customer pays for the new plan first, in part or whole. Stripe still
+reports the full price as paid, so delivery needs nothing special. An invoice item
+still pending on that customer isn't added to the new order.
+
 **Two payment pages at once.** Before checkout opens another page for a signed-in
 buyer, it closes the one before. If it can't, it opens none. A page also closes by
 itself after 35 minutes. So nobody should be able to pay one, see that plan end, and
@@ -246,9 +250,10 @@ decides by the rules above:
 Two Stripe keys need a right for this. Without it, first-time buyers notice nothing:
 
 - `SUBSCRIPTION_STRIPE_READ_KEY` on web reads **charges**. A failed read is never "no
-  dispute": checkout asks the buyer to try again, and delivery tries again. If the key
-  lacks the right, trying again doesn't help. See `alert=charges-unreadable` under "Why
-  a buyer was refused". An order that was paid by then ends as
+  dispute": checkout asks the buyer to try again, and delivery tries again. The same goes
+  for the invoices, the customer and our own rows. If the key lacks the right, trying
+  again doesn't help. See `alert=charges-unreadable` under "Why a buyer was refused". An
+  order that was paid by then ends as
   `paid-checkout-without-access` with `retries-exhausted`: give the key the right, then
   replay the failed run.
 - Builder's Stripe key reads **invoices**. Without it, builder refuses the checkout.
@@ -1480,7 +1485,9 @@ one sent back because their individual checkout is still pending
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over, or a past plan on their own customer here that we can't tie to them. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan. |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.                                           |
 | `disputed`                                                                                                 | Their plans here are over, but a payment on their customer was disputed once, or there are too many payments to check. Support decides.                                                                                                                |
-| `charges-unread`                                                                                           | Their plans here are over, but Stripe didn't answer whether a payment was disputed. They are asked to try again. See `alert=charges-unreadable`.                                                                                                       |
+| `charges-unread`                                                                                           | Their plans here are over, but Stripe didn't answer whether a payment was disputed. They are asked to try again. See `charges-unreadable`.                                                                                                             |
+| `invoices-unread`                                                                                          | Every plan under the address is over, but Stripe didn't answer whether money is owed. They are asked to try again. See `invoices-unreadable`.                                                                                                          |
+| `owner-unread`                                                                                             | We couldn't read whose plans are on their customer. They are asked to try again. See `plan-owner-unreadable`.                                                                                                                                          |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up. This check reads no invoices, so look for unpaid ones first.                                                                             |
 | `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, they once signed up here signed out, the email link was used already, was replaced by a newer one or ran out, or the address can't buy.                                      |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or a past plan on their own customer here that we can't tie to them. Or the address has too many customers to read.                                                                            |
@@ -1494,14 +1501,17 @@ An account made by a purchase here or a team invite has no Rails id, so the impo
 knows nothing about it. That's why it is also checked by address, with the reads
 sign-up routing uses.
 
-Two lines go with `charges-unread`. Delivery and `signup:close-refunded` log them too:
+Each of `charges-unread`, `invoices-unread` and `owner-unread` comes with a line of its
+own: `charges-unreadable`, `invoices-unreadable` or `plan-owner-unreadable`. Delivery logs
+the first two too, a signed-out checkout the second, and `signup:close-refunded` all
+three:
 
-- **`alert=charges-unreadable`**: Stripe refused the key in
-  `SUBSCRIPTION_STRIPE_READ_KEY`, so nobody whose plan has ended can buy again. Trying
-  again doesn't help them: give the key read access to charges, or replace it if
-  `type` is `StripeAuthenticationError`.
-- **`warning=charges-unreadable`**: Stripe didn't answer. Nothing to do for one line:
-  the buyer can try again.
+- **`alert=`**: Stripe refused the key in `SUBSCRIPTION_STRIPE_READ_KEY`, so nobody whose
+  plan has ended can buy again. Trying again doesn't help them: give the key read access
+  to charges, to invoices, or to customers and subscriptions. Replace it if `type` is
+  `StripeAuthenticationError`.
+- **`warning=`**: Stripe didn't answer, or for `plan-owner-unreadable` maybe our
+  database. Nothing to do for one line: the buyer can try again.
 
 ### When we can't tell if a buyer has paid
 
