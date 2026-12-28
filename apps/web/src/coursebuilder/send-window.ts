@@ -21,6 +21,11 @@ const LIMITED = {
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
+/** Someone is waiting for the answer, so the pauses are short and no try starts
+ * later than this. */
+const DEADLOCK_TRIES = 4;
+const DEADLOCK_PAUSE_MS = 25;
+const LAST_TRY_AFTER_MS = 500;
 
 /** One saved marker: the slot it holds and until when. */
 type SendMarker = { readonly identifier: string; readonly slot: string; readonly expires: Date };
@@ -54,8 +59,11 @@ const markRows = z.array(
  * Returns the marker it wrote, or null when every slot has a live marker or
  * concurrent requests took the rest first. Throws a SendWindowError when any
  * statement fails. The marker may be there anyway, and then it holds its slot until
- * it expires. A deadlock with another request is tried once more: MySQL undid that
- * statement, so nothing was written. Uses only the reviewed token statements.
+ * it expires. Uses only the reviewed token statements.
+ *
+ * Requests at the same moment can hit a database deadlock. MySQL undid it, so that
+ * statement wrote nothing, and the claim starts again from the read after a short
+ * random pause. No other failure is tried again.
  *
  * Renewal is atomic per slot: an expired marker is removed only by a delete
  * conditioned on `expires <= now`, so a concurrent request can never delete the
@@ -65,14 +73,18 @@ const markRows = z.array(
  * (sweepSendMarkers).
  */
 async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<SendMarker | null> {
-  try {
-    return await claimSlot(...request).catch((error: unknown) => {
-      if (deadlock.safeParse(error).success) return claimSlot(...request);
-      throw error;
-    });
-  } catch {
-    throw new SendWindowError();
-  }
+  const started = performance.now();
+  const attempt = async (left: number): Promise<SendMarker | null> => {
+    try {
+      return await claimSlot(...request);
+    } catch (error) {
+      if (left === 0 || !deadlock.safeParse(error).success) throw new SendWindowError();
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * DEADLOCK_PAUSE_MS));
+      if (performance.now() - started > LAST_TRY_AFTER_MS) throw new SendWindowError();
+      return attempt(left - 1);
+    }
+  };
+  return attempt(DEADLOCK_TRIES - 1);
 }
 async function claimSlot(
   client: Pick<AuthSqlPool, "execute">,

@@ -13,6 +13,11 @@ const privateAuthHeaders = [
       { key: "Pragma", value: "no-cache" },
     ],
   })),
+  // So do sign-in and continue-to-checkout links, and what their buttons answer.
+  ...["/signin/link/:path*", "/signup/checkout"].map((source) => ({
+    source,
+    headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
+  })),
   // The invitee join link carries its single-use secret in ?t=.
   {
     source: "/team/invite/:token/join",

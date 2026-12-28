@@ -216,7 +216,12 @@ afterAll(async () => {
   vi.unstubAllEnvs();
   if (failures.length > 0) throw new AggregateError(failures, "the clean-up failed");
 });
-async function request(path: string, body?: URLSearchParams, jar = cookies, runAfter = true) {
+async function request(
+  path: string,
+  body?: URLSearchParams,
+  jar = cookies,
+  runAfter = true,
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
   const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
@@ -234,7 +239,10 @@ async function request(path: string, body?: URLSearchParams, jar = cookies, runA
     if (first && index > 0) jar.set(first.slice(0, index), first.slice(index + 1));
   }
   if (runAfter) await flushAfter();
-  return response;
+  // An emailed link's first request sends the browser back once. Do as it does.
+  const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && /[?&]again=/.test(req.url)) throw new Error("Sent back twice");
+  return again ? request(new URL(again, req.url).href, body, jar, runAfter) : response;
 }
 async function signIn(email: string, runAfter = true) {
   const json: unknown = await (await request("csrf")).json();

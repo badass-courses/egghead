@@ -25,7 +25,7 @@ import {
 } from "./instructors";
 import { safePublicAvatarUrl } from "../profile/contracts";
 import { parentCourseSlugsForLessonIds } from "./lesson-route-context";
-import { publishedResourceSql } from "./publication";
+import { listedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { collectionPath } from "./routes";
 import {
@@ -149,7 +149,7 @@ async function searchableResourceSql(
 ) {
   const slug = await contentResourceSlugSql(connection, "resource");
   return `resource.deletedAt IS NULL
-    ${publishedResourceSql("resource")}
+    ${listedResourceSql("resource")}
     AND ${slug} IS NOT NULL AND ${slug} != ''
     AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.postType')), resource.type)
       IN (${SEARCH_CONTENT_TYPE_VALUES.map((type) => `'${type}'`).join(", ")})`;

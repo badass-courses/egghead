@@ -95,6 +95,7 @@ jobs:
               "apps/web/src/app/profile/**" \
               "apps/web/src/app/team/**" \
               "apps/web/src/content/**" \
+              "apps/web/src/routing/article-alias.ts" \
               "apps/web/src/local-membership/**" \
               "apps/web/src/profile/**" \
               "apps/web/src/runtime.ts" \

@@ -410,6 +410,10 @@ export const LEGACY_REDIRECTS = [
   // /articles/<slug> and any Rails subpage under it (edit, versions, ...).
   { id: "rails-article", source: "/articles/:slug/:rest*", destination: "/blog/:slug" },
 
+  // Neither the old site nor this one had these, but visitors type them.
+  { id: "contact-us", source: "/contact-us", destination: "/contact" },
+  { id: "contactus", source: "/contactus", destination: "/contact" },
+
   { id: "sitemap-gz", source: "/sitemap.xml.gz", destination: "/sitemap.xml" },
 ] as const satisfies readonly LegacyRedirect[];
 

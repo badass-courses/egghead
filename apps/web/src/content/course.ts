@@ -222,7 +222,10 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
   cacheLife("hours");
   cacheTag("egghead-content");
   cacheTag(`egghead-course:${slug}`);
-  return readCourseBySlug(slug);
+  const course = await readCourseBySlug(slug);
+  // The address as stored: MySQL finds it in capitals too, and a save names this one.
+  if (course) cacheTag(`egghead-course:${course.slug}`);
+  return course;
 }
 
 /** The same reader without Next cache context, for read-only content tooling. */

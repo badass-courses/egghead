@@ -6,13 +6,17 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
 
 /** egghead_VerificationToken namespaces. Neither ever holds an email.
  * - checkout: identifier `signup-checkout:<identityHmac>`, token = SHA-256 of
- *   the link secret. One per identity; erasure reads it by primary key.
+ *   the link secret. One link per identity; erasure reads it by primary key. Its
+ *   click replaces it with `used:` and the same hash, for two minutes.
  * - sign-in link: identifier `signup-link:<SHA-256 of the link secret>`,
  *   token = the CB user id it signs in. Erasure finds it as a user reference.
  * - send window: identifier `<purpose>:<identityHmac>`, token = "sent", or
  *   "sent-1" to "sent-3" where three are allowed. It limits one kind of mail to
  *   an address (coursebuilder/send-window.ts).
  */
+/** How long a spent link still leads its own click's repeats to the same checkout. */
+export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
+
 export const SIGNUP_CHECKOUT_TOKEN_NAMESPACE = "signup-checkout:";
 export const SIGNUP_LINK_TOKEN_NAMESPACE = "signup-link:";
 
