@@ -412,8 +412,9 @@ const plainPage = (query: Record<string, string> = {}) =>
 function otherPlans(html: string) {
   const [, link] = /(?:for a team|for you)\? <a class="underline" href="([^"]+)"/.exec(html) ?? [];
   if (!link) throw new Error("No link to the other plans");
-  const query = Object.fromEntries(new URL(link.replaceAll("&amp;", "&"), origin).searchParams);
-  return render(<Pricing searchParams={Promise.resolve(query)} />);
+  const url = new URL(link.replaceAll("&amp;", "&"), origin);
+  expect(url.origin + url.pathname).toBe(new URL("/pricing", origin).href);
+  return render(<Pricing searchParams={Promise.resolve(Object.fromEntries(url.searchParams))} />);
 }
 const memberForm = 'name="priceId" value="egghead-pro-';
 describe("plain pricing", () => {
@@ -543,8 +544,9 @@ describe("plain pricing", () => {
     expect(await page({ error: "checkout-pending" })).not.toContain("Just for you?");
   });
 
-  it("offers no team plans to someone who has a team", async () => {
+  it("offers team plans to a signed-in buyer, but not to someone who has a team", async () => {
     f.user.mockResolvedValue(owner);
+    expect(await plainPage()).toContain("Buying for a team?");
     f.team.mockResolvedValue({ id: "team" });
     const html = await plainPage();
     expect(html).toContain(memberForm + 'annual"');

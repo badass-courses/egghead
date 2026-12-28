@@ -185,6 +185,7 @@ const without = [
     "a lesson that isn't in the course",
     () => {
       io.course.mockResolvedValue(page("whole", { lessons: [] }));
+      io.lesson.mockResolvedValue(page("it"));
       return entry();
     },
   ],

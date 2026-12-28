@@ -127,6 +127,10 @@ describe("caption URL signature", () => {
 });
 
 describe("signed caption route", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   const exp = NOW + 600;
   const signed = (id: string) => urlFor(id, exp, signMuxCaptions(SECRET, id, exp));
 
@@ -165,7 +169,6 @@ describe("signed caption route", () => {
       '{"event":"mux.captions.refused","reason":"bad_signature"}',
       '{"event":"mux.captions.refused","reason":"no_secret"}',
     ]);
-    log.mockRestore();
   });
 
   it("answers 404 for a draft post, a slug, a deleted video and a video with no SRT, even when signed", async () => {
