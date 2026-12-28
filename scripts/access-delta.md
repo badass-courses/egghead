@@ -219,7 +219,11 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 `access:delta:rollback` gives people back the access they had before the import. It works in batches of `--batch-size` rows (default 10), one transaction each, because PlanetScale ends a transaction after 20 seconds.
 
-**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs. Then set these in one shell, the way the import had them when it was applied:
+**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs.
+
+**No lift from the block list while an undo runs.** Tell whoever applies lifts (`returned:lift --command apply`) that you start, and again when the undo has ended with 0 or 2. Until then nobody applies one, also not between two runs. The undo ends the seat of somebody it saw on the list at its last full look, even if they came off it a moment later. A lift from a sign-in changes nothing here, because it names no Rails account. If one was applied anyway, see [below](#somebody-was-lifted-while-the-undo-ran).
+
+Then set these in one shell, the way the import had them when it was applied:
 
 ```sh
 OUT="$WORK/flip"        # the --out folder of the import you want to undo
@@ -323,6 +327,49 @@ The other steps are only for rows with `blocked: false`:
 **Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
 
 **One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks. The undo looks at the import's cursor before every batch and once more at the end, and stops with exit 3 when it changed. The import looks for the undo's file (`<cursor>.rollback.json`) before it starts and at every batch, and stops when it is there. Both only work in the same folder, and nothing notices a second undo.
+
+#### Somebody was lifted while the undo ran
+
+They can be without a team seat they should have. If the import added that seat, no list names it. Everything else of theirs comes back by itself, because the undo looks at the list again after its batches. Let the undo end first (exit 0 or 2).
+
+**1. Find the account.** The approval of the lift has the Rails id:
+
+```sql
+SELECT id FROM egghead_User WHERE legacyRailsUserId = '<Rails id>';
+```
+
+If that isn't exactly one row, stop and ask the desk.
+
+**2. Find the seats the import opened for them:**
+
+```sh
+jq -c --arg person '<account id>' '.ops[]
+  | select(.kind == "membership_create" or .kind == "membership_update") | .membership
+  | select(.userId == $person and (.fields.hasAccountMemberRole | tostring) == "true")
+  | {seat: .id, team: .organizationId, role, fields}' "$OUT/plan.json"
+```
+
+No output: there is nothing to open.
+
+**3. Open each of them again, as the import wrote it.** The desk does this with its write login. Copy the values from step 2, `fields` with its braces. If `fields` has a `'` or a `\` in it, stop and ask.
+
+```sql
+UPDATE egghead_OrganizationMembership
+SET role = '<role>',
+    fields = JSON_REMOVE(
+      JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), '<fields>'),
+      '$.memberRoleClearedBy'
+    )
+WHERE id = '<seat>' AND userId = '<account id>' AND organizationId = '<team>'
+  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(fields, '$.hasAccountMemberRole')), 'false') <> 'true';
+```
+
+It must change exactly one row. None means the seat is open already or in another team now: leave it, and tell the desk.
+
+**4. Run the same undo once more,** with the command from step 5 above. It decides whether they keep the seat:
+
+- The seat is in `left` with the reason `in_use`: their team has a plan of its own, and they are in. That is exit 2.
+- The seat isn't there: the undo ended it again. Before the import they weren't in through that team either.
 
 **Never apply or resume the old plan after an undo.** Always make a new dry run in a new folder.
 
