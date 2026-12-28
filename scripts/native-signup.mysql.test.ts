@@ -203,6 +203,8 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
   ]);
   const checkout = hmac(906);
   issued(await issue(checkout, new Date(NOW.getTime() - 2 * DAY)));
+  // A capped run says so, and the next one takes the rest.
+  assert.deepEqual(await sweepSendMarkers(writer, NOW, 1), { batches: 5, complete: false });
   const result = await sweepSendMarkers(writer, NOW);
   assert.equal(result.complete, true);
   const marks = kept.map(([identifier, token]) => `${identifier} ${token}`);

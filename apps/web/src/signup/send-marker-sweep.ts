@@ -11,7 +11,7 @@ const MAX_BATCHES = 200;
 
 export type SendMarkerSweep = {
   readonly batches: number;
-  /** False only when a kind hit MAX_BATCHES with rows left. */
+  /** False when a kind hit the cap; rows may be left. */
   readonly complete: boolean;
 };
 
@@ -26,6 +26,7 @@ export type SendMarkerSweep = {
 export async function sweepSendMarkers(
   database: ReturnType<typeof getMembershipDatabase>,
   now: Date,
+  maxBatches = MAX_BATCHES,
 ): Promise<SendMarkerSweep> {
   const sweep = async (purpose: string, batches: number): Promise<SendMarkerSweep> => {
     const expired = await database
@@ -50,7 +51,7 @@ export async function sweepSendMarkers(
       );
     const done = batches + 1;
     if (expired.length < BATCH) return { batches: done, complete: true };
-    if (done >= MAX_BATCHES) return { batches: done, complete: false };
+    if (done >= maxBatches) return { batches: done, complete: false };
     return sweep(purpose, done);
   };
   const results = await mapInOrder(SEND_WINDOW_PURPOSES, (purpose) => sweep(purpose, 0));
