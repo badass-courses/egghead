@@ -93,6 +93,8 @@ describe("the login", () => {
         connectTimeout: 5_000,
         queueLimit: 50,
         multipleStatements: false,
+        // The login's limit, see `createPool`.
+        stream: expect.any(Function),
       },
     ]);
   });

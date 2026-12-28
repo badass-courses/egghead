@@ -86,10 +86,31 @@ export async function connectMysql(options: mysql.ConnectionOptions): Promise<my
   }
 }
 
-/** Not one of the codes that are tried again. A new one each time: mysql2 writes a code of its
- * own into the one its socket gets. */
-const tooLong = () =>
-  Object.assign(new Error("The database login took too long"), { code: "DATABASE_LOGIN_TOO_LONG" });
+const TOO_LONG = "The database login took too long";
+
+/** Not one of the codes that are tried again. */
+const tooLong = () => Object.assign(new Error(TOO_LONG), { code: "DATABASE_LOGIN_TOO_LONG" });
+
+/** Close the socket of a login that won't come to anything. Always with an error, see
+ * `closeNow`, and with this code: once a login has failed, mysql2 lets a reset pass. Any other
+ * error would find nobody listening then, and end the process. */
+const dropLogin = (socket: Socket | undefined) =>
+  socket?.destroy(Object.assign(new Error(TOO_LONG), { code: "ECONNRESET" }));
+
+export function endLogin(socket: Socket | undefined, limitMs: number) {
+  console.warn(
+    `[egghead-db] warning=login-too-long ${JSON.stringify({ limitMs, build: building() })}`,
+  );
+  dropLogin(socket);
+}
+
+/** What mysql2 asks for a socket with. */
+export type Asked = { config: { host: string; port: number } };
+
+/** A socket as mysql2 opens it, but one we can close. The address is the one mysql2 worked out:
+ * the options may hold a `uri` instead. */
+export const loginSocket = ({ config: { host, port } }: Asked): Socket =>
+  openSocket({ host, port, noDelay: true, keepAlive: true });
 
 /** The retries end before the first statement, so no statement is ever sent twice. */
 export async function connectWithRetries(
@@ -100,18 +121,10 @@ export async function connectWithRetries(
   const over = new AbortController();
   const limit = setTimeout(() => {
     over.abort();
-    console.warn(
-      `[egghead-db] warning=login-too-long ${JSON.stringify({ limitMs: budgetMs, build: building() })}`,
-    );
-    // Never without an error, see `closeNow`.
-    socket?.destroy(tooLong());
+    endLogin(socket, budgetMs);
   }, budgetMs);
-  /** As mysql2 opens it, with the address it worked out: `options` may hold a `uri` instead. It
-   * asks once for each connection, and keeps this one to itself. */
-  const stream = ({ config: { host, port } }: { config: { host: string; port: number } }) => {
-    socket = openSocket({ host, port, noDelay: true, keepAlive: true });
-    return socket;
-  };
+  /** mysql2 asks once for each connection, and keeps this one to itself. */
+  const stream = (asked: Asked) => (socket = loginSocket(asked));
   const connect = async (index: number): Promise<mysql.Connection> => {
     const now = tries[index];
     if (!now) throw new Error("A connect needs at least one try");
@@ -119,6 +132,8 @@ export async function connectWithRetries(
     try {
       return await mysql.createConnection({ ...options, stream, connectTimeout: now.limitMs });
     } catch (error) {
+      // A server that refused the login is meant to close, but nobody waits for it.
+      dropLogin(socket);
       if (over.signal.aborted) throw tooLong();
       const code = lostConnect(error);
       const left = tries.length - index - 1;

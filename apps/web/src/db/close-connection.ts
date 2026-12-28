@@ -1,6 +1,6 @@
 import type mysql from "mysql2/promise";
 import { EventEmitter } from "node:events";
-import { Duplex } from "node:stream";
+import { Socket } from "node:net";
 
 /** How long the server may take to close after our goodbye. */
 export const GOODBYE_MS = 2000;
@@ -9,8 +9,14 @@ export const GOODBYE_MS = 2000;
 function inside(connection: object) {
   const inner: unknown = Reflect.get(connection, "connection");
   if (!(inner instanceof EventEmitter)) return null;
-  const socket: unknown = Reflect.get(inner, "stream");
-  return socket instanceof Duplex ? { inner, socket } : null;
+  const socket = socketOf(inner);
+  return socket && { inner, socket };
+}
+
+/** The socket of a connection without a promise around it. */
+export function socketOf(connection: object) {
+  const socket: unknown = Reflect.get(connection, "stream");
+  return socket instanceof Socket ? socket : null;
 }
 
 /**

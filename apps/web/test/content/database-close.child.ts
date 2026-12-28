@@ -1,9 +1,9 @@
 // Runs in a process of its own, started by `database-connect.test.ts`: over TLS, a wrong close
 // ends the whole process. Usage: database-close.child.ts <case> <port>
 import { setTimeout as pause } from "node:timers/promises";
-import mysql from "mysql2/promise";
 import { closeNow, endForSure } from "../../src/db/close-connection";
 import { connectWithRetries } from "../../src/db/connect";
+import { createPool } from "../../src/db/create-pool";
 
 const [, , name = "", port] = process.argv;
 const options = {
@@ -21,7 +21,7 @@ const options = {
 };
 const open = async (budgetMs = 5000) =>
   connectWithRetries(options, { tries: [{ limitMs: budgetMs, pauseMs: 0 }], budgetMs });
-const pool = () => mysql.createPool({ ...options, connectionLimit: 1 });
+const pool = (loginMs?: number) => createPool({ ...options, connectionLimit: 1 }, loginMs);
 
 /** How it ended, or that it didn't. */
 const ending = async (work: Promise<unknown>) =>
@@ -39,6 +39,26 @@ const openSockets = () =>
 
 const cases: Record<string, () => Promise<unknown>> = {
   "login goes quiet": async () => ending(open(1000)),
+  "refused, and not closed": async () => ending(open()),
+  "logins go quiet in a pool of one": async () => {
+    const one = pool(1000);
+    // The second gets the place of the first.
+    const both = [ending(one.getConnection()), ending(one.getConnection())];
+    const ended = (await Promise.all(both)).join(", ");
+    await pause(100);
+    return `${ended}, ${openSockets()} open`;
+  },
+  "refused, and not closed, in a pool of one": async () => {
+    const refused = await ending(pool(300).getConnection());
+    const before = openSockets();
+    await pause(500);
+    return `${String(refused)}, ${before} open, then ${openSockets()}`;
+  },
+  "open for longer than a login may take, in a pool of one": async () => {
+    await pool(300).getConnection();
+    await pause(500);
+    return `${openSockets()} open`;
+  },
   "nothing to do": async () => {
     closeNow(await open());
     return "closed";
