@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import { currentTeamQuote, reviewTerms } from "../../src/subscriptions/team-review";
+import { openTeamCheckout } from "../../src/subscriptions/team-checkout";
 import { TEAM_PRICING, teamPricing, teamSignIn } from "../../src/subscriptions/team-pricing";
 import { membershipLogin } from "../../src/subscriptions/individual-pricing";
 import { legacyPricingDestination } from "../../src/routing/legacy-redirects";
@@ -716,7 +717,9 @@ it("a log line that fails doesn't change a refusal", async () => {
   const failing = vi.spyOn(console, "warn").mockImplementation(() => {
     throw new Error("log failed");
   });
-  await expect(startSubscriptionCheckout(form())).rejects.toThrow("redirect:/checkout/support");
+  // Not through the form: that sends any error to Support too.
+  const order = { buyer: { user: owner }, quote: quote(), requestOrigin: origin };
+  expect(await openTeamCheckout(order)).toBe("/checkout/support");
   expect(failing).toHaveBeenCalledExactlyOnceWith(supportLine("team-attempt-blocked"));
   failing.mockRestore();
 });
