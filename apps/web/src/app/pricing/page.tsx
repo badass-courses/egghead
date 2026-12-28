@@ -75,6 +75,8 @@ function pricingNotice(
   team: boolean,
   signupFormError: boolean,
   guestOfferChanged: boolean,
+  /** What stands below the notice: links instead of the plans, one of them to pricing. */
+  below: { readonly checkBilling: boolean; readonly startAgain: boolean },
 ) {
   const error = query["error"];
   if (team) {
@@ -98,10 +100,15 @@ function pricingNotice(
   if (error === "billing-elsewhere")
     return "You may already have an egghead subscription. Check your membership or contact support before paying again.";
   if (error === "checkout-pending")
-    return "Another checkout is still open or being processed. Try again shortly.";
+    return `Another checkout is still open or being processed. Try again in a few minutes${
+      below.startAgain ? ", or start again from pricing" : ""
+    }.`;
   if (error === "checkout-retry")
     return "We couldn’t start checkout just now. Please try again in a few minutes.";
-  if (query["cancelled"]) return "Checkout cancelled. Choose a billing option to try again.";
+  if (query["cancelled"])
+    return below.checkBilling
+      ? "Checkout cancelled."
+      : "Checkout cancelled. Choose a billing option to try again.";
   return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
 }
 
@@ -242,7 +249,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     nativeSignup &&
     !team &&
     interrupted &&
-    query["error"] !== "billing-elsewhere" &&
+    ![query["error"]].flat().includes("billing-elsewhere") &&
     query["resume"] === undefined;
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
@@ -255,7 +262,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
   });
-  const notice = pricingNotice(query, team, signupFormError, guestOfferChanged);
+  const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
+    checkBilling,
+    startAgain,
+  });
 
   return (
     <section className={subscriptionPanelClassName}>

@@ -290,7 +290,11 @@ it.each([
     expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
   },
 );
-it.each([{ error: "billing-elsewhere" }, { resume: "1" }])(
+it.each([
+  { error: "billing-elsewhere" },
+  { error: ["billing-elsewhere", "checkout"] },
+  { resume: "1" },
+])(
   "no way to a new link where they may have paid already, or have an account (%j)",
   async (query) => {
     apex();
@@ -300,6 +304,39 @@ it.each([{ error: "billing-elsewhere" }, { resume: "1" }])(
     expect(html).not.toContain("Back to pricing");
   },
 );
+const NOTICE = /<output[^>]*>([^<]*)<\/output>/;
+it("the notice names a way on only when it stands below it", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const offer = { checkout: "individual", plan: "quarterly" };
+  const notice = async (query: Record<string, string>) =>
+    NOTICE.exec(await page({ ...offer, ...query }))?.[1];
+  const busy = "Another checkout is still open or being processed. Try again in a few minutes";
+  expect(await notice({ cancelled: "1" })).toBe("Checkout cancelled.");
+  expect(await notice({ error: "checkout-pending" })).toBe(`${busy}, or start again from pricing.`);
+  // No way to a new link while sign-up is off.
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  expect(await notice({ cancelled: "1" })).toBe("Checkout cancelled.");
+  expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
+  // A member has the plans right there.
+  mocks.user.mockResolvedValue({ id: "member" });
+  expect(await notice({ cancelled: "1" })).toBe(
+    "Checkout cancelled. Choose a billing option to try again.",
+  );
+  expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
+});
+it("the way back keeps a page of ours to return to, and drops any other", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const query = { checkout: "individual", plan: "quarterly", cancelled: "1" };
+  const back = 'href="/pricing?checkout=individual&amp;plan=quarterly';
+  expect(await page({ ...query, returnTo: "/lessons/intro~123" })).toContain(
+    back + '&amp;returnTo=%2Flessons%2Fintro~123">Back to pricing</a>',
+  );
+  expect(await page({ ...query, returnTo: "https://example.invalid/lessons/intro~123" })).toContain(
+    back + '">Back to pricing</a>',
+  );
+});
 it.each([{ plan: "monthly" }, { plan: "unlisted" }, { plan: ["monthly", "annual"] }])(
   "does not substitute the annual default for an unavailable or malformed plan ($plan)",
   async ({ plan }) => {
