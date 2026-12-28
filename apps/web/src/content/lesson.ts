@@ -433,12 +433,16 @@ export async function getLessonBySlug(slug: string): Promise<LessonForPage | nul
   try {
     const lessonSlugSql = await contentResourceSlugSql(connection, "lesson");
 
-    return await getLessonByWhereClause({
+    const lesson = await getLessonByWhereClause({
       connection,
       params: [slug],
       requestedSlug: slug,
       whereClause: `${lessonSlugSql} = ?`,
     });
+    // MySQL also finds a lesson by its address in capitals. A save names the
+    // lesson itself, so that copy needs its tag too.
+    if (lesson) cacheTag(`egghead-lesson-id:${lesson.id}`);
+    return lesson;
   } finally {
     await connection.end();
   }
