@@ -35,6 +35,7 @@ import {
   UndoStoppedError,
   type UndoCheck,
   type UndoOptions,
+  type UndoResult,
   type UndoStep,
 } from "../apps/web/src/access/rails-access-delta-undo";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
@@ -2157,19 +2158,33 @@ void describe(
           grant("teams", { organizationId: "t2", deletedAt }),
         ],
       });
+      const expectListed = ({ start, end }: UndoResult) => {
+        assert.deepEqual([end?.blockedPeople, end?.blocked, end?.open], [["p1"], [], nothingLeft]);
+        // The seat in t2 is already in the other list.
+        assert.deepEqual(
+          [idsOf(end?.blockedStillIn).toSorted(), idsOf(end?.blockedSeats)],
+          [["g1", "s1"], ["s2"]],
+        );
+        assert.equal(end && undoExitCode(start, end), 2);
+      };
       const rows = await imported(world(null), world(PAST));
       const first = await undo.undoImport(db, rows, { now });
       assert.deepEqual([first.end?.blockedPeople, first.end?.blockedStillIn], [[], []]);
       assert.equal(first.end && undoExitCode(first.start, first.end), 0);
       await blockAddress("p1@example.test");
-      const { start, end } = await undo.undoImport(db, rows, { now });
-      assert.deepEqual([end?.blockedPeople, end?.blocked, end?.open], [["p1"], [], nothingLeft]);
-      // The seat in t2 is already in the other list.
-      assert.deepEqual(
-        [idsOf(end?.blockedStillIn).toSorted(), idsOf(end?.blockedSeats)],
-        [["g1", "s1"], ["s2"]],
-      );
-      assert.equal(end && undoExitCode(start, end), 2);
+      expectListed(await undo.undoImport(db, rows, { now }));
+
+      // The same in one run, after its last batch: it looks once more at the end.
+      await query("DELETE FROM egghead_ErasureSuppression");
+      const again = await imported(world(null), world(PAST));
+      const last = await undo.undoImport(db, again, {
+        now,
+        onProgress: async ({ left }) => {
+          if (left === 0) await blockAddress("p1@example.test");
+        },
+      });
+      assert.deepEqual(last.start.blockedPeople, []);
+      expectListed(last);
 
       // Their old state is back, because it gives less. It runs all the same.
       await query("DELETE FROM egghead_ErasureSuppression");
@@ -3075,6 +3090,19 @@ void describe(
           assert.match(refused.err, new RegExp(`another target than this one: ${part}\\n`));
           assert.doesNotMatch(refused.err, /secret_other|aaaa/);
         }, Promise.resolve());
+
+        // The changes have to be those of the import that saved the rows.
+        const refusesPlan = async (other: object, why: RegExp) => {
+          await writeFile(planFile, JSON.stringify({ ...plan, ...other }));
+          const refused = await cli([]);
+          assert.equal(refused.code, 1);
+          assert.match(refused.err, why);
+        };
+        await refusesPlan({ ops: [] }, /ops do not match its planSha256/);
+        await refusesPlan(
+          { ops: [], planSha256: planSha256([]) },
+          /applied cursor belongs to another plan/,
+        );
       });
     });
 

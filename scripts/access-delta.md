@@ -245,7 +245,7 @@ A second person compares all four with the record of the import that has to go.
 
 **3. Read the line that starts with `Import planned`,** as described below. It has the same date and number of changes, and then how much is left alone. Above 5 percent, stop and ask the desk.
 
-**4. Is everybody it calls blocked really that person?** If `blockedPeople` in the output isn't 0, the private file `$OUT/cursor.json.rollback-check.json` has their account ids under `blockedPeople`. For each one, a person looks up the account and compares its address and name with the erasure request. If the import linked somebody to the wrong Rails id, the undo takes them for the person who has that id, and ends their access. If one doesn't fit, stop and ask the desk.
+**4. Is everybody it calls blocked really that person?** If `blockedPeople` in the output isn't 0, the private file `$OUT/cursor.json.rollback-check.json` has their account ids under `blockedPeople`. For each one, a person looks up the account and compares its address and name with the erasure request. If the import linked somebody to the wrong Rails id, the undo takes them for the person who has that id, and ends their access. The same happens when an address moved from one person to another and only one of them asked to be erased. **If one account is the wrong person, don't start.** Write to the desk: no option leaves somebody out. An account that is gone also counts as blocked.
 
 **5. The real run.** Paste the hash and the database name that the second person approved. Don't let the shell read them from the file, because then they always match:
 
@@ -299,7 +299,13 @@ Every batch locks its rows and looks at all of this again. When something moved,
 
 **Never give access back to somebody on the block list,** also when their plan still runs at Stripe. They asked to be erased. Take that plan to the desk. Those rows have `blocked: true`.
 
-1. `blockedSeats` and `blockedStillIn`: to the desk, first of all. These people have access now, through their team or a grant of their own, and each of these rows has to be ended.
+1. `blockedSeats` and `blockedStillIn`: to the desk, first of all. These people can have access now, through their team or a grant of their own, and it has to be ended. Tell the desk which of these it is:
+   - A grant with an `organizationId` belongs to a team. **Don't end that grant,** because colleagues may need it. End this person's seat, and take their name off the grant if it has their `userId`, because that gives them access by itself.
+   - A grant without a team: end it.
+   - A seat: end it. One in `blockedStillIn` may give nothing at the moment, because its team has no live grant of the import.
+
+   The same row can be in `blocked` (`restored: "less"`) and in `blockedStillIn`, so don't add those two numbers up.
+
 2. Every other row that stayed and is about somebody on the block list: to the desk, **to end what still gives access, never to give anything back.** These are the rows in `left` and `kept` with `blocked: true`, and those in `blocked` with `restored: "nothing"`. A seat the import moved to another team is among the last ones. A row in `kept` lets a colleague in too: the colleague needs their own access back first, and then it has to be ended.
 
 The other steps are only for rows with `blocked: false`:
