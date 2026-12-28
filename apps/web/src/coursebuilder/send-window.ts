@@ -20,8 +20,12 @@ const LIMITED = {
   signin: "signin-link-send",
   payment: "payment-note-send",
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
-/** A browser resends a request within seconds, at most twice. */
-const PRESS_WINDOW_MS = 2 * 60 * 1000;
+/** A browser resends a request by itself after ten seconds without an answer, at most
+ * twice. The first request holds its press for less than that, so if its server died
+ * before the email went, the next one sends it. */
+const PRESS_HOLD_MS = 8 * 1000;
+/** Once the email has gone, no request with that name sends another in this window. */
+const PRESS_SENT_MS = 2 * 60 * 1000;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 /** Someone is waiting for the answer, so the pauses are short and no try starts
@@ -94,7 +98,8 @@ async function claimSlot(
   purpose: SendWindowPurpose,
   email: string,
   now: Date,
-  window: { readonly slots: readonly string[]; readonly ms: number },
+  /** Nothing is taken while `unless` has a live marker. */
+  window: { readonly slots: readonly string[]; readonly ms: number; readonly unless?: string },
 ): Promise<SendMarker | null> {
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   // Delivery refuses without the key too, so nothing could be sent.
@@ -115,6 +120,7 @@ async function claimSlot(
     marks.data.some(
       (mark) => mark.token === slot && (!live || mark.expires.getTime() > now.getTime()),
     );
+  if (window.unless !== undefined && marked(window.unless, true)) return null;
   // The column holds whole seconds, and a marker is given back by its exact expiry.
   const expires = new Date(Math.ceil((now.getTime() + window.ms) / 1000) * 1000);
   const take = async ([slot, ...rest]: readonly string[]): Promise<SendMarker | null> => {
@@ -161,12 +167,16 @@ export async function reserveSend(
  *
  * `first` is for a form that names each press of its button. A browser resends a
  * request by itself when the connection drops before the answer, and a second email
- * would end the link in the first. Only the first request with that name goes on. When
- * the marker can't be read or saved, all of them do. `giveBack` frees the name too.
+ * would end the link in the first. Only the first request with that name goes on. It
+ * holds the name for a few seconds, and `sent` keeps it for two minutes once the email
+ * has gone or may have. So if its server dies before that, the browser's next request
+ * sends the email. When the markers can't be read or saved, all of them go on.
+ * `giveBack` frees the name too.
  */
 export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
   let taken: SendMarker | null = null;
   let press: SendMarker | null = null;
+  let named: { readonly sentSlot: string; readonly email: string } | null = null;
   const release = async (marker: SendMarker | null) => {
     if (!marker) return;
     const { identifier, slot, expires } = marker;
@@ -182,15 +192,28 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
   };
   return {
     first: async (name: string, email: string, now: Date): Promise<boolean> => {
-      const slots = [createHash("sha256").update(name).digest("hex")];
+      const slot = (state: "held" | "sent") =>
+        createHash("sha256").update(`${state}:${name}`).digest("hex");
+      named = { sentSlot: slot("sent"), email };
       try {
         press = await takeSlot(client, "signup-form-send", email, now, {
-          slots,
-          ms: PRESS_WINDOW_MS,
+          slots: [slot("held")],
+          ms: PRESS_HOLD_MS,
+          unless: named.sentSlot,
         });
         return press !== null;
       } catch {
         return true;
+      }
+    },
+    /** This request's email has gone, or may have. Never throws. */
+    sent: async (now: Date): Promise<void> => {
+      if (!named) return;
+      const window = { slots: [named.sentSlot], ms: PRESS_SENT_MS };
+      try {
+        await takeSlot(client, "signup-form-send", named.email, now, window);
+      } catch {
+        // The press is then free again after its few seconds.
       }
     },
     allow: async (kind: LimitedEmail, email: string, now: Date): Promise<boolean> => {

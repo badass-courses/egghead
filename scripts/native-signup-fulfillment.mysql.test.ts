@@ -1512,6 +1512,7 @@ function racingStart(
       classicSells: () => classicSells,
       reserveSend: async () => true,
       allowEmail: async () => true,
+      emailSent: async () => {},
       giveBackEmail: async () => {},
       firstRequest: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),

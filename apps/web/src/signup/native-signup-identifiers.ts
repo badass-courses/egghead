@@ -13,7 +13,8 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  * - send window: identifier `<purpose>:<identityHmac>`, token = "sent", or
  *   "sent-1" to "sent-3" where three are allowed. It limits one kind of mail to
  *   an address (coursebuilder/send-window.ts). Under `signup-form-send` the token is
- *   the SHA-256 of one press of "Send the link".
+ *   a SHA-256 made from one press of "Send the link": one while the request is at
+ *   work, one once its email has gone.
  */
 /** How long a spent link still leads its own click's repeats to the same checkout. */
 export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;

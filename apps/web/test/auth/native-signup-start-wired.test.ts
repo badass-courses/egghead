@@ -95,6 +95,9 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("limit");
       return fixture.underLimit;
     },
+    emailSent: async () => {
+      fixture.events.push("marked sent");
+    },
     giveBackEmail: async () => {
       fixture.events.push("given back");
     },
@@ -218,7 +221,7 @@ it("every route gets the same response, closed before any identity work or deliv
       expect(fixture.sent).toEqual([]);
       return response;
     }
-    expect(fixture.events.at(-1)).toBe("send");
+    expect(fixture.events.slice(-2)).toEqual(["send", "marked sent"]);
     expect(fixture.sent).toHaveLength(1);
     expect(fixture.sent[0]?.to).toBe(EMAIL);
     expect(fixture.sent[0]?.subject).toBe(subject);
@@ -260,8 +263,8 @@ it("the same press sent twice by the browser sends one email, and a new press an
     const same = "redirect:/pricing/check-email";
     expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
     expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
-    // Nothing else was read or counted for it.
-    expect(fixture.events.slice(2)).toEqual(["press"]);
+    // Nothing was made or counted for it.
+    expect(fixture.events.slice(2)).toEqual(["route", "press"]);
     expect(await press(`${kind}-press-two`)).toEqual([same, 2]);
     // A page from before the field.
     expect(await press()).toEqual([same, 3]);
@@ -297,7 +300,8 @@ it("an email that certainly didn't go isn't counted, and one that may have gone 
     expect(await submit()).toBe("redirect:/pricing/check-email");
     await drainAfter();
     fixture[fault] = false;
-    expect(fixture.events.filter((event) => event === "given back")).toHaveLength(back ? 1 : 0);
+    const marks = fixture.events.filter((event) => ["given back", "marked sent"].includes(event));
+    expect(marks).toEqual([back ? "given back" : "marked sent"]);
     expect(errors.mock.calls).toEqual([[line]]);
   });
   expect(fixture.sent).toEqual([]);
@@ -305,6 +309,8 @@ it("an email that certainly didn't go isn't counted, and one that may have gone 
   await submit();
   await drainAfter();
   expect(fixture.sent).toHaveLength(1);
+  // Only once the mail service has it: a server that dies earlier leaves it unmarked.
+  expect(fixture.events.slice(-2)).toEqual(["send", "marked sent"]);
   expect(fixture.events).not.toContain("given back");
   errors.mockRestore();
 });

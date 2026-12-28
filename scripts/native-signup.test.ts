@@ -91,6 +91,9 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push(`limit:${kind}:${email === EMAIL}`);
       return true;
     },
+    emailSent: async () => {
+      calls.push("marked sent");
+    },
     giveBackEmail: async () => {
       calls.push("given back");
     },
@@ -2745,6 +2748,7 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
 });
 
 const failsWith = (message: string) => () => Promise.reject(new Error(message));
+const refusedDelivery = async () => Promise.reject(new EmailRefusedError(422));
 void test("send now: an email that certainly didn't go isn't counted", async () => {
   const start = async (fail: () => Promise<never>, at: "link" | "delivery") => {
     const { deps, calls } = fakeDeps(
@@ -2759,11 +2763,12 @@ void test("send now: an email that certainly didn't go isn't counted", async () 
       ),
       /synthetic|status 422/,
     );
-    return calls.filter((call) => call === "given back").length;
+    return calls.filter((call) => call === "given back" || call === "marked sent");
   };
-  assert.equal(await start(failsWith("synthetic"), "link"), 1);
-  assert.equal(await start(async () => Promise.reject(new EmailRefusedError(422)), "delivery"), 1);
-  assert.equal(await start(failsWith("synthetic"), "delivery"), 0);
+  assert.deepEqual(await start(failsWith("synthetic"), "link"), ["given back"]);
+  assert.deepEqual(await start(refusedDelivery, "delivery"), ["given back"]);
+  // No answer: it may have gone.
+  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent"]);
 });
 
 const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 300, status });

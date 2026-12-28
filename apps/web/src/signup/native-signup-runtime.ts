@@ -197,6 +197,7 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
       reserveSend(auth(), "signup-held-send", emailNormalized, now),
     allowEmail: (kind, emailNormalized, now) => counted().allow(kind, emailNormalized, now),
     firstRequest: (press, emailNormalized, now) => counted().first(press, emailNormalized, now),
+    emailSent: async () => limit?.sent(new Date()),
     giveBackEmail: async () => limit?.giveBack(),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),

@@ -32,6 +32,9 @@ export type SignupStartPlanDeps = {
   /** False when this press of the button has been here already: a browser sent the same
    * request again, and the first one's email is on its way. */
   readonly firstRequest: (press: string, emailNormalized: string, now: Date) => Promise<boolean>;
+  /** This start's email has gone, or may have, so the same press sends no other. Never
+   * throws. */
+  readonly emailSent: () => Promise<void>;
   /** This start's email certainly didn't go, so it doesn't count. Never throws. */
   readonly giveBackEmail: () => Promise<void>;
   readonly issueCheckoutLink: (input: {
@@ -135,6 +138,8 @@ export async function planSignupStartEmail(
   },
   deps: SignupStartPlanDeps,
 ): Promise<SignupStartPlan | null> {
+  const route = await deps.route(input.emailNormalized);
+  // After that read, so the few seconds a press is held cover less.
   if (
     input.press !== undefined &&
     !(await deps.firstRequest(input.press, input.emailNormalized, deps.now()))
@@ -142,7 +147,6 @@ export async function planSignupStartEmail(
     return null;
   const page = (path: string) => new URL(path, input.origin).href;
   const hasPaid = async () => deps.hasHeldPayment(await deps.identityHmac(input.emailNormalized));
-  const route = await deps.route(input.emailNormalized);
   const now = deps.now();
   const signInAs = async (userId: string): Promise<SignupStartPlan> => {
     const secret = await deps.issueSignInLink({ userId, now });

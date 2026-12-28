@@ -591,6 +591,7 @@ const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
   const at = (start: Date, minutes: number) => new Date(start.getTime() + minutes * MINUTE);
+  const after = (start: Date, seconds: number) => at(start, seconds / 60);
 
   it("three of each kind in 15 minutes, and each slot frees up on its own", async () => {
     const email = `limit-${RUN}@example.invalid`;
@@ -883,8 +884,10 @@ describe("checkout link, sign-in link and payment note limit", () => {
     warned.mockRestore();
   });
 
-  /** The auth pool, where `statement` fails with `code` the first `times` times. */
-  const failing = (statement: string, code: string, times: number) => {
+  /** The auth pool, where `statement` fails with `code` the first `times` times, after
+   * working `before` times. */
+  const failing = (statement: string, code: string, times: number, before = 0) => {
+    let works = before;
     const base = auth();
     const real = base.execute.bind(base);
     let left = times;
@@ -894,8 +897,11 @@ describe("checkout link, sign-in link and payment note limit", () => {
           ? async (...args: Parameters<typeof real>) => {
               const [sql] = args;
               if ((typeof sql === "string" ? sql : sql.sql) === statement && left > 0) {
-                left -= 1;
-                throw Object.assign(new Error("synthetic"), { code });
+                if (works === 0) {
+                  left -= 1;
+                  throw Object.assign(new Error("synthetic"), { code });
+                }
+                works -= 1;
               }
               return real(...args);
             }
@@ -908,12 +914,16 @@ describe("checkout link, sign-in link and payment note limit", () => {
     const start = new Date();
     const warned = warnings();
     const name = `press-${RUN}`;
-    const together = await Promise.all(
-      Array.from({ length: 3 }, () => firstRequest(name, email, start)),
-    );
-    expect(together.filter(Boolean)).toHaveLength(1);
-    expect(await firstRequest(name, email, at(start, 1.9))).toBe(false);
-    expect(await firstRequest(name, email, at(start, 2.1))).toBe(true);
+    const together = Array.from({ length: 3 }, () => emailLimit(auth()));
+    const answers = await Promise.all(together.map((one) => one.first(name, email, start)));
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    // Still at work, then sent: the browser's next one, ten seconds later, adds nothing.
+    expect(await firstRequest(name, email, after(start, 7.9))).toBe(false);
+    await together[answers.indexOf(true)]?.sent(after(start, 2));
+    expect(await firstRequest(name, email, after(start, 10))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 20))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 121.9))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 123.1))).toBe(true);
     // Another press, and another address with this name, have nothing to do with it.
     expect(await firstRequest(`other-${name}`, email, start)).toBe(true);
     expect(await firstRequest(name, `other-${email}`, start)).toBe(true);
@@ -926,10 +936,48 @@ describe("checkout link, sign-in link and payment note limit", () => {
       "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE 'signup-form-send:%'",
     );
     expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toHaveLength(
-      2,
+      3,
     );
     expect(JSON.stringify(marks)).not.toContain(RUN);
     warned.mockRestore();
+  });
+
+  it("the browser's next request sends the email when the first one's server died before it", async () => {
+    const email = `press-died-${RUN}@example.invalid`;
+    const start = new Date();
+    const name = `press-died-${RUN}`;
+    expect(await firstRequest(name, email, start)).toBe(true);
+    // Two at once, ten seconds later: one of them sends it, and after that none does.
+    const next = Array.from({ length: 2 }, () => emailLimit(auth()));
+    const answers = await Promise.all(next.map((one) => one.first(name, email, after(start, 10))));
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    await next[answers.indexOf(true)]?.sent(after(start, 11));
+    expect(await firstRequest(name, email, after(start, 20))).toBe(false);
+  });
+
+  it("a press is free again within seconds when its email went but that can't be saved", async () => {
+    const email = `press-unsaved-${RUN}@example.invalid`;
+    const start = new Date();
+    const name = `press-unsaved-${RUN}`;
+    // The first save is the hold, the second says that the email went.
+    const { createToken } = AUTH_QUERY_FINGERPRINTS;
+    const limit = emailLimit(failing(createToken, "ECONNRESET", 1, 1));
+    expect(await limit.first(name, email, start)).toBe(true);
+    await expect(limit.sent(after(start, 1))).resolves.toBeUndefined();
+    expect(await firstRequest(name, email, after(start, 7.9))).toBe(false);
+    expect(await firstRequest(name, email, after(start, 10))).toBe(true);
+  });
+
+  it("a request without a press name marks nothing as sent", async () => {
+    const email = `press-none-${RUN}@example.invalid`;
+    const limit = emailLimit(auth());
+    expect(await limit.allow("checkout", email, new Date())).toBe(true);
+    await limit.sent(new Date());
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const marks = await rows(
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE 'signup-form-send:%'",
+    );
+    expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toEqual([]);
   });
 
   it("a press whose email certainly didn't go counts again, with its slot", async () => {
