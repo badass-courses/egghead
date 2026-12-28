@@ -542,7 +542,14 @@ it.skipIf(!mysqlUrl)(
       const text = String(Reflect.get(Object(JSON.parse(mail)), "TextBody"));
       const link = /https:\/\/\S+\/api\/auth\/callback\/\S+/.exec(text)?.[0];
       if (!link) throw new Error("The sign-in email has no link");
-      await GET(new NextRequest(link));
+      // The first request only sends the browser back, and changes nothing.
+      const mailed = await kept.everything();
+      const first = await GET(new NextRequest(link));
+      expect(first.status).toBe(307);
+      expect(await kept.everything()).toEqual(mailed);
+      const again = first.headers.get("location");
+      if (!again) throw new Error("The first request has no way back");
+      await GET(new NextRequest(new URL(again, link)));
 
       const after = await kept.everything();
       const added = (table: string) =>
@@ -621,7 +628,7 @@ it.skipIf(Boolean(mysqlUrl))(
     try {
       await GET(
         new NextRequest(
-          `${BASE}/api/auth/callback/postmark?callbackUrl=${encodeURIComponent(BASE)}&token=${token}&email=${encodeURIComponent(NORMAL)}`,
+          `${BASE}/api/auth/callback/postmark?callbackUrl=${encodeURIComponent(BASE)}&token=${token}&email=${encodeURIComponent(NORMAL)}&again=1`,
         ),
       );
     } finally {

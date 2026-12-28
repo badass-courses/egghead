@@ -150,7 +150,7 @@ vi.mock("mysql2/promise", () => ({
         } else if (sql.includes("from `egghead_User`")) {
           rows = [...fixture.users.values()].filter((user) =>
             sql.includes("where `egghead_User`.`email`")
-              ? user["email"] === values[0]
+              ? user["email"] === values[0] || user["alsoFoundAs"] === values[0]
               : user["id"] === values[0],
           );
         } else if (sql.startsWith("update `egghead_User`")) {
@@ -382,7 +382,7 @@ async function request(
     flushAfter?: boolean;
     nativeRequest?: boolean;
   } = {},
-) {
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const route = await import("../../src/app/api/auth/[...nextauth]/route");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
@@ -416,7 +416,10 @@ async function request(
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
   if (options.flushAfter !== false) await flushAfter();
-  return res;
+  // An emailed link's first request sends the browser back once. Do as it does.
+  const again = res.status === 307 ? res.headers.get("location") : null;
+  if (again && /[?&]again=/.test(req.url)) throw new Error("Sent back twice");
+  return again ? request(new URL(again, req.url).href, options) : res;
 }
 async function signIn(email: string, runAfter = true) {
   const csrf: unknown = await (await request("csrf")).json();
@@ -444,6 +447,10 @@ function assertPrivateLogs() {
   ])
     expect(output).not.toContain(value);
   expect(output).not.toContain("/callback/postmark?");
+}
+/** The whole line for a sign-in request that sent no email. */
+function notSent(reason: "no_account" | "blocked" | "limit") {
+  return [`{"event":"auth.signin_email_not_sent","reason":"${reason}"}`];
 }
 async function noSession() {
   expect(await (await request("session")).json()).toBeNull();
@@ -1728,7 +1735,8 @@ it.each(["public", "own-form"])(
       // its admission/response. Its mail is lost, and is explicitly alarmed.
       await flushAfter();
       expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 50, dropped: 1 });
-      expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW]]);
+      // The other address has no account, so it never needs a place in the queue.
+      expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW], notSent("no_account")]);
       expect(sent).toHaveLength(0);
       expect(started).toEqual([0, 1]);
     } finally {
@@ -2111,6 +2119,7 @@ for (const entry of ["public", "own form"] as const)
     for (const other of others) expect(other).toEqual(first);
     expect(logs).toEqual([
       ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+      notSent("limit"),
     ]);
     // An address with no account leaves nothing behind.
     await ask(UNKNOWN);
@@ -2124,6 +2133,106 @@ for (const entry of ["public", "own form"] as const)
     expect(sent).toHaveLength(4);
     assertPrivateLogs();
   });
+for (const entry of ["public", "own form"] as const) {
+  const ask = async (email: string) =>
+    entry === "public"
+      ? (await signIn(email, false)).headers.get("location")
+      : await ownForm(email, false);
+
+  it(`${entry}: a request that sends no email logs why, once and only after the answer`, async () => {
+    const member = await ask(MEMBER);
+    await flushAfter();
+    expect(sent).toHaveLength(1);
+    expect(logs).toEqual([]);
+
+    expect(await ask(UNKNOWN)).toEqual(member);
+    expect(logs).toEqual([]);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+
+    // Blocked says nothing about an account: the first address has none.
+    fixture.suppressed.add(await suppressionHmac(UNKNOWN, KEY));
+    fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    const blocked = async (email: string) => {
+      logs.length = 0;
+      expect(await ask(email)).toEqual(member);
+      expect(logs).toEqual([]);
+      await flushAfter();
+      expect(logs).toEqual([notSent("blocked")]);
+    };
+    await blocked(UNKNOWN);
+    await blocked(MEMBER);
+    expect(sent).toHaveLength(1);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a member blocked or gone between the answer and the email is logged too`, async () => {
+    await ask(MEMBER);
+    fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    await flushAfter();
+    expect(logs).toEqual([notSent("blocked")]);
+    fixture.suppressed.clear();
+    logs.length = 0;
+    await ask(MEMBER);
+    fixture.users.clear();
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: an address that only looks like the stored one counts as no account, blocked or not`, async () => {
+    // MySQL finds this account for the plain spelling too; the lookup drops it.
+    const stored = MEMBER.replace(/[aeiou]/, "\u00e9");
+    expect(stored).not.toBe(MEMBER);
+    const user = fixture.users.get("existing");
+    if (!user) throw new Error("Missing synthetic member");
+    fixture.users.set("existing", { ...user, email: stored, alsoFoundAs: MEMBER });
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    fixture.suppressed.add(await suppressionHmac(stored, KEY));
+    logs.length = 0;
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: an account replaced between the answer and the email counts as no account`, async () => {
+    await ask(MEMBER);
+    const user = fixture.users.get("existing");
+    if (!user) throw new Error("Missing synthetic member");
+    fixture.users.clear();
+    fixture.users.set("replacement", { ...user, id: "replacement" });
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a failed read keeps its own line and gives no reason`, async () => {
+    fixture.failSql = true;
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toContainEqual(["[auth] Login-only identity lookup failed"]);
+    expect(inspect(logs)).not.toContain("signin_email_not_sent");
+    assertPrivateLogs();
+  });
+}
+it("a logger that throws changes nothing about a request without an email", async () => {
+  vi.mocked(console.info).mockImplementation(() => {
+    throw new Error("logger");
+  });
+  const response = await signIn(UNKNOWN);
+  expect(response.headers.get("location")).toBe(
+    `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
+  );
+  expect(console.info).toHaveBeenCalledTimes(1);
+  expect(sent).toHaveLength(0);
+  expect(logs).toEqual([]);
+});
 it("a sign-in link still goes out when the limit can't be read", async () => {
   fixture.failMarks = true;
   await signIn(MEMBER);
@@ -2588,13 +2697,14 @@ async function seedSignInLink(
 }
 async function clickSignInLink(
   options: { secret?: string; origin?: string | null; next?: string; requestBase?: string } = {},
-) {
+  path = "/signin/link/continue",
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
   const origin = options.origin === undefined ? BASE : options.origin;
   const response = await handleSignInLinkPost(
-    new NextRequest(`${options.requestBase ?? BASE}/signin/link/continue`, {
+    new NextRequest(`${options.requestBase ?? BASE}${path}`, {
       method: "POST",
       headers: {
         cookie,
@@ -2610,7 +2720,10 @@ async function clickSignInLink(
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
-  return response;
+  // The browser posts the same form again, to the address in the answer.
+  const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && path.includes("again=")) throw new Error("Sent back twice");
+  return again ? clickSignInLink(options, again) : response;
 }
 /** A Set-Cookie header without its value: name and every attribute. */
 function sessionCookieShape(response: Response) {
@@ -2857,6 +2970,128 @@ it("native signup link: the in-process callback URL and its address never reach 
   assertPrivateLogs();
   expect(inspect(logs, { depth: 8 })).not.toContain(encodeURIComponent(MEMBER));
 });
+/** One request as the browser sends it, and what it answers; nothing follows. */
+async function once(method: "GET" | "HEAD" | "POST", url: string, body?: string, origin = BASE) {
+  const { NextRequest } = await import("next/server");
+  const route = await import("../../src/app/api/auth/[...nextauth]/route");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const asked = new NextRequest(url, {
+    method,
+    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    ...(body === undefined ? {} : { body }),
+  });
+  const result: unknown = await (method === "POST"
+    ? handleSignInLinkPost(asked)
+    : Reflect.apply(route.GET, undefined, [asked]));
+  if (!(result instanceof Response)) throw new Error("Expected route response");
+  return result;
+}
+it("a sign-in link's first request, sent up to three times, spends nothing and says the same for any link", async () => {
+  await signIn(MEMBER);
+  const emailed = capturedLink();
+  const linkRow = await seedSignInLink();
+  const form = new URLSearchParams({ t: LINK_SECRET, next: RESUME }).toString();
+  const button = `${BASE}/signin/link/continue`;
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const tokens = [...fixture.tokens.keys()];
+  fixture.sql.length = 0;
+  fixture.cookies.clear();
+  // Every place for a sign-in is taken, and it answers all the same.
+  const places = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  const query = emailed.slice(emailed.indexOf("?"));
+  const invented = `?token=invalid&email=${encodeURIComponent(UNKNOWN)}`;
+  const cases = [
+    ["GET", emailed, `/api/auth/callback/postmark${query}&again=1`],
+    [
+      "GET",
+      `${BASE}/api/auth/callback/postmark${invented}`,
+      `/api/auth/callback/postmark${invented}&again=1`,
+    ],
+    ["POST", button, "/signin/link/continue?again=1"],
+  ] as const;
+  const answers = await Promise.all(
+    cases.flatMap(([method, url, back]) =>
+      [1, 2, 3].map(async () => {
+        const answer = await once(method, url, method === "POST" ? form : undefined);
+        return [back, answer.headers.get("location"), answer.status, [...answer.headers.keys()]];
+      }),
+    ),
+  );
+  for (const [back, location, status, names] of answers) {
+    expect(location).toBe(back);
+    expect(status).toBe(307);
+    expect(names).not.toContain("set-cookie");
+  }
+  expect(fixture.sql).toEqual([]);
+  expect([...fixture.tokens.keys()]).toEqual(tokens);
+  expect(fixture.sessions.size).toBe(0);
+  await Promise.all(places.map((finish) => finish?.() ?? Promise.resolve()));
+  // Another site's form isn't even sent back.
+  expect((await once("POST", button, form, "https://evil.example.test")).status).toBe(403);
+  // Then each link still works, once.
+  expect(tokens).toContain(linkRow);
+  expect((await request(emailed)).headers.get("location")).toBe(`${BASE}/profile`);
+  fixture.cookies.clear();
+  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(fixture.tokens.size).toBe(0);
+  expect((await request(emailed)).headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  assertPrivateLogs();
+});
+it("a sign-in link with the marker already on it works at once, and a HEAD spends nothing", async () => {
+  await signIn(MEMBER);
+  const emailed = capturedLink();
+  const tokens = [...fixture.tokens.keys()];
+  const heads = await Promise.all([once("HEAD", emailed), once("HEAD", `${emailed}&again=1`)]);
+  expect(heads.map((head) => head.headers.getSetCookie())).toEqual([[], []]);
+  expect([...fixture.tokens.keys()]).toEqual(tokens);
+  const marked = await once("GET", `${emailed}&again=anything`);
+  expect(marked.status).toBe(302);
+  expect(marked.headers.get("location")).toBe(`${BASE}/profile`);
+  expect(fixture.sessions.size).toBe(1);
+  // The button's address the same, as before there was a first request.
+  await seedSignInLink();
+  const pressed = await once(
+    "POST",
+    `${BASE}/signin/link/continue?again=1`,
+    new URLSearchParams({ t: LINK_SECRET, next: RESUME }).toString(),
+  );
+  expect(pressed.status).toBe(302);
+  expect(pressed.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(fixture.sessions.size).toBe(2);
+  assertPrivateLogs();
+});
+const LESSON = `${BASE}/lessons/intro?a=1&b=two%20words%26more`;
+it.each<[string, (link: URL) => string, string]>([
+  [
+    "two tokens, of which the last one counts",
+    (link) => link.href.replace("?", "?token=earlier&"),
+    `${BASE}/profile`,
+  ],
+  [
+    "a slash at the end",
+    (link) => link.href.replace("/postmark?", "/postmark/?"),
+    `${BASE}/profile`,
+  ],
+  [
+    "an encoded address to go to",
+    (link) => {
+      link.searchParams.set("callbackUrl", LESSON);
+      return link.href;
+    },
+    LESSON,
+  ],
+])("a sign-in link with %s comes through the first request unchanged", async (_, change, ends) => {
+  await signIn(MEMBER);
+  const link = change(new URL(capturedLink()));
+  const back = (await once("GET", link)).headers.get("location");
+  expect(back).toBe(`/api/auth/callback/postmark${link.slice(link.indexOf("?"))}&again=1`);
+  expect(fixture.sessions.size).toBe(0);
+  const signedIn = await once("GET", `${BASE}${back}`);
+  expect(signedIn.headers.get("location")).toBe(ends);
+  expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
 it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
   const linkRow = await seedSignInLink();
   const { NextRequest } = await import("next/server");
@@ -2870,7 +3105,7 @@ it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and bur
   fixture.sql.length = 0;
   const requests = Array.from({ length: 50 }, () =>
     handleSignInLinkPost(
-      new NextRequest(`${BASE}/signin/link/continue`, {
+      new NextRequest(`${BASE}/signin/link/continue?again=1`, {
         method: "POST",
         headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
         body: new ReadableStream<Uint8Array>({ cancel: cancelled }),
@@ -2908,8 +3143,17 @@ it("native signup link: a cross-site or non-canary click reads and burns nothing
   const linkRow = await seedSignInLink();
   expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);
   expect((await clickSignInLink({ origin: null })).status).toBe(403);
+  // Nor by setting the marker itself.
+  const forged = await clickSignInLink(
+    { origin: "https://evil.example.test" },
+    "/signin/link/continue?again=1",
+  );
+  expect(forged.status).toBe(403);
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
   expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
+  // At once, not after a first request.
+  const off = await once("POST", `${BASE}/signin/link/continue`, `t=${LINK_SECRET}`);
+  expect(off.headers.get("location")).toBe(`${BASE}/login`);
   expect(fixture.sql).toHaveLength(0);
   expect(fixture.tokens.has(linkRow)).toBe(true);
   expect(fixture.sessions.size).toBe(0);
