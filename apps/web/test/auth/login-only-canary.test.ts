@@ -445,6 +445,10 @@ function assertPrivateLogs() {
     expect(output).not.toContain(value);
   expect(output).not.toContain("/callback/postmark?");
 }
+/** The whole line for a sign-in request that sent no email. */
+function notSent(reason: "no_account" | "blocked" | "limit") {
+  return [`{"event":"auth.signin_email_not_sent","reason":"${reason}"}`];
+}
 async function noSession() {
   expect(await (await request("session")).json()).toBeNull();
   expect(fixture.sessions.size).toBe(0);
@@ -1728,7 +1732,8 @@ it.each(["public", "own-form"])(
       // its admission/response. Its mail is lost, and is explicitly alarmed.
       await flushAfter();
       expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 50, dropped: 1 });
-      expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW]]);
+      // The other address has no account, so it never needs a place in the queue.
+      expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW], notSent("no_account")]);
       expect(sent).toHaveLength(0);
       expect(started).toEqual([0, 1]);
     } finally {
@@ -2111,6 +2116,7 @@ for (const entry of ["public", "own form"] as const)
     for (const other of others) expect(other).toEqual(first);
     expect(logs).toEqual([
       ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+      notSent("limit"),
     ]);
     // An address with no account leaves nothing behind.
     await ask(UNKNOWN);
@@ -2124,6 +2130,74 @@ for (const entry of ["public", "own form"] as const)
     expect(sent).toHaveLength(4);
     assertPrivateLogs();
   });
+for (const entry of ["public", "own form"] as const) {
+  const ask = async (email: string) =>
+    entry === "public"
+      ? (await signIn(email, false)).headers.get("location")
+      : await ownForm(email, false);
+
+  it(`${entry}: a request that sends no email logs why, once and only after the answer`, async () => {
+    const member = await ask(MEMBER);
+    await flushAfter();
+    expect(sent).toHaveLength(1);
+    expect(logs).toEqual([]);
+
+    expect(await ask(UNKNOWN)).toEqual(member);
+    expect(logs).toEqual([]);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+
+    // Blocked says nothing about an account: the first address has none.
+    fixture.suppressed.add(await suppressionHmac(UNKNOWN, KEY));
+    fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    const blocked = async (email: string) => {
+      logs.length = 0;
+      expect(await ask(email)).toEqual(member);
+      expect(logs).toEqual([]);
+      await flushAfter();
+      expect(logs).toEqual([notSent("blocked")]);
+    };
+    await blocked(UNKNOWN);
+    await blocked(MEMBER);
+    expect(sent).toHaveLength(1);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a member blocked or gone between the answer and the email is logged too`, async () => {
+    await ask(MEMBER);
+    fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    await flushAfter();
+    expect(logs).toEqual([notSent("blocked")]);
+    fixture.suppressed.clear();
+    logs.length = 0;
+    await ask(MEMBER);
+    fixture.users.clear();
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account")]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a failed read keeps its own line and gives no reason`, async () => {
+    fixture.failSql = true;
+    await ask(MEMBER);
+    await flushAfter();
+    expect(logs).toContainEqual(["[auth] Login-only identity lookup failed"]);
+    expect(inspect(logs)).not.toContain("signin_email_not_sent");
+    assertPrivateLogs();
+  });
+}
+it("a logger that throws changes nothing about a request without an email", async () => {
+  vi.mocked(console.info).mockImplementation(() => {
+    throw new Error("logger");
+  });
+  const response = await signIn(UNKNOWN);
+  expect(response.headers.get("location")).toBe(
+    `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
+  );
+  expect(sent).toHaveLength(0);
+  expect(logs).toEqual([]);
+});
 it("a sign-in link still goes out when the limit can't be read", async () => {
   fixture.failMarks = true;
   await signIn(MEMBER);
