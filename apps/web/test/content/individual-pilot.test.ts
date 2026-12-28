@@ -836,11 +836,13 @@ it("opens Manage for a second plan on a signed-out purchase's customer, by our o
     expect(await open(true)).toBeNull();
   });
   // A signed-out plan has its own page: this one never manages it.
-  api.subscriptions.mockResolvedValueOnce({
-    data: [{ ...plan, metadata: guestStamp }],
-    has_more: false,
+  await mapInOrder(["active", "canceled"], async (status) => {
+    api.subscriptions.mockResolvedValueOnce({
+      data: [{ ...plan, status, metadata: guestStamp }],
+      has_more: false,
+    });
+    expect(await open(true)).toBeNull();
   });
-  expect(await open(true)).toBeNull();
   // Builder is told which intent the customer carries, and only then.
   writer.production = true;
   writer.portal.mockResolvedValue("https://billing.stripe.com/p/session/builder");
