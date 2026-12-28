@@ -574,6 +574,7 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       classicSells: () => !isMembershipApex(),
       reserveSend: async () => true,
       allowEmail: async () => true,
+      giveBackEmail: async () => {},
       issueCheckoutLink,
       existingUserId: async () => null,
       issueSignInLink: vi.fn(),

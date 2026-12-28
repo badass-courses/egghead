@@ -25,6 +25,10 @@ import {
   SIGNIN_LINK_TTL_MS,
   signInLinkNext,
 } from "../apps/web/src/signup/signin-link";
+import {
+  assertPostmarkAccepted,
+  EmailRefusedError,
+} from "../apps/web/src/coursebuilder/email-delivery";
 import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
@@ -85,6 +89,9 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
     allowEmail: async (kind, email) => {
       calls.push(`limit:${kind}:${email === EMAIL}`);
       return true;
+    },
+    giveBackEmail: async () => {
+      calls.push("given back");
     },
     issueCheckoutLink: async (input) => {
       calls.push(`checkout:${input.identityHmac === HMAC}`);
@@ -2613,6 +2620,39 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
   // An erased address, or a read-only beta: nothing went.
   assert.equal((await sendNow({ kind: "cb_new" }, "erased")).result, "refused");
   assert.equal((await sendNow({ kind: "cb_new" }, "disabled")).result, "refused");
+});
+
+const failsWith = (message: string) => () => Promise.reject(new Error(message));
+void test("send now: an email that certainly didn't go isn't counted", async () => {
+  const start = async (fail: () => Promise<never>, at: "link" | "delivery") => {
+    const { deps, calls } = fakeDeps(
+      { kind: "cb_new" },
+      at === "link" ? { issueCheckoutLink: fail } : {},
+    );
+    await assert.rejects(
+      sendSignupStartNow(
+        { emailNormalized: EMAIL, plan: "annual", quote: NOW_QUOTE, origin: ORIGIN },
+        deps,
+        at === "delivery" ? fail : async () => ({ status: "sent" }),
+      ),
+      /synthetic|status 422/,
+    );
+    return calls.filter((call) => call === "given back").length;
+  };
+  assert.equal(await start(failsWith("synthetic"), "link"), 1);
+  assert.equal(await start(async () => Promise.reject(new EmailRefusedError(422)), "delivery"), 1);
+  assert.equal(await start(failsWith("synthetic"), "delivery"), 0);
+});
+
+const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 300, status });
+void test("only a refusal from the mail service proves an email didn't go", () => {
+  assert.doesNotThrow(answer(200));
+  for (const status of [401, 406, 422, 429]) assert.throws(answer(status), EmailRefusedError);
+  for (const status of [500, 503])
+    assert.throws(
+      answer(status),
+      (error: unknown) => error instanceof Error && !(error instanceof EmailRefusedError),
+    );
 });
 
 void test("send now: any other route sends nothing here, and the buyer starts again from pricing", async () => {

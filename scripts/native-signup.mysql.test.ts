@@ -77,7 +77,10 @@ const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
+const { sweepSendMarkers } = await import("../apps/web/src/signup/send-marker-sweep");
 const {
+  sendWindowIdentifier,
+  SEND_WINDOW_PURPOSES,
   signupCheckoutIdentifier,
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
   NATIVE_SIGNUP_PARKED_RETENTION_MS,
@@ -155,6 +158,69 @@ void test("a parked intent issues nothing and keeps its row", async () => {
   ]);
   assert.deepEqual(await issue(id), { kind: "parked" });
   assert.equal((await intent(id))?.state, "parked");
+});
+
+void test("the marker sweep deletes only expired email-limit markers, however many there are", async () => {
+  const past = new Date(NOW.getTime() - 60_000);
+  const later = new Date(NOW.getTime() + 60_000);
+  const insert = (rows: readonly (readonly [string, string, Date])[]) =>
+    db.query("INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES ?", [rows]);
+  const all = async () => {
+    const [rows] = await db.query(
+      "SELECT CONCAT(identifier, ' ', token) AS mark FROM egghead_VerificationToken WHERE identifier NOT LIKE 'signup-checkout:%' ORDER BY mark",
+    );
+    return z
+      .array(z.object({ mark: z.string() }))
+      .parse(rows)
+      .map((row) => row.mark);
+  };
+  const before = await all();
+  const kept: [string, string, Date][] = [
+    ...SEND_WINDOW_PURPOSES.map((purpose): [string, string, Date] => [
+      sendWindowIdentifier(purpose, hmac(901)),
+      "sent-1",
+      later,
+    ]),
+    // One address with an expired marker and a live one keeps the live one.
+    [sendWindowIdentifier("signin-link-send", hmac(902)), "sent-2", later],
+    // Nothing that isn't an email limit, expired or not.
+    [`signup-link:${hmac(903)}`, "user-1", past],
+    ["someone@example.invalid", "hashed", past],
+    [`login-only-user:${hmac(904)}`, "user-1", past],
+  ];
+  await insert([
+    ...kept,
+    ...SEND_WINDOW_PURPOSES.map(
+      (purpose) => [sendWindowIdentifier(purpose, hmac(905)), "sent-1", past] as const,
+    ),
+    [sendWindowIdentifier("signin-link-send", hmac(902)), "sent-1", past],
+    // More than two batches of one kind.
+    ...Array.from(
+      { length: 250 },
+      (_, index) =>
+        [sendWindowIdentifier("checkout-link-send", hmac(1000 + index)), "sent-1", past] as const,
+    ),
+  ]);
+  const checkout = hmac(906);
+  issued(await issue(checkout, new Date(NOW.getTime() - 2 * DAY)));
+  const result = await sweepSendMarkers(writer, NOW);
+  assert.equal(result.complete, true);
+  const marks = kept.map(([identifier, token]) => `${identifier} ${token}`);
+  assert.deepEqual(
+    await all(),
+    [...before, ...marks].toSorted((a, b) => (a < b ? -1 : 1)),
+  );
+  // An expired checkout link is the retention's, with its intent.
+  assert.equal((await tokens(checkout)).length, 1);
+  // Nothing left: one look at each kind.
+  assert.deepEqual(await sweepSendMarkers(writer, NOW), { batches: 5, complete: true });
+  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier IN (?)", [
+    kept.map(([identifier]) => identifier),
+  ]);
+  await db.query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
+    signupCheckoutIdentifier(checkout),
+  ]);
+  await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [checkout]);
 });
 
 const sweep = (at: Date, afterCandidates?: () => Promise<void>) =>

@@ -7,6 +7,7 @@ const io = vi.hoisted(() => ({
   sessions: vi.fn(),
   services: vi.fn((): object | null => null),
   sweep: vi.fn(),
+  markers: vi.fn(),
   release: vi.fn<(database: unknown, now: Date, stripe: SignupSessionReader) => Promise<object>>(),
   count: vi.fn<(database: unknown, now: Date) => Promise<{ guest: number; signedIn: number }>>(),
   list: vi.fn<
@@ -24,6 +25,7 @@ vi.mock("../subscriptions/write-policy", () => ({
   assertMembershipWritesAllowed: () => undefined,
 }));
 vi.mock("../signup/native-signup-runtime", () => ({ intentStoreReady: async () => true }));
+vi.mock("../signup/send-marker-sweep", () => ({ sweepSendMarkers: io.markers }));
 vi.mock("../signup/native-signup-intent-store", async (original) => ({
   ...(await original<object>()),
   sweepNativeSignupIntents: io.sweep,
@@ -37,6 +39,7 @@ import {
   NATIVE_SIGNUP_RETENTION_CRON,
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
+  runSendMarkerSweep,
   runSignupSessionRelease,
   runStuckTeamCreateCount,
   runTeamSessionCheck,
@@ -98,6 +101,25 @@ it("sweeps on the writer at the run's time; a run that stops short alerts value-
   expect(log).toHaveBeenCalledWith(
     '[egghead-subscriptions] alert=native-signup.retention.incomplete {"batches":3}',
   );
+});
+
+it("sweeps the email-limit markers; rows left over alert, and the run still succeeds", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const sweep = vi.fn(async () => sweepResult(true));
+  const run = (writes: boolean) =>
+    runSendMarkerSweep({ writesAllowed: () => writes, sweep, now: () => NOW });
+  await expect(run(false)).resolves.toEqual({ kind: "skipped", reason: "writes-blocked" });
+  expect(sweep).not.toHaveBeenCalled();
+  await expect(run(true)).resolves.toEqual({ kind: "swept", ...sweepResult(true) });
+  expect(sweep).toHaveBeenCalledExactlyOnceWith("writer", NOW);
+  expect(log).not.toHaveBeenCalled();
+  sweep.mockResolvedValueOnce(sweepResult(false));
+  await expect(run(true)).resolves.toEqual({ kind: "swept", ...sweepResult(false) });
+  expect(log.mock.calls).toEqual([
+    ['[egghead-subscriptions] alert=send-marker-sweep.incomplete {"batches":3}'],
+  ]);
+  expect(info).toHaveBeenCalledWith(expect.stringContaining("send-marker-sweep"));
 });
 
 it("touches nothing where membership writes are blocked or the intent table is absent", async () => {
@@ -359,6 +381,7 @@ it("the registered daily job sweeps, then releases on the real writer with the r
   if (typeof handler !== "function") throw new Error("Missing handler");
   io.services.mockReturnValue(stripeServices);
   io.sweep.mockResolvedValueOnce(sweepResult(true));
+  io.markers.mockResolvedValueOnce(sweepResult(true));
   io.release.mockResolvedValueOnce(quiet);
   io.count.mockResolvedValueOnce({ guest: 0, signedIn: 0 });
   io.list.mockResolvedValueOnce({ sessionIds: [], capped: false });
@@ -385,12 +408,14 @@ it("the registered daily job sweeps, then releases on the real writer with the r
       notStarted: 0,
       capped: false,
     },
+    markers: { kind: "swept", ...sweepResult(true) },
   });
   expect(steps).toEqual([
     "sweep-native-signup-intents",
     "release-expired-signup-sessions",
     "count-stuck-team-creates",
     "check-open-team-sessions",
+    "sweep-send-markers",
   ]);
   expect(io.list).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));
   expect(io.count).toHaveBeenCalledExactlyOnceWith("writer", expect.any(Date));

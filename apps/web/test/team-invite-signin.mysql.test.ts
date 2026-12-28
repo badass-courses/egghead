@@ -9,7 +9,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { z } from "zod";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
-import { allowEmail, reserveSend, SendWindowError } from "../src/coursebuilder/send-window";
+import {
+  emailLimit,
+  reserveSend,
+  SendWindowError,
+  type LimitedEmail,
+} from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { getAuthMysqlPool } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
@@ -568,6 +573,13 @@ describe("invitee send window", () => {
   });
 });
 
+/** One request's question. */
+const allowEmail = (
+  client: Parameters<typeof emailLimit>[0],
+  kind: LimitedEmail,
+  email: string,
+  now: Date,
+) => emailLimit(client).allow(kind, email, now);
 const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
@@ -683,6 +695,97 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(await allowEmail(without(tokenByIdentifier), "payment", email, now)).toBe(true);
     const four = await mapInOrder([1, 2, 3, 4], () => allowEmail(auth(), "payment", email, now));
     expect(four).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("an email that didn't go gives its own slot back, once", async () => {
+    const email = `limit-back-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const ask = (now: Date) => allowEmail(auth(), "signin", email, now);
+    const failed = emailLimit(auth());
+    expect(await failed.allow("signin", email, start)).toBe(true);
+    expect([await ask(start), await ask(start), await ask(start)]).toEqual([true, true, false]);
+    await failed.giveBack();
+    expect([await ask(start), await ask(start)]).toEqual([true, false]);
+    // Not twice: that slot belongs to the request that took it since.
+    await failed.giveBack();
+    expect(await ask(start)).toBe(false);
+    // Nothing taken, nothing given back.
+    const refused = emailLimit(auth());
+    expect(await refused.allow("signin", email, start)).toBe(false);
+    await refused.giveBack();
+    expect(await ask(start)).toBe(false);
+    warned.mockRestore();
+  });
+
+  it("a late give-back can't free a slot someone took after its marker expired", async () => {
+    const email = `limit-late-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const slow = emailLimit(auth());
+    expect(await slow.allow("payment", email, start)).toBe(true);
+    const ask = () => allowEmail(auth(), "payment", email, at(start, 16));
+    expect([await ask(), await ask(), await ask()]).toEqual([true, true, true]);
+    await slow.giveBack();
+    expect(await ask()).toBe(false);
+    warned.mockRestore();
+  });
+
+  /** The auth pool, where `statement` fails with `code` the first `times` times. */
+  const failing = (statement: string, code: string, times: number) => {
+    const base = auth();
+    const real = base.execute.bind(base);
+    let left = times;
+    return new Proxy(base, {
+      get: (target, property) =>
+        property === "execute"
+          ? async (...args: Parameters<typeof real>) => {
+              const [sql] = args;
+              if ((typeof sql === "string" ? sql : sql.sql) === statement && left > 0) {
+                left -= 1;
+                throw Object.assign(new Error("synthetic"), { code });
+              }
+              return real(...args);
+            }
+          : Reflect.get(target, property),
+    });
+  };
+
+  it("a give-back that fails is silent, and the slot frees itself later", async () => {
+    const email = `limit-stuck-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, "ECONNRESET", 1));
+    expect(await limit.allow("checkout", email, start)).toBe(true);
+    await expect(limit.giveBack()).resolves.toBeUndefined();
+    const ask = (now: Date) => allowEmail(auth(), "checkout", email, now);
+    expect([await ask(start), await ask(start), await ask(start)]).toEqual([true, true, false]);
+    expect(await ask(at(start, 16))).toBe(true);
+    warned.mockRestore();
+  });
+
+  it("a deadlock is tried once more, so the email is still counted", async () => {
+    const email = `limit-deadlock-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const { createToken } = AUTH_QUERY_FINGERPRINTS;
+    const once = () =>
+      allowEmail(failing(createToken, "ER_LOCK_DEADLOCK", 1), "signin", email, now);
+    expect([await once(), await once(), await once()]).toEqual([true, true, true]);
+    expect(await allowEmail(auth(), "signin", email, now)).toBe(false);
+    expect(warned.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+    ]);
+    // Twice in a row counts as unavailable, and any other failure isn't tried again.
+    warned.mockClear();
+    const other = `other-${email}`;
+    const twice = failing(createToken, "ER_LOCK_DEADLOCK", 2);
+    expect(await allowEmail(twice, "signin", other, now)).toBe(true);
+    const lost = failing(createToken, "ECONNRESET", 1);
+    expect(await allowEmail(lost, "signin", other, now)).toBe(true);
+    const line = '[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}';
+    expect(warned.mock.calls).toEqual([[line], [line]]);
     warned.mockRestore();
   });
 

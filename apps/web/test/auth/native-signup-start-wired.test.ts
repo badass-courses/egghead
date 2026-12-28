@@ -4,6 +4,7 @@
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
+import { EmailRefusedError } from "../../src/coursebuilder/email-delivery";
 import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
@@ -21,6 +22,8 @@ const fixture = vi.hoisted(() => ({
   account: true,
   markerFails: false,
   deliveryFails: false,
+  refused: false,
+  linkFails: false,
   underLimit: true,
   issue: vi.fn(),
 }));
@@ -55,10 +58,12 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 vi.mock("../../src/server/beta-auth-storage", () => ({
   createDeferredLoginOnlyStorage: () => ({}),
 }));
-vi.mock("../../src/coursebuilder/email-delivery", () => ({
+vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
     fixture.events.push("send");
     if (fixture.deliveryFails) throw new Error("no delivery to " + email.to);
+    if (fixture.refused) throw new EmailRefusedError(422);
     fixture.sent.push(email);
     return { status: "sent" };
   },
@@ -89,7 +94,11 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("limit");
       return fixture.underLimit;
     },
+    giveBackEmail: async () => {
+      fixture.events.push("given back");
+    },
     issueCheckoutLink: async (input) => {
+      if (fixture.linkFails) throw new Error("no link for " + EMAIL);
       fixture.issue(input);
       fixture.events.push("issue");
       return {
@@ -167,6 +176,8 @@ beforeEach(() => {
   fixture.account = true;
   fixture.markerFails = false;
   fixture.deliveryFails = false;
+  fixture.refused = false;
+  fixture.linkFails = false;
   fixture.underLimit = true;
   fixture.issue.mockClear();
 });
@@ -222,6 +233,46 @@ it("past the limit the response is the same, and no link is made or sent", async
   });
   expect(fixture.sent).toEqual([]);
   expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
+});
+
+it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  fixture.route = { kind: "cb_new" };
+  const failures = [
+    {
+      fault: "linkFails",
+      back: true,
+      line: "[signup] Native signup start failed alert=signup-start-failed",
+    },
+    {
+      fault: "refused",
+      back: true,
+      line: "[signup] Native signup email failed alert=signup-email-failed",
+    },
+    // No answer from the mail service: it may be on its way.
+    {
+      fault: "deliveryFails",
+      back: false,
+      line: "[signup] Native signup email failed alert=signup-email-failed",
+    },
+  ] as const;
+  await mapInOrder(failures, async ({ fault, back, line }) => {
+    fixture.events.length = 0;
+    errors.mockClear();
+    fixture[fault] = true;
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    await drainAfter();
+    fixture[fault] = false;
+    expect(fixture.events.filter((event) => event === "given back")).toHaveLength(back ? 1 : 0);
+    expect(errors.mock.calls).toEqual([[line]]);
+  });
+  expect(fixture.sent).toEqual([]);
+  fixture.events.length = 0;
+  await submit();
+  await drainAfter();
+  expect(fixture.sent).toHaveLength(1);
+  expect(fixture.events).not.toContain("given back");
   errors.mockRestore();
 });
 

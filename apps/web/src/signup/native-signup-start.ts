@@ -29,6 +29,8 @@ export type SignupStartPlanDeps = {
   /** Three checkout links, three sign-in links and three payment notes per address
    * in 15 minutes, each counted on its own. */
   readonly allowEmail: (kind: LimitedEmail, emailNormalized: string, now: Date) => Promise<boolean>;
+  /** This start's email certainly didn't go, so it doesn't count. Never throws. */
+  readonly giveBackEmail: () => Promise<void>;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
     readonly quote?: SignupQuote;

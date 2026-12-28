@@ -1,6 +1,6 @@
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { allowEmail, reserveSend } from "../coursebuilder/send-window";
+import { emailLimit, reserveSend } from "../coursebuilder/send-window";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { isMissingTableError } from "../db/missing-table";
 import { isHeldPayment, isOpenPayment } from "../db/native-signup-intents";
@@ -183,6 +183,8 @@ const auth = () => getAuthMysqlPool("deferred-token");
 
 export function runtimeSignupStartDeps(): SignupStartPlanDeps {
   const sql = getMembershipSqlClient();
+  // One for this start. Its pool opens only inside deferred work, so not before it's asked.
+  let limit: ReturnType<typeof emailLimit> | null = null;
   return {
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
@@ -192,7 +194,11 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
     classicSells: () => !isMembershipApex(),
     reserveSend: (emailNormalized, now) =>
       reserveSend(auth(), "signup-held-send", emailNormalized, now),
-    allowEmail: (kind, emailNormalized, now) => allowEmail(auth(), kind, emailNormalized, now),
+    allowEmail: (kind, emailNormalized, now) => {
+      limit ??= emailLimit(auth());
+      return limit.allow(kind, emailNormalized, now);
+    },
+    giveBackEmail: async () => limit?.giveBack(),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),

@@ -1,5 +1,6 @@
-import { expect, it, vi, afterEach } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import mysql from "mysql2/promise";
+import { SEND_WINDOW_PURPOSES } from "../../src/signup/native-signup-identifiers";
 import { membershipQuery, membershipConnection } from "../../src/subscriptions/writer-connection";
 import { allowedMembershipStatement } from "../../src/subscriptions/writer-statements";
 
@@ -34,8 +35,8 @@ it.each([
   "START TRANSACTION; SELECT 1",
   "call do_something()",
 ])("blocks unreviewed SQL %s", (sql) => expect(allowedMembershipStatement(sql)).toBe(false));
-// PR 172 L9: native signup's checkout tokens are the only VerificationToken rows
-// this writer touches, by statement and by identifier bind.
+// PR 172 L9: native signup's checkout tokens, and expired email-limit markers, are the
+// only VerificationToken rows this writer touches, by statement and by identifier bind.
 const CHECKOUT = `signup-checkout:${"a".repeat(64)}`;
 const tokenStatements = {
   insert:
@@ -72,6 +73,40 @@ it.each(["insert", "delete one", "delete many", "burn"] as const)(
       );
   },
 );
+describe("the daily sweep of email-limit markers", () => {
+  const find =
+    "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?";
+  const drop =
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?, ?) and `egghead_VerificationToken`.`expires` < ?)";
+  const AT = "2026-12-28 00:00:00.000";
+  const marker = `signin-link-send:${"a".repeat(64)}`;
+  const outside = "Statement outside the membership writer";
+  it("looks for a limit's own markers and nothing else", () => {
+    for (const purpose of SEND_WINDOW_PURPOSES)
+      expect(membershipQuery(find, [`${purpose}:%`, AT, 100]).options.sql).toBe(find);
+    for (const pattern of [
+      "%",
+      "signup-checkout:%",
+      "signup-link:%",
+      "signin-link-send:%%",
+      "x%",
+      1,
+    ])
+      expect(() => membershipQuery(find, [pattern, AT, 100]), String(pattern)).toThrow(outside);
+  });
+  it("deletes only a limit's own markers", () => {
+    expect(membershipQuery(drop, [marker, marker, AT]).options.sql).toBe(drop);
+    for (const other of [
+      CHECKOUT,
+      `signup-link:${"a".repeat(64)}`,
+      "buyer@example.invalid",
+      `${marker}a`,
+      "signin-link-send:%",
+      null,
+    ])
+      expect(() => membershipQuery(drop, [marker, other, AT]), String(other)).toThrow(outside);
+  });
+});
 it("PR 172 L9: a non-string identifier bind is refused", () => {
   expect(() => membershipQuery(tokenStatements["delete one"], [1])).toThrow(
     "Statement outside the membership writer",

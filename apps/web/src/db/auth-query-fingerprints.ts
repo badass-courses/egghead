@@ -35,6 +35,10 @@ export const AUTH_QUERY_FINGERPRINTS = {
    * expired marker, so a concurrent renewal can never delete a fresh one. */
   deleteExpiredToken:
     "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` <= ?)",
+  /** Not an adapter statement: gives back one send marker, and only the one with
+   * exactly this expiry, so a newer one in the same slot stays. */
+  deleteTokenExpiring:
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` = ?)",
   /** GitHub sign-in and Disconnect only: the member's row, locked. */
   userByIdForUpdate:
     "select `id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt` from `egghead_User` where `egghead_User`.`id` = ? for update",

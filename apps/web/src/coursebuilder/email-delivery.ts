@@ -7,6 +7,20 @@ import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
+/** Postmark answered that it won't send this email. After any other failure it may
+ * have gone out. */
+export class EmailRefusedError extends Error {
+  constructor(status: number) {
+    super(`Postmark request failed with status ${status}`);
+    this.name = "EmailRefusedError";
+  }
+}
+export function assertPostmarkAccepted({ ok, status }: Pick<Response, "ok" | "status">) {
+  if (ok) return;
+  if (status >= 400 && status < 500) throw new EmailRefusedError(status);
+  throw new Error(`Postmark request failed with status ${status}`);
+}
+
 export type OutboundEmail = {
   from: string;
   html: string;
@@ -113,9 +127,6 @@ async function deliverEmail(
     }),
   });
 
-  if (!response.ok) {
-    throw new Error(`Postmark request failed with status ${response.status}`);
-  }
-
+  assertPostmarkAccepted(response);
   return { status: "sent" } as const;
 }

@@ -32,7 +32,7 @@ export function signupCheckoutIdentifier(identityHmac: string): string {
   return `${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}${identityHmac}`;
 }
 
-const SEND_WINDOW_PURPOSES = [
+export const SEND_WINDOW_PURPOSES = [
   "team-invite-send",
   "signup-held-send",
   "checkout-link-send",

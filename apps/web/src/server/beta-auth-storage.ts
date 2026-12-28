@@ -1,4 +1,4 @@
-import { allowEmail } from "../coursebuilder/send-window";
+import { emailLimit } from "../coursebuilder/send-window";
 import { deferLoginOnlyToken } from "../coursebuilder/login-only-deferred-work";
 import { isSafeSignInEmail } from "@egghead/core/email-identity";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
@@ -121,16 +121,24 @@ export function createDeferredLoginOnlyStorage() {
     isSuppressed: createLoginOnlySuppressionCheck(client),
     getUserByEmail: createLoginOnlyEligibilityLookup(client),
   };
+  const limit = emailLimit(client);
   return {
     isSuppressed: reader.isSuppressed,
     getUserByEmail: (email: string) => eligibleUser(email, reader),
     persist: async (token: Parameters<typeof createLoginOnlyToken>[0], userId: string) => {
       if (!(await eligibleUser(token.identifier, reader, userId))) return false;
       // Only a member's address is ever counted. Past the limit no link is made.
-      if (!(await allowEmail(client, "signin", token.identifier, new Date()))) return false;
-      await createLoginOnlyToken(token, userId, client);
+      if (!(await limit.allow("signin", token.identifier, new Date()))) return false;
+      try {
+        await createLoginOnlyToken(token, userId, client);
+      } catch (error) {
+        await limit.giveBack();
+        throw error;
+      }
       return true;
     },
+    /** The email certainly didn't go, so it doesn't count. */
+    giveBackEmail: limit.giveBack,
   };
 }
 export type DeferredLoginOnlyStorage = ReturnType<typeof createDeferredLoginOnlyStorage>;

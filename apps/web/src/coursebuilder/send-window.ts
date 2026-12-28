@@ -20,6 +20,10 @@ const LIMITED = {
   payment: "payment-note-send",
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
+const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
+
+/** One saved marker: the slot it holds and until when. */
+type SendMarker = { readonly identifier: string; readonly slot: string; readonly expires: Date };
 
 /** The markers couldn't be read or saved. One may be there anyway: a lost reply can
  * hide a save. Value-free: never carries the driver's cause. */
@@ -47,20 +51,25 @@ const markRows = z.array(
  * in the token table, under the address's suppression HMAC (no address or
  * reversible hash), hold the window, one row for each email it allows. The
  * erasure pass finds them by the same HMAC.
- * Returns false when every slot has a live marker or concurrent requests took
- * the rest first, and throws a SendWindowError when any statement fails. The
- * marker may be there anyway, and then it holds its slot until it expires. Uses
- * only the reviewed token statements.
+ * Returns the marker it wrote, or null when every slot has a live marker or
+ * concurrent requests took the rest first. Throws a SendWindowError when any
+ * statement fails. The marker may be there anyway, and then it holds its slot until
+ * it expires. A deadlock with another request is tried once more: MySQL undid that
+ * statement, so nothing was written. Uses only the reviewed token statements.
  *
  * Renewal is atomic per slot: an expired marker is removed only by a delete
  * conditioned on `expires <= now`, so a concurrent request can never delete the
  * fresh marker another request just wrote, and the (identifier, token) key lets
  * exactly one insert win. An address's expired marker is cleared when its slot
- * is next used, or when the person is erased.
+ * is next used, when the person is erased, or by the daily retention run
+ * (sweepSendMarkers).
  */
-async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<boolean> {
+async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<SendMarker | null> {
   try {
-    return await claimSlot(...request);
+    return await claimSlot(...request).catch((error: unknown) => {
+      if (deadlock.safeParse(error).success) return claimSlot(...request);
+      throw error;
+    });
   } catch {
     throw new SendWindowError();
   }
@@ -71,7 +80,7 @@ async function claimSlot(
   email: string,
   now: Date,
   window: { readonly slots: readonly string[]; readonly ms: number },
-): Promise<boolean> {
+): Promise<SendMarker | null> {
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   // Delivery refuses without the key too, so nothing could be sent.
   if (!key) throw new SendWindowError();
@@ -91,35 +100,34 @@ async function claimSlot(
     marks.data.some(
       (mark) => mark.token === slot && (!live || mark.expires.getTime() > now.getTime()),
     );
-  const take = async ([slot, ...rest]: readonly string[]): Promise<boolean> => {
-    if (slot === undefined) return false;
+  // The column holds whole seconds, and a marker is given back by its exact expiry.
+  const expires = new Date(Math.ceil((now.getTime() + window.ms) / 1000) * 1000);
+  const take = async ([slot, ...rest]: readonly string[]): Promise<SendMarker | null> => {
+    if (slot === undefined) return null;
     if (!marks.success || marked(slot, false))
       await client.execute(AUTH_QUERY_FINGERPRINTS.deleteExpiredToken, [identifier, slot, now]);
     try {
-      await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
-        identifier,
-        slot,
-        new Date(now.getTime() + window.ms),
-      ]);
+      await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [identifier, slot, expires]);
     } catch (error) {
       // The key is (identifier, token): a concurrent request holds this slot.
       if (duplicateKey.safeParse(error).success) return take(rest);
       throw error;
     }
-    return true;
+    return { identifier, slot, expires };
   };
   return take(window.slots.filter((slot) => !marked(slot, true)));
 }
 
 /** One email per address and purpose in five minutes. Throws when the marker
  * can't be read or saved, so nothing is sent. */
-export function reserveSend(
+export async function reserveSend(
   client: Pick<AuthSqlPool, "execute">,
   purpose: "team-invite-send" | "signup-held-send",
   email: string,
   now: Date,
 ): Promise<boolean> {
-  return takeSlot(client, purpose, email, now, { slots: [SEND_TOKEN], ms: SEND_WINDOW_MS });
+  const window = { slots: [SEND_TOKEN], ms: SEND_WINDOW_MS };
+  return (await takeSlot(client, purpose, email, now, window)) !== null;
 }
 
 /**
@@ -130,25 +138,45 @@ export function reserveSend(
  * answer is yes, because someone who can't sign in or pay is worse than one
  * email too many. Both outcomes are logged with the kind of email and nothing
  * about the person.
+ *
+ * Make one for each request. `giveBack` is for when its email certainly didn't go:
+ * making the link failed, or the mail service refused it. The slot this request
+ * took last is then free again, so three failures don't leave someone without an
+ * email. If it may have gone, leave the slot taken.
  */
-export async function allowEmail(
-  client: Pick<AuthSqlPool, "execute">,
-  kind: LimitedEmail,
-  email: string,
-  now: Date,
-): Promise<boolean> {
-  const allowed = await takeSlot(client, LIMITED[kind], email, now, {
-    slots: LINK_TOKENS,
-    ms: LINK_WINDOW_MS,
-  }).catch(() => null);
-  if (allowed) return true;
-  try {
-    reportSubscriptionWarning(
-      allowed === null ? "email-limit-unavailable" : "email-limit-reached",
-      { kind },
-    );
-  } catch {
-    // A logging failure must not decide whether the email goes.
-  }
-  return allowed === null;
+export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
+  let taken: SendMarker | null = null;
+  return {
+    allow: async (kind: LimitedEmail, email: string, now: Date): Promise<boolean> => {
+      const window = { slots: LINK_TOKENS, ms: LINK_WINDOW_MS };
+      const answer = await takeSlot(client, LIMITED[kind], email, now, window).then(
+        (marker) => ({ marker }),
+        () => null,
+      );
+      taken = answer?.marker ?? null;
+      if (taken) return true;
+      try {
+        reportSubscriptionWarning(answer ? "email-limit-reached" : "email-limit-unavailable", {
+          kind,
+        });
+      } catch {
+        // A logging failure must not decide whether the email goes.
+      }
+      return !answer;
+    },
+    giveBack: async (): Promise<void> => {
+      if (!taken) return;
+      const { identifier, slot, expires } = taken;
+      taken = null;
+      try {
+        await client.execute(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, [
+          identifier,
+          slot,
+          expires,
+        ]);
+      } catch {
+        // The slot then frees itself when its marker expires.
+      }
+    },
+  };
 }

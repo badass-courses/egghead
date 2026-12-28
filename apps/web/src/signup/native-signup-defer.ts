@@ -7,7 +7,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { sendEmail } from "../coursebuilder/email-delivery";
+import { EmailRefusedError, sendEmail } from "../coursebuilder/email-delivery";
 import { getEnv } from "../env";
 import type { ProInterval } from "../subscriptions/public-offer";
 import {
@@ -61,6 +61,28 @@ export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
   await deliverSignupStartEmail(plan, to);
 };
 
+/** A start that fails before its email, and one whose email is refused, don't use up
+ * one of the few this address gets. */
+async function planStart(
+  input: Parameters<typeof planSignupStartEmail>[0],
+  deps: SignupStartPlanDeps,
+) {
+  try {
+    return await planSignupStartEmail(input, deps);
+  } catch (error) {
+    await deps.giveBackEmail();
+    throw error;
+  }
+}
+async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise<T>) {
+  try {
+    return await deliver();
+  } catch (error) {
+    if (error instanceof EmailRefusedError) await deps.giveBackEmail();
+    throw error;
+  }
+}
+
 /**
  * The start, run now rather than deferred, for a click whose holder proved the
  * link (continueSignupCheckout's reissue), so the click can say whether the
@@ -83,9 +105,9 @@ export async function sendSignupStartNow(
     to: string,
   ) => Promise<{ readonly status: string }> = deliverSignupStartEmail,
 ): Promise<"sent" | "refused"> {
-  const planned = await planSignupStartEmail(input, deps);
+  const planned = await planStart(input, deps);
   if (planned?.kind !== "continue_checkout") return "refused";
-  const { status } = await deliver(planned, input.emailNormalized);
+  const { status } = await deliverStart(deps, () => deliver(planned, input.emailNormalized));
   return status === "sent" || status === "suppressed" ? "sent" : "refused";
 }
 
@@ -107,20 +129,22 @@ export async function deferSignupStart(
   send: SignupStartSend = sendSignupStartEmail,
 ) {
   await withLoginOnlyDeferredWork(async () => {
-    let planned: SignupStartPlan | null = null;
+    const start: { plan: SignupStartPlan | null; deps?: SignupStartPlanDeps } = { plan: null };
     deferLoginOnlyToken(async () => {
       try {
-        planned = await planSignupStartEmail(input, deps());
+        start.deps = deps();
+        start.plan = await planStart(input, start.deps);
       } catch {
         console.error(SIGNUP_START_FAILURE);
         return false;
       }
-      return planned !== null;
+      return start.plan !== null;
     });
     deferLoginOnlyDelivery(async () => {
-      if (!planned) return;
+      const { plan, deps: own } = start;
+      if (!plan || !own) return;
       try {
-        await send(planned, input.emailNormalized);
+        await deliverStart(own, () => send(plan, input.emailNormalized));
       } catch {
         console.error(SIGNUP_EMAIL_FAILURE);
       }
