@@ -1490,7 +1490,7 @@ one sent back because their individual checkout is still pending
 | `invoices-unread`                                                                                          | Every plan under the address is over, but Stripe didn't answer whether money is owed. They are asked to try again. See `invoices-unreadable`.                                                                                                          |
 | `owner-unread`                                                                                             | We couldn't read whose plans are on their customer. They are asked to try again. See `plan-owner-unreadable`.                                                                                                                                          |
 | `plans-unread`                                                                                             | Stripe didn't answer which plans a customer has, so we don't know if anything is running. They are asked to try again. See `plans-unreadable`.                                                                                                         |
-| `customer-missing`                                                                                         | Our row names a customer that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=plan-customer-missing`.                                                                                                            |
+| `customer-missing`                                                                                         | We asked for a customer that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=plan-customer-missing`.                                                                                                             |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up. This check reads no invoices, so look for unpaid ones first.                                                                             |
 | `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, they once signed up here signed out, the email link was used already, was replaced by a newer one or ran out, or the address can't buy.                                      |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or a past plan on their own customer here that we can't tie to them. Or the address has too many customers to read.                                                                            |
@@ -1525,10 +1525,20 @@ and `signup:close-refunded` all four:
 
 **`alert=plan-customer-missing`** is different: Stripe answered that it has no such
 customer. `read` says what we were asking for. A signed-in individual checkout sends the
-buyer to Support as `customer-missing`; the others stop with an error. Trying again
-doesn't help. The id can be from another Stripe account or from test mode, for example.
-The line doesn't name it: when the buyer writes, find our customer row by their account
-and bring it to Piston.
+buyer to Support as `customer-missing`; team and signed-out checkouts stop with an error.
+Trying again doesn't help the buyer.
+
+1. **Look at once whether somebody has paid.** Delivery can log this line too, and it
+   doesn't say which one did. Look for a failed or retrying
+   `stripe-subscription-checkout-session-completed` run at that time. Don't wait for the
+   buyer to write. If the retries run out, `paid-checkout-without-access` follows with
+   `retries-exhausted`, about 4 to 10 minutes after the first try.
+2. **If several buyers hit it, check the key first.** `SUBSCRIPTION_STRIPE_READ_KEY` has to
+   be for the right Stripe account and in live mode. With any other key, Stripe has none
+   of our customers.
+3. **If it's one buyer,** the id on our customer row can be from another Stripe account or
+   from test mode, for example. The line doesn't name it: find the row by the buyer's
+   account and bring it to Piston.
 
 ### When we can't tell if a buyer has paid
 
