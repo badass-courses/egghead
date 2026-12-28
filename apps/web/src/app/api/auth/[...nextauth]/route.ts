@@ -28,6 +28,7 @@ import {
   LoginOnlyRequestInterrupted,
 } from "../../../../coursebuilder/login-only-request-body";
 import { GET as authGet, POST as authPost } from "../../../../server/auth";
+import { signInHop } from "../../../../signup/signin-hop";
 
 // Statically analyzable deployment contract; queue tests pin the shared budget.
 export const maxDuration = 300;
@@ -79,7 +80,22 @@ function loginResponse(request: Request, error?: string) {
 
 async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof authGet) {
   const canary = isLoginOnlyCanary();
-  const path = new URL(request.url).pathname.replace(/\/+$/, "");
+  const { pathname, searchParams } = new URL(request.url);
+  const path = pathname.replace(/\/+$/, "");
+  // Core toInternalRequest keeps the last occurrence of repeated keys.
+  const query = Object.fromEntries(searchParams);
+  // An emailed link, on its way to be spent. Answer before admission: this takes no
+  // place, no lookup and no floor, and says the same for every link.
+  if (
+    request.method === "GET" &&
+    path === "/api/auth/callback/postmark" &&
+    query["token"] &&
+    query["email"] &&
+    isAuthEnabled()
+  ) {
+    const hop = signInHop(request, path);
+    if (hop) return hop;
+  }
   // Bots and old bookmarks ask for providers this site doesn't have. Answer
   // before admission, so they take no place from a member, and before Auth.js,
   // which logs an error for each. Email sign-in always goes on to Auth.js, so
@@ -112,9 +128,6 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
       if (isAuthEnabled()) {
         // A cut-off email link is a verification failure, not an Auth.js
         // configuration outage. Keep this inside admission/floor handling.
-        const url = new URL(request.url);
-        // Core toInternalRequest keeps the last occurrence of repeated keys.
-        const query = Object.fromEntries(url.searchParams);
         if (
           request.method === "GET" &&
           path === "/api/auth/callback/postmark" &&
