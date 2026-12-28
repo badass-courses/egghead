@@ -100,6 +100,8 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
+		// Only the way back depends on it, so a bad one never costs the sale.
+		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional().catch(undefined),
 		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),

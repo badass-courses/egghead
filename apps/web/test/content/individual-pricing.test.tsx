@@ -323,6 +323,71 @@ it.each([
     expect(html).not.toContain("Back to pricing");
   },
 );
+const LESSON = "/lessons/intro~123";
+/** Where the page sends somebody who presses the button in a tab from before. */
+async function pressed(fields: FormData) {
+  mocks.start.mockResolvedValue({ status: "refused", reason: "existing" });
+  const sent = await startSubscriptionCheckout(fields).then(
+    () => "",
+    (error: unknown) => (error instanceof Error ? error.message : ""),
+  );
+  expect(sent).toMatch(/^redirect:\/pricing/);
+  const url = new URL(sent.slice("redirect:".length), "https://egghead-web.vercel.app");
+  return { url, html: await page(Object.fromEntries(url.searchParams)) };
+}
+it.each([
+  ["their payment failed", "past_due", false, "Your membership has a payment problem."],
+  ["they have access", "active", true, "Your account already has access."],
+])(
+  "a button in an old tab sells nothing to a subscriber, and says why: %s",
+  async (_when, status, access, says) => {
+    // Only there does the plain page sell, too.
+    apex();
+    mocks.headers.mockResolvedValue(new Headers({ host: "egghead.io" }));
+    mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+    mocks.current.mockResolvedValue({ id: "own", status });
+    mocks.coverage.mockResolvedValue(access);
+    const fields = form("monthly", 25);
+    fields.set("returnTo", LESSON);
+    const { url, html } = await pressed(fields);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      checkout: "individual",
+      plan: "monthly",
+      returnTo: "/lessons/intro~123",
+    });
+    expect(html).toContain(says);
+    expect(html).not.toMatch(NOTICE);
+    expect(html).not.toContain('name="priceId"');
+    if (access) expect(html).toContain('href="/lessons/intro~123"');
+    // The form of the plain page, without either.
+    const plain = form("monthly", 25);
+    plain.delete("checkout");
+    const back = await pressed(plain);
+    expect(back.url.search).toBe("");
+    expect(back.html).toContain(says);
+    expect(back.html).not.toContain('name="priceId"');
+  },
+);
+it.each([
+  ["the individual page", {}, "?checkout=individual&plan=monthly&"],
+  ["the plain page", { checkout: null }, "?"],
+  [
+    "the plain page, from a lesson",
+    { checkout: null, returnTo: LESSON },
+    "?checkout=individual&plan=monthly&returnTo=%2Flessons%2Fintro~123&",
+  ],
+  ["a plan we don't know", { priceId: "price_unknown" }, "?checkout=individual&"],
+])("any other refusal comes back with its reason: %s", async (_where, changes, address) => {
+  mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+  mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-retry" });
+  const fields = form("monthly", 25);
+  for (const [name, value] of Object.entries(changes))
+    if (value === null) fields.delete(name);
+    else fields.set(name, value);
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    new Error(`redirect:/pricing${address}error=checkout-retry`),
+  );
+});
 const NOTICE = /<output[^>]*>([^<]*)<\/output>/;
 it("the notice names a way on only when it stands below it", async () => {
   apex();
