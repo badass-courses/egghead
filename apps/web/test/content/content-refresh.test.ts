@@ -125,7 +125,7 @@ it("no cached reader has a tag that a save forgets", async () => {
   expect(forgotten).toEqual([]);
 });
 
-it("clears the same tags again after 10 and 60 seconds, for a page that was just being made", async () => {
+it("clears the same tags once more after a minute, for a page that was just being made", async () => {
   vi.useFakeTimers();
   try {
     const response = await POST(signed(JSON.stringify(SAVED)));
@@ -135,15 +135,11 @@ it("clears the same tags again after 10 and 60 seconds, for a page that was just
     const later: unknown = mocks.after.mock.calls[0]?.[0];
     if (typeof later !== "function") throw new Error("Nothing runs after the answer");
     const done: unknown = later();
-    await vi.advanceTimersByTimeAsync(9_999);
+    await vi.advanceTimersByTimeAsync(59_999);
     expect(mocks.revalidateTag.mock.calls).toEqual(first);
     await vi.advanceTimersByTimeAsync(1);
-    expect(mocks.revalidateTag.mock.calls).toEqual([...first, ...first]);
-    await vi.advanceTimersByTimeAsync(49_999);
-    expect(mocks.revalidateTag.mock.calls).toEqual([...first, ...first]);
-    await vi.advanceTimersByTimeAsync(1);
     await done;
-    expect(mocks.revalidateTag.mock.calls).toEqual([...first, ...first, ...first]);
+    expect(mocks.revalidateTag.mock.calls).toEqual([...first, ...first]);
     expect(maxDuration).toBeGreaterThan(60);
     expect(logs).toHaveLength(1);
   } finally {

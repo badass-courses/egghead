@@ -5,18 +5,17 @@ import { after } from "next/server";
 import { refreshContent } from "../../../content/content-refresh";
 
 /**
- * A page that was being made while the content was saved is stored after the first
+ * A page that was being made while the content was saved is stored after this
  * clearing, with the old content, and then counts as new for an hour. So everything
- * is cleared twice more. Ten seconds covers a normal page. A minute covers one held
- * up by the database: when Next makes a stored page, it gives up on a cached read
- * after 54 seconds.
+ * is cleared once more. A minute, because a slow database can hold a page up: when
+ * Next makes a stored page, it gives up on a cached read after 54 seconds.
+ *
+ * One time only: Next carries out what `after` clears when all of its work is done,
+ * so an earlier clearing in there would wait for the last one.
  */
-const AGAIN_AFTER_MS = 10_000;
-const LAST_AFTER_MS = 60_000;
+const AGAIN_AFTER_MS = 60_000;
 /** The work after the answer counts too. */
 export const maxDuration = 90;
-
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const answer = (status: number) =>
   new Response(null, { status, headers: { "cache-control": "no-store" } });
@@ -38,9 +37,7 @@ export async function POST(request: Request) {
 
   refreshContent(saved.data);
   after(async () => {
-    await pause(AGAIN_AFTER_MS);
-    refreshContent(saved.data);
-    await pause(LAST_AFTER_MS - AGAIN_AFTER_MS);
+    await new Promise((resolve) => setTimeout(resolve, AGAIN_AFTER_MS));
     refreshContent(saved.data);
   });
   console.info(
