@@ -105,6 +105,7 @@ export async function sendSignupStartNow(
     readonly emailNormalized: string;
     readonly plan: ProInterval;
     readonly quote: SignupQuote;
+    readonly returnTo?: string | null | undefined;
     readonly origin: string;
   },
   deps: SignupStartPlanDeps,
@@ -135,6 +136,7 @@ export async function deferSignupStart(
     readonly plan: ProInterval | null;
     readonly team?: TeamSelection;
     readonly quote?: SignupQuote;
+    readonly returnTo?: string | null | undefined;
     readonly origin: string;
     readonly press?: string | undefined;
   },

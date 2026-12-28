@@ -1,3 +1,4 @@
+import { returnQuery } from "@egghead/core/content-return";
 import type { SignupQuote } from "./signup-discount";
 import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
@@ -77,6 +78,7 @@ export function signupCheckoutUrl(
   plan: ProInterval | null,
   team?: TeamSelection,
   selection?: string,
+  returnTo?: string | null,
 ) {
   const url = new URL("/signup/checkout", origin);
   url.searchParams.set("t", linkToken);
@@ -85,7 +87,7 @@ export function signupCheckoutUrl(
     url.searchParams.set("quantity", String(team.quantity));
     url.searchParams.set("plan", team.interval);
   } else if (plan) url.searchParams.set("plan", plan);
-  return team ? url.href : url.href + discountQuery(selection);
+  return team ? url.href : url.href + discountQuery(selection) + returnQuery(returnTo);
 }
 
 /** Where a sign-in click lands; after sign-in it returns to the pricing page. */
@@ -95,6 +97,7 @@ export function signInLinkUrl(
   plan: ProInterval | null,
   team?: TeamSelection,
   selection?: string,
+  returnTo?: string | null,
 ) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
@@ -102,7 +105,7 @@ export function signInLinkUrl(
     "next",
     team
       ? teamPricing(team) + "&resume=1"
-      : individualPricing(plan, "resume") + discountQuery(selection),
+      : individualPricing(plan, "resume", returnTo) + discountQuery(selection),
   );
   return url.href;
 }
@@ -131,6 +134,8 @@ export async function planSignupStartEmail(
     readonly plan: ProInterval | null;
     readonly team?: TeamSelection;
     readonly quote?: SignupQuote;
+    /** The lesson or course they came from. */
+    readonly returnTo?: string | null | undefined;
     readonly origin: string;
     /** The form's name for this press of "Send the link", when a form started this. */
     readonly press?: string | undefined;
@@ -161,6 +166,7 @@ export async function planSignupStartEmail(
         input.plan,
         input.team,
         input.quote?.selection,
+        input.returnTo,
       ),
     };
   };
@@ -258,6 +264,7 @@ export async function planSignupStartEmail(
       input.plan,
       input.team,
       input.quote?.selection,
+      input.returnTo,
     ),
   };
 }

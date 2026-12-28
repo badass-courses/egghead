@@ -8,6 +8,7 @@ import {
   decideCheckoutReservation,
   readCheckoutReservation,
 } from "../../src/subscriptions/checkout-reservation";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
 import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
@@ -520,6 +521,28 @@ it("on egghead.io, sign-in says who gets a link and where new people go", async 
   expect(html).toMatch(/href="\/pricing"[^>]*>See membership plans</);
 });
 
+it("the way from sign-in to the plans keeps the lesson, and nothing else", async () => {
+  apex();
+  const plans = async (callback: string) =>
+    /href="([^"]*)"[^>]*>See membership plans</.exec(await login(callback))?.[1];
+  const kept = "/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fintro~123";
+  expect(await plans(lesson)).toBe(kept);
+  expect(await plans(individualPricing("monthly", "start", lesson))).toBe(kept);
+  expect(await plans(individualPricing("monthly", "resume", lesson))).toBe(kept);
+  expect(await plans(individualPricing("monthly", "start", lesson) + "&ppp=1")).toBe(kept);
+  const others = [
+    "/",
+    "/profile",
+    "/profile?returnTo=/profile",
+    "/some-course/some-lesson",
+    lesson + "?next=/profile",
+    individualPricing("monthly"),
+    individualPricing("monthly") + "&returnTo=%2F%2Fexample.invalid",
+  ];
+  const seen = await mapInOrder(others, (other) => plans(other));
+  expect(new Set(seen)).toEqual(new Set(["/pricing"]));
+});
+
 it("opens bare apex pricing, preserving the plan and eligibility through sign-in", async () => {
   apex();
   expect(await page({})).toContain(individualSignIn("annual"));
@@ -797,6 +820,34 @@ it("keeps the lesson through plan choice, login, an expired session, checkout an
   expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ returnTo: lesson }));
   mocks.coverage.mockResolvedValue(true);
   expect(await page(query)).toContain('href="' + lesson + '"');
+});
+
+it("the page behind the emailed link keeps the lesson, and so does every way back from it", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const open = (query: Record<string, string | string[]>) =>
+    markup(<SignupCheckoutPage searchParams={Promise.resolve({ plan: "monthly", ...query })} />);
+  const pricing = individualPricing("monthly", "start", lesson);
+  const back = `href="${pricing.replaceAll("&", "&amp;")}"`;
+  const field = `name="returnTo" value="${lesson}"`;
+  expect(await open({ t: "synthetic", returnTo: lesson })).toContain(field);
+  expect(await open({ returnTo: lesson, expired: "1" })).toContain(back);
+  expect(await open({ returnTo: lesson })).toContain(back);
+  const plain = await open({ t: "synthetic", returnTo: [lesson, lesson] });
+  expect(plain).toContain("Continue to payment");
+  expect(plain).not.toContain("returnTo");
+  // Signed in since, on another account.
+  mocks.user.mockResolvedValue({ id: "other" });
+  const fields = new FormData();
+  fields.set("plan", "monthly");
+  fields.set("returnTo", lesson);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    new Error("redirect:" + pricing),
+  );
+  fields.append("returnTo", lesson);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    new Error("redirect:" + individualPricing("monthly")),
+  );
 });
 
 it("does not reuse a Stripe attempt with different return URLs", () => {

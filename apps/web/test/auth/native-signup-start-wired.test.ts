@@ -29,6 +29,9 @@ const fixture = vi.hoisted(() => ({
   underLimit: true,
   presses: new Set<string>(),
   issue: vi.fn(),
+  link: true,
+  opened: vi.fn(),
+  restarted: vi.fn(),
 }));
 
 vi.mock("next/server", async (importOriginal) => ({
@@ -139,12 +142,14 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
 vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
   runtimeSignupCheckoutDeps: () => ({
     settleTeam: async () => "proceed",
-    claim: async () => ({ emailNormalized: EMAIL }),
+    claim: async () => (fixture.link ? { emailNormalized: EMAIL } : null),
+    repeat: async () => null,
+    restart: fixture.restarted,
     lostOffer: async () => false,
     takeForReissue: async () => null,
     reissue: async () => "refused",
-    route: async () => ({ kind: "cb_new" }),
-    open: async () => ({ kind: "refused", reason: "debit-balance" }),
+    route: async () => fixture.route,
+    open: fixture.opened,
     now: () => new Date(),
   }),
 }));
@@ -152,10 +157,51 @@ vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
 const { continueNativeSignupCheckout } = await import("../../src/app/signup/checkout/actions");
 
 it("sends a guest with a debit balance straight to payment support", async () => {
+  fixture.opened.mockResolvedValue({ kind: "refused", reason: "debit-balance" });
+  await expect(continueNativeSignupCheckout(buttonForm())).rejects.toThrow(
+    "redirect:/checkout/support",
+  );
+});
+const buttonForm = () => {
   const data = new FormData();
   data.set("plan", "annual");
   data.set("priceId", "egghead-pro-annual");
-  await expect(continueNativeSignupCheckout(data)).rejects.toThrow("redirect:/checkout/support");
+  return data;
+};
+
+const LESSON = "/lessons/intro~123";
+const PRICING = "/pricing?checkout=individual&plan=annual";
+const KEPT = "&returnTo=%2Flessons%2Fintro~123";
+
+it("the button on the emailed page takes the lesson along wherever it sends the buyer", async () => {
+  const pressed = async (data = buttonForm()) => {
+    data.set("returnTo", LESSON);
+    return continueNativeSignupCheckout(data).catch(String);
+  };
+  fixture.opened.mockResolvedValue({ kind: "refused", reason: "checkout-pending" });
+  expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}&error=checkout-pending`);
+  fixture.link = false;
+  expect(await pressed()).toBe(`Error: redirect:/signup/checkout?expired=1${KEPT}`);
+  expect(await continueNativeSignupCheckout(buttonForm()).catch(String)).toBe(
+    "Error: redirect:/signup/checkout?expired=1",
+  );
+  fixture.link = true;
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  fixture.opened.mockRejectedValue(new Error("no answer"));
+  expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}&error=checkout`);
+  expect(errors).toHaveBeenCalledOnce();
+  errors.mockRestore();
+  const without = buttonForm();
+  without.delete("priceId");
+  expect(await pressed(without)).toBe(`Error: redirect:${PRICING}${KEPT}&error=invalid-product`);
+  // They have an account by now: the new email brings them back to it too.
+  fixture.route = { kind: "existing_cb_account" };
+  expect(await pressed()).toBe("Error: redirect:/pricing/check-email");
+  expect(fixture.restarted).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ emailNormalized: EMAIL, plan: "annual", returnTo: LESSON }),
+  );
+  fixture.ready = false;
+  expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}`);
 });
 
 const { startNativeSignup } = await import("../../src/app/pricing/actions");
@@ -179,6 +225,59 @@ async function drainAfter() {
   await tasks.reduce((previous, task) => previous.then(task), Promise.resolve());
 }
 
+/** The address in the one email that went out. */
+function mailed() {
+  const [mail, ...more] = fixture.sent.splice(0);
+  const link = mail && /https:\/\/\S+/.exec(mail.text)?.[0];
+  if (!link || more.length) throw new Error("Expected one email with a link");
+  return new URL(link).searchParams;
+}
+
+it("the email keeps the lesson they came from, whichever link it has", async () => {
+  const start = async (...lessons: string[]) => {
+    const data = form();
+    for (const lesson of lessons) data.append("returnTo", lesson);
+    expect(await submit(data)).toBe("redirect:/pricing/check-email");
+    await drainAfter();
+    return mailed();
+  };
+  fixture.route = { kind: "cb_new" };
+  expect((await start(LESSON)).get("returnTo")).toBe(LESSON);
+  // Only a lesson, a course or a playlist, and only one.
+  expect((await start("//example.invalid/lessons/a")).has("returnTo")).toBe(false);
+  expect((await start(LESSON, LESSON)).has("returnTo")).toBe(false);
+  expect((await start()).has("returnTo")).toBe(false);
+  fixture.route = { kind: "existing_cb_account" };
+  expect((await start(LESSON)).get("next")).toBe(`${PRICING}&resume=1${KEPT}`);
+  expect((await start("/profile")).get("next")).toBe(`${PRICING}&resume=1`);
+});
+
+it("a start that can't go on keeps the lesson too", async () => {
+  const start = (change: (data: FormData) => void) => {
+    const data = form();
+    data.set("returnTo", LESSON);
+    change(data);
+    return submit(data);
+  };
+  expect(await start((data) => data.set("email", "nobody"))).toBe(
+    `redirect:${PRICING}${KEPT}&error=invalid-email`,
+  );
+  expect(await start((data) => data.delete("confirmed"))).toBe(
+    `redirect:${PRICING}${KEPT}&error=unconfirmed`,
+  );
+  // A quote while discounts are off.
+  expect(await start((data) => data.set("discountKey", "a"))).toBe(
+    `redirect:${PRICING}${KEPT}&error=offer-changed`,
+  );
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  expect(await start(() => {})).toBe(
+    `redirect:/login?callbackUrl=${encodeURIComponent(PRICING + KEPT)}`,
+  );
+  fixture.ready = false;
+  expect(await start(() => {})).toBe(`redirect:${PRICING}${KEPT}`);
+  expect(fixture.after).toEqual([]);
+});
+
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
@@ -196,6 +295,10 @@ beforeEach(() => {
   fixture.underLimit = true;
   fixture.presses.clear();
   fixture.issue.mockClear();
+  fixture.route = { kind: "cb_new" };
+  fixture.link = true;
+  fixture.opened.mockReset();
+  fixture.restarted.mockReset();
 });
 afterEach(() => vi.unstubAllEnvs());
 
