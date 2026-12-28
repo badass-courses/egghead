@@ -179,7 +179,8 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     });
     const { html } = await playback({ state: "draft", isProContent: true });
     expect(html).not.toContain("lesson-video");
-    expect(html).not.toContain("Sign in or subscribe");
+    expect(html).not.toContain("Sign in");
+    expect(html).not.toContain("See membership plans");
     expectNoCommerceOrEntitlementReads();
   });
 }

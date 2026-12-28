@@ -33,13 +33,14 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 | Class    | Rows | Meaning                                                                                                                   |
 | -------- | ---: | ------------------------------------------------------------------------------------------------------------------------- |
 | served   |   50 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
-| redirect |  117 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
+| redirect |  118 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
 | retire   |   60 | 410 on purpose.                                                                                                           |
 | build    |   24 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
 
 ## Behavior to know before the flip
 
 - Trailing slashes: `next.config.ts` sets `skipTrailingSlashRedirect`, and `legacyRedirectsForNextConfig()` puts the trailing-slash redirect back after a trailing-slash copy of each legacy rule, so `/topics/` reaches `/q` in one hop. Check this on a Vercel preview before the flip; local `next start` is the only proof so far.
+- `/signup`, `/signup/<topic>` and `/users/sign_up` go to `/pricing`: `/login` only lets members in. The other `/users/...` pages go to `/login`.
 - `/articles`, `/articles/<slug>` and `/articles/<slug>/<anything>` go to `/blog` or `/blog/<slug>`. `/blog/<slug>` redirects to the article, including a unique `~suffix` match; an ambiguous or missing slug is a 404.
 - `/blog/<slug>` goes to any public post with that exact slug (article, talk, podcast, case study and so on) at its canonical URL, then to a unique `~suffix` article match. Slugs over 160 characters 404 without a lookup. Suffix misses are cached for minutes, hits for hours.
 - Unknown `/workshop/<id>/<anything>` paths go to `/workshops/<id>` with a 307; invoice links go to billing help. Power-user reference pages and their keyframe images stay build rows.
