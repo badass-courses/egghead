@@ -6,7 +6,9 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useOptimistic,
   useState,
   type ReactNode,
@@ -119,6 +121,50 @@ async function saveWatchedSignedOut() {
 
 const LessonProgressContext = createContext<LessonProgressContextValue | null>(null);
 
+// The player can finish before progress streams in. Start the write immediately
+// so leaving the lesson cannot discard it, then let the controls adopt its result.
+type PlaybackCompletion = {
+  courseSlug: string;
+  pending: { resourceId: string; result: Promise<SetLessonCompletionResult> } | null;
+  complete: LessonProgressContextValue["completeLesson"] | null;
+};
+
+const CoursePlaybackContext = createContext<React.RefObject<PlaybackCompletion> | null>(null);
+
+export function CoursePlaybackProvider({
+  children,
+  courseSlug,
+}: {
+  children: ReactNode;
+  courseSlug: string;
+}) {
+  const completion = useRef<PlaybackCompletion>({ courseSlug, pending: null, complete: null });
+  return (
+    <CoursePlaybackContext.Provider value={completion}>{children}</CoursePlaybackContext.Provider>
+  );
+}
+
+export function usePlayerCompletion() {
+  const progress = useContext(LessonProgressContext);
+  const playback = useContext(CoursePlaybackContext);
+  if (progress) return progress.completeLesson;
+  if (!playback) throw new Error("Lesson player requires a progress or course playback provider");
+
+  return (resourceId: string, source: LessonProgressSource) => {
+    const completion = playback.current;
+    if (completion.complete) completion.complete(resourceId, source);
+    else if (!completion.pending) {
+      const result = setLessonCompletion({
+        resourceId,
+        completed: true,
+        source,
+        courseSlug: completion.courseSlug,
+      }).catch((): SetLessonCompletionResult => ({ status: "failed", promptCourseReview: false }));
+      completion.pending = { resourceId, result };
+    }
+  };
+}
+
 /**
  * Shows server-owned lesson progress. `initialCompletedLessonIds` is the server
  * snapshot and the only source of truth: pending writes are layered on top
@@ -164,9 +210,14 @@ export function LessonProgressProvider({
   }, []);
 
   const saveCompletion = useCallback(
-    (resourceId: string, completed: boolean, source: LessonProgressSource) => {
+    (
+      resourceId: string,
+      completed: boolean,
+      source: LessonProgressSource,
+      pending?: Promise<SetLessonCompletionResult>,
+    ) => {
       if (feedbackByLesson.get(resourceId)?.status === "saving") return;
-      if (completedLessonIds.has(resourceId) === completed) return;
+      if (!pending && completedLessonIds.has(resourceId) === completed) return;
 
       setFeedback(resourceId, { status: "saving", message: "Saving lesson progress" });
       startTransition(async () => {
@@ -174,7 +225,8 @@ export function LessonProgressProvider({
 
         let result: SetLessonCompletionResult;
         try {
-          result = await setLessonCompletion({ resourceId, completed, source, courseSlug });
+          result = await (pending ??
+            setLessonCompletion({ resourceId, completed, source, courseSlug }));
         } catch {
           result = { status: "failed", promptCourseReview: false };
         }
@@ -191,6 +243,21 @@ export function LessonProgressProvider({
       saveCompletion(resourceId, true, source),
     [saveCompletion],
   );
+
+  const playback = useContext(CoursePlaybackContext);
+  useLayoutEffect(() => {
+    if (!playback) return undefined;
+    const completion = playback.current;
+    completion.complete = completeLesson;
+    if (completion.pending) {
+      const { resourceId, result } = completion.pending;
+      completion.pending = null;
+      saveCompletion(resourceId, true, "lesson_player_ended", result);
+    }
+    return () => {
+      completion.complete = null;
+    };
+  }, [playback, completeLesson, saveCompletion]);
 
   const uncompleteLesson = useCallback(
     (resourceId: string) => saveCompletion(resourceId, false, "lesson_progress_control"),
