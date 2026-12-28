@@ -9,6 +9,7 @@ import { getCourseBySlug } from "../../src/content/course";
 import { getHomeContent } from "../../src/content/home";
 import { topSearchInstructors } from "../../src/content/instructors";
 import { getLessonById, getLessonBySlug } from "../../src/content/lesson";
+import { getLessonPlayback } from "../../src/content/lesson-playback";
 import { otherContentPath } from "../../src/content/old-lesson-address";
 import { getPublicContentBySlug } from "../../src/content/public-resource";
 import { publishedResourceSql } from "../../src/content/publication";
@@ -21,6 +22,7 @@ import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-ali
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 let db: mysql.Connection;
 const queries: { sql: string; params: string[] }[] = [];
+vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 vi.mock("../../src/content/typesense", () => ({ isEggheadTypesenseSearchConfigured: () => false }));
 vi.mock("../../src/db/local-docker", () => ({
@@ -240,6 +242,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
                   slug: `${who}-${name}`,
                   title: `${who} ${name}`,
                   visibility: who === "quiet" ? "Unlisted" : "public",
+                  videoUrl: `https://video.example.invalid/${who}-${name}.m3u8`,
                   publishedAt: "2026-03-01T00:00:00.000Z",
                   ...fields,
                 }),
@@ -337,17 +340,55 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       ["quiet-linked", "/open-class/quiet-linked"],
       ["quiet-nested", "/open-class/quiet-nested"],
     ])("still opens by its address: %s", async (id, canonicalPath) => {
-      expect(await getLessonById(id)).toMatchObject({ id, canonicalPath });
-      expect(await getLessonBySlug(id)).toMatchObject({ id, canonicalPath });
+      expect(await getLessonById(id)).toMatchObject({ id, canonicalPath, unlisted: true });
+      expect(await getLessonBySlug(id)).toMatchObject({ id, canonicalPath, unlisted: true });
+      // Its video is read on its own, once the page has let the viewer in.
+      expect(await getLessonPlayback(id)).toMatchObject({
+        hlsUrl: `https://video.example.invalid/${id}.m3u8`,
+      });
     });
 
     it("opens a course or an article too, and an old address still leads there", async () => {
-      expect(await getCourseBySlug("quiet-class")).toMatchObject({ id: "quiet-class" });
+      expect(await getCourseBySlug("quiet-class")).toMatchObject({
+        id: "quiet-class",
+        unlisted: true,
+      });
       expect(await getPublicContentBySlug("quiet-article", ["article"])).toMatchObject({
         id: "quiet-article",
+        unlisted: true,
       });
       expect(await otherContentPath("quiet-talk")).toBe("/quiet-talk");
       expect(await articleCanonicalPathForLegacySlug("quiet-article")).toBe("/quiet-article");
+    });
+
+    it("says of a public page that it is not unlisted", async () => {
+      expect(await getLessonById("open-lesson")).toMatchObject({ unlisted: false });
+      expect(await getCourseBySlug("open-class")).toMatchObject({ unlisted: false });
+      expect(await getPublicContentBySlug("open-article", ["article"])).toMatchObject({
+        unlisted: false,
+      });
+    });
+
+    it("does not hide a public lesson in an unlisted course", async () => {
+      await db.query("SAVEPOINT inside");
+      try {
+        await db.query(
+          "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ('quiet-class', 'open-lesson', 0)",
+        );
+        expect(await getLessonById("open-lesson")).toMatchObject({
+          canonicalPath: "/quiet-class/open-lesson",
+          unlisted: false,
+        });
+        const index = await getContentIndex("lesson");
+        expect(index.items.map(({ id }) => id)).toContain("open-lesson");
+        const urls = (await getEggheadSitemapEntriesUncached()).map(({ url }) => url);
+        expect(urls).toContain("https://egghead.io/quiet-class/open-lesson");
+        expect(urls).not.toContain("https://egghead.io/quiet-class");
+        const feed = await readProFeedLessons([]);
+        expect(feed.map(({ slug }) => slug)).toContain("open-lesson");
+      } finally {
+        await db.query("ROLLBACK TO SAVEPOINT inside");
+      }
     });
 
     it("stays in its course's own list and feed", async () => {

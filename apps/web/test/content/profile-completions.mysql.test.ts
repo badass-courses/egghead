@@ -29,6 +29,7 @@ const completions = [
   },
   { id: "draft", type: "lesson", fields: { state: "draft" }, day: "2026-03-07", shown: false },
   { id: "no-state", type: "lesson", fields: { state: undefined }, day: "2026-03-06", shown: true },
+  { id: "course", type: "course", fields: {}, day: "2026-03-05", shown: true },
   // The only one of its month.
   {
     id: "retired-earlier",
@@ -73,7 +74,6 @@ const completions = [
     day: "2025-08-02",
     shown: true,
   },
-  { id: "course", type: "course", fields: {}, day: "2025-08-01", shown: true },
   // Only a lesson keeps its page when it retires.
   {
     id: "retired-course",
@@ -195,7 +195,7 @@ describe.skipIf(!testUrl)("completed lessons on the profile", () => {
       lessonCount: shownLessons.length,
       courseCount: 1,
       totalCount: shownAll.length,
-      // March and February 2026, and the course's August.
+      // March and February 2026, and the unlisted lesson's August.
       activeMonthCount: 3,
       // Two retired days count, and the draft's day ends it.
       currentStreakDays: 3,
