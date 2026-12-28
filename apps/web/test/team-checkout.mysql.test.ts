@@ -125,7 +125,7 @@ import { hasCheckoutReceipt } from "../src/subscriptions/checkout-receipts";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
-import { FixedMessageError, SubscriptionDataError } from "../src/subscriptions/alerts";
+import { SubscriptionDataError } from "../src/subscriptions/alerts";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
 const fixture = vi.hoisted(() => ({
@@ -195,6 +195,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
+
+/** Sign-up routing's answer: a refusal names its reason. */
+const routed = (kind: "rails" | "cb_new" | "existing_cb_account") =>
+  kind === "rails" ? { kind, reason: "live_rails_subscription" } : { kind };
 
 type Order = ReturnType<typeof paidTeam>;
 type Individual = {
@@ -511,8 +515,11 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         else if (tried) tried = { subscription: "incomplete_expired", invoices: ["void"] };
       } else if (path !== lookup) throw new Error("Unexpected Stripe request");
       if (status === "complete") {
+        // Stripe keeps the expiry on a paid session, and drops its page.
         return Response.json({
           ...session,
+          expires_at: expires,
+          url: null,
           customer: wantsExpand("customer") ? customer : customer.id,
           subscription: wantsExpand("subscription") ? subscription : subscription.id,
           invoice: wantsExpand("invoice") ? invoice : invoice.id,
@@ -839,14 +846,14 @@ async function start(
           "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
           ["rails-" + id, userId],
         );
-      fixture.route.mockResolvedValue({ kind: options.route ?? "existing_cb_account" });
+      fixture.route.mockResolvedValue(routed(options.route ?? "existing_cb_account"));
       return openTeamCheckout({
         buyer: { user: { id: userId, email } },
         quote: selected,
         requestOrigin: MEMBERSHIP_ORIGIN,
       });
     }
-    fixture.route.mockResolvedValue({ kind: options.route ?? "cb_new" });
+    fixture.route.mockResolvedValue(routed(options.route ?? "cb_new"));
     const link = await issueSignupCheckoutLink(db, {
       identityHmac,
       emailNormalized: email,
@@ -1450,6 +1457,48 @@ for (const [guest, customer] of [
       expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
     },
   );
+  it(`a ${buyer} whose earlier plan is over is told apart on the way back to an open session`, async () => {
+    const checkout = await start("annual", 5, guest, customer);
+    // On a signed-in buyer's own customer any past plan counts, whoever's it was.
+    const cause = guest ? "team-earlier-plan" : "team-other-billing";
+    const refused = refusalLog();
+    checkout.subscribeElsewhere("canceled");
+    expect(await checkout.click()).toBe(support);
+    expect(refused()).toEqual([cause]);
+    // Other seats close that session first. Only then is the plan found.
+    expect(await checkout.click(6)).toContain("&expired=1");
+    expect(refused()).toEqual([]);
+    expect(await checkout.click(6)).toBe(support);
+    expect(refused()).toEqual([cause]);
+    expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
+  });
+  it(`a ${buyer} coming back to an open session is told why routing refuses`, async () => {
+    const checkout = await start("annual", 5, guest, customer);
+    const refused = refusalLog();
+    expect(await checkout.click(5, { route: "rails" })).toBe(support);
+    expect(refused()).toEqual(["live_rails_subscription"]);
+    // The session was pinned, so it stays theirs.
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+  });
+  it(`a ${buyer} whose team order was just paid is stopped, and the log says so`, async () => {
+    const checkout = await start("annual", 5, guest, customer);
+    checkout.pay();
+    const refused = refusalLog();
+    // A signed-in buyer's payment is already seen by the account checks.
+    const cause = guest ? "team-previous-session" : "held-payment";
+    expect(await checkout.click()).toBe(support);
+    expect(refused()).toEqual([cause]);
+    expect(await checkout.click(6)).toBe(support);
+    expect(refused()).toEqual([cause]);
+    expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
+  });
+  it(`a ${buyer} whose page opens just as team sales stop doesn't get it`, async () => {
+    const checkout = await start("annual", 5, guest, customer);
+    const refused = refusalLog();
+    checkout.onceBuilderAnswers(async () => vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0"));
+    expect(await checkout.click()).toBe(support);
+    expect(refused()).toEqual(["team-not-opened"]);
+  });
   it(`a ${buyer} who paid a moment ago is stopped, even if the session still reads as open`, async () => {
     const checkout = await start("annual", 5, guest, customer);
     checkout.decline({ subscription: "active", invoices: ["paid"] });
@@ -1476,9 +1525,9 @@ for (const [guest, customer] of [
 type Refusal = {
   name: string;
   reason: string;
-  /** What `warning=checkout-refused` names, for a billing refusal. */
+  /** What `warning=checkout-refused` names, when it sends them to Support. */
   cause?: string;
-  guestOnly?: boolean;
+  only?: "guest" | "signed";
   refuse: (checkout: Checkout) => Promise<void>;
   clear?: (checkout: Checkout) => Promise<void> | void;
 };
@@ -1486,14 +1535,25 @@ const refusals: Refusal[] = [
   {
     name: "the address now routes elsewhere",
     reason: "identity",
+    // Routing's own reason.
+    cause: "live_rails_subscription",
     refuse: async (checkout) => {
       expect(await checkout.click(6, { route: "rails" })).toBe(support);
     },
   },
   {
+    name: "the address no longer leads to their account",
+    reason: "identity",
+    cause: "team-identity",
+    only: "signed",
+    refuse: async (checkout) => {
+      expect(await checkout.click(6, { route: "cb_new" })).toBe(support);
+    },
+  },
+  {
     name: "the address now has an account",
     reason: "sign-in",
-    guestOnly: true,
+    only: "guest",
     refuse: async (checkout) => {
       expect(await checkout.click(6, { route: "existing_cb_account" })).toBe(
         teamSignIn({ interval: "annual", quantity: 6 }),
@@ -1522,11 +1582,21 @@ const refusals: Refusal[] = [
     clear: (checkout) => checkout.endElsewhere(),
   },
   {
-    // Signed in, the same plan is on their own customer: `team-other-billing`.
     name: "an earlier plan is over",
     reason: "other-billing",
     cause: "team-earlier-plan",
-    guestOnly: true,
+    only: "guest",
+    refuse: async (checkout) => {
+      checkout.subscribeElsewhere("canceled");
+      expect(await checkout.click(6)).toBe(support);
+    },
+    clear: (checkout) => checkout.endElsewhere(),
+  },
+  {
+    name: "an earlier plan on their own customer is over",
+    reason: "other-billing",
+    cause: "team-other-billing",
+    only: "signed",
     refuse: async (checkout) => {
       checkout.subscribeElsewhere("canceled");
       expect(await checkout.click(6)).toBe(support);
@@ -1564,7 +1634,7 @@ for (const [guest, customer] of [
       ? "signed-in buyer with no saved customer"
       : "signed-in buyer";
   for (const refusal of refusals) {
-    if (refusal.guestOnly && !guest) continue;
+    if (refusal.only && (refusal.only === "guest") !== guest) continue;
     for (const later of ["with other seats", "a day later with the same seats"] as const) {
       it(`a ${buyer} refused because ${refusal.name} gets through ${later}`, async () => {
         const checkout = await start("annual", 5, guest, customer);
@@ -1857,7 +1927,9 @@ for (const customer of ["saved", "new"] as const) {
     checkout: Checkout,
     token: string,
     log?: { reason: string; sessionId?: string; error?: boolean },
+    cause = "team-earlier-checkout",
   ) => {
+    const refused = refusalLog();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(await checkout.click(7)).toBe(support);
@@ -1876,6 +1948,7 @@ for (const customer of ["saved", "new"] as const) {
         for (const secret of [checkout.email, checkout.userId, token, log.sessionId ?? token])
           expect(logged.includes(secret)).toBe(false);
       }
+      expect(refused()).toEqual([cause]);
     } finally {
       warn.mockRestore();
     }
@@ -2147,7 +2220,7 @@ for (const customer of ["saved", "new"] as const) {
   it(`a ${buyer} with an older or unrecognised reservation goes to support as before`, async () => {
     const checkout = await ready();
     const { token } = await checkout.leaveIndividual({ legacy: true });
-    await kept(checkout, token);
+    await kept(checkout, token, undefined, "team-attempt-blocked");
     expect(checkout.calls.some((call) => call.includes("cs_live_indiv"))).toBe(false);
     // Another attempt's team mirror is left alone too.
     const mirror = paymentMirror(randomUUID());
@@ -3407,15 +3480,16 @@ for (const form of ["the same team form", "a team form with more seats", "the in
         // stops before the claim: the link isn't spent and nothing is sold.
       ).toEqual({ kind: "refused", reason: "already-paid" });
     else {
-      // Their paid session is found and can't be closed. The form's own action
-      // sends that to Support (test/content/team-checkout.test.tsx).
-      await expect(
-        openTeamCheckout({
+      // Their paid session is found and can't be closed.
+      const refused = refusalLog();
+      expect(
+        await openTeamCheckout({
           buyer: { linkToken },
           quote: checkout.quoteFor(form === "the same team form" ? 5 : 9),
           requestOrigin: MEMBERSHIP_ORIGIN,
         }),
-      ).rejects.toThrow(new FixedMessageError("Membership payments are unavailable"));
+      ).toBe(support);
+      expect(refused()).toEqual(["team-previous-session"]);
       // Everything asked of Stripe was a read, ending with that session.
       const asks = checkout.calls.slice(asked);
       expect(asks.filter((call) => !call.startsWith("GET "))).toEqual([]);

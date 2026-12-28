@@ -6,6 +6,7 @@ import { fulfillMembershipCheckout } from "../../src/subscriptions/checkout-fulf
 const calls = vi.hoisted(() => ({
   transaction: vi.fn(),
   invoice: vi.fn(),
+  invoices: vi.fn(),
   plans: vi.fn(),
   imported: vi.fn(),
   announced: vi.fn(),
@@ -15,10 +16,11 @@ vi.mock("../../src/subscriptions/catalog", () => ({
     configuration: { live: true },
     payments: {
       stripe: {
-        invoices: { retrieve: calls.invoice },
+        invoices: { retrieve: calls.invoice, list: calls.invoices },
         customers: {
           list: async () => ({ data: [{ id: "cus_legacy" }], has_more: false }),
           search: async () => ({ data: [], has_more: false }),
+          retrieve: async (id: string) => ({ id, balance: 0 }),
         },
         subscriptions: { list: calls.plans },
       },
@@ -140,6 +142,23 @@ it("holds a second payment on Rails between opening checkout and delivery before
         : [{ ...plan, id: "sub_old", customer, metadata: { site: "egghead.io" } }],
   }));
   await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  expect(calls.transaction).not.toHaveBeenCalled();
+});
+it("holds a paid buyer whose ended plan still owes money, before any grant", async () => {
+  const ended = { id: "sub_old", customer: "cus_legacy", status: "canceled", ended_at: 5 };
+  calls.plans.mockImplementation(async ({ customer }) => ({
+    has_more: false,
+    data:
+      customer === signed.customer
+        ? [plan]
+        : [{ ...plan, ...ended, metadata: { site: "egghead.io" } }],
+  }));
+  calls.invoices.mockImplementation(async ({ status }) => ({
+    has_more: false,
+    data: status === "open" ? [{ id: "in_open" }] : [],
+  }));
+  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  expect(calls.invoices).toHaveBeenCalledWith({ customer: "cus_legacy", status: "open", limit: 1 });
   expect(calls.transaction).not.toHaveBeenCalled();
 });
 it("holds a new imported grant even when only the paid Stripe subscription exists", async () => {

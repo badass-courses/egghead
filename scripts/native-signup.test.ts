@@ -621,6 +621,41 @@ void test("an order finished between the two reads gets a sign-in link, not a no
   );
 });
 
+/** The first account read finds nobody, and the second one fails. */
+const failingSecond = () => {
+  let reads = 0;
+  return async () => {
+    if (++reads === 1) return null;
+    throw new Error("account read failed");
+  };
+};
+void test("a second account read that fails sends nothing and counts nothing", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const counted: string[] = [];
+  const counting = {
+    allowEmail: async (kind: string) => {
+      counted.push(kind);
+      return true;
+    },
+    reserveSend: async () => {
+      counted.push("reserve");
+      return true;
+    },
+  };
+  await mapInOrder(
+    [
+      () =>
+        heldAfterSwitch("live_rails_subscription", {
+          ...counting,
+          existingUserId: failingSecond(),
+        }),
+      () => plan({ kind: "existing_cb_account" }, { ...counting, existingUserId: failingSecond() }),
+    ],
+    (start) => assert.rejects(start(), /account read failed/),
+  );
+  assert.deepEqual(counted, []);
+});
+
 void test("someone who paid just before the checkout limit refused them hears that we have it", async () => {
   let reads = 0;
   const { result, calls } = await plan(

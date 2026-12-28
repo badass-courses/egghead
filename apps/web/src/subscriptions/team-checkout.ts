@@ -40,12 +40,20 @@ type Buyer = { user: { id: string; email: string } } | { linkToken: string };
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 const support = "/checkout/support";
 
+/** Where a buyer our checks turn away goes. The log names the rule, once per click. */
+function sendToSupport(cause: string) {
+  reportCheckoutRefused("contact-support", cause);
+  return support;
+}
+
 /** Where this buyer goes instead of checkout, or null when they may buy a team. */
 async function ownerRefusal(user: { id: string; email: string }, quote: TeamQuoteV1) {
   const refusal = await membershipBuyerRefusal(user);
   if (refusal?.reason === "billing-elsewhere" || refusal?.reason === "checkout-retry")
     return teamPricing(quote) + "&error=" + refusal.reason;
-  if (refusal || (await getOwnedTeamSubscription(user.id))) return support;
+  // The refusal has logged its own cause.
+  if (refusal) return support;
+  if (await getOwnedTeamSubscription(user.id)) return sendToSupport("team-owner");
   const memberships = await getEggheadDatabase()
     .select({ fields: organizationMemberships.fields })
     .from(organizationMemberships)
@@ -53,7 +61,7 @@ async function ownerRefusal(user: { id: string; email: string }, quote: TeamQuot
     .limit(101);
   return memberships.length > 100 ||
     memberships.some((row) => row.fields?.["hasAccountOwnerRole"] === true)
-    ? support
+    ? sendToSupport("team-owner")
     : null;
 }
 
@@ -177,7 +185,7 @@ export async function openTeamCheckout(input: {
   if (identity.kind === "signed") {
     const settled = await settleIndividualReservation(services, identity);
     if (settled === "pending") return teamPricing(quote) + "&error=checkout-pending";
-    if (settled === "support") return support;
+    if (settled === "support") return sendToSupport("team-earlier-checkout");
   }
   const decision = await reservePaymentAttempt(db, {
     buyer: identity,
@@ -185,10 +193,7 @@ export async function openTeamCheckout(input: {
     order: { kind: "team", quote },
     now: new Date(),
   });
-  if (decision.kind === "blocked") {
-    reportCheckoutRefused("contact-support", "team-attempt-blocked");
-    return support;
-  }
+  if (decision.kind === "blocked") return sendToSupport("team-attempt-blocked");
   // A refusal from here on must not strand the attempt it just reserved. Only an
   // attempt that never pinned its Stripe expiry is given back.
   const release = async (reason: TeamRefusal) => {
@@ -235,16 +240,14 @@ type TeamRefusal =
   | "not-opened"
   | "error";
 
-const refuse = (refusal: TeamRefusal, url = support) => ({ url, refusal });
+/** Back to a page of ours, which says why itself. */
+const sendBack = (refusal: TeamRefusal, url: string) => ({ url, refusal });
+const refuse = (refusal: TeamRefusal, cause: string) => ({ url: sendToSupport(cause), refusal });
 
 /** A team is sold only to someone with no other plan. The log keeps apart someone
  * whose earlier plans are all over: Support sets their team up by hand. */
 function refuseBilling(billing: "ended" | "overlap") {
-  reportCheckoutRefused(
-    "contact-support",
-    billing === "ended" ? "team-earlier-plan" : "team-other-billing",
-  );
-  return refuse("other-billing");
+  return refuse("other-billing", billing === "ended" ? "team-earlier-plan" : "team-other-billing");
 }
 
 async function continueTeamCheckout(input: {
@@ -270,11 +273,11 @@ async function continueTeamCheckout(input: {
     mysqlSignupRouteReaders(getMembershipSqlClient()),
   );
   if (route.kind === "rails" || (user && route.kind !== "existing_cb_account"))
-    return refuse("identity");
-  if (!user && route.kind === "existing_cb_account") return refuse("sign-in", teamSignIn(quote));
+    return refuse("identity", route.kind === "rails" ? route.reason : "team-identity");
+  if (!user && route.kind === "existing_cb_account") return sendBack("sign-in", teamSignIn(quote));
   const volume = await resolveProPrice(services, price, quote.quantity, String(quote.totalCents));
   if (volume.stripePrice.id !== quote.pinnedPrice)
-    return refuse("price-changed", teamPricing(quote) + "&error=changed");
+    return sendBack("price-changed", teamPricing(quote) + "&error=changed");
   await verifyHostedMembershipPrice({
     services,
     productId: quote.product,
@@ -304,7 +307,8 @@ async function continueTeamCheckout(input: {
   if (resuming) {
     const result = await settlePrevious(services, decision, actor, requestOrigin);
     if (result === "pay_expired") return { url: teamPricing(quote) + "&expired=1" };
-    if (!result || typeof result === "string") return refuse("previous-session");
+    if (!result || typeof result === "string")
+      return refuse("previous-session", "team-previous-session");
     // Only now, because a card declined on this session leaves an unfinished
     // subscription, which would otherwise count as other billing.
     const other = await strictBilling(stripe, email, mapping?.identifier, undefined, result.tried);
@@ -322,5 +326,7 @@ async function continueTeamCheckout(input: {
     { kind: "readback", session: opened.observation },
     new Date(),
   );
-  return state === "pay_open" && teamCheckoutEnabled() ? { url: opened.url } : refuse("not-opened");
+  return state === "pay_open" && teamCheckoutEnabled()
+    ? { url: opened.url }
+    : refuse("not-opened", "team-not-opened");
 }

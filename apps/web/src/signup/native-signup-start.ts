@@ -155,7 +155,9 @@ export async function planSignupStartEmail(
   /** The payment is read after the account, so one that lands meanwhile is seen. If the
    * account can't be read, someone who has paid still hears that we have it. An order
    * finished between the two reads made the account and is no longer a held payment, so
-   * with neither found, the account is read once more. */
+   * with neither found, the account is read once more. If that read fails, the start
+   * fails with nothing sent or counted, and they can try again: guessing "no account"
+   * could tell someone who has just paid that they can't buy. */
   const accountUnlessPaid = async (): Promise<{ readonly userId: string | null } | "paid"> => {
     const account = await deps.existingUserId(input.emailNormalized).then(
       (userId) => ({ userId }),
