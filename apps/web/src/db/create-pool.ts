@@ -12,16 +12,24 @@ export const POOL_LOGIN_MS = 10_000;
 const ends = ({ localPort, remoteAddress }: Socket) => `${localPort} ${remoteAddress}`;
 
 /** A pool whose logins end. One that takes too long fails, and its place in the pool is free
- * for the next. So does one that the server refused without closing it. A connection that is
- * already open isn't touched. */
+ * for the next. One that the server refused has failed already, but if the server left it open
+ * it is closed here as well, so the warning says no more than that. A connection that is open
+ * and logged in isn't touched. */
 export function createPool(options: mysql.PoolOptions, loginMs = POOL_LOGIN_MS): mysql.Pool {
   const limits = new Map<string, NodeJS.Timeout>();
   // mysql2 asks once for each connection.
   const stream = (asked: Asked) => {
     const socket = loginSocket(asked);
-    const limit = setTimeout(() => endLogin(socket, loginMs), loginMs);
-    socket.once("connect", () => limits.set(ends(socket), limit));
+    const limit = setTimeout(() => endLogin("pool-login-closed", socket, loginMs), loginMs);
     socket.once("close", () => clearTimeout(limit));
+    socket.once("connect", () => {
+      const key = ends(socket);
+      limits.set(key, limit);
+      // Another connection may have the same two ends by then.
+      socket.once("close", () => {
+        if (limits.get(key) === limit) limits.delete(key);
+      });
+    });
     return socket;
   };
   const pool = mysql.createPool({ ...options, stream });

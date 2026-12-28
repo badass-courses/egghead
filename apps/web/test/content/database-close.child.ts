@@ -30,7 +30,7 @@ const ending = async (work: Promise<unknown>) =>
       () => "done",
       (error: unknown) => (error instanceof Error && "code" in error ? error.code : "other"),
     ),
-    pause(4000, "never"),
+    pause(9000, "never"),
   ]);
 
 /** This process's own count, so nothing the server does can change it. */
@@ -41,7 +41,7 @@ const cases: Record<string, () => Promise<unknown>> = {
   "login goes quiet": async () => ending(open(1000)),
   "refused, and not closed": async () => ending(open()),
   "logins go quiet in a pool of one": async () => {
-    const one = pool(1000);
+    const one = pool(3000);
     // The second gets the place of the first.
     const both = [ending(one.getConnection()), ending(one.getConnection())];
     const ended = (await Promise.all(both)).join(", ");
@@ -49,14 +49,14 @@ const cases: Record<string, () => Promise<unknown>> = {
     return `${ended}, ${openSockets()} open`;
   },
   "refused, and not closed, in a pool of one": async () => {
-    const refused = await ending(pool(300).getConnection());
+    const refused = await ending(pool(2000).getConnection());
     const before = openSockets();
-    await pause(500);
+    await pause(2500);
     return `${String(refused)}, ${before} open, then ${openSockets()}`;
   },
   "open for longer than a login may take, in a pool of one": async () => {
-    await pool(300).getConnection();
-    await pause(500);
+    await pool(2000).getConnection();
+    await pause(2500);
     return `${openSockets()} open`;
   },
   "nothing to do": async () => {

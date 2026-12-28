@@ -97,10 +97,12 @@ const tooLong = () => Object.assign(new Error(TOO_LONG), { code: "DATABASE_LOGIN
 const dropLogin = (socket: Socket | undefined) =>
   socket?.destroy(Object.assign(new Error(TOO_LONG), { code: "ECONNRESET" }));
 
-export function endLogin(socket: Socket | undefined, limitMs: number) {
-  console.warn(
-    `[egghead-db] warning=login-too-long ${JSON.stringify({ limitMs, build: building() })}`,
-  );
+export function endLogin(
+  warning: "login-too-long" | "pool-login-closed",
+  socket: Socket | undefined,
+  limitMs: number,
+) {
+  console.warn(`[egghead-db] warning=${warning} ${JSON.stringify({ limitMs, build: building() })}`);
   dropLogin(socket);
 }
 
@@ -121,7 +123,7 @@ export async function connectWithRetries(
   const over = new AbortController();
   const limit = setTimeout(() => {
     over.abort();
-    endLogin(socket, budgetMs);
+    endLogin("login-too-long", socket, budgetMs);
   }, budgetMs);
   /** mysql2 asks once for each connection, and keeps this one to itself. */
   const stream = (asked: Asked) => (socket = loginSocket(asked));

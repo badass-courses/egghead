@@ -109,6 +109,9 @@ export type AuthSqlPool = Pick<mysql.Pool, "query" | "execute" | "end"> & {
    * Run `work` on a connection of its own, for `limitMs` at most, the wait for that connection
    * included. Then the caller gets an AuthTimeLimitError, the connection is closed for good and
    * its place is free. A statement that was on its way may still have happened.
+   *
+   * `work` has to wait for every statement it sends, also after one has failed. Otherwise the
+   * connection goes back to the pool with a statement still running, and the next one waits.
    */
   within: <T>(limitMs: number, work: (client: AuthStatements) => Promise<T>) => Promise<T>;
 };
