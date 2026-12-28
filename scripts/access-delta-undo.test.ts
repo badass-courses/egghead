@@ -3080,36 +3080,52 @@ void describe(
       );
     });
 
-    void test("the command says when to end the seat of somebody blocked: only after the undo", async () => {
-      const world = (deletedAt: string | null): World => ({
+    void test("the command says when to end what somebody blocked still has: only after the undo", async () => {
+      const seats = [seat("s1", "p1", "t1"), seat("s2", "p2", "t1")];
+      const world = (grants: readonly Row[]): World => ({
         egghead_User: [person("p1"), person("p2")],
         egghead_Organization: [team("t1")],
-        egghead_OrganizationMembership: [seat("s1", "p1", "t1"), seat("s2", "p2", "t1")],
-        egghead_Entitlement: [grant("g1", { organizationId: "t1", deletedAt })],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: grants,
       });
-      const rows = await imported(world(null), world(PAST));
+      const teams = (deletedAt: string | null) => grant("g1", { organizationId: "t1", deletedAt });
+      const own = (expiresAt: string) => grant("g2", { userId: "p1", expiresAt });
+      const cases = [
+        // A seat in a team whose grant comes back, and a grant that only got shorter.
+        [2, 1, 1, [teams(null), own(SOONER)], [teams(PAST), own(LATER)]],
+        [1, 0, 1, [own(SOONER)], [own(LATER)]],
+      ] as const;
       await blockAddress("p1@example.test");
-      await commandLineFor(rows, async ({ applied, applyArgs, cli }) => {
-        const dry = await cli([]);
-        const real = await cli(applyArgs);
-        assert.deepEqual([dry.code, real.code], [0, 2], real.err);
-        for (const { out } of [dry, real])
+      await cases.reduce(async (previous, [all, inTeams, others, was, is]) => {
+        await previous;
+        const rows = await imported(world(was), world(is));
+        await commandLineFor(rows, async ({ applied, applyArgs, cli }) => {
+          const dry = await cli([]);
+          const real = await cli(applyArgs);
+          assert.deepEqual([dry.code, real.code], [0, 2], real.err);
+          const what = `${all} seats and grants of people on the block list \\(blockedSeats ${inTeams}, blockedStillIn ${others}\\)`;
+          for (const { out } of [dry, real]) {
+            assert.match(
+              out,
+              /^Import planned [\dT:.-]+Z, (\d+) of \1 changes written\. Left alone: 0 of /,
+            );
+            assert.match(
+              out,
+              new RegExp(
+                `\\. After the undo, the desk has to end ${what}\\. Don't do it yet\\.\\n`,
+              ),
+            );
+          }
+          assert.match(real.err, new RegExp(`To be ended now, by the desk: ${what}\\. `));
+          assert.doesNotMatch(real.err, /yet/);
+          // Whom it takes for blocked is for a person to check. The output only has the number.
+          assert.match(dry.out, /"start":\{"blockedPeople":1,/);
           assert.match(
-            out,
-            /^Import planned [\dT:.-]+Z, (\d+) of \1 changes written\. Left alone: 0 of .*\. After the undo, the desk has to end 1 seats and grants .* \(blockedSeats 1, blockedStillIn 0\)\. Don't do it yet\.\n/,
+            await readFile(`${applied}.rollback-check.json`, "utf8"),
+            /"blockedPeople": \[\s*"p1"\s*\]/,
           );
-        assert.match(
-          real.err,
-          /To be ended now, by the desk: 1 seats and grants .* \(blockedSeats 1, blockedStillIn 0\)\. /,
-        );
-        assert.doesNotMatch(real.err, /yet/);
-        // Whom it takes for blocked is for a person to check. The output only has the number.
-        assert.match(dry.out, /"start":\{"blockedPeople":1,/);
-        assert.match(
-          await readFile(`${applied}.rollback-check.json`, "utf8"),
-          /"blockedPeople": \[\s*"p1"\s*\]/,
-        );
-      });
+        });
+      }, Promise.resolve());
     });
 
     void test("an import that writes after the last batch of the undo is noticed too", async () => {
