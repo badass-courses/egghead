@@ -463,8 +463,9 @@ const CREATE_SETTLE_SECONDS = 60;
  *   unpinned (r3 p1); otherwise wait. A pinned order is replayed under the
  *   attempt's own idempotency key with its reserved expiry, so Stripe returns
  *   the original session. Only the lesson to go back to isn't pinned: if this
- *   click has another one, the builder finds the original page. A changed discount, or an expiry too near for Stripe
- *   to accept a create, looks up the original session instead.
+ *   click has another one, the builder finds the original page. A changed
+ *   discount, or an expiry too near for Stripe to accept a create, looks up the
+ *   original session instead.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,

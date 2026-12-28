@@ -663,7 +663,12 @@ lesson. It is only in the two addresses Stripe's page leads back to, and deliver
 from there. Without an address it can read, the link leads home and the mail still goes out.
 
 **Deploy builder first** for this, too: `returnTo` on `signup-checkout` is a new field, and a
-builder that doesn't know it refuses those buyers' checkouts. To roll back, revert web first.
+builder that doesn't know it refuses those buyers' checkouts. To roll back, revert web first,
+and builder 35 minutes later.
+
+If a lesson is gone by the time someone uses that link, they are signed in and get "Page not
+found", with a way to the search and home. Nothing looks the lesson up before that.
+
 If someone clicks again from another lesson while their page is still opening, they get the
 page they already have, and it leads back to the first lesson.
 
