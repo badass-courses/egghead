@@ -511,6 +511,8 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       throw new Error(`Refusing a non-disposable database: ${safety.database}`);
     }
     db = await mysql.createConnection(TEST_URL);
+    // The seeded times are UTC, whatever zone the server's sessions start in.
+    await db.query("SET time_zone = '+00:00'");
     // Seeded ids only, never DDL, inside the runner-owned _feeds_test database.
     await deleteSeeded(db);
     await seed(db);
