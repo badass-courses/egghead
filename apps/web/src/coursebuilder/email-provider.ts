@@ -133,11 +133,12 @@ export function createPostmarkEmailProvider(
     requireConstrainedAuth();
     // Join Auth.js's parallel provider/adapter calls in the current request.
     // Its one after task commits token + binding before rendering or sending.
-    deferLoginOnlyDelivery(async (storage) => {
+    // `storage` is optional so that the delivery itself refuses when it's missing.
+    deferLoginOnlyDelivery(async (storage?: DeferredLoginOnlyStorage) => {
       try {
         await deliverWithStorage(request.identifier, request.url, storage);
       } catch (error) {
-        if (!(error instanceof EmailUnansweredError)) await storage.giveBackEmail();
+        if (!(error instanceof EmailUnansweredError)) await storage?.giveBackEmail();
         throw error;
       }
     });
