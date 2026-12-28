@@ -139,6 +139,11 @@ const gateInputsSchema = z.object({
   acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
   acceptBlockedPeople: z.string().nullable().default(null),
+  /**
+   * The mark of the key a person compared: really nobody in the export is on the block
+   * list. Older plans: null.
+   */
+  acceptNoBlockListMatch: z.string().nullable().default(null),
   /** First-run backing counts a person accepted, per source type. */
   acceptFirstBacking: z.record(z.string(), z.number().int().nonnegative()),
   /** sha256 of the `--previous-receipt` file's bytes. */
@@ -162,10 +167,16 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** Names of the gate inputs that differ (key order inside records ignored). */
+/**
+ * Names of the gate inputs that differ (key order inside records ignored). One may be added
+ * after the review: the list can get its first entry while an import is halfway, and the
+ * resume has to be able to go on. The gate still refuses a yes for another key.
+ */
 export function gateInputsDiff(reviewed: GateInputs, now: GateInputs): string[] {
   const fields = Object.keys(gateInputsSchema.shape).filter(
-    (field): field is keyof GateInputs => field in reviewed,
+    (field): field is keyof GateInputs =>
+      field in reviewed &&
+      !(field === "acceptNoBlockListMatch" && reviewed.acceptNoBlockListMatch === null),
   );
   return fields.filter((field) => canonical(reviewed[field]) !== canonical(now[field]));
 }
@@ -224,6 +235,8 @@ const planFile = z.object({
    * anybody else is on it by then. Older plans hold nobody.
    */
   blockedRailsUserIds: z.array(z.string()).default([]),
+  /** Which key they were looked up with (`blockListKeyMark`). Null in older plans. */
+  blockListKeyMark: z.string().nullable().default(null),
   /**
    * Who on the block list loses Pro access by this plan, and since when. A resume shows
    * them again: once applied, the rows no longer show what they lost.
@@ -279,6 +292,7 @@ export function serializePlan(input: {
   managedOtherRemovals?: readonly ManagedOtherRemoval[];
   keptForWriterSha256?: string;
   blockedRailsUserIds?: readonly string[];
+  blockListKeyMark?: string | null;
   blockedLosses?: DeltaPlanFile["blockedLosses"];
 }): string {
   const file: DeltaPlanFile = {
@@ -298,6 +312,7 @@ export function serializePlan(input: {
     managedOtherRemovals: [...(input.managedOtherRemovals ?? [])],
     keptForWriterSha256: input.keptForWriterSha256 ?? null,
     blockedRailsUserIds: [...(input.blockedRailsUserIds ?? [])],
+    blockListKeyMark: input.blockListKeyMark ?? null,
     blockedLosses: input.blockedLosses ?? [],
   };
   return `${JSON.stringify(file)}\n`;

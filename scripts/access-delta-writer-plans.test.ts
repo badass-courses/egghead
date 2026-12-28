@@ -1251,6 +1251,7 @@ void describe("rulings, the alarm and the saved plan", () => {
       maxExportAgeMs: 2 * 3_600_000,
       freshPlanSha256: "p",
       keptForWriter: { reviewed: "a", now: "a" },
+      keyMark: { reviewed: "m", now: "m" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals({ ...input, exhaustedCapturedAtMs: NOW - 120 * 60_000 }), []);
