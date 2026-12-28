@@ -54,7 +54,7 @@ import {
 } from "./rails-access-delta-rollback";
 
 export type EggheadDatabase = ReturnType<typeof getEggheadDatabase>;
-type Reader = Pick<EggheadDatabase, "select" | "execute">;
+export type Reader = Pick<EggheadDatabase, "select" | "execute">;
 type Writer = Pick<EggheadDatabase, "insert" | "update" | "select" | "execute">;
 
 const OWNED = [...DELTA_OWNED_SOURCE_TYPES];
@@ -302,7 +302,7 @@ async function readMovedOffExportEmail(
   return checked.flat().toSorted();
 }
 
-const SUPPRESSION_KEY = "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY";
+export const SUPPRESSION_KEY = "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY";
 const blockListColumns = {
   hmac: erasureSuppression.hmac,
   liftedAt: erasureSuppression.liftedAt,
@@ -326,7 +326,7 @@ function blockListRow(row: {
   };
 }
 /** Every row, lifted or not. */
-async function readBlockList(reader: Reader) {
+export async function readBlockList(reader: Reader) {
   const rows = await reader.select(blockListColumns).from(erasureSuppression);
   return rows.map(blockListRow);
 }
@@ -478,6 +478,44 @@ async function readMatchedUsers(
   return { byRailsId, matched };
 }
 
+/**
+ * R5: teams CourseBuilder adopted. Every marked row, not only the export's
+ * organizations: the revoke loops walk every imported row in the snapshot.
+ */
+export async function readHandedOver(
+  reader: Reader,
+  pageSize = DEFAULT_READ_OPTIONS.pageSize,
+): Promise<HandedOverTeam[]> {
+  const marked = await readPages(pageSize, (afterId) =>
+    reader
+      .select({
+        id: subscription.id,
+        organizationId: subscription.organizationId,
+        fields: subscription.fields,
+      })
+      .from(subscription)
+      .where(
+        and(
+          gt(subscription.id, afterId),
+          // r2 B2, r3 B1: fields stored as a JSON string hide the key from
+          // JSON_EXTRACT, and a text match misses an escaped key. Read every
+          // string-typed row, so the parser decides and a bad marker fails closed.
+          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR JSON_TYPE(${subscription.fields}) = 'STRING')`,
+        ),
+      )
+      .orderBy(asc(subscription.id))
+      .limit(pageSize),
+  );
+  return marked
+    .flatMap((row): HandedOverTeam[] => {
+      const team = adoptedTeam(row.fields, row.organizationId);
+      return team ? [team] : [];
+    })
+    .toSorted((a, b) =>
+      a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
+    );
+}
+
 async function readAll(
   reader: Reader,
   railsExport: RailsAccessExport,
@@ -521,36 +559,7 @@ async function readAll(
       .orderBy(asc(entitlements.id))
       .limit(options.pageSize),
   );
-  // R5: teams CourseBuilder adopted. Every marked row, not only the export's
-  // organizations: the revoke loops walk every imported row in the snapshot.
-  const markedSubscriptions = await readPages(options.pageSize, (afterId) =>
-    reader
-      .select({
-        id: subscription.id,
-        organizationId: subscription.organizationId,
-        fields: subscription.fields,
-      })
-      .from(subscription)
-      .where(
-        and(
-          gt(subscription.id, afterId),
-          // r2 B2, r3 B1: fields stored as a JSON string hide the key from
-          // JSON_EXTRACT, and a text match misses an escaped key. Read every
-          // string-typed row, so the parser decides and a bad marker fails closed.
-          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR JSON_TYPE(${subscription.fields}) = 'STRING')`,
-        ),
-      )
-      .orderBy(asc(subscription.id))
-      .limit(options.pageSize),
-  );
-  const handedOver = markedSubscriptions
-    .flatMap((row): HandedOverTeam[] => {
-      const team = adoptedTeam(row.fields, row.organizationId);
-      return team ? [team] : [];
-    })
-    .toSorted((a, b) =>
-      a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
-    );
+  const handedOver = await readHandedOver(reader, options.pageSize);
   const [mapRows] = await reader.execute(
     sql`SELECT sourceId FROM GrantSubscriptionMap ORDER BY sourceId`,
   );
@@ -733,8 +742,33 @@ async function updateUserEmail(
 }
 
 /**
- * The last look at the block list, inside the transaction that writes. A lift counts
- * only for the op's own Rails account, and an op without one is refused.
+ * Whether an address is on the block list and not lifted for this Rails account, read
+ * inside the transaction that writes. No address to look up is never permission.
+ */
+export async function addressBlocked(
+  reader: Reader,
+  email: string,
+  railsUserId: string | null,
+  key: string,
+) {
+  if (normalizeSuppressionEmail(email) === "") return true;
+  const hmac = await suppressionHmac(email, key);
+  const read = () =>
+    reader
+      .select(blockListColumns)
+      .from(erasureSuppression)
+      .where(eq(erasureSuppression.hmac, hmac))
+      .limit(1);
+  if ((await read()).length === 0) return false;
+  // An erasure ends the lift before it deletes anything. The shared lock makes it
+  // wait for this transaction, so it then finds whatever was written.
+  const [row] = await read().for("share");
+  return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
+}
+
+/**
+ * The last look at the block list before an op writes. A lift counts only for the
+ * op's own Rails account, and an op without one is refused.
  */
 async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
   const key = process.env[SUPPRESSION_KEY];
@@ -749,22 +783,7 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     if (row) emails.push(row.email);
   }
   const verdicts = await Promise.all(
-    [...new Set(emails)].map(async (email) => {
-      // No address to look up is never permission.
-      if (normalizeSuppressionEmail(email) === "") return true;
-      const hmac = await suppressionHmac(email, key);
-      const read = () =>
-        writer
-          .select(blockListColumns)
-          .from(erasureSuppression)
-          .where(eq(erasureSuppression.hmac, hmac))
-          .limit(1);
-      if ((await read()).length === 0) return false;
-      // An erasure ends the lift before it deletes anything. The shared lock makes it
-      // wait for this transaction, so it then finds whatever was written.
-      const [row] = await read().for("share");
-      return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
-    }),
+    [...new Set(emails)].map((email) => addressBlocked(writer, email, railsUserId, key)),
   );
   if (verdicts.some(Boolean))
     throw new Error("Erasure suppression matched; access batch rolled back");
@@ -883,7 +902,7 @@ function inOrder<T>(items: readonly T[], each: (item: T) => Promise<void>) {
  * holds the map row (or, for an unmapped source, the gap on its unique key), an
  * adoption waits for the batch and then reads what it wrote.
  */
-async function assertSourceNotAdopted(writer: Writer, sourceId: string) {
+export async function assertSourceNotAdopted(writer: Reader, sourceId: string) {
   const [mapped] = await writer.execute(
     sql`SELECT stripeSubscriptionId FROM GrantSubscriptionMap WHERE sourceId = ${sourceId} FOR SHARE`,
   );
@@ -932,7 +951,7 @@ async function assertSourceNotAdopted(writer: Writer, sourceId: string) {
  * flight and then sees its marker; once held, an adoption's write for the
  * organization waits for this batch.
  */
-async function assertOrganizationNotAdopted(writer: Writer, organizationId: string) {
+export async function assertOrganizationNotAdopted(writer: Reader, organizationId: string) {
   const rows = await writer
     .select({ organizationId: subscription.organizationId, fields: subscription.fields })
     .from(subscription)
@@ -1181,8 +1200,8 @@ async function applyBatches(
       ),
       ...stamped,
     ];
-    // Write proof before commit. If the process dies before commit, rollback
-    // refuses a mismatching image; it never guesses that a write landed.
+    // Write proof before commit. If the process dies in between, the rows are still as
+    // they were before this batch: resume writes it again, and the undo has nothing to do.
     await options.saveCursor({ ...cursor, undoRows: journal });
   });
   options.onBatch?.({
@@ -1216,6 +1235,9 @@ export async function applyDeltaOps(
   cursor: ApplyCursor,
   options: ApplyOptions,
 ): Promise<ApplyCursor> {
+  // Resume goes on after the last key, so a second op with that key would never be written.
+  if (new Set(ops.map((op) => op.key)).size !== ops.length)
+    throw new Error("two ops of this plan have the same key; refusing to apply. This is a bug");
   const ordered = ops.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const lastKey = cursor.lastKey;
   const pending = lastKey === null ? ordered : ordered.filter((op) => op.key > lastKey);

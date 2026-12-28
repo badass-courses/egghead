@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { z } from "zod";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -361,6 +362,26 @@ async function managedEndsIn(out: string, name: string) {
   assert.ok(typeof value.backingGrants === "object" && value.backingGrants !== null);
   assert.ok("managedEnds" in value.backingGrants && "analysisClock" in value);
   return { ends: value.backingGrants.managedEnds, clock: value.analysisClock };
+}
+
+const idsIn = (rows: unknown) =>
+  new Set(
+    z
+      .array(z.object({ id: z.unknown() }))
+      .catch([])
+      .parse(rows)
+      .map(({ id }) => id),
+  );
+
+/** The rows of `later` that `earlier` has too, and every grant: an undo leaves people and teams. */
+function thoseIn(earlier: Record<string, unknown>[], later: Record<string, unknown>[]) {
+  return later.map(({ table, rows }, index) => ({
+    table,
+    rows:
+      Array.isArray(rows) && /_(?:User|Organization|OrganizationMembership)$/.test(String(table))
+        ? rows.filter((row) => idsIn(earlier[index]?.["rows"]).has(Reflect.get(row, "id")))
+        : rows,
+  }));
 }
 
 /** The plan sha a dry run saved in `out`. */
@@ -4930,78 +4951,6 @@ void describe(
       }
     });
 
-    void test("top-up: rollback ignores Vitess copies, refuses app references, restores and reapplies", async () => {
-      await resetToJuly();
-      const undo = await import("../apps/web/src/access/rails-access-delta-rollback");
-      const beforeUndo = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
-      const undoRows = await undo.captureUndo(db, analysis.plan.ops);
-      const applyWithProof = () =>
-        store.applyDeltaOps(db, analysis.plan.ops, cursorFor(analysis.plan.ops), {
-          batchSize: 20,
-          undoRows,
-          now,
-          saveCursor: async (saved) => {
-            assert.ok(saved.undoRows);
-          },
-        });
-      const cursor = await applyWithProof();
-      assert.ok(cursor.undoRows);
-      const afterApply = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-      await undo.rollbackRows(db, cursor.undoRows);
-      assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), afterApply);
-      const created = cursor.undoRows.find(
-        (row) => row.table === "egghead_User" && row.before === null,
-      );
-      assert.ok(created);
-      const suffix = createHash("sha256")
-        .update(`${process.pid}:${Date.now()}`)
-        .digest("hex")
-        .slice(0, 12);
-      const copyTables = [`_vt_vrp_${suffix}_`, `_vt_other_${suffix}`];
-      // Neither an egghead_ allowlist nor an unescaped LIKE '_vt_%' may hide this app table.
-      const appTable = `avt_reference_${suffix}`;
-      const ownedTables: string[] = [];
-      try {
-        await [...copyTables, appTable].reduce(async (previous, table) => {
-          await previous;
-          await query(
-            `CREATE TABLE \`${table}\` (userId varchar(191), invitedById varchar(191), organizationId varchar(191), organizationMembershipId varchar(191))`,
-          );
-          ownedTables.push(table);
-        }, Promise.resolve());
-        await Promise.all(
-          copyTables.map(async (table) => {
-            await query(
-              `INSERT INTO \`${table}\` (userId, invitedById, organizationId, organizationMembershipId) SELECT userId, userId, organizationId, organizationMembershipId FROM egghead_Entitlement`,
-            );
-            assert.ok(
-              (await query(`SELECT userId FROM \`${table}\` WHERE userId = ?`, [created.id]))
-                .length > 0,
-              "Vitess copy contains a reference to a created user",
-            );
-          }),
-        );
-        await query(`INSERT INTO \`${appTable}\` (userId) VALUES (?)`, [created.id]);
-        const withReference = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-        await assert.rejects(undo.rollbackRows(db, cursor.undoRows, true), /new references/);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), withReference);
-        assert.equal((await query(`SELECT userId FROM \`${appTable}\``)).length, 1);
-        await query(`DELETE FROM \`${appTable}\``);
-        // Leave both Vitess copies populated: only real app references should block undo.
-        await undo.rollbackRows(db, cursor.undoRows, true);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), beforeUndo);
-        await Promise.all(
-          copyTables.map(async (table) => {
-            assert.ok((await query(`SELECT userId FROM \`${table}\``)).length > 0);
-          }),
-        );
-        assert.equal((await applyWithProof()).complete, true);
-      } finally {
-        await Promise.all(ownedTables.map((table) => query(`DROP TABLE \`${table}\``)));
-      }
-    });
-
     void test("top-up: CLI canary apply, guarded rollback, and apply again", async () => {
       await resetToJuly();
       const dir = await mkdtemp(path.join(tmpdir(), "access-delta-canary-"));
@@ -5060,10 +5009,33 @@ void describe(
           database,
         ]);
         assert.equal(rolled.code, 0, rolled.stderr);
-        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), beforeCanary);
-        assert.equal((await rollback([])).code, 1, "a second rollback cannot delete anything");
-        const again = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
+        // The account stays without the grant. Everything else is as before.
+        const afterUndo = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        assert.deepEqual(thoseIn(beforeCanary, afterUndo), beforeCanary);
+        assert.equal(
+          (await query("SELECT id FROM egghead_User WHERE id = ?", [ids.user("121")])).length,
+          1,
+        );
+        assert.equal((await rollback([])).code, 0, "a second look finds nothing to do");
+        // That plan would create the account again, so it takes a new dry run.
+        const stale = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
+        assert.equal(stale.code, 1);
+        const next = path.join(dir, "plan-2");
+        assert.equal(
+          (await cli(["--export", file, "--out", next, "--only-users", onlyFile])).code,
+          0,
+        );
+        const again = await apply(file, next, [
+          "--expect-plan",
+          await planShaIn(next),
+          "--only-users",
+          onlyFile,
+        ]);
         assert.equal(again.code, 0, again.stderr);
+        const grants = await query("SELECT id FROM egghead_Entitlement WHERE userId = ?", [
+          ids.user("121"),
+        ]);
+        assert.equal(grants.length, 1);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -5211,7 +5183,11 @@ void describe(
           "scripts/access-delta-rollback.ts",
         );
         assert.equal(undone.code, 0, undone.stderr);
-        assert.deepEqual(await images(), july, "back to before the first import");
+        assert.deepEqual(
+          thoseIn(july, await images()),
+          july,
+          "every row of before the first import, and no grant more",
+        );
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
