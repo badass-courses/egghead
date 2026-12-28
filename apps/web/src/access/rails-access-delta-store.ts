@@ -777,7 +777,9 @@ export async function peopleBlocked(
         const row = listed.get(hmacOf.get(email) ?? "");
         return (
           row !== undefined &&
-          !person.railsUserIds.every((id) => storedLiftOpensFor(row, id, Date.now()))
+          // A lift is for one Rails account, so without one there is none.
+          (person.railsUserIds.length === 0 ||
+            !person.railsUserIds.every((id) => storedLiftOpensFor(row, id, Date.now())))
         );
       }),
   );

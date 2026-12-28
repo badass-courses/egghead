@@ -11,7 +11,8 @@
 //   2. swap:   rows that give access before and after, but to other people or to something
 //              else. All of them that reach the same people go in one transaction.
 //   3. rest:   rows whose old state gives less or the same.
-//   4. remove: what the import added.
+//   4. remove: grants the import added, and only then the seats it opened. A grant that is
+//              renewed until its turn then still finds the seat it needs.
 //
 // A row that somebody changed since the import stays as it is now: the grant writer moves
 // an end at every renewal, and its date is the newest there is. If it now gives less than
@@ -73,7 +74,7 @@ export type LeftReason =
   | "team_handed_over"
   /** Somebody else has the address this person had. */
   | "address_taken"
-  /** A seat the import added, in a team with a live grant the import has nothing to do with. */
+  /** A seat the import opened, in a team with a live grant that this undo doesn't settle. */
   | "in_use";
 export interface LeftRow extends RowRef {
   readonly reason: LeftReason;
@@ -87,7 +88,10 @@ export type KeptRow = RowRef & { readonly blocked: boolean };
 export type UndoRefusal =
   /** Too many rows that would have to be put back at once. */
   "group_too_large";
-/** Somebody on the block list: `less` was put back because it only takes access away. */
+/**
+ * Somebody on the block list. `less`: their old state is back, because it only takes away
+ * what the import gave. `nothing`: it would give them something, so the row stays.
+ */
 export type BlockedRow = RowRef & { readonly restored: "less" | "nothing" };
 
 export interface UndoCheck {
@@ -134,15 +138,16 @@ function isAsBefore(check: UndoCheck) {
     check.refused.length + check.left.length + check.kept.length + check.blockedSeats.length ===
       0 &&
     Object.values(check.open).every((count) => count === 0) &&
-    // Somebody blocked who keeps less than they had is what was asked for.
+    // `less` is their old state, so that is as before too.
     check.blocked.every((row) => row.restored === "less")
   );
 }
 
 /**
- * The command's exit code when nothing broke. 0: a check that found nothing in the way, or
- * everything is as before. 1: refused, nothing written. 2: finished, and a person has to
- * look. 3: stopped with rows left.
+ * The command's exit code when nothing broke. 0: a check, so the real run can start (it can
+ * still leave rows alone, the first line says how many), or everything is as before.
+ * 1: refused, nothing written. 2: finished, and a person has to look. 3: stopped with rows
+ * left.
  */
 export function undoExitCode(
   start: UndoCheck,
@@ -274,11 +279,13 @@ function planned(row: UndoRow, now: RowImage, nowMs: number): Planned {
   const is = gives(row.table, now, nowMs);
   const was = gives(row.table, row.before, nowMs);
   const swaps = is.until !== NEVER && was.until !== NEVER && is.what !== was.what;
+  const takes = !swaps && was.until < is.until;
+  const endsSeat = takes && row.table === SEAT;
   return {
     row,
     now,
-    step: swaps ? "swap" : was.until > is.until ? "give" : "rest",
-    takes: !swaps && was.until < is.until,
+    step: swaps ? "swap" : was.until > is.until ? "give" : endsSeat ? "remove" : "rest",
+    takes,
   };
 }
 
@@ -296,9 +303,9 @@ const textsIn = (images: readonly RowImage[], column: string) =>
 interface Seat {
   readonly id: string;
   readonly userId: string;
-  /** It gives access now, or did before the import. */
+  /** The row as it is now, or as this undo puts it back. */
+  readonly at: "now" | "before";
   readonly isOpen: boolean;
-  readonly isOpenNow: boolean;
 }
 type MembersOf = ReadonlyMap<string, readonly Seat[]>;
 
@@ -325,19 +332,14 @@ async function readMembers(
       .from(organizationMemberships)
       .where(inArray(organizationMemberships.organizationId, ids));
     for (const { id, organizationId, userId, fields } of found)
-      add(organizationId ?? "", {
-        id,
-        userId,
-        isOpen: isOpenSeat(fields),
-        isOpenNow: isOpenSeat(fields),
-      });
+      add(organizationId ?? "", { id, userId, at: "now", isOpen: isOpenSeat(fields) });
   });
   // Seats as they will be again: their team may be another one now.
   for (const { table, id, before } of rows) {
     const team = text(before?.["organizationId"]);
     const userId = text(before?.["userId"]);
     if (table === SEAT && team !== null && userId !== null && teams.has(team))
-      add(team, { id, userId, isOpen: isOpenSeat(before?.["fields"]), isOpenNow: false });
+      add(team, { id, userId, at: "before", isOpen: isOpenSeat(before?.["fields"]) });
   }
   return membersOf;
 }
@@ -452,20 +454,29 @@ async function blockedAccounts(
   return new Set(wanted.filter((_, index) => verdicts[index]));
 }
 
-/** The seats that will give a team's grant to somebody: not those this undo ends. */
+/**
+ * The seats a grant finds in the team it goes back to, once the undo is through. A row of
+ * the import counts as it was before, and one that stays or was never touched as it is now.
+ */
 function holdersOf(
   item: InState,
   membersOf: MembersOf,
-  added: ReadonlySet<string>,
+  seatIds: ReadonlySet<string>,
+  staying: ReadonlySet<string>,
 ): readonly Seat[] {
+  const isPutBack = ({ id }: Seat) => seatIds.has(id) && !staying.has(rowKey({ table: SEAT, id }));
   return textsIn(item.row.before === null ? [] : [item.row.before], "organizationId").flatMap(
-    (team) => (membersOf.get(team) ?? []).filter((seat) => seat.isOpen && !added.has(seat.id)),
+    (team) =>
+      (membersOf.get(team) ?? []).filter(
+        (seat) => seat.isOpen && (seat.at === "before") === isPutBack(seat),
+      ),
   );
 }
 
 /**
- * The restores that would give something to somebody on the block list. A grant that names
- * only a team counts when everybody with a seat there is on it: else the others need it.
+ * The restores about somebody on the block list. Only the old state counts: taking a row
+ * from them to give it back to somebody else is fine. A grant that names only a team is
+ * about them when everybody with a seat there is on the list: else the others need it.
  */
 function blockedAmong(
   items: readonly Planned[],
@@ -473,7 +484,10 @@ function blockedAmong(
   holders: (item: InState) => readonly Seat[],
 ) {
   const isAbout = (item: Planned) => {
-    const named = namedIn(item);
+    const named =
+      item.row.table === USER
+        ? [item.row.id]
+        : textsIn(item.row.before === null ? [] : [item.row.before], "userId");
     if (named.length > 0) return named.some((id) => blockedIds.has(id));
     const seats = item.row.table === GRANT ? holders(item) : [];
     return seats.length > 0 && seats.every((seat) => blockedIds.has(seat.userId));
@@ -519,15 +533,9 @@ async function addressesFree(db: Reader, items: readonly Planned[]) {
   return { free: [...free], taken: new Set(wanted.flatMap(({ id }) => (free.has(id) ? [] : id))) };
 }
 
-/** Teams with a live grant that isn't one of these. */
-async function teamsInUse(
-  db: Reader,
-  teams: readonly string[],
-  ours: ReadonlySet<string>,
-  nowMs: number,
-  lock: boolean,
-) {
-  const inUse = new Set<string>();
+/** The live grants of these teams, by team. */
+async function liveGrants(db: Reader, teams: readonly string[], nowMs: number, lock: boolean) {
+  const byTeam = new Map<string, readonly string[]>();
   await serial(chunks([...new Set(teams)].toSorted(), 500), async (ids) => {
     const query = db
       .select({
@@ -538,18 +546,37 @@ async function teamsInUse(
       .from(entitlements)
       .where(and(inArray(entitlements.organizationId, ids), isNull(entitlements.deletedAt)));
     for (const { id, organizationId, expiresAt } of await (lock ? query.for("share") : query))
-      if (
-        organizationId !== null &&
-        !ours.has(id) &&
-        (expiresAt === null || expiresAt.getTime() > nowMs)
-      )
-        inUse.add(organizationId);
+      if (organizationId !== null && (expiresAt === null || expiresAt.getTime() > nowMs))
+        byTeam.set(organizationId, [...(byTeam.get(organizationId) ?? []), id]);
   });
-  return inUse;
+  return byTeam;
 }
-const endedSeats = (items: readonly Planned[]) =>
-  items.filter((item) => kindOf(item.row) === "end_seat");
-const teamOf = (item: Planned) => text(item.now["organizationId"]) ?? "";
+
+/** The team in which this undo ends a seat that is open now, or null. */
+function teamLeft(item: Planned) {
+  if (item.row.table !== SEAT || !isOpenSeat(item.now["fields"])) return null;
+  const { before } = item.row;
+  const isSame =
+    before !== null &&
+    isOpenSeat(before["fields"]) &&
+    ["userId", "organizationId"].every((column) => before[column] === item.now[column]);
+  return isSame ? null : text(item.now["organizationId"]);
+}
+
+/** That team has a live grant the undo doesn't settle. A blocked person's seat ends anyway. */
+function leavesTeamInUse(
+  item: Planned,
+  live: ReadonlyMap<string, readonly string[]>,
+  isSettled: (grantId: string) => boolean,
+  isBlockedId: (id: string) => boolean,
+) {
+  const team = teamLeft(item);
+  if (team === null || isBlockedId(text(item.now["userId"]) ?? "")) return false;
+  return (live.get(team) ?? []).some((id) => !isSettled(id));
+}
+
+const idsIn = (rows: readonly UndoRow[], table: UndoRow["table"]) =>
+  new Set(rows.flatMap((row) => (row.table === table ? [row.id] : [])));
 
 const refOf = ({ row: { table, id } }: { readonly row: UndoRow }): RowRef => ({ table, id });
 
@@ -564,10 +591,8 @@ interface Whole {
   readonly all: readonly UndoRow[];
   readonly nowMs: number;
   readonly formerEmails: FormerEmails;
-  /** Seats the import added, which this undo ends. */
-  readonly added: ReadonlySet<string>;
-  /** Grants of the import that this undo settles. */
-  readonly ours: ReadonlySet<string>;
+  /** The keys of the import's rows that stay as they are now, whatever the reason. */
+  readonly staying: ReadonlySet<string>;
 }
 interface Prepared {
   readonly whole: Whole;
@@ -594,36 +619,6 @@ function gaveMore({ row, now }: Pick<Left, "row" | "now">, nowMs: number) {
   if (was.until === NEVER) return false;
   const is = now === null ? null : gives(row.table, now, nowMs);
   return is === null || was.until > is.until || was.what !== is.what;
-}
-
-/**
- * The rows that stay because they would take something from somebody who may not have back
- * all they had. That is everybody a row reaches that this undo doesn't put back. A row that
- * moved and stays for that reason isn't given back either, so those who had it wait too.
- */
-function keepFor(
-  open: readonly Planned[],
-  notBack: readonly (readonly string[])[],
-  has: (item: Planned) => readonly string[],
-  had: (item: Planned) => readonly string[],
-  isBlockedId: (id: string) => boolean,
-) {
-  // Nothing stays for the sake of somebody on the block list. A grant that names them and
-  // their team can stay for a colleague, who gets in through it as well.
-  const waiting = new Set(notBack.flat().filter((id) => !isBlockedId(id)));
-  const kept = new Set<Planned>();
-  const takers = open.filter(takesAway);
-  let before = -1;
-  while (before !== kept.size) {
-    before = kept.size;
-    for (const item of takers) {
-      if (kept.has(item) || !has(item).some((id) => waiting.has(id))) continue;
-      kept.add(item);
-      if (item.step !== "swap") continue;
-      for (const id of had(item)) if (!isBlockedId(id)) waiting.add(id);
-    }
-  }
-  return kept;
 }
 
 /** Reads every row and writes nothing. */
@@ -670,17 +665,6 @@ async function prepare(
   const peopleOf = (item: Pick<Left, "row" | "now">) =>
     peopleIn(item.row.table, statesOf(item), membersOf);
 
-  const ours = new Set(
-    rows
-      .filter((row) => row.table === GRANT && !left.some((item) => item.row === row))
-      .map((row) => row.id),
-  );
-  const inUse = await teamsInUse(db, endedSeats(items).map(teamOf), ours, nowMs, false);
-  const isInUse = (item: Planned) => endedSeats([item]).length > 0 && inUse.has(teamOf(item));
-  for (const { row, now } of items.filter(isInUse)) left.push({ row, now, reason: "in_use" });
-  const usable = items.filter((item) => !isInUse(item));
-  const added = new Set(endedSeats(usable).map(({ row }) => row.id));
-
   const lookup = blockListLookup(await readBlockList(db), key, Date.now());
   const formerEmails = formerEmailsIn(rows);
   const everybodyIn = (list: readonly InState[]) =>
@@ -699,36 +683,83 @@ async function prepare(
       }),
     ),
   );
-  const holders = (item: InState) => holdersOf(item, membersOf, added);
-  const blocked = blockedAmong(usable, blockedIds, holders);
-  const isNotRestored = (item: Planned) => blocked.get(rowKey(item.row))?.restored === "nothing";
+  const isBlockedId = (id: string) => blockedIds.has(id);
 
-  const restorable = usable.filter((item) => !isNotRestored(item));
-  const { free, taken } = await addressesFree(db, restorable);
-  const isTaken = (item: Planned) => item.row.table === USER && taken.has(item.row.id);
-  for (const { row, now } of restorable.filter(isTaken))
-    left.push({ row, now, reason: "address_taken" });
-  const possible = restorable.filter((item) => !isTaken(item));
-  const kept = keepFor(
-    possible,
-    [...left, ...usable.filter(isNotRestored)]
-      .filter((item) => gaveMore(item, nowMs))
-      .map(peopleOf),
-    (item) => peopleIn(item.row.table, [item.now], membersOf),
-    (item) =>
-      peopleIn(item.row.table, item.row.before === null ? [] : [item.row.before], membersOf),
-    (id) => blockedIds.has(id),
+  // The rows that stay as they are now. One that stays can be the reason for another: a
+  // grant that stays needs the seats of its team, and whoever may have lost something keeps
+  // what the import gave them. So this goes round until nothing is added. It only ever
+  // adds rows, so it ends.
+  const staying = new Set(left.map(({ row }) => rowKey(row)));
+  const open = () => items.filter(({ row }) => !staying.has(rowKey(row)));
+  const leave = (item: Planned, reason: LeftReason) => {
+    staying.add(rowKey(item.row));
+    left.push({ row: item.row, now: item.now, reason });
+  };
+  const seatIds = idsIn(rows, SEAT);
+  const grantIds = idsIn(rows, GRANT);
+  const holders = (item: InState) => holdersOf(item, membersOf, seatIds, staying);
+  const notRestored: Planned[] = [];
+  const withhold = () => {
+    const blocked = blockedAmong(open(), blockedIds, holders);
+    for (const item of open()) {
+      if (blocked.get(rowKey(item.row))?.restored !== "nothing") continue;
+      staying.add(rowKey(item.row));
+      notRestored.push(item);
+    }
+  };
+  withhold();
+  const { free, taken } = await addressesFree(db, open());
+  for (const item of open())
+    if (item.row.table === USER && taken.has(item.row.id)) leave(item, "address_taken");
+
+  const live = await liveGrants(
+    db,
+    items.flatMap((item) => teamLeft(item) ?? []),
+    nowMs,
+    false,
   );
-  const open = possible.filter((item) => !kept.has(item));
+  const isSettled = (id: string) => grantIds.has(id) && !staying.has(rowKey({ table: GRANT, id }));
+  const has = (item: Planned) => peopleIn(item.row.table, [item.now], membersOf);
+  const had = (item: Planned) =>
+    peopleIn(item.row.table, item.row.before === null ? [] : [item.row.before], membersOf);
+  const kept: Planned[] = [];
+  let before = -1;
+  while (before !== staying.size) {
+    before = staying.size;
+    withhold();
+    for (const item of open())
+      if (leavesTeamInUse(item, live, isSettled, isBlockedId)) leave(item, "in_use");
+    // Whoever may not have back all they had. Nothing stays for the sake of somebody on the
+    // block list, but a grant that names them and their team can stay for a colleague.
+    const waiting = new Set(
+      [
+        ...[...left, ...notRestored].filter((item) => gaveMore(item, nowMs)).map(peopleOf),
+        // A row that moved and stays isn't given back to those who had it.
+        ...kept.filter((item) => item.step === "swap").map(had),
+      ]
+        .flat()
+        .filter((id) => !isBlockedId(id)),
+    );
+    for (const item of open()) {
+      if (!takesAway(item) || !has(item).some((id) => waiting.has(id))) continue;
+      staying.add(rowKey(item.row));
+      kept.push(item);
+    }
+  }
 
   // Whoever makes room for somebody's address goes before them.
-  const rank = (item: Planned) =>
-    item.row.table === USER && free.includes(item.row.id) ? free.indexOf(item.row.id) : free.length;
+  // And a seat goes after the grants: see `remove` at the top.
+  const rank = ({ row }: Planned) => {
+    if (row.table === USER && free.includes(row.id)) return free.indexOf(row.id);
+    return free.length + Number(row.table === SEAT);
+  };
+  const toWrite = open();
   const inStep = (step: UndoStep) =>
-    open.filter((item) => item.step === step).toSorted((a, b) => rank(a) - rank(b));
+    toWrite.filter((item) => item.step === step).toSorted((a, b) => rank(a) - rank(b));
   const groups = swapGroups(inStep("swap"), membersOf);
   const covering = new Map<string, UndoRow[]>();
-  const known = new Set(left.map(({ row }) => rowKey(row)));
+  // Rows that already give less than before are known. All others may get worse meanwhile.
+  const known = new Set(left.filter((item) => gaveMore(item, nowMs)).map(({ row }) => rowKey(row)));
   for (const item of all.filter(({ row }) => row.before !== null && !known.has(rowKey(row))))
     for (const id of new Set(peopleOf(item)))
       covering.set(id, [...(covering.get(id) ?? []), item.row]);
@@ -746,27 +777,22 @@ async function prepare(
   );
   const isBlockedItem = (item: Pick<Left, "row" | "now">) =>
     namedIn(item).some((id) => blockedIds.has(id));
-  const leftKeys = new Set([...left, ...kept].map(({ row }) => rowKey(row)));
+  const blockedRows = new Map(blockedAmong(toWrite, blockedIds, holders));
+  for (const { row } of notRestored)
+    blockedRows.set(rowKey(row), Object.assign(refOf({ row }), { restored: "nothing" } as const));
   /** What gives access again after this undo, or already does. */
-  const back = all.filter(
-    (item) =>
-      item.row.before !== null &&
-      !leftKeys.has(rowKey(item.row)) &&
-      blocked.get(rowKey(item.row))?.restored !== "nothing",
-  );
+  const back = all.filter(({ row }) => row.before !== null && !staying.has(rowKey(row)));
   const importedAt = options.importedAt;
   const seatsOfBlocked = new Set(
     back
       .filter(({ row }) => row.table === GRANT && row.before !== null)
       .filter(({ row }) => gives(GRANT, row.before ?? {}, nowMs).until !== NEVER)
       .flatMap((item) =>
-        holders(item).flatMap((seat) =>
-          seat.isOpenNow && blockedIds.has(seat.userId) ? [seat.id] : [],
-        ),
+        holders(item).flatMap((seat) => (blockedIds.has(seat.userId) ? [seat.id] : [])),
       ),
   );
   return {
-    whole: { all: rows, nowMs, formerEmails, added, ours },
+    whole: { all: rows, nowMs, formerEmails, staying },
     check: {
       rows: rows.length,
       done,
@@ -785,12 +811,12 @@ async function prepare(
           }),
         )
         .toSorted((a, b) => Number(b.gaveMore) - Number(a.gaveMore)),
-      kept: [...kept].map((item) => Object.assign(refOf(item), { blocked: isBlockedItem(item) })),
+      kept: kept.map((item) => Object.assign(refOf(item), { blocked: isBlockedItem(item) })),
       people: {
         all: everybodyIn(all).size,
         leftAlone: everybodyIn([...left, ...kept]).size,
       },
-      blocked: [...blocked.values()],
+      blocked: [...blockedRows.values()],
       blockedSeats: [...seatsOfBlocked].map((id) => ({ table: SEAT, id })),
       endedSince: back
         .filter(({ row }) => {
@@ -882,7 +908,7 @@ async function writeBatch(
   db: EggheadDatabase,
   { rows, reliesOn }: Batch,
   columns: Columns,
-  { all, nowMs, formerEmails, added, ours }: Whole,
+  { all, nowMs, formerEmails, staying }: Whole,
 ) {
   const key = suppressionKey();
   return db.transaction(async (tx) => {
@@ -916,17 +942,35 @@ async function writeBatch(
     }
     const membersOf = await readMembers(
       tx,
-      open.flatMap((item) =>
-        item.row.table === GRANT && namedIn(item).length === 0 ? [statesOf(item)] : [],
-      ),
+      open.flatMap((item) => (item.row.table === GRANT ? [statesOf(item)] : [])),
       all,
     );
-    const holders = (item: InState) => holdersOf(item, membersOf, added);
-    const restores = open.filter(({ row }) => row.before !== null);
+    const live = await liveGrants(
+      tx,
+      open.flatMap((item) => teamLeft(item) ?? []),
+      nowMs,
+      true,
+    );
+    // Somebody may have changed a row since the last look at everything. It stays, too.
+    const members = new Set([...membersOf.values()].flat().map(({ id }) => id));
+    const grantsThere = new Set([...live.values()].flat());
+    const seatRows = all.filter(({ table, id }) => table === SEAT && members.has(id));
+    const grantRows = all.filter(({ table, id }) => table === GRANT && grantsThere.has(id));
+    const found = new Map([
+      ...(await readRows(tx, seatRows)),
+      ...(await readRows(tx, grantRows, true)),
+    ]);
+    const changed = [...seatRows, ...grantRows].filter(
+      (row) => stateOf(row, found.get(rowKey(row)) ?? null) === "changed",
+    );
+    const stayingNow = new Set([...staying, ...changed.map(rowKey)]);
+    const seatIds = idsIn(all, SEAT);
+    const grantIds = idsIn(all, GRANT);
+    const holders = (item: InState) => holdersOf(item, membersOf, seatIds, stayingNow);
     const blockedIds = await blockedAccounts(
       tx,
-      restores.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
-      restores,
+      open.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
+      open,
       formerEmails,
       (people) => peopleBlocked(tx, people, key),
     );
@@ -934,8 +978,10 @@ async function writeBatch(
     // The start check had nobody on the block list here. Others may depend on their rows.
     if ([...blocked.values()].some(({ restored }) => restored === "nothing"))
       throw new UndoRowChangedError("somebody came onto the block list while the undo ran");
-    const inUse = await teamsInUse(tx, endedSeats(open).map(teamOf), ours, nowMs, true);
-    if (inUse.size > 0)
+    const isSettled = (id: string) =>
+      grantIds.has(id) && !stayingNow.has(rowKey({ table: GRANT, id }));
+    const isBlockedId = (id: string) => blockedIds.has(id);
+    if (open.some((item) => leavesTeamInUse(item, live, isSettled, isBlockedId)))
       throw new UndoRowChangedError("a team got a grant of its own while the undo ran");
     await serial(open, (item) => writeRow(tx, item, columns));
     const written = await readRows(

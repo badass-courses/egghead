@@ -38,6 +38,8 @@ export function describeError(error: unknown) {
   const first = (key: string) =>
     chain.map((link) => Reflect.get(link, key)).find((value) => value !== undefined);
   const [errno, code, call] = [first("errno"), first("code"), first("syscall")];
+  if (String(code).startsWith("ERR_PARSE_ARGS"))
+    return "an option it doesn't know, or one without its value: run it without options for the usage";
   if (call !== undefined && code !== undefined && !RETRY_CODES.has(code))
     return `file or system error ${String(code)} (${String(call)})`;
   const id = [code, errno].filter((value) => value !== undefined).join(" ");

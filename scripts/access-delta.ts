@@ -43,7 +43,7 @@
 import { createHash } from "node:crypto";
 import { captureUndo } from "../apps/web/src/access/rails-access-delta-rollback";
 import { parseOnlyUsers, selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
-import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -114,6 +114,7 @@ import {
   type DeltaPass,
   MANAGED_TEAM_DATED,
 } from "./access-delta-run";
+import { saveImportCursor, undoFileOf, undoHasStarted, writePrivate } from "./access-delta-files";
 
 function usage(message?: string): never {
   if (message) console.error(`access-delta: ${message}`);
@@ -158,13 +159,6 @@ function firstBackingAcceptances(values: readonly string[]) {
   return Object.fromEntries(
     Object.entries(accepted).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   );
-}
-
-async function writePrivate(file: string, content: string) {
-  const temp = `${file}.tmp`;
-  await writeFile(temp, content, { mode: 0o600 });
-  await chmod(temp, 0o600);
-  await rename(temp, file);
 }
 
 /** The git work tree `dir` sits in, or null. Walks up to the filesystem root. */
@@ -530,16 +524,9 @@ async function main() {
     );
   }
   if (mode === "resume" && !existingCursor) usage(`--resume: no cursor.json in ${outDir}`);
-  // access:delta:rollback writes this file before its first batch.
-  if (
-    mode === "resume" &&
-    (await stat(`${cursorPath}.rollback.json`).then(
-      () => true,
-      () => false,
-    ))
-  ) {
+  if (mode !== "dry-run" && (await undoHasStarted(cursorPath))) {
     usage(
-      `--resume: this import was undone, or its undo is running (${cursorPath}.rollback.json); dry-run into a NEW --out folder`,
+      `--${mode}: this import was undone, or its undo is running (${undoFileOf(cursorPath)}); dry-run into a NEW --out folder`,
     );
   }
   const analysisNowMs = analysisClockMs(railsExport, nowOverride);
@@ -694,7 +681,7 @@ async function main() {
         cursor = existingCursor;
       } else {
         cursor = newCursor(plan, generatedAt);
-        await writePrivate(cursorPath, `${JSON.stringify(cursor)}\n`);
+        await saveImportCursor(cursorPath, cursor);
       }
       const result = await applyAndVerify(db, railsExport, plan.ops, cursor, {
         batchSize,
@@ -706,7 +693,7 @@ async function main() {
         analysisNowMs,
         readOptions,
         analyzeOptions,
-        saveCursor: (next) => writePrivate(cursorPath, `${JSON.stringify(next)}\n`),
+        saveCursor: (next) => saveImportCursor(cursorPath, next),
       }).catch((error: unknown) => {
         // R5 r3 B2: tag the phase so a lock conflict reports the right rerun.
         throw error instanceof VerificationReadError ? error : new ApplyBatchError(error);

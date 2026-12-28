@@ -219,58 +219,89 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 `access:delta:rollback` gives people back the access they had before the import. It works in batches of `--batch-size` rows (default 10), one transaction each, because PlanetScale ends a transaction after 20 seconds.
 
+**Before you start:** stop the import, if it still runs. Then set these in one shell, the way the import had them when it was applied:
+
+```sh
+OUT="$WORK/flip"        # the --out folder of the import you want to undo
+export TZ=UTC EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL"
+# EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the same key as for the import.
+```
+
+**1. Dry run.** It writes nothing to the database:
+
+```sh
+pnpm access:delta:rollback --plan "$OUT/plan.json" --applied "$OUT/cursor.json"
+```
+
+**2. Read the line that starts with `Left alone:`,** as described below. Above 5 percent, stop and ask the desk.
+
+**3. The real run.** Both values come from the plan you just looked at:
+
+```sh
+pnpm access:delta:rollback --plan "$OUT/plan.json" --applied "$OUT/cursor.json" --apply \
+  --expect-plan "$(jq -r .planSha256 "$OUT/plan.json")" \
+  --confirm-database "$(jq -r .database "$OUT/plan.json")"
+```
+
+Was the import a canary with `--only-users`? Then add the same `--only-users <file>` to both commands. An import made with another file is refused.
+
+**4. Look at the exit code** (`echo $?`) and go on with the table below.
+
 **What comes back, and what stays:**
 
 - Every row the import changed gets back all the columns it had, times and JSON included. Grants the import added are deleted, and seats it added are ended the way the import ends one.
 - **People and teams the import created stay**, and the private file lists them. Without a grant they give nothing, the next import finds them again by their Rails id, and somebody may have bought something with such an account since.
 - A sign-in since the import counts as no change: `emailVerified` may have got a date or a later one, and it keeps that. When the undo gives somebody their old address back, that address also gets its own old date back, because the new one is proof for the other address. An earlier or an empty date is a change like any other. An import from before this rule has no hash for it in its cursor, so there a sign-in leaves that person's row alone.
-- **A row that changed since the import stays as it is now**, for example because the plan renewed: that date is newer than the import. If the row now gives less than before the import, the people it reaches also lose nothing else in this undo, and they still get what gives them more.
-- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. The exception is a grant of theirs that names their team too: it lets the whole team in, so it stays when a colleague may lose nothing else. All of it is listed. The grant of a team comes back when somebody in it is not on the list, and the seats of those who are come first in the output (`blockedSeats`).
+- **A row that changed since the import stays as it is now**, for example because the plan renewed: that date is newer than the import. If the row now gives less than before the import, the people it reaches also lose nothing else in this undo, and they still get what gives them more. A row that gives as much as before, or more, holds nothing back.
+- Somebody on the block list gets nothing back: no grant, no longer end, no seat and no address. What the import added for them is still removed, and an old state that only gives less is still put back. The exception is a grant of theirs that names their team too: it lets the whole team in, so it stays when a colleague may lose nothing else. All of it is listed. A grant that the import moved from somebody else to them goes back. The grant of a team comes back when somebody who has a seat there after the undo is not on the list, and the seats of those who are are listed (`blockedSeats`). A seat the import added or opened for them ends, also when their team is in use.
 
 **The order.** Nobody who has access both before and after the import is without it at any point where the run can stop:
 
 1. `give`: rows whose old state gives more.
 2. `swap`: rows that gave access to somebody or something else. Those that reach the same people change in one transaction, also when that is more than a batch.
 3. `rest`: rows whose old state gives less or the same.
-4. `remove`: what the import added.
+4. `remove`: first the grants the import added, then the seats it opened. A grant that is renewed until its turn then still finds its seats.
 
-**First dry-run, and read the first line.** It says how many rows and people would be left alone, out of how many, and why. **Above about 5 percent of either, stop and ask the desk before `--apply`.** A few renewals are normal. Many changed rows mean that something else wrote to them, and then most people don't get their old access back from this command. The real run prints the same line before it writes.
+**The line `Left alone:`** says how many rows and people would be left alone, out of how many, and why. **Above about 5 percent of either, stop and ask the desk before `--apply`.** A few renewals are normal. Many changed rows mean that something else wrote to them, and then most people don't get their old access back from this command. The real run prints the same line before it writes. If it also names seats that have to be ended after the undo, leave them alone until then: a seat you end now counts as a row somebody changed.
 
 The private file `<cursor>.rollback-check.json` (a dry run) or `<cursor>.rollback.json` names every row. In `left`, rows that gave more before the import come first (`gaveMore`), because somebody could be missing access there:
 
 - `changed`: the row is neither as before the import nor as the import left it, or it is gone;
 - `team_handed_over`: CourseBuilder runs that team now;
 - `address_taken`: somebody else has the address this person had;
-- `in_use`: a seat the import added, in a team with a live grant that this undo doesn't settle, for example because the import never touched it.
+- `in_use`: a seat the import opened, in a team with a live grant that this undo doesn't settle: one the import never touched, one that changed since, or one that stays.
 
 `kept` has the rows that stay because of those: taking them away could leave somebody without access they had before. `endedSince` has grants whose old end has passed since the import. They come back, and they give nothing any more.
 
 Every batch locks its rows and looks at all of this again. When something moved, that batch writes nothing, and the command looks at everything again and goes on. After five times in a row without a batch in between, it stops with exit 3. **To go on after a stop, run the same command again.** What is left is read from the database, not from the file.
 
-| Exit | What it means                                                                                                                                                             | What to do                                         |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| 0    | Everybody has their access of before the import, and the accounts and teams it created stayed. For a dry run it only means the real run can start: nothing is undone yet. | After a real run: the comparison below.            |
-| 1    | Refused before the first batch; this run wrote nothing.                                                                                                                   | Read the message. For `group_too_large` see below. |
-| 2    | Finished, but some rows stayed as they are, or somebody is on the block list.                                                                                             | Go through the list, see below.                    |
-| 3    | Stopped partway: `--max-batches`, something that kept moving, an import that is still writing, or an error. The batches before it stay.                                   | Dry-run to see what is left, then run it again.    |
-| 75   | A lock conflict, a timeout or a lost connection. That batch normally wrote nothing. If the connection went right at a commit it may have; the next run sees that itself.  | Run the same command again.                        |
+| Exit | What it means                                                                                                                                                                                                                            | What to do                                                                                                                                     |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Everybody has their access of before the import, and the accounts and teams it created stayed. For a dry run it only means the real run can start: nothing is undone yet, and rows can still be left alone. `Left alone:` says how many. | After a real run: the comparison below.                                                                                                        |
+| 1    | Refused before the first batch; this run wrote nothing. Unless an earlier run of the undo wrote something, the import can still go on with `--resume`.                                                                                   | Read the message. For `group_too_large` see below.                                                                                             |
+| 2    | Finished, but some rows stayed as they are, or somebody is on the block list.                                                                                                                                                            | Go through the list, see below.                                                                                                                |
+| 3    | Stopped partway: `--max-batches`, something that kept moving, an import that is still writing, or an error. The batches before it stay.                                                                                                  | Dry-run to see what is left, then run it again.                                                                                                |
+| 75   | A lock conflict, a timeout or a lost connection. That batch normally wrote nothing. If the connection went right at a commit it may have; the next run sees that itself.                                                                 | Run the same command again. After the second time in a row at the same place, add `--batch-size 3`. If that doesn't help either, ask the desk. |
 
-**After exit 2, go through the list in the private file (`end`), in this order:**
+**After exit 2, go through the list in the private file (`end`), in this order.** The file has the ids. There is no command that ends one seat or repairs one grant, so where it says "to the desk", hand over the table, the id and the reason, and don't write a database update of your own.
 
-1. `blockedSeats`: end each seat by hand. That person asked to be erased and would have access through their team.
-2. `left` with `gaveMore`: look up the plan at Stripe. If it runs and the person is without access, repair their grant through the grant writer. If it ended, the row is right.
-3. `team_handed_over`: leave it, CourseBuilder decides there. `in_use`: the seat gives access through a grant that stays. End it by hand only if that person doesn't belong in the team.
-4. `address_taken`: ask the desk. Two accounts claim one address, and a person has to say whose it is.
-5. `kept` with `blocked`: the import added it for somebody on the block list, and a colleague gets in through it too. Give the colleague their own access back first, then end it by hand.
-6. The rest of `left` and `kept`: these people have at least what they had. Nothing is urgent, but `kept` can be more than they paid for, so write down who it is.
+**Never give access back to somebody on the block list,** also when their plan still runs at Stripe. They asked to be erased. Take that plan to the desk. Those rows have `blocked: true`.
+
+1. `blockedSeats`: to the desk, first of all. That person has access through their team now, and each of these seats has to be ended.
+2. `left` with the reason `changed`, `gaveMore: true` and `blocked: false`: look up the plan at Stripe. If it runs and the person is without access, take the grant to the desk. If it ended, the row is right.
+3. `team_handed_over`: leave it, CourseBuilder decides there.
+4. `in_use`: the seat gives access through a grant that stays. Leave it, unless that person doesn't belong in the team. Then: to the desk.
+5. `address_taken`: to the desk. Two accounts claim one address, and a person has to say whose it is.
+6. `kept` with `blocked: true`: to the desk. The import gave it to somebody on the block list, and a colleague gets in through it too. The colleague needs their own access back first, and then this one has to be ended.
+7. The rest of `left` and `kept`: these people have at least what they had. Nothing is urgent, but `kept` can be more than they paid for, so write down who it is.
 
 **Never edit a row back to an old state, and never remove a handover marker, to make the undo run.** A renewal, a purchase or a handover is newer than the import and must stay. No option skips a row, because the undo already leaves such rows alone by itself.
 
-**`group_too_large`** means more than 40 rows would have to change in one transaction, and PlanetScale could end that. Nothing is written for anybody. Don't work around it by changing rows. Give the list to the desk: the limit is `UNDO_MAX_GROUP`, and raising it needs a timing on a test database first, because forty rows took about ten of the 20 seconds.
+**`group_too_large`** means more than 40 rows would have to change in one transaction, and PlanetScale could end that. Nothing is written for anybody. Don't work around it by changing rows. Give the list to the desk, it is in `<cursor>.rollback-check.json`. The limit is `UNDO_MAX_GROUP`, and raising it needs a timing on a test database first, because forty rows took about ten of the 20 seconds.
 
-**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and settle what it finds.
+**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
 
-**One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks: the undo stops with exit 3 when the import's cursor changes, and `--resume` refuses once an undo has started (`<cursor>.rollback.json`).
+**One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks. The undo looks at the import's cursor before every batch and once more at the end, and stops with exit 3 when it changed. The import looks for the undo's file (`<cursor>.rollback.json`) before it starts and at every batch, and stops when it is there. Both only work in the same folder, and nothing notices a second undo.
 
 **Never apply or resume the old plan after an undo.** Always make a new dry run in a new folder.
 

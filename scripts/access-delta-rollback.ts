@@ -1,6 +1,6 @@
 // Dry-run by default. Uses the same target/write guards as access:delta. The exit codes
 // are in scripts/access-delta.md, "Undo an import".
-import { readFile, writeFile, rename, chmod } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { parseOnlyUsers } from "../apps/web/src/access/rails-access-delta-canary";
 import {
@@ -27,12 +27,7 @@ import {
   getEggheadMysqlPool,
 } from "../apps/web/src/db/local-docker";
 import { describeError, isRetryable } from "./access-delta-errors";
-
-async function writePrivate(file: string, value: unknown) {
-  await writeFile(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await chmod(`${file}.tmp`, 0o600);
-  await rename(`${file}.tmp`, file);
-}
+import { undoFileOf, writePrivate } from "./access-delta-files";
 
 function byReason(rows: readonly { readonly reason: string }[]) {
   const reasons: Record<string, number> = {};
@@ -48,7 +43,7 @@ function leftAlone({ left, kept, people, rows }: UndoCheck) {
   const count = left.length + kept.length;
   const reasons = Object.entries({
     ...byReason(left),
-    ...(kept.length === 0 ? {} : { connected: kept.length }),
+    ...(kept.length === 0 ? {} : { kept: kept.length }),
   });
   return (
     `Left alone: ${count} of ${rows} rows (${percent(count, rows)}%), ` +
@@ -62,7 +57,14 @@ function leftAlone({ left, kept, people, rows }: UndoCheck) {
 const seatsToEnd = ({ blockedSeats }: UndoCheck) =>
   blockedSeats.length === 0
     ? ""
-    : `End by hand: ${blockedSeats.length} seats of people on the block list, in teams whose grant comes back for the others (blockedSeats). `;
+    : `To be ended now, by the desk: ${blockedSeats.length} seats of people on the block list, in teams whose grant is back for the others (blockedSeats). `;
+
+/** Before the undo such a seat has to stay: ended now, it counts as a row somebody changed. */
+const firstLook = (check: UndoCheck) =>
+  leftAlone(check) +
+  (check.blockedSeats.length === 0
+    ? ""
+    : ` After the undo, ${check.blockedSeats.length} seats of people on the block list have to be ended (blockedSeats). Don't do it yet.`);
 
 /** Counts only, each one named here: the ids are in the private file. */
 function counts(check: UndoCheck) {
@@ -162,20 +164,33 @@ async function main() {
   const report = (result: object) => {
     console.log(JSON.stringify({ ...about, ...result }));
   };
-  const file = `${applied}.${values.apply ? "rollback" : "rollback-check"}.json`;
-  const save = (result: object) =>
-    writePrivate(file, { ...about, at: new Date().toISOString(), ...result });
+  // An import refuses to go on once the first of these is there. So a refused undo, which
+  // wrote nothing, says why in the second.
+  const undoFile = undoFileOf(applied);
+  const checkFile = `${applied}.rollback-check.json`;
+  const save = (file: string, result: object) =>
+    writePrivate(
+      file,
+      `${JSON.stringify({ ...about, at: new Date().toISOString(), ...result }, null, 2)}\n`,
+    );
+  /** An import that still runs, or goes on, would write behind this undo's back. */
+  const assertImportStopped = async () => {
+    if ((await readFile(applied, "utf8")) !== cursorText)
+      throw new UndoStoppedError(
+        "the cursor changed, so the import is still writing. Stop that first",
+      );
+  };
   const importedAt = Date.parse(plan.generatedAt);
   let start: UndoCheck | null = null;
   let progress: UndoProgress | null = null;
   try {
     if (!values.apply) {
       const check = await checkUndo(db, cursor.undoRows, { batchSize, importedAt });
-      await save({ start: check });
-      console.log(seatsToEnd(check) + leftAlone(check));
+      await save(checkFile, { start: check });
+      console.log(firstLook(check));
       report({ start: counts(check) });
       process.exitCode = undoExitCode(check, "check");
-      if (process.exitCode === 1) sayRefused(check, file);
+      if (process.exitCode === 1) sayRefused(check, checkFile);
       return;
     }
     const result = await undoImport(db, cursor.undoRows, {
@@ -184,19 +199,18 @@ async function main() {
       ...(maxBatches === undefined ? {} : { maxBatches }),
       onStart: (check) => {
         start = check;
-        console.log(seatsToEnd(check) + leftAlone(check));
+        console.log(firstLook(check));
       },
       onProgress: async (next) => {
         progress = next;
-        await save({ start, progress });
-        // An import that still runs, or goes on, would write behind this undo's back.
-        if ((await readFile(applied, "utf8")) !== cursorText)
-          throw new UndoStoppedError(
-            "the cursor changed, so the import is still writing. Stop that first",
-          );
+        await save(undoFile, { start, progress });
+        await assertImportStopped();
       },
     });
-    await save(result);
+    const isRefused = undoExitCode(result.start, result.end) === 1;
+    await save(isRefused ? checkFile : undoFile, result);
+    // Once more: it can have written after the last batch.
+    if (!isRefused) await assertImportStopped();
     const { batches, written, left } = result.progress;
     report({
       start: counts(result.start),
@@ -208,13 +222,13 @@ async function main() {
     });
     process.exitCode = undoExitCode(result.start, result.end);
     if (process.exitCode === 1) {
-      sayRefused(result.start, file);
+      sayRefused(result.start, checkFile);
     } else if (result.end === null) {
       console.error(`access-delta-rollback: stopped by --max-batches with ${left} rows left`);
     } else if (process.exitCode === 2) {
       console.error(
         `access-delta-rollback: finished, but not everybody has their access of before the import. ` +
-          `${seatsToEnd(result.end)}${leftAlone(result.end)} Look at "end" in ${file}`,
+          `${leftAlone(result.end)} ${seatsToEnd(result.end)}Look at "end" in ${undoFile}`,
       );
     }
   } catch (error) {
