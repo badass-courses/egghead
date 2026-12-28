@@ -238,7 +238,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     return id;
   };
   /** What a visitor gets. The address can change with the title. */
-  const site = async (id: string) => {
+  const site = async (id: string): Promise<"free" | "pro"> => {
     const slug = String((await stored(id))["slug"]);
     const page = await getLessonBySlug(slug);
     if (page?.id !== id) throw new Error(`egghead.io shows ${page?.id} at ${slug}`);
