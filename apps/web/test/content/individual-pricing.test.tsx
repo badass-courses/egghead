@@ -28,6 +28,9 @@ const mocks = vi.hoisted(() => ({
   ready: vi.fn(),
   production: vi.fn(),
   headers: vi.fn(),
+  writes: vi.fn(),
+  current: vi.fn(),
+  owned: vi.fn(),
 }));
 vi.mock("next/headers", () => ({
   headers: mocks.headers,
@@ -58,12 +61,12 @@ vi.mock("../../src/subscriptions/checkout", () => ({ createMembershipCheckout: m
 vi.mock("../../src/subscriptions/production", () => ({
   productionWriterRequested: mocks.production,
 }));
-vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: () => true }));
+vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: mocks.writes }));
 vi.mock("../../src/subscriptions/status", () => ({
-  getCurrentSubscriptionForUser: async () => null,
+  getCurrentSubscriptionForUser: mocks.current,
   hasLibraryAccess: mocks.coverage,
 }));
-vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: async () => null }));
+vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.owned }));
 vi.mock("../../src/subscriptions/billing", () => ({
   membershipIntervalLabel: (interval: string) => interval,
 }));
@@ -132,6 +135,9 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   mocks.user.mockResolvedValue(null);
   mocks.coverage.mockResolvedValue(false);
+  mocks.writes.mockReturnValue(true);
+  mocks.current.mockResolvedValue(null);
+  mocks.owned.mockResolvedValue(null);
   mocks.products.mockResolvedValue([product]);
   mocks.ready.mockReturnValue(true);
   mocks.production.mockReturnValue(true);
@@ -318,13 +324,71 @@ it("the notice names a way on only when it stands below it", async () => {
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   expect(await notice({ cancelled: "1" })).toBe("Checkout cancelled.");
   expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
-  // A member has the plans right there.
+  // A member has the plans right there, and with sign-up on they need no link either.
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   mocks.user.mockResolvedValue({ id: "member" });
   expect(await notice({ cancelled: "1" })).toBe(
     "Checkout cancelled. Choose a billing option to try again.",
   );
   expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
 });
+it.each([
+  ["they have access", () => mocks.coverage.mockResolvedValue(true), "already has access"],
+  [
+    "their team has more members than seats",
+    () => {
+      const team = { id: "team", capacityReviewRequired: true };
+      mocks.current.mockResolvedValue(team);
+      mocks.owned.mockResolvedValue(team);
+    },
+    "Choose who keeps a seat",
+  ],
+  ["no plan is on sale", () => mocks.products.mockResolvedValue([]), "options are unavailable", {}],
+  // Closed between the page's first check and its last.
+  [
+    "sales close just then",
+    () => mocks.writes.mockReturnValueOnce(true).mockReturnValue(false),
+    "New memberships are closed.",
+  ],
+  [
+    "they asked for a plan we don't sell",
+    () => {},
+    "That billing option is unavailable",
+    { plan: "weekly" },
+  ],
+] as [string, () => void, string, Record<string, string>?][])(
+  "a member who comes back isn't told to choose when no plans are shown: %s",
+  async (_when, arrange, shows, query = { plan: "quarterly" }) => {
+    apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    mocks.user.mockResolvedValue({ id: "member" });
+    arrange();
+    const html = await page({ checkout: "individual", ...query, cancelled: "1" });
+    expect(NOTICE.exec(html)?.[1]).toBe("Checkout cancelled.");
+    expect(html).toContain(shows);
+    expect(html).not.toContain('name="priceId"');
+  },
+);
+it("a signed-out buyer isn't sent back to pricing when sales have just closed", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  mocks.writes.mockReturnValueOnce(true).mockReturnValue(false);
+  const html = await page({ checkout: "individual", plan: "quarterly", error: "checkout-pending" });
+  expect(NOTICE.exec(html)?.[1]).toMatch(/Try again in a few minutes\.$/);
+  expect(html).not.toContain("Back to pricing");
+});
+it.each([null, { id: "member" }])(
+  "a repeated error that names other billing says so and shows no plans (%j)",
+  async (user) => {
+    apex();
+    mocks.user.mockResolvedValue(user);
+    const error = ["checkout", "billing-elsewhere"];
+    const html = await page({ checkout: "individual", plan: "quarterly", error });
+    expect(NOTICE.exec(html)?.[1]).toContain("You may already have an egghead subscription.");
+    expect(html).toContain('href="/checkout/support"');
+    expect(html).not.toContain('name="priceId"');
+  },
+);
 it("the way back keeps a page of ours to return to, and drops any other", async () => {
   apex();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");

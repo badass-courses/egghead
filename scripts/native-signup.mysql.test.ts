@@ -1171,7 +1171,9 @@ function fakeStripe(
         metadataPriceId: order.priceId,
         metadataStripePriceId: order.stripePriceId,
         totalCents: order.discountKey ? 2000 : 2500,
-        ...(order.discountKey ? { discountKey: order.discountKey, quote: SIGNUP_QUOTE } : {}),
+        ...(order.discountKey
+          ? { discountKey: order.discountKey, quote: { ...SIGNUP_QUOTE, key: order.discountKey } }
+          : {}),
         // Stripe's own default is 24 hours.
         expiresAt:
           expiresAt && !hooks.dropsExpiry ? expiresAt : Math.floor(Date.now() / 1000) + 86_400,
@@ -1315,8 +1317,9 @@ const EXPIRED_LINK = { kind: "link_invalid" };
 const ALREADY_PAID = { kind: "refused", reason: "already-paid" };
 const PENDING = { kind: "refused", reason: "checkout-pending" };
 const OFFER_ENDED = { kind: "refused", reason: "offer-changed" } as const;
-/** The same offer as before, extended: another key at the same price. */
+/** One sale before it was extended and after: another key at the same price. */
 const OLD_SALE = { ...SIGNUP_QUOTE, key: "e".repeat(64) };
+const EXTENDED_SALE = { ...SIGNUP_QUOTE, key: "f".repeat(64) };
 
 void test("the same click sent again: the same payment page for two minutes, and nothing changes", async () => {
   const id = hmac(7201);
@@ -1520,6 +1523,22 @@ void test("the same click after its offer or price stopped holding: refused twic
   stripe.sessions[0] = { ...open, discountKey: null };
   assert.deepEqual(await click(stripe, minutes(1), { checks: changed })(link), EXPIRED_LINK);
   stripe.sessions[0] = open;
+  // The offer had ended at the first look. Since then the first click is opening a page.
+  looks.length = 0;
+  const opening = async () => {
+    await db.query(
+      "UPDATE egghead_NativeSignupIntent SET state = 'opening', sessionId = NULL WHERE identityHmac = ?",
+      [id],
+    );
+    return OFFER_ENDED;
+  };
+  const late = click(stripe, minutes(1), { checks: opening, seen: looks });
+  assert.deepEqual(await late(link), PENDING);
+  assert.deepEqual(looks, [open.id, ...Array.from({ length: 15 }, () => "opening")]);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'session_open', sessionId = ? WHERE identityHmac = ?",
+    [open.id, id],
+  );
   // Another Stripe Price behind the same total: the first click would replace that page.
   const repriced = async () => ({ ...MONTHLY, stripePriceId: "price_monthly_2" });
   assert.deepEqual(await click(stripe, minutes(1), { checks: repriced })(link), EXPIRED_LINK);
@@ -1563,11 +1582,16 @@ void test("three of the same click at once: one session, and all three get it", 
   assert.equal((await attemptOf(id))?.attempt, 1);
 });
 
-for (const [name, n, patch] of [
+for (const [name, n, patch, quote] of [
   ["that expired", 7203, { status: "expired" }],
   ["for another plan", 7213, { metadataPriceId: "egghead-pro-annual", totalCents: 25000 }],
-  ["under a sale extended since", 7215, { discountKey: OLD_SALE.key, quote: OLD_SALE }],
-] as [string, number, Partial<StripeSession>][])
+  [
+    "under a sale extended since",
+    7215,
+    { discountKey: OLD_SALE.key, quote: OLD_SALE, totalCents: 2000 },
+    EXTENDED_SALE,
+  ],
+] as [string, number, Partial<StripeSession>, typeof SIGNUP_QUOTE?][])
   void test(`the same click while the first one replaces a session ${name}: both get the new one`, async () => {
     const id = hmac(n);
     const seen: string[] = [];
@@ -1591,20 +1615,31 @@ for (const [name, n, patch] of [
     const old = { ...first, ...patch };
     stripe.sessions[0] = old;
     hold.until = old.id;
-    const link = issued(await issue(id, minutes(1)));
+    const link = issued(
+      await store.issueSignupCheckoutLink(writer, {
+        identityHmac: id,
+        emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+        now: minutes(1),
+        ...(quote ? { quote } : {}),
+      }),
+    );
     const reread = async (found: string) => {
       const session = stripe.sessions.find((one) => one.id === found);
       assert.ok(session);
       return session;
     };
-    const checks = async (quote?: { readonly key: string }) =>
-      quote?.key === OLD_SALE.key ? OFFER_ENDED : MONTHLY;
-    const send = click(stripe, minutes(1), { seen, reread, checks });
+    const checks = async (offer?: { readonly key: string }) =>
+      offer?.key === OLD_SALE.key
+        ? OFFER_ENDED
+        : { ...MONTHLY, ...(offer ? { discountKey: offer.key } : {}) };
+    const quotedCents = quote ? "2000" : "2500";
+    const send = click(stripe, minutes(1), { seen, reread, checks, quotedCents });
     const answers = await Promise.all([send(link), send(link)]);
     assert.equal(stripe.sessions.length, 2);
     const page = { kind: "redirect", url: stripe.sessions[1]?.url };
     assert.deepEqual(answers, [page, page]);
     assert.equal(stripe.sessions[0]?.status, "expired");
+    assert.equal(stripe.sessions[1]?.discountKey, quote?.key);
     // The repeat saw the old session on record, then none, then the new one.
     assert.deepEqual([...new Set(seen)], [old.id, "opening", stripe.sessions[1]?.id]);
   });

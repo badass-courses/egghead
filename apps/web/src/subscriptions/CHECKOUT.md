@@ -816,9 +816,9 @@ two minutes after a link is spent, the same link posted again leads to the payme
 page its first click opened (`repeatedSignupCheckout`). That only reads. The session
 must be this intent's and open, at the total on the button, with ten minutes left when
 the link was spent. The repeat also makes the first click's own checks again, so it
-never leads to a page that click withheld. If the buyer's address no longer leads to a
-new membership, they get the check-email page. If the price no longer holds, they are
-refused as before. And the session must sell exactly the plan and Stripe Price those
+only leads to a page whose offer and price hold at that moment. If the buyer's address
+no longer leads to a new membership, they get the check-email page. If the price no
+longer holds, they are refused as before. And the session must sell exactly the plan and Stripe Price those
 checks return. The offer they check is the session's own, because the click took the
 link's off the row. If that offer no longer holds, the repeat waits before it says so:
 the first click may be opening a page under a sale that was extended. While the first

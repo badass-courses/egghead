@@ -70,13 +70,17 @@ function ClosedMembershipPricing({
   );
 }
 
+/** A repeated `error` counts too: they may have paid elsewhere, whatever else went wrong. */
+const saysBillingElsewhere = (error: string | string[] | undefined) =>
+  [error].flat().includes("billing-elsewhere");
+
 function pricingNotice(
   query: Awaited<PricingProps["searchParams"]>,
   team: boolean,
   signupFormError: boolean,
   guestOfferChanged: boolean,
-  /** What stands below the notice: links instead of the plans, one of them to pricing. */
-  below: { readonly checkBilling: boolean; readonly startAgain: boolean },
+  /** What really stands below the notice: the plans, or the link back to pricing. */
+  below: { readonly plans: boolean; readonly startAgain: boolean },
 ) {
   const error = query["error"];
   if (team) {
@@ -88,7 +92,9 @@ function pricingNotice(
     if (query["expired"])
       return "Your previous checkout has closed. Review your team plan to continue.";
     if (query["cancelled"])
-      return "Checkout cancelled. Review your team and billing interval before continuing.";
+      return below.plans
+        ? "Checkout cancelled. Review your team and billing interval before continuing."
+        : "Checkout cancelled.";
   }
   if (guestOfferChanged)
     return "Your offer has changed or expired. Review the current price and confirm your email again to continue.";
@@ -97,7 +103,7 @@ function pricingNotice(
       ? "Enter a valid email address."
       : "Confirm your email address to continue.";
   if (error === "missing-email") return "Your account needs a valid email address before checkout.";
-  if (error === "billing-elsewhere")
+  if (saysBillingElsewhere(error))
     return "You may already have an egghead subscription. Check your membership or contact support before paying again.";
   if (error === "checkout-pending")
     return `Another checkout is still open or being processed. Try again in a few minutes${
@@ -106,9 +112,9 @@ function pricingNotice(
   if (error === "checkout-retry")
     return "We couldn’t start checkout just now. Please try again in a few minutes.";
   if (query["cancelled"])
-    return below.checkBilling
-      ? "Checkout cancelled."
-      : "Checkout cancelled. Choose a billing option to try again.";
+    return below.plans
+      ? "Checkout cancelled. Choose a billing option to try again."
+      : "Checkout cancelled.";
   return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
 }
 
@@ -242,14 +248,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     ? query["error"] !== undefined &&
       !signupFormError &&
       !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
-    : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
+    : individual && (saysBillingElsewhere(query["error"]) || (!user && interrupted));
   // A guest pays only through an emailed link, and its click finds or finishes the
   // checkout they already have. This one's link is spent, so show the way to a new one.
   const startAgain =
     nativeSignup &&
     !team &&
     interrupted &&
-    ![query["error"]].flat().includes("billing-elsewhere") &&
+    !saysBillingElsewhere(query["error"]) &&
     query["resume"] === undefined;
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
@@ -262,9 +268,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
   });
+  // These three show their own way on, and neither the plans nor the links.
+  const settled = panel === "current" || panel === "over-capacity" || panel === "closed";
   const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
-    checkBilling,
-    startAgain,
+    plans: panel === "options" && !checkBilling && !unavailablePlan,
+    startAgain: startAgain && checkBilling && !settled,
   });
 
   return (
