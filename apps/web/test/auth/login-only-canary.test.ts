@@ -3061,6 +3061,24 @@ it("a sign-in link with the marker already on it works at once, and a HEAD spend
   expect(fixture.sessions.size).toBe(2);
   assertPrivateLogs();
 });
+it("a sign-in link without its token or its address isn't sent back: it's answered at once", async () => {
+  await signIn(MEMBER);
+  const tokens = [...fixture.tokens.keys()];
+  const links = ["token", "email"].flatMap((name) =>
+    [null, ""].map((value) => {
+      const link = new URL(capturedLink());
+      if (value === null) link.searchParams.delete(name);
+      else link.searchParams.set(name, value);
+      return link.href;
+    }),
+  );
+  const answers = await Promise.all(links.map((link) => once("GET", link)));
+  expect(answers.map(({ status, headers }) => [status, headers.get("location")])).toEqual(
+    links.map(() => [302, `${BASE}/login?error=Verification`]),
+  );
+  expect([...fixture.tokens.keys()]).toEqual(tokens);
+  assertPrivateLogs();
+});
 const LESSON = `${BASE}/lessons/intro?a=1&b=two%20words%26more`;
 it.each<[string, (link: URL) => string, string]>([
   [
