@@ -12,6 +12,7 @@ import {
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
+import { openCheckout } from './open-checkout'
 import type { Client, Environment } from './requests'
 import {
 	assertSettled,
@@ -76,22 +77,25 @@ export async function runSignupCheckout(
 		live: true,
 	})
 	if (refusal) return refusal
-	const session = await stripe.checkout.sessions.create(
-		hostedSignupCheckout({
-			// Web reserves an expiry before every create. A request without one comes
-			// from a web release before that and must stay byte-identical on replay:
-			// only a discounted one was stamped with its attempt.
-			...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
-			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
-			signupIntentId: input.signupIntentId,
-			productId: PRO_PRODUCT,
-			priceId: input.priceId,
-			country: input.country,
-			stripePriceId: price,
-			customerId: customer.id,
-			origin: destination.origin,
-		}),
-		{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
+	const session = await openCheckout(interval, (back) =>
+		stripe.checkout.sessions.create(
+			hostedSignupCheckout({
+				// Web reserves an expiry before every create. A request without one comes
+				// from a web release before that and must stay byte-identical on replay:
+				// only a discounted one was stamped with its attempt.
+				...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
+				...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+				signupIntentId: input.signupIntentId,
+				productId: PRO_PRODUCT,
+				priceId: input.priceId,
+				country: input.country,
+				stripePriceId: price,
+				customerId: customer.id,
+				origin: destination.origin,
+				...back,
+			}),
+			{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
+		)
 	)
 	if (
 		!session.livemode ||
