@@ -82,6 +82,7 @@ import {
   findCbUsersByEmail,
 } from "../apps/web/src/access/rails-access-delta-store";
 import { exhaustedPlanIds, exhaustedSchema } from "../apps/web/src/access/access-bridge-model";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import { getEggheadDatabase } from "../apps/web/src/db/adapter";
 import {
@@ -124,6 +125,7 @@ function usage(message?: string): never {
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
+      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -216,6 +218,15 @@ async function readExhausted(file: string) {
   const text = await readFile(file, "utf8");
   return {
     list: exhaustedSchema.parse(JSON.parse(text)),
+    sha256: createHash("sha256").update(text).digest("hex"),
+  };
+}
+
+/** The people `--carry-bare-pro` names, and the sha256 of the file's bytes. */
+async function readCarryBarePro(file: string) {
+  const text = await readFile(file, "utf8");
+  return {
+    list: parseCarryBarePro(text),
     sha256: createHash("sha256").update(text).digest("hex"),
   };
 }
@@ -328,6 +339,10 @@ async function main() {
       "give-legacy-grant": { type: "string", multiple: true },
       exhausted: { type: "string" },
       "mapped-plan": { type: "string", multiple: true },
+      "carry-bare-pro": { type: "string" },
+      "accept-carry-not-signed-in": { type: "string" },
+      "accept-active-without-access": { type: "string" },
+      "accept-blocked-people": { type: "string" },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -382,6 +397,17 @@ async function main() {
   if (pass === "identity" && (values.exhausted !== undefined || values["mapped-plan"])) {
     usage("--identity-pass writes no grants; drop --exhausted and --mapped-plan");
   }
+  if (pass === "identity" && values["carry-bare-pro"] !== undefined) {
+    usage("--identity-pass writes no grants; drop --carry-bare-pro");
+  }
+  const acceptCarryNotSignedIn = values["accept-carry-not-signed-in"] ?? null;
+  if (acceptCarryNotSignedIn !== null && values["carry-bare-pro"] === undefined) {
+    usage("--accept-carry-not-signed-in is about people on --carry-bare-pro; pass that file too");
+  }
+  const carry =
+    values["carry-bare-pro"] === undefined
+      ? null
+      : await readCarryBarePro(values["carry-bare-pro"]);
   const exhausted = values.exhausted === undefined ? null : await readExhausted(values.exhausted);
   const planRulings = mappedPlanRulings(values["mapped-plan"] ?? []);
   const previousBacking = await previousBackingCounts(values["previous-receipt"]);
@@ -409,6 +435,11 @@ async function main() {
     giveLegacyGrants,
     exhaustedSha256: exhausted?.sha256 ?? null,
     mappedPlanRulings: Object.fromEntries(planRulings),
+    carryBareProSha256: carry?.sha256 ?? null,
+    carryBareProCount: carry?.list.size ?? 0,
+    acceptCarryNotSignedIn,
+    acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
+    acceptBlockedPeople: values["accept-blocked-people"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -506,6 +537,7 @@ async function main() {
     bareProActiveDays,
     giveLegacyGrants: new Set(giveLegacyGrants),
     writerPlans: { exhausted: exhaustedPlans, rulings: planRulings },
+    ...(carry === null ? {} : { carryBarePro: carry.list, acceptCarryNotSignedIn }),
     maxExportAgeMs,
   };
   const db = getEggheadDatabase();
@@ -583,6 +615,7 @@ async function main() {
           runtime: safety.runtime,
           managedOtherRemovals: built.backingGrants.managedEnds.otherRemovals.ops,
           keptForWriterSha256: built.writerPlans.kept.sha256,
+          blockedRailsUserIds: analysis.snapshot.blocked.railsUserIds,
         }),
       );
       outcome = { planFile: planPath };
@@ -653,6 +686,7 @@ async function main() {
       const result = await applyAndVerify(db, railsExport, plan.ops, cursor, {
         batchSize,
         undoRows: plan.undoRows,
+        blockedRailsUserIds: plan.blockedRailsUserIds,
         ...(onlyUsers ? { onlyUsers } : {}),
         ...(maxBatches === undefined ? {} : { maxBatches }),
         now,
@@ -695,6 +729,35 @@ async function main() {
         );
         exitCode = 2;
       }
+      const missing = result.verify.carriedWithoutGrant.length;
+      if (result.cursor.complete && missing > 0) {
+        console.error(
+          `access-delta: ${missing} people on --carry-bare-pro don't have their grant ` +
+            "(apply.verify.carriedWithoutGrant); dry-run into a NEW --out folder and fix those people now",
+        );
+        exitCode = 2;
+      }
+      const refused = result.verify.carryProblems;
+      if (refused.length > 0) {
+        console.error(
+          `access-delta: ${refused.length} problems with people on --carry-bare-pro as the database is now ` +
+            "(apply.verify.carryProblems); dry-run into a NEW --out folder, look at proCrossCheck.carried.problems there and settle each one",
+        );
+        exitCode = 2;
+      }
+      const lockedOut = result.verify.activeWithoutAccess;
+      if (
+        pass === "full" &&
+        result.cursor.complete &&
+        lockedOut.count > 0 &&
+        lockedOut.sha256 !== gateInputs.acceptActiveWithoutAccess
+      ) {
+        console.error(
+          `access-delta: ${lockedOut.count} active Pro holders have no access now, and that is not the accepted list ` +
+            "(apply.verify.activeWithoutAccess); dry-run into a NEW --out folder, look at proCrossCheck.activeWithoutAccess there and fix those people now",
+        );
+        exitCode = 2;
+      }
     }
 
     // One serialized shape, shared with the handover runner's check (PR 189 M2).
@@ -733,7 +796,19 @@ async function main() {
     console.error(
       `access-delta: managed_open_rows ${openRows.count} without an end before this plan, ${openRows.byOutcome["unexplained"] ?? 0} of them unexplained; ${endless.count} managed grants would never end`,
     );
+    const { blocked, carried, activeWithoutAccess: withoutAccess } = built.proCrossCheck;
+    console.error(
+      blocked.checked
+        ? `access-delta: blocked_people ${blocked.count} left alone (sha256 ${blocked.sha256}), ${blocked.withRunningPlan} with a running plan, ${blocked.onPaidManagedTeams.count} on paid managed teams, ${blocked.activePro} active pro; ${blocked.lifted.count} more are lifted for their account`
+        : "access-delta: blocked_people not checked, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set",
+    );
     if (pass === "full") {
+      console.error(
+        `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.given} given, ${carried.unknownPlans.count} named plans the import doesn't know; ` +
+          `carry_not_signed_in ${carried.notSignedIn.count} (sha256 ${carried.notSignedIn.sha256}); ` +
+          `active_without_access ${withoutAccess.count} (sha256 ${withoutAccess.sha256}); ` +
+          `partly_served ${built.proCrossCheck.partlyServed.count} with access on one account of theirs and none on another`,
+      );
       const { differences, exhausted: gaveUp, closed, paidWithoutAccess } = built.writerPlans;
       console.error(
         `access-delta: writer_wins ${differences.count} grants on ${differences.plans} plans left as they are although Rails says something else; ` +

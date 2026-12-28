@@ -6,10 +6,18 @@ import {
   simulateApply,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { PlanRuling } from "../apps/web/src/access/writer-plans";
 import type { ManagedOtherRemoval } from "../apps/web/src/access/rails-access-delta-plan";
 import { proHolder, railsUser } from "./access-delta.fixtures";
-import { analyze, buildReceipt, defaultGateInputs, type DeltaAnalysis } from "./access-delta-run";
+import {
+  analyze,
+  buildReceipt,
+  defaultGateInputs,
+  railsIdListSha256,
+  type DeltaAnalysis,
+} from "./access-delta-run";
 
 export const NOW = Date.parse("2026-11-19T11:00:00.000Z");
 export const DAY = 86_400_000;
@@ -62,6 +70,7 @@ export const EMPTY: CbSnapshot = {
   handedOver: [],
   mappedSourceIds: [],
   movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 
 /** One import: the plan, and CourseBuilder after it. */
@@ -76,6 +85,10 @@ export function run(
     /** Plans Stripe gave up on. */
     exhausted?: readonly string[];
     rulings?: Readonly<Record<string, PlanRuling>>;
+    /** Lines of `--carry-bare-pro`: a person, then their plans seen canceled at Stripe. */
+    carry?: readonly string[];
+    /** The people a yes to `--accept-carry-not-signed-in` names. */
+    notSignedIn?: readonly string[];
   } = {},
 ) {
   const atMs = options.atMs ?? NOW;
@@ -86,6 +99,10 @@ export function run(
       exhausted: new Set(options.exhausted),
       rulings: new Map(Object.entries(options.rulings ?? {})),
     },
+    ...(options.carry ? { carryBarePro: parseCarryBarePro(options.carry.join("\n")) } : {}),
+    ...(options.notSignedIn
+      ? { acceptCarryNotSignedIn: railsIdListSha256(options.notSignedIn) }
+      : {}),
   });
   assert.equal(analysis.remainingAfterSimulation, 0, "a second pass changes nothing");
   assert.equal(analysis.after.summary.underGrantUsers, 0);
@@ -123,7 +140,11 @@ export function receipt(
     mode: "dry-run",
     generatedAt: new Date(NOW).toISOString(),
     target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "fixture_test" },
-    gateInputs: defaultGateInputs({ allowBackingGrowth: true, ...inputs }),
+    gateInputs: defaultGateInputs({
+      allowBackingGrowth: true,
+      carryBareProCount: result.analysis.plan.carry.listed.length,
+      ...inputs,
+    }),
     previousBackingCounts: {},
     appliedOps,
     reviewedOtherRemovals,

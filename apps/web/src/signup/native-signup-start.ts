@@ -6,6 +6,7 @@ import {
   discountQuery,
   individualPricing,
 } from "../subscriptions/individual-pricing";
+import type { LimitedEmail } from "../coursebuilder/send-window";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { RailsRouteReason, SignupRoute } from "./signup-route";
@@ -24,6 +25,9 @@ export type SignupStartPlanDeps = {
   readonly classicSells: () => boolean;
   /** One held-signup email per address in a short window. */
   readonly reserveSend: (emailNormalized: string, now: Date) => Promise<boolean>;
+  /** Three checkout links, three sign-in links and three payment notes per address
+   * in 15 minutes, each counted on its own. */
+  readonly allowEmail: (kind: LimitedEmail, emailNormalized: string, now: Date) => Promise<boolean>;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
     readonly quote?: SignupQuote;
@@ -107,8 +111,11 @@ export function signInLinkUrl(
  * address a member was moved off is the exception, because their membership is
  * here. Once this site is egghead.io, a held address with an account gets a
  * sign-in link, and any other gets a short note with Support's address. The note
- * never says which other address an account might use. A repeat within the
- * window sends nothing, so the form can't flood an inbox.
+ * never says which other address an account might use.
+ *
+ * The links made here and the payment note have a limit for their address, checked
+ * before a link is made. Past it nothing is sent, and the last link emailed still
+ * works.
  */
 export async function planSignupStartEmail(
   input: {
@@ -139,41 +146,67 @@ export async function planSignupStartEmail(
       ),
     };
   };
+  /** Anyone who is sent this has paid, so the first one always goes. */
+  const received = async (): Promise<SignupStartPlan | null> =>
+    (await deps.allowEmail("payment", input.emailNormalized, now))
+      ? { kind: "payment_received" }
+      : null;
+  /** The payment is read after the account, so one that lands meanwhile is seen. If the
+   * account can't be read, someone who has paid still hears that we have it. */
+  const accountUnlessPaid = async (): Promise<{ readonly userId: string | null } | "paid"> => {
+    const account = await deps.existingUserId(input.emailNormalized).then(
+      (userId) => ({ userId }),
+      (error: unknown) => ({ error }),
+    );
+    if (await hasPaid()) return "paid";
+    if ("error" in account) throw account.error;
+    return account;
+  };
+  const signInWithin = async (userId: string): Promise<SignupStartPlan | null> =>
+    (await deps.allowEmail("signin", input.emailNormalized, now)) ? signInAs(userId) : null;
   const held = async (reason: HeldReason): Promise<SignupStartPlan | null> => {
-    // Before anything else: nobody whose payment is held is sent to pay again.
-    const paid = await hasPaid();
+    // Delivery refuses an erased address, so read, mint and count nothing for it.
+    if (reason === "suppressed") return null;
     const support = { kind: "team_support", url: page("/checkout/support") } as const;
     if (deps.classicSells()) {
-      if (paid) return { kind: "payment_received" };
+      if (await hasPaid()) return received();
       if (input.team) return support;
       if (!MOVED.has(reason)) return { kind: "rails_checkout", url: classicPricing(input.plan) };
     }
-    // Delivery refuses an erased address, so mint and count nothing for it.
-    if (reason === "suppressed") return null;
     try {
       reportSubscriptionWarning("signup-held", { reason, team: input.team ? "yes" : "no" });
     } catch {
       // A logging failure must not cost them the email.
     }
-    // Read before the window is taken: a failed read must not use it up.
-    const userId = paid || input.team ? null : await deps.existingUserId(input.emailNormalized);
+    // Both are read before the window is taken: a failed read must not use it up. A
+    // payment doesn't wait for the window: the email that took it may have said they
+    // can't buy.
+    if (input.team) {
+      if (await hasPaid()) return received();
+      return (await deps.reserveSend(input.emailNormalized, now)) ? support : null;
+    }
+    const account = await accountUnlessPaid();
+    if (account === "paid") return received();
+    // Counted with their other sign-in links, and like those it goes when the count fails.
+    if (account.userId) return signInWithin(account.userId);
     if (!(await deps.reserveSend(input.emailNormalized, now))) return null;
-    if (paid) return { kind: "payment_received" };
-    if (input.team) return support;
-    if (userId) return signInAs(userId);
     return UNAVAILABLE.has(reason)
       ? { kind: "checkout_unavailable", url: page("/pricing") }
       : { kind: "checkout_help", url: page("/login") };
   };
   const signIn = async (): Promise<SignupStartPlan | null> => {
-    const userId = await deps.existingUserId(input.emailNormalized);
-    if (!userId) return held("account_moved");
-    return (await hasPaid()) ? { kind: "payment_received" } : signInAs(userId);
+    const account = await accountUnlessPaid();
+    if (account === "paid") return received();
+    return account.userId ? signInWithin(account.userId) : held("account_moved");
   };
   if (route.kind === "rails") return held(route.reason);
   if (route.kind === "existing_cb_account") return signIn();
   if (!(await deps.intentStoreReady())) return held("intent_store_missing");
-  if (await hasPaid()) return { kind: "payment_received" };
+  if (await hasPaid()) return received();
+  // Before it is made: a new link ends the last one, which must still work.
+  if (!(await deps.allowEmail("checkout", input.emailNormalized, now)))
+    // Someone at the limit has a link open, so they may have paid since that check.
+    return (await hasPaid()) ? received() : null;
   const issued = await deps.issueCheckoutLink({
     identityHmac: await deps.identityHmac(input.emailNormalized),
     ...(input.quote ? { quote: input.quote } : {}),
@@ -181,7 +214,7 @@ export async function planSignupStartEmail(
     now,
   });
   // Held since that check.
-  if (issued.kind === "parked") return { kind: "payment_received" };
+  if (issued.kind === "parked") return received();
   // M7: paid and fulfilled since the route read. Its own account gets a
   // sign-in link; an address that account no longer has is held.
   if (issued.kind === "fulfilled") return signIn();

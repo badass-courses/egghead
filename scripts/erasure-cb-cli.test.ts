@@ -43,7 +43,11 @@ import {
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { AUTH_QUERY_FINGERPRINTS } from "../apps/web/src/db/auth-query-fingerprints";
-import { signupCheckoutIdentifier } from "../apps/web/src/signup/native-signup-identifiers";
+import {
+  identityTokenIdentifiers,
+  sendWindowIdentifier,
+  signupCheckoutIdentifier,
+} from "../apps/web/src/signup/native-signup-identifiers";
 import { applyFixtureReadIndexes } from "./fixtures/erasure-cb/read-indexes";
 import { fixture as clocklessFixture } from "./erasure-cb-preaxiom.fixtures";
 import {
@@ -3926,6 +3930,75 @@ async function plantCheckoutToken(f: Awaited<ReturnType<typeof setup>>, identity
     [signupCheckoutIdentifier(identityHmac), sha(`checkout-${identityHmac}`)],
   );
 }
+
+const MARKERS = [
+  ["team-invite-send", "sent"],
+  ["signup-held-send", "sent"],
+  ["checkout-link-send", "sent-2"],
+  ["signin-link-send", "sent-1"],
+  ["signin-link-send", "sent-3"],
+  ["payment-note-send", "sent-1"],
+] as const;
+const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
+  sequence(MARKERS, async ([purpose, token]) => {
+    // Newer than the erasure: anyone can start one by typing the address.
+    await f.db.execute(
+      "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES (?,?,'2024-06-01 00:05:00','2024-06-01')",
+      [sendWindowIdentifier(purpose, identityHmac), token],
+    );
+  });
+const markerRows = async (f: Awaited<ReturnType<typeof setup>>) =>
+  (
+    await queryRows(
+      f.db,
+      "SELECT DISTINCT identifier FROM egghead_VerificationToken WHERE token LIKE 'sent%' ORDER BY identifier",
+    )
+  ).map((row) => z.object({ identifier: z.string() }).parse(row).identifier);
+void test("send limits: an erased member's markers go, for every address a sign-up linked to them, and nobody else's", async () =>
+  fixture(async (f) => {
+    await addNativeSignup(f);
+    const oldAddress = await suppressionHmac("old-address@example.invalid", key);
+    const bystander = await suppressionHmac("clean@example.invalid", key);
+    await plantIntent(f, {
+      identityHmac: oldAddress,
+      email: null,
+      userId: "target",
+      state: "fulfilled",
+    });
+    await sequence([f.hmac, oldAddress, bystander], (identityHmac) =>
+      plantMarkers(f, identityHmac),
+    );
+    await f.dry();
+    assert.deepEqual((await tableCounts(f.out))["egghead_VerificationToken"], {
+      delete: 2 * MARKERS.length,
+      anonymize: 0,
+    });
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.deepEqual(
+      await markerRows(f),
+      identityTokenIdentifiers(bystander)
+        .filter((kept) => kept !== signupCheckoutIdentifier(bystander))
+        .toSorted(),
+    );
+  }));
+
+void test("send limits: a marker re-added after commit fails the readback", async () =>
+  fixture(async (f) => {
+    await addNativeSignup(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeRead: async (phase) => {
+          if (phase === "deleted-readback") await plantMarkers(f, f.hmac);
+        },
+      }),
+      /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
+    );
+  }));
 
 void test("native signup (Sol r1 data-3): an intent linked by user id under another HMAC takes its own checkout token with it", async () =>
   fixture(async (f) => {

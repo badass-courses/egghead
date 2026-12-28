@@ -18,6 +18,7 @@ import {
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
+import { sendWindowIdentifier } from "../apps/web/src/signup/native-signup-identifiers";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import {
@@ -337,6 +338,24 @@ async function seedNativeLife(id: string, hmac: string) {
     createdAt: beforeRequest,
     expires: "2027-01-01 00:00:00",
   });
+  // Someone typed their address after they asked to be erased. That isn't them
+  // coming back, and every marker goes with them.
+  const markers = [
+    ["team-invite-send", "sent"],
+    ["signup-held-send", "sent"],
+    ["checkout-link-send", "sent-1"],
+    ["signin-link-send", "sent-1"],
+    ["signin-link-send", "sent-2"],
+    ["payment-note-send", "sent-1"],
+  ] as const;
+  await sequence(markers, async ([purpose, token]) => {
+    await insert("VerificationToken", {
+      identifier: sendWindowIdentifier(purpose, hmac),
+      token,
+      createdAt: "2026-12-01 09:30:00",
+      expires: "2026-12-01 09:35:00",
+    });
+  });
 }
 
 /** An operator-made email change for `userId`: hashes only. */
@@ -577,6 +596,10 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   assert.equal(text.includes('"solo"'), false);
   assert.equal(text.includes(await suppressionHmac("solo-before@example.invalid", key)), false);
   assert.equal(text.includes("solo@example.invalid"), false);
+  assert.equal(
+    remaining["egghead_VerificationToken"]?.some((row) => JSON.stringify(row).includes(solo.hmac)),
+    false,
+  );
   assert.deepEqual(
     remaining["egghead_MemberEmailChange"]?.map((row) => [row["userId"], row["oldHmac"]]),
     [["team", solo.hmac]],

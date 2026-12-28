@@ -260,33 +260,28 @@ export async function planPayers(
   );
 }
 
-/** Whether anybody else is on the account of one of these plans. It goes by the
+/** Whether anybody else is on the account of this plan. It goes by the
  * account's members, not by seats: some old plans are billed for one seat or none and
  * still have other people on them, and a failed payment can close a seat's grant.
  */
 export async function othersOnAccount(
   db: RenewalSql,
   userId: string,
-  planIds: readonly string[],
+  planId: string,
 ): Promise<boolean> {
-  if (planIds.length === 0) return false;
-  const sources = sourceRows
-    .parse(
-      await db.execute(
-        `SELECT sourceId FROM GrantSubscriptionMap
-         WHERE stripeSubscriptionId IN (${marks(planIds)})`,
-        [...planIds],
-      ),
-    )[0]
-    .map((row) => row.sourceId);
-  if (sources.length === 0) return false;
+  const [source] = sourceRows.parse(
+    await db.execute("SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?", [
+      planId,
+    ]),
+  )[0];
+  if (!source) return false;
   const others = memberRows.parse(
     await db.execute(
       `SELECT m.userId
        FROM egghead_Entitlement g
        JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
-       WHERE g.sourceType = ? AND g.sourceId IN (${marks(sources)}) AND m.userId <> ? LIMIT 1`,
-      [IMPORTED_GRANT_SOURCE, ...sources, userId],
+       WHERE g.sourceType = ? AND g.sourceId = ? AND m.userId <> ? LIMIT 1`,
+      [IMPORTED_GRANT_SOURCE, source.sourceId, userId],
     ),
   )[0];
   return others.length > 0;
@@ -360,4 +355,24 @@ export async function importedPortal<Plan>(
   if (await hasNewSitePlan(db, userId, ids))
     return { state: "refused", reason: "new_site_plan", subscriptionId: null };
   return { state: "open", customerId: first.customerId, plans };
+}
+
+/** Whether the old site still bills this member, for checkout to ask before it sells
+ * them a second plan. The import knows, whatever address the plan's Stripe customer
+ * has. A running plan counts unless the import says somebody else pays for it. Most
+ * buyers have no old plan, and then Stripe isn't asked. A failed read throws.
+ */
+export async function paysForImportedPlan(
+  db: RenewalSql,
+  runningPlan: ReadStripe["runningPlan"],
+  userId: string,
+): Promise<boolean> {
+  const ids = await importedPlanIds(db, userId);
+  const running = (await Promise.all(ids.map((id) => runningPlan(id)))).filter(
+    (plan) => plan !== null,
+  );
+  const owners = await mapInOrder(running, (plan) =>
+    importedPlanOwner(db, plan.id, plan.customerId),
+  );
+  return owners.some((owner) => "refusal" in owner || owner.userId === userId);
 }

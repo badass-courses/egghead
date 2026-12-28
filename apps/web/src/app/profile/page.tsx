@@ -177,6 +177,8 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
   const hasRunningPlan = Boolean(membershipBilling?.running);
   // The dates and price of a plan that ended would read as today's.
   const runningBilling = hasRunningPlan ? membershipBilling : null;
+  // Stripe's period is the unpaid one, so its end says nothing about access.
+  const endsUnpaid = Boolean(runningBilling?.pastDue && runningBilling.cancelAtPeriodEnd);
   const showsBillingControls = hasRunningPlan || (!teammateMembership && hasLibraryMembership);
   // A past-due plan always shows what the notice names (above).
   const pastDueText = pastDueNotice(membershipBilling);
@@ -376,14 +378,16 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                       {runningBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
                     </dt>
                     <dd className="mt-1 font-extrabold">
-                      {runningBilling?.renewsAt
-                        ? formatMembershipDate(runningBilling.renewsAt)
-                        : "Billing details unavailable"}
+                      {endsUnpaid
+                        ? "Not available"
+                        : runningBilling?.renewsAt
+                          ? formatMembershipDate(runningBilling.renewsAt)
+                          : "Billing details unavailable"}
                     </dd>
                   </div>
                 </dl>
               ) : null}
-              {runningBilling?.cancelAtPeriodEnd && runningBilling.renewsAt ? (
+              {runningBilling?.cancelAtPeriodEnd && runningBilling.renewsAt && !endsUnpaid ? (
                 <p className="mt-3 text-sm font-bold text-rust">
                   Your membership is set to end on {formatMembershipDate(runningBilling.renewsAt)}{" "}
                   and will not renew.
@@ -645,7 +649,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     />
                   </label>
                   <p className="-mt-3 text-xs text-muted-foreground" id="profile-email-note">
-                    Email changes are not available yet.
+                    To change your email, write to support@egghead.io.
                   </p>
 
                   <Button className="justify-self-start" size="sm" type="submit" variant="ghost">

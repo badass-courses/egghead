@@ -30,7 +30,10 @@ import {
   type CbUser,
   type DeltaOp,
   assertHeldNotOrphaned,
+  opPerson,
+  computeDeltaPlan,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import {
   gateInputsDiff,
   hostSha256,
@@ -43,6 +46,7 @@ import {
   type ApplyCursor,
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
@@ -175,6 +179,7 @@ function julySnapshot(): CbSnapshot {
     handedOver: [],
     mappedSourceIds: [],
     movedOffExportEmail: [],
+    blocked: NOBODY_BLOCKED,
     entitlements: july.entitlements,
     memberships: july.memberships,
     organizationIds: july.organizations
@@ -256,6 +261,14 @@ function exportWithEmail(railsUserId: string, email: string | null) {
 function straßeLines() {
   return learnerLines("130", "straße@example.test", "600");
 }
+
+/** Whether an op is for this learner. */
+function reaches(op: DeltaOp, person: string) {
+  const target = opPerson(op);
+  return target.railsUserId === person || target.userId === ids.user(person);
+}
+
+const addressHere = (person: string) => `here${person}@example.test`;
 
 /** A Rails user line plus one playlist purchase (granting, not bulk). */
 function learnerLines(railsUserId: string, email: string, sellableId: string) {
@@ -2782,6 +2795,7 @@ void describe(
       options: {
         batchSize: number;
         maxBatches?: number;
+        blockedRailsUserIds?: readonly string[];
         saveCursor?: (next: ApplyCursor) => Promise<void>;
       },
       exportFor?: typeof railsExport,
@@ -4010,6 +4024,9 @@ void describe(
         coveredClosed: 0,
         coveredChecked: 0,
         coveredWithoutAccountGrant: [],
+        activeWithoutAccess: { count: 0, sha256: run.railsIdListSha256([]) },
+        carriedWithoutGrant: [],
+        carryProblems: [],
       });
 
       // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
@@ -5958,7 +5975,14 @@ void describe(
         await runCli(named, give);
         const { count, sha } = await notGivenIn(named);
         assert.equal(count, 1);
-        const approval = [...give, "--accept-legacy-not-given", sha];
+        // The other one signed in lately and gets nothing: that needs its own answer.
+        const approval = [
+          ...give,
+          "--accept-legacy-not-given",
+          sha,
+          "--accept-active-without-access",
+          run.railsIdListSha256(["141"]),
+        ];
         const out = path.join(dir, "approved");
         const ready = await runCli(out, approval);
         assert.match(ready.stderr, /gate pass/);
@@ -6006,6 +6030,628 @@ void describe(
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    const blockKey = "synthetic-access-fixture-key";
+    async function block(email: string, lift: { to?: string; erasedAgain?: boolean } = {}) {
+      const hmac = await suppressionHmac(email, blockKey);
+      await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+      const lifted = lift.to === undefined ? null : new Date(Date.now() - 86_400_000);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt) VALUES (?, 'fixture', ?, ?, ?, ?)",
+        [hmac, lifted, lifted, lift.to ?? null, lift.erasedAgain ? new Date() : null],
+      );
+    }
+    /** Everything the database has for one learner. */
+    async function rowsOf(person: string) {
+      const id = ids.user(person);
+      return Promise.all([
+        query("SELECT * FROM egghead_User WHERE id = ?", [id]),
+        query("SELECT * FROM egghead_OrganizationMembership WHERE userId = ? ORDER BY id", [id]),
+        query("SELECT * FROM egghead_Entitlement WHERE userId = ? ORDER BY id", [id]),
+      ]);
+    }
+    void test("--accept-carry-not-signed-in: the CLI gives exactly the people the yes names, also after a stop halfway", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-quiet-"));
+      try {
+        const people = ["153", "154", "155"];
+        const lines = people.flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: person === "153" ? "2020-01-02" : null },
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "quiet.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const list = path.join(dir, "list.txt");
+        await writeFile(list, "153\n154\n155\n", { mode: 0o600 });
+        const dry = (out: string, extra: readonly string[]) =>
+          cliRaw([
+            "--export",
+            file,
+            "--out",
+            path.join(dir, out),
+            ...FIXTURE_ACCEPT_ARGS,
+            ...extra,
+          ]);
+        const carry = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=3",
+          "--carry-bare-pro",
+          list,
+        ];
+        const yes = (named: readonly string[]) => [
+          "--accept-carry-not-signed-in",
+          run.railsIdListSha256(named),
+        ];
+        const granted = () =>
+          query(
+            "SELECT sourceId FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL ORDER BY sourceId",
+          ).then((rows) => rows.map((row) => row["sourceId"]));
+
+        assert.equal((await dry("alone", yes(people))).code, 64, "a yes without the list");
+        const asked = await dry("asked", carry);
+        assert.match(asked.stderr, /gate FAIL/);
+        const sha = run.railsIdListSha256(people);
+        assert.ok(asked.stderr.includes(`carry_not_signed_in 3 (sha256 ${sha})`), asked.stderr);
+        assert.match((await dry("fewer", [...carry, ...yes(["153", "154"])])).stderr, /gate FAIL/);
+        assert.match(
+          (await dry("more", [...carry, ...yes([...people, "156"])])).stderr,
+          /gate FAIL/,
+        );
+
+        const all = [...carry, ...yes(people)];
+        const ready = await dry("out", all);
+        assert.match(ready.stderr, /gate pass/, ready.stderr);
+        const planSha = await planShaIn(path.join(dir, "out"));
+        const write = (extra: readonly string[], mode = "--apply") =>
+          dry("out", [
+            mode,
+            "--expect-plan",
+            planSha,
+            "--confirm-database",
+            database,
+            "--batch-size",
+            "1",
+            ...extra,
+          ]);
+        const without = await write(carry);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        assert.deepEqual(await granted(), []);
+        const accounts = () =>
+          query("SELECT id FROM egghead_User WHERE id IN (?)", [
+            people.map((person) => ids.user(person)),
+          ]).then((rows) => rows.length);
+        // One of them is erased after the dry run: nothing is written for anybody.
+        const unblock = () => query("DELETE FROM egghead_ErasureSuppression");
+        await block("u154@example.test");
+        const late = await write(all);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /erased_or_suppressed 1/);
+        assert.deepEqual([await granted(), await accounts()], [[], 0]);
+        await unblock();
+
+        // Stop right after the first of the three grants.
+        const plan = parsePlan(await readFile(path.join(dir, "out", "plan.json"), "utf8"));
+        const firstGrant = plan.ops.findIndex(
+          (op) =>
+            op.kind === "entitlement_grant" &&
+            people.some((person) => op.entitlement.metadata["railsUserId"] === person),
+        );
+        assert.ok(firstGrant >= 0);
+        const stopped = await write([...all, "--max-batches", String(firstGrant + 1)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const [done, ...more] = await granted();
+        assert.equal(more.length, 0);
+        const waiting = people.find((person) => person !== done);
+        assert.ok(typeof done === "string" && waiting);
+
+        // A resume asks everything again, whichever of them it is about.
+        const forgot = await write(carry, "--resume");
+        assert.equal(forgot.code, 1);
+        assert.match(forgot.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        await block(`u${waiting}@example.test`);
+        const erased = await write(all, "--resume");
+        assert.equal(erased.code, 1);
+        assert.match(erased.stderr, /erased_or_suppressed 1/);
+        await unblock();
+        await block(`u${done}@example.test`);
+        assert.equal((await write(all, "--resume")).code, 1);
+        await unblock();
+        const buy = () =>
+          query(
+            "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('stripe_ent_quiet', 'egghead_all_access_subscription', ?, 'stripe_subscription', 'fixture', '{}')",
+            [ids.user(done)],
+          );
+        const refund = () => query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_quiet'");
+        await buy();
+        const bought = await write(all, "--resume");
+        assert.equal(bought.code, 1);
+        assert.match(bought.stderr, /has_other_access 1/);
+        await refund();
+        assert.deepEqual(await granted(), [done], "none of these wrote anything");
+
+        const applied = await write(all, "--resume");
+        assert.equal(applied.code, 0, applied.stderr);
+        assert.deepEqual(await granted(), people);
+        const every = await query(
+          "SELECT userId FROM egghead_Entitlement WHERE userId IN (?) ORDER BY userId",
+          [people.map((person) => ids.user(person))],
+        );
+        assert.deepEqual(
+          every.map((row) => row["userId"]),
+          people.map((person) => ids.user(person)).toSorted(),
+          "one row each, open or closed",
+        );
+        // The check after the apply knows the yes, and says what changed while it ran.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(dir, "out", "cursor.json"), "utf8"));
+        const verified = async (named: readonly string[]) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: {
+              carryBarePro: parseCarryBarePro(people.join("\n")),
+              acceptCarryNotSignedIn: run.railsIdListSha256(named),
+            },
+          });
+          return [
+            verify.remainingOps,
+            verify.carriedWithoutGrant,
+            verify.carryProblems.map((entry) => `${entry.railsUserId} ${entry.reason}`),
+          ];
+        };
+        assert.deepEqual(await verified(people), [0, [], []]);
+        const late3 = people.map((person) => `${person} not_signed_in_lately`);
+        assert.deepEqual(await verified(["153"]), [0, [], late3]);
+        await buy();
+        assert.deepEqual(await verified(people), [0, [], [`${done} has_other_access`]]);
+        await refund();
+        const access = people.map((person) => runtimeAccess(ids.user(person), 555, clock));
+        assert.ok((await Promise.all(access)).every((entry) => entry.granted));
+        assert.match((await dry("again", all)).stderr, /: 0 changes;.*gate pass/);
+        const next = await dry("next", carry.slice(0, 2));
+        assert.match(next.stderr, /: 0 changes;.*gate pass/, "the next import keeps them");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("--carry-bare-pro: the CLI gives the checked people Pro, and an active one nobody looked at stops the run", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-carry-"));
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      try {
+        // Two people on plans that ended long ago. Rails calls one active and one past due.
+        const lines = ["151", "152"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          subscription(
+            `95${person}`,
+            `75${person}`,
+            person === "151" ? "active" : "past_due",
+            1,
+            "2024-02-01T00:00:00.000Z",
+            [member(`85${person}`, person, { member: true, owner: true })],
+          ),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "carry.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        // 152 has an old open grant today, which this import closes.
+        await query(
+          "INSERT INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, ?, 'user', ?)",
+          [
+            ids.user("152"),
+            "u152@example.test",
+            "Learner 152",
+            JSON.stringify({ legacyRailsUserId: "152" }),
+          ],
+        );
+        const old = ids.backingEntitlement("rails_legacy_subscription", "78152", "152");
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_legacy_subscription', '78152:152', ?)",
+          [old, ids.user("152"), JSON.stringify({ railsUserId: "152" })],
+        );
+        const list = async (name: string, text: string) => {
+          const at = path.join(dir, name);
+          await writeFile(at, text, { mode: 0o600 });
+          return at;
+        };
+        const both = await list("both.txt", "151\n152 95152\n");
+        const one = await list("one.txt", "152 95152\n");
+        const bare = await list("bare.txt", "151\n152\n");
+        const dry = (out: string, extra: readonly string[], env = {}) =>
+          cliRaw(
+            ["--export", file, "--out", path.join(dir, out), ...FIXTURE_ACCEPT_ARGS, ...extra],
+            env,
+          );
+        const failuresIn = async (out: string) => {
+          const text = await readFile(path.join(dir, out, "receipt.json"), "utf8");
+          const written: { gate: { failures: string[] } } = JSON.parse(text);
+          return written.gate.failures.join("\n");
+        };
+        const first = ["--accept-first-backing", "rails_bare_pro_active=2"];
+
+        const unseen = await dry("unseen", []);
+        assert.match(unseen.stderr, /gate FAIL/);
+        assert.match(
+          unseen.stderr,
+          /carry_bare_pro 0 on the list, 0 problems, 0 given, .*; active_without_access 2/,
+        );
+        const left = ["--accept-active-without-access", run.railsIdListSha256(["151"])];
+        const partly = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=1",
+          "--carry-bare-pro",
+          one,
+        ];
+        assert.match((await dry("half", partly)).stderr, /active_without_access 1/);
+        assert.match((await dry("half", [...partly, ...left])).stderr, /gate pass/);
+
+        // Nobody said what became of the past due plan.
+        const unnamed = await dry("unnamed", [...first, "--carry-bare-pro", bare]);
+        assert.match(unnamed.stderr, /gate FAIL/);
+        assert.match(await failuresIn("unnamed"), /plan_not_over 1/);
+
+        const blind = await dry("blind", [...first, "--carry-bare-pro", both], {
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "",
+        });
+        assert.match(blind.stderr, /gate FAIL/);
+        assert.match(blind.stderr, /blocked_people not checked/);
+        assert.match(await failuresIn("blind"), /nobody was looked up on the block list/);
+        const pass = await dry("pass", ["--identity-pass", "--carry-bare-pro", both]);
+        assert.equal(pass.code, 64);
+        const broken = await list("broken.txt", "151, 152\n");
+        assert.equal((await dry("broken", ["--carry-bare-pro", broken])).code, 1);
+
+        // An erased address, whichever of the two it is.
+        const hmac = await suppressionHmac("u151@example.test", key);
+        await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+          hmac,
+        ]);
+        const erased = await dry("erased", [...first, "--carry-bare-pro", both]);
+        assert.match(erased.stderr, /gate FAIL/);
+        assert.match(erased.stderr, /, 1 problems/);
+        assert.match(erased.stderr, /blocked_people 1 left alone/);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+
+        const carry = [...first, "--carry-bare-pro", both];
+        const ready = await dry("out", carry);
+        assert.match(ready.stderr, /gate pass/);
+        const out = path.join(dir, "out");
+        const write = (extra: readonly string[], mode = "--apply") =>
+          planShaIn(out).then((sha) =>
+            dry("out", [
+              mode,
+              "--expect-plan",
+              sha,
+              "--confirm-database",
+              database,
+              "--batch-size",
+              "1",
+              ...extra,
+            ]),
+          );
+        // The same people in another order is another file.
+        const swapped = await list("swapped.txt", "152 95152\n151\n");
+        const refused = await write([...first, "--carry-bare-pro", swapped]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /gate inputs differ .*carryBareProSha256/);
+        const without = await write(first);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /carryBareProSha256, carryBareProCount/);
+        const granted = () =>
+          query(
+            "SELECT id FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL",
+          ).then((rows) => rows.length);
+        // Erased after the dry run: the apply looks again, and stops before it writes.
+        const blockNow = () =>
+          query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+            hmac,
+          ]);
+        await blockNow();
+        const late = await write(carry);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /no longer matches|erased_or_suppressed 1/);
+        assert.equal(await granted(), 0);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+
+        // Stop between the new grant and the end of the old one: both are there.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const grant = plan.ops.findIndex(
+          (op) => op.kind === "entitlement_grant" && op.entitlement.sourceId === "152",
+        );
+        const close = plan.ops.findIndex((op) => op.key.endsWith(`:${old}`));
+        assert.ok(grant >= 0 && grant < close);
+        const open = () =>
+          query(
+            "SELECT sourceType FROM egghead_Entitlement WHERE userId = ? AND deletedAt IS NULL ORDER BY sourceType",
+            [ids.user("152")],
+          ).then((rows) => rows.map((row) => row["sourceType"]));
+        const stopped = await write([...carry, "--max-batches", String(close)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        // A resume looks again too.
+        await blockNow();
+        const blocked = await write(carry, "--resume");
+        assert.equal(blocked.code, 1);
+        assert.match(blocked.stderr, /Erasure suppression matched|erased_or_suppressed 1/);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+        const resumed = await write(carry, "--resume");
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active"]);
+        assert.equal((await runtimeAccess(ids.user("151"), 555, clock)).granted, true);
+        // Once more with the list, and as the next import does it, without.
+        assert.match((await dry("again", carry)).stderr, /: 0 changes;.*gate pass/);
+        assert.match((await dry("next", first)).stderr, /: 0 changes;.*gate pass/);
+
+        // Somebody closes a grant behind the import's back. The check after an apply
+        // reads the rows, and not what a new plan would make of them.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(out, "cursor.json"), "utf8"));
+        const verified = async (extra: Partial<Parameters<typeof run.applyAndVerify>[4]> = {}) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: { carryBarePro: parseCarryBarePro("151\n152 95152") },
+            ...extra,
+          });
+          return [
+            verify.carriedWithoutGrant,
+            verify.activeWithoutAccess.count,
+            ...verify.carryProblems.map((entry) => `${entry.railsUserId} ${entry.reason}`),
+          ];
+        };
+        assert.deepEqual(await verified(), [[], 0]);
+        // Bought here while the apply ran: they have their grant, and that is still said.
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('stripe_ent_152', 'egghead_all_access_subscription', ?, 'stripe_subscription', 'fixture', '{}')",
+          [ids.user("152")],
+        );
+        assert.deepEqual(await verified(), [[], 0, "152 has_other_access"]);
+        const bought = await write(carry, "--resume");
+        assert.notEqual(bought.code, 0);
+        await query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_152'");
+        await query(
+          "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_bare_pro_active' AND userId = ?",
+          [ids.user("151")],
+        );
+        assert.deepEqual(await verified(), [["151"], 0]);
+        assert.deepEqual(await verified({ onlyUsers: ["152"] }), [[], 0]);
+        assert.deepEqual(await verified({ analyzeOptions: {} }), [[], 1]);
+        assert.deepEqual(await verified({ analyzeOptions: { pass: "identity" } }), [[], 0]);
+
+        // Blocked, and left alone by name: each run needs that yes, and the apply keeps to it.
+        await block("u151@example.test");
+        const rows = await rowsOf("151");
+        const leave = [...partly, "--accept-blocked-people", run.railsIdListSha256(["151"])];
+        assert.match((await dry("left", partly)).stderr, /gate FAIL/);
+        assert.match(await failuresIn("left"), /1 people have an address on the block list/);
+        const leaving = await dry("left", leave);
+        assert.match(leaving.stderr, /blocked_people 1 left alone .*, 0 with a running plan/);
+        assert.match(leaving.stderr, /gate pass/);
+        const done = await dry("left", [
+          ...leave,
+          "--apply",
+          "--expect-plan",
+          await planShaIn(path.join(dir, "left")),
+          "--confirm-database",
+          database,
+        ]);
+        assert.equal(done.code, 0, done.stderr);
+        assert.deepEqual(await rowsOf("151"), rows);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    /** A team that pays until `ends`, and these people on it. 170 owns it. */
+    const teamOf = (people: readonly string[], ends: string) =>
+      exportWith(
+        [
+          ...people.map((person) => railsUser(person)),
+          subscription(
+            "95170",
+            "75170",
+            "active",
+            people.length,
+            ends,
+            people.map((person) =>
+              member(`85${person}`, person, { member: true, owner: person === "170" }),
+            ),
+          ),
+        ].map((line) => JSON.stringify(line)),
+      );
+    const planFor = async (source: typeof railsExport) =>
+      computeDeltaPlan(source, await store.readCbSnapshot(db, source, SMALL), NOW_MS);
+    /** Everybody on the team has what the import gives them until 1 February. */
+    async function teamInDatabase(people: readonly string[]) {
+      await resetToJuly();
+      const source = teamOf(people, "2027-02-01T00:00:00.000Z");
+      const { ops } = await planFor(source);
+      await applyAll(ops, cursorFor(ops), { batchSize: 50 }, source);
+      return teamOf(people, "2027-03-01T00:00:00.000Z");
+    }
+
+    void test("blocked people: they keep what they have, lifted ones and the rest of the team go on", async () => {
+      const blocked = ["171", "173", "174", "175"];
+      const free = ["170", "172", "176"];
+      const people = [...blocked, ...free].toSorted();
+      const renewed = await teamInDatabase(people);
+      // 175 and 176 have another address here than in Rails, and only that one is listed.
+      await Promise.all(
+        ["175", "176"].map((person) =>
+          query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+            addressHere(person),
+            ids.user(person),
+          ]),
+        ),
+      );
+      await Promise.all([
+        block("u171@example.test"),
+        block("u172@example.test", { to: "172" }),
+        block("u173@example.test", { to: "172" }),
+        block("u174@example.test", { to: "174", erasedAgain: true }),
+        block(addressHere("175")),
+        block(addressHere("176"), { to: "176" }),
+      ]);
+      const snapshot = await store.readCbSnapshot(db, renewed, SMALL);
+      assert.deepEqual(snapshot.blocked, {
+        checked: true,
+        railsUserIds: blocked,
+        liftedRailsUserIds: ["172", "176"],
+      });
+      const { ops } = await planFor(renewed);
+      for (const person of people)
+        assert.equal(
+          ops.some((op) => reaches(op, person)),
+          free.includes(person),
+          person,
+        );
+      const all = (list: readonly string[]) => Promise.all(list.map(rowsOf));
+      const [blockedBefore, freeBefore] = [await all(blocked), await all(free)];
+      const { verify } = await applyAll(
+        ops,
+        cursorFor(ops),
+        { batchSize: 3, blockedRailsUserIds: blocked },
+        renewed,
+      );
+      assert.equal(verify.remainingOps, 0);
+      assert.deepEqual(await all(blocked), blockedBefore);
+      const freeAfter = await all(free);
+      for (const [index, rows] of freeAfter.entries()) assert.notDeepEqual(rows, freeBefore[index]);
+      const [user176] = await query("SELECT email FROM egghead_User WHERE id = ?", [
+        ids.user("176"),
+      ]);
+      assert.equal(user176?.["email"], "u176@example.test");
+    });
+
+    void test("blocked people: somebody new on the list stops the apply before it writes, and the next batch", async () => {
+      const renewed = await teamInDatabase(["170", "171", "172"]);
+      const { ops } = await planFor(renewed);
+      const image = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const go = (cursor: ApplyCursor, held: readonly string[] = [], saveCursor = async () => {}) =>
+        applyAll(ops, cursor, { batchSize: 1, blockedRailsUserIds: held, saveCursor }, renewed);
+      // Between the dry run and the apply, by either address.
+      const last = ops.findLastIndex((op) => reaches(op, "171"));
+      assert.ok(last > 0);
+      await block("u171@example.test");
+      const untouched = await image();
+      await assert.rejects(
+        go(cursorFor(ops)),
+        /1 people in the export .* doesn't hold them, and 1 accounts .* refused before writes/,
+      );
+      // A plan that holds them by name and writes for them anyway is refused too.
+      await assert.rejects(go(cursorFor(ops), ["171"]), /matched: 0 people .* and 1 accounts/);
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+      try {
+        assert.equal((await store.readCbSnapshot(db, renewed, SMALL)).blocked.checked, false);
+        await assert.rejects(go(cursorFor(ops), ["171"]), /key missing/);
+      } finally {
+        process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = key;
+      }
+      assert.deepEqual(await image(), untouched);
+      await query("DELETE FROM egghead_ErasureSuppression");
+
+      // Between two batches: the batch with their op rolls back, the ones before it stay.
+      const rows = await rowsOf("171");
+      const first = ops.findIndex((op) => reaches(op, "171"));
+      const saved: ApplyCursor[] = [];
+      const others = [...ops.filter((op) => !reaches(op, "171")), ops[first]].filter(
+        (op) => op !== undefined,
+      );
+      await assert.rejects(
+        run.applyAndVerify(db, renewed, others, cursorFor(others), {
+          batchSize: 1,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async (next) => {
+            saved.push(next);
+            if (next.appliedOps === 1 && saved.length === 2) await block("u171@example.test");
+          },
+        }),
+        /matched; access batch rolled back/,
+      );
+      const position = others
+        .map((op) => op.key)
+        .toSorted()
+        .indexOf(ops[first]?.key ?? "");
+      assert.ok(position > 1);
+      assert.equal(saved.at(-1)?.appliedOps, position);
+      assert.deepEqual(await rowsOf("171"), rows);
+      // A resume looks at everybody again, so it doesn't get that far.
+      const cursor = saved.at(-1);
+      assert.ok(cursor);
+      await assert.rejects(
+        run.applyAndVerify(db, renewed, others, cursor, {
+          batchSize: 1,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => {},
+        }),
+        /refused before writes/,
+      );
+    });
+
+    void test("blocked people: a lift opens an op for its own Rails account, and never one without an account", async () => {
+      await teamInDatabase(["170", "171"]);
+      const { ops } = await planFor(teamOf(["170", "171"], "2027-03-01T00:00:00.000Z"));
+      const found = ops.find((op) => reaches(op, "171") && "entitlement" in op);
+      assert.ok(found && "entitlement" in found);
+      const writeFor = (railsUserId: string | null): DeltaOp => ({
+        ...found,
+        entitlement: {
+          ...found.entitlement,
+          metadata: Object.fromEntries(
+            Object.entries(found.entitlement.metadata).flatMap(([name, value]) =>
+              name === "railsUserId"
+                ? railsUserId === null
+                  ? []
+                  : [[name, railsUserId]]
+                : [[name, value]],
+            ),
+          ),
+        },
+      });
+      const write = (op: DeltaOp) =>
+        store.applyDeltaOps(db, [op], cursorFor([op]), {
+          batchSize: 1,
+          now,
+          saveCursor: async () => {},
+        });
+      await block("u171@example.test", { to: "171" });
+      const untouched = await rowsOf("171");
+      await assert.rejects(write(writeFor(null)), /matched; access batch rolled back/);
+      await assert.rejects(write(writeFor("170")), /matched; access batch rolled back/);
+      await block("u171@example.test", { to: "171", erasedAgain: true });
+      await assert.rejects(write(writeFor("171")), /matched; access batch rolled back/);
+      assert.deepEqual(await rowsOf("171"), untouched);
+      await block("u171@example.test", { to: "171" });
+      await write(writeFor("171"));
+      assert.notDeepEqual(await rowsOf("171"), untouched);
     });
 
     void test("#9: the store pairs ß and ss the way the email column's collation does", async () => {

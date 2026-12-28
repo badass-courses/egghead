@@ -3,6 +3,7 @@ import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../../content
 import { slugParamOrNotFound } from "../../../../routing/slug-param";
 import { notFound } from "next/navigation";
 
+import { redirectFormerEmbed } from "../../../../content/former-name-redirect";
 import { getLessonBySlug, getLessonStaticParams } from "../../../../content/lesson";
 import { LessonAccessExperience, LessonEmbedPageStatic } from "../../../../content/lesson-page";
 import { legacyLessonEmbedPath } from "../../../../content/routes";
@@ -48,7 +49,10 @@ export default async function LessonEmbedPage({ params }: LessonEmbedPageProps) 
   const slug = await lessonSlugFromParams(params);
   const lesson = await getLessonBySlug(slug);
 
-  if (!lesson) notFound();
+  if (!lesson) {
+    await redirectFormerEmbed(slug);
+    notFound();
+  }
 
   return (
     <LessonEmbedPageStatic

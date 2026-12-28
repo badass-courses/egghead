@@ -301,7 +301,12 @@ export function membershipDestination(origin: string | undefined) {
       origin === MEMBERSHIP_APEX
         ? "egghead-individual-apex-cancel-v1"
         : "egghead-individual-cancel-v1",
-    /** Past invoices on the Manage profile: required on for the apex, off elsewhere.
+    /** Manage without Stripe's own cancel, for a plan whose payment failed. */
+    pastDuePortalLabel:
+      origin === MEMBERSHIP_APEX
+        ? "egghead-individual-apex-past-due-v1"
+        : "egghead-individual-past-due-v1",
+    /** Past invoices on both Manage profiles: required on for the apex, off elsewhere.
      * The cancel-only profile never shows them. */
     portalInvoices: origin === MEMBERSHIP_APEX,
   } as const;

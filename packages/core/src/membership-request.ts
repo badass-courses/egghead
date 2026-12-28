@@ -72,8 +72,8 @@ export type MembershipRequest =
       attempt: string;
       sessionId: string;
     }
-  /** `flow: "cancel"` opens Stripe's cancel deep link: a past_due subscription has
-   * no cancel button in the regular portal while it can still take a payment. */
+  /** `flow: "cancel"` opens Stripe's cancel deep link, which ends a past_due plan at
+   * once. Without it, builder picks the page from the plan it reads. */
   | {
       action: "portal";
       userId: string;

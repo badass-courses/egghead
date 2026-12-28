@@ -11,6 +11,7 @@ import {
 } from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
+import { replacedLessonDestination } from "./routing/replaced-lessons";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
@@ -63,7 +64,10 @@ export function proxy(request: NextRequest) {
           headers: PRIVATE_HEADERS,
         });
     }
-    const permanent = courseHomeDestination(pathname) ?? movedPageDestination(pathname);
+    const permanent =
+      courseHomeDestination(pathname) ??
+      movedPageDestination(pathname) ??
+      replacedLessonDestination(pathname);
     if (permanent && publicRead) {
       return NextResponse.redirect(new URL(permanent, EGGHEAD_ORIGIN), {
         status: 308,
