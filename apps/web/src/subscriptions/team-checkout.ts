@@ -22,9 +22,9 @@ import {
 import { membershipCheckoutOrigin } from "./configuration";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
-import { hasOverlappingBilling, membershipPortalConfiguration } from "./pilot";
+import { membershipPortalConfiguration, strictBilling } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
-import { safeErrorSummary } from "./alerts";
+import { reportCheckoutRefused, safeErrorSummary } from "./alerts";
 import { settleIndividualReservation } from "./individual-settle";
 import type { PaymentAttempt } from "./team-attempt";
 import {
@@ -234,6 +234,16 @@ type TeamRefusal =
 
 const refuse = (refusal: TeamRefusal, url = support) => ({ url, refusal });
 
+/** A team is sold only to someone with no other plan. The log keeps apart someone
+ * whose earlier plans are all over: Support sets their team up by hand. */
+function refuseBilling(billing: "ended" | "overlap") {
+  reportCheckoutRefused(
+    "contact-support",
+    billing === "ended" ? "team-earlier-plan" : "team-other-billing",
+  );
+  return refuse("other-billing");
+}
+
 async function continueTeamCheckout(input: {
   decision: Exclude<Awaited<ReturnType<typeof reservePaymentAttempt>>, { kind: "blocked" }>;
   user: { id: string; email: string } | null;
@@ -273,8 +283,8 @@ async function continueTeamCheckout(input: {
     ? await findMembershipCustomer(services.db, user.id, volume.merchantProduct.merchantAccountId)
     : null;
   const resuming = "sessionId" in decision;
-  if (!resuming && (await hasOverlappingBilling(stripe, email, mapping?.identifier)))
-    return refuse("other-billing");
+  const billing = resuming ? "none" : await strictBilling(stripe, email, mapping?.identifier);
+  if (billing !== "none") return refuseBilling(billing);
   await membershipPortalConfiguration(stripe);
   const actor =
     user && identity.kind === "signed"
@@ -294,8 +304,8 @@ async function continueTeamCheckout(input: {
     if (!result || typeof result === "string") return refuse("previous-session");
     // Only now, because a card declined on this session leaves an unfinished
     // subscription, which would otherwise count as other billing.
-    if (await hasOverlappingBilling(stripe, email, mapping?.identifier, undefined, result.tried))
-      return refuse("other-billing");
+    const other = await strictBilling(stripe, email, mapping?.identifier, undefined, result.tried);
+    if (other !== "none") return refuseBilling(other);
   }
   const opened = await builderTeamCheckout({
     attempt: decision.attempt,

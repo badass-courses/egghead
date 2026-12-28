@@ -127,7 +127,7 @@ vi.mock("../../src/subscriptions/volume-price", () => ({
   }),
 }));
 vi.mock("../../src/subscriptions/pilot", () => ({
-  hasOverlappingBilling: async () => false,
+  strictBilling: async () => "none",
   membershipPortalConfiguration: vi.fn(),
 }));
 // Settling an old individual reservation is proven on the real writer in

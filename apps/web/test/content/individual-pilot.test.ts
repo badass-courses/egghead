@@ -9,6 +9,7 @@ vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: writ
 import {
   billingOverlap,
   hasOverlappingBilling,
+  strictBilling,
   isIndividualSelection,
   isMembershipCustomer,
   membershipPortal,
@@ -568,6 +569,18 @@ it("reads only an ended, settled Egghead plan as ended", async () => {
     "ended",
   );
 });
+it("strictBilling tells an earlier plan that is over from one that isn't", async () => {
+  const api = lapsed();
+  expect(await strictBilling(api.stripe, "buyer@example.test")).toBe("ended");
+  api.subscriptions.mockResolvedValue({
+    data: [endedPlan, { ...endedPlan, id: "sub_live", status: "active", ended_at: null }],
+    has_more: false,
+  });
+  expect(await strictBilling(api.stripe, "buyer@example.test")).toBe("overlap");
+  api.subscriptions.mockResolvedValue({ data: [], has_more: false });
+  expect(await strictBilling(api.stripe, "buyer@example.test")).toBe("none");
+  expect(api.invoices).not.toHaveBeenCalled();
+});
 it("hasOverlappingBilling stays strict: an ended plan conflicts, with no invoice read", async () => {
   const api = lapsed();
   expect(await hasOverlappingBilling(api.stripe, "buyer@example.test")).toBe(true);
@@ -691,7 +704,7 @@ it.each([
   api.invoices.mockImplementation(async (query: { status: string }) =>
     query.status === status ? page : { data: [], has_more: false },
   );
-  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("owes");
 });
 it.each([
   ["a debit balance", { id: "old", balance: 1 }],
@@ -700,7 +713,7 @@ it.each([
 ])("%s on the old customer refuses", async (_name, record) => {
   const api = lapsed();
   api.read.mockResolvedValue(record);
-  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("owes");
 });
 it("a failed invoice or customer read is never a clearance", async () => {
   const invoice = lapsed();
@@ -719,7 +732,7 @@ it("one owing customer among several ended ones refuses", async () => {
     has_more: false,
   }));
   api.read.mockImplementation(async (id: string) => ({ id, balance: id === "older" ? 100 : 0 }));
-  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("overlap");
+  expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("owes");
   api.read.mockImplementation(async (id: string) => ({ id, balance: 0 }));
   expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("ended");
 });

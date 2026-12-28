@@ -57,6 +57,11 @@ export function reportSubscriptionWarning(code: string, detail: Detail = {}) {
   console.warn(`[egghead-subscriptions] warning=${code} ${JSON.stringify(detail)}`);
 }
 
+/** A buyer turned away: what they were told, and the rule behind it. */
+export function reportCheckoutRefused(reason: string, cause: string) {
+  reportSubscriptionWarning("checkout-refused", { reason, cause });
+}
+
 /** Record something worth a human look that does not stop the event. */
 export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);

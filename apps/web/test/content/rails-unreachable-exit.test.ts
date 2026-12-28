@@ -1140,14 +1140,14 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(ports.team).not.toHaveBeenCalled();
   });
   /** The signed-in checkout is refused for the buyer's Stripe history, and logs just that. */
-  async function refusedForBilling() {
+  async function refusedForBilling(cause = "stripe-history") {
     const form = checkoutForm(await pricing());
     const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       await expect(startSubscriptionCheckout(form)).rejects.toThrow("billing-elsewhere");
       expect(warned.mock.calls).toEqual([
         [
-          '[egghead-subscriptions] warning=checkout-refused {"reason":"billing-elsewhere","cause":"stripe-history"}',
+          `[egghead-subscriptions] warning=checkout-refused {"reason":"billing-elsewhere","cause":"${cause}"}`,
         ],
       ]);
     } finally {
@@ -1815,7 +1815,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       data: query?.status === "uncollectible" ? [{ id: "in_old" }] : [],
       has_more: false,
     }));
-    await refusedForBilling();
+    await refusedForBilling("owes");
     expect(ports.individual).not.toHaveBeenCalled();
   });
 

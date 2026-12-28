@@ -171,8 +171,9 @@ async function stillOwes(stripe: StripeClient, customer: string): Promise<boolea
  * Billing this email already has with egghead, for an individual
  * fresh-customer checkout only (lapsed-returner.ts):
  * - `overlap`: anything that could still bill or grant (or an incomplete read);
- * - `ended`: only ended subscriptions, on customers that owe nothing (see
- *   stillOwes). A lapsed Rails payer, who may buy again on a fresh CB
+ * - `owes`: only ended subscriptions, but one of their customers still owes
+ *   money or can't be read (see stillOwes);
+ * - `ended`: only ended subscriptions, on customers that owe nothing. A lapsed Rails payer, who may buy again on a fresh CB
  *   customer once the caller has also checked suppression and the legacy
  *   index;
  * - `none`: no egghead billing at all.
@@ -184,7 +185,7 @@ export async function billingOverlap(
   paidSubscriptionId?: string,
   /** The customers this email reaches, when the caller already listed them. */
   reached?: ReadonlySet<string>,
-): Promise<"none" | "ended" | "overlap"> {
+): Promise<"none" | "ended" | "owes" | "overlap"> {
   // No customer yet means the checkout will create one: reserve its slot.
   const history = await billingHistory(
     stripe,
@@ -198,7 +199,7 @@ export async function billingOverlap(
   const owing = await Promise.all(
     Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
   );
-  return owing.some(Boolean) ? "overlap" : "ended";
+  return owing.some(Boolean) ? "owes" : "ended";
 }
 
 /**
@@ -226,19 +227,19 @@ export async function uncoveredBillingOverlap(
 }
 
 /**
- * True when the email has any egghead subscription, ended or not, other than
- * an incomplete, expired attempt. Strict for team checkout and every caller
- * outside the individual fresh-customer path: an ended plan counts, and no
- * invoice is read. `triedSubscriptionId` is the unfinished subscription of the
- * open session the buyer is resuming, if a card was tried there.
+ * What egghead billing the email has, other than incomplete, expired attempts.
+ * Team checkout sells only on `none`: `ended` is there so a refusal can say in
+ * the log that every earlier plan is over. No invoice is read.
+ * `triedSubscriptionId` is the unfinished subscription of the open session the
+ * buyer is resuming, if a card was tried there.
  */
-export async function hasOverlappingBilling(
+export async function strictBilling(
   stripe: StripeClient,
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
   triedSubscriptionId?: string,
-) {
+): Promise<BillingHistory["kind"]> {
   const history = await billingHistory(
     stripe,
     email,
@@ -248,7 +249,12 @@ export async function hasOverlappingBilling(
     undefined,
     triedSubscriptionId,
   );
-  return history.kind !== "none";
+  return history.kind;
+}
+
+/** True when the email has any egghead subscription, ended or not (strictBilling). */
+export async function hasOverlappingBilling(...input: Parameters<typeof strictBilling>) {
+  return (await strictBilling(...input)) !== "none";
 }
 
 const disabled = z.object({ enabled: z.literal(false) });

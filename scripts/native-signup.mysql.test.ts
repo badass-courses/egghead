@@ -2694,7 +2694,7 @@ void test("a new team attempt after a pinned one holds no expiry, so it is neith
 });
 
 // PR 230 r2 (Astra B4, Opus B3): the real guest port. signupSessionPorts'
-// billingElsewhere runs the real checkoutBillingRefused, on real routing
+// billingElsewhere runs the real checkoutBilling, on real routing
 // readers over this schema, with only Stripe stubbed. A lapsed Rails payer's
 // ended-only history opens a session only when routing clears the address.
 // Every refusal creates neither a guest customer nor a session.
@@ -2704,7 +2704,7 @@ const { getMembershipServices } = await import("../apps/web/src/subscriptions/ca
 const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
 const { signupGuestCustomerMetadata } = await import("../packages/core/src/membership-offer");
 
-void test("guest port: a lapsed Rails payer's ended history opens a session only when routing clears it", async () => {
+void test("guest port: a lapsed Rails payer's ended history opens a session only when routing clears it", async (t) => {
   const env = {
     EGGHEAD_LOCAL_MEMBERSHIP: "true",
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
@@ -2780,7 +2780,7 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
       },
       retrieve: async (id: string) =>
         id.startsWith(railsCustomer)
-          ? { id, balance: 0 }
+          ? { id, balance: calls.email === "returner-owes@example.invalid" ? 500 : 0 }
           : {
               id,
               email: calls.email,
@@ -2878,7 +2878,12 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     assert.deepEqual(ten.result, { kind: "refused", reason: "billing-elsewhere" });
     assert.deepEqual([ten.guests, ten.sessions], [0, 0]);
 
-    const refusals: [string, () => Promise<unknown>][] = [
+    const refusals: [string, () => Promise<unknown>, cause?: string][] = [
+      [
+        "returner-owes@example.invalid",
+        () => indexed("returner-owes@example.invalid", false),
+        "owes",
+      ],
       ["returner-live@example.invalid", () => indexed("returner-live@example.invalid", true)],
       [
         "returner-suppressed@example.invalid",
@@ -2899,12 +2904,25 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
       ],
     ];
     // In order: each start reads the shared call counts.
-    const refused = await mapInOrder(refusals, async ([email, arrange]) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    const refused = await mapInOrder(refusals, async ([email, arrange, cause]) => {
       await arrange();
-      return { email, ...(await start(email)) };
+      warn.mock.resetCalls();
+      const started = await start(email);
+      return { email, cause, ...started, logged: warn.mock.calls.map((call) => call.arguments) };
     });
-    for (const { email, result, guests, sessions } of refused) {
+    for (const { email, cause = "stripe-history", result, guests, sessions, logged } of refused) {
       assert.deepEqual(result, { kind: "refused", reason: "billing-elsewhere" }, email);
+      // Which rule refused, and never the address.
+      assert.deepEqual(
+        logged,
+        [
+          [
+            `[egghead-subscriptions] warning=checkout-refused {"reason":"billing-elsewhere","cause":"${cause}"}`,
+          ],
+        ],
+        email,
+      );
       assert.deepEqual([guests, sessions], [0, 0], email);
     }
     assert.equal(calls.railsWrites, 0);

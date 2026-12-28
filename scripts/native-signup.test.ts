@@ -538,10 +538,14 @@ void test("a held member's sign-in link counts with their others, and no other w
 });
 
 void test("when their account can't be read, someone who has paid still hears that we have it", async (t) => {
-  t.mock.method(console, "warn", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const unread = () =>
+    warn.mock.calls
+      .map(({ arguments: [line] }) => String(line))
+      .filter((line) => line.includes("signup-account-unread"));
   const unreadable = {
     existingUserId: async () => {
-      throw new Error("account read failed");
+      throw new Error(`account read failed for ${EMAIL}`);
     },
   };
   const starts = [
@@ -553,6 +557,11 @@ void test("when their account can't be read, someone who has paid still hears th
   await mapInOrder(starts, async (start) => {
     const { result } = await start({ hasHeldPayment: async () => true });
     assert.deepEqual(result, { kind: "payment_received" });
+    // The failed read is logged without its message, which can hold an address.
+    assert.deepEqual(unread(), [
+      '[egghead-subscriptions] warning=signup-account-unread {"code":"other"}',
+    ]);
+    warn.mock.resetCalls();
     // Not paid: the start fails as before, with nothing sent or counted.
     const counted: string[] = [];
     await assert.rejects(
@@ -570,6 +579,46 @@ void test("when their account can't be read, someone who has paid still hears th
     );
     assert.deepEqual(counted, []);
   });
+});
+
+void test("a failed log line keeps the payment note", async (t) => {
+  t.mock.method(console, "warn", () => {
+    throw new Error("log failed");
+  });
+  const { result } = await plan(
+    { kind: "existing_cb_account" },
+    {
+      existingUserId: async () => {
+        throw new Error("account read failed");
+      },
+      hasHeldPayment: async () => true,
+    },
+  );
+  assert.deepEqual(result, { kind: "payment_received" });
+});
+
+/** Delivery makes the account and closes the order after the first account read. */
+const finishing = () => {
+  let reads = 0;
+  return { existingUserId: async () => (++reads === 1 ? null : "user-1") };
+};
+void test("an order finished between the two reads gets a sign-in link, not a note that they can't buy", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await mapInOrder(
+    [
+      () => heldAfterSwitch("index_unavailable", finishing()),
+      () => heldAfterSwitch("live_rails_subscription", finishing()),
+      () => plan({ kind: "existing_cb_account" }, finishing()),
+    ],
+    async (start) => {
+      const { result, calls } = await start();
+      assert.equal(result?.kind, "sign_in");
+      assert.equal(
+        calls.some((call) => call.startsWith("reserve")),
+        false,
+      );
+    },
+  );
 });
 
 void test("someone who paid just before the checkout limit refused them hears that we have it", async () => {

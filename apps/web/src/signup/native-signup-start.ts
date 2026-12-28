@@ -10,6 +10,7 @@ import type { LimitedEmail } from "../coursebuilder/send-window";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { RailsRouteReason, SignupRoute } from "./signup-route";
+import { knownErrorCode } from "../db/known-error-code";
 import { reportSubscriptionWarning } from "../subscriptions/alerts";
 
 export type SignupStartPlanDeps = {
@@ -152,15 +153,27 @@ export async function planSignupStartEmail(
       ? { kind: "payment_received" }
       : null;
   /** The payment is read after the account, so one that lands meanwhile is seen. If the
-   * account can't be read, someone who has paid still hears that we have it. */
+   * account can't be read, someone who has paid still hears that we have it. An order
+   * finished between the two reads made the account and is no longer a held payment, so
+   * with neither found, the account is read once more. */
   const accountUnlessPaid = async (): Promise<{ readonly userId: string | null } | "paid"> => {
     const account = await deps.existingUserId(input.emailNormalized).then(
       (userId) => ({ userId }),
       (error: unknown) => ({ error }),
     );
-    if (await hasPaid()) return "paid";
+    if (await hasPaid()) {
+      if ("error" in account)
+        try {
+          reportSubscriptionWarning("signup-account-unread", {
+            code: knownErrorCode(account.error),
+          });
+        } catch {
+          // A logging failure must not cost them the note.
+        }
+      return "paid";
+    }
     if ("error" in account) throw account.error;
-    return account;
+    return account.userId ? account : { userId: await deps.existingUserId(input.emailNormalized) };
   };
   const signInWithin = async (userId: string): Promise<SignupStartPlan | null> =>
     (await deps.allowEmail("signin", input.emailNormalized, now)) ? signInAs(userId) : null;

@@ -558,7 +558,12 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
     },
     /** Another egghead plan at the same address, from some other checkout. */
     subscribeElsewhere: (state: string) => {
-      elsewhere.push({ ...subscription, id: subscription.id + "Other", status: state });
+      elsewhere.push({
+        ...subscription,
+        id: subscription.id + "Other",
+        status: state,
+        ended_at: state === "canceled" ? 1_700_000_000 : null,
+      });
     },
     /** An old individual checkout, as the settle step will find it in Stripe. */
     holdIndividual: (model: Individual) => {
@@ -1445,6 +1450,8 @@ for (const [guest, customer] of [
 type Refusal = {
   name: string;
   reason: string;
+  /** What `warning=checkout-refused` names, for a billing refusal. */
+  cause?: string;
   guestOnly?: boolean;
   refuse: (checkout: Checkout) => Promise<void>;
   clear?: (checkout: Checkout) => Promise<void> | void;
@@ -1481,8 +1488,21 @@ const refusals: Refusal[] = [
   {
     name: "another plan is still unfinished",
     reason: "other-billing",
+    cause: "team-other-billing",
     refuse: async (checkout) => {
       checkout.subscribeElsewhere("incomplete");
+      expect(await checkout.click(6)).toBe(support);
+    },
+    clear: (checkout) => checkout.endElsewhere(),
+  },
+  {
+    // Signed in, the same plan is on their own customer: `team-other-billing`.
+    name: "an earlier plan is over",
+    reason: "other-billing",
+    cause: "team-earlier-plan",
+    guestOnly: true,
+    refuse: async (checkout) => {
+      checkout.subscribeElsewhere("canceled");
       expect(await checkout.click(6)).toBe(support);
     },
     clear: (checkout) => checkout.endElsewhere(),
@@ -1537,6 +1557,17 @@ for (const [guest, customer] of [
           });
           if (!guest) expect(await checkout.marker()).toBeNull();
           expect(warn).toHaveBeenCalledWith(TEAM_ATTEMPT_RELEASED, { reason: refusal.reason });
+          expect(
+            warn.mock.calls.filter(([line]) => String(line).includes("checkout-refused")),
+          ).toEqual(
+            refusal.cause
+              ? [
+                  [
+                    `[egghead-subscriptions] warning=checkout-refused {"reason":"contact-support","cause":"${refusal.cause}"}`,
+                  ],
+                ]
+              : [],
+          );
           const logged = JSON.stringify(warn.mock.calls);
           for (const secret of [checkout.email, checkout.userId, checkout.identityHmac])
             expect(logged.includes(secret)).toBe(false);

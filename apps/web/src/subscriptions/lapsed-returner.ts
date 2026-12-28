@@ -177,13 +177,16 @@ export async function unlinkedBuyerRefusal(
   return route.kind === "existing_cb_account" ? null : "account_not_found";
 }
 
+/** Why the billing check refused, for the log: `owes` is an ended plan whose
+ * customer still owes money, `stripe-history` anything else. */
+export type BillingRefusal = { readonly refused: "owes" | "stripe-history" };
 /** The billing check's answer: `lapsed` is a clearance that needed routing. */
-export type CheckoutBilling = "refused" | "clear" | "lapsed";
+export type CheckoutBilling = BillingRefusal | "clear" | "lapsed";
 
 /**
  * The billing check for an individual fresh-customer checkout, at its start
  * and again at fulfilment, signed-in or guest:
- * - `refused`: live or owing egghead billing, or a history routing's checks
+ * - a refusal: live or owing egghead billing, or a history routing's checks
  *   do not clear at this moment;
  * - `lapsed`: an ended-only history routing cleared. A signed-in start stamps
  *   its session (LAPSED_RETURNER_MARK) so fulfilment routes again;
@@ -193,7 +196,7 @@ export type CheckoutBilling = "refused" | "clear" | "lapsed";
  * even when the old customers no longer show up and the history reads
  * `none`: the start's clearance rested on routing, so fulfilment's must too.
  *
- * Team checkout and every other caller use the strict hasOverlappingBilling.
+ * Team checkout and every other caller use the stricter strictBilling.
  */
 export async function checkoutBilling(
   stripe: StripePaymentAdapter["stripe"],
@@ -218,7 +221,8 @@ export async function checkoutBilling(
     options.paidSubscriptionId,
     options.reached,
   );
-  if (billing === "overlap") return "refused";
+  if (billing === "owes") return { refused: "owes" };
+  if (billing === "overlap") return { refused: "stripe-history" };
   if (billing === "none" && !options.stamped) return "clear";
   const cleared = await lapsedReturnerCleared(
     email,
@@ -226,12 +230,12 @@ export async function checkoutBilling(
     options.readers(),
     options.now ?? Date.now(),
   );
-  return cleared ? "lapsed" : "refused";
+  return cleared ? "lapsed" : { refused: "stripe-history" };
 }
 
 /** True refuses: the guest ports' view of checkoutBilling. */
 export async function checkoutBillingRefused(
   ...input: Parameters<typeof checkoutBilling>
 ): Promise<boolean> {
-  return (await checkoutBilling(...input)) === "refused";
+  return typeof (await checkoutBilling(...input)) === "object";
 }
