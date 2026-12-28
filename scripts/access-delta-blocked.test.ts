@@ -17,7 +17,6 @@ import {
   DELTA_OP_KINDS,
   membershipGrants,
   opPerson,
-  opRow,
   simulateApply,
   withoutPeople,
   type CbSnapshot,
@@ -37,6 +36,7 @@ import {
 } from "./access-delta-run";
 import {
   at,
+  changesARow,
   EMPTY,
   hasPro,
   NOW,
@@ -665,7 +665,7 @@ void describe("the gate says who is left out", () => {
       const about = WHO_AN_OP_IS_ABOUT[kind];
       for (const [op, isSeen] of [
         [byAccount[kind], about === "whom it writes for"],
-        [byRow[kind], opRow(byRow[kind]) !== null],
+        [byRow[kind], changesARow(kind)],
       ] as const) {
         // `user_create` makes an account of its own, so only its address can say anything.
         const reached = isSeen && kind !== "user_create" ? [op.key] : [];

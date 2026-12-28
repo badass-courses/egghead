@@ -93,7 +93,7 @@ import {
   type DeltaAnalysis,
   VerificationReadError,
 } from "./access-delta-run";
-import { opsOfEveryKind, WHO_AN_OP_IS_ABOUT } from "./access-delta-scenario.fixtures";
+import { changesARow, opsOfEveryKind, WHO_AN_OP_IS_ABOUT } from "./access-delta-scenario.fixtures";
 
 const NOW_MS = Date.parse(NOW_ISO);
 const EXPORT_ANCHOR_ISO = "2026-11-19T11:00:00.000Z";
@@ -7103,7 +7103,6 @@ void describe(
       // Only the account is 171's, or only the row: each is enough.
       const byAccount = opsFor("171", { grantId: "new-grant", seatId: "new-seat" });
       const byRow = opsFor("170", { grantId, seatId }, "nobody@example.test");
-      const hasRow = (kind: DeltaOpKind) => opRow(byRow[kind]) !== null;
       const image = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
       const erased = "erased@users.invalid";
       type Seen = "blocked" | "account" | null;
@@ -7147,7 +7146,9 @@ void describe(
       await expectAll("listed, by the account", byAccount, (kind) =>
         writesFor(kind) ? "blocked" : null,
       );
-      await expectAll("listed, by the row", byRow, (kind) => (hasRow(kind) ? "blocked" : null));
+      await expectAll("listed, by the row", byRow, (kind) =>
+        changesARow(kind) ? "blocked" : null,
+      );
       await query("DELETE FROM egghead_ErasureSuppression");
       await query("UPDATE egghead_User SET email = ? WHERE id = ?", [erased, id]);
       await expectAll("emptied", every(erased), () => "account");
@@ -7156,7 +7157,9 @@ void describe(
       await expectAll("emptied, by the account", byAccount, (kind) =>
         madeAside(kind) ? "account" : null,
       );
-      await expectAll("emptied, by the row", byRow, (kind) => (hasRow(kind) ? "account" : null));
+      await expectAll("emptied, by the row", byRow, (kind) =>
+        changesARow(kind) ? "account" : null,
+      );
 
       // The rows an erasure keeps are on an account of their own, known by its id whatever
       // its address. 171 is an ordinary account here, so only that one can say no.
@@ -7172,7 +7175,7 @@ void describe(
         "INSERT INTO egghead_User (id, email, name, role, fields) VALUES ('erased', 'kept@example.test', 'Erased', 'user', '{}')",
       );
       await give("erased");
-      await expectAll("kept", theirs, (kind) => (hasRow(kind) ? "account" : null));
+      await expectAll("kept", theirs, (kind) => (changesARow(kind) ? "account" : null));
 
       // An erasure deletes the account. What is left of it may be closed, and nothing else.
       await give(id);
@@ -7182,7 +7185,7 @@ void describe(
         madeAside(kind) ? "account" : null,
       );
       await expectAll("deleted, by the row", byRow, (kind) =>
-        hasRow(kind) && !closes(kind) ? "account" : null,
+        changesARow(kind) && !closes(kind) ? "account" : null,
       );
       await DELTA_OP_KINDS.filter(closes).reduce(async (previous, kind) => {
         await previous;
