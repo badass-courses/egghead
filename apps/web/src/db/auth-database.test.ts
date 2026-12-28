@@ -7,13 +7,28 @@ import { adapterEmailCases, adapterEmailRows } from "../../test/auth/adapter-ema
 const driver = vi.hoisted(() => {
   const query = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
   const execute = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
-  const connection = { query, execute };
+  const connection = {
+    query,
+    execute,
+    beginTransaction: vi.fn(async (): Promise<void> => {}),
+    commit: vi.fn(async (): Promise<void> => {}),
+    rollback: vi.fn(async (): Promise<void> => {}),
+    release: vi.fn(),
+    destroy: vi.fn(),
+  };
   const pool = {
-    ...connection,
+    query,
+    execute,
     pool: { on: vi.fn<(event: string, listener: unknown) => void>() },
     getConnection: async () => connection,
   };
-  return { query, execute, pool, createPool: vi.fn<(options: unknown) => typeof pool>(() => pool) };
+  return {
+    query,
+    execute,
+    connection,
+    pool,
+    createPool: vi.fn<(options: unknown) => typeof pool>(() => pool),
+  };
 });
 vi.mock("mysql2/promise", () => ({ default: { createPool: driver.createPool } }));
 
@@ -72,6 +87,34 @@ describe("verified MySQL TLS options", () => {
   });
 });
 
+async function runAuthTransaction(operation: () => Promise<string>) {
+  const { getAuthMysqlPool } = await import("./auth-database");
+  const { authTransaction } = await import("./auth-transaction");
+  return authTransaction(operation, getAuthMysqlPool());
+}
+describe("one auth transaction", () => {
+  const used = () =>
+    (["commit", "rollback", "release", "destroy"] as const).filter(
+      (step) => driver.connection[step].mock.calls.length === 1,
+    );
+  it("commits what the operation did", async () => {
+    expect(await runAuthTransaction(async () => "done")).toBe("done");
+    expect(used()).toEqual(["commit", "release"]);
+  });
+  it("rolls back and throws the first error", async () => {
+    const failed = runAuthTransaction(async () => Promise.reject(new Error("the first error")));
+    await expect(failed).rejects.toThrow("the first error");
+    expect(used()).toEqual(["rollback", "release"]);
+  });
+  it("closes a connection that cannot roll back, and still throws the first error", async () => {
+    driver.connection.rollback.mockRejectedValueOnce(new Error("rollback failed"));
+    const failed = runAuthTransaction(async () => Promise.reject(new Error("the first error")));
+    await expect(failed).rejects.toThrow("the first error");
+    // Never back to the pool with its transaction still open.
+    expect(used()).toEqual(["rollback", "destroy"]);
+  });
+});
+
 describe("separate auth database capability", () => {
   it("uses the auth writer without opening the ordinary content connection", async () => {
     const { getAuthMysqlPool } = await import("./auth-database");
@@ -96,9 +139,11 @@ describe("separate auth database capability", () => {
       ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
     });
     expect(driver.execute).toHaveBeenCalledOnce();
-    // Canary-unset beta retains its existing connection setup byte-for-byte.
+    // Canary-unset beta keeps its connection setup, but its Date parameters
+    // are written as UTC like the canary's: the token readers decode UTC.
     expect(driver.pool.pool.on).not.toHaveBeenCalled();
-    expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("timezone");
+    expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
+    expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("queueLimit");
   });
 
   it("initializes canary SQL connections to UTC and closes failed setup without exposing causes", async () => {

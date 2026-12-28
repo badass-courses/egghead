@@ -8,7 +8,11 @@ import { getServerAuthSession } from '@/server/auth'
 import slugify from '@sindresorhus/slugify'
 
 import { getEggheadToken, getEggheadUserProfile } from './auth'
-import { EGGHEAD_API_V1_BASE_URL, EggheadDbCourseSchema } from './types'
+import {
+	EGGHEAD_API_V1_BASE_URL,
+	EggheadDbCourseSchema,
+	EggheadPublicationRow,
+} from './types'
 
 /**
  * Type constants for Egghead courses
@@ -35,6 +39,7 @@ export async function createEggheadCourse(input: {
 		'shared_id',
 		'state',
 		'visibility_state',
+		'access_state',
 		'created_at',
 		'updated_at',
 	]
@@ -49,6 +54,7 @@ export async function createEggheadCourse(input: {
 		guid,
 		EGGHEAD_INITIAL_COURSE_STATE,
 		'hidden',
+		'pro', // as the form shows it: a save only sends what somebody chose
 		new Date(), // created_at
 		new Date(), // updated_at
 	]
@@ -77,8 +83,31 @@ export async function createEggheadCourse(input: {
 }
 
 /**
+ * Ends a course whose post is being deleted: `retired` if it was published,
+ * `removed` if it wasn't, because anyone can open a `retired` course. A course
+ * that is already `removed` stays so, whatever its publish date. Either way it
+ * leaves the course lists. `updateEggheadPlaylist` has the same rule for an
+ * archive.
+ */
+export async function endEggheadPlaylist(eggheadPlaylistId: number) {
+	return eggheadPgQuery(
+		`UPDATE playlists SET
+			state = CASE
+				WHEN state = 'removed' THEN 'removed'
+				WHEN published_at IS NULL AND state IN ('new', 'approved') THEN 'removed'
+				ELSE 'retired'
+			END,
+			visibility_state = 'hidden',
+			updated_at = NOW()
+		WHERE id = $1`,
+		[eggheadPlaylistId],
+	)
+}
+
+/**
  * Updates an existing playlist in the Egghead API
- * @param input - The playlist update input
+ * @param input - The playlist update input. A `retired` state removes the
+ * course instead if it isn't published, by the rule in `endEggheadPlaylist`.
  */
 export async function updateEggheadPlaylist(input: {
 	eggheadPlaylistId: number
@@ -87,7 +116,8 @@ export async function updateEggheadPlaylist(input: {
 	guid: string
 	state: string
 	visibilityState: string
-	accessState: string
+	/** Left out, Rails keeps what it has. */
+	accessState?: string
 	body?: string
 }) {
 	const {
@@ -102,14 +132,19 @@ export async function updateEggheadPlaylist(input: {
 	} = input
 	await eggheadPgQuery(
 		`UPDATE playlists SET
-			state = $1,
+			state = CASE
+				WHEN $1 <> 'retired' THEN $1
+				WHEN state = 'removed' THEN 'removed'
+				WHEN published_at IS NULL AND state IN ('new', 'approved') THEN 'removed'
+				ELSE 'retired'
+			END,
 			updated_at = NOW(),
 			visibility_state = $2,
 			title = $3,
 			slug = $4,
 			guid = $5,
 			summary = $6,
-			access_state = $8
+			access_state = COALESCE($8, access_state)
 		WHERE id = $7`,
 		[
 			state,
@@ -119,7 +154,7 @@ export async function updateEggheadPlaylist(input: {
 			guid,
 			body,
 			eggheadPlaylistId,
-			accessState,
+			accessState ?? null,
 		],
 	)
 }
@@ -211,20 +246,20 @@ export async function syncEggheadCourseInstructor(
 }
 
 /**
- * Gets a playlist from the Egghead API by its ID
+ * Reads a playlist's publication date from the database, whatever its state.
+ * The column holds UTC with no zone, which the driver would read as local time.
  * @param eggheadPlaylistId - The Egghead playlist ID
- * @returns The Egghead playlist data
  */
 export async function getEggheadPlaylist(eggheadPlaylistId: number) {
-	const response = await fetch(
-		`https://app.egghead.io/api/v1/playlists/${eggheadPlaylistId}`,
+	const { rows } = await eggheadPgQuery(
+		`SELECT id, published_at AT TIME ZONE 'UTC' AS published_at
+		FROM playlists WHERE id = $1`,
+		[eggheadPlaylistId],
 	)
 
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch playlist: ${response.status} ${response.statusText}`,
-		)
+	if (!rows[0]) {
+		throw new Error(`Playlist ${eggheadPlaylistId} not found`)
 	}
 
-	return response.json()
+	return EggheadPublicationRow.parse(rows[0])
 }

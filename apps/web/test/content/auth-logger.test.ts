@@ -36,7 +36,13 @@ function captured(run: () => void): string[] {
 /** What Auth.js hands its logger when the adapter's useVerificationToken throws. */
 function adapterError() {
   const failure = new Error(`Lookup failed for ${EMAIL} with ${TOKEN}`);
-  return new AdapterError(failure, { identifier: EMAIL, token: TOKEN, url: CALLBACK });
+  // Auth.js passes the cause and details this way, but marks that signature internal.
+  const error: unknown = Reflect.construct(AdapterError, [
+    failure,
+    { identifier: EMAIL, token: TOKEN, url: CALLBACK },
+  ]);
+  if (!(error instanceof AdapterError)) throw new Error("Not an AdapterError");
+  return error;
 }
 
 const MODES = {

@@ -1,8 +1,10 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
-import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
+import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
+import { SHARE_PICTURE } from "../../content/share-picture";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
@@ -27,7 +29,22 @@ import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./sub
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
-export const metadata = { title: "Membership pricing | egghead" };
+const title = "Membership pricing";
+const description = "Plans and prices for an egghead membership, for yourself or your team.";
+
+export const metadata: Metadata = {
+  title: `${title} | egghead`,
+  description,
+  alternates: { canonical: "https://egghead.io/pricing" },
+  openGraph: {
+    title,
+    description,
+    url: "https://egghead.io/pricing",
+    type: "website",
+    images: [SHARE_PICTURE],
+  },
+};
+
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 
 type PricingProps = {
@@ -70,37 +87,66 @@ function ClosedMembershipPricing({
   );
 }
 
+/** A repeated `error` counts too: they may have paid elsewhere, whatever else went wrong. */
+const saysBillingElsewhere = (error: string | string[] | undefined) =>
+  [error].flat().includes("billing-elsewhere");
+
 function pricingNotice(
   query: Awaited<PricingProps["searchParams"]>,
   team: boolean,
   signupFormError: boolean,
   guestOfferChanged: boolean,
+  /** What really stands below the notice: the plans, the email form of a signed-out
+   * buyer, or the link back to pricing. */
+  below: { readonly plans: boolean; readonly email: boolean; readonly startAgain: boolean },
 ) {
   const error = query["error"];
   if (team) {
     if (error === "changed")
-      return "Your quote has changed. Review the new total before continuing.";
+      return below.plans
+        ? "Your quote has changed. Review the new total before continuing."
+        : "Your quote has changed.";
     if (error === "invalid-seats") return null;
     if (error === "expired")
-      return "This link has expired. Confirm your email again for a new link.";
+      return below.email
+        ? "This link has expired. Confirm your email again for a new link."
+        : "This link has expired.";
     if (query["expired"])
-      return "Your previous checkout has closed. Review your team plan to continue.";
+      return below.plans
+        ? "Your previous checkout has closed. Review your team plan to continue."
+        : "Your previous checkout has closed.";
     if (query["cancelled"])
-      return "Checkout cancelled. Review your team and billing interval before continuing.";
+      return below.plans
+        ? "Checkout cancelled. Review your team and billing interval before continuing."
+        : "Checkout cancelled.";
   }
   if (guestOfferChanged)
-    return "Your offer has changed or expired. Review the current price and confirm your email again to continue.";
+    return below.plans
+      ? "Your offer has changed or expired. Review the current price and confirm your email again to continue."
+      : "Your offer has changed or expired.";
   if (signupFormError)
     return error === "invalid-email"
       ? "Enter a valid email address."
       : "Confirm your email address to continue.";
   if (error === "missing-email") return "Your account needs a valid email address before checkout.";
-  if (error === "billing-elsewhere")
+  if (saysBillingElsewhere(error))
     return "You may already have an egghead subscription. Check your membership or contact support before paying again.";
   if (error === "checkout-pending")
-    return "Another checkout is still open or being processed. Try again shortly.";
-  if (query["cancelled"]) return "Checkout cancelled. Choose a billing option to try again.";
-  return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
+    return `Another checkout is still open or being processed. Try again in a few minutes${
+      below.startAgain ? ", or start again from pricing" : ""
+    }.`;
+  if (error === "checkout-retry")
+    return "We couldn’t start checkout just now. Please try again in a few minutes.";
+  if (query["cancelled"])
+    return below.plans
+      ? "Checkout cancelled. Choose a billing option to try again."
+      : "Checkout cancelled.";
+  // The error is in the address, so refreshing the page would only show it again.
+  if (error)
+    return `We couldn’t start checkout. Please try again ${
+      below.startAgain ? "from pricing" : "in a few minutes"
+    }.`;
+  return null;
 }
 
 async function ResolvedPricingState({ searchParams }: PricingProps) {
@@ -116,13 +162,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   if (!membershipWritesAllowed() || (individual && !checkoutAvailable))
     return <ClosedMembershipPricing returnTo={returnTo} paused={apex} team={team} />;
   if (team && !teamsOpen) return <ClosedMembershipPricing team />;
-  // Classic links on the apex must not restart a failed guest signup.
-  const classic = apex && selector === "classic";
-  if (
-    teamsOpen &&
-    (selector === undefined || (selector === "classic" && !apex)) &&
-    !query["session_id"]
-  ) {
+  // An old classic link means plain pricing. It can't loop: on the apex, no
+  // signup email points here (native-signup-start.ts).
+  const plain = selector === undefined || selector === "classic";
+  if (teamsOpen && plain && !query["session_id"]) {
     return (
       <section className={subscriptionPanelClassName}>
         <h1 className="text-center text-3xl font-black">Choose your membership</h1>
@@ -138,13 +181,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       </section>
     );
   }
-  if (
-    !team &&
-    individual &&
-    selector !== "individual" &&
-    !(apex && selector === undefined) &&
-    !classic
-  )
+  if (!team && individual && selector !== "individual" && !(apex && plain))
     return <ClosedMembershipPricing />;
   if (typeof query["session_id"] === "string")
     redirect(checkoutConfirmation(query["session_id"], returnTo));
@@ -159,7 +196,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const nativeSignup = nativeSignupOffered({
     individual: individual || team,
     signedIn: Boolean(user),
-    enabled: !classic && nativeSignupStartAvailable(process.env),
+    enabled: nativeSignupStartAvailable(process.env),
   });
   const discountsAvailable =
     checkoutAvailable && process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1";
@@ -191,9 +228,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
-            ...(volume && country !== null
-              ? { discount: displayDiscount(query, volume, country) }
-              : {}),
+            ...(volume && country !== null ? pricesFor(query, volume, country) : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -243,8 +278,16 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkBilling = team
     ? query["error"] !== undefined &&
       !signupFormError &&
-      !["invalid-seats", "changed", "expired"].includes(String(query["error"]))
-    : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
+      !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
+    : individual && (saysBillingElsewhere(query["error"]) || (!user && interrupted));
+  // A guest pays only through an emailed link, and its click finds or finishes the
+  // checkout they already have. This one's link is spent, so show the way to a new one.
+  const startAgain =
+    nativeSignup &&
+    !team &&
+    interrupted &&
+    !saysBillingElsewhere(query["error"]) &&
+    query["resume"] === undefined;
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -256,7 +299,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
   });
-  const notice = pricingNotice(query, team, signupFormError, guestOfferChanged);
+  // These three show their own way on, and neither the plans nor the links.
+  const settled = panel === "current" || panel === "over-capacity" || panel === "closed";
+  const showsPlans = panel === "options" && !checkBilling && !unavailablePlan;
+  const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
+    plans: showsPlans,
+    email: showsPlans && nativeSignup && !query["resume"],
+    startAgain: startAgain && checkBilling && !settled,
+  });
 
   return (
     <section className={subscriptionPanelClassName}>
@@ -304,6 +354,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <ClosedMembershipPricing />
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
+          {startAgain ? (
+            <Link className="underline" href={individualPricing(requested, "start", returnTo)}>
+              Back to pricing
+            </Link>
+          ) : null}
           <Link className="underline" href="/profile">
             Check your membership
           </Link>
@@ -340,6 +395,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             configured
             options={options}
             defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
+            regionalPicked={query["ppp"] === "1"}
             signedIn={Boolean(user)}
           />
         </div>

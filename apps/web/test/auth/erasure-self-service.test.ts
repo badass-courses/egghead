@@ -256,7 +256,7 @@ void test("the verified self-service click lifts account access, not generic SDK
     expires: new Date(Date.now() + 1000),
   };
   await assert.rejects(createGenericToken(token), /verification refused/);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], importCheck), []);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], () => importCheck), []);
   const link = f.links[0];
   assert.ok(link);
   await Auth(new Request(link), f.config);
@@ -264,10 +264,11 @@ void test("the verified self-service click lifts account access, not generic SDK
   assert.equal(await f.isSuppressed(), false, "the named account-access capability is restored");
   await assert.rejects(createGenericToken(token), /verification refused/);
   assert.equal(genericTokens, 0);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], importCheck), []);
-  assert.deepEqual(await unsuppressedRows([{ email: "ordinary@example.test" }], importCheck), [
-    { email: "ordinary@example.test" },
-  ]);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], () => importCheck), []);
+  assert.deepEqual(
+    await unsuppressedRows([{ email: "ordinary@example.test" }], () => importCheck),
+    [{ email: "ordinary@example.test" }],
+  );
 });
 void test("one capability permits exactly one token and one email under concurrent callbacks", async () => {
   const f = await fixture();

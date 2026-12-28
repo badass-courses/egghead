@@ -14,15 +14,39 @@ import {
   type TeamExpiryRequest,
 } from "@egghead/core/membership-request";
 import { checkedTeamQuote, teamOrderKey } from "@egghead/core/team-offer";
-import { matchesTeamTerms, readTeamSession } from "@egghead/core/team-session";
+import { isSessionSettled, readSessionBilling } from "@egghead/core/session-billing";
+import {
+  matchesTeamTerms,
+  readTeamSession,
+  readTriedTeamSession,
+} from "@egghead/core/team-session";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
 import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
-import { FixedMessageError } from "./alerts";
+import { FixedMessageError, reportSubscriptionAlert } from "./alerts";
 import { productionWriterRequested, subscriptionWriterOptions } from "./production";
 
 function unavailable(): never {
   throw new FixedMessageError("Membership payments are unavailable");
 }
+
+/** Whether each action opens a Stripe page that returns to our site. Builder
+ * requires the apex flag on exactly these once the domain moves, so every
+ * action must say: a new one doesn't compile until it does. */
+const OPENS_STRIPE_PAGE: Record<MembershipRequest["action"], boolean> = {
+  customer: false,
+  checkout: true,
+  expire: false,
+  portal: true,
+  "adopted-portal": true,
+  "rails-portal": true,
+  "guest-portal": true,
+  "signup-checkout": true,
+  "signup-expire": false,
+  "team-checkout": true,
+  "team-signup-checkout": true,
+  "expire-team-checkout": false,
+  "expire-team-signup-checkout": false,
+};
 
 async function submit(input: MembershipRequest): Promise<unknown> {
   if (
@@ -37,14 +61,9 @@ async function submit(input: MembershipRequest): Promise<unknown> {
   subscriptionWriterOptions();
   // Bind the expected destination to the signed operation. A staggered rollout
   // must fail closed rather than open a payment on the wrong domain.
-  const redirect =
-    input.action === "checkout" ||
-    input.action === "signup-checkout" ||
-    input.action === "team-checkout" ||
-    input.action === "team-signup-checkout" ||
-    input.action === "portal" ||
-    input.action === "adopted-portal";
-  const body = JSON.stringify(redirect && isMembershipApex() ? { ...input, apex: true } : input);
+  const body = JSON.stringify(
+    OPENS_STRIPE_PAGE[input.action] && isMembershipApex() ? { ...input, apex: true } : input,
+  );
   const headers = signMembershipRequest(MEMBER_PATH, body, key);
   try {
     const token = await getVercelOidcToken();
@@ -117,7 +136,9 @@ export async function builderSignupCheckout(
   const session = z
     .union([
       z.strictObject({ kind: z.literal("refused"), reason: z.literal("debit-balance") }),
-      hostedSession,
+      // Web reads the session's expiry from Stripe, so a builder that leaves it
+      // out of the reply must not strand a session it has already made.
+      hostedSession.omit({ expires_at: true }),
     ])
     .safeParse(await submit(input));
   if (!session.success) unavailable();
@@ -146,7 +167,10 @@ export async function expireBuilderCheckout(
 }
 
 export async function builderPortal(
-  input: Extract<MembershipRequest, { action: "portal" | "adopted-portal" }>,
+  input: Extract<
+    MembershipRequest,
+    { action: "portal" | "adopted-portal" | "rails-portal" | "guest-portal" }
+  >,
 ) {
   const result = z
     .object({
@@ -229,7 +253,7 @@ export async function builderTeamCheckout(start: TeamStart) {
   }
   const { getActiveMembershipProduct, getMembershipServices } = await import("./catalog");
   const { resolveProPrice } = await import("./volume-price");
-  const { verifyHostedMembershipPrice } = await import("./checkout");
+  const { findMembershipCustomer, verifyHostedMembershipPrice } = await import("./checkout");
   const { quote } = input;
   const services = getMembershipServices();
   const product = await getActiveMembershipProduct(quote.product);
@@ -245,7 +269,11 @@ export async function builderTeamCheckout(start: TeamStart) {
   });
   if (input.action === "team-checkout") {
     const { personalOrgId } = await import("./team-attempt-store");
-    const mapping = await services.adapter.getMerchantCustomerForUserId(input.userId);
+    const mapping = await findMembershipCustomer(
+      services.db,
+      input.userId,
+      volume.merchantProduct.merchantAccountId,
+    );
     if (
       personalOrgId(input.userId) !== input.organizationId ||
       !mapping ||
@@ -284,7 +312,9 @@ export async function builderTeamCheckout(start: TeamStart) {
   const raw = await services.payments.stripe.checkout.sessions.retrieve(id, {
     expand: ["line_items"],
   });
-  const row = readTeamSession(raw, request, customerId, volume.stripePrice.product);
+  // Only a recorded session can have had a card tried. Its page is handed back.
+  const readSession = start.sessionId ? readTriedTeamSession : readTeamSession;
+  const row = readSession(raw, request, customerId, volume.stripePrice.product);
   if (
     !row ||
     row.id !== id ||
@@ -327,10 +357,18 @@ export async function expireBuilderTeamCheckout(input: TeamExpiryRequest) {
   const services = getMembershipServices();
   const product = process.env["EGGHEAD_PRO_PRODUCT"];
   if (!services?.configuration.live || !product) unavailable();
-  const raw = await services.payments.stripe.checkout.sessions.retrieve(input.sessionId, {
-    expand: ["line_items"],
-  });
-  const row = readTeamSession(raw, input, input.customerId, product);
-  if (row?.status !== result.data.status) unavailable();
+  const raw = await services.payments.stripe.checkout.sessions
+    .retrieve(input.sessionId, { expand: ["line_items"] })
+    .catch(unavailable);
+  const row = readTriedTeamSession(raw, input, input.customerId, product);
+  if (!row || row.status !== result.data.status) unavailable();
+  // After a declined card, an expired session proves nothing by itself.
+  if (row.status === "expired") {
+    const billing = await readSessionBilling(services.payments.stripe, row, (error) => {
+      if (error instanceof Error && "type" in error && error.type === "StripePermissionError")
+        reportSubscriptionAlert("team-web-invoices-forbidden");
+    }).catch(unavailable);
+    if (!isSessionSettled(billing)) unavailable();
+  }
   return result.data.status;
 }

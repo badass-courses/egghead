@@ -60,7 +60,7 @@ const UNKNOWN_PATHS = [
   "/zz%20missing",
   "/zz-missing/caf%C3%A9",
 ];
-// Malformed percent-encoding. Next 16.2.5 fails to decode these in its router
+// Malformed percent-encoding. Next (still true on 16.5.3) fails to decode these in its router
 // before any app code runs: it means to answer 400, fails to render /400 in
 // an app-router-only build, and answers a plain 500. Reported, not failed,
 // because no app code can change it; the app's own decode
@@ -115,6 +115,7 @@ const PUBLIC_FILES = [
 const legacyRules: readonly LegacyRedirect[] = LEGACY_REDIRECTS;
 const temporaryRules: ReadonlySet<string> = new Set([
   "proxy",
+  "old-mail",
   ...legacyRules.flatMap((rule) => (rule.temporary ? [rule.id] : [])),
 ]);
 const redirectStatus = (rule: string) => (temporaryRules.has(rule) ? 307 : 308);
@@ -271,12 +272,17 @@ async function request(path: string, method: Method = "GET", cookie?: string) {
 async function run(check: Check): Promise<Result> {
   const response = await request(check.path, check.method, check.cookie);
   const body = check.method === "HEAD" ? "" : await response.text();
-  const location = normalizedPath(response.headers.get("location"));
+  // A full address is on another site, so its host counts too.
+  const elsewhere = check.expectLocation?.startsWith("https://");
+  const location = elsewhere
+    ? response.headers.get("location")
+    : normalizedPath(response.headers.get("location"));
+  const expected = elsewhere ? check.expectLocation : normalizedPath(check.expectLocation ?? null);
   const contentType = response.headers.get("content-type");
   const cacheControl = response.headers.get("cache-control");
   const ok =
     response.status === check.expectStatus &&
-    (check.expectLocation === undefined || location === normalizedPath(check.expectLocation)) &&
+    (check.expectLocation === undefined || location === expected) &&
     (check.expectContentType === undefined ||
       Boolean(contentType?.startsWith(check.expectContentType))) &&
     (check.expectBodyIncludes === undefined || body.includes(check.expectBodyIncludes)) &&

@@ -23,12 +23,12 @@ vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/db", () => ({
   db: { query: { contentResource: { findFirst: mocks.findVideo } } },
   courseBuilderAdapter: {
-    updateContentResourceFields: mocks.updateFields,
     getVideoResource: mocks.getVideoResource,
   },
 }));
+vi.mock("@/lib/posts/save-fields", () => ({ savePostFields: mocks.updateFields }));
 vi.mock("@/lib/egghead", () => ({
-  getEggheadUserProfile: vi.fn(),
+  getEggheadUserProfile: async () => ({ id: 77 }),
   syncEggheadResourceInstructor: vi.fn(),
   writeLegacyTaggingsToEgghead: vi.fn(),
   clearLessonPublishedAt: mocks.cleared,
@@ -116,7 +116,7 @@ const edit = (fields: Record<string, unknown>, extra: Record<string, unknown> = 
   ...extra,
 });
 
-const storedFields = () => mocks.updateFields.mock.lastCall?.[0]?.fields;
+const storedFields = () => mocks.updateFields.mock.lastCall?.[1];
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -132,10 +132,10 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("updatePost keeps server-owned fields from the stored row (sec-20261214-041)", () => {
-  it("ignores a planted eggheadLessonId: stored id kept, no egghead write targets the foreign lesson", async () => {
+  it("ignores a planted eggheadLessonId: it isn't stored, no egghead write targets the foreign lesson", async () => {
     await saveFromClient(edit({ eggheadLessonId: FOREIGN_LESSON_ID }));
 
-    expect(storedFields()?.eggheadLessonId).toBe(STORED_LESSON_ID);
+    expect(storedFields()).not.toHaveProperty("eggheadLessonId");
     expect(mocks.updateEggheadLesson).toHaveBeenCalledWith(
       expect.objectContaining({ eggheadLessonId: STORED_LESSON_ID }),
     );
@@ -147,7 +147,7 @@ describe("updatePost keeps server-owned fields from the stored row (sec-20261214
   it("ignores a planted eggheadPlaylistId", async () => {
     await saveFromClient(edit({ eggheadPlaylistId: FOREIGN_PLAYLIST_ID }));
 
-    expect(storedFields()?.eggheadPlaylistId).toBeUndefined();
+    expect(storedFields()).not.toHaveProperty("eggheadPlaylistId");
     expect(mocks.updateEggheadPlaylist).not.toHaveBeenCalled();
   });
 
@@ -168,31 +168,44 @@ describe("updatePost keeps server-owned fields from the stored row (sec-20261214
     expect(mocks.getVideoResource).toHaveBeenCalledWith("video_mine");
   });
 
-  it("still saves the legitimate edits, and omitted fields keep their stored values", async () => {
+  it("stores the legitimate edits and nothing that wasn't sent", async () => {
     const formEdit: PostUpdate = PostUpdateSchema.parse(
       edit({ title: "Renamed lesson", description: "new description", github: "https://github.com/x/y", access: "free" }),
     );
     await saveFromClient({ ...formEdit, fields: { ...formEdit.fields, state: undefined } });
 
-    expect(storedFields()).toEqual(
-      expect.objectContaining({
-        title: "Renamed lesson",
-        body: "new body",
-        description: "new description",
-        github: "https://github.com/x/y",
-        access: "free",
-        state: "published",
-        eggheadLessonId: STORED_LESSON_ID,
-      }),
-    );
+    // The stored row keeps everything else: these go over it (save-fields.ts).
+    expect(storedFields()).toMatchObject({
+      title: "Renamed lesson",
+      body: "new body",
+      description: "new description",
+      github: "https://github.com/x/y",
+      access: "free",
+    });
+    expect(storedFields()).not.toHaveProperty("state");
+    expect(storedFields()).not.toHaveProperty("summary");
+    expect(storedFields()).not.toHaveProperty("eggheadLessonId");
   });
+});
+
+it("leaves the text in Rails alone when none was sent, and empties it when that was", async () => {
+  await saveFromClient({ id: "post_1", fields: { title: "Renamed lesson" } });
+  expect(mocks.updateEggheadLesson.mock.lastCall?.[0]).toMatchObject({ body: "old body" });
+  expect(storedFields()).not.toHaveProperty("body");
+  await saveFromClient(edit({ body: null }));
+  expect(mocks.updateEggheadLesson.mock.lastCall?.[0]).toMatchObject({ body: "" });
+  expect(storedFields()).toMatchObject({ body: null });
 });
 
 it("keeps the default Rails publication clock and version mirror", async () => {
   const input = PostUpdateSchema.parse(edit({ state: "published" }));
   await updatePost(input, "publish");
   expect(mocks.published).toHaveBeenCalledWith(STORED_LESSON_ID, expect.any(String));
-  expect(mocks.copyVersion).toHaveBeenCalledWith(STORED_LESSON_ID, "Post metadata updated");
+  expect(mocks.copyVersion).toHaveBeenCalledWith({
+    eggheadLessonId: STORED_LESSON_ID,
+    eggheadUserId: 77,
+    versionNote: "Post metadata updated",
+  });
   await updatePost(input, "unpublish");
   expect(mocks.cleared).toHaveBeenCalledWith(STORED_LESSON_ID);
 });

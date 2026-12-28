@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { CHECKOUT_SESSION_SECONDS } from "../packages/core/src/checkout-session";
 import { subscriptionCheckoutEnabled } from "../apps/web/src/subscriptions/configuration";
 import { assertEggheadSubscriptionTenant } from "../apps/web/src/subscriptions/tenant";
 import { resolveBillingSignal } from "../apps/web/src/subscriptions/billing-signals";
@@ -316,7 +317,7 @@ await test("Builder's exact team checkout parameters pass the signed and guest p
         };
         const input = {
           ...teamCheckoutRequest(start),
-          expiresAt: Math.floor(Date.now() / 1000) + 1860,
+          expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
         };
         assert.deepEqual({ ...teamCheckoutRequest(start), expiresAt: input.expiresAt }, input);
         assert.equal(

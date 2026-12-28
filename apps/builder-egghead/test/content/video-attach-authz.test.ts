@@ -25,7 +25,9 @@ const mocks = vi.hoisted(() => ({
   writeNewPost: vi.fn(),
   updateFields: vi.fn(),
   send: vi.fn(),
+  refreshWeb: vi.fn(),
 }));
+vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: mocks.refreshWeb }));
 
 vi.mock("drizzle-orm", async (importOriginal) => {
   const actual = await importOriginal<typeof import("drizzle-orm")>();
@@ -59,8 +61,7 @@ vi.mock("@/lib/posts-new-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/lib/posts-new-query")>()),
   writeNewPostToDatabase: mocks.writeNewPost,
 }));
-vi.mock("@/lib/video-resource-query", () => ({
-  getAllVideoResources: vi.fn(),
+vi.mock("@/lib/video-resource-read", () => ({
   getPaginatedVideoResources: vi.fn(),
 }));
 vi.mock("@coursebuilder/core/providers/deepgram", () => ({
@@ -111,7 +112,10 @@ import { addResourceToResource } from "../../src/lib/posts/playlists";
 import { createPost } from "../../src/lib/posts/write";
 import { updateTranscript } from "../../src/lib/transcript-actions";
 import type { DeepgramResponse } from "../../src/lib/transcript-deepgram-response";
-import { attachVideoResourceToPost } from "../../src/lib/video-resource-attachments";
+import {
+  attachVideoResourceToPost,
+  detachVideoResourceFromPost,
+} from "../../src/lib/video-resource-attachments";
 import { POST as uploadNew } from "../../src/app/api/uploads/new/route";
 import { videoResourceRouter } from "../../src/trpc/api/routers/videoResource";
 import { createCallerFactory, createTRPCContext } from "../../src/trpc/api/trpc";
@@ -253,6 +257,19 @@ describe("attaching someone else's video is refused, so its transcript stays the
     );
     expect(response.status).toBe(403);
     expect(mocks.writeNewPost).not.toHaveBeenCalled();
+  });
+
+  it("tells egghead.io once about a replaced or removed video, and nothing about a refused one", async () => {
+    signIn("alice", "contributor");
+    expect(await attachVideoResourceToPost("post_a", "video_loose_a")).toBe(true);
+    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
+    mocks.refreshWeb.mockClear();
+    expect(await detachVideoResourceFromPost("post_a", "video_loose_a")).toBe(true);
+    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
+    mocks.refreshWeb.mockClear();
+    await expect(attachVideoResourceToPost("post_a", "video_b")).rejects.toThrow("Unauthorized");
+    await expect(detachVideoResourceFromPost("post_b", "video_b")).rejects.toThrow("Unauthorized");
+    expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
   it("attachVideoResourceToPost refuses bob's video under alice's post", async () => {

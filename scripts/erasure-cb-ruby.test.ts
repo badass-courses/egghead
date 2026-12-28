@@ -127,7 +127,10 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
     fresh.facts.map((fact) => ({
       ...fact,
       evidence: Object.fromEntries(
-        Object.entries(fact.evidence).filter(
+        Object.entries({
+          ...fact.evidence,
+          purchases: fact.evidence.purchases.map(({ chargeId: _new, ...purchase }) => purchase),
+        }).filter(
           ([name]) =>
             ![
               "preAxiomBindings",
@@ -137,6 +140,12 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
               "resolvedRailsUserId",
               "railsUserCount",
               "authoritySource",
+              "firstDeletionStartedAt",
+              "lastDeletionCompletedAt",
+              "onlyOwnScrambledAddress",
+              "previousSignInAt",
+              "sameSignInIp",
+              "activityAfterDeletion",
               "authorityConflict",
               "custodyUnresolvedUpperBound",
             ].includes(name),
@@ -146,7 +155,11 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
     committed.facts,
   );
   assert.equal(committed.candidateSha256, fresh.candidateSha256);
-  assert.equal(committed.erasureAuthoritySha256, fresh.erasureAuthoritySha256);
+  // The committed bytes were sealed with the date file of their own time.
+  assert.equal(
+    committed.erasureAuthoritySha256,
+    sha(await readFile(file("authority-v2.json"), "utf8")),
+  );
   assert.equal(fresh.candidateSha256, sha(await readFile(file("candidates.json"), "utf8")));
   assert.equal(fresh.facts.length, 3);
   assert.equal(fresh.facts.filter((fact) => fact.evidence.coverage === "complete").length, 2);
@@ -155,11 +168,17 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   assert.deepEqual(direct.evidence.subscriptionIds, ["sub_legacy"]);
   assert.equal(direct.evidence.purchases[0]?.selfInitiated, true);
   assert.equal(direct.evidence.purchases[0]?.unrefunded, false);
+  assert.equal(direct.evidence.purchases[0]?.chargeId, "ch_course");
   const contact = fresh.facts.find((fact) => fact.evidence.customerIds.includes("cus_account"));
   assert.ok(contact);
   assert.equal(contact.evidence.coverage, "complete");
   assert.deepEqual(contact.evidence.subscriptionIds, ["sub_account"]);
   assert.equal(contact.evidence.purchases[0]?.selfInitiated, false);
+  assert.equal(
+    contact.evidence.purchases[0]?.chargeId,
+    undefined,
+    "a gift is somebody else's charge",
+  );
   assert.equal(fresh.facts.filter((fact) => fact.evidence.erasureAt === null).length, 1);
   await assert.rejects(
     run("ruby", [file("rails-runner.rb")], {

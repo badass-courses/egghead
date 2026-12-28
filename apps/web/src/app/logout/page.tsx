@@ -1,8 +1,15 @@
+import type { Metadata } from "next";
 import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
 
 import { signOut } from "../../server/auth";
+
+export const metadata: Metadata = {
+  title: "Sign out | egghead",
+  description: "End your current egghead session.",
+  robots: { index: false, follow: false },
+};
 
 async function signOutOfEgghead() {
   "use server";

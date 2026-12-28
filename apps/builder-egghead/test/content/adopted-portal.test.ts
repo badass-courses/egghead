@@ -205,6 +205,16 @@ it('refuses an adopted portal unless Stripe says CourseBuilder owns this egghead
 	expect((await f.send(adopted)).status).toBe(200)
 })
 
+// CHECKOUT.md: the adopted portal takes only an active, past_due or trialing
+// plan, and relies on Stripe canceling after the last retry.
+it.each(['unpaid', 'paused'])('refuses an adopted plan Stripe marks %s, for the portal and the cancel flow', async (status) => {
+	const f = await adoptedFixture()
+	f.readPlan.mockResolvedValue({ ...teamPlan, status })
+	expect((await f.send(adopted)).status).toBe(503)
+	expect((await f.send({ ...adopted, flow: 'cancel' })).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
 it('takes only the bound adopted-portal and cancel shapes', async () => {
 	const f = await adoptedFixture()
 	const inputs = [

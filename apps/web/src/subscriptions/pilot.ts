@@ -6,6 +6,14 @@ import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
 import { FixedMessageError } from "./alerts";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
+import {
+  guestCustomerIntent,
+  isGuestOrder,
+  isOver,
+  isOwnPlan,
+  stillOwes,
+  type PlanOwner,
+} from "@egghead/core/own-plan";
 
 type StripeClient = StripePaymentAdapter["stripe"];
 
@@ -13,18 +21,24 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
   return offer === "individual" && seats === 1;
 }
 
-/** What a history read found; `ended` names the customers holding ended plans. */
+/** What a history read found. `ended` names the customers holding ended plans;
+ * `own` is the buyer's own CB customer, if it is one of them. */
 type BillingHistory =
   | { readonly kind: "none" }
   | { readonly kind: "overlap" }
-  | { readonly kind: "ended"; readonly customers: ReadonlySet<string> };
+  | {
+      readonly kind: "ended";
+      readonly customers: ReadonlySet<string>;
+      readonly own: string | null;
+    };
 
 /**
  * Egghead subscriptions on every customer this email reaches, without any
  * invoice or balance read:
  * - `overlap`: anything that could still bill or grant, or an incomplete read;
  * - `ended`: only egghead subscriptions that are `canceled` with `ended_at`
- *   set, none on the buyer's own CB customer;
+ *   set. One on the buyer's own CB customer counts only with `owner`, and only
+ *   if it was theirs; without `owner` it is an `overlap`;
  * - `none`: no egghead subscription at all.
  *
  * Stripe list is current but case-sensitive. Search additionally finds old
@@ -37,6 +51,8 @@ async function billingHistory(
   paidSubscriptionId?: string,
   reserveCustomer = false,
   reached?: ReadonlySet<string>,
+  triedSubscriptionId?: string,
+  owner?: PlanOwner,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
   const listed = reached ?? (await customersReached(stripe, email));
@@ -44,7 +60,15 @@ async function billingHistory(
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
   for (const id of listed) ids.add(id);
-  return historyOver(stripe, ids, customerId, paidSubscriptionId, reserveCustomer);
+  return historyOver(
+    stripe,
+    ids,
+    customerId,
+    paidSubscriptionId,
+    reserveCustomer,
+    triedSubscriptionId,
+    owner,
+  );
 }
 
 /**
@@ -83,6 +107,8 @@ async function historyOver(
   customerId?: string,
   paidSubscriptionId?: string,
   reserveCustomer = false,
+  triedSubscriptionId?: string,
+  owner?: PlanOwner,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
   // Very large histories and incomplete reads require review before checkout.
@@ -115,16 +141,21 @@ async function historyOver(
       if (sub.items.has_more || sub.items.data.length === 0) return overlap;
       // Incomplete, expired attempts never became memberships.
       if (sub.status === "incomplete_expired") continue;
-      if (customer === customerId) return overlap;
+      // Nor has a card declined on the session this buyer is going back to.
+      if (sub.status === "incomplete" && sub.id === triedSubscriptionId) continue;
+      if (customer === customerId) {
+        if (!owner || !isOwnPlan(sub.metadata, owner) || !isOver(sub)) return overlap;
+        ended.add(customer);
+        continue;
+      }
       if (
         sub.metadata["site"] === "egghead.io" ||
         sub.metadata["site"] === "egghead" ||
         sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
       ) {
-        // Ended for good: Stripe never bills or reactivates a canceled
-        // subscription. Everything else, including cancel_at_period_end,
-        // can still bill or still grants Rails access.
-        if (sub.status !== "canceled" || typeof sub.ended_at !== "number") return overlap;
+        // Everything that isn't over, including cancel_at_period_end, can
+        // still bill or still grants Rails access.
+        if (!isOver(sub)) return overlap;
         ended.add(customer);
       }
     }
@@ -133,38 +164,46 @@ async function historyOver(
   // than treating a missing purchase as evidence of no other billing.
   if (paidSubscriptionId && !foundPurchase)
     throw new FixedMessageError("Membership payment not visible yet");
-  return ended.size === 0 ? { kind: "none" } : { kind: "ended", customers: ended };
+  if (ended.size === 0) return { kind: "none" };
+  return {
+    kind: "ended",
+    customers: ended,
+    own: customerId !== undefined && ended.has(customerId) ? customerId : null,
+  };
 }
 
-/**
- * Money a customer with an ended plan may still owe or be charged: an open,
- * uncollectible or draft invoice (a draft finalises and can charge after the
- * cancel), a debit balance, or a deleted or unreadable customer.
- */
-async function stillOwes(stripe: StripeClient, customer: string): Promise<boolean> {
-  const [open, uncollectible, draft, record] = await Promise.all([
-    stripe.invoices.list({ customer, status: "open", limit: 1 }),
-    stripe.invoices.list({ customer, status: "uncollectible", limit: 1 }),
-    stripe.invoices.list({ customer, status: "draft", limit: 1 }),
-    stripe.customers.retrieve(customer),
-  ]);
-  return (
-    [open, uncollectible, draft].some((page) => page.data.length > 0 || page.has_more) ||
-    record.deleted === true ||
-    typeof record.balance !== "number" ||
-    record.balance > 0
-  );
+/** A charge that couldn't be read is never a charge without a dispute. */
+export class ChargesUnreadError extends FixedMessageError {
+  constructor(cause: unknown) {
+    super("The customer's charges could not be read");
+    this.name = "ChargesUnreadError";
+    this.cause = cause;
+  }
+}
+
+/** Whether any charge on this customer was ever disputed, won or lost. More charges
+ * than one page holds need a person, so they count as disputed, and so
+ * does a charge that doesn't say. */
+async function everDisputed(stripe: StripeClient, customer: string): Promise<boolean> {
+  const page = await stripe.charges.list({ customer, limit: 100 }).catch((error: unknown) => {
+    throw new ChargesUnreadError(error);
+  });
+  return page.has_more || page.data.some((charge) => !Object.is(charge.disputed, false));
 }
 
 /**
  * Billing this email already has with egghead, for an individual
  * fresh-customer checkout only (lapsed-returner.ts):
  * - `overlap`: anything that could still bill or grant (or an incomplete read);
- * - `ended`: only ended subscriptions, on customers that owe nothing (see
- *   stillOwes). A lapsed Rails payer, who may buy again on a fresh CB
- *   customer once the caller has also checked suppression and the legacy
- *   index;
- * - `none`: no egghead billing at all.
+ * - `owes`: only ended subscriptions, but one of their customers still owes
+ *   money or can't be read (see stillOwes);
+ * - `disputed`: only ended subscriptions, but a charge on the buyer's own CB
+ *   customer was disputed (see everDisputed);
+ * - `ended`: only ended subscriptions, on customers that owe nothing. A lapsed
+ *   Rails payer, who may buy again on a fresh CB customer once the caller has
+ *   also checked suppression and the legacy index;
+ * - `none`: no egghead billing at all, or with `owner` only this person's own
+ *   ended plans on their own CB customer, with nothing owed or disputed.
  */
 export async function billingOverlap(
   stripe: StripeClient,
@@ -173,7 +212,9 @@ export async function billingOverlap(
   paidSubscriptionId?: string,
   /** The customers this email reaches, when the caller already listed them. */
   reached?: ReadonlySet<string>,
-): Promise<"none" | "ended" | "overlap"> {
+  /** Lets this person buy again after a plan on `customerId` has ended. */
+  owner?: PlanOwner,
+): Promise<"none" | "ended" | "owes" | "disputed" | "overlap"> {
   // No customer yet means the checkout will create one: reserve its slot.
   const history = await billingHistory(
     stripe,
@@ -182,12 +223,20 @@ export async function billingOverlap(
     paidSubscriptionId,
     customerId === undefined,
     reached,
+    undefined,
+    owner,
   );
   if (history.kind !== "ended") return history.kind;
   const owing = await Promise.all(
     Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
   );
-  return owing.some(Boolean) ? "overlap" : "ended";
+  if (owing.some(Boolean)) return "owes";
+  if (history.own !== null) {
+    if (await everDisputed(stripe, history.own)) return "disputed";
+    // Nothing from the old site to ask routing about.
+    if (history.customers.size === 1) return "none";
+  }
+  return "ended";
 }
 
 /**
@@ -215,23 +264,39 @@ export async function uncoveredBillingOverlap(
 }
 
 /**
- * True when the email has any egghead subscription, ended or not, other than
- * an incomplete, expired attempt. Strict for team checkout and every caller
- * outside the individual fresh-customer path: an ended plan counts, and no
- * invoice is read.
+ * What egghead billing the email has, other than incomplete, expired attempts.
+ * Team checkout sells only on `none`: `ended` is there so a refusal can say in
+ * the log that every earlier plan is over. No invoice is read.
+ * `triedSubscriptionId` is the unfinished subscription of the open session the
+ * buyer is resuming, if a card was tried there.
  */
-export async function hasOverlappingBilling(
+export async function strictBilling(
   stripe: StripeClient,
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
-) {
-  return (await billingHistory(stripe, email, customerId, paidSubscriptionId)).kind !== "none";
+  triedSubscriptionId?: string,
+): Promise<BillingHistory["kind"]> {
+  const history = await billingHistory(
+    stripe,
+    email,
+    customerId,
+    paidSubscriptionId,
+    false,
+    undefined,
+    triedSubscriptionId,
+  );
+  return history.kind;
+}
+
+/** True when the email has any egghead subscription, ended or not (strictBilling). */
+export async function hasOverlappingBilling(...input: Parameters<typeof strictBilling>) {
+  return (await strictBilling(...input)) !== "none";
 }
 
 const disabled = z.object({ enabled: z.literal(false) });
 const enabled = z.object({ enabled: z.literal(true) });
-const portalSettings = (flow: PortalFlow) =>
+const portalSettings = (flow: PortalFlow, invoices: boolean) =>
   z.object({
     id: z.string(),
     active: z.literal(true),
@@ -254,7 +319,8 @@ const portalSettings = (flow: PortalFlow) =>
         payment_method_update: flow === "cancel" ? disabled : enabled,
         subscription_update: disabled,
         customer_update: disabled,
-        invoice_history: disabled,
+        // Past invoices show on Manage at the apex only; builder checks the same.
+        invoice_history: invoices && flow !== "cancel" ? enabled : disabled,
         // A portal feature Stripe adds later must read back off.
       })
       .catchall(disabled),
@@ -271,7 +337,7 @@ export async function membershipPortalConfiguration(stripe: StripeClient, flow?:
     ];
   const destination = membershipDestination(process.env["NEXT_PUBLIC_APP_URL"]);
   if (!id || !destination) throw new FixedMessageError("Membership portal is not configured");
-  const config = portalSettings(flow).safeParse(
+  const config = portalSettings(flow, destination.portalInvoices).safeParse(
     await stripe.billingPortal.configurations.retrieve(id),
   );
   if (
@@ -291,14 +357,14 @@ export async function membershipPortal(
   subscriptionId: string,
   userId: string,
   flow?: PortalFlow,
+  /** Our own rows say this user owns this plan and customer. Asked only for a
+   * customer from a signed-out purchase, which names no user. */
+  ownsPlan: () => Promise<boolean> = async () => false,
 ) {
   const record = await stripe.customers.retrieve(customerId);
-  if (
-    record.deleted ||
-    !record.livemode ||
-    record.id !== customerId ||
-    !isMembershipCustomer(record.metadata, userId)
-  )
+  if (record.deleted || !record.livemode || record.id !== customerId) return null;
+  const intent = guestCustomerIntent(record.metadata);
+  if (intent === null ? !isMembershipCustomer(record.metadata, userId) : !(await ownsPlan()))
     return null;
   const history = await stripe.subscriptions.list({
     customer: customerId,
@@ -313,15 +379,20 @@ export async function membershipPortal(
       (row) =>
         row.customer === customerId &&
         row.livemode &&
-        row.metadata["userId"] === userId &&
-        row.metadata["productId"] === "egghead-pro" &&
-        z.uuid().safeParse(row.metadata["egghead_checkout_id"]).success &&
-        row.metadata["egghead_checkout"] === "membership-v1" &&
-        row.metadata["egghead_owner"] === "cb" &&
-        row.metadata["site"] === "egghead.io" &&
-        (row.id === subscriptionId ||
-          row.status === "canceled" ||
-          row.status === "incomplete_expired"),
+        // The ended purchase that made this customer.
+        ((intent !== null &&
+          row.id !== subscriptionId &&
+          (row.status === "canceled" || row.status === "incomplete_expired") &&
+          isGuestOrder(row.metadata, intent)) ||
+          (row.metadata["userId"] === userId &&
+            row.metadata["productId"] === "egghead-pro" &&
+            z.uuid().safeParse(row.metadata["egghead_checkout_id"]).success &&
+            row.metadata["egghead_checkout"] === "membership-v1" &&
+            row.metadata["egghead_owner"] === "cb" &&
+            row.metadata["site"] === "egghead.io" &&
+            (row.id === subscriptionId ||
+              row.status === "canceled" ||
+              row.status === "incomplete_expired"))),
     )
   )
     return null;
@@ -332,15 +403,16 @@ export async function membershipPortal(
       customerId,
       subscriptionId,
       userId,
+      ...(intent === null ? {} : { signupIntentId: intent }),
       ...(flow ? { flow } : {}),
     });
   return openPortalSession(stripe, { customerId, subscriptionId, flow }, configuration, returnUrl);
 }
 
-/** Stripe's portal hides cancel on a past_due subscription while it can still take a
- * payment, whatever the configuration says. The `cancel` flow is the
- * subscription_cancel deep link, which always offers cancel. It opens only on
- * the cancel profile, which cancels immediately. */
+/** The `cancel` flow is Stripe's subscription_cancel deep link, for a past_due plan.
+ * It opens only on the cancel profile, which cancels immediately. Stripe's own page
+ * may offer no cancel for such a plan, or one that only ends it later while Stripe
+ * keeps charging the card, so builder opens Manage without it. */
 export type PortalFlow = "cancel" | undefined;
 
 export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnUrl: string) {

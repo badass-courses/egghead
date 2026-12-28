@@ -5,22 +5,22 @@ import { pollVideoResource } from '@/utils/poll-video-resource'
 
 export function NewLessonVideoForm({
 	parentResourceId,
-	onVideoResourceCreated,
 	onVideoUploadCompleted,
 }: {
 	parentResourceId: string
-	onVideoResourceCreated: (videoResourceId: string) => void
 	onVideoUploadCompleted: (videoResourceId: string) => void
 }) {
 	const router = useRouter()
 
 	async function handleSetVideoResourceId(videoResourceId: string) {
+		onVideoUploadCompleted(videoResourceId)
 		try {
-			onVideoUploadCompleted(videoResourceId)
 			await pollVideoResource(videoResourceId).next()
-			onVideoResourceCreated(videoResourceId)
-			router.refresh()
-		} catch (error) {}
+		} catch (error) {
+			// The editor keeps asking about the video itself.
+			console.error('Stopped waiting for the uploaded video:', error)
+		}
+		router.refresh()
 	}
 
 	return (

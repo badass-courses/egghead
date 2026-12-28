@@ -6,6 +6,7 @@ import {
   partitionBackingGrants,
   type CbSnapshot,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import { parseOnlyUsers, selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
 import { rowHash } from "../apps/web/src/access/rails-access-delta-rollback";
 import { analyze, buildReceipt, defaultGateInputs } from "./access-delta-run";
@@ -19,6 +20,9 @@ const empty: CbSnapshot = {
   organizationIds: [],
   exportEmailKeys: {},
   handedOver: [],
+  mappedSourceIds: [],
+  movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 const base = parseRailsAccessExport(novemberExportText());
 
@@ -176,7 +180,7 @@ void test("managed hold cannot create an identity through a separate playlist pu
   );
 });
 
-void test("managed date is inclusive through UTC day, never the legacy grace window", () => {
+void test("managed date has its own 30 days, never the legacy stale window", () => {
   const grant = base.backingGrants.find((row) => row.source === "managed_subscription");
   assert.ok(grant);
   const day = NOW_ISO.slice(0, 10);
@@ -190,7 +194,7 @@ void test("managed date is inclusive through UTC day, never the legacy grace win
   );
   assert.equal(
     partitionBackingGrants(
-      [{ ...grant, currentPeriodEnd: "2026-10-31" }],
+      [{ ...grant, currentPeriodEnd: "2026-10-01" }],
       new Set(["121"]),
       now,
       999,

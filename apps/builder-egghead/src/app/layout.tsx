@@ -3,7 +3,6 @@ import '@/styles/login.css'
 
 import * as React from 'react'
 import { Inter } from 'next/font/google'
-import { Party } from '@/app/_components/party'
 import { Providers } from '@/app/_components/providers'
 import Navigation from '@/components/navigation'
 import { ThemeProvider } from '@/components/theme-provider'
@@ -38,7 +37,6 @@ export default function RootLayout({
 				<body className={`font-sans ${inter.variable}`}>
 					<TRPCReactProvider>
 						<NuqsAdapter>
-							<Party />
 							<Toaster />
 							<ThemeProvider
 								attribute="class"

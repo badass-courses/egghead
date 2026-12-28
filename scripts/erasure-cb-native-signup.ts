@@ -1,6 +1,6 @@
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
-  signupCheckoutIdentifier,
+  identityTokenIdentifiers,
 } from "../apps/web/src/signup/native-signup-identifiers";
 import { refuse } from "./erasure-cb-evidence";
 import type { Change, Column } from "./erasure-cb-model";
@@ -10,8 +10,8 @@ import { deadlineTimeout, queryRows, type Db } from "./erasure-cb-store";
  * carry, not only the planned primary keys (Sol r1 data-3):
  * - intents by the subject's suppression HMAC and by its user id, since an
  *   intent linked by userId can hold another HMAC;
- * - checkout tokens by `signup-checkout:<hmac>` for the subject's HMAC and
- *   every planned intent's HMAC;
+ * - checkout tokens and send-window markers for the subject's HMAC and every
+ *   planned intent's HMAC;
  * - sign-in link tokens in the `signup-link:` range by their token, the user id.
  * Shared by the apply and its continuation.
  */
@@ -41,10 +41,11 @@ export async function assertNativeSignupErased(
     if (left.length) refuse("NATIVE_SIGNUP_READBACK_FAILED");
   }
   // Both predicates are primary-key reads or a prefix range on identifier.
+  const identifiers = hmacs.flatMap(identityTokenIdentifiers);
   const tokens = await queryRows(
     db,
-    `SELECT 1 AS present FROM egghead_VerificationToken WHERE identifier IN (${placeholders}) OR (identifier LIKE 'signup-link:%' AND token = ?) LIMIT 1`,
-    [...hmacs.map(signupCheckoutIdentifier), id],
+    `SELECT 1 AS present FROM egghead_VerificationToken WHERE identifier IN (${identifiers.map(() => "?").join(", ")}) OR (identifier LIKE 'signup-link:%' AND token = ?) LIMIT 1`,
+    [...identifiers, id],
     deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
   );
   if (tokens.length) refuse("NATIVE_SIGNUP_READBACK_FAILED");

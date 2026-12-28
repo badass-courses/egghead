@@ -1,4 +1,7 @@
-export const metadata = { title: "Contact support | egghead" };
+export const metadata = {
+  title: "Contact support | egghead",
+  robots: { index: false, follow: false },
+};
 
 export default function CheckoutSupportPage() {
   return (

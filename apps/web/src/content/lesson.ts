@@ -12,6 +12,7 @@ import {
   stringField,
 } from "./fields";
 import {
+  isUnlisted,
   LESSON_STATIC_PARAM_LIMIT,
   publishedResourceSql,
   routeableLessonResourceSql,
@@ -67,6 +68,7 @@ export type LessonForPage = {
   hasSrt: boolean;
   state: string | null;
   visibilityState: string | null;
+  unlisted: boolean;
   /** True when the lesson has any playable source. Carries no source itself. */
   hasVideo: boolean;
   /**
@@ -351,6 +353,7 @@ function lessonFromRows(input: {
       Boolean(stringField(videoFields, "srt")),
     state: stringField(fields, "state"),
     visibilityState: stringField(fields, "visibilityState"),
+    unlisted: isUnlisted(fields),
     hasVideo: Boolean(sources.muxPlaybackId || sources.hlsUrl || sources.dashUrl),
     videoPosterUrl: firstNonMux(...sources.posterCandidates),
     videoResourceId: input.videoResource?.id ?? null,
@@ -433,12 +436,16 @@ export async function getLessonBySlug(slug: string): Promise<LessonForPage | nul
   try {
     const lessonSlugSql = await contentResourceSlugSql(connection, "lesson");
 
-    return await getLessonByWhereClause({
+    const lesson = await getLessonByWhereClause({
       connection,
       params: [slug],
       requestedSlug: slug,
       whereClause: `${lessonSlugSql} = ?`,
     });
+    // MySQL also finds a lesson by its address in capitals. A save names the
+    // lesson itself, so that copy needs its tag too.
+    if (lesson) cacheTag(`egghead-lesson-id:${lesson.id}`);
+    return lesson;
   } finally {
     await connection.end();
   }

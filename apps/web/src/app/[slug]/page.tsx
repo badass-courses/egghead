@@ -15,6 +15,8 @@ import {
   type PublicContentFamily,
 } from "../../content/public-resource";
 import { renderPublicContentRoute } from "../../content/public-route";
+import { pageRobots } from "../../content/publication";
+import { SHARE_PICTURE } from "../../content/share-picture";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../content/routes";
 import { slugParamOrNotFound } from "../../routing/slug-param";
 
@@ -67,11 +69,13 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${course.canonicalPath}`,
       },
+      robots: pageRobots(course),
       openGraph: {
         title: course.title,
         description: course.description,
         url: `https://egghead.io${course.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -90,6 +94,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
         description: podcastShow.description,
         url: `https://egghead.io${podcastShow.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -105,11 +110,13 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${publicResource.canonicalPath}`,
       },
+      robots: pageRobots(publicResource),
       openGraph: {
         title: publicResource.title,
         description: publicResource.description,
         url: `https://egghead.io${publicResource.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -123,11 +130,13 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${lesson.canonicalPath}`,
       },
+      robots: pageRobots(lesson),
       openGraph: {
         title: lesson.title,
         description: lesson.description,
         url: `https://egghead.io${lesson.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }

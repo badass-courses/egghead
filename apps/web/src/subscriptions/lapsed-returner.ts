@@ -7,11 +7,13 @@ import {
   mysqlSignupRouteReaders,
   resolveMembershipIdentity,
   SignupRouteReadFailed,
+  type RailsRouteReason,
   type SignupRoute,
   type SignupRouteReaders,
 } from "../signup/signup-route";
 import type { SqlQueryClient } from "../signup/legacy-identity-index";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
+import type { PlanOwner } from "@egghead/core/own-plan";
 import { billingOverlap } from "./pilot";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 
@@ -130,6 +132,14 @@ export async function lapsedReturnerCleared(
   readers: LapsedReturnerReaders,
   now: number,
 ): Promise<boolean> {
+  const emailNormalized = routableEmail(email);
+  if (emailNormalized === null) return false;
+  const route = await resolveMembershipIdentity({ emailNormalized, now }, readers);
+  return routeClears(route, buyer, emailNormalized, readers);
+}
+
+/** The address as routing keys it, or null for one it can't look up. */
+function routableEmail(email: string): string | null {
   const emailNormalized = normalizeSuppressionEmail(email);
   // ASCII is checked before lowercasing too: U+212A KELVIN SIGN lowercases to "k".
   if (
@@ -138,18 +148,47 @@ export async function lapsedReturnerCleared(
     !isAsciiEmail(emailNormalized) ||
     normalizeLegacyIdentityEmail(emailNormalized) !== emailNormalized
   )
-    return false;
-  const route = await resolveMembershipIdentity({ emailNormalized, now }, readers);
-  return routeClears(route, buyer, emailNormalized, readers);
+    return null;
+  return emailNormalized;
 }
 
+/** Why an account the import never linked may not buy, or null when it may. */
+export type UnlinkedRefusal =
+  | RailsRouteReason
+  /** Routing can't look this address up. */
+  | "address_unsupported"
+  /** Routing finds no account stored under exactly this address. */
+  | "account_not_found";
+
+/**
+ * An account with no Rails id: made by a purchase here or a team invite.
+ * paysOnOldSite finds plans through the import, so it can't see one that the
+ * same person has on the old site. This asks by address instead, with routing's
+ * own reads. Read failures throw a value-free SignupRouteReadFailed.
+ */
+export async function unlinkedBuyerRefusal(
+  email: string,
+  readers: SignupRouteReaders,
+  now: number,
+): Promise<UnlinkedRefusal | null> {
+  const emailNormalized = routableEmail(email);
+  if (emailNormalized === null) return "address_unsupported";
+  const route = await resolveMembershipIdentity({ emailNormalized, now }, readers);
+  if (route.kind === "rails") return route.reason;
+  return route.kind === "existing_cb_account" ? null : "account_not_found";
+}
+
+/** Why the billing check refused, for the log: `owes` is an ended plan whose
+ * customer still owes money, `disputed` one of their own whose payment was ever
+ * disputed, `stripe-history` anything else. */
+export type BillingRefusal = { readonly refused: "owes" | "disputed" | "stripe-history" };
 /** The billing check's answer: `lapsed` is a clearance that needed routing. */
-export type CheckoutBilling = "refused" | "clear" | "lapsed";
+export type CheckoutBilling = BillingRefusal | "clear" | "lapsed";
 
 /**
  * The billing check for an individual fresh-customer checkout, at its start
  * and again at fulfilment, signed-in or guest:
- * - `refused`: live or owing egghead billing, or a history routing's checks
+ * - a refusal: live or owing egghead billing, or a history routing's checks
  *   do not clear at this moment;
  * - `lapsed`: an ended-only history routing cleared. A signed-in start stamps
  *   its session (LAPSED_RETURNER_MARK) so fulfilment routes again;
@@ -159,7 +198,7 @@ export type CheckoutBilling = "refused" | "clear" | "lapsed";
  * even when the old customers no longer show up and the history reads
  * `none`: the start's clearance rested on routing, so fulfilment's must too.
  *
- * Team checkout and every other caller use the strict hasOverlappingBilling.
+ * Team checkout and every other caller use the stricter strictBilling.
  */
 export async function checkoutBilling(
   stripe: StripePaymentAdapter["stripe"],
@@ -174,6 +213,8 @@ export async function checkoutBilling(
     readonly stamped?: boolean;
     /** The customers `email` reaches, when the caller already listed them. */
     readonly reached?: ReadonlySet<string> | undefined;
+    /** Lets this person buy again after their own plan on `customerId` ended. */
+    readonly owner?: PlanOwner | undefined;
     readonly now?: number;
   },
 ): Promise<CheckoutBilling> {
@@ -183,8 +224,10 @@ export async function checkoutBilling(
     options.customerId,
     options.paidSubscriptionId,
     options.reached,
+    options.owner,
   );
-  if (billing === "overlap") return "refused";
+  if (billing === "owes" || billing === "disputed") return { refused: billing };
+  if (billing === "overlap") return { refused: "stripe-history" };
   if (billing === "none" && !options.stamped) return "clear";
   const cleared = await lapsedReturnerCleared(
     email,
@@ -192,12 +235,12 @@ export async function checkoutBilling(
     options.readers(),
     options.now ?? Date.now(),
   );
-  return cleared ? "lapsed" : "refused";
+  return cleared ? "lapsed" : { refused: "stripe-history" };
 }
 
 /** True refuses: the guest ports' view of checkoutBilling. */
 export async function checkoutBillingRefused(
   ...input: Parameters<typeof checkoutBilling>
 ): Promise<boolean> {
-  return (await checkoutBilling(...input)) === "refused";
+  return typeof (await checkoutBilling(...input)) === "object";
 }

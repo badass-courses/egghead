@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { z } from "zod";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -30,7 +31,10 @@ import {
   type CbUser,
   type DeltaOp,
   assertHeldNotOrphaned,
+  opPerson,
+  computeDeltaPlan,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import {
   gateInputsDiff,
   hostSha256,
@@ -43,8 +47,10 @@ import {
   type ApplyCursor,
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
+import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
+import { undoForOps } from "../apps/web/src/access/rails-access-delta-rollback";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
 import {
   CB_NATIVE_LINK_USER,
@@ -59,9 +65,12 @@ import {
   backingGrant,
   proHolder,
   QUARANTINE_ENTITLEMENT,
+  member,
   railsUser,
+  subscription,
   STRIPE_NATIVE_ENTITLEMENT,
 } from "./access-delta.fixtures";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   analysisClockMs,
   analyze,
@@ -105,6 +114,18 @@ const FIXTURE_ACCEPT_ARGS = [
   "--accept-stale-legacy",
   FIXTURE_STALE_LEGACY_SHA,
 ];
+
+/** That person's own plan in the grant writer's test. */
+const writerPlanOf = (person: string) => `9711${person}`;
+
+/** Stripe's exhausted-retry list with nobody on it, captured a minute before that export. */
+async function emptyExhaustedList(exportFile: string) {
+  const list = `${exportFile}.exhausted.json`;
+  const { manifest } = parseRailsAccessExport(await readFile(exportFile, "utf8"));
+  const capturedAt = new Date(Date.parse(manifest.exportedAt) - 60_000).toISOString();
+  await writeFile(list, JSON.stringify({ capturedAt, pairs: [] }), { mode: 0o600 });
+  return list;
+}
 
 /** Receipt context for pure tests: a reviewed first dry run of the fixture. */
 const CTX = {
@@ -159,6 +180,9 @@ function julySnapshot(): CbSnapshot {
       ),
     exportEmailKeys: {},
     handedOver: [],
+    mappedSourceIds: [],
+    movedOffExportEmail: [],
+    blocked: NOBODY_BLOCKED,
     entitlements: july.entitlements,
     memberships: july.memberships,
     organizationIds: july.organizations
@@ -210,7 +234,7 @@ function exportText(lines: readonly string[], exportedAt = EXPORT_ANCHOR_ISO) {
   }
   const manifest = JSON.stringify({
     kind: "manifest",
-    format: "egghead-rails-access-export/v3",
+    format: "egghead-rails-access-export/v4",
     exportedAt,
     counts,
   });
@@ -240,6 +264,14 @@ function exportWithEmail(railsUserId: string, email: string | null) {
 function straßeLines() {
   return learnerLines("130", "straße@example.test", "600");
 }
+
+/** Whether an op is for this learner. */
+function reaches(op: DeltaOp, person: string) {
+  const target = opPerson(op);
+  return target.railsUserId === person || target.userId === ids.user(person);
+}
+
+const addressHere = (person: string) => `here${person}@example.test`;
 
 /** A Rails user line plus one playlist purchase (granting, not bulk). */
 function learnerLines(railsUserId: string, email: string, sellableId: string) {
@@ -322,6 +354,18 @@ async function writeExportIn(
   return file;
 }
 
+/** Stop after this many changes, one per batch. */
+const oneByOne = (count: string) => ["--batch-size", "1", "--max-batches", count];
+
+/** The managed ends and the clock in a saved receipt. */
+async function managedEndsIn(out: string, name: string) {
+  const value: unknown = JSON.parse(await readFile(path.join(out, name), "utf8"));
+  assert.ok(typeof value === "object" && value !== null && "backingGrants" in value);
+  assert.ok(typeof value.backingGrants === "object" && value.backingGrants !== null);
+  assert.ok("managedEnds" in value.backingGrants && "analysisClock" in value);
+  return { ends: value.backingGrants.managedEnds, clock: value.analysisClock };
+}
+
 /** The plan sha a dry run saved in `out`. */
 async function planShaIn(out: string) {
   return parsePlan(await readFile(path.join(out, "plan.json"), "utf8")).planSha256;
@@ -329,6 +373,26 @@ async function planShaIn(out: string) {
 
 function opFor(ops: readonly DeltaOp[], kind: DeltaOp["kind"], id: string) {
   return ops.find((op) => op.kind === kind && op.key.endsWith(`:${id}`));
+}
+
+/** How many old grants a dry run doesn't give, and the list's sha. */
+const notGivenIn = async (out: string) => {
+  const receipt = await readFile(path.join(out, "receipt.json"), "utf8");
+  const found = /"legacyNotGiven":\{"count":(\d+),"sha256":"([0-9a-f]{64})"/.exec(
+    JSON.stringify(JSON.parse(receipt)),
+  );
+  assert.ok(found?.[1] && found[2]);
+  return { count: Number(found[1]), sha: found[2] };
+};
+
+/** The old grant of a person whose subscription is `78<person>`. */
+const oldGrantId = (person: string) =>
+  ids.backingEntitlement("rails_legacy_subscription", `78${person}`, person);
+
+/** An old subscription of member 103, as an export line. */
+function oldPlanLine(match: Parameters<typeof backingGrant>[4], id = "7801") {
+  const dates = { currentPeriodEnd: "2026-11-30" };
+  return JSON.stringify(backingGrant("legacy_subscription", id, "103", dates, match));
 }
 
 void describe("CLI fixture clock", () => {
@@ -410,8 +474,8 @@ void describe("CLI fixture clock", () => {
     }
   });
 
-  void test("unshifted December 2 data holds managed backing 7702 for user 121", () => {
-    const exportedAt = "2026-12-02T00:00:00.000Z";
+  void test("unshifted January 1 data holds managed backing 7702 for user 121", () => {
+    const exportedAt = "2027-01-01T00:00:00.000Z";
     const unshifted = parseRailsAccessExport(exportText(novemberData(), exportedAt));
     const analysis = analyze(unshifted, julySnapshot(), Date.parse(exportedAt));
     assert.deepEqual(
@@ -526,6 +590,10 @@ void describe("export parsing", () => {
     assert.equal(projectionIds.membership("8001"), ids.membership("8001"));
   });
 });
+
+/** Who gets which address. */
+const addressMoves = (ops: readonly DeltaOp[]) =>
+  ops.flatMap((op) => (op.kind === "user_email_update" ? [[op.userId, op.email]] : []));
 
 void describe("delta rules (pure, July snapshot vs November export)", () => {
   const railsExport = parseRailsAccessExport(novemberExportText());
@@ -831,7 +899,8 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     assert.ok(op);
     assert.equal(opFor(ops, "entitlement_revoke", ids.purchaseEntitlement("6009")), undefined);
     assert.equal(analysis.largeRevoke.entitlementRevokes, 5);
-    assert.equal(analysis.largeRevoke.revokes, 7, "plus the two seat-flag clears");
+    assert.equal(analysis.largeRevoke.datesMovedEarlier, 4, "July's open account rows get an end");
+    assert.equal(analysis.largeRevoke.revokes, 11, "plus those and the two seat-flag clears");
   });
 
   void test("#11: many expired purchases do not trip the revoke alarm", () => {
@@ -952,7 +1021,9 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exportedAtMs,
       nowMs: exportedAtMs + 30 * 60_000,
       maxExportAgeMs: 2 * 3_600_000,
+      exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals(base), []);
@@ -985,7 +1056,9 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exportedAtMs: NOW_MS,
       nowMs: NOW_MS,
       maxExportAgeMs: 3_600_000,
+      exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     });
     assert.equal(refusals.length, 1);
@@ -1012,7 +1085,9 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       exportedAtMs: NOW_MS,
       nowMs: NOW_MS,
       maxExportAgeMs: 3_600_000,
+      exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     });
     assert.deepEqual(refusals, ["the saved plan was computed against a different database host"]);
@@ -1036,7 +1111,9 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       databaseUserSha256: "u",
       exportedAtMs: NOW_MS,
       maxExportAgeMs: 2 * 3_600_000,
+      exhaustedCapturedAtMs: null,
       freshPlanSha256: sha,
+      keptForWriter: { reviewed: "k", now: "k" },
       gate: { pass: true, failures: [] },
     };
     assert.deepEqual(applyRefusals({ ...base, nowMs: NOW_MS + 119 * 60_000 }), []);
@@ -1100,6 +1177,21 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     assert.equal(opFor(recased.plan.ops, "user_email_update", ids.user("101")), undefined);
   });
 
+  void test("a recorded email change is never undone: the update is held, access stays, and the gate fails", () => {
+    const renamed = exportWithEmail("101", "renamed101@example.test");
+    const result = analyze(
+      renamed,
+      { ...julySnapshot(), movedOffExportEmail: [ids.user("101")] },
+      NOW_MS,
+    );
+    assert.equal(opFor(result.plan.ops, "user_email_update", ids.user("101")), undefined);
+    assert.equal(result.remainingAfterSimulation, 0);
+    const receipt = buildReceipt(renamed, result, CTX);
+    assert.equal(receipt.identityConflicts.emailUpdateHeld, 1);
+    assert.equal(receipt.gate.pass, false);
+    assert.equal(result.after.summary.underGrantUsers, 0, "101 keeps access by legacy id");
+  });
+
   void test("#9: an email update onto an address another user holds is held and fails the gate", () => {
     const renamed = exportWithEmail("101", "taken@example.test");
     const snapshot = julySnapshot();
@@ -1145,7 +1237,12 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       ids.backingEntitlement("rails_managed_subscription", "7702", "121"),
     );
     assert.ok(managed && managed.kind === "entitlement_grant");
-    assert.equal(managed.entitlement.expiresAt, null);
+    assert.equal(
+      managed.entitlement.expiresAt,
+      "2027-01-01T00:00:00.000Z",
+      "paid to December 1, plus 30 days",
+    );
+    assert.equal(managed.entitlement.metadata["currentPeriodEnd"], "2026-12-01T00:00:00.000Z");
     const legacy = opFor(
       ops,
       "entitlement_grant",
@@ -1305,6 +1402,45 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     assert.equal(buildReceipt(chain, replanned, CTX).gate.pass, true);
   });
 
+  void test("an address one member leaves goes to another member only in a later plan", () => {
+    const [leaves, takes] = [ids.user("101"), ids.user("105")];
+    const freed = "u101@example.test";
+    const chain = parseRailsAccessExport(
+      exportText(
+        novemberData().map((value) =>
+          value.includes('"railsUserId":"101","email"')
+            ? value.replace(`"${freed}"`, '"moved101@example.test"')
+            : value.includes('"railsUserId":"105","email"')
+              ? value.replace('"u105@example.test"', `"${freed}"`)
+              : value,
+        ),
+      ),
+    );
+    const july = julySnapshot();
+    const snapshot: CbSnapshot = {
+      ...july,
+      users: july.users.map(
+        (user): CbUser =>
+          user.id === leaves ? Object.assign({}, user, { matchedExportEmails: [freed] }) : user,
+      ),
+    };
+
+    // Both passes move only the member who leaves, so no plan has the address belong to nobody
+    // between two of its batches.
+    const full = analyze(chain, snapshot, NOW_MS);
+    const identity = analyze(chain, snapshot, NOW_MS, { pass: "identity" });
+    assert.deepEqual(addressMoves(full.plan.ops), [[leaves, "moved101@example.test"]]);
+    assert.deepEqual(addressMoves(identity.plan.ops), [[leaves, "moved101@example.test"]]);
+    // And neither may be applied as it is: a person has to look at it first.
+    assert.match(buildReceipt(chain, full, CTX).gate.failures.join(), /1 email updates held/);
+    assert.match(
+      buildReceipt(chain, identity, CTX).gate.failures.join(),
+      /plan does not converge: 1 ops remain after simulation/,
+    );
+    const later = analyze(chain, simulateApply(snapshot, identity.plan.ops, NOW_ISO), NOW_MS);
+    assert.deepEqual(addressMoves(later.plan.ops), [[takes, freed]]);
+  });
+
   void test("#12: a held seat flag takes a named ruling: clear revokes it, keep accepts the over-grant", () => {
     const snapshot = julySnapshot();
     const native: CbSnapshot = {
@@ -1401,7 +1537,8 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
         result.largeRevoke.membershipRevokes +
         result.largeRevoke.entitlementMoves +
         result.largeRevoke.seatClearsByUpdate +
-        result.largeRevoke.subscriptionExpires,
+        result.largeRevoke.subscriptionExpires +
+        result.largeRevoke.datesMovedEarlier,
     );
   });
 
@@ -1428,7 +1565,8 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     );
     assert.equal(result.largeRevoke.membershipRevokes, 62);
     assert.equal(result.largeRevoke.entitlementRevokes, 5);
-    assert.equal(result.largeRevoke.revokes, 67);
+    assert.equal(result.largeRevoke.datesMovedEarlier, 4);
+    assert.equal(result.largeRevoke.revokes, 71);
     assert.equal(result.largeRevoke.tripped, true);
   });
 
@@ -1746,6 +1884,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       {
         ops: unheld.plan.ops,
         heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+        managedEnds: result.plan.managedEnds,
         barePro: result.plan.barePro,
         heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
       },
@@ -1808,6 +1947,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
         {
           ops: [revoke],
           heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+          managedEnds: result.plan.managedEnds,
           barePro: result.plan.barePro,
           heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
         },
@@ -1928,7 +2068,9 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       exportedAtMs: NOW_MS,
       nowMs: NOW_MS,
       maxExportAgeMs: 3_600_000,
+      exhaustedCapturedAtMs: null,
       freshPlanSha256: "anything: resume compares ops, not the sha",
+      keptForWriter: { reviewed: "k", now: "k" },
       resume: { freshOpsOutsidePlan: 0 },
       gate: { pass: true, failures: [] },
     });
@@ -2011,6 +2153,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
     const result = analyze(held, julySnapshot(), NOW_MS);
     const scope = {
       heldManagedSubscriptions: result.plan.heldManagedSubscriptions,
+      managedEnds: result.plan.managedEnds,
       barePro: result.plan.barePro,
       heldLegacySubscriptions: result.plan.heldLegacySubscriptions,
     };
@@ -2667,10 +2810,10 @@ void describe(
      * This runs the app's SQL and verdict exactly as readAccessEntitlementsForUser
      * and evaluateContentAccessForUser do; only the session clock differs.
      */
-    async function runtimeAccess(userId: string, legacyRailsPlaylistId = 555) {
+    async function runtimeAccess(userId: string, legacyRailsPlaylistId = 555, clockMs = NOW_MS) {
       const connection = await docker.createEggheadMysqlConnection();
       try {
-        await connection.query("SET TIMESTAMP = ?", [NOW_MS / 1000]);
+        await connection.query("SET TIMESTAMP = ?", [clockMs / 1000]);
         const [clock] = await connection.query(
           "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) AS ms",
         );
@@ -2679,8 +2822,8 @@ void describe(
           Array.isArray(clock)
             ? clock.map((row) => Number("ms" in row ? row["ms"] : Number.NaN))
             : [],
-          [NOW_MS],
-          "the database clock is pinned to NOW_ISO",
+          [clockMs],
+          "the database clock is pinned",
         );
         const [rows] = await connection.execute<AccessEntitlementRow[]>(
           evaluate.ACCESS_ENTITLEMENT_ROWS_SQL,
@@ -2698,6 +2841,7 @@ void describe(
       options: {
         batchSize: number;
         maxBatches?: number;
+        blockedRailsUserIds?: readonly string[];
         saveCursor?: (next: ApplyCursor) => Promise<void>;
       },
       exportFor?: typeof railsExport,
@@ -2724,8 +2868,27 @@ void describe(
       return cliRaw([...args, ...FIXTURE_ACCEPT_ARGS]);
     }
 
-    /** The CLI as a child process against the fixture database, flags as given. */
-    function cliRaw(
+    /** The CLI with flags as given, plus that empty list where a full import needs one. */
+    async function cliRaw(
+      args: readonly string[],
+      env: Record<string, string> = {},
+      script = "scripts/access-delta.ts",
+    ) {
+      const exportFile = args[args.indexOf("--export") + 1];
+      const needsList =
+        script === "scripts/access-delta.ts" &&
+        !args.includes("--exhausted") &&
+        !args.includes("--identity-pass") &&
+        exportFile !== undefined;
+      return cliAsGiven(
+        needsList ? [...args, "--exhausted", await emptyExhaustedList(exportFile)] : args,
+        env,
+        script,
+      );
+    }
+
+    /** The CLI as a child process against the fixture database, exactly these flags. */
+    function cliAsGiven(
       args: readonly string[],
       env: Record<string, string> = {},
       script = "scripts/access-delta.ts",
@@ -2999,9 +3162,14 @@ void describe(
         );
         // r1: the released plan is applied, and Rails drives the team again.
         const back = path.join(dir, "handback");
-        const backDry = await cli(["--export", file, "--out", back]);
+        // Its plan has a map row and no open grant, so somebody rules on it after a look at Stripe.
+        const unruled = await cli(["--export", file, "--out", path.join(dir, "unruled")]);
+        assert.match(unruled.stderr, /gate FAIL/);
+        const ruling = ["--mapped-plan", "9004=rails"];
+        const backDry = await cli(["--export", file, "--out", back, ...ruling]);
         assert.equal(backDry.code, 0, backDry.stderr);
-        const backApplied = await apply(file, back, ["--expect-plan", await planShaIn(back)]);
+        const backPlan = ["--expect-plan", await planShaIn(back)];
+        const backApplied = await apply(file, back, [...backPlan, ...ruling]);
         assert.equal(backApplied.code, 0, backApplied.stderr);
         const backReceipt: unknown = JSON.parse(
           await readFile(path.join(back, "receipt.json"), "utf8"),
@@ -3054,6 +3222,8 @@ void describe(
         railsExport,
         await store.readCbSnapshot(db, railsExport, SMALL),
         NOW_MS,
+        // The plan has a map row: the new seat arrives only on a ruling for Rails.
+        { writerPlans: { exhausted: new Set(), rulings: new Map([["9004", "rails"]]) } },
       ).plan;
       const seat = opFor(plan.ops, "entitlement_grant", ids.seatEntitlement("9004", "8006"));
       assert.ok(seat && seat.kind === "entitlement_grant");
@@ -3530,53 +3700,137 @@ void describe(
       assert.deepEqual(await flaggedMemberships(), flagged);
     });
 
-    void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
-      if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
-        // SET GLOBAL needs a local server; the fixture branch can't take it.
-        context.skip("local MySQL only");
-        return;
-      }
+    for (const { when, size, args } of [
+      { when: "in the first batch writes nothing", size: 100, args: ["--batch-size", "100"] },
+      { when: "in a later batch keeps the ones before it", size: 10, args: [] },
+    ]) {
+      void test(`R5 r2 B3: a lock conflict in the real CLI ${when}, is reported retryable, and --resume finishes`, async (context) => {
+        if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
+          // SET GLOBAL needs a local server; the fixture branch can't take it.
+          context.skip("local MySQL only");
+          return;
+        }
+        await resetToJuly();
+        const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
+        const pool = docker.getEggheadMysqlPool();
+        const holder = await pool.getConnection();
+        const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
+        const previous = Number(
+          Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
+        );
+        assert.ok(Number.isInteger(previous) && previous > 0);
+        try {
+          const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+          const out = path.join(dir, "run");
+          const dry = await cli(["--export", file, "--out", out]);
+          assert.equal(dry.code, 0, dry.stderr);
+          const sha = await planShaIn(out);
+          const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+          const ordered = plan.ops.toSorted((a, b) => (a.key < b.key ? -1 : 1));
+          // Another writer holds this row. The batch that writes it must stop. A batch before it
+          // that locks other grants may stop too: MySQL can count a table this small wrong, and
+          // then it reads the whole index to find a few ids, and waits for every row on the way.
+          const held = ids.seatEntitlement("9001", "8001");
+          const heldAt = ordered.findIndex(
+            (op) =>
+              ("entitlement" in op && op.entitlement.id === held) ||
+              ("entitlementId" in op && op.entitlementId === held),
+          );
+          assert.ok(heldAt >= 0, "the plan writes the held row");
+          const batchOf = (index: number) => Math.floor(index / size) * size;
+          const firstGrant = ordered.findIndex(
+            (op) => "entitlement" in op || "entitlementId" in op,
+          );
+          const [least, most] = [batchOf(firstGrant), batchOf(heldAt)];
+          assert.equal(least > 0, size === 10, "the batch the title says");
+          const storedRows = async (ops: readonly DeltaOp[]) =>
+            new Map(
+              await Promise.all(
+                undoForOps(plan.undoRows ?? [], ops).map(
+                  async ({ table, id }) =>
+                    [
+                      `${table} ${id}`,
+                      await query(`SELECT * FROM ${table} WHERE id = ?`, [id]),
+                    ] as const,
+                ),
+              ),
+            );
+          const rowsAtStart = await storedRows(ordered);
+          await holder.beginTransaction();
+          await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [held]);
+          await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
+          const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+          const rowsBefore = await checksum();
+          const refused = await apply(file, out, ["--expect-plan", sha, ...args]);
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          assert.equal(refused.code, 75, refused.stderr);
+          assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
+          assert.match(refused.stderr, /--resume/);
+          const { appliedOps, totalOps } = z
+            .object({ appliedOps: z.number(), totalOps: z.number() })
+            .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
+          assert.equal(totalOps, ordered.length);
+          assert.equal(appliedOps, batchOf(appliedOps), "whole batches only");
+          assert.ok(
+            least <= appliedOps && appliedOps <= most,
+            `${appliedOps} applied, not ${least} to ${most}`,
+          );
+          for (const [row, stored] of await storedRows(ordered.slice(0, appliedOps)))
+            assert.notDeepEqual(stored, rowsAtStart.get(row), `${row}: the batches before it stay`);
+          for (const [row, stored] of await storedRows(ordered.slice(appliedOps)))
+            assert.deepEqual(
+              stored,
+              rowsAtStart.get(row),
+              `${row}: nothing from the stopped batch on`,
+            );
+          if (appliedOps === 0) assert.deepEqual(await checksum(), rowsBefore);
+          const resumed = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(resumed.code, 0, resumed.stderr);
+          // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
+          const rowsApplied = await checksum();
+          const verified = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(verified.code, 0, verified.stderr);
+          assert.deepEqual(await checksum(), rowsApplied);
+        } finally {
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          holder.release();
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+    }
+
+    void test("an apply that stopped partway finishes with smaller batches", async () => {
       await resetToJuly();
-      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
-      const pool = docker.getEggheadMysqlPool();
-      const holder = await pool.getConnection();
-      const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
-      const previous = Number(
-        Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
-      );
-      assert.ok(Number.isInteger(previous) && previous > 0);
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-smaller-"));
       try {
         const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
         const out = path.join(dir, "run");
         const dry = await cli(["--export", file, "--out", out]);
         assert.equal(dry.code, 0, dry.stderr);
         const sha = await planShaIn(out);
-        // Another writer holds a row the first batch must lock.
-        await holder.beginTransaction();
-        await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
-          ids.seatEntitlement("9001", "8001"),
+        const cursor = async () =>
+          z
+            .object({ appliedOps: z.number(), totalOps: z.number(), complete: z.boolean() })
+            .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
+        const stopped = await apply(file, out, [
+          "--expect-plan",
+          sha,
+          "--batch-size",
+          "20",
+          "--max-batches",
+          "1",
         ]);
-        await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
-        const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-        const rowsBefore = await checksum();
-        const refused = await apply(file, out, ["--expect-plan", sha]);
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        assert.equal(refused.code, 75, refused.stderr);
-        assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
-        assert.match(refused.stderr, /--resume/);
-        assert.deepEqual(await checksum(), rowsBefore);
-        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const { totalOps } = await cursor();
+        assert.ok(totalOps > 20, "something is left");
+        assert.deepEqual(await cursor(), { appliedOps: 20, totalOps, complete: false });
+        // Exit 0 says that a fresh read plans no more changes.
+        const resumed = await resume(file, out, ["--expect-plan", sha, "--batch-size", "10"]);
         assert.equal(resumed.code, 0, resumed.stderr);
-        // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
-        const rowsApplied = await checksum();
-        const verified = await resume(file, out, ["--expect-plan", sha]);
-        assert.equal(verified.code, 0, verified.stderr);
-        assert.deepEqual(await checksum(), rowsApplied);
+        assert.deepEqual(await cursor(), { appliedOps: totalOps, totalOps, complete: true });
       } finally {
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        holder.release();
         await rm(dir, { recursive: true, force: true });
       }
     });
@@ -3827,11 +4081,13 @@ void describe(
     });
     void test("verified self sign-in lifts access while preserving the audit row and send/import suppression", async () => {
       const f = await selfServiceFixture();
-      const { mysqlSuppressionCheck, runtimeSuppressionCheck } =
+      const { mysqlSuppressionLookup, runtimeSuppressionCheck } =
         await import("../apps/web/src/access/erasure-suppression");
+      const heldByImports = () =>
+        mysqlSuppressionLookup(docker.getEggheadMysqlPool()).check(f.email);
       const { createErasureSelfService } =
         await import("../apps/web/src/coursebuilder/erasure-self-service");
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       const logs: object[] = [];
       const service = createErasureSelfService({
         store: f.repository,
@@ -3852,7 +4108,7 @@ void describe(
       assert.ok(rows[0]?.["liftedAt"]);
       assert.equal(logs.length, 1);
       assert.ok(!JSON.stringify(logs).includes(f.email) && !JSON.stringify(logs).includes(f.hmac));
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      assert.equal(await heldByImports(), true);
       assert.equal(await runtimeSuppressionCheck("access")(f.email), false);
       assert.equal(await runtimeSuppressionCheck("send")(f.email), true);
       assert.equal(await runtimeSuppressionCheck("import")(f.email), true);
@@ -3895,6 +4151,12 @@ void describe(
         underGrantUsers: 0,
         overGrantUsers: 0,
         missingIdentityUsers: 0,
+        coveredClosed: 0,
+        coveredChecked: 0,
+        coveredWithoutAccountGrant: [],
+        activeWithoutAccess: { count: 0, sha256: run.railsIdListSha256([]) },
+        carriedWithoutGrant: [],
+        carryProblems: [],
       });
 
       // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
@@ -4141,6 +4403,90 @@ void describe(
       assert.equal((await runtimeAccess(ids.user("105"))).granted, true);
     });
 
+    void test("a plan bought here stays exactly as it is when the import gives its buyer their Rails id", async () => {
+      await resetToJuly();
+      // Three accounts made here, each with a plan and a seat. Rails knows the first
+      // from a course purchase and the second from a plan that is over; the third it
+      // doesn't know at all.
+      const made = [
+        { id: CB_NATIVE_LINK_USER, email: "linked@example.test" },
+        { id: "made-here-160", email: "u160@example.test" },
+        { id: CB_NATIVE_STRIPE_USER, email: "stripe-native@example.test" },
+      ];
+      const ends = "2027-10-01 00:00:00.000";
+      await mapInOrder(made, async ({ id, email }) => {
+        await query(
+          "INSERT IGNORE INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, 'Made here', 'user', '{}')",
+          [id, email],
+        );
+        await query("INSERT INTO egghead_Organization (id, name, fields) VALUES (?, ?, '{}')", [
+          `org-${id}`,
+          `egghead-personal:${id}`,
+        ]);
+        await query(
+          "INSERT INTO egghead_OrganizationMembership (id, organizationId, role, invitedById, userId, fields) VALUES (?, ?, 'user', ?, ?, '{}')",
+          [`seat-${id}`, `org-${id}`, id, id],
+        );
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, ?, ?, 'stripe_subscription', ?, ?, ?)",
+          [
+            `plan-${id}`,
+            id,
+            `org-${id}`,
+            `seat-${id}`,
+            `local-${id}`,
+            JSON.stringify({ status: "active", stripeSubscriptionId: `sub_${id}` }),
+            ends,
+          ],
+        );
+      });
+      const people = exportWith([
+        JSON.stringify(railsUser("160")),
+        JSON.stringify(
+          subscription("9160", "7160", "canceled", 1, "2026-08-01T00:00:00.000Z", [
+            member("8160", "160", { member: true, owner: true }),
+          ]),
+        ),
+      ]);
+      /** Each buyer's plan, seat and organization, byte for byte. */
+      const bought = () =>
+        Promise.all(
+          ["Entitlement", "OrganizationMembership", "Organization"].map((table, index) =>
+            query(
+              `SELECT * FROM egghead_${table} WHERE id IN (?, ?, ?) ORDER BY id`,
+              made.map(({ id }) => `${["plan", "seat", "org"][index]}-${id}`),
+            ),
+          ),
+        );
+      const railsIds = async () =>
+        (
+          await query(
+            "SELECT legacyRailsUserId FROM egghead_User WHERE id IN (?, ?, ?) ORDER BY FIELD(id, ?, ?, ?)",
+            [...made, ...made].map(({ id }) => id),
+          )
+        ).map((row) => row["legacyRailsUserId"]);
+      const access = async () =>
+        (await Promise.all(made.map(({ id }) => runtimeAccess(id)))).map((row) => row.granted);
+      const untouched = await bought();
+      assert.deepEqual(
+        untouched.map((rows) => rows.length),
+        [3, 3, 3],
+      );
+      assert.deepEqual(await railsIds(), [null, null, null]);
+      assert.deepEqual(await access(), [true, true, true]);
+
+      const first = (await run.analyzeDatabase(db, people, NOW_MS, SMALL)).plan.ops;
+      await applyAll(first, cursorFor(first), { batchSize: 50 }, people);
+      assert.deepEqual(await railsIds(), ["111", "160", null]);
+      assert.deepEqual(await bought(), untouched);
+      assert.deepEqual(await access(), [true, true, true]);
+
+      // From now on they have a Rails id. The next import has nothing left to do.
+      const second = await run.analyzeDatabase(db, people, NOW_MS, SMALL);
+      assert.equal(second.plan.ops.length, 0);
+      assert.deepEqual(await bought(), untouched);
+    });
+
     void test("#9: a signup between plan and apply fails the batch loudly; the next dry run links", async () => {
       await resetToJuly();
       const ops = (await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL)).plan.ops;
@@ -4229,6 +4575,69 @@ void describe(
       const row = await query("SELECT email FROM egghead_User WHERE id = ?", [ids.user("101")]);
       assert.equal(row[0]?.["email"], "renamed101@example.test");
       assert.equal((await runtimeAccess(ids.user("101"))).granted, true);
+    });
+
+    void test("the store finds a recorded email change by the member and the old address's hash", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      // 101 was moved off this address, and the export still has it.
+      const renamed = exportWithEmail("101", " Renamed101@Example.TEST ");
+      const planned = async () => {
+        const analysis = await run.analyzeDatabase(db, renamed, NOW_MS, SMALL);
+        return {
+          movedOff: analysis.snapshot.movedOffExportEmail,
+          updates: Boolean(opFor(analysis.plan.ops, "user_email_update", ids.user("101"))),
+        };
+      };
+      const free = { movedOff: [], updates: true };
+      const held = { movedOff: [ids.user("101")], updates: false };
+      // No table until its reviewed DDL runs: no recorded changes.
+      await query("DROP TABLE IF EXISTS egghead_MemberEmailChange");
+      assert.deepEqual(await planned(), free);
+      const ddl = await readFile(
+        new URL("../apps/web/src/signup/migrations/0004-member-email-change.sql", import.meta.url),
+        "utf8",
+      );
+      await query(ddl.replace(/^--.*$/gm, "").replace(/;\s*$/, ""));
+      try {
+        const record = (id: string, userId: string, oldHmac: string) =>
+          query(
+            "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, ?, ?, ?, 'done')",
+            [id, userId, oldHmac, "0".repeat(64)],
+          );
+        const old = await suppressionHmac("renamed101@example.test", key);
+        // Someone else's change, and 101's change off another address, don't count.
+        await record("other-user", ids.user("103"), old);
+        await record("other-address", ids.user("101"), "1".repeat(64));
+        assert.deepEqual(await planned(), free);
+        await record("this-change", ids.user("101"), old);
+        assert.deepEqual(await planned(), held);
+        const state = (value: string) =>
+          query("UPDATE egghead_MemberEmailChange SET state = ? WHERE id = 'this-change'", [value]);
+        await state("stripe_pending");
+        assert.deepEqual(await planned(), held);
+        // An undo gives the address back.
+        await state("undo_pending");
+        assert.deepEqual(await planned(), free);
+        await state("undone");
+        assert.deepEqual(await planned(), free);
+        // Nor does the undo's own row hold the address it moved the member off.
+        await state("moved_back");
+        assert.deepEqual(await planned(), free);
+        // Rows it can't read are never "no changes".
+        await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN oldHmac TO unreadable");
+        try {
+          await assert.rejects(planned(), { errno: 1054 });
+        } finally {
+          await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN unreadable TO oldHmac");
+        }
+        Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+        await assert.rejects(planned(), /recorded email changes unreadable/);
+      } finally {
+        process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = key;
+        await query("DROP TABLE IF EXISTS egghead_MemberEmailChange");
+      }
     });
 
     void test("#18: a user_link raced by another link fails the batch loudly", async () => {
@@ -4461,16 +4870,22 @@ void describe(
         );
         const applied =
           typeof receipt === "object" && receipt !== null ? Reflect.get(receipt, "apply") : null;
+        // No --batch-size: ten ops a transaction, so PlanetScale's 20 seconds are enough.
+        const written = z
+          .object({
+            batchSize: z.number(),
+            cursor: z.object({ totalOps: z.number() }),
+            timing: z.object({ perBatch: z.array(z.object({ ops: z.number() })) }),
+          })
+          .parse(applied);
+        assert.equal(written.batchSize, 10);
+        assert.ok(written.cursor.totalOps > 10, "the plan needs more than one batch");
+        const sizes = written.timing.perBatch.map(({ ops }) => ops);
+        assert.deepEqual(new Set(sizes.slice(0, -1)), new Set([10]));
+        assert.equal(sizes.length, Math.ceil(written.cursor.totalOps / 10));
         assert.equal(
-          typeof applied === "object" && applied !== null
-            ? Reflect.get(applied, "batchSize")
-            : null,
-          100,
-        );
-        const timing =
-          typeof applied === "object" && applied !== null ? Reflect.get(applied, "timing") : null;
-        assert.ok(
-          typeof timing === "object" && timing !== null && Reflect.get(timing, "batches") === 1,
+          sizes.reduce((sum, ops) => sum + ops, 0),
+          written.cursor.totalOps,
         );
 
         // #11: an X->Y move plus a new signup on X fails the full gate; the identity pass clears it.
@@ -4821,6 +5236,14 @@ void describe(
         const sha = await planShaIn(out);
         const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
         assert.equal(plan.ops.length, 2);
+        // The reviewed receipt is about the chosen people too, not everybody.
+        const reviewed: unknown = JSON.parse(
+          await readFile(path.join(out, "receipt.json"), "utf8"),
+        );
+        assert.ok(typeof reviewed === "object" && reviewed !== null && "changes" in reviewed);
+        assert.ok(typeof reviewed.changes === "object" && reviewed.changes !== null);
+        assert.ok("total" in reviewed.changes && "planSha256" in reviewed.changes);
+        assert.deepEqual([reviewed.changes.total, reviewed.changes.planSha256], [2, sha]);
         const changedFile = path.join(dir, "changed.txt");
         await writeFile(changedFile, "122\n");
         const refused = await apply(file, out, ["--expect-plan", sha, "--only-users", changedFile]);
@@ -4864,6 +5287,1591 @@ void describe(
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    void test("one grant per plan: the CLI closes the covered grant on its own approval, and rollback restores it exactly", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-covered-"));
+      const images = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const covered = ids.backingEntitlement("rails_legacy_subscription", "7801", "103");
+      const accept = FIXTURE_ACCEPT_ARGS.map((arg) =>
+        arg === "rails_legacy_subscription=1" ? "rails_legacy_subscription=2" : arg,
+      );
+      const runCli = (file: string, out: string, extra: readonly string[]) =>
+        cliRaw(["--export", file, "--out", out, ...extra]);
+      const write = ["--apply", "--confirm-database", database];
+      const july = await images();
+      try {
+        // As it is today: member 103 holds the account grant and the old one.
+        const clock = Date.now();
+        const first = await writeExportIn(
+          dir,
+          "first.jsonl",
+          [...novemberData(), oldPlanLine({})],
+          0,
+          () => clock,
+        );
+        const firstOut = path.join(dir, "first");
+        const dry = await runCli(first, firstOut, accept);
+        assert.equal(dry.code, 0, dry.stderr);
+        const applied = await runCli(first, firstOut, [
+          ...accept,
+          ...write,
+          "--expect-plan",
+          await planShaIn(firstOut),
+        ]);
+        assert.equal(applied.code, 0, applied.stderr);
+        const both = await images();
+
+        const second = await writeExportIn(
+          dir,
+          "second.jsonl",
+          [
+            ...novemberData(),
+            oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+          ],
+          0,
+          () => clock,
+        );
+        const out = path.join(dir, "second");
+        const reviewed = await cli(["--export", second, "--out", out]);
+        assert.equal(reviewed.code, 0, reviewed.stderr);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(reviewed.stderr, /covered_by_account_grant 1 \(these people keep Pro/);
+        assert.match(reviewed.stderr, /other access removals 0, 0 of them earlier end dates;/);
+        assert.deepEqual(await images(), both, "a dry run writes nothing");
+        const unapproved = await apply(second, out, [
+          "--expect-plan",
+          await planShaIn(out),
+          "--allow-large-revoke",
+        ]);
+        assert.equal(unapproved.code, 1);
+        assert.match(unapproved.stderr, /check that list against Stripe/);
+        const receipt: unknown = JSON.parse(await readFile(path.join(out, "receipt.json"), "utf8"));
+        const sha = /"coveredByAccountGrant":\{"count":1,"sha256":"([0-9a-f]{64})"/.exec(
+          JSON.stringify(receipt),
+        )?.[1];
+        assert.ok(sha);
+
+        const approval = ["--accept-covered-by-account-grant", sha];
+        const approved = path.join(dir, "approved");
+        const ready = await cli(["--export", second, "--out", approved, ...approval]);
+        assert.match(ready.stderr, /gate pass/);
+        const planSha = await planShaIn(approved);
+        const plan = parsePlan(await readFile(path.join(approved, "plan.json"), "utf8"));
+        assert.deepEqual(
+          plan.ops.map((op) => [op.kind, op.kind === "entitlement_revoke" ? op.reason : null]),
+          [["entitlement_revoke", "covered_by_account_grant"]],
+        );
+        const done = await apply(second, approved, ["--expect-plan", planSha, ...approval]);
+        assert.equal(done.code, 0, done.stderr);
+        const [row] = await query(
+          "SELECT deletedAt, metadata FROM egghead_Entitlement WHERE id = ?",
+          [covered],
+        );
+        assert.ok(row?.["deletedAt"]);
+        assert.match(JSON.stringify(row["metadata"]), /"revokedReason":"covered_by_account_grant"/);
+        assert.match(
+          JSON.stringify(
+            JSON.parse(await readFile(path.join(approved, "apply-receipt.json"), "utf8")),
+          ),
+          /"coveredClosed":1,"coveredChecked":1,"coveredWithoutAccountGrant":\[\]/,
+          "checked again on the rows after the run",
+        );
+
+        // A second run with the same facts changes nothing.
+        const closed = await images();
+        const again = path.join(dir, "again");
+        const repeat = await cli(["--export", second, "--out", again]);
+        assert.match(repeat.stderr, /: 0 changes;/);
+        assert.match(repeat.stderr, /covered_by_account_grant 0 /);
+        assert.deepEqual(await images(), closed);
+
+        const rolled = await cliRaw(
+          [
+            "--plan",
+            path.join(approved, "plan.json"),
+            "--applied",
+            path.join(approved, "cursor.json"),
+            "--expect-plan",
+            planSha,
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(rolled.code, 0, rolled.stderr);
+        assert.deepEqual(await images(), both, "every column as it was before the run");
+
+        // The first plan, saved as a file from before this rule: it knows none
+        // of the new inputs, and it still rolls back.
+        const saved: unknown = JSON.parse(await readFile(path.join(firstOut, "plan.json"), "utf8"));
+        assert.ok(typeof saved === "object" && saved !== null);
+        const inputs: unknown = Reflect.get(saved, "gateInputs");
+        assert.ok(typeof inputs === "object" && inputs !== null);
+        for (const key of [
+          "acceptCoveredByAccountGrant",
+          "acceptLegacyNotGiven",
+          "giveLegacyGrants",
+        ])
+          assert.ok(Reflect.deleteProperty(inputs, key));
+        const older = path.join(dir, "older-plan.json");
+        await writeFile(older, JSON.stringify(saved), { mode: 0o600 });
+        const undone = await cliRaw(
+          [
+            "--plan",
+            older,
+            "--applied",
+            path.join(firstOut, "cursor.json"),
+            "--expect-plan",
+            await planShaIn(firstOut),
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(undone.code, 0, undone.stderr);
+        assert.deepEqual(await images(), july, "back to before the first import");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the app gives Pro until the account grant ends, and not after", async () => {
+      await resetToJuly();
+      const load = async (match: Parameters<typeof backingGrant>[4]) => {
+        const source = exportWith([oldPlanLine(match)]);
+        const analysis = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+        await applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), { batchSize: 5 }, source);
+      };
+      await load({});
+      const user = ids.user("103");
+      const ends = Date.parse("2026-12-15T00:00:00.000Z");
+      assert.equal((await runtimeAccess(user, 555, ends)).granted, true, "the bug: never ends");
+      await load({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true });
+      assert.equal((await runtimeAccess(user)).granted, true);
+      assert.equal((await runtimeAccess(user, 555, ends - 1000)).granted, true);
+      assert.equal((await runtimeAccess(user, 555, ends)).granted, false);
+    });
+
+    void test("managed end: a team that stops paying ends on its own approval, rollback restores it, and paying brings it back", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-managed-"));
+      const images = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const id = ids.backingEntitlement("rails_managed_subscription", "7702", "121");
+      const user = ids.user("121");
+      const write = ["--apply", "--confirm-database", database];
+      const clock = Date.now();
+      const day = (days: number) => new Date(clock + days * 86_400_000).toISOString().slice(0, 10);
+      const midnight = (days: number) => Date.parse(`${day(days)}T00:00:00.000Z`);
+      /** November's export with team 7702 paid to that day. Its other dates move with the clock. */
+      const exportTeam = async (name: string, paidTo: string, heldReason: string | null) => {
+        const file = path.join(dir, name);
+        const lines = novemberData().map((line) => {
+          const value: unknown = JSON.parse(line);
+          return line.includes('"managed_subscription"') && line.includes('"7702"')
+            ? JSON.stringify(
+                Object.assign({}, value, { currentPeriodEnd: "2026-11-19", heldReason }),
+              )
+            : line;
+        });
+        const text = shiftFixtureDates(lines, clock).map((line) =>
+          line.includes('"managed_subscription"') && line.includes('"7702"')
+            ? line.replace(/"currentPeriodEnd":"[^"]+"/, `"currentPeriodEnd":"${paidTo}"`)
+            : line,
+        );
+        await writeFile(file, exportText(text, new Date(clock).toISOString()));
+        return file;
+      };
+      const endOf = async () => {
+        const [row] = await query(
+          "SELECT CAST(UNIX_TIMESTAMP(expiresAt) * 1000 AS SIGNED) AS ends, deletedAt FROM egghead_Entitlement WHERE id = ?",
+          [id],
+        );
+        assert.equal(row?.["deletedAt"], null);
+        return row["ends"] === null ? null : Number(row["ends"]);
+      };
+      const load = async (name: string, file: string, accept: readonly string[]) => {
+        const out = path.join(dir, name);
+        const dry = await cliRaw(["--export", file, "--out", out, ...accept]);
+        assert.match(dry.stderr, /gate pass/);
+        const sha = await planShaIn(out);
+        const done = await cliRaw([
+          "--export",
+          file,
+          "--out",
+          out,
+          "--expect-plan",
+          sha,
+          ...accept,
+          ...write,
+        ]);
+        assert.equal(done.code, 0, done.stderr);
+        return { out, sha, stderr: dry.stderr };
+      };
+      try {
+        const paid = await exportTeam("paid.jsonl", day(20), null);
+        await load("first", paid, FIXTURE_ACCEPT_ARGS);
+        assert.equal(await endOf(), midnight(51), "30 days after the paid-to day");
+        // As it is in CourseBuilder today: no end date.
+        await query("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE id = ?", [id]);
+        assert.equal((await runtimeAccess(user, 555, midnight(400))).granted, true);
+        const open = await images();
+
+        const stopped = await exportTeam("stopped.jsonl", day(-10), "cancelled");
+        const out = path.join(dir, "stopped");
+        const reviewed = await cli(["--export", stopped, "--out", out]);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(
+          reviewed.stderr,
+          /managed_team_not_paid 1 .*managed_team_dated 0 .*; 0 other removals for people on ended teams; 0 have their end already; 0 are kept/,
+        );
+        assert.match(
+          reviewed.stderr,
+          /managed_open_rows 1 without an end before this plan, 0 of them unexplained; 0 managed grants would never end/,
+        );
+        assert.deepEqual(await images(), open, "a dry run writes nothing");
+        const unapproved = await apply(stopped, out, ["--expect-plan", await planShaIn(out)]);
+        assert.equal(unapproved.code, 1);
+        assert.match(unapproved.stderr, /--accept-managed-ends/);
+        const sha = /managed_team_not_paid 1 .*sha256 ([0-9a-f]{64});/.exec(reviewed.stderr)?.[1];
+        assert.ok(sha);
+        // No managed grant is given any more, so the first-run count is 0.
+        const accept = [
+          ...FIXTURE_ACCEPT_ARGS.map((arg) =>
+            arg === "rails_managed_subscription=1" ? "rails_managed_subscription=0" : arg,
+          ),
+          "--accept-managed-ends",
+          sha,
+        ];
+        const ended = await load("ended", stopped, accept);
+        assert.equal(await endOf(), midnight(-9));
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
+
+        const rolled = await cliRaw(
+          [
+            "--plan",
+            path.join(ended.out, "plan.json"),
+            "--applied",
+            path.join(ended.out, "cursor.json"),
+            "--expect-plan",
+            ended.sha,
+            ...write,
+          ],
+          {},
+          "scripts/access-delta-rollback.ts",
+        );
+        assert.equal(rolled.code, 0, rolled.stderr);
+        assert.deepEqual(await images(), open, "every column as it was before the run");
+
+        await load("again", stopped, accept);
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, false);
+        await load("back", await exportTeam("back.jsonl", day(25), null), FIXTURE_ACCEPT_ARGS);
+        assert.equal(await endOf(), midnight(56));
+        assert.equal((await runtimeAccess(user, 555, clock)).granted, true);
+        assert.equal((await runtimeAccess(user, 555, midnight(56) - 1000)).granted, true);
+        assert.equal((await runtimeAccess(user, 555, midnight(56))).granted, false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("the grant writer's date wins: an export that is a renewal behind takes nothing, and a given-up plan stays ended", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-writer-"));
+      const images = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const clock = Date.now();
+      const HOUR = 3_600_000;
+      const at = (hours: number) => new Date(clock + hours * HOUR).toISOString();
+      // One plan each: Rails is a renewal behind for the first two, Stripe still
+      // retries the third, gave up on the fourth and the sixth, which has no map row,
+      // and the export lacks the fifth.
+      const [endsSoon, over, retrying, gaveUp, missing, unmapped, added] = [
+        "471",
+        "472",
+        "473",
+        "474",
+        "475",
+        "476",
+        "477",
+      ] as const;
+      const line = (person: string, status: string, ends: string, more: readonly string[] = []) =>
+        JSON.stringify(
+          subscription(
+            writerPlanOf(person),
+            `7711${person}`,
+            status,
+            1 + more.length,
+            ends,
+            [person, ...more].map((id) =>
+              member(`8711${id}`, id, { member: true, owner: id === person }),
+            ),
+          ),
+        );
+      const exportOf = async (name: string, plans: readonly string[]) => {
+        const file = path.join(dir, name);
+        const lines = [
+          ...shiftFixtureDates(novemberData(), clock),
+          ...[endsSoon, over, retrying, gaveUp, missing, unmapped, added].map((id) =>
+            JSON.stringify(railsUser(id)),
+          ),
+          ...plans,
+        ];
+        await writeFile(file, exportText(lines, new Date(clock).toISOString()));
+        return file;
+      };
+      const listOf = async (name: string, minutesOld: number, planIds: readonly string[]) => {
+        const file = path.join(dir, name);
+        const pairs = planIds.map((id) => ({
+          stripeSubscriptionId: `sub_fixture${id}`,
+          railsAccountSubscriptionId: id,
+        }));
+        const capturedAt = new Date(clock - minutesOld * 60_000).toISOString();
+        await writeFile(file, JSON.stringify({ capturedAt, pairs }));
+        return file;
+      };
+      const write = ["--apply", "--confirm-database", database, "--expect-plan"];
+      const runCli = (file: string, out: string, extra: readonly string[]) =>
+        cliAsGiven(["--export", file, "--out", out, ...FIXTURE_ACCEPT_ARGS, ...extra]);
+      const load = async (name: string, file: string, extra: readonly string[]) => {
+        const out = path.join(dir, name);
+        const dry = await runCli(file, out, extra);
+        assert.match(dry.stderr, /gate pass/, dry.stderr);
+        const done = await runCli(file, out, [...extra, ...write, await planShaIn(out)]);
+        assert.equal(done.code, 0, done.stderr);
+        return dry.stderr;
+      };
+      /** The ends of the plan's grants, in hours from now. */
+      const endsFor = async (person: string) => {
+        const rows = await query(
+          "SELECT CAST(UNIX_TIMESTAMP(expiresAt) * 1000 AS SIGNED) AS ends FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL ORDER BY id",
+          [writerPlanOf(person)],
+        );
+        return rows.map((row) => (Number(row["ends"]) - clock) / HOUR);
+      };
+      const hasPro = async (person: string, hours: number) =>
+        (await runtimeAccess(ids.user(person), 555, clock + hours * HOUR)).granted;
+      try {
+        const nobody = await listOf("nobody.json", 1, []);
+        const first = await exportOf(
+          "first.jsonl",
+          [endsSoon, over, retrying, gaveUp, missing, unmapped].map((person) =>
+            line(person, "active", at(600)),
+          ),
+        );
+        await load("first", first, ["--exhausted", nobody]);
+        // What the grant writer does from Stripe's events, and the map rows it needs.
+        const written: readonly (readonly [string, number])[] = [
+          [endsSoon, 8760],
+          [over, 8760],
+          [retrying, 48],
+          [gaveUp, -1],
+          [missing, 4800],
+          [unmapped, -1],
+        ];
+        await Promise.all([
+          ...written.map(([person, hours]) =>
+            query(
+              "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
+              [new Date(at(hours)), writerPlanOf(person)],
+            ),
+          ),
+          ...[endsSoon, over, retrying, gaveUp, missing].map((person) =>
+            query(
+              "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+              [`sub_fixture${writerPlanOf(person)}`, writerPlanOf(person)],
+            ),
+          ),
+        ]);
+        const asWritten = await images();
+
+        const behind = await exportOf("behind.jsonl", [
+          line(endsSoon, "active", at(1), [added]),
+          line(over, "active", at(-1)),
+          line(retrying, "past_due", at(700)),
+          line(gaveUp, "past_due", at(700)),
+          line(unmapped, "past_due", at(700)),
+        ]);
+        const givenUp = [writerPlanOf(gaveUp), writerPlanOf(unmapped)];
+        const list = await listOf("exhausted.json", 5, givenUp);
+
+        const without = await runCli(behind, path.join(dir, "without"), []);
+        assert.equal(without.code, 64);
+        assert.match(without.stderr, /a full import needs --exhausted/);
+        const old = await listOf("old.json", 121, givenUp);
+        const stale = await runCli(behind, path.join(dir, "stale"), ["--exhausted", old]);
+        assert.equal(stale.code, 1);
+        assert.match(stale.stderr, /stale or future bridge evidence/);
+        const later = await listOf("later.json", -1, []);
+        const tooNew = await runCli(behind, path.join(dir, "later"), ["--exhausted", later]);
+        assert.equal(tooNew.code, 1, "captured after the export");
+
+        const swapped = path.join(dir, "swapped");
+        await runCli(behind, swapped, ["--exhausted", list]);
+        const refused = await runCli(behind, swapped, [
+          "--exhausted",
+          nobody,
+          ...write,
+          await planShaIn(swapped),
+        ]);
+        assert.equal(refused.code, 1);
+        assert.match(
+          refused.stderr,
+          /gate inputs differ from the reviewed dry run \(exhaustedSha256\)/,
+        );
+        assert.deepEqual(await images(), asWritten, "nothing was written by any of these");
+
+        // A renewal lands while the apply is about to give the new member the plan's
+        // end. The writer locks the plan's grants, and the batch writes none of them.
+        const raced = path.join(dir, "raced");
+        await runCli(behind, raced, ["--exhausted", list]);
+        const writer = await adoptionSession();
+        const moveEnd = (hours: number) =>
+          writer.run(
+            "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
+            [new Date(at(hours)), writerPlanOf(endsSoon)],
+          );
+        try {
+          await moveEnd(9000);
+          const applying = runCli(behind, raced, [
+            "--exhausted",
+            list,
+            ...write,
+            await planShaIn(raced),
+          ]);
+          try {
+            await waitFor(
+              () => lockWaiting("select `expiresAt`, `deletedAt`%for update"),
+              Date.now() + 60_000,
+            );
+          } finally {
+            // Commit even on a failed wait: the apply behind it must not hang.
+            await writer.connection.commit();
+          }
+          const lost = await applying;
+          assert.equal(lost.code, 1, lost.stderr);
+          assert.match(lost.stderr, /The grant writer moved the end of plan/);
+          await moveEnd(8760);
+          assert.deepEqual(await images(), asWritten, "the batch wrote nothing");
+        } finally {
+          writer.connection.release();
+        }
+
+        const stderr = await load("behind", behind, ["--exhausted", list]);
+        assert.match(
+          stderr,
+          /renewal_exhausted 4 grants on 2 plans Stripe gave up on \(2 on the list\)/,
+        );
+        assert.match(stderr, /writer_wins 13 grants on 6 plans/);
+        assert.deepEqual(await endsFor(endsSoon), [8760, 8760, 8760], "and the new member's");
+        assert.deepEqual(await endsFor(over), [8760, 8760]);
+        assert.deepEqual(await endsFor(retrying), [48, 48]);
+        assert.deepEqual(await endsFor(gaveUp), [-1, -1]);
+        assert.deepEqual(await endsFor(unmapped), [-1, -1]);
+        assert.deepEqual(await endsFor(missing), [4800, 4800]);
+        assert.equal(await hasPro(endsSoon, 8000), true);
+        assert.equal(await hasPro(added, 8000), true);
+        assert.equal(await hasPro(over, 8000), true);
+        assert.equal(await hasPro(retrying, 47), true);
+        assert.equal(await hasPro(retrying, 49), false);
+        assert.equal(await hasPro(gaveUp, 0), false);
+        assert.equal(await hasPro(unmapped, 0), false);
+        assert.equal(await hasPro(missing, 4000), true);
+        const settled = await images();
+        await load("again", behind, ["--exhausted", list]);
+        assert.deepEqual(await images(), settled, "a second run writes nothing");
+
+        const setEnd = (person: string, hours: number) =>
+          query(
+            "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
+            [new Date(at(hours)), writerPlanOf(person)],
+          );
+        // The writer missed a renewal Rails knows about. The apply can run hours
+        // after the export, so the grant has to last past that and a day more.
+        const ahead = await exportOf("ahead.jsonl", [
+          line(endsSoon, "active", at(1), [added]),
+          line(over, "active", at(600)),
+          line(retrying, "past_due", at(700)),
+          line(gaveUp, "past_due", at(700)),
+          line(unmapped, "past_due", at(700)),
+        ]);
+        const gateOf = async (name: string, extra: readonly string[] = []) =>
+          (await runCli(ahead, path.join(dir, name), ["--exhausted", list, ...extra])).stderr;
+        await setEnd(over, 0.3);
+        assert.match(
+          await gateOf("missed"),
+          /gate FAIL[^]*1 people Rails calls paid would have no/,
+        );
+        await setEnd(over, 27);
+        assert.match(await gateOf("lasts"), /gate pass/);
+        assert.match(await gateOf("longer", ["--max-export-age", "4h"]), /gate FAIL/);
+        await setEnd(over, 8760);
+
+        // The writer ends a plan between the review and the apply. It is no op, but it was reviewed.
+        const kept = path.join(dir, "kept");
+        await runCli(behind, kept, ["--exhausted", list]);
+        await setEnd(missing, -1);
+        const moved = await runCli(behind, kept, [
+          "--exhausted",
+          list,
+          ...write,
+          await planShaIn(kept),
+        ]);
+        assert.equal(moved.code, 1);
+        assert.match(moved.stderr, /left to the grant writer changed since the reviewed dry run/);
+        await setEnd(missing, 4800);
+
+        // Somebody checked Stripe: that plan did end.
+        const ruling = ["--mapped-plan", `${writerPlanOf(missing)}=rails`];
+        await load("ruled", behind, ["--exhausted", list, ...ruling]);
+        assert.equal(await hasPro(missing, 0), false);
+        assert.equal(await hasPro(over, 8000), true);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("managed end: a stopped run for chosen people resumes on the same approval and clock", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-managed-resume-"));
+      const clock = Date.now() - 60_000;
+      const day = (days: number) => new Date(clock + days * 86_400_000).toISOString().slice(0, 10);
+      /** Everybody here is on a managed team: 120 and 103 on one that will cancel, 122 and 121 on another. */
+      const teams = [
+        ["7702", "121"],
+        ["7702", "122"],
+        ["7705", "103"],
+        ["7705", "120"],
+      ] as const;
+      const exportTeams = async (name: string, cancelled: boolean) => {
+        const file = path.join(dir, name);
+        const lines = shiftFixtureDates(novemberData(), clock).filter(
+          (line) =>
+            !line.includes('"managed_subscription"') &&
+            !(cancelled && line.includes('"railsAccountSubscriptionId":"9003"')),
+        );
+        const managed = teams.map(([team, person]) =>
+          JSON.stringify({
+            ...backingGrant("managed_subscription", team, person, {
+              currentPeriodEnd: team === "7705" && cancelled ? day(-10) : day(-29),
+            }),
+            heldReason: team === "7705" && cancelled ? "cancelled" : "period_end_stale",
+          }),
+        );
+        await writeFile(file, exportText([...lines, ...managed], new Date(clock).toISOString()));
+        return file;
+      };
+      const backing = (managed: number) =>
+        FIXTURE_ACCEPT_ARGS.map((arg) =>
+          arg === "rails_managed_subscription=1" ? `rails_managed_subscription=${managed}` : arg,
+        );
+      const write = ["--apply", "--confirm-database", database];
+      const open = () =>
+        query(
+          "SELECT sourceId FROM egghead_Entitlement WHERE sourceType = 'rails_managed_subscription' AND expiresAt IS NULL AND deletedAt IS NULL ORDER BY sourceId",
+        );
+      try {
+        const first = await exportTeams("first.jsonl", false);
+        const firstOut = path.join(dir, "first");
+        const load = ["--export", first, "--out", firstOut, ...backing(4)];
+        assert.match((await cliRaw(load)).stderr, /gate pass/);
+        const expected = ["--expect-plan", await planShaIn(firstOut)];
+        const loaded = await cliRaw([...load, ...write, ...expected]);
+        assert.equal(loaded.code, 0, loaded.stderr);
+        // As it is in CourseBuilder today: none of them has an end date.
+        await query(
+          "UPDATE egghead_Entitlement SET expiresAt = NULL WHERE sourceType = 'rails_managed_subscription'",
+        );
+        assert.equal((await open()).length, 4);
+
+        // One team cancels, and 103's own plan is gone too. 120 isn't chosen.
+        const file = await exportTeams("second.jsonl", true);
+        const onlyFile = path.join(dir, "only.txt");
+        await writeFile(onlyFile, "103\n121\n122\n");
+        const given = ["--export", file, "--only-users", onlyFile, ...backing(2)];
+        const look = await cliRaw([...given, "--out", path.join(dir, "look")]);
+        assert.match(look.stderr, /gate FAIL/);
+        assert.match(look.stderr, /managed_team_not_paid 1 .*managed_team_dated 2 /);
+        const sha = /sha256 ([0-9a-f]{64}); [1-9]\d* other removals for people/.exec(
+          look.stderr,
+        )?.[1];
+        assert.ok(sha);
+        const out = path.join(dir, "approved");
+        const approvedRun = [...given, "--out", out, "--accept-managed-ends", sha];
+        const dry = await cliRaw(approvedRun);
+        assert.match(dry.stderr, /gate pass/);
+        const approved = await managedEndsIn(out, "receipt.json");
+        const planned = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const kinds = planned.ops.map((op) => op.kind);
+        assert.deepEqual(kinds, [
+          "entitlement_update",
+          "entitlement_update",
+          "entitlement_update",
+          "membership_revoke",
+          "entitlement_revoke",
+          "entitlement_revoke",
+        ]);
+        assert.equal(planned.managedOtherRemovals.length, 3);
+
+        // Stopped after one date, and again after 103's seat is gone.
+        const plan = ["--expect-plan", await planShaIn(out), "--confirm-database", database];
+        const stopped = await cliRaw([...approvedRun, ...plan, "--apply", ...oneByOne("1")]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const further = await cliRaw([...approvedRun, ...plan, "--resume", ...oneByOne("3")]);
+        assert.equal(further.code, 3, further.stderr);
+        const halfway = await managedEndsIn(out, "resume-receipt.json");
+        const done = await cliRaw([...approvedRun, ...plan, "--resume"]);
+        assert.equal(done.code, 0, done.stderr);
+        const finished = await managedEndsIn(out, "resume-receipt.json");
+        for (const receipt of [halfway, finished]) assert.deepEqual(receipt, approved);
+        assert.equal(approved.clock, new Date(clock).toISOString(), "the export's own clock");
+        assert.deepEqual(
+          (await open()).map((row) => row["sourceId"]),
+          ["7705:120"],
+          "nobody else got a date",
+        );
+        assert.equal((await runtimeAccess(ids.user("103"), 555, clock)).granted, false);
+        assert.equal((await runtimeAccess(ids.user("122"), 555, clock)).granted, true);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the check after an apply reads the real rows", async () => {
+      await resetToJuly();
+      const both = exportWith([oldPlanLine({})]);
+      const first = await run.analyzeDatabase(db, both, NOW_MS, SMALL);
+      await applyAll(first.plan.ops, cursorFor(first.plan.ops), { batchSize: 50 }, both);
+      const source = exportWith([
+        oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+      ]);
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      const done = await applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 50 }, source);
+      assert.equal(done.verify.coveredClosed, 1);
+      assert.deepEqual(done.verify.coveredWithoutAccountGrant, []);
+      // Something closes their account grant after the plan was checked.
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+        [ids.user("103")],
+      );
+      const again = await applyAll(plan.ops, done.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(again.verify.coveredWithoutAccountGrant, [
+        ids.backingEntitlement("rails_legacy_subscription", "7801", "103"),
+      ]);
+    });
+
+    void test("one grant per plan: the check after an apply sees covered people who had no old grant to close", async () => {
+      await resetToJuly();
+      const row = ids.backingEntitlement("rails_legacy_subscription", "7801", "103");
+      const source = exportWith([
+        oldPlanLine({ railsAccountIds: ["7003"], accountSubscriptionOnRecord: true }),
+      ]);
+      const removeAccountGrant = () =>
+        query(
+          "DELETE FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+          [ids.user("103")],
+        );
+      await removeAccountGrant();
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      // Stopped right before it writes their account grant: nothing to report yet.
+      const stopAt = plan.ops.findIndex(
+        (op) => op.kind === "entitlement_grant" && op.entitlement.userId === ids.user("103"),
+      );
+      assert.ok(stopAt > 0);
+      const stopped = await applyAll(
+        plan.ops,
+        cursorFor(plan.ops),
+        { batchSize: 1, maxBatches: stopAt },
+        source,
+      );
+      assert.equal(stopped.cursor.complete, false);
+      assert.deepEqual(stopped.verify.coveredWithoutAccountGrant, []);
+      const done = await applyAll(plan.ops, stopped.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(
+        [done.verify.coveredClosed, done.verify.coveredChecked, done.verify.remainingOps],
+        [0, 1, 0],
+      );
+      assert.deepEqual(done.verify.coveredWithoutAccountGrant, []);
+      await removeAccountGrant();
+      const again = await applyAll(plan.ops, done.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(again.verify.coveredWithoutAccountGrant, [row]);
+      // A run for chosen people answers for those people, and an identity pass for none.
+      const check = async (options: Partial<Parameters<typeof run.applyAndVerify>[4]>) => {
+        const checked = await run.applyAndVerify(db, source, plan.ops, done.cursor, {
+          batchSize: 50,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => {},
+          ...options,
+        });
+        return checked.verify.coveredWithoutAccountGrant;
+      };
+      assert.deepEqual(await check({ onlyUsers: ["103"] }), [row]);
+      assert.deepEqual(await check({ onlyUsers: ["121"] }), []);
+      assert.deepEqual(await check({ analyzeOptions: { pass: "identity" } }), []);
+    });
+
+    void test("one grant per plan: a resume checks the rows closed before the stop", async () => {
+      await resetToJuly();
+      const same = { railsAccountIds: ["7003"], accountSubscriptionOnRecord: true };
+      const both = exportWith([oldPlanLine({}), oldPlanLine({}, "7805")]);
+      const first = await run.analyzeDatabase(db, both, NOW_MS, SMALL);
+      await applyAll(first.plan.ops, cursorFor(first.plan.ops), { batchSize: 50 }, both);
+      const source = exportWith([oldPlanLine(same), oldPlanLine(same, "7805")]);
+      const { plan } = await run.analyzeDatabase(db, source, NOW_MS, SMALL);
+      assert.equal(plan.ops.length, 2);
+      const stopped = await applyAll(
+        plan.ops,
+        cursorFor(plan.ops),
+        { batchSize: 1, maxBatches: 1 },
+        source,
+      );
+      assert.equal(stopped.cursor.complete, false);
+      assert.equal(stopped.verify.coveredClosed, 1);
+      assert.deepEqual(stopped.verify.coveredWithoutAccountGrant, []);
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_account_subscription' AND userId = ?",
+        [ids.user("103")],
+      );
+      const resumed = await applyAll(plan.ops, stopped.cursor, { batchSize: 50 }, source);
+      assert.deepEqual(
+        resumed.verify.coveredWithoutAccountGrant.toSorted(),
+        ["7801", "7805"]
+          .map((id) => ids.backingEntitlement("rails_legacy_subscription", id, "103"))
+          .toSorted(),
+      );
+    });
+
+    void test("one grant per plan: the CLI resumes after a covered close and a named grant, and refuses if the account grant went away", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-resume-"));
+      try {
+        const clock = Date.now();
+        const person = [
+          railsUser("142"),
+          { ...proHolder("142"), lastSignInOn: "2026-11-18" },
+          backingGrant(
+            "legacy_subscription",
+            "78142",
+            "142",
+            { currentPeriodEnd: "2026-11-30" },
+            { railsAccountIds: ["79142"], accountSubscriptionOnRecord: true },
+          ),
+        ].map((line) => JSON.stringify(line));
+        const exportAs = (
+          name: string,
+          match: Parameters<typeof backingGrant>[4],
+          more: readonly string[],
+        ) =>
+          writeExportIn(
+            dir,
+            name,
+            [...novemberData(), oldPlanLine(match), oldPlanLine(match, "7805"), ...more],
+            0,
+            () => clock,
+          );
+        const accept = (count: number) =>
+          FIXTURE_ACCEPT_ARGS.map((arg) =>
+            arg === "rails_legacy_subscription=1" ? `rails_legacy_subscription=${count}` : arg,
+          );
+        const write = async (out: string) => [
+          "--expect-plan",
+          await planShaIn(out),
+          "--confirm-database",
+          database,
+          "--batch-size",
+          "1",
+        ];
+        const runCli = (file: string, out: string, extra: readonly string[]) =>
+          cliRaw(["--export", file, "--out", out, ...extra]);
+        // Member 103 holds the account grant and two old ones.
+        const load = await exportAs("load.jsonl", {}, []);
+        const loaded = path.join(dir, "loaded");
+        await runCli(load, loaded, accept(3));
+        const first = await runCli(load, loaded, [
+          "--apply",
+          ...accept(3),
+          ...(await write(loaded)),
+        ]);
+        assert.equal(first.code, 0, first.stderr);
+
+        // Now both old ones close, and 142's is given by name.
+        const file = await exportAs(
+          "both.jsonl",
+          { railsAccountIds: ["7003"], accountSubscriptionOnRecord: true },
+          person,
+        );
+        const named = ["--give-legacy-grant", "78142:142", ...accept(2)];
+        const seen = await runCli(file, path.join(dir, "look"), named);
+        const sha =
+          /covered_by_account_grant 2 \(these people keep Pro; sha256 ([0-9a-f]{64})/.exec(
+            seen.stderr,
+          )?.[1];
+        assert.ok(sha, seen.stderr);
+        const approval = [...named, "--accept-covered-by-account-grant", sha];
+        const out = path.join(dir, "approved");
+        assert.match((await runCli(file, out, approval)).stderr, /gate pass/);
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        assert.deepEqual(
+          plan.ops.slice(-2).map((op) => op.kind),
+          ["entitlement_revoke", "entitlement_revoke"],
+        );
+        const stopped = await runCli(file, out, [
+          "--apply",
+          ...approval,
+          ...(await write(out)),
+          "--max-batches",
+          String(plan.ops.length - 1),
+        ]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+
+        // The account grant is gone before the resume: it writes nothing and asks for a new dry run.
+        const setDeleted = (value: string) =>
+          query(
+            `UPDATE egghead_Entitlement SET deletedAt = ${value} WHERE sourceType = 'rails_account_subscription' AND userId = ?`,
+            [ids.user("103")],
+          );
+        const goOn = async () =>
+          runCli(file, out, ["--resume", ...approval, ...(await write(out))]);
+        await setDeleted("CURRENT_TIMESTAMP(3)");
+        const refused = await goOn();
+        assert.equal(refused.code, 1, refused.stderr);
+        assert.match(refused.stderr, /CourseBuilder changed since the reviewed dry run/);
+        assert.doesNotMatch(refused.stderr, /--give-legacy-grant/);
+        await setDeleted("NULL");
+        const resumed = await goOn();
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.match(
+          JSON.stringify(JSON.parse(await readFile(path.join(out, "resume-receipt.json"), "utf8"))),
+          /"coveredClosed":2,"coveredChecked":2,"coveredWithoutAccountGrant":\[\]/,
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("one grant per plan: the CLI gives no old grant until somebody checked Stripe, and then only the named one", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-not-given-"));
+      try {
+        // Two people whose account plan ended, with no old grant in CourseBuilder.
+        const people = ["141", "142"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          backingGrant(
+            "legacy_subscription",
+            `78${person}`,
+            person,
+            { currentPeriodEnd: "2026-11-30" },
+            { railsAccountIds: [`79${person}`], accountSubscriptionOnRecord: true },
+          ),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "ended.jsonl",
+          [...novemberData(), ...people.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const unread = path.join(dir, "unread");
+        const reviewed = await cli(["--export", file, "--out", unread]);
+        assert.match(reviewed.stderr, /gate FAIL/);
+        assert.match(reviewed.stderr, /2 of them not given until somebody checks Stripe/);
+        assert.equal((await notGivenIn(unread)).count, 2);
+        const refused = await apply(file, unread, ["--expect-plan", await planShaIn(unread)]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /check each one in Stripe/);
+
+        // 142 pays through the old plan.
+        const give = ["--give-legacy-grant", "78142:142"];
+        const accept = FIXTURE_ACCEPT_ARGS.map((arg) =>
+          arg === "rails_legacy_subscription=1" ? "rails_legacy_subscription=2" : arg,
+        );
+        const runCli = (out: string, extra: readonly string[]) =>
+          cliRaw(["--export", file, "--out", out, ...accept, ...extra]);
+        const named = path.join(dir, "named");
+        await runCli(named, give);
+        const { count, sha } = await notGivenIn(named);
+        assert.equal(count, 1);
+        // The other one signed in lately and gets nothing: that needs its own answer.
+        const approval = [
+          ...give,
+          "--accept-legacy-not-given",
+          sha,
+          "--accept-active-without-access",
+          run.railsIdListSha256(["141"]),
+        ];
+        const out = path.join(dir, "approved");
+        const ready = await runCli(out, approval);
+        assert.match(ready.stderr, /gate pass/);
+        const write = [
+          "--expect-plan",
+          await planShaIn(out),
+          "--confirm-database",
+          database,
+          "--batch-size",
+          "1",
+        ];
+        const without = await runCli(out, ["--apply", ...write, "--accept-legacy-not-given", sha]);
+        assert.equal(without.code, 1);
+        assert.match(
+          without.stderr,
+          /gate inputs differ from the reviewed dry run \(.*giveLegacyGrants/,
+        );
+
+        // Stop once the named row is in: the resume still knows the name.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const at = plan.ops.findIndex((op) => op.key.endsWith(`:${oldGrantId("142")}`));
+        assert.ok(at >= 0 && at < plan.ops.length - 1);
+        const stopped = await runCli(out, [
+          "--apply",
+          ...write,
+          ...approval,
+          "--max-batches",
+          String(at + 1),
+        ]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const resumed = await runCli(out, ["--resume", ...write, ...approval]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        const live = await query(
+          "SELECT id FROM egghead_Entitlement WHERE id IN (?, ?) AND deletedAt IS NULL",
+          [oldGrantId("141"), oldGrantId("142")],
+        );
+        assert.deepEqual(
+          live.map((row) => row["id"]),
+          [oldGrantId("142")],
+        );
+        // The next import needs no name for a grant that is there.
+        const next = await cli(["--export", file, "--out", path.join(dir, "next")]);
+        assert.match(next.stderr, /: 0 changes;/);
+        assert.match(next.stderr, /1 of them not given/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    const blockKey = "synthetic-access-fixture-key";
+    async function block(email: string, lift: { to?: string; erasedAgain?: boolean } = {}) {
+      const hmac = await suppressionHmac(email, blockKey);
+      await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+      const lifted = lift.to === undefined ? null : new Date(Date.now() - 86_400_000);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt) VALUES (?, 'fixture', ?, ?, ?, ?)",
+        [hmac, lifted, lifted, lift.to ?? null, lift.erasedAgain ? new Date() : null],
+      );
+    }
+    /** Everything the database has for one learner. */
+    async function rowsOf(person: string) {
+      const id = ids.user(person);
+      return Promise.all([
+        query("SELECT * FROM egghead_User WHERE id = ?", [id]),
+        query("SELECT * FROM egghead_OrganizationMembership WHERE userId = ? ORDER BY id", [id]),
+        query("SELECT * FROM egghead_Entitlement WHERE userId = ? ORDER BY id", [id]),
+      ]);
+    }
+    void test("--accept-carry-not-signed-in: the CLI gives exactly the people the yes names, also after a stop halfway", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-quiet-"));
+      try {
+        const people = ["153", "154", "155"];
+        const lines = people.flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: person === "153" ? "2020-01-02" : null },
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "quiet.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        const list = path.join(dir, "list.txt");
+        await writeFile(list, "153\n154\n155\n", { mode: 0o600 });
+        const dry = (out: string, extra: readonly string[]) =>
+          cliRaw([
+            "--export",
+            file,
+            "--out",
+            path.join(dir, out),
+            ...FIXTURE_ACCEPT_ARGS,
+            ...extra,
+          ]);
+        const carry = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=3",
+          "--carry-bare-pro",
+          list,
+        ];
+        const yes = (named: readonly string[]) => [
+          "--accept-carry-not-signed-in",
+          run.railsIdListSha256(named),
+        ];
+        const granted = () =>
+          query(
+            "SELECT sourceId FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL ORDER BY sourceId",
+          ).then((rows) => rows.map((row) => row["sourceId"]));
+
+        assert.equal((await dry("alone", yes(people))).code, 64, "a yes without the list");
+        const asked = await dry("asked", carry);
+        assert.match(asked.stderr, /gate FAIL/);
+        const sha = run.railsIdListSha256(people);
+        assert.ok(asked.stderr.includes(`carry_not_signed_in 3 (sha256 ${sha})`), asked.stderr);
+        assert.match((await dry("fewer", [...carry, ...yes(["153", "154"])])).stderr, /gate FAIL/);
+        assert.match(
+          (await dry("more", [...carry, ...yes([...people, "156"])])).stderr,
+          /gate FAIL/,
+        );
+
+        const all = [...carry, ...yes(people)];
+        const ready = await dry("out", all);
+        assert.match(ready.stderr, /gate pass/, ready.stderr);
+        const planSha = await planShaIn(path.join(dir, "out"));
+        const write = (extra: readonly string[], mode = "--apply") =>
+          dry("out", [
+            mode,
+            "--expect-plan",
+            planSha,
+            "--confirm-database",
+            database,
+            "--batch-size",
+            "1",
+            ...extra,
+          ]);
+        const without = await write(carry);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        assert.deepEqual(await granted(), []);
+        const accounts = () =>
+          query("SELECT id FROM egghead_User WHERE id IN (?)", [
+            people.map((person) => ids.user(person)),
+          ]).then((rows) => rows.length);
+        // One of them is erased after the dry run: nothing is written for anybody.
+        const unblock = () => query("DELETE FROM egghead_ErasureSuppression");
+        await block("u154@example.test");
+        const late = await write(all);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /erased_or_suppressed 1/);
+        assert.deepEqual([await granted(), await accounts()], [[], 0]);
+        await unblock();
+
+        // Stop right after the first of the three grants.
+        const plan = parsePlan(await readFile(path.join(dir, "out", "plan.json"), "utf8"));
+        const firstGrant = plan.ops.findIndex(
+          (op) =>
+            op.kind === "entitlement_grant" &&
+            people.some((person) => op.entitlement.metadata["railsUserId"] === person),
+        );
+        assert.ok(firstGrant >= 0);
+        const stopped = await write([...all, "--max-batches", String(firstGrant + 1)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const [done, ...more] = await granted();
+        assert.equal(more.length, 0);
+        const waiting = people.find((person) => person !== done);
+        assert.ok(typeof done === "string" && waiting);
+
+        // A resume asks everything again, whichever of them it is about.
+        const forgot = await write(carry, "--resume");
+        assert.equal(forgot.code, 1);
+        assert.match(forgot.stderr, /gate inputs differ .*acceptCarryNotSignedIn/);
+        await block(`u${waiting}@example.test`);
+        const erased = await write(all, "--resume");
+        assert.equal(erased.code, 1);
+        assert.match(erased.stderr, /erased_or_suppressed 1/);
+        await unblock();
+        await block(`u${done}@example.test`);
+        assert.equal((await write(all, "--resume")).code, 1);
+        await unblock();
+        const buy = () =>
+          query(
+            "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('stripe_ent_quiet', 'egghead_all_access_subscription', ?, 'stripe_subscription', 'fixture', '{}')",
+            [ids.user(done)],
+          );
+        const refund = () => query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_quiet'");
+        await buy();
+        const bought = await write(all, "--resume");
+        assert.equal(bought.code, 1);
+        assert.match(bought.stderr, /has_other_access 1/);
+        await refund();
+        assert.deepEqual(await granted(), [done], "none of these wrote anything");
+
+        const applied = await write(all, "--resume");
+        assert.equal(applied.code, 0, applied.stderr);
+        assert.deepEqual(await granted(), people);
+        const every = await query(
+          "SELECT userId FROM egghead_Entitlement WHERE userId IN (?) ORDER BY userId",
+          [people.map((person) => ids.user(person))],
+        );
+        assert.deepEqual(
+          every.map((row) => row["userId"]),
+          people.map((person) => ids.user(person)).toSorted(),
+          "one row each, open or closed",
+        );
+        // The check after the apply knows the yes, and says what changed while it ran.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(dir, "out", "cursor.json"), "utf8"));
+        const verified = async (named: readonly string[]) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: {
+              carryBarePro: parseCarryBarePro(people.join("\n")),
+              acceptCarryNotSignedIn: run.railsIdListSha256(named),
+            },
+          });
+          return [
+            verify.remainingOps,
+            verify.carriedWithoutGrant,
+            verify.carryProblems.map((entry) => `${entry.railsUserId} ${entry.reason}`),
+          ];
+        };
+        assert.deepEqual(await verified(people), [0, [], []]);
+        const late3 = people.map((person) => `${person} not_signed_in_lately`);
+        assert.deepEqual(await verified(["153"]), [0, [], late3]);
+        await buy();
+        assert.deepEqual(await verified(people), [0, [], [`${done} has_other_access`]]);
+        await refund();
+        const access = people.map((person) => runtimeAccess(ids.user(person), 555, clock));
+        assert.ok((await Promise.all(access)).every((entry) => entry.granted));
+        assert.match((await dry("again", all)).stderr, /: 0 changes;.*gate pass/);
+        const next = await dry("next", carry.slice(0, 2));
+        assert.match(next.stderr, /: 0 changes;.*gate pass/, "the next import keeps them");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("--carry-bare-pro: the CLI gives the checked people Pro, and an active one nobody looked at stops the run", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-carry-"));
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      try {
+        // Two people on plans that ended long ago. Rails calls one active and one past due.
+        const lines = ["151", "152"].flatMap((person) => [
+          railsUser(person),
+          { ...proHolder(person), lastSignInOn: "2026-11-18" },
+          subscription(
+            `95${person}`,
+            `75${person}`,
+            person === "151" ? "active" : "past_due",
+            1,
+            "2024-02-01T00:00:00.000Z",
+            [member(`85${person}`, person, { member: true, owner: true })],
+          ),
+        ]);
+        const clock = Date.now();
+        const file = await writeExportIn(
+          dir,
+          "carry.jsonl",
+          [...novemberData(), ...lines.map((line) => JSON.stringify(line))],
+          0,
+          () => clock,
+        );
+        // 152 has an old open grant today, which this import closes.
+        await query(
+          "INSERT INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, ?, 'user', ?)",
+          [
+            ids.user("152"),
+            "u152@example.test",
+            "Learner 152",
+            JSON.stringify({ legacyRailsUserId: "152" }),
+          ],
+        );
+        const old = ids.backingEntitlement("rails_legacy_subscription", "78152", "152");
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_legacy_subscription', '78152:152', ?)",
+          [old, ids.user("152"), JSON.stringify({ railsUserId: "152" })],
+        );
+        const list = async (name: string, text: string) => {
+          const at = path.join(dir, name);
+          await writeFile(at, text, { mode: 0o600 });
+          return at;
+        };
+        const both = await list("both.txt", "151\n152 95152\n");
+        const one = await list("one.txt", "152 95152\n");
+        const bare = await list("bare.txt", "151\n152\n");
+        const dry = (out: string, extra: readonly string[], env = {}) =>
+          cliRaw(
+            ["--export", file, "--out", path.join(dir, out), ...FIXTURE_ACCEPT_ARGS, ...extra],
+            env,
+          );
+        const failuresIn = async (out: string) => {
+          const text = await readFile(path.join(dir, out, "receipt.json"), "utf8");
+          const written: { gate: { failures: string[] } } = JSON.parse(text);
+          return written.gate.failures.join("\n");
+        };
+        const first = ["--accept-first-backing", "rails_bare_pro_active=2"];
+
+        const unseen = await dry("unseen", []);
+        assert.match(unseen.stderr, /gate FAIL/);
+        assert.match(
+          unseen.stderr,
+          /carry_bare_pro 0 on the list, 0 problems, 0 given, .*; active_without_access 2/,
+        );
+        const left = ["--accept-active-without-access", run.railsIdListSha256(["151"])];
+        const partly = [
+          "--accept-first-backing",
+          "rails_bare_pro_active=1",
+          "--carry-bare-pro",
+          one,
+        ];
+        assert.match((await dry("half", partly)).stderr, /active_without_access 1/);
+        assert.match((await dry("half", [...partly, ...left])).stderr, /gate pass/);
+
+        // Nobody said what became of the past due plan.
+        const unnamed = await dry("unnamed", [...first, "--carry-bare-pro", bare]);
+        assert.match(unnamed.stderr, /gate FAIL/);
+        assert.match(await failuresIn("unnamed"), /plan_not_over 1/);
+
+        const blind = await dry("blind", [...first, "--carry-bare-pro", both], {
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "",
+        });
+        assert.match(blind.stderr, /gate FAIL/);
+        assert.match(blind.stderr, /blocked_people not checked/);
+        assert.match(await failuresIn("blind"), /nobody was looked up on the block list/);
+        const pass = await dry("pass", ["--identity-pass", "--carry-bare-pro", both]);
+        assert.equal(pass.code, 64);
+        const broken = await list("broken.txt", "151, 152\n");
+        assert.equal((await dry("broken", ["--carry-bare-pro", broken])).code, 1);
+
+        // An erased address, whichever of the two it is.
+        const hmac = await suppressionHmac("u151@example.test", key);
+        await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+          hmac,
+        ]);
+        const erased = await dry("erased", [...first, "--carry-bare-pro", both]);
+        assert.match(erased.stderr, /gate FAIL/);
+        assert.match(erased.stderr, /, 1 problems/);
+        assert.match(erased.stderr, /blocked_people 1 left alone/);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+
+        const carry = [...first, "--carry-bare-pro", both];
+        const ready = await dry("out", carry);
+        assert.match(ready.stderr, /gate pass/);
+        const out = path.join(dir, "out");
+        const write = (extra: readonly string[], mode = "--apply") =>
+          planShaIn(out).then((sha) =>
+            dry("out", [
+              mode,
+              "--expect-plan",
+              sha,
+              "--confirm-database",
+              database,
+              "--batch-size",
+              "1",
+              ...extra,
+            ]),
+          );
+        // The same people in another order is another file.
+        const swapped = await list("swapped.txt", "152 95152\n151\n");
+        const refused = await write([...first, "--carry-bare-pro", swapped]);
+        assert.equal(refused.code, 1);
+        assert.match(refused.stderr, /gate inputs differ .*carryBareProSha256/);
+        const without = await write(first);
+        assert.equal(without.code, 1);
+        assert.match(without.stderr, /carryBareProSha256, carryBareProCount/);
+        const granted = () =>
+          query(
+            "SELECT id FROM egghead_Entitlement WHERE sourceType = 'rails_bare_pro_active' AND deletedAt IS NULL",
+          ).then((rows) => rows.length);
+        // Erased after the dry run: the apply looks again, and stops before it writes.
+        const blockNow = () =>
+          query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+            hmac,
+          ]);
+        await blockNow();
+        const late = await write(carry);
+        assert.equal(late.code, 1);
+        assert.match(late.stderr, /no longer matches|erased_or_suppressed 1/);
+        assert.equal(await granted(), 0);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+
+        // Stop between the new grant and the end of the old one: both are there.
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const grant = plan.ops.findIndex(
+          (op) => op.kind === "entitlement_grant" && op.entitlement.sourceId === "152",
+        );
+        const close = plan.ops.findIndex((op) => op.key.endsWith(`:${old}`));
+        assert.ok(grant >= 0 && grant < close);
+        const open = () =>
+          query(
+            "SELECT sourceType FROM egghead_Entitlement WHERE userId = ? AND deletedAt IS NULL ORDER BY sourceType",
+            [ids.user("152")],
+          ).then((rows) => rows.map((row) => row["sourceType"]));
+        const stopped = await write([...carry, "--max-batches", String(close)]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        // A resume looks again too.
+        await blockNow();
+        const blocked = await write(carry, "--resume");
+        assert.equal(blocked.code, 1);
+        assert.match(blocked.stderr, /Erasure suppression matched|erased_or_suppressed 1/);
+        assert.deepEqual(await open(), ["rails_bare_pro_active", "rails_legacy_subscription"]);
+        await query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [hmac]);
+        const resumed = await write(carry, "--resume");
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.deepEqual(await open(), ["rails_bare_pro_active"]);
+        assert.equal((await runtimeAccess(ids.user("151"), 555, clock)).granted, true);
+        // Once more with the list, and as the next import does it, without.
+        assert.match((await dry("again", carry)).stderr, /: 0 changes;.*gate pass/);
+        assert.match((await dry("next", first)).stderr, /: 0 changes;.*gate pass/);
+
+        // Somebody closes a grant behind the import's back. The check after an apply
+        // reads the rows, and not what a new plan would make of them.
+        const source = parseRailsAccessExport(await readFile(file, "utf8"));
+        const cursor = parseCursor(await readFile(path.join(out, "cursor.json"), "utf8"));
+        const verified = async (extra: Partial<Parameters<typeof run.applyAndVerify>[4]> = {}) => {
+          const { verify } = await run.applyAndVerify(db, source, plan.ops, cursor, {
+            batchSize: 50,
+            now: () => new Date(clock),
+            analysisNowMs: clock,
+            readOptions: SMALL,
+            saveCursor: async () => {},
+            analyzeOptions: { carryBarePro: parseCarryBarePro("151\n152 95152") },
+            ...extra,
+          });
+          return [
+            verify.carriedWithoutGrant,
+            verify.activeWithoutAccess.count,
+            ...verify.carryProblems.map((entry) => `${entry.railsUserId} ${entry.reason}`),
+          ];
+        };
+        assert.deepEqual(await verified(), [[], 0]);
+        // Bought here while the apply ran: they have their grant, and that is still said.
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES ('stripe_ent_152', 'egghead_all_access_subscription', ?, 'stripe_subscription', 'fixture', '{}')",
+          [ids.user("152")],
+        );
+        assert.deepEqual(await verified(), [[], 0, "152 has_other_access"]);
+        const bought = await write(carry, "--resume");
+        assert.notEqual(bought.code, 0);
+        await query("DELETE FROM egghead_Entitlement WHERE id = 'stripe_ent_152'");
+        await query(
+          "UPDATE egghead_Entitlement SET deletedAt = CURRENT_TIMESTAMP(3) WHERE sourceType = 'rails_bare_pro_active' AND userId = ?",
+          [ids.user("151")],
+        );
+        assert.deepEqual(await verified(), [["151"], 0]);
+        assert.deepEqual(await verified({ onlyUsers: ["152"] }), [[], 0]);
+        assert.deepEqual(await verified({ analyzeOptions: {} }), [[], 1]);
+        assert.deepEqual(await verified({ analyzeOptions: { pass: "identity" } }), [[], 0]);
+
+        // Blocked, and left alone by name: each run needs that yes, and the apply keeps to it.
+        await block("u151@example.test");
+        const rows = await rowsOf("151");
+        const leave = [...partly, "--accept-blocked-people", run.railsIdListSha256(["151"])];
+        assert.match((await dry("left", partly)).stderr, /gate FAIL/);
+        assert.match(await failuresIn("left"), /1 people have an address on the block list/);
+        const leaving = await dry("left", leave);
+        assert.match(leaving.stderr, /blocked_people 1 left alone .*, 0 with a running plan/);
+        assert.match(leaving.stderr, /gate pass/);
+        const done = await dry("left", [
+          ...leave,
+          "--apply",
+          "--expect-plan",
+          await planShaIn(path.join(dir, "left")),
+          "--confirm-database",
+          database,
+        ]);
+        assert.equal(done.code, 0, done.stderr);
+        assert.deepEqual(await rowsOf("151"), rows);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    /** A team that pays until `ends`, and these people on it. 170 owns it. */
+    const teamOf = (people: readonly string[], ends: string) =>
+      exportWith(
+        [
+          ...people.map((person) => railsUser(person)),
+          subscription(
+            "95170",
+            "75170",
+            "active",
+            people.length,
+            ends,
+            people.map((person) =>
+              member(`85${person}`, person, { member: true, owner: person === "170" }),
+            ),
+          ),
+        ].map((line) => JSON.stringify(line)),
+      );
+    const planFor = async (source: typeof railsExport) =>
+      computeDeltaPlan(source, await store.readCbSnapshot(db, source, SMALL), NOW_MS);
+    /** Everybody on the team has what the import gives them until 1 February. */
+    async function teamInDatabase(people: readonly string[]) {
+      await resetToJuly();
+      const source = teamOf(people, "2027-02-01T00:00:00.000Z");
+      const { ops } = await planFor(source);
+      await applyAll(ops, cursorFor(ops), { batchSize: 50 }, source);
+      return teamOf(people, "2027-03-01T00:00:00.000Z");
+    }
+
+    void test("blocked people: they keep what they have, lifted ones and the rest of the team go on", async () => {
+      const blocked = ["171", "173", "174", "175"];
+      const free = ["170", "172", "176"];
+      const people = [...blocked, ...free].toSorted();
+      const renewed = await teamInDatabase(people);
+      // 175 and 176 have another address here than in Rails, and only that one is listed.
+      await Promise.all(
+        ["175", "176"].map((person) =>
+          query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+            addressHere(person),
+            ids.user(person),
+          ]),
+        ),
+      );
+      await Promise.all([
+        block("u171@example.test"),
+        block("u172@example.test", { to: "172" }),
+        block("u173@example.test", { to: "172" }),
+        block("u174@example.test", { to: "174", erasedAgain: true }),
+        block(addressHere("175")),
+        block(addressHere("176"), { to: "176" }),
+      ]);
+      const snapshot = await store.readCbSnapshot(db, renewed, SMALL);
+      assert.deepEqual(snapshot.blocked, {
+        checked: true,
+        railsUserIds: blocked,
+        liftedRailsUserIds: ["172", "176"],
+      });
+      const { ops } = await planFor(renewed);
+      for (const person of people)
+        assert.equal(
+          ops.some((op) => reaches(op, person)),
+          free.includes(person),
+          person,
+        );
+      const all = (list: readonly string[]) => Promise.all(list.map(rowsOf));
+      const [blockedBefore, freeBefore] = [await all(blocked), await all(free)];
+      const { verify } = await applyAll(
+        ops,
+        cursorFor(ops),
+        { batchSize: 3, blockedRailsUserIds: blocked },
+        renewed,
+      );
+      assert.equal(verify.remainingOps, 0);
+      assert.deepEqual(await all(blocked), blockedBefore);
+      const freeAfter = await all(free);
+      for (const [index, rows] of freeAfter.entries()) assert.notDeepEqual(rows, freeBefore[index]);
+      const [user176] = await query("SELECT email FROM egghead_User WHERE id = ?", [
+        ids.user("176"),
+      ]);
+      assert.equal(user176?.["email"], "u176@example.test");
+    });
+
+    void test("blocked people: somebody new on the list stops the apply before it writes, and the next batch", async () => {
+      const renewed = await teamInDatabase(["170", "171", "172"]);
+      const { ops } = await planFor(renewed);
+      const image = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const go = (cursor: ApplyCursor, held: readonly string[] = [], saveCursor = async () => {}) =>
+        applyAll(ops, cursor, { batchSize: 1, blockedRailsUserIds: held, saveCursor }, renewed);
+      // Between the dry run and the apply, by either address.
+      const last = ops.findLastIndex((op) => reaches(op, "171"));
+      assert.ok(last > 0);
+      await block("u171@example.test");
+      const untouched = await image();
+      await assert.rejects(
+        go(cursorFor(ops)),
+        /1 people in the export .* doesn't hold them, and 1 accounts .* refused before writes/,
+      );
+      // A plan that holds them by name and writes for them anyway is refused too.
+      await assert.rejects(go(cursorFor(ops), ["171"]), /matched: 0 people .* and 1 accounts/);
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+      try {
+        assert.equal((await store.readCbSnapshot(db, renewed, SMALL)).blocked.checked, false);
+        await assert.rejects(go(cursorFor(ops), ["171"]), /key missing/);
+      } finally {
+        process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = key;
+      }
+      assert.deepEqual(await image(), untouched);
+      await query("DELETE FROM egghead_ErasureSuppression");
+
+      // Between two batches: the batch with their op rolls back, the ones before it stay.
+      const rows = await rowsOf("171");
+      const first = ops.findIndex((op) => reaches(op, "171"));
+      const saved: ApplyCursor[] = [];
+      const others = [...ops.filter((op) => !reaches(op, "171")), ops[first]].filter(
+        (op) => op !== undefined,
+      );
+      await assert.rejects(
+        run.applyAndVerify(db, renewed, others, cursorFor(others), {
+          batchSize: 1,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async (next) => {
+            saved.push(next);
+            if (next.appliedOps === 1 && saved.length === 2) await block("u171@example.test");
+          },
+        }),
+        /matched; access batch rolled back/,
+      );
+      const position = others
+        .map((op) => op.key)
+        .toSorted()
+        .indexOf(ops[first]?.key ?? "");
+      assert.ok(position > 1);
+      assert.equal(saved.at(-1)?.appliedOps, position);
+      assert.deepEqual(await rowsOf("171"), rows);
+      // A resume looks at everybody again, so it doesn't get that far.
+      const cursor = saved.at(-1);
+      assert.ok(cursor);
+      await assert.rejects(
+        run.applyAndVerify(db, renewed, others, cursor, {
+          batchSize: 1,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => {},
+        }),
+        /refused before writes/,
+      );
+    });
+
+    void test("blocked people: a lift opens an op for its own Rails account, and never one without an account", async () => {
+      await teamInDatabase(["170", "171"]);
+      const { ops } = await planFor(teamOf(["170", "171"], "2027-03-01T00:00:00.000Z"));
+      const found = ops.find((op) => reaches(op, "171") && "entitlement" in op);
+      assert.ok(found && "entitlement" in found);
+      const writeFor = (railsUserId: string | null): DeltaOp => ({
+        ...found,
+        entitlement: {
+          ...found.entitlement,
+          metadata: Object.fromEntries(
+            Object.entries(found.entitlement.metadata).flatMap(([name, value]) =>
+              name === "railsUserId"
+                ? railsUserId === null
+                  ? []
+                  : [[name, railsUserId]]
+                : [[name, value]],
+            ),
+          ),
+        },
+      });
+      const write = (op: DeltaOp) =>
+        store.applyDeltaOps(db, [op], cursorFor([op]), {
+          batchSize: 1,
+          now,
+          saveCursor: async () => {},
+        });
+      await block("u171@example.test", { to: "171" });
+      const untouched = await rowsOf("171");
+      await assert.rejects(write(writeFor(null)), /matched; access batch rolled back/);
+      await assert.rejects(write(writeFor("170")), /matched; access batch rolled back/);
+      await block("u171@example.test", { to: "171", erasedAgain: true });
+      await assert.rejects(write(writeFor("171")), /matched; access batch rolled back/);
+      assert.deepEqual(await rowsOf("171"), untouched);
+      await block("u171@example.test", { to: "171" });
+      await write(writeFor("171"));
+      assert.notDeepEqual(await rowsOf("171"), untouched);
     });
 
     void test("#9: the store pairs ß and ss the way the email column's collation does", async () => {

@@ -8,10 +8,11 @@ import {
   lessonCanonicalPathForRouteContext,
   parentCourseSlugsForLessonIds,
 } from "./lesson-route-context";
-import { publishedResourceSql } from "./publication";
+import { listedResourceSql } from "./publication";
 import { canonicalPodcastPath, collectionPath } from "./routes";
 import { pathForPublicContentFamily, type PublicContentFamily } from "./public-resource";
 import { contentResourceSlugSql } from "./resource-slug";
+import { SHARE_PICTURE } from "./share-picture";
 
 export type ContentIndexFamily = "course" | "lesson" | PublicContentFamily;
 
@@ -122,7 +123,7 @@ async function readIndexRows(
   const base = `FROM egghead_ContentResource resource
     WHERE resource.deletedAt IS NULL AND ${slug} IS NOT NULL AND ${slug} != ''`;
   const postType = "JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.postType'))";
-  const published = publishedResourceSql("resource");
+  const published = listedResourceSql("resource");
 
   if (family === "course" || family === "lesson") {
     // Dense lists can stop early on the creation index. Sorting every match
@@ -219,6 +220,7 @@ export function contentIndexMetadata(family: ContentIndexFamily): Metadata {
       description: config.description,
       url: `https://egghead.io${config.canonicalPath}`,
       type: "website",
+      images: [SHARE_PICTURE],
     },
   };
 }

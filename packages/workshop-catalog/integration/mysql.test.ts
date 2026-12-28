@@ -12,12 +12,25 @@ import { InvalidWorkshopData } from "@egghead/workshops/contracts";
 import * as TestClock from "effect/testing/TestClock";
 import { mysqlWorkshopCatalog } from "../src/mysql";
 
+// The local server on port 13319 unless WORKSHOP_CATALOG_MYSQL_URL names another
+// loopback *_test database, such as CI's MySQL service.
+const catalogUrl = new URL(
+  process.env["WORKSHOP_CATALOG_MYSQL_URL"] ??
+    "mysql://root:root@127.0.0.1:13319/egghead_workshop_test",
+);
+if (
+  catalogUrl.protocol !== "mysql:" ||
+  !["127.0.0.1", "localhost"].includes(catalogUrl.hostname) ||
+  !/^\/\w+_test$/.test(catalogUrl.pathname) ||
+  catalogUrl.search
+)
+  throw new Error("WORKSHOP_CATALOG_MYSQL_URL must be a loopback *_test database");
 const options = {
-  host: "127.0.0.1",
-  port: 13319,
-  user: "root",
-  password: "root",
-  database: "egghead_workshop_test",
+  host: catalogUrl.hostname,
+  port: Number(catalogUrl.port || 3306),
+  user: decodeURIComponent(catalogUrl.username),
+  password: decodeURIComponent(catalogUrl.password),
+  database: catalogUrl.pathname.slice(1),
 };
 const connections: Array<{ statements: () => number; endCalls: () => number }> = [];
 const now = Date.parse("2026-01-15T12:00:00.000Z");

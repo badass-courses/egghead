@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { proSeatCents } from "@egghead/core/membership-offer";
 import type { DiscountTerms } from "@egghead/discounts/catalog";
 import {
@@ -86,3 +87,23 @@ for (const interval of ["monthly", "quarterly", "annual"] as const) {
       expect(() => decideCheckoutReservation({ ...input, discount: terms, ...patch })).toThrow();
   });
 }
+
+it("a new reservation pins its checkout expiry, and an older one never gains it", () => {
+  const input = {
+    country: "US",
+    productId: "egghead-pro",
+    priceId: "egghead-pro-annual",
+    quantity: 1,
+    current: null,
+    token: "new",
+    now: 1000,
+  };
+  const fresh = decideCheckoutReservation(input);
+  if (fresh.kind !== "replace") throw new Error("Missing reservation");
+  expect(fresh.reservation.checkoutExpiresAt).toBe(1000 + CHECKOUT_SESSION_SECONDS);
+  // Reserved before the pin existed: reused as it is, so its create replays
+  // exactly as first sent.
+  const { checkoutExpiresAt: _pinned, ...older } = fresh.reservation;
+  const again = decideCheckoutReservation({ ...input, token: "other", now: 1030, current: older });
+  expect(again).toEqual({ kind: "reuse", reservation: older });
+});

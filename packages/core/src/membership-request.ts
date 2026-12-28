@@ -15,6 +15,8 @@ import {
 export const BUILDER_HOST = "https://builder.egghead.io";
 export const MEMBER_PATH = "/api/egghead/membership";
 export const SETUP_PATH = "/api/egghead/membership-setup";
+// Not a payment: signed the same way, with a key of its own (content-refresh.ts).
+export const CONTENT_REFRESH_PATH = "/api/content-refresh";
 export const MAX_REQUEST_BYTES = 4096;
 
 type TeamTerms = {
@@ -61,19 +63,28 @@ export type MembershipRequest =
       discount?: { selection: string; key: string } | undefined;
       /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
       lapsedReturner?: true | undefined;
+      /** Pinned per attempt, so a replayed create sends the same parameters. */
+      expiresAt?: number | undefined;
+      /** Here and on `expire` and `portal`: the customer was made by a signed-out
+       * purchase with this intent, and has no user id. Web proves from its own rows
+       * that this user owns it; the builder checks that it carries exactly this
+       * intent, and changes nothing on it. */
+      signupIntentId?: string | undefined;
     }
   | {
       action: "expire";
+      signupIntentId?: string | undefined;
       userId: string;
       organizationId: string;
       customerId: string;
       attempt: string;
       sessionId: string;
     }
-  /** `flow: "cancel"` opens Stripe's cancel deep link: a past_due subscription has
-   * no cancel button in the regular portal while it can still take a payment. */
+  /** `flow: "cancel"` opens Stripe's cancel deep link, which ends a past_due plan at
+   * once. Without it, builder picks the page from the plan it reads. */
   | {
       action: "portal";
+      signupIntentId?: string | undefined;
       userId: string;
       customerId: string;
       subscriptionId: string;
@@ -87,6 +98,28 @@ export type MembershipRequest =
       userId: string;
       customerId: string;
       subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** The owner of a plan bought on the old site, which Rails still bills. Web
+   * proves the imported owner; the builder proves the Stripe facts and writes no
+   * metadata. */
+  | {
+      action: "rails-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** Someone who bought while signed out: the customer and plan carry the signup
+   * intent, not a user id. Web proves from its own records that this user owns
+   * the intent, customer and plan; the builder proves the Stripe facts and
+   * writes no metadata. */
+  | {
+      action: "guest-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      signupIntentId: string;
       flow?: "cancel" | undefined;
     }
   /** Native signup (CB signup slice 2): a guest with no CB user. The intent
@@ -108,7 +141,7 @@ export type MembershipRequest =
    */
   | { action: "signup-expire"; signupIntentId: string; sessionId: string };
 
-type Path = typeof MEMBER_PATH | typeof SETUP_PATH;
+type Path = typeof MEMBER_PATH | typeof SETUP_PATH | typeof CONTENT_REFRESH_PATH;
 
 function digest(key: string, path: Path, at: string, requestId: string, body: string) {
   const hash = createHash("sha256").update(body).digest("hex");

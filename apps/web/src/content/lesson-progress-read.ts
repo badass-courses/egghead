@@ -2,13 +2,19 @@ import { logger } from "@coursebuilder/utils/logger";
 import { isEggheadFreeMode } from "../free-mode";
 
 import { getCurrentUser } from "../coursebuilder/current-user";
-import { readAnonymousCompletedLessonIds } from "../progress/anonymous-lesson-progress";
+import {
+  hasLessonsToSaveFor,
+  readAnonymousCompletedLessonIds,
+} from "../progress/anonymous-lesson-progress";
 import { readCompletedResourceIdsForUser } from "../progress/resource-progress";
+import { isReadOnlyBeta } from "../runtime";
 
 export type LessonProgressSnapshot = {
   initialCompletedLessonIds: string[];
   isAuthenticated: boolean;
   freeMode: boolean;
+  /** This browser still holds lessons its member watched signed out. */
+  hasLessonsToSave: boolean;
 };
 
 export async function getLessonProgressSnapshot(
@@ -27,8 +33,11 @@ export async function getLessonProgressSnapshot(
       ),
       isAuthenticated: false,
       freeMode,
+      hasLessonsToSave: false,
     };
   }
+
+  const hasLessonsToSave = !isReadOnlyBeta() && (await hasLessonsToSaveFor(user.id));
 
   try {
     return {
@@ -38,6 +47,7 @@ export async function getLessonProgressSnapshot(
       }),
       isAuthenticated: true,
       freeMode,
+      hasLessonsToSave,
     };
   } catch (error) {
     logger.error(
@@ -49,6 +59,7 @@ export async function getLessonProgressSnapshot(
       initialCompletedLessonIds: [],
       isAuthenticated: true,
       freeMode,
+      hasLessonsToSave,
     };
   }
 }

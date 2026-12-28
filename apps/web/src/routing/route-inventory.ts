@@ -7,14 +7,15 @@
 //
 // - served:   a CourseBuilder route answers the same path ("public" means a
 //             file in apps/web/public, copied from egghead-next public/).
-// - redirect: Next config or the public proxy moves it to a CourseBuilder URL.
+// - redirect: Next config or the public proxy moves it to a CourseBuilder URL,
+//             or, for old mail links, to the same page on the old app.
 // - retire:   a rule in legacy-redirects.ts answers 410; the reason stays in the table.
 // - build:    nothing answers yet; a follow-up lane owns it.
 //
 // test/routing/route-parity.test.ts walks every row against the real Next
 // config and the app route tree, so a route that goes missing fails the test.
 
-import type { LegacyRedirectId, RetiredRouteId } from "./legacy-redirects";
+import { OLD_MAIL_ORIGIN, type LegacyRedirectId, type RetiredRouteId } from "./legacy-redirects";
 
 export const ROUTE_INVENTORY_SOURCE = {
   repo: "skillrecordings/egghead-next",
@@ -39,7 +40,6 @@ export type FollowUpLane =
   | "saml-sso"
   | "downloads"
   | "short-urls"
-  | "crm-unsubscribe"
   | "static-pages"
   | "workshop-reference"
   | "integration-webhooks";
@@ -48,7 +48,7 @@ export type Disposition =
   | { readonly class: "served"; readonly cbRoute: string }
   | {
       readonly class: "redirect";
-      readonly rule: LegacyRedirectId | "proxy";
+      readonly rule: LegacyRedirectId | "proxy" | "old-mail";
       readonly destination: string;
     }
   | { readonly class: "retire"; readonly rule: RetiredRouteId }
@@ -75,6 +75,11 @@ const proxyRedirect = (destination: string): Disposition => ({
   class: "redirect",
   rule: "proxy",
   destination,
+});
+const oldMail = (path: string): Disposition => ({
+  class: "redirect",
+  rule: "old-mail",
+  destination: `${OLD_MAIL_ORIGIN}${path}`,
 });
 const retire = (rule: RetiredRouteId): Disposition => ({ class: "retire", rule });
 const build = (lane: FollowUpLane, note: string): Disposition => ({ class: "build", lane, note });
@@ -198,6 +203,38 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     sample: "/articles",
     disposition: redirect("rails-article-index", "/blog"),
   },
+  {
+    legacy: "/contact",
+    origin: "coursebuilder",
+    sourceFile: "apps/web/src/app/contact/page.tsx",
+    sample: "/contact",
+    disposition: served("/contact"),
+    note: "egghead-next never served it.",
+  },
+  {
+    legacy: "/contact-us",
+    origin: "coursebuilder",
+    sourceFile: "apps/web/src/app/contact/page.tsx",
+    sample: "/contact-us",
+    disposition: redirect("contact-us", "/contact"),
+    note: "egghead-next never served it.",
+  },
+  {
+    legacy: "/contactus",
+    origin: "coursebuilder",
+    sourceFile: "apps/web/src/app/contact/page.tsx",
+    sample: "/contactus",
+    disposition: redirect("contactus", "/contact"),
+    note: "egghead-next never served it.",
+  },
+  {
+    legacy: "/series/:slug",
+    origin: "coursebuilder",
+    sourceFile: "Rails config/routes.rb, on app.egghead.io",
+    sample: `/series/${COURSE}`,
+    disposition: redirect("series", `/courses/${COURSE}`),
+    note: "Rails' first address of a course. egghead-next never served it.",
+  },
 
   // egghead-next middleware search canonicalization (src/server/search-query-canonicalization.ts).
   {
@@ -217,6 +254,60 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
       "/q?q=react&instructor=kent-c-dodds",
     ),
     note: "Single topic and single instructor only; -and- lists are not split.",
+  },
+  {
+    legacy: "/instructors/hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/instructors/hiro-nishimura",
+    disposition: redirect("former-instructor-hiroko-nishimura", "/q?instructor=hiroko-nishimura"),
+  },
+  {
+    legacy: "/q/resources-by-hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/resources-by-hiro-nishimura",
+    disposition: redirect(
+      "former-instructor-resources-hiroko-nishimura",
+      "/q?instructor=hiroko-nishimura",
+    ),
+  },
+  {
+    legacy: "/q/react-resources-by-hiro-nishimura",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/react-resources-by-hiro-nishimura",
+    disposition: redirect(
+      "former-instructor-topic-hiroko-nishimura",
+      "/q?q=react&instructor=hiroko-nishimura",
+    ),
+  },
+  {
+    legacy: "/instructors/matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/instructors/matias-francisco-hernandez-arellano",
+    disposition: redirect("former-instructor-matias-hernandez", "/q?instructor=matias-hernandez"),
+  },
+  {
+    legacy: "/q/resources-by-matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/resources-by-matias-francisco-hernandez-arellano",
+    disposition: redirect(
+      "former-instructor-resources-matias-hernandez",
+      "/q?instructor=matias-hernandez",
+    ),
+  },
+  {
+    legacy: "/q/react-resources-by-matias-francisco-hernandez-arellano",
+    origin: "middleware",
+    sourceFile: "src/lib/instructor-slug-aliases.ts",
+    sample: "/q/react-resources-by-matias-francisco-hernandez-arellano",
+    disposition: redirect(
+      "former-instructor-topic-matias-hernandez",
+      "/q?q=react&instructor=matias-hernandez",
+    ),
   },
 
   // Public content.
@@ -581,7 +672,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/email-change-request/[token]",
     "email-change-request/[token].tsx",
     "/email-change-request/abc123",
-    build("commerce-paid-paths", "Account email change confirmation; no CourseBuilder flow yet."),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old email change links to the profile. Confirmation still needs a native flow.",
+    ),
   ),
   page(
     "/account-ownership-transfer/[guid]",
@@ -589,15 +683,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/account-ownership-transfer/abc123",
     proxyRedirect("/account-ownership-transfer"),
   ),
-  page(
-    "/unsubscribed",
-    "unsubscribed.tsx",
-    "/unsubscribed",
-    build(
-      "crm-unsubscribe",
-      "Customer.io unsubscribe landing that also identifies the subscriber; needs a Customer.io owner decision.",
-    ),
-  ),
+  page("/unsubscribed", "unsubscribed.tsx", "/unsubscribed", oldMail("/unsubscribed")),
 
   // Commerce.
   page("/pricing", "pricing/index.tsx", "/pricing", served("/pricing")),
@@ -611,7 +697,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     },
   ),
   page("/confirm", "confirm.tsx", "/confirm", redirect("confirm", "/profile")),
-  page("/confirmed", "confirmed.tsx", "/confirmed", redirect("confirmed", "/profile")),
+  page("/confirmed", "confirmed.tsx", "/confirmed", oldMail("/confirmed")),
   page(
     "/confirm/membership",
     "confirm/membership.tsx",
@@ -647,43 +733,43 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/claude-code",
     "workshop/claude-code/index.tsx",
     "/workshop/claude-code",
-    redirect("workshop", "/workshops/claude-code"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/claude-code/boss",
     "workshop/claude-code/boss.tsx",
     "/workshop/claude-code/boss",
-    redirect("workshop-subpage", "/workshops/claude-code"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/claude-code/invoice/[merchantChargeId]",
     "workshop/claude-code/invoice/[merchantChargeId].tsx",
-    "/workshop/claude-code/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/claude-code/invoice/ch_1AbC",
+    oldMail("/workshop/claude-code/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/codex",
     "workshop/codex/index.tsx",
     "/workshop/codex",
-    redirect("workshop", "/workshops/codex"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/cursor",
     "workshop/cursor/index.tsx",
     "/workshop/cursor",
-    redirect("workshop", "/workshops/cursor"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/cursor/invoice/[merchantChargeId]",
     "workshop/cursor/invoice/[merchantChargeId].tsx",
-    "/workshop/cursor/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/cursor/invoice/ch_1AbC",
+    oldMail("/workshop/cursor/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/cursor/team",
     "workshop/cursor/team/index.tsx",
     "/workshop/cursor/team",
-    redirect("workshop-subpage", "/workshops/cursor"),
+    proxyRedirect("/workshops"),
   ),
   page(
     "/workshop/email",
@@ -694,14 +780,14 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   page(
     "/workshop/invoice/[merchantChargeId]",
     "workshop/invoice/[merchantChargeId].tsx",
-    "/workshop/invoice/abc123",
-    proxyRedirect("/invoices"),
+    "/workshop/invoice/ch_1AbC",
+    oldMail("/workshop/invoice/ch_1AbC"),
   ),
   page(
     "/workshop/software-factory",
     "workshop/software-factory/index.tsx",
     "/workshop/software-factory",
-    redirect("workshop", "/workshops/software-factory"),
+    proxyRedirect("/workshops"),
   ),
   app(
     "/workshop/codex/power-user-reference",
@@ -1087,6 +1173,69 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     retire("rails-enhanced-transcripts"),
   ),
   nextRedirect(
+    "/articles/new-to-angularjs-start-learning-here",
+    "contentIndexRoutes",
+    "/articles/new-to-angularjs-start-learning-here",
+    redirect("old-article-new-to-angularjs", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/recording-a-great-coding-screencast",
+    "contentIndexRoutes",
+    "/articles/recording-a-great-coding-screencast",
+    redirect("old-article-coding-screencast", "/q?q=screencast"),
+  ),
+  nextRedirect(
+    "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    "contentIndexRoutes",
+    "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    redirect("old-article-angularjs-directive", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/gentle-introduction-to-the-react-flux-architecture",
+    "contentIndexRoutes",
+    "/articles/gentle-introduction-to-the-react-flux-architecture",
+    redirect("old-article-react-flux", "/q/flux"),
+  ),
+  nextRedirect(
+    "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    "contentIndexRoutes",
+    "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    redirect("old-article-angularjs-cheat-sheets", "/q/angularjs"),
+  ),
+  nextRedirect(
+    "/articles/get-started-contributing-to-javascript-open-source",
+    "contentIndexRoutes",
+    "/articles/get-started-contributing-to-javascript-open-source",
+    redirect(
+      "old-article-open-source",
+      "/get-started-contributing-to-java-script-open-source~wxufb",
+    ),
+  ),
+  nextRedirect(
+    "/articles/mastering-react-on-egghead-io",
+    "contentIndexRoutes",
+    "/articles/mastering-react-on-egghead-io",
+    redirect("old-article-mastering-react", "/q/react"),
+  ),
+  nextRedirect(
+    "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    "contentIndexRoutes",
+    "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    redirect("old-article-callbags-rxjs", "/q/rxjs"),
+  ),
+  nextRedirect(
+    "/articles/async-actions-with-redux-sagas",
+    "contentIndexRoutes",
+    "/articles/async-actions-with-redux-sagas",
+    redirect("old-article-redux-sagas", "/q/redux"),
+  ),
+  nextRedirect(
+    "/articles/what-is-state-why-do-i-need-to-manage-it",
+    "contentIndexRoutes",
+    "/articles/what-is-state-why-do-i-need-to-manage-it",
+    redirect("old-article-what-is-state", "/q?q=state+management"),
+  ),
+  nextRedirect(
     "/articles/:all*",
     "legacyRoutes",
     "/articles/some-article",
@@ -1096,7 +1245,10 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/transaction_receipt/:all*",
     "legacyRoutes",
     "/transaction_receipt/123",
-    build("commerce-paid-paths", "Rails transaction receipt. " + PAID_PATHS),
+    build(
+      "commerce-paid-paths",
+      "The proxy sends old receipt links to billing help. " + PAID_PATHS,
+    ),
   ),
   nextRedirect(
     "/lesson_uploads/:all*",

@@ -45,6 +45,14 @@ const teamStart = {
 	expiresAt: z.int().positive(),
 	sessionId: sessionId.optional(),
 }
+/** Only the past is refused here. Stripe enforces its own 30 minutes to 24 hours
+ * on a new session, and a second copy of either limit would refuse a real buyer:
+ * - 24 hours: web asks for exactly that on a discounted checkout, by its own
+ *   clock, so a builder a second behind would see too much.
+ * - 30 minutes: Stripe answers a replay under the same idempotency key with the
+ *   session it already made, however little time is left.
+ */
+const signupExpiresAt = z.int().refine((expiresAt) => expiresAt > Date.now() / 1000)
 const payment = z.discriminatedUnion('action', [
 	z.strictObject({ action: z.literal('team-checkout'), ...order, ...teamStart }),
 	z.strictObject({
@@ -76,7 +84,9 @@ const payment = z.discriminatedUnion('action', [
 		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional(),
 		apex: z.literal(true).optional(),
 		lapsedReturner: z.literal(true).optional(),
+		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
+		signupIntentId: z.uuidv4().optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
 		stripePriceId: z.string().regex(/^price_[a-zA-Z0-9]+$/),
@@ -84,12 +94,13 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('expire'),
+		signupIntentId: z.uuidv4().optional(),
 		...order,
 		sessionId: z.string().regex(/^cs_live_[a-zA-Z0-9]+$/),
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
-		expiresAt: z.int().positive().optional(),
+		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),
@@ -110,6 +121,7 @@ const payment = z.discriminatedUnion('action', [
 	z.strictObject({
 		action: z.literal('portal'),
 		apex: z.literal(true).optional(),
+		signupIntentId: z.uuidv4().optional(),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
 		flow: z.literal('cancel').optional(),
@@ -119,6 +131,21 @@ const payment = z.discriminatedUnion('action', [
 		apex: z.literal(true).optional(),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('rails-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('guest-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		signupIntentId: z.uuidv4(),
 		flow: z.literal('cancel').optional(),
 	}),
 ])
@@ -191,7 +218,11 @@ export async function handleMembershipRequest(
 		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
 		// Pausing new sales keeps every existing member's portal open.
-		const portal = operation.action === 'portal' || operation.action === 'adopted-portal'
+		const portal =
+			operation.action === 'portal' ||
+			operation.action === 'adopted-portal' ||
+			operation.action === 'rails-portal' ||
+			operation.action === 'guest-portal'
 		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (
 			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || portal) &&

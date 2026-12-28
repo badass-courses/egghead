@@ -91,8 +91,6 @@ beforeAll(async () => {
     "POSTMARK_WEBHOOK_SECRET",
     "STRIPE_WEBHOOK_SECRET",
     "NEXT_PUBLIC_APP_NAME",
-    "NEXT_PUBLIC_PARTYKIT_ROOM_NAME",
-    "NEXT_PUBLIC_PARTY_KIT_URL",
     "NEXT_PUBLIC_URL",
     "NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME",
     "NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET",
@@ -243,7 +241,7 @@ it("builder missing-key refusal never reaches SQL or the external sender", async
     expect(ledger.reads).toBe(reads);
     expect(ledger.sends).toBe(sends);
     expect(warning.mock.calls).toEqual([
-      ["erasure_suppression_key_missing: send_refused count=1"],
+      ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
     ]);
   } finally {
     warning.mockRestore();
@@ -274,7 +272,7 @@ it("builder SDK missing-key refusal precedes every SQL statement", async () => {
     expect(ledger.sql).toBe(sql);
     expect(ledger.tokenWrites).toBe(writes);
     expect(warning.mock.calls).toEqual([
-      ["erasure_suppression_key_missing: send_refused count=1"],
+      ["erasure_suppression_key_missing: send_refused count=1 alert=erasure-suppression-key-missing"],
     ]);
   } finally {
     warning.mockRestore();

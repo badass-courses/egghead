@@ -1,5 +1,4 @@
 import React from 'react'
-import { useSocket } from '@/hooks/use-socket'
 import { api } from '@/trpc/react'
 
 type ImageResource = {
@@ -9,20 +8,7 @@ type ImageResource = {
 }
 
 export const ImageResourceBrowser = () => {
-	const { data: images = [], refetch } = api.imageResources.getAll.useQuery()
-
-	useSocket({
-		onMessage: (messageEvent) => {
-			try {
-				const messageData = JSON.parse(messageEvent.data)
-				if (messageData.name === 'image.resource.created') {
-					refetch()
-				}
-			} catch (error) {
-				// noting to do
-			}
-		},
-	})
+	const { data: images = [] } = api.imageResources.getAll.useQuery()
 
 	return (
 		<div>
