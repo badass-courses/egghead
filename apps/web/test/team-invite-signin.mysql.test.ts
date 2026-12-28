@@ -1034,6 +1034,9 @@ describe("checkout link, sign-in link and payment note limit", () => {
     // The other start's slot is still taken.
     expect(await left("checkout")).toEqual([true, true, false, false]);
     expect(await left("payment")).toEqual([true, true, true, false]);
+    // Its email went, so its press stays taken when the first few seconds are over.
+    await two.emailSent();
+    expect(await firstRequest(`two-${RUN}`, email, after(now, 10))).toBe(false);
     warned.mockRestore();
   });
 
