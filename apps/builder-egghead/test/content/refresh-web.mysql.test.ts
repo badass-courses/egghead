@@ -122,10 +122,10 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
           deleted ? "2026-01-01 00:00:00" : null,
         ],
       );
-    const link = (parent: string, child: string) =>
+    const link = (parent: string, child: string, deleted = false) =>
       pool.query(
-        `INSERT INTO ${prefix}_ContentResourceResource (resourceOfId, resourceId) VALUES (?, ?)`,
-        [parent, child],
+        `INSERT INTO ${prefix}_ContentResourceResource (resourceOfId, resourceId, deletedAt) VALUES (?, ?, ?)`,
+        [parent, child, deleted ? "2026-01-01 00:00:00" : null],
       );
     for (const id of ["course", "other", "direct", "inside", "elsewhere", "alone"])
       await add(id, "post");
@@ -139,7 +139,7 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     await link("course", "section");
     await link("section", "inside");
     await link("other", "elsewhere");
-    await link("other", "gone");
+    await link("other", "gone", true);
     await link("inside", "video");
     await link("video", "raw-transcript-video");
     await add("long", "post");
@@ -179,14 +179,18 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     ["a post on its own", "alone", pages("alone")],
     ["a course: it and every lesson in it", "course", pages("course", "direct", "imported", "inside")],
     ["a section: its course and its lessons", "section", pages("course", "inside")],
-    ["a deleted lesson: its own page has to go", "gone", pages("gone", "other")],
-    ["a video: its lesson, as a course shows nothing of it", "video", pages("inside")],
+    ["a deleted lesson with a deleted link: its own page has to go", "gone", pages("gone", "other")],
+    ["a video: its lesson", "video", pages("inside")],
     ["a video in no lesson", "loose", pages()],
   ])("%s", async (_, saved, expected) => {
-    expect(await refreshWebNow([saved])).toMatchObject({ missed: 0 });
+    const count = expected.ids.length ? 1 : 0;
+    expect(await refreshWebNow([saved])).toEqual({ requests: count, missed: 0 });
+    expect(requests).toHaveLength(count);
     expect(await asked()).toEqual(expected);
-    // No body and no transcript is read.
-    expect(statements.join().match(/`fields`/g)?.length ?? 0).toBeLessThanOrEqual(1);
+    // No body and no transcript is read, only the address in them.
+    const read = statements.join();
+    expect(read).toContain("json_extract(");
+    expect(read.replace(/json_extract\([^)]*\)/g, "")).not.toContain("`fields`");
   });
 
   it("adds the old address, and what was taken out of a course", async () => {
@@ -252,9 +256,10 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
   it.each([
     ["VERCEL_ENV", "preview"],
     ["VERCEL_ENV", undefined],
-    ["SUBSCRIPTION_BUILDER_HMAC_KEY", undefined],
-  ])("does nothing with %s=%s", async (name, value) => {
+  ])("does nothing with %s=%s, with or without a key", async (name, value) => {
     vi.stubEnv(name, value);
+    expect(await refreshWebNow(["alone"])).toEqual({ requests: 0, missed: 0 });
+    vi.stubEnv("SUBSCRIPTION_BUILDER_HMAC_KEY", undefined);
     refreshWeb(["alone"]);
     expect(mocks.after).not.toHaveBeenCalled();
     expect(await refreshWebNow(["alone"])).toEqual({ requests: 0, missed: 0 });
@@ -262,4 +267,16 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     expect(requests).toEqual([]);
     expect(logs).toEqual([]);
   });
+
+  it.each([undefined, "", PAYMENT_KEY.toUpperCase(), PAYMENT_KEY.slice(1)])(
+    "on the live builder, a missing or malformed key (%s) is one line for a save and an error for the job",
+    async (key) => {
+      vi.stubEnv("SUBSCRIPTION_BUILDER_HMAC_KEY", key);
+      expect(() => refreshWeb(["alone"])).not.toThrow();
+      await mocks.after.mock.calls[0]?.[0]();
+      expect(logs).toEqual([[JSON.stringify({ event: "builder_web_refresh_failed" })]]);
+      await expect(refreshWebNow(["alone"])).rejects.toThrow("missing or malformed");
+      expect(requests).toEqual([]);
+    },
+  );
 });

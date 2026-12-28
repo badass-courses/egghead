@@ -156,6 +156,7 @@ const defaults = {
   createdByOrganizationMembershipId: null,
 };
 let failUpdate: Table | undefined;
+let failWrites = false;
 
 function database() {
   const findMany =
@@ -214,6 +215,7 @@ function database() {
     }),
     insert: (table: Table) => ({
       values: (values: Row | Row[]) => {
+        if (failWrites) throw new Error("write failed");
         for (const row of Array.isArray(values) ? values : [values])
           rows(table).push({ ...defaults, ...row });
       },
@@ -221,13 +223,14 @@ function database() {
     update: (table: Table) => ({
       set: (values: Row) => ({
         where: (where: Predicate) => {
-          if (table === failUpdate) throw new Error("write failed");
+          if (failWrites || table === failUpdate) throw new Error("write failed");
           for (const row of rows(table).filter(where)) Object.assign(row, values);
         },
       }),
     }),
     delete: (table: Table) => ({
       where: (where: Predicate) => {
+        if (failWrites) throw new Error("write failed");
         store.set(
           table,
           rows(table).filter((row) => !where(row)),
@@ -256,6 +259,17 @@ function seed(id: string, postType: string, extra: Row = {}, type = "post") {
 }
 function link(parent: string, child: string, position = 0) {
   links().push({ ...defaults, resourceOfId: parent, resourceId: child, position });
+}
+function seedSectionAndTags() {
+  seed("section", "lesson", {}, "section");
+  link("course", "section");
+  for (const id of ["topic", "other"])
+    rows(tag).push({
+      ...defaults,
+      id,
+      type: "topic",
+      fields: { id: 1, name: id, label: null, description: null, slug: id },
+    });
 }
 function signIn(id = "writer") {
   const user = { id, roles: [{ id: "role", name: "contributor", active: true, description: null }] };
@@ -312,6 +326,7 @@ beforeEach(() => {
   for (const table of tables) store.set(table, []);
   documents.clear();
   failUpdate = undefined;
+  failWrites = false;
   mocks.transaction.mockImplementation(
     async (run: (tx: ReturnType<typeof database>) => Promise<unknown>) => {
       const snapshot = tables.map((key) => [key, structuredClone(rows(key))] as const);
@@ -323,9 +338,10 @@ beforeEach(() => {
       }
     },
   );
-  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) =>
-    Object.assign(fields(id), patch),
-  );
+  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) => {
+    if (failWrites) throw new Error("write failed");
+    return Object.assign(fields(id), patch);
+  });
   mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
   mocks.remove.mockImplementation((id: string) => documents.delete(id));
   seed("lesson", "lesson", { eggheadLessonId: 10, state: "draft" });
@@ -581,15 +597,7 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
   });
 
   it("tells egghead.io once about each save, after it's stored", async () => {
-    seed("section", "lesson", {}, "section");
-    link("course", "section");
-    for (const id of ["topic", "other"])
-      rows(tag).push({
-        ...defaults,
-        id,
-        type: "topic",
-        fields: { id: 1, name: id, label: null, description: null, slug: id },
-      });
+    seedSectionAndTags();
     const told = async (save: () => Promise<unknown>) => {
       mocks.refreshWeb.mockReset();
       await save();
@@ -626,6 +634,28 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(await told(() => removeSection("section", "/posts"))).toEqual([["section"]]);
     expect(await told(() => deletePost("lesson"))).toEqual([["lesson"]]);
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+  });
+
+  it("tells egghead.io nothing when the write fails", async () => {
+    seedSectionAndTags();
+    expect((await bulk(rows(tag).slice(0, 1))).status).toBe(200);
+    mocks.refreshWeb.mockReset();
+    failWrites = true;
+    expect((await bulk([])).status).toBe(500);
+    for (const save of [
+      () => updatePost(edit(), "publish"),
+      () => addTagToPost("lesson", "other"),
+      () => setPrimaryTagToPost("lesson", "topic"),
+      () => removeTagFromPost("lesson", "topic"),
+      add,
+      () => updateResourcePosition(move),
+      () => updateResourcePositions([move]),
+      remove,
+      () => removeSection("section", "/posts"),
+      () => deletePost("lesson"),
+    ])
+      await expect(save(), save.toString()).rejects.toThrow("write failed");
+    expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
   it("tells egghead.io about a save although search failed, and nothing about a refused one", async () => {

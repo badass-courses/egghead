@@ -16,10 +16,7 @@ import { after } from 'next/server'
  */
 
 // Only the live builder writes what egghead.io shows.
-const refreshKey = () =>
-	process.env.VERCEL_ENV === 'production'
-		? contentRefreshKey(process.env.SUBSCRIPTION_BUILDER_HMAC_KEY)
-		: undefined
+const live = () => process.env.VERCEL_ENV === 'production'
 
 /** These have no page of their own. A video's or a section's posts do. */
 const WITHOUT_PAGE = ['section', 'videoResource', 'raw-transcript']
@@ -72,8 +69,10 @@ async function pagesOf(saved: string[]) {
 
 /** How many requests it took, and how many of them egghead.io didn't take. */
 export async function refreshWebNow(saved: string[], oldSlugs: string[] = []) {
-	const key = refreshKey()
-	if (!key) return { requests: 0, missed: 0 }
+	if (!live()) return { requests: 0, missed: 0 }
+	const key = contentRefreshKey(process.env.SUBSCRIPTION_BUILDER_HMAC_KEY)
+	// Not quietly: without it, no save would reach egghead.io.
+	if (!key) throw new Error('SUBSCRIPTION_BUILDER_HMAC_KEY is missing or malformed')
 	const pages = await pagesOf(saved)
 	const requests = contentRefreshes(
 		pages.map(({ id }) => id),
@@ -97,7 +96,7 @@ const failed = (counts = {}) =>
  * answer, so a save never waits for egghead.io and never fails because of it.
  */
 export function refreshWeb(saved: string[], oldSlugs: string[] = []) {
-	if (!refreshKey()) return
+	if (!live()) return
 	try {
 		after(async () => {
 			try {
