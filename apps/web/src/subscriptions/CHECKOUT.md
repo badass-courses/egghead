@@ -815,12 +815,14 @@ page its first click opened (`repeatedSignupCheckout`). That only reads. The ses
 must be this intent's and open, at the total on the button, with ten minutes left when
 the link was spent. The repeat also makes the first click's own checks again, so it
 never leads to a page that click withheld. If the buyer's address no longer leads to a
-new membership, they get the check-email page. If the offer or the price no longer
-holds, they are refused as before. And the session must sell exactly the plan, Stripe
-Price and offer those checks return. While the first click is still opening or
-replacing one, or a read fails, the repeat looks again. It keeps looking for eight
-seconds, and gives the session two and the price and product four. Then it says
-"Another checkout is still open or being processed", with a link back to pricing: a
+new membership, they get the check-email page. If the price no longer holds, they are
+refused as before. And the session must sell exactly the plan and Stripe Price those
+checks return. The offer they check is the session's own, because the click took the
+link's off the row. If that offer no longer holds, the repeat waits before it says so:
+the first click may be opening a page under a sale that was extended. While the first
+click is still opening or replacing one, or a read fails, the repeat looks again. It
+keeps looking for eight seconds, and gives the session two and the price and product
+four. Then it says "Another checkout is still open or being processed", with a link back to pricing: a
 new link from there finishes a checkout whose first click failed halfway. If that
 answer follows a failed read, there is one line `warning=signup-repeat-unread` with
 the error's type and code. A single one is a slow moment at Stripe; many mean the key
