@@ -54,10 +54,9 @@ export async function startSubscriptionCheckout(formData: FormData) {
     typeof priceId === "string" && priceId.startsWith("egghead-pro-")
       ? individualPlan(priceId.slice("egghead-pro-".length))
       : null;
-  const failureUrl =
-    offer === "individual" || returnTo
-      ? individualPricing(plan, "start", returnTo) + "&error="
-      : "/pricing?error=";
+  const pricing =
+    offer === "individual" || returnTo ? individualPricing(plan, "start", returnTo) : "/pricing";
+  const failureUrl = `${pricing}${pricing.includes("?") ? "&" : "?"}error=`;
   const user = await getCurrentUser();
   if (!user?.id)
     redirect(
@@ -101,7 +100,8 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (result.status === "refused") {
     if (result.reason === "contact-support") redirect("/checkout/support");
     if (result.reason === "already-covered") redirect(returnTo ?? "/courses");
-    if (result.reason === "existing") redirect("/thanks/subscription?existing=true");
+    // The pricing page says what stands in the way: access they have, or a payment problem.
+    if (result.reason === "existing") redirect(pricing);
     redirect(failureUrl + result.reason);
   }
   redirect(result.url);
