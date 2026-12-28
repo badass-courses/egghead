@@ -1,4 +1,4 @@
-import type { Post, PostAction } from '@/lib/posts'
+import type { Post, PostAccess, PostAction } from '@/lib/posts'
 import type { UseFormReturn } from 'react-hook-form'
 
 type State = Post['fields']['state']
@@ -7,6 +7,9 @@ type State = Post['fields']['state']
  * Saves the post editor's form, one save at a time. The form has already
  * switched to the state an action asks for, so a save that fails puts back the
  * state the server last returned.
+ *
+ * The access is only sent as a choice if the author changed it on this page.
+ * Otherwise an old page would undo what someone else has chosen since.
  */
 export function postSaver({
 	form,
@@ -22,9 +25,11 @@ export function postSaver({
 	send: (
 		values: Post,
 		action?: PostAction,
+		chosenAccess?: PostAccess,
 	) => Promise<{ post: Post } | { refused: string }>
 }) {
 	let stored: State = form.getValues('fields.state')
+	let shownAccess = form.getValues('fields.access')
 	let running: Promise<unknown> | null = null
 
 	const stop = (title: string, description: string): never => {
@@ -34,7 +39,12 @@ export function postSaver({
 	}
 
 	const run = async (values: Post, action?: PostAction) => {
-		const saved = await send(values, action).catch(() => null)
+		const { access } = values.fields
+		const saved = await send(
+			values,
+			action,
+			access === shownAccess ? undefined : access,
+		).catch(() => null)
 		// It may have been saved. Another Save from here would send the old state,
 		// which could take a post that did publish back to draft.
 		if (!saved)
@@ -48,6 +58,10 @@ export function postSaver({
 				`${saved.refused} Keep this page open so you don't lose your changes.`,
 			)
 		stored = saved.post.fields.state
+		shownAccess = saved.post.fields.access
+		// Not over a choice the author made while this was being saved.
+		if (form.getValues('fields.access') === access)
+			form.setValue('fields.access', shownAccess)
 		return saved.post
 	}
 

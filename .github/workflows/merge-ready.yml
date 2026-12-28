@@ -76,6 +76,9 @@ jobs:
               "scripts/refunded-order-fixture.ts" \
               "apps/web/test/team-*.mysql.test.ts" \
               "apps/builder-egghead/src/server/membership/**" \
+              "apps/builder-egghead/src/lib/egghead/**" \
+              "apps/builder-egghead/test/content/rails-access.pg.test.ts" \
+              "apps/builder-egghead/vitest.workshops.config.ts" \
               "scripts/access-delta*" \
               "scripts/access-bridge*" \
               "scripts/returned-payer-*" \
@@ -144,6 +147,10 @@ jobs:
               "packages/workshop-catalog/**" \
               "packages/workshops/**" \
               "apps/web/src/db/**" \
+              "apps/web/src/content/course.ts" \
+              "apps/web/src/content/lesson.ts" \
+              "apps/web/src/content/lesson-access.ts" \
+              "apps/web/src/content/publication.ts" \
               "packages/core/**" \
               "scripts/mysql-schema-load.ts" \
               "package.json" \

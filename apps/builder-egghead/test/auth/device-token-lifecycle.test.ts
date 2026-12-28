@@ -36,6 +36,7 @@ vi.mock("@/lib/posts/write-internal", () => ({
 vi.mock("@/lib/posts", () => ({ NewPostSchema: {}, PostActionSchema: {} }));
 vi.mock("@/lib/posts/client-update", () => ({
   ClientPostUpdateSchema: {},
+  sentAccess: vi.fn(),
   trustedPostUpdate: vi.fn(),
 }));
 vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));

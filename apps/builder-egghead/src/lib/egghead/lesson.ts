@@ -130,7 +130,8 @@ export async function updateEggheadLesson(input: {
 	published: boolean
 	state: string
 	visibilityState: string
-	access: boolean
+	/** Whether it's for members. Left out, Rails keeps what it has. */
+	access?: boolean
 	duration: number
 	hlsUrl?: string
 	body?: string
@@ -167,8 +168,8 @@ export async function updateEggheadLesson(input: {
 			slug = $6,
 			guid = $7,
 			summary = $8,
-      is_pro_content = $10,
-      free_forever = NOT $10,
+      is_pro_content = COALESCE(CAST($10 AS boolean), is_pro_content),
+      free_forever = COALESCE(NOT CAST($10 AS boolean), free_forever),
       published = $11
 		WHERE id = $9`,
 		[
@@ -181,7 +182,7 @@ export async function updateEggheadLesson(input: {
 			guid,
 			body,
 			eggheadLessonId,
-			access,
+			access ?? null,
 			published,
 		],
 	)

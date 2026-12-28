@@ -47,7 +47,6 @@ const mocks = vi.hoisted(() => ({
   invalidate: vi.fn(),
   upsert: vi.fn(),
   remove: vi.fn(),
-  updateFields: vi.fn(),
   transaction: vi.fn(),
   refreshWeb: vi.fn(),
   pagesBeforeDelete: vi.fn(),
@@ -137,7 +136,6 @@ vi.mock("@/db", () => ({
     return database();
   },
   courseBuilderAdapter: {
-    updateContentResourceFields: mocks.updateFields,
     getContentResource: (id: string) => resource(id),
     getVideoResource: mocks.blocked,
   },
@@ -233,9 +231,10 @@ function database() {
     },
     select: () => ({
       from: (table: Table) => ({
-        where: (where: Predicate) => ({
-          for: () => rows(table).filter(where),
-        }),
+        where: (where: Predicate) => {
+          const found = rows(table).filter(where);
+          return Object.assign(found, { for: () => found });
+        },
       }),
     }),
     insert: (table: Table) => ({
@@ -370,10 +369,6 @@ beforeEach(() => {
       }
     },
   );
-  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) => {
-    if (failWrites) throw new Error("write failed");
-    return Object.assign(fields(id), patch);
-  });
   mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
   mocks.remove.mockImplementation((id: string) => documents.delete(id));
   seed("lesson", "lesson", { eggheadLessonId: 10, state: "draft" });
@@ -601,7 +596,11 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     delete fields("course").access;
     Object.assign(fields("course"), markers);
     expect(courseAccessFromFields(fields("course"))).toBe(expected);
-    await updatePost(edit("course", { title: "Edited course", visibility: fields("course").visibility }));
+    // The editor sends back what it was shown.
+    const access = (await getPost("course"))?.fields.access;
+    expect(access).toBe(expected);
+    const { visibility } = fields("course");
+    await updatePost(edit("course", { title: "Edited course", visibility, access }));
     expect(fields("course")).toMatchObject({ accessState: expected, freeForever: expected === "free" });
     expect(courseAccessFromFields(fields("course"))).toBe(expected);
   });
@@ -612,7 +611,10 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     link("section", "lesson");
     Object.assign(fields("course"), { accessState: "pro", access: "free" });
     Object.assign(fields("lesson"), { is_pro_content: true, access: "free", freeForever: true });
+    // The course was paid, so "free" is a choice, and counts.
     await updatePost(edit("course", { access: "free" }));
+    expect(courseAccessFromFields(fields("course"))).toBe("free");
+    await updatePost(edit("course", { access: "pro" }));
     expect(courseAccessFromFields(fields("course"))).toBe("pro");
     expect((await api("publish")).status).toBe(200);
     expect(requiresAccess(true)).toBe(true);
@@ -870,12 +872,13 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
 
   it("pauses publication and structure independently and still allows device reads", async () => {
     await getPost("lesson");
+    const before = structuredClone(fields("lesson"));
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "true");
     await expect(updatePost(edit(), "publish")).rejects.toThrow("Publishing paused");
     await expect(deletePost("lesson")).rejects.toThrow("Publishing paused");
     expect((await api("publish")).status).toBe(500);
     expect((await bulk([])).status).toBe(500);
-    expect(mocks.updateFields).not.toHaveBeenCalled();
+    expect(fields("lesson")).toEqual(before);
     await add();
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "false");
     vi.stubEnv("BUILDER_STRUCTURE_PAUSED", "true");
@@ -889,12 +892,13 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
   });
 
   it("refuses a missing or paused staged index before writing", async () => {
+    const before = structuredClone(fields("lesson"));
     vi.stubEnv("BUILDER_CB_INDEX", undefined);
     await expect(updatePost(edit())).rejects.toThrow("indexing required");
     vi.stubEnv("BUILDER_CB_INDEX", "true");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
     await expect(add()).rejects.toThrow("indexing paused");
-    expect(mocks.updateFields).not.toHaveBeenCalled();
+    expect(fields("lesson")).toEqual(before);
     expect(links()).toHaveLength(0);
   });
 });
