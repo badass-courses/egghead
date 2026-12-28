@@ -133,7 +133,6 @@ export async function GET(
 					email: true,
 				},
 			})
-			console.log('Instructor fetched', { instructor })
 
 			if (postType === 'course') {
 				console.log('Fetching lesson count for course', resource.id)
@@ -158,7 +157,6 @@ export async function GET(
 			title,
 			image,
 			lessonCount,
-			instructor,
 		})
 
 		const response = new ImageResponse(
