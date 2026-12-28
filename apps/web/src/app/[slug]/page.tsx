@@ -16,6 +16,7 @@ import {
 } from "../../content/public-resource";
 import { renderPublicContentRoute } from "../../content/public-route";
 import { pageRobots } from "../../content/publication";
+import { SHARE_PICTURE } from "../../content/share-picture";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../content/routes";
 import { slugParamOrNotFound } from "../../routing/slug-param";
 
@@ -74,6 +75,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
         description: course.description,
         url: `https://egghead.io${course.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -92,6 +94,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
         description: podcastShow.description,
         url: `https://egghead.io${podcastShow.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -113,6 +116,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
         description: publicResource.description,
         url: `https://egghead.io${publicResource.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -132,6 +136,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
         description: lesson.description,
         url: `https://egghead.io${lesson.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }

@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import type { Metadata } from "next";
 import { describe, expect, it, vi } from "vitest";
 
+import { finishedTags, PICTURE_TAGS } from "./finished-tags";
+
 const published = vi.hoisted(() => vi.fn());
 vi.mock("server-only", () => ({}));
 vi.mock("next/server", async (original) => ({
@@ -104,11 +106,12 @@ it("every page is in one of the lists", () => {
 });
 
 // Every page without its own would get them, the private ones too.
-it("the layout around all pages says nothing about search and names no address", async () => {
+it("the layout around all pages says nothing about search or sharing and names no address", async () => {
   const { metadata } = await import("../../src/app/layout");
   expect(metadata).not.toHaveProperty("robots");
   expect(metadata).not.toHaveProperty("alternates");
-  expect(metadata).not.toHaveProperty("openGraph.url");
+  expect(metadata).not.toHaveProperty("openGraph");
+  expect(metadata).not.toHaveProperty("twitter");
 });
 
 describe("a public page has a title, a description and an address of its own", async () => {
@@ -127,6 +130,30 @@ describe("a public page has a title, a description and an address of its own", a
   });
   it.each(["title", "description"] as const)("no two have the same %s", (name) => {
     expect(new Set(pages.map(({ metadata }) => metadata?.[name])).size).toBe(PUBLIC.length);
+  });
+});
+
+// Always the canonical address: a shared plan or coupon would look like everyone's price.
+it.each([
+  ["/pricing", "Membership pricing"],
+  ["/workshops", "Workshops"],
+])("a shared %s shows egghead's picture and its own words", async (route, title) => {
+  const page = await load(route);
+  expect(page.generateMetadata).toBeUndefined();
+  const { metadata: layout } = await import("../../src/app/layout");
+  const description = page.metadata?.description;
+  const address = `https://egghead.io${route}`;
+  expect(await finishedTags(layout, page.metadata ?? {})).toEqual({
+    title: `${title} | egghead`,
+    description,
+    canonical: address,
+    "og:title": title,
+    "og:description": description,
+    "og:url": address,
+    "og:type": "website",
+    "twitter:title": title,
+    "twitter:description": description,
+    ...PICTURE_TAGS,
   });
 });
 

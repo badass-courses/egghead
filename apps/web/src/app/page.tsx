@@ -6,6 +6,7 @@ import { Container } from "@egghead/ui/container";
 import { cn } from "@egghead/ui/utils";
 
 import { getHomeContent, type HomeContentItem, type HomeStats } from "../content/home";
+import { SHARE_PICTURE } from "../content/share-picture";
 
 const TITLE = "egghead.io - Learn Web Development from Expert Developers";
 
@@ -14,14 +15,7 @@ const PREVIEW = {
   title: TITLE,
   description:
     "Master modern web development with expert-led courses and tutorials on React, TypeScript, Next.js, and AI-powered development tools.",
-  images: [
-    {
-      url: "https://res.cloudinary.com/dg3gyk0gu/image/upload/v1632239045/og-image-assets/egghead-og-image.png",
-      width: 1200,
-      height: 628,
-      alt: "egghead.io",
-    },
-  ],
+  images: [SHARE_PICTURE],
 };
 
 export const metadata: Metadata = {
