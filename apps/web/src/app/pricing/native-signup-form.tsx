@@ -12,6 +12,13 @@ import { individualSignIn } from "../../subscriptions/individual-pricing";
 import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
 import type { ProInterval } from "../../subscriptions/public-offer";
 
+/** Names this press of the button, so the server can tell a request the browser sent
+ * twice from one the buyer asked for again. */
+function sendTheLink(form: FormData) {
+  form.set("press", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  return startNativeSignup(form);
+}
+
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
 export function NativeSignupForm({
   plan,
@@ -25,16 +32,13 @@ export function NativeSignupForm({
   plan: ProInterval | null | undefined;
 }) {
   const [email, setEmail] = useState("");
-  /** Names this confirmation, so the server can tell a request the browser sent twice
-   * from one the buyer asked for again. */
-  const [confirming, setConfirming] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const shown = email.trim();
   if (confirming)
     return (
-      <form action={startNativeSignup} className="grid gap-3">
+      <form action={sendTheLink} className="grid gap-3">
         <input name="email" type="hidden" value={shown} />
         <input name="confirmed" type="hidden" value="1" />
-        <input name="press" type="hidden" value={confirming} />
         {discount ? (
           <>
             <input name="discountSelection" type="hidden" value={discount.selection} />
@@ -53,7 +57,7 @@ export function NativeSignupForm({
         <SubmitButton className="w-full" size="lg">
           Send the link
         </SubmitButton>
-        <button className="text-sm underline" onClick={() => setConfirming(null)} type="button">
+        <button className="text-sm underline" onClick={() => setConfirming(false)} type="button">
           Use a different email
         </button>
       </form>
@@ -63,8 +67,7 @@ export function NativeSignupForm({
       className="grid gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (event.currentTarget.reportValidity())
-          setConfirming(`${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        if (event.currentTarget.reportValidity()) setConfirming(true);
       }}
     >
       <label className="text-sm font-extrabold" htmlFor="native-signup-email">

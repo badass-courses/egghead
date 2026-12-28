@@ -98,6 +98,29 @@ function call(handler: unknown, event: object) {
   if (typeof handler !== "function") throw new Error("Expected a handler");
   Reflect.apply(handler, undefined, [event]);
 }
+const isTeamFields = (
+  element: ReactElement,
+): element is ReactElement<Parameters<typeof TeamFields>[0]> => element.type === TeamFields;
+/** What the browser sends for a form: only the fields inside it that aren't disabled. */
+function fields(form: Element): FormData {
+  const data = new FormData();
+  const inside = elements(form).flatMap((element) =>
+    isTeamFields(element) ? elements(TeamFields(element.props)) : [element],
+  );
+  for (const { type, props } of inside)
+    if (type === "input" && !props["disabled"])
+      data.append(String(props["name"]), String(props["value"]));
+  return data;
+}
+/** One press of its button: what reaches the server. */
+function press(form: Element): FormData {
+  const sent = vi.mocked(startNativeSignup).mockClear();
+  call(form.props["action"], fields(form));
+  expect(sent).toHaveBeenCalledOnce();
+  const [data] = sent.mock.calls[0] ?? [];
+  if (!data) throw new Error("Expected a form");
+  return data;
+}
 const isSignupForm = (
   element: ReactElement,
 ): element is ReactElement<Parameters<typeof NativeSignupForm>[0]> =>
@@ -150,15 +173,10 @@ function visit(picked: boolean) {
         {},
       );
     },
-    /** The name this confirmation goes under. */
-    press: () => form()(({ props }) => props["name"] === "press").props["value"],
+    press: () => press(form()(({ type }) => type === "form")),
     /** What the server makes of the form as it is now. */
     send() {
-      const sent = form()(({ type }) => type === "form");
-      expect(sent.props["action"]).toBe(startNativeSignup);
-      const data = new FormData();
-      for (const { type, props } of sent.all)
-        if (type === "input") data.append(String(props["name"]), String(props["value"]));
+      const data = this.press();
       expect(data.get("email")).toBe("buyer@example.invalid");
       return startSignupQuote(data, "annual", india);
     },
@@ -174,22 +192,19 @@ it("sends the regional price they picked, and the server accepts it", () => {
   expect(buyer.send()).toEqual(regional);
 });
 
-it("names each confirmation once, so a request sent again is known", () => {
+it("names each press of the button, so pressing it again counts", () => {
   const buyer = visit(false);
   buyer.confirmEmail();
-  const first = buyer.press();
-  expect(buyer.press()).toBe(first);
-  const data = new FormData();
-  for (const [name, value] of [
-    ["email", "buyer@example.invalid"],
-    ["confirmed", "1"],
-    ["press", String(first)],
-  ] as const)
-    data.set(name, value);
-  expect(acceptSignupStart(data)).toMatchObject({ press: first });
+  // The second one on the same page, as after coming back to it.
+  const name = () => {
+    const accepted = acceptSignupStart(buyer.press());
+    if (!accepted.ok || !accepted.press) throw new Error("Expected a named press");
+    return accepted.press;
+  };
+  const names = [name(), name()];
   buyer.changeEmail();
   buyer.confirmEmail();
-  expect(buyer.press()).not.toBe(first);
+  expect(new Set([...names, name()]).size).toBe(3);
 });
 
 it("the team form sends only what the server takes for a team", () => {
@@ -205,11 +220,7 @@ it("the team form sends only what the server takes for a team", () => {
     preventDefault: () => {},
     currentTarget: { reportValidity: () => true },
   });
-  const { all } = form()(({ type }) => type === "form");
-  const data = new FormData();
-  for (const { type, props } of [...all, ...elements(TeamFields({ review: reviewTerms(quote) }))])
-    if (type === "input") data.append(String(props["name"]), String(props["value"]));
-  expect(all.some(({ type }) => type === TeamFields)).toBe(true);
+  const data = press(form()(({ type }) => type === "form"));
   expect(data.get("press")).toMatch(/^\d+-/);
   expect(submittedTeamReview(data, "US", "email")).toEqual({
     selection: { interval: "annual", quantity: 5 },
