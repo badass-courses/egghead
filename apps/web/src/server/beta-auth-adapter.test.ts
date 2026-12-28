@@ -1,5 +1,6 @@
 import type { Adapter, AdapterUser } from "@auth/core/adapters";
 import { expect, it, vi } from "vitest";
+import { watchSessionRead } from "../coursebuilder/session-read";
 import { createBetaAuthAdapter } from "./beta-auth-adapter";
 import { betaAuthAccountRow } from "./beta-auth-account-row";
 
@@ -178,6 +179,73 @@ it.each([{ erased: true }, { lookupError: true }, { missingKey: true }])(
     expect(f.storage.updateUser).not.toHaveBeenCalled();
   },
 );
+
+/** The lines a session read leaves, and what the caller that watches it is told. */
+async function watched<T>(work: () => Promise<T>) {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { value, failed } = await watchSessionRead(work);
+    return { value, failed, lines: error.mock.calls };
+  } finally {
+    error.mockRestore();
+  }
+}
+const line = (kind: string) => [`[auth] A session could not be read kind=${kind}`];
+type Fixture = ReturnType<typeof fixture>;
+
+it.each<[string, () => Fixture]>([
+  ["an erased person", () => fixture({ erased: true })],
+  [
+    "a session that isn't there",
+    () => {
+      const f = fixture();
+      f.storage.getSessionAndUser.mockResolvedValue(null);
+      return f;
+    },
+  ],
+])("%s is nobody, and no failure", async (_who, arrange) => {
+  const f = arrange();
+  const read = () => Promise.resolve(f.adapter.getSessionAndUser?.(f.session.sessionToken));
+  expect(await watched(read)).toEqual({ value: null, failed: false, lines: [] });
+});
+
+const unreadable: [string, string, () => Fixture][] = [
+  // An erased person's session too: without its key the check would call everybody erased.
+  ["the key is missing", "key", () => fixture({ missingKey: true, erased: true })],
+  ["the check can't run", "database", () => fixture({ lookupError: true })],
+  [
+    "the database doesn't answer",
+    "database",
+    () => {
+      const f = fixture();
+      f.storage.getSessionAndUser.mockRejectedValue(new Error(`lost ${f.user.email}`));
+      return f;
+    },
+  ],
+  [
+    "the storage can't read sessions",
+    "other",
+    () => {
+      const f = fixture();
+      Reflect.deleteProperty(f.storage, "getSessionAndUser");
+      return f;
+    },
+  ],
+];
+it.each(unreadable)(
+  "a read that failed is nobody too, says so once, and is noted: %s",
+  async (_why, kind, arrange) => {
+    const f = arrange();
+    const read = () => Promise.resolve(f.adapter.getSessionAndUser?.(f.session.sessionToken));
+    expect(await watched(read)).toEqual({ value: null, failed: true, lines: [line(kind)] });
+  },
+);
+it.each(unreadable)("the same when extending a session: %s", async (_why, kind, arrange) => {
+  const f = arrange();
+  const extend = () => Promise.resolve(f.adapter.updateSession?.(f.session));
+  expect(await watched(extend)).toEqual({ value: null, failed: true, lines: [line(kind)] });
+  expect(f.storage.updateSession).not.toHaveBeenCalled();
+});
 
 it("keeps proved non-erased sessions readable without profile or revoke writes", async () => {
   const f = fixture();

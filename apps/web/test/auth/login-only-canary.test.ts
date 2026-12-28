@@ -31,6 +31,7 @@ const fixture = vi.hoisted(() => ({
   responseHeaders: new Headers(),
   headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
   failSql: false,
+  failOn: (_sql: string): boolean => false,
   failTokenInsert: false,
   failBindingInsert: false,
   disappearOnConsume: false,
@@ -67,6 +68,7 @@ vi.mock("next/server", async (importOriginal) => {
       if (fixture.failAfterSchedule) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
       fixture.afterTasks.push(task);
     },
+    connection: async () => {},
   };
 });
 // Team writes are closed in production today; invitee tests open them alone.
@@ -84,6 +86,10 @@ vi.mock("next/headers", () => ({
     const jar = new ResponseCookies(fixture.responseHeaders);
     return {
       getAll: () => [...fixture.cookies].map(([name, value]) => ({ name, value })),
+      get: (name: string) => {
+        const value = fixture.cookies.get(name);
+        return value === undefined ? undefined : { name, value };
+      },
       set: (name: string, value: string, options: Partial<ResponseCookie>) => {
         fixture.cookies.set(name, value);
         jar.set(name, value, options);
@@ -119,7 +125,8 @@ vi.mock("mysql2/promise", () => ({
           }
         }
         await dbLatency();
-        if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
+        if (fixture.failSql || fixture.failOn(sql))
+          throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
         const [identifier, slot, at] = values;
@@ -199,6 +206,10 @@ vi.mock("mysql2/promise", () => ({
             expires: values[2],
           });
           return [{ affectedRows: 1 }, []];
+        } else if (sql.startsWith("update `egghead_Session`")) {
+          const session = fixture.sessions.get(String(values.at(-1)));
+          if (session) session["expires"] = values[0];
+          return [{ affectedRows: session ? 1 : 0 }, []];
         } else if (sql.startsWith("delete from `egghead_Session`")) {
           fixture.sessions.delete(String(values[0]));
           return [{ affectedRows: 1 }, []];
@@ -271,6 +282,7 @@ beforeEach(async () => {
   fixture.responseHeaders.delete("set-cookie");
   fixture.headers.delete("cookie");
   fixture.failSql = false;
+  fixture.failOn = () => false;
   fixture.failTokenInsert = false;
   fixture.failBindingInsert = false;
   fixture.disappearOnConsume = false;
@@ -827,6 +839,149 @@ it("a broken configuration reads as signed out, never as a session", async () =>
   expect(await broken.json()).toHaveProperty("message");
   // Any truthy answer here would pass a bare "is there a session" check.
   expect(await readSession()).toBeNull();
+});
+
+const DAY = 24 * 60 * 60 * 1000;
+const UNREAD = "[auth] A session could not be read kind=";
+/** Auth.js reports a failed write itself, as the storage's error and as the session's. */
+const AUTH_JS_SAYS = ["AdapterError", "SessionTokenError"].map(
+  (type) => `[auth] Sign-in failed type=${type}`,
+);
+/** A signed-in member's browser, whose session ends in this many days. Then the account check. */
+async function accountCheck(days: number) {
+  await signIn(MEMBER);
+  await request(capturedLink());
+  for (const session of fixture.sessions.values())
+    session["expires"] = new Date(Date.now() + days * DAY);
+  fixture.headers.set(
+    "cookie",
+    [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
+  );
+  vi.doMock("../../src/access/evaluate", () => ({
+    evaluateContentAccessForUser: async () => ({ granted: true }),
+    normalizeRequestCountry: () => null,
+  }));
+  logs.length = 0;
+  const { GET } = await import("../../src/app/api/nav-account/route");
+  return async () => {
+    const response = await GET();
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    // Neither the answer nor the page around it may touch the member's cookies.
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(fixture.responseHeaders.getSetCookie()).toEqual([]);
+    return { status: response.status, body: await response.text() };
+  };
+}
+const MEMBER_ANSWER = {
+  status: 200,
+  body: '{"displayName":"Synthetic","hasProSubscription":true}',
+};
+const NOBODY_ANSWER = { status: 200, body: '{"displayName":null,"hasProSubscription":false}' };
+const UNREAD_ANSWER = { status: 503, body: "" };
+/** A session with its member, by the cookie. A new session's read-back has no member in it. */
+const readsSession = (sql: string) =>
+  sql.startsWith("select `egghead_Session`") && sql.includes("`egghead_User`");
+
+describe("the account check when a session can't be read", () => {
+  it.each<[string, number, (sql: string) => boolean, ...string[]]>([
+    ["reading it fails", 29.5, readsSession, `${UNREAD}database`],
+    [
+      "the erasure check fails",
+      29.5,
+      (sql) => sql.includes("from `egghead_ErasureSuppression`"),
+      `${UNREAD}database`,
+    ],
+    [
+      "extending it fails",
+      10,
+      (sql) => sql.startsWith("update `egghead_Session`"),
+      ...AUTH_JS_SAYS,
+    ],
+    [
+      "ending an old one fails",
+      -1,
+      (sql) => sql.startsWith("delete from `egghead_Session`"),
+      ...AUTH_JS_SAYS,
+    ],
+  ])("%s: a 503 without a cookie, and then the same as before", async (...given) => {
+    const [, days, failOn, ...said] = given;
+    const check = await accountCheck(days);
+    fixture.failOn = failOn;
+    expect(await check()).toEqual(UNREAD_ANSWER);
+    expect(logs).toEqual(said.map((entry) => [entry]));
+    assertPrivateLogs();
+    expect(fixture.sessions.size).toBe(1);
+    fixture.failOn = () => false;
+    expect(await check()).toEqual(days > 0 ? MEMBER_ANSWER : NOBODY_ANSWER);
+    expect(logs).toHaveLength(said.length);
+  });
+
+  it("a session that was read but not extended is still the member's", async () => {
+    const check = await accountCheck(10);
+    let reads = 0;
+    // Auth.js reads it; the storage reads it again before it extends it.
+    fixture.failOn = (sql) => readsSession(sql) && ++reads > 1;
+    expect(await check()).toEqual(MEMBER_ANSWER);
+    expect(logs).toEqual([[`${UNREAD}database`]]);
+  });
+
+  it("Auth.js giving up altogether is a failure too", async () => {
+    const check = await accountCheck(29.5);
+    vi.stubEnv("AUTH_URL", "not an address");
+    expect(await check()).toEqual(UNREAD_ANSWER);
+    vi.stubEnv("AUTH_URL", BASE);
+    expect(await check()).toEqual(MEMBER_ANSWER);
+  });
+
+  it("a missing setting is a failure, not a visitor", async () => {
+    const check = await accountCheck(29.5);
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    expect(await check()).toEqual(UNREAD_ANSWER);
+    expect(logs.flat().filter((entry) => String(entry).startsWith(UNREAD))).toEqual([
+      `${UNREAD}key`,
+    ]);
+  });
+
+  it.each<[string, () => Promise<unknown> | void]>([
+    ["no cookie", () => fixture.headers.delete("cookie")],
+    ["a session that isn't there", () => fixture.sessions.clear()],
+    ["an erased member", async () => fixture.suppressed.add(await suppressionHmac(MEMBER, KEY))],
+  ])("%s is nobody: a 200 without a line", async (_who, arrange) => {
+    const check = await accountCheck(29.5);
+    expect(await check()).toEqual(MEMBER_ANSWER);
+    await arrange();
+    expect(await check()).toEqual(NOBODY_ANSWER);
+    expect(logs).toEqual([]);
+  });
+
+  it("only the check whose read failed says so, also beside a good one", async () => {
+    const check = await accountCheck(29.5);
+    let reads = 0;
+    fixture.failOn = (sql) => readsSession(sql) && ++reads === 1;
+    fixture.dbDelayMs = 5;
+    const answers = await Promise.all([check(), check()]);
+    expect(answers.toSorted((a, b) => a.status - b.status)).toEqual([MEMBER_ANSWER, UNREAD_ANSWER]);
+  });
+
+  it("every page still reads nobody, and a sign-in link opened with that cookie works", async () => {
+    await accountCheck(29.5);
+    const { getCurrentUser } = await import("../../src/coursebuilder/current-user");
+    fixture.failOn = readsSession;
+    expect(await getCurrentUser()).toBeNull();
+    await signIn(MEMBER);
+    const [before] = fixture.sessions.keys();
+    const opened = await request(capturedLink());
+    expect(opened.headers.get("location")).toBe(`${BASE}/profile`);
+    // Auth.js takes the unread session for somebody else's, and puts a new one in its place.
+    expect(fixture.sessions.size).toBe(1);
+    expect([...fixture.sessions.keys()]).not.toContain(before);
+    fixture.failOn = () => false;
+    fixture.headers.set(
+      "cookie",
+      [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
+    );
+    expect((await getCurrentUser())?.id).toBe("existing");
+  });
 });
 
 /** Every character as `%xx`, the letters too. */

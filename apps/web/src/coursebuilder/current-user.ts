@@ -5,6 +5,7 @@ import { evaluateContentAccessForUser, normalizeRequestCountry } from "../access
 import { auth } from "../server/auth";
 import { isLoginOnlyCanary } from "./login-only-canary";
 import { withLoginOnlyRequestPhase } from "./login-only-deferred-work";
+import { noteSessionReadFailed } from "./session-read";
 
 type CurrentUserContext = {
   legacyRailsPlaylistId?: number | null;
@@ -55,6 +56,7 @@ export async function getCurrentUser() {
   try {
     session = await (isLoginOnlyCanary() ? withLoginOnlyRequestPhase(() => auth()) : auth());
   } catch {
+    noteSessionReadFailed();
     session = null;
   }
 
