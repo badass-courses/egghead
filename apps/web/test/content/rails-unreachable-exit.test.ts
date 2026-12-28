@@ -140,7 +140,7 @@ vi.mock("../../src/coursebuilder/auth-config", () => ({
   isGithubAuthConfigured: () => false,
 }));
 vi.mock("../../src/server/self-service-sign-in", () => ({ signInEmailAction: vi.fn() }));
-vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+vi.mock("next/cache", () => ({ io: async () => undefined, cacheLife: vi.fn(), cacheTag: vi.fn() }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers({ host: "egghead.io", origin: "https://egghead.io" }),
 }));
