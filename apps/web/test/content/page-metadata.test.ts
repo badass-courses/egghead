@@ -104,11 +104,12 @@ it("every page is in one of the lists", () => {
 });
 
 // Every page without its own would get them, the private ones too.
-it("the layout around all pages says nothing about search and names no address", async () => {
+it("the layout around all pages says nothing about search or sharing and names no address", async () => {
   const { metadata } = await import("../../src/app/layout");
   expect(metadata).not.toHaveProperty("robots");
   expect(metadata).not.toHaveProperty("alternates");
-  expect(metadata).not.toHaveProperty("openGraph.url");
+  expect(metadata).not.toHaveProperty("openGraph");
+  expect(metadata).not.toHaveProperty("twitter");
 });
 
 describe("a public page has a title, a description and an address of its own", async () => {
