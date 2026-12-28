@@ -410,10 +410,12 @@ const plainPage = (query: Record<string, string> = {}) =>
   render(<Pricing searchParams={Promise.resolve(query)} />);
 /** Where the page's link to the other kind of plan leads, followed as a buyer would. */
 function otherPlans(html: string) {
-  const [, link] = /(?:for a team|for you)\? <a class="underline" href="([^"]+)"/.exec(html) ?? [];
+  const picker = html.match(/<nav aria-label="Membership type"[^>]*>(.*?)<\/nav>/)?.[1];
+  const link = picker?.match(/<a [^>]*href="([^"]+)"/)?.[1];
   if (!link) throw new Error("No link to the other plans");
-  const query = Object.fromEntries(new URL(link.replaceAll("&amp;", "&"), origin).searchParams);
-  return render(<Pricing searchParams={Promise.resolve(query)} />);
+  const url = new URL(link.replaceAll("&amp;", "&"), origin);
+  expect(url.origin + url.pathname).toBe(new URL("/pricing", origin).href);
+  return render(<Pricing searchParams={Promise.resolve(Object.fromEntries(url.searchParams))} />);
 }
 const memberForm = 'name="priceId" value="egghead-pro-';
 describe("plain pricing", () => {
@@ -443,8 +445,8 @@ describe("plain pricing", () => {
       expect(html).toContain(`value="egghead-pro-${plan}"`);
     expect(html).toContain("$150");
     expect(html).toContain('id="native-signup-email"');
-    expect(html).toContain(`Buying for a team? <a class="underline" href="${TEAM_PRICING}">`);
-    expect(html).not.toContain("Just for you?");
+    expect(html).toContain(`href="${TEAM_PRICING}">My team</a>`);
+    expect(html).toMatch(/aria-current="page"[^>]*>Just me<\/span>/);
   });
 
   it.each([
@@ -522,7 +524,7 @@ describe("plain pricing", () => {
     const html = await plainPage();
     expect(html).toBe(await page({ checkout: "individual" }));
     expect(html).toContain("Your account already has access.");
-    expect(html).not.toContain("Buying for a team?");
+    expect(html).not.toContain('aria-label="Membership type"');
   });
 
   it("takes someone to the team plans and back with their plan and lesson", async () => {
@@ -530,7 +532,7 @@ describe("plain pricing", () => {
     const team = await otherPlans(await plainPage(query));
     expect(team).toContain("Team Pro");
     expect(team).toContain("US$50.00 every month");
-    expect(team).not.toContain("Buying for a team?");
+    expect(team).toMatch(/aria-current="page"[^>]*>My team<\/span>/);
     const back = await otherPlans(team);
     expect(back === (await plainPage(query))).toBe(true);
     expect(back).toContain('aria-label="$25 total');
@@ -540,15 +542,16 @@ describe("plain pricing", () => {
       true,
     );
     // Not beside a notice that leaves no plan to choose.
-    expect(await page({ error: "checkout-pending" })).not.toContain("Just for you?");
+    expect(await page({ error: "checkout-pending" })).not.toContain('aria-label="Membership type"');
   });
 
-  it("offers no team plans to someone who has a team", async () => {
+  it("offers team plans to a signed-in buyer, but not to someone who has a team", async () => {
     f.user.mockResolvedValue(owner);
+    expect(await plainPage()).toContain("Buying for a team?");
     f.team.mockResolvedValue({ id: "team" });
     const html = await plainPage();
     expect(html).toContain(memberForm + 'annual"');
-    expect(html).not.toContain("Buying for a team?");
+    expect(html).not.toContain('aria-label="Membership type"');
     expect(await page()).toContain("Your account already has access.");
   });
 
@@ -571,7 +574,7 @@ describe("plain pricing", () => {
     const guest = await plainPage();
     expect(guest).toContain("$150");
     expect(guest).toContain('id="native-signup-email"');
-    expect(guest).not.toContain("for a team?");
+    expect(guest).not.toContain('aria-label="Membership type"');
     // Away from egghead.io, only the full address sells.
     vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
     expect(await plainPage()).toContain("New memberships are closed.");
@@ -581,7 +584,7 @@ describe("plain pricing", () => {
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
     const html = await plainPage();
     expect(html).toContain("New membership sales are paused.");
-    expect(html).not.toContain("for a team?");
+    expect(html).not.toContain('aria-label="Membership type"');
     expect(f.products).not.toHaveBeenCalled();
   });
 });
