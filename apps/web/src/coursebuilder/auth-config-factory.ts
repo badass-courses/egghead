@@ -3,6 +3,7 @@ import type { NextAuthConfig } from "next-auth";
 import { signInEmailRefusal } from "@egghead/core/email-identity";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 
+import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import {
   GITHUB_EMAIL_UNVERIFIED_ERROR,
   GITHUB_NO_MEMBER_ERROR,
@@ -26,6 +27,16 @@ type CreateAuthConfigOptions = {
 };
 
 /**
+ * Auth.js's own normalizer folds a full-width address into its plain twin, so
+ * the refusal in `signIn` would never see what was typed. Ours keeps it.
+ */
+function keepTypedEmail(provider: NextAuthConfig["providers"][number]) {
+  return typeof provider !== "function" && provider.type === "email"
+    ? { normalizeIdentifier: normalizeBetaAuthEmail, ...provider }
+    : provider;
+}
+
+/**
  * Build the egghead Auth.js config from its parts.
  *
  * Kept free of database and env imports so the account-linking contract can
@@ -43,7 +54,7 @@ export function createAuthConfig({
 }: CreateAuthConfigOptions) {
   return {
     adapter,
-    providers,
+    providers: providers.map(keepTypedEmail),
     events: {
       signIn: async ({ user }) => {
         if (!user.id || !onSignIn) return;

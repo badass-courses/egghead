@@ -90,4 +90,31 @@ assert.deepEqual(
   "every next pin must equal apps/web's; change them together",
 );
 console.log(`Next ${web.next} is pinned the same in both apps and the workspace override`);
+// One Auth.js everywhere, for the same reason: these two packages ask for an
+// exact older copy.
+const authPins = z.object({
+  dependencies: z.object({ "next-auth": z.string(), "@auth/core": z.string() }),
+});
+const authPinsOf = (file: string) => {
+  const { dependencies } = authPins.parse(JSON.parse(rootFile(file)));
+  return { nextAuth: dependencies["next-auth"], core: dependencies["@auth/core"] };
+};
+const workspaceOverride = (name: string) =>
+  rootFile("pnpm-workspace.yaml")
+    .split("\n")
+    .find((line) => line.startsWith(`  "${name}": `))
+    ?.split('"')[3];
+const webAuth = authPinsOf("apps/web/package.json");
+assert.deepEqual(
+  {
+    builder: authPinsOf("apps/builder-egghead/package.json"),
+    override: {
+      nextAuth: workspaceOverride("@coursebuilder/next>next-auth"),
+      core: workspaceOverride("@coursebuilder/ui>@auth/core"),
+    },
+  },
+  { builder: webAuth, override: webAuth },
+  "every next-auth and @auth/core pin must equal apps/web's; change them together",
+);
+console.log(`next-auth ${webAuth.nextAuth} is pinned the same everywhere`);
 console.log("CourseBuilder v3 auth and form boundaries passed (offline)");

@@ -32,7 +32,7 @@ export const maxDuration = 300;
 
 /** Core's error redirect, for a refusal Core never sees. */
 function loginErrorResponse(request: Request, error: string) {
-  // Mirror next-auth@5.0.0-beta.25 reqWithEnvURL (not publicly exported):
+  // Mirror next-auth@5.0.0-beta.32 reqWithEnvURL (not publicly exported):
   // select with ?? first, then keep the request origin if it is empty.
   // Core's Verification catch uses this origin, not forwarded headers.
   const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];

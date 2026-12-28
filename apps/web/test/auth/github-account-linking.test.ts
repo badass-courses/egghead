@@ -197,6 +197,7 @@ async function signInWithGithub(
   config: TestAuthConfig,
   jar: CookieJar,
   identity: FakeGithubIdentity,
+  issuer?: string,
 ) {
   const token = await csrfToken(config, jar);
   const start = await authRequest(config, jar, "/signin/github", {
@@ -210,6 +211,7 @@ async function signInWithGithub(
   const callbackParams = new URLSearchParams({ code: "fake-github-code" });
   const state = authorizeUrl.searchParams.get("state");
   if (state) callbackParams.set("state", state);
+  if (issuer) callbackParams.set("iss", issuer);
   const callback = await authRequest(config, jar, `/callback/github?${callbackParams}`);
   githubIdentity = null;
 
@@ -306,6 +308,24 @@ void test(name("a verified matching GitHub email links to the existing user"), a
   await signInWithGithub(config, later, verifiedOwner);
   assert.equal(await sessionUserId(config, later), existing);
 });
+
+void test(
+  name("a GitHub answer that names GitHub signs in, and one that names another site does not"),
+  async () => {
+    await store.seedUser(EXISTING_EMAIL);
+    const config = eggheadConfig();
+    const jar = new CookieJar();
+
+    // GitHub may add its own address to the answer as `iss` (RFC 9207).
+    const issuer = "https://github.com/login/oauth";
+    const { landed } = await signInWithGithub(config, jar, verifiedOwner, issuer);
+    assert.equal(landed.pathname, "/profile");
+
+    const foreign = new CookieJar();
+    await signInWithGithub(config, foreign, verifiedOwner, "https://github.example.test");
+    assert.equal(await sessionUserId(config, foreign), null);
+  },
+);
 
 void test(name("a GitHub email differing only in case links to the same user"), async () => {
   const mixedCase = await store.seedUser("Mixed.Case@Example.test");
