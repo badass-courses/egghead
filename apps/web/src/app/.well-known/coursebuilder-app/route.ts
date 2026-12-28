@@ -15,7 +15,6 @@ export function GET(request: Request) {
     },
     capabilities: {
       content: {
-        api: "/api",
         coursebuilder: "/api/coursebuilder",
       },
       phase0: {
@@ -30,7 +29,6 @@ export function GET(request: Request) {
     },
     _links: {
       self: "/.well-known/coursebuilder-app",
-      api: "/api",
       coursebuilder: "/api/coursebuilder/session",
       currentUser: "/api/current-user",
     },

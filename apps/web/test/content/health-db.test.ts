@@ -1,0 +1,87 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+const io = vi.hoisted(() => ({ connect: vi.fn(), query: vi.fn(), end: vi.fn() }));
+vi.mock("next/server", async (original) => ({
+  ...(await original<typeof import("next/server")>()),
+  connection: async () => undefined,
+}));
+// Only the driver is a stand-in: which database is refused stays real.
+vi.mock("mysql2/promise", () => ({ default: { createConnection: io.connect } }));
+
+import { GET as entry } from "../../src/app/api/route";
+import { GET } from "../../src/app/api/health/db/route";
+
+const HOST = "db-host.connect.psdb.cloud";
+const failure = (message: string, code?: string) =>
+  Object.assign(new Error(message), code ? { code } : {});
+
+beforeEach(() => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("DATABASE_URL", `mysql://some-user:some-password@${HOST}/some-database`);
+  io.query.mockReset().mockResolvedValue([[{ 1: 1 }]]);
+  io.end.mockReset().mockResolvedValue(undefined);
+  io.connect.mockReset().mockResolvedValue({ query: io.query, end: io.end });
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+async function asked() {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const response = await GET();
+  return {
+    status: response.status,
+    body: await response.text(),
+    cache: response.headers.get("cache-control"),
+    log: log.mock.calls.flat(),
+  };
+}
+
+it("says that the database answers, and nothing else", async () => {
+  expect(await asked()).toEqual({ status: 200, body: '{"ok":true}', cache: "no-store", log: [] });
+  expect(io.query).toHaveBeenCalledOnce();
+  expect(io.end).toHaveBeenCalledOnce();
+});
+
+it("says that it doesn't, with the reason's code in the log only", async () => {
+  io.connect.mockRejectedValue(
+    failure(`Access denied for user 'some-user'@'${HOST}'`, "ER_ACCESS_DENIED_ERROR"),
+  );
+  expect(await asked()).toEqual({
+    status: 503,
+    body: '{"ok":false}',
+    cache: "no-store",
+    log: ['{"event":"health.db.failed","code":"ER_ACCESS_DENIED_ERROR"}'],
+  });
+});
+
+it("closes the connection when the question fails", async () => {
+  io.query.mockRejectedValue(failure(`lost ${HOST}`));
+  expect(await asked()).toMatchObject({
+    status: 503,
+    body: '{"ok":false}',
+    log: ['{"event":"health.db.failed","code":null}'],
+  });
+  expect(io.end).toHaveBeenCalledOnce();
+});
+
+it("doesn't ask a database that isn't meant for this site", async () => {
+  vi.stubEnv(
+    "DATABASE_URL",
+    "mysql://some-user:some-password@elsewhere.example.test/some-database",
+  );
+  expect(await asked()).toMatchObject({
+    status: 503,
+    body: '{"ok":false}',
+    log: ['{"event":"health.db.failed","code":null}'],
+  });
+  expect(io.connect).not.toHaveBeenCalled();
+});
+
+it("has no list of addresses at /api", async () => {
+  const response = entry();
+  expect(response.status).toBe(404);
+  expect(await response.text()).toBe("");
+});
