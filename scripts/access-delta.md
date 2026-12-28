@@ -225,7 +225,7 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 **No lift from the block list while an undo runs.** Ask whoever applies lifts (`returned:lift --command apply`) to stop, and wait until they confirm that none is running and that none will be started. Only then start the real run. Tell them when a real run has ended with 0 (everybody has their old access) or 2 (it is through, and some rows need the desk); the table below has both. After any other exit code nobody applies one, also not between two runs. If the undo is given up, Piston says when lifts can go on. The undo starts by ending the seats the import opened for people on the list, and it doesn't open one again when they come off it later. A lift from a sign-in changes nothing here, because it names no Rails account.
 
-**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. The next import gives them back what Rails still has for them. Don't open anything by hand.
+**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. The batches after the lift look at everything again, but what was taken before it isn't given back. The next import gives them back what Rails still has for them. Don't open anything by hand.
 
 Then set these in one shell, the way the import had them when it was applied:
 

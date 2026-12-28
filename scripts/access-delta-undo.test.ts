@@ -2335,6 +2335,57 @@ void describe(
       }, Promise.resolve());
     });
 
+    void test("somebody lifted before their batch keeps what the import gave them for what they lost", async () => {
+      const mine = grant("mine", { userId: "p1" });
+      const cases: [string, readonly Row[], Row][] = [
+        ["a grant of their own", [], grant("given", { userId: "p1" })],
+        [
+          "a grant of their team",
+          [seat("s1", "p1", "t1")],
+          grant("given", { organizationId: "t1" }),
+        ],
+      ];
+      await cases.reduce(async (previous, [what, seats, given]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const world = (grants: readonly Row[]): World => ({
+          egghead_User: [person("p1")],
+          egghead_Organization: [team("t1")],
+          egghead_OrganizationMembership: seats,
+          egghead_Entitlement: grants,
+        });
+        const rows = await imported(
+          world([mine]),
+          world([{ ...mine, metadata: { seen: true } }, given]),
+        );
+        // Somebody ends their old grant after the import, so the undo leaves it alone.
+        await query("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id = 'mine'", [PAST]);
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual(
+          [start.blockedPeople, start.open.remove, start.kept],
+          [["p1"], 1, []],
+          what,
+        );
+        assert.deepEqual(
+          [progress.written, end?.blockedPeople, end?.open.remove],
+          [0, [], 0],
+          what,
+        );
+        assert.deepEqual(
+          end?.kept.map(({ id }) => id),
+          ["given"],
+          what,
+        );
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
     void test("a seat of an account that is gone ends, also in a team in use", async () => {
       const world = (seats: readonly Row[]): World => ({
         egghead_User: [person("p1"), person("p2"), person("p3")],
