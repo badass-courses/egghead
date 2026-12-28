@@ -221,8 +221,12 @@ it.each([
   await vi.advanceTimersByTimeAsync(200);
   expect(request.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
   expect(header()).toEqual(MEMBER);
-  // A minute after it began, the next one goes out, and counts.
-  await vi.advanceTimersByTimeAsync(MINUTE);
+  // The minute counts from its start, 10.1 seconds ago, and not from its end.
+  await vi.advanceTimersByTimeAsync(MINUTE - 10_200);
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  // Then the next one goes out, and counts.
+  await vi.advanceTimersByTimeAsync(200);
   request.mockResolvedValueOnce(nobody());
   window.dispatchEvent(new Event("focus"));
   await vi.advanceTimersByTimeAsync(5);
