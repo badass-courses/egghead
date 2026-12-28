@@ -3747,7 +3747,9 @@ void describe(
           const sha = await planShaIn(out);
           const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
           const ordered = plan.ops.toSorted((a, b) => (a.key < b.key ? -1 : 1));
-          // Another writer holds this row. The batch that writes it must stop, no other one.
+          // Another writer holds this row. The batch that writes it must stop. A batch before it
+          // that locks other grants may stop too: MySQL can count a table this small wrong, and
+          // then it reads the whole index to find a few ids, and waits for every row on the way.
           const held = ids.seatEntitlement("9001", "8001");
           const heldAt = ordered.findIndex(
             (op) =>
@@ -3755,17 +3757,25 @@ void describe(
               ("entitlementId" in op && op.entitlementId === held),
           );
           assert.ok(heldAt >= 0, "the plan writes the held row");
-          const written = Math.floor(heldAt / size) * size;
-          assert.equal(written > 0, size === 10, "the batch the title says");
-          const storedRows = (ops: readonly DeltaOp[]) =>
-            Promise.all(
-              undoForOps(plan.undoRows ?? [], ops).map(({ table, id }) =>
-                query(`SELECT * FROM ${table} WHERE id = ?`, [id]),
+          const batchOf = (index: number) => Math.floor(index / size) * size;
+          const firstGrant = ordered.findIndex(
+            (op) => "entitlement" in op || "entitlementId" in op,
+          );
+          const [least, most] = [batchOf(firstGrant), batchOf(heldAt)];
+          assert.equal(least > 0, size === 10, "the batch the title says");
+          const storedRows = async (ops: readonly DeltaOp[]) =>
+            new Map(
+              await Promise.all(
+                undoForOps(plan.undoRows ?? [], ops).map(
+                  async ({ table, id }) =>
+                    [
+                      `${table} ${id}`,
+                      await query(`SELECT * FROM ${table} WHERE id = ?`, [id]),
+                    ] as const,
+                ),
               ),
             );
-          const earlier = ordered.slice(0, written);
-          const later = ordered.slice(written);
-          const [earlierBefore, laterBefore] = [await storedRows(earlier), await storedRows(later)];
+          const rowsAtStart = await storedRows(ordered);
           await holder.beginTransaction();
           await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [held]);
           await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
@@ -3781,15 +3791,20 @@ void describe(
             .object({ appliedOps: z.number(), totalOps: z.number() })
             .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
           assert.equal(totalOps, ordered.length);
-          assert.equal(appliedOps, written, "every batch before the held row, and no more");
-          assert.deepEqual(await storedRows(later), laterBefore, "nothing of the stopped batch");
-          if (written === 0) assert.deepEqual(await checksum(), rowsBefore);
-          else
-            assert.notDeepEqual(
-              await storedRows(earlier),
-              earlierBefore,
-              "the ones before it stay",
+          assert.equal(appliedOps, batchOf(appliedOps), "whole batches only");
+          assert.ok(
+            least <= appliedOps && appliedOps <= most,
+            `${appliedOps} applied, not ${least} to ${most}`,
+          );
+          for (const [row, stored] of await storedRows(ordered.slice(0, appliedOps)))
+            assert.notDeepEqual(stored, rowsAtStart.get(row), `${row}: the batches before it stay`);
+          for (const [row, stored] of await storedRows(ordered.slice(appliedOps)))
+            assert.deepEqual(
+              stored,
+              rowsAtStart.get(row),
+              `${row}: nothing from the stopped batch on`,
             );
+          if (appliedOps === 0) assert.deepEqual(await checksum(), rowsBefore);
           const resumed = await resume(file, out, ["--expect-plan", sha]);
           assert.equal(resumed.code, 0, resumed.stderr);
           // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
