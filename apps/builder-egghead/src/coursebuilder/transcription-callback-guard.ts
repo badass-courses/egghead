@@ -36,7 +36,7 @@ export function isTranscriptionCallback(url: string) {
 
 type Handler<T> = (req: NextRequest, arg?: T) => Promise<Response> | Response
 
-const refuse = (reason: string) => {
+const refuse = (reason: 'no_secret' | 'bad_signature') => {
 	console.error(
 		JSON.stringify({ event: 'transcription.callback.refused', reason }),
 	)
@@ -56,9 +56,8 @@ export function verifyTranscriptionCallbacks<T>(
 		if (!isTranscriptionCallback(req.url)) return handler(req, arg)
 
 		const secret = getCallbackSecret()
-		if (!secret) {
-			return refuse('no callback secret configured (NEXTAUTH_SECRET)')
-		}
+		// NEXTAUTH_SECRET isn't set.
+		if (!secret) return refuse('no_secret')
 		const { searchParams } = new URL(req.url)
 		// Core reads the first videoResourceId too, so both check the same id.
 		const videoResourceId = searchParams.get('videoResourceId') ?? ''
@@ -70,7 +69,8 @@ export function verifyTranscriptionCallbacks<T>(
 				searchParams.get('exp'),
 			)
 		) {
-			return refuse('missing, invalid or expired signature')
+			// Missing, wrong or expired.
+			return refuse('bad_signature')
 		}
 		return handler(req, arg)
 	}

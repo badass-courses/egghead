@@ -33,7 +33,7 @@ export async function POST(request: NextRequest) {
 		console.error(
 			JSON.stringify({
 				event: 'transcription.callback.refused',
-				reason: 'not the exact callback address',
+				reason: 'other_address',
 			}),
 		)
 	return closed()

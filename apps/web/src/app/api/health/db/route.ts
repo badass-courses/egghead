@@ -1,6 +1,10 @@
 import { connection } from "next/server";
 import { createLocalMysqlConnection } from "../../../../db/local-docker";
 
+/** For all of it. The three connects alone may take 10 seconds, and a server that accepts
+ * one can still stop talking at any point after that. */
+const LIMIT_MS = 12_000;
+
 /** Whether the database answers, and nothing else: anyone can ask. */
 export async function GET() {
   await connection();
@@ -12,12 +16,23 @@ export async function GET() {
 }
 
 async function databaseAnswers() {
-  let database: Awaited<ReturnType<typeof createLocalMysqlConnection>> | null = null;
-  try {
-    database = await createLocalMysqlConnection();
+  let tooLong: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    const error = Object.assign(new Error("No answer in time"), { code: "NO_ANSWER_IN_TIME" });
+    tooLong = setTimeout(() => reject(error), LIMIT_MS);
+  });
+  const opening = createLocalMysqlConnection();
+  const ask = async () => {
+    const database = await opening;
     await database.query("SELECT 1");
+    await database.end().catch(() => undefined);
+  };
+  try {
+    await Promise.race([ask(), limit]);
     return true;
   } catch (error) {
+    // Not `end`: it would wait behind the question. A connection that opens late goes too.
+    void opening.then((database) => database.destroy()).catch(() => undefined);
     // The code only: a driver's message can carry the address or the user.
     const code = error instanceof Error && "code" in error ? error.code : null;
     console.error(
@@ -25,6 +40,6 @@ async function databaseAnswers() {
     );
     return false;
   } finally {
-    await database?.end().catch(() => undefined);
+    clearTimeout(tooLong);
   }
 }
