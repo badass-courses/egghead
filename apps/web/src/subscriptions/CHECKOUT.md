@@ -510,6 +510,22 @@ says which check it was:
 | `old-site-unread`    | The old-site check failed. Look it up by hand.                                                                                                                                                                                                    |
 | `imported-access`    | They have old-site access already.                                                                                                                                                                                                                |
 
+**How Support hears of it.** The alarm is `alert=paid-checkout-without-access`. It is
+logged on the first delivery that holds the order. If the delivery keeps failing
+instead, it is logged after the last try, 4 to 10 minutes later. A watch reads every
+`alert=` line and mails Support and the engineers, usually within 7 minutes. If the
+watch can't read the logs, that is reported too, and the lines it missed are mailed
+once it can. Every held order gets a line, and a second one is mailed as well.
+
+The mail names the alert, not the person. Find the `checkout-held` line at that time,
+and with its `sessionSuffix` the payment in Stripe.
+
+**What the member sees meanwhile.** The page after the payment thanks them and says
+we're activating their membership. After 30 seconds it says that this is taking longer
+than usual, that they don't need to pay again, and shows Support's link with the
+reference that matches the alarm. They get no email from us about it, so write to them
+first. Pricing sells them nothing more until it is settled.
+
 Deploy builder before web for any change that adds a field to a builder
 membership request (`lapsedReturner` on `checkout`, for one). The builder
 parses requests strictly, so web on the new request against an older
