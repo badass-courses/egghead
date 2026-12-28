@@ -816,15 +816,19 @@ async function start(
   /** The buyer submits the reviewed team form, for these seats. */
   async function click(
     seats = quantity,
-    options: { route?: "rails" | "cb_new" | "existing_cb_account"; pinned?: string } = {},
+    options: {
+      route?: "rails" | "cb_new" | "existing_cb_account";
+      pinned?: string;
+      native?: boolean;
+    } = {},
   ) {
     const selected = quoteFor(seats, options.pinned);
     if (signedIn) {
-      // Production sells only to an imported, verified account.
-      await pool.query(
-        "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
-        ["rails-" + id, userId],
-      );
+      if (!options.native)
+        await pool.query(
+          "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
+          ["rails-" + id, userId],
+        );
       fixture.route.mockResolvedValue({ kind: options.route ?? "existing_cb_account" });
       return openTeamCheckout({
         buyer: { user: { id: userId, email } },
@@ -924,12 +928,13 @@ async function start(
     });
     return { token, sessionId, reservation };
   }
-  /** The same signed-in buyer starts an individual checkout. */
-  async function buyIndividual() {
-    await pool.query(
-      "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
-      ["rails-" + id, userId],
-    );
+  /** The same signed-in buyer starts an individual checkout. `native`: with no Rails id. */
+  async function buyIndividual(account: "imported" | "native" = "imported") {
+    if (account === "imported")
+      await pool.query(
+        "UPDATE egghead_User SET fields=JSON_SET(fields,'$.legacyRailsUserId',?) WHERE id=?",
+        ["rails-" + id, userId],
+      );
     return createMembershipCheckout({
       user: { id: userId, email },
       offer: "individual",
@@ -2136,8 +2141,11 @@ for (const customer of ["saved", "new"] as const) {
   const pending = { status: "refused", reason: "checkout-pending" };
   /** The individual order got past its reservation, as far as Stripe's create:
    * this fixture models only the first order, so that create is refused. */
-  const reachesIndividualCreate = async (checkout: Checkout) => {
-    const result = await checkout.buyIndividual().catch((error: unknown) => error);
+  const reachesIndividualCreate = async (
+    checkout: Checkout,
+    account?: Parameters<Checkout["buyIndividual"]>[0],
+  ) => {
+    const result = await checkout.buyIndividual(account).catch((error: unknown) => error);
     expect(result).not.toEqual(pending);
     expect(checkout.creates()).toBe(2);
     expect(await checkout.marker()).toMatchObject({ version: 2, productId: PRO_PRODUCT });
@@ -2154,6 +2162,21 @@ for (const customer of ["saved", "new"] as const) {
     }
     expect(checkout.closes()).toBe(1);
     expect((await checkout.intentRow())?.state).toBe("pay_expired");
+  });
+  it(`a ${buyer} the old site never had reaches the individual payment, unless it bills the address`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    fixture.route.mockResolvedValue({ kind: "rails", reason: "live_rails_subscription" });
+    expect(await checkout.buyIndividual("native")).toEqual({
+      status: "refused",
+      reason: "billing-elsewhere",
+    });
+    expect(checkout.creates()).toBe(1);
+    fixture.route.mockResolvedValue({ kind: "existing_cb_account" });
+    await reachesIndividualCreate(checkout, "native");
+  });
+  it(`a ${buyer} the old site never had can come back to their team checkout`, async () => {
+    const checkout = await start("annual", 5, false, customer);
+    expect(await checkout.click(5, { native: true })).toBe(CHECKOUT_URL);
   });
   it(`a ${buyer} whose team card was declined has it closed, then reaches the individual payment`, async () => {
     const checkout = await start("annual", 5, false, customer);
