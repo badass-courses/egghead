@@ -33,8 +33,12 @@ const ending = async (work: Promise<unknown>) =>
     pause(4000, "never"),
   ]);
 
+/** This process's own count, so nothing the server does can change it. */
+const openSockets = () =>
+  process.getActiveResourcesInfo().filter((kind) => kind === "TCPSocketWrap").length;
+
 const cases: Record<string, () => Promise<unknown>> = {
-  "login goes quiet": async () => ending(open(200)),
+  "login goes quiet": async () => ending(open(1000)),
   "nothing to do": async () => {
     closeNow(await open());
     return "closed";
@@ -69,12 +73,13 @@ const cases: Record<string, () => Promise<unknown>> = {
     await pause(50);
     closeNow(connection);
     connection.release();
-    return `${String(await asked)}, next ${String(await next)}`;
+    return `${String(await asked)}, next ${String(await next)}, ${openSockets()} open`;
   },
 };
 
 const result = await cases[name]?.();
 // A second error would come now.
 await pause(100);
-console.log(JSON.stringify(result));
+const left = name.includes("pool") ? 0 : openSockets();
+console.log(JSON.stringify(left ? `${String(result)}, ${left} left open` : result));
 process.exit(0);

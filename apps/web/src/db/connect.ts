@@ -97,33 +97,29 @@ export async function connectWithRetries(
   { tries, budgetMs }: ConnectPlan,
 ): Promise<mysql.Connection> {
   let socket: Socket | undefined;
-  let over = false;
+  const over = new AbortController();
   const limit = setTimeout(() => {
-    over = true;
+    over.abort();
     console.warn(
       `[egghead-db] warning=login-too-long ${JSON.stringify({ limitMs: budgetMs, build: building() })}`,
     );
     // Never without an error, see `closeNow`.
     socket?.destroy(tooLong());
   }, budgetMs);
-  /** As mysql2 opens it. It asks once for each connection, and keeps this one to itself. */
-  const stream = () => {
-    socket = openSocket({
-      host: options.host,
-      port: options.port ?? 3306,
-      noDelay: true,
-      keepAlive: true,
-    });
+  /** As mysql2 opens it, with the address it worked out: `options` may hold a `uri` instead. It
+   * asks once for each connection, and keeps this one to itself. */
+  const stream = ({ config: { host, port } }: { config: { host: string; port: number } }) => {
+    socket = openSocket({ host, port, noDelay: true, keepAlive: true });
     return socket;
   };
   const connect = async (index: number): Promise<mysql.Connection> => {
     const now = tries[index];
     if (!now) throw new Error("A connect needs at least one try");
-    if (over) throw tooLong();
+    if (over.signal.aborted) throw tooLong();
     try {
       return await mysql.createConnection({ ...options, stream, connectTimeout: now.limitMs });
     } catch (error) {
-      if (over) throw tooLong();
+      if (over.signal.aborted) throw tooLong();
       const code = lostConnect(error);
       const left = tries.length - index - 1;
       if (!code || left === 0) throw error;
@@ -132,7 +128,8 @@ export async function connectWithRetries(
         `[egghead-db] warning=connect-retry ${JSON.stringify({ code, left, build: building() })}`,
       );
     }
-    await pause(spread(now.pauseMs));
+    // The limit ends a pause early, and then the next try says so.
+    await pause(spread(now.pauseMs), undefined, { signal: over.signal }).catch(() => undefined);
     return connect(index + 1);
   };
   try {

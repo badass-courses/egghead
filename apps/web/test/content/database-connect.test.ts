@@ -24,7 +24,15 @@ vi.mock("next/server", async (original) => ({
 // A lost connect gets two more tries. The server here is a real one on a real port, so
 // mysql2 and the network decide what each failure looks like.
 
-type Answer = "greet" | "quiet login" | "silent" | "hang up" | "stall" | "bad tls" | "tls";
+type Answer =
+  | "greet"
+  | "quiet login"
+  | "silent"
+  | "hang up"
+  | "stall"
+  | "bad tls"
+  | "tls"
+  | "tls, quiet login";
 const PASSWORD = "synthetic";
 const plan = (...limits: number[]) => ({
   tries: limits.map((limitMs) => ({ limitMs, pauseMs: 1 })),
@@ -72,8 +80,9 @@ function tlsGreeting() {
   return Buffer.concat([Buffer.from([body.length, 0, 0, 0]), body]);
 }
 
-/** Takes the login over TLS, whoever it is, and closes at the next word, or says nothing more. */
-function greetOverTls(socket: Socket, quiet: boolean) {
+/** Takes the login over TLS, whoever it is, and closes at the next word, or says nothing more:
+ * from the login on, or after it. */
+function greetOverTls(socket: Socket, quiet: false | "login" | "statement", login: () => void) {
   socket.write(tlsGreeting());
   socket.once("data", (asked: Buffer) => {
     socket.pause();
@@ -82,6 +91,8 @@ function greetOverTls(socket: Socket, quiet: boolean) {
     const secure = new TLSSocket(socket, { isServer: true, ...ANONYMOUS });
     secure.on("error", () => {});
     secure.once("data", () => {
+      login();
+      if (quiet === "login") return;
       secure.write(Buffer.from([7, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]));
       secure.once("data", () => {
         if (!quiet) secure.end();
@@ -97,6 +108,8 @@ async function database(...answers: Answer[]) {
   /** What the server does with a statement. */
   const behaviour = { dropStatements: false, ignoreGoodbye: false, ignoreStatements: false };
   let connects = 0;
+  /** Clients that answered a greeting the server then says nothing to. */
+  let unanswered = 0;
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.on("error", () => {});
@@ -108,15 +121,18 @@ async function database(...answers: Answer[]) {
     if (answer === "silent") return;
     if (answer === "quiet login") {
       socket.write(tlsGreeting());
-      socket.resume();
+      socket.once("data", () => (unanswered += 1));
       return;
     }
     if (answer === "hang up") {
       socket.end();
       return;
     }
-    if (answer === "tls") {
-      greetOverTls(socket, behaviour.ignoreStatements);
+    if (answer === "tls" || answer === "tls, quiet login") {
+      const quiet = behaviour.ignoreStatements && "statement";
+      greetOverTls(socket, answer === "tls" ? quiet : "login", () => {
+        if (answer !== "tls") unanswered += 1;
+      });
       return;
     }
     if (answer === "stall") {
@@ -171,8 +187,13 @@ async function database(...answers: Answer[]) {
   open.push({ server, sockets });
   /** The server resets the connection it has had longest, without a goodbye. */
   const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.resetAndDestroy();
+  /** Nothing more is read, as if the network were gone. */
+  const goDeaf = () => {
+    for (const socket of sockets) socket.pause();
+  };
   /** How many of the first clients still have their end open. One that only said goodbye takes
-   * these bytes. One that is gone answers the first ones with a reset, and the second fail. */
+   * these bytes. One that is gone answers the first ones with a reset, and the second fail.
+   * No proof over TLS: there the bytes themselves can make a client hang up. */
   const stillThere = async (first = sockets.size, rounds = 20): Promise<number> => {
     const left = [...sockets].slice(0, first).filter((socket) => !socket.destroyed);
     if (!left.length || !rounds) return left.length;
@@ -185,6 +206,8 @@ async function database(...answers: Answer[]) {
     statements,
     behaviour,
     connects: () => connects,
+    unanswered: () => unanswered,
+    goDeaf,
     dropOldest,
     stillThere,
     server,
@@ -316,11 +339,13 @@ it("ends all tries together at the limit, however the server spent the time", as
 
 it("starts no try when the limit came during the pause", async () => {
   const db = await database("hang up", "greet");
-  const tries = [150, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
+  // Longer than a test may take, so the limit has to end the pause as well.
+  const tries = [60_000, 0].map((pauseMs) => ({ limitMs: 5000, pauseMs }));
   await expect(
-    connectWithRetries(options(await db.listen()), { tries, budgetMs: 100 }),
+    connectWithRetries(options(await db.listen()), { tries, budgetMs: 1000 }),
   ).rejects.toMatchObject(TOO_LONG);
   expect(db.connects()).toBe(1);
+  expect(warnings.mock.calls).toEqual([line("PROTOCOL_CONNECTION_LOST", 1), tooLongLine(1000)]);
 });
 
 it("a login that took its time leaves no limit behind", async () => {
@@ -344,6 +369,13 @@ const until = async (ready: () => boolean): Promise<void> => {
   await until(ready);
 };
 
+/** So many connects arrive, and after a while there is still not one more. */
+const only = async (db: { connects: () => number }, count: number) => {
+  await until(() => db.connects() >= count);
+  await pause(100);
+  expect(db.connects()).toBe(count);
+};
+
 it.each(["", "?sslaccept=strict"])(
   "a login that goes quiet ends at the connect's own limit, and the connection is gone %s",
   async (tls) => {
@@ -355,8 +387,8 @@ it.each(["", "?sslaccept=strict"])(
     holdClocks();
     let status = 0;
     const asked = health().then((response) => (status = response.status));
-    await until(() => db.connects() === 1);
-    await pause(50);
+    // The client has had the greeting, so mysql2's own limit is over.
+    await until(() => db.unanswered() === 1);
     await vi.advanceTimersByTimeAsync(LIVE_PLAN.budgetMs - 1);
     await pause(50);
     expect(status).toBe(0);
@@ -374,6 +406,29 @@ it.each(["", "?sslaccept=strict"])(
     expect(await db.stillThere()).toBe(0);
   },
 );
+
+it("a build's logins that go quiet end at the build's limit, and the next one gets a turn", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database(
+    ...Array.from({ length: BUILD_OPEN }, () => "quiet login" as const),
+    "greet",
+  );
+  const port = await db.listen();
+  // The turns keep a clock of their own, so nobody goes ahead without one here.
+  holdClocks();
+  const quiet = Array.from({ length: BUILD_OPEN }, async () =>
+    expect(connectMysql(options(port))).rejects.toMatchObject(TOO_LONG),
+  );
+  await until(() => db.unanswered() === BUILD_OPEN);
+  const next = connectMysql(options(port));
+  await vi.advanceTimersByTimeAsync(BUILD_PLAN.budgetMs - 1);
+  await only(db, BUILD_OPEN);
+  await vi.advanceTimersByTimeAsync(1);
+  await Promise.all(quiet);
+  (await next).destroy();
+  expect(db.connects()).toBe(BUILD_OPEN + 1);
+  expect(warnings.mock.calls).toEqual(quiet.map(() => tooLongLine(38_000, true)));
+});
 
 it("the health check closes a connection whose question hangs, and doesn't wait for a goodbye", async () => {
   const db = await database("greet");
@@ -403,6 +458,7 @@ it.each([
   await goodbye(connection);
   await until(() => vi.getTimerCount() === 0);
   expect(await db.stillThere()).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("a save that hangs loses its connection for good, and the next one gets its place", async () => {
@@ -430,15 +486,17 @@ const runFile = promisify(execFile);
 const child = fileURLToPath(new URL("database-close.child.ts", import.meta.url));
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
 it.each([
-  ["login goes quiet", "quiet login", "DATABASE_LOGIN_TOO_LONG"],
-  ["nothing to do", "tls", "closed"],
-  ["closed twice", "tls", "closed"],
-  ["a statement hangs", "tls", "CONNECTION_CLOSED_HERE"],
-  ["a statement hangs, and we say goodbye", "tls", "CONNECTION_CLOSED_HERE, done, closed 1"],
-  ["a statement hangs in a pool of one", "tls", "CONNECTION_CLOSED_HERE, next done"],
+  ["login goes quiet", "quiet login", "DATABASE_LOGIN_TOO_LONG", 1],
+  ["login goes quiet", "tls, quiet login", "DATABASE_LOGIN_TOO_LONG", 1],
+  ["nothing to do", "tls", "closed", 0],
+  ["closed twice", "tls", "closed", 0],
+  ["a statement hangs", "tls", "CONNECTION_CLOSED_HERE", 0],
+  ["a statement hangs, and we say goodbye", "tls", "CONNECTION_CLOSED_HERE, done, closed 1", 0],
+  // The next one's connection is the one that is open.
+  ["a statement hangs in a pool of one", "tls", "CONNECTION_CLOSED_HERE, next done, 1 open", 0],
 ] as const)(
-  "over TLS the process lives on: %s",
-  async (what, answer, result) => {
+  "over TLS the process lives on, and nothing stays open: %s (%s)",
+  async (what, answer, result, unanswered) => {
     const db = await database(answer);
     db.behaviour.ignoreGoodbye = true;
     db.behaviour.ignoreStatements = true;
@@ -450,6 +508,7 @@ it.each([
       { cwd: repo },
     );
     expect(JSON.parse(stdout)).toBe(result);
+    expect(db.unanswered()).toBe(unanswered);
   },
   20_000,
 );
@@ -541,13 +600,6 @@ it("pauses without Math.random, which would stop a prerender, and says it was a 
   expect(warnings.mock.calls).toEqual([line("PROTOCOL_CONNECTION_LOST", 2, true)]);
 });
 
-/** So many connects arrive, and after a while there is still not one more. */
-const only = async (db: { connects: () => number }, count: number) => {
-  await until(() => db.connects() >= count);
-  await pause(100);
-  expect(db.connects()).toBe(count);
-};
-
 it("a build opens a few connections at a time, and each one that closes lets the next in", async () => {
   vi.stubEnv("NEXT_PHASE", "phase-production-build");
   const db = await database("greet");
@@ -596,6 +648,42 @@ it.each([
     last.destroy();
   },
 );
+
+it("a turn from a connection we close for good counts once", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("greet");
+  db.behaviour.ignoreGoodbye = true;
+  const port = await db.listen();
+  const connect = async () => connectMysql(options(port));
+  const held = await Promise.all(Array.from({ length: BUILD_OPEN }, connect));
+  const waiting = Array.from({ length: 3 }, connect);
+  held[0]?.destroy();
+  await only(db, BUILD_OPEN + 1);
+  db.behaviour.ignoreGoodbye = false;
+  for (const connection of held.slice(1)) connection.destroy();
+  for (const connection of await Promise.all(waiting)) connection.destroy();
+});
+
+it("closes a connection for good that can't even send its goodbye", async () => {
+  const db = await database("greet");
+  const connection = await connectMysql(options(await db.listen()));
+  db.goDeaf();
+  // More than the network takes on its way.
+  const asked = expect(
+    connection.query(`SELECT '${"x".repeat(30_000_000)}'`),
+  ).rejects.toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+  await pause(50);
+  connection.destroy();
+  await asked;
+});
+
+it("takes the address from a whole URL, too", async () => {
+  const db = await database("greet");
+  const uri = `mysql://synthetic-user:${PASSWORD}@127.0.0.1:${await db.listen()}/connect_test`;
+  const connection = await connectMysql({ uri });
+  connection.destroy();
+  expect(db.connects()).toBe(1);
+});
 
 it("a visitor's connection is closed for good as well", async () => {
   const db = await database("greet");

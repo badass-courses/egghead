@@ -32,7 +32,8 @@ export function closeNow(connection: Pick<mysql.Connection, "destroy">) {
 }
 
 /** Close the connection for good if the server hasn't within two seconds of our goodbye, and
- * run `closed` once its socket is gone, whoever closed it. */
+ * run `closed` once its socket is gone, whoever closed it. A statement that is still running
+ * when `end` is called has those two seconds as well. */
 export function endForSure(connection: mysql.Connection, closed: () => void) {
   const socket = inside(connection)?.socket;
   // Without a socket to listen to, nobody is made to wait for it.
@@ -48,11 +49,16 @@ export function endForSure(connection: mysql.Connection, closed: () => void) {
     clearTimeout(timer);
     closed();
   });
-  // `destroy` ends the socket. `end` doesn't, and it waits behind a statement that hangs.
-  socket.once("finish", saidGoodbye);
+  // Not the socket's word that all is sent: on a dead network that may never come, and `end`
+  // waits behind a statement that hangs.
   const end = connection.end.bind(connection);
   connection.end = async () => {
     if (!socket.destroyed) saidGoodbye();
     return end();
+  };
+  const destroy = connection.destroy.bind(connection);
+  connection.destroy = () => {
+    if (!socket.destroyed) saidGoodbye();
+    destroy();
   };
 }
