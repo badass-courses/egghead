@@ -345,7 +345,9 @@ a second payment route. Keep server headers and replies out of logs.
    32-byte key in lower-case hex on both production projects. Use sensitive
    server-only settings and verify names and targets without printing values.
    `/api/content-refresh` on web uses a key derived from this one, so a new key
-   has to reach both projects at the same time.
+   has to reach both projects at the same time. Until then every save in the
+   builder logs `builder_web_refresh_failed` and egghead.io shows it up to an
+   hour later.
 3. Confirm the same product and prices on both projects. Set
    `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.

@@ -1,5 +1,5 @@
-/** The two addresses that spend a sign-in link. */
-type SignInLinkPath = "/api/auth/callback/postmark" | "/signin/link/continue";
+/** The addresses that spend an emailed one-time link. */
+type SignInLinkPath = "/api/auth/callback/postmark" | "/signin/link/continue" | "/team/invite/join";
 
 /** On the second request of a click. It proves nothing: anyone can set it, and the link
  * then works at once. */

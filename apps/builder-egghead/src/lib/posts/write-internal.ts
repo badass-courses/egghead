@@ -48,6 +48,7 @@ import {
 	upsertPostToTypeSense,
 } from '../typesense/post'
 import { getPost } from './read'
+import { refreshWeb } from './refresh-web'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -125,6 +126,7 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 			.where(eq(contentResource.id, postId))
 	})
 	invalidatePosts([postId])
+	refreshWeb([postId])
 	await refreshPostInTypeSense(postId)
 }
 
@@ -204,8 +206,10 @@ export async function writePostUpdateToDatabase(input: {
 		fields,
 	})
 
-	if (local)
+	if (local) {
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
+		refreshWeb([currentPost.id], [currentPost.fields.slug])
+	}
 	const updatedPost = await getPost(currentPost.id)
 
 	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
@@ -540,6 +544,7 @@ export async function deleteCourseBuilderResource(
 		return resource
 	})
 	invalidatePosts([id], slug ? [slug] : [])
+	refreshWeb([id])
 	await Promise.all([
 		type === 'post' && refreshPostInTypeSense(id),
 		(type === 'section' || row.fields?.postType === 'course') &&
