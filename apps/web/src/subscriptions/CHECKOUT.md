@@ -968,7 +968,9 @@ same name.
 
 - `signup-invoices-forbidden`: builder's Stripe key can't read invoices. Give it
   read access to Invoices. Until then no session with a tried card can be closed
-  for a plan or price change.
+  for a plan or price change. `individual-invoices-forbidden` also comes when
+  someone whose plan has ended tries to buy again: they are refused before
+  Stripe's page opens, so nobody has paid.
 - **`signup-expired-still-payable`: act now.** The session is closed, but its
   subscription has not ended or an invoice is not void, so the buyer may still be
   able to pay it. The next click opens a new checkout without this check, so the

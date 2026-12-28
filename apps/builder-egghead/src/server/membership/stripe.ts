@@ -32,6 +32,7 @@ import {
 	closeWithinLimit,
 	readAfterFailedClose,
 	readBilling,
+	reportForbidden,
 } from './session-billing'
 
 function refuse(): never {
@@ -272,7 +273,13 @@ export async function runPayment(
 		return openPortalSession(stripe, input, await choose(plan), destination, 'egghead-pro-portal-' + requestId)
 	}
 	// Web checks this too, and that no charge was ever disputed. Delivery repeats both.
-	if (hadPlan && (await stillOwes(stripe, input.customerId))) refuse()
+	if (hadPlan) {
+		const owes = await stillOwes(stripe, input.customerId).catch((error: unknown) => {
+			reportForbidden('individual', error)
+			throw error
+		})
+		if (owes) refuse()
+	}
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
