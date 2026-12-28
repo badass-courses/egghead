@@ -547,7 +547,7 @@ describe("plain pricing", () => {
 
   it("offers team plans to a signed-in buyer, but not to someone who has a team", async () => {
     f.user.mockResolvedValue(owner);
-    expect(await plainPage()).toContain("Buying for a team?");
+    expect(await otherPlans(await plainPage())).toContain("Team Pro");
     f.team.mockResolvedValue({ id: "team" });
     const html = await plainPage();
     expect(html).toContain(memberForm + 'annual"');
