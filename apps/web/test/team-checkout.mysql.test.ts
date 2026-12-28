@@ -4192,12 +4192,16 @@ it("the same Continue click again never leads to a page whose price or offer no 
   discounted.asked.length = 0;
   offer([]);
   expect(await discounted.click()).toEqual(OFFER_CHANGED);
+  // It looked for as long as the first click may need, and never asked for a price.
+  expect(discounted.asked.length).toBeGreaterThan(10);
+  expect(new Set(discounted.asked)).toEqual(new Set([discounted.read]));
+  // Another amount is another offer. The page is there again once the old one is.
   offer([{ ...coupon, amount: { amountOffCents: 400 } }]);
-  expect(await discounted.click()).toEqual(OFFER_CHANGED);
-  expect(discounted.asked).toEqual([discounted.read, discounted.read]);
-  offer([coupon]);
+  setTimeout(() => offer([coupon]), 1200);
+  const began = performance.now();
   expect(await discounted.click()).toEqual(discounted.page);
-});
+  expect(performance.now() - began).toBeGreaterThan(1200);
+}, 20_000);
 
 it("the same Continue click again gives the price and the product four seconds, then looks once more", async () => {
   const { click, page, session, asked, faults, read, order } = await spentLink("annual");
@@ -4210,6 +4214,24 @@ it("the same Continue click again gives the price and the product four seconds, 
   expect(performance.now() - began).toBeGreaterThan(4400);
   expect(performance.now() - began).toBeLessThan(7500);
   expect(asked).toEqual([read, order[0], read, ...order]);
+}, 15_000);
+
+it("the same Continue click again: a slow price and a silent product share the four seconds", async () => {
+  const { click, page, session, price, asked, faults, read, order } = await spentLink("annual");
+  faults.push(
+    async () => Response.json(session),
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      return Response.json(price);
+    },
+    () => new Promise(() => {}),
+  );
+  const began = performance.now();
+  expect(await click()).toEqual(page);
+  // With four seconds of its own, the product alone would take it past seven.
+  expect(performance.now() - began).toBeGreaterThan(4400);
+  expect(performance.now() - began).toBeLessThan(6500);
+  expect(asked).toEqual([read, ...order, read, ...order]);
 }, 15_000);
 
 it("the same Continue click again ends within eight seconds when Stripe is down, with one line in the log", async () => {

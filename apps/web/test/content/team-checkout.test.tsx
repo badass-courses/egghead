@@ -406,8 +406,15 @@ it("settles an old individual checkout before reserving a signed-in team", async
   });
   // The individual flow's own words. As for any pending checkout, no form is offered.
   const html = await page(Object.fromEntries(new URL(pending, origin).searchParams));
-  expect(html).toContain("Another checkout is still open or being processed. Try again shortly.");
+  expect(html).toContain(
+    "Another checkout is still open or being processed. Try again in a few minutes.",
+  );
   expect(html).not.toContain("Subscribe for");
+  // Only a member is sent here. If they lost their session since, a new email link isn't the way.
+  f.user.mockResolvedValueOnce(null);
+  const signedOut = await page(Object.fromEntries(new URL(pending, origin).searchParams));
+  expect(signedOut).toContain('href="/profile"');
+  expect(signedOut).not.toContain("Back to pricing");
   f.settle.mockResolvedValue("support");
   const refused = refusals();
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
