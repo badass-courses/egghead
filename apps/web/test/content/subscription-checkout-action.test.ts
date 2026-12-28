@@ -237,6 +237,7 @@ it.each(["session_open", "pay_open"])(
     // Anything we can't trust or read is not "hasn't paid", and isn't "has paid".
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warnings.mockClear();
     const reference = checkoutSupportReference("cs_earlier");
     const missing = line("alert=earlier-payment-missing", { reference });
     const unpaid = (status: string | null, payment: string) =>

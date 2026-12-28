@@ -1,6 +1,6 @@
 # Keeping subscription sales open during the Rails move
 
-The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
+Production offers one Pro seat to a signed-in member with a confirmed address and no access, whether or not they had an account on the old site, at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
 **Team sales and team changes have been on in production since 2026-12-22.** Every switch defaults to closed: production refuses team changes without `EGGHEAD_TEAM_WRITES_ENABLED=1` alongside the constrained membership writer. Beta keeps them closed. Local Docker can rehearse teams and seat assignment.
 
@@ -1297,6 +1297,31 @@ before you tell the buyer they can buy again. A refund doesn't change the order,
 its session stays `complete` and `paid` in Stripe. So checkout keeps refusing the
 buyer until it's closed, whichever state it is in: `pay_open` and `session_open` as
 much as `paid_pending`.
+
+### Why a signed-in buyer was refused
+
+`warning=checkout-refused` is logged once each time a signed-in buyer is turned
+away by the account or billing checks. It has the `reason`, which decides what they
+see, and the `cause`, which rule it was. It never has an address or an id.
+
+| `cause`                                                                                                    | What it means                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `missing-email`                                                                                            | The account has no usable address.                                                                              |
+| `suppressed`                                                                                               | The address is on the erasure list.                                                                             |
+| `unverified`                                                                                               | They never confirmed the address. Signing in with an email link does; GitHub doesn't.                           |
+| `address-changed`                                                                                          | The account's address isn't the session's any more.                                                             |
+| `held-payment`                                                                                             | They have paid and their access isn't finished.                                                                 |
+| `current-plan`, `library-access`                                                                           | They have a plan or access already.                                                                             |
+| `old-site-plan`                                                                                            | The import ties a running old-site plan to the account.                                                         |
+| `live_rails_subscription`                                                                                  | The account has no Rails id, and the identity index shows a running old-site plan under its address.            |
+| `ambiguous_index`, `rails_id_already_linked`, `former_address`, `account_not_found`, `address_unsupported` | The account has no Rails id, and its address points to more than one person, someone else, or no account.       |
+| `index_unavailable`                                                                                        | The account has no Rails id and the index can't be trusted now. See `alert=signup-index-unavailable`.           |
+| `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again.                                                         |
+| `stripe-history`                                                                                           | Stripe shows a plan, an open invoice or a balance under the address, or a past plan on their own customer here. |
+
+An account made by a purchase here or a team invite has no Rails id, so the import
+knows nothing about it. That's why it is also checked by address, with the reads
+sign-up routing uses.
 
 ### When we can't tell if a buyer has paid
 
