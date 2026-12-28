@@ -1694,7 +1694,8 @@ void describe(
       });
       // p3 went from x to y, p2 from y to z, p1 from z to w.
       const rows = await imported(world(["z", "y", "x"]), world(["w", "z", "y"]));
-      const { end } = await undo.undoImport(db, rows, { batchSize: 1, now });
+      const { start, end } = await undo.undoImport(db, rows, { batchSize: 1, now });
+      assert.deepEqual([start.open.rest, start.left], [3, []], "the dry run says so too");
       assert.deepEqual([end?.open, end?.left], [nothingLeft, []]);
       const people = await query("SELECT email FROM egghead_User ORDER BY id");
       assert.deepEqual(
