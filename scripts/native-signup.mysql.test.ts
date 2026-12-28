@@ -1297,6 +1297,18 @@ void test("the fake refuses a new create under 30 minutes from its expiry, but r
   await assert.rejects(create({ ...first, attempt: 2 }, MONTHLY, deadline), /under 30 minutes/);
 });
 
+/** Waits for something another click does. The limit only keeps a broken test from hanging. */
+async function until(
+  done: () => boolean | Promise<boolean>,
+  otherwise: string,
+  end = performance.now() + 30_000,
+): Promise<void> {
+  if (await done()) return;
+  if (performance.now() > end) throw new Error(otherwise);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  return until(done, otherwise, end);
+}
+
 function click(
   stripe: ReturnType<typeof fakeStripe>,
   at: Date,
@@ -1312,6 +1324,9 @@ function click(
     readonly checks?: (quote?: { readonly key: string }) => Promise<Order | Refused>;
     /** The errors of repeats that ended without an answer. */
     readonly unread?: unknown[];
+    /** Another click is changing the row: a repeat's pause lasts until the row is no
+     * longer what its last look found, however slow the machine is. */
+    readonly rowMoves?: true;
   } = {},
 ) {
   const { retrieve } = stripe;
@@ -1334,11 +1349,17 @@ function click(
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
         repeat: (token, selection, now, route) => {
           let waited = 0;
+          let last = "";
+          const look = async () => {
+            const found = await store.repeatedSignupClick(writer, { linkToken: token, now });
+            return { found, saw: found?.state === "open" ? found.sessionId : (found?.state ?? "") };
+          };
           return repeatedSignupCheckout(selection, {
             live: false,
             click: async () => {
-              const found = await store.repeatedSignupClick(writer, { linkToken: token, now });
-              if (found) shown.seen?.push(found.state === "open" ? found.sessionId : found.state);
+              const { found, saw } = await look();
+              last = saw;
+              if (found) shown.seen?.push(saw);
               return found;
             },
             retrieve: shown.reread ?? retrieve,
@@ -1347,7 +1368,8 @@ function click(
             unread: (error) => shown.unread?.push(error),
             pause: async (ms) => {
               waited += ms;
-              await new Promise((resolve) => setTimeout(resolve, 20));
+              if (shown.rowMoves)
+                await until(async () => (await look()).saw !== last, `the row stayed at ${last}`);
             },
             clock: () => waited,
           });
@@ -1658,16 +1680,18 @@ void test("the same click on a discounted link: the discounted page, not one at 
 
 void test("three of the same click at once: one session, and all three get it", async () => {
   const id = hmac(7202);
-  // Longer than the first look, shorter than all of them.
+  const seen: string[] = [];
+  // The session is made only once both repeats have looked and found none.
   const stripe = fakeStripe({
-    beforeCreate: () => new Promise((resolve) => setTimeout(resolve, 120)),
+    beforeCreate: () => until(() => seen.length >= 2, "the repeats never looked"),
   });
   const link = issued(await issue(id));
-  const send = click(stripe, NOW);
+  const send = click(stripe, NOW, { seen, rowMoves: true });
   const answers = await Promise.all([send(link), send(link), send(link)]);
   const page = { kind: "redirect", url: stripe.sessions[0]?.url };
   assert.deepEqual(answers, [page, page, page]);
   assert.equal(stripe.sessions.length, 1);
+  assert.deepEqual(seen, ["opening", "opening", stripe.sessions[0]?.id, stripe.sessions[0]?.id]);
   assert.equal((await attemptOf(id))?.attempt, 1);
 });
 
@@ -1687,12 +1711,8 @@ for (const [name, n, patch, quote] of [
     // The first click goes on only once the repeat has seen the old session, and
     // makes the new one only once the repeat has seen none.
     const hold = { until: "" };
-    const seenBy = async (what: string, looks = 1000): Promise<void> => {
-      if (!hold.until || seen.includes(what)) return;
-      if (looks === 0) throw new Error(`the repeat never saw ${what}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return seenBy(what, looks - 1);
-    };
+    const seenBy = (what: string) =>
+      until(() => !hold.until || seen.includes(what), `the repeat never saw ${what}`);
     const stripe = fakeStripe({
       beforeRetrieve: () => seenBy(hold.until),
       beforeCreate: () => seenBy("opening"),
@@ -1722,7 +1742,7 @@ for (const [name, n, patch, quote] of [
         ? OFFER_ENDED
         : { ...MONTHLY, ...(offer ? { discountKey: offer.key } : {}) };
     const quotedCents = quote ? "2000" : "2500";
-    const send = click(stripe, minutes(1), { seen, reread, checks, quotedCents });
+    const send = click(stripe, minutes(1), { seen, reread, checks, quotedCents, rowMoves: true });
     const answers = await Promise.all([send(link), send(link)]);
     assert.equal(stripe.sessions.length, 2);
     const page = { kind: "redirect", url: stripe.sessions[1]?.url };
@@ -2047,7 +2067,7 @@ void test("two fresh links, the first create still in flight: both clicks land o
   const stripe = fakeStripe({ beforeCreate: async () => (creates++ === 0 ? gate : undefined) });
   const firstClick = click(stripe, NOW)(issued(await issue(id)));
   // Let the first click claim, pin and reach Stripe before the second start.
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await until(() => creates > 0, "the first click never reached Stripe");
   const later = new Date(NOW.getTime() + 60_000);
   const second = await click(stripe, later)(issued(await issue(id, later))).finally(release);
   const first = await firstClick;
