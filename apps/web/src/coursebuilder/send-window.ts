@@ -26,6 +26,10 @@ const LIMITED = {
 const PRESS_HOLD_MS = 8 * 1000;
 /** Once the email has gone, no request with that name sends another in this window. */
 const PRESS_SENT_MS = 2 * 60 * 1000;
+/** Every press has names of its own, two if its email went, so its markers pile up until
+ * the daily sweep. With this many, further presses go on without one, and only the
+ * limit on emails counts. */
+const PRESS_MARKS = 40;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 /** Someone is waiting for the answer, so the pauses are short and no try starts
@@ -77,7 +81,8 @@ const markRows = z.array(
  * fresh marker another request just wrote, and the (identifier, token) key lets
  * exactly one insert win. An address's expired marker is cleared when its slot
  * is next used, when the person is erased, or by the daily retention run
- * (sweepSendMarkers).
+ * (sweepSendMarkers). A press's name is never used again, so only the last two
+ * clear its markers.
  */
 async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<SendMarker | null> {
   const started = performance.now();
@@ -98,8 +103,13 @@ async function claimSlot(
   purpose: SendWindowPurpose,
   email: string,
   now: Date,
-  /** Nothing is taken while `unless` has a live marker. */
-  window: { readonly slots: readonly string[]; readonly ms: number; readonly unless?: string },
+  /** Nothing is taken while `unless` has a live marker, or saved past `most` of them. */
+  window: {
+    readonly slots: readonly string[];
+    readonly ms: number;
+    readonly unless?: string;
+    readonly most?: number;
+  },
 ): Promise<SendMarker | null> {
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   // Delivery refuses without the key too, so nothing could be sent.
@@ -121,6 +131,9 @@ async function claimSlot(
       (mark) => mark.token === slot && (!live || mark.expires.getTime() > now.getTime()),
     );
   if (window.unless !== undefined && marked(window.unless, true)) return null;
+  const free = window.slots.filter((slot) => !marked(slot, true));
+  if (free.length && window.most !== undefined && marks.success && marks.data.length >= window.most)
+    throw new SendWindowError();
   // The column holds whole seconds, and a marker is given back by its exact expiry.
   const expires = new Date(Math.ceil((now.getTime() + window.ms) / 1000) * 1000);
   const take = async ([slot, ...rest]: readonly string[]): Promise<SendMarker | null> => {
@@ -136,7 +149,7 @@ async function claimSlot(
     }
     return { identifier, slot, expires };
   };
-  return take(window.slots.filter((slot) => !marked(slot, true)));
+  return take(free);
 }
 
 /** One email per address and purpose in five minutes. Throws when the marker
@@ -175,8 +188,8 @@ export async function reserveSend(
  */
 export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
   let taken: SendMarker | null = null;
-  let press: SendMarker | null = null;
-  let named: { readonly sentSlot: string; readonly email: string } | null = null;
+  let press: { readonly held: SendMarker; readonly sent: string; readonly email: string } | null =
+    null;
   const release = async (marker: SendMarker | null) => {
     if (!marker) return;
     const { identifier, slot, expires } = marker;
@@ -194,13 +207,15 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
     first: async (name: string, email: string, now: Date): Promise<boolean> => {
       const slot = (state: "held" | "sent") =>
         createHash("sha256").update(`${state}:${name}`).digest("hex");
-      named = { sentSlot: slot("sent"), email };
+      const sent = slot("sent");
       try {
-        press = await takeSlot(client, "signup-form-send", email, now, {
+        const held = await takeSlot(client, "signup-form-send", email, now, {
           slots: [slot("held")],
           ms: PRESS_HOLD_MS,
-          unless: named.sentSlot,
+          unless: sent,
+          most: PRESS_MARKS,
         });
+        press = held && { held, sent, email };
         return press !== null;
       } catch {
         return true;
@@ -208,10 +223,10 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
     },
     /** This request's email has gone, or may have. Never throws. */
     sent: async (now: Date): Promise<void> => {
-      if (!named) return;
-      const window = { slots: [named.sentSlot], ms: PRESS_SENT_MS };
+      if (!press) return;
+      const window = { slots: [press.sent], ms: PRESS_SENT_MS };
       try {
-        await takeSlot(client, "signup-form-send", named.email, now, window);
+        await takeSlot(client, "signup-form-send", press.email, now, window);
       } catch {
         // The press is then free again after its few seconds.
       }
@@ -234,7 +249,7 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
       return !answer;
     },
     giveBack: async (): Promise<void> => {
-      const [slot, name] = [taken, press];
+      const [slot, name] = [taken, press?.held ?? null];
       taken = null;
       press = null;
       await release(slot);

@@ -980,6 +980,33 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toEqual([]);
   });
 
+  it("past forty markers a press goes on without one, and only the email limit counts", async () => {
+    const email = `press-many-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const identifier = sendWindowIdentifier("signup-form-send", await signupIdentityHmac(email));
+    const saved = async () =>
+      (await rows("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [identifier]))
+        .length;
+    const press = async (name: string) => {
+      const limit = emailLimit(auth());
+      const first = await limit.first(name, email, start);
+      if (first) await limit.sent(start);
+      return first;
+    };
+    const names = Array.from({ length: 20 }, (_, index) => `press-many-${index}-${RUN}`);
+    const answers = await mapInOrder(names, press);
+    expect(answers).toEqual(names.map(() => true));
+    expect(await saved()).toBe(40);
+    // It can't tell a repeat of these any more, and still knows the ones it saved.
+    expect([await press(`one-${RUN}`), await press(`one-${RUN}`)]).toEqual([true, true]);
+    expect(await press(names[0] ?? "")).toBe(false);
+    expect(await saved()).toBe(40);
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
   it("a press whose email certainly didn't go counts again, with its slot", async () => {
     const email = `press-back-${RUN}@example.invalid`;
     const start = new Date();
