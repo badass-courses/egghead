@@ -13,7 +13,7 @@ import {
   type JsonFields,
 } from "../content/fields";
 import { instructorNamesByContentId, instructorUserIdsForName } from "../content/instructors";
-import { publicVisibilitySql } from "../content/publication";
+import { notUnlistedSql, publicVisibilitySql } from "../content/publication";
 import { contentResourceSlugSql } from "../content/resource-slug";
 import {
   PRO_FEED_LIMIT,
@@ -623,7 +623,10 @@ export function techTagFilterSql(alias: string, techTags: readonly string[]) {
   `;
 }
 
-/** lessons#pro_feed: Rails Lesson.all_published (no indexed filter), newest 400. */
+/**
+ * lessons#pro_feed: Rails Lesson.all_published (no indexed filter), newest 400.
+ * Without unlisted ones: a feed reader keeps what it once got.
+ */
 export function readProFeedLessons(techTags: readonly string[]): Promise<FeedLesson[]> {
   return withConnection(async (connection) => {
     const [rows] = await connection.query<ResourceRow[]>(
@@ -632,6 +635,7 @@ export function readProFeedLessons(techTags: readonly string[]): Promise<FeedLes
         FROM egghead_ContentResource lesson
         WHERE ${lessonCondition("lesson")}
           ${feedPublicationSql("lesson", { kind: "lesson", requireIndexed: false })}
+          ${notUnlistedSql("lesson")}
           AND COALESCE(JSON_TYPE(JSON_EXTRACT(lesson.fields, '$.state')), '') != 'NULL'
           ${techTagFilterSql("lesson", techTags)}
         ORDER BY ${publishedOrderSql("lesson")} DESC
@@ -808,6 +812,7 @@ export async function readInstructorFeed(
         ${contributionJoin}
         WHERE ${lessonCondition("resource")}
           ${feedPublicationSql("resource", { kind: "lesson", requireIndexed: false })}
+          ${notUnlistedSql("resource")}
           ${withoutSeriesSql("resource")}
       `,
       userIds,

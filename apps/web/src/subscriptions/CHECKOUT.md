@@ -344,6 +344,10 @@ a second payment route. Keep server headers and replies out of logs.
    profile and `SUBSCRIPTION_BUILDER_HMAC_KEY` to a new independent random
    32-byte key in lower-case hex on both production projects. Use sensitive
    server-only settings and verify names and targets without printing values.
+   `/api/content-refresh` on web uses a key derived from this one, so a new key
+   has to reach both projects at the same time. Until then every save in the
+   builder logs `builder_web_refresh_failed` and egghead.io shows it up to an
+   hour later.
 3. Confirm the same product and prices on both projects. Set
    `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.
@@ -805,6 +809,29 @@ that close is in flight, the click reports already paid, never a second
 session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
+
+The same click can arrive more than once: a browser resends it by itself when the
+connection drops before the answer comes, up to twice, and people click twice. For
+two minutes after a link is spent, the same link posted again leads to the payment
+page its first click opened (`repeatedSignupCheckout`). That only reads. The session
+must be this intent's and open, at the total on the button, with ten minutes left when
+the link was spent. The repeat also makes the first click's own checks again, so it
+only leads to a page whose offer and price hold at that moment. If the buyer's address
+no longer leads to a new membership, they get the check-email page. If the price no
+longer holds, they are refused as before. And the session must sell exactly the plan and Stripe Price those
+checks return. The offer they check is the session's own, because the click took the
+link's off the row. If that offer no longer holds, the repeat waits before it says so:
+the first click may be opening a page under a sale that was extended. While the first
+click is still opening or replacing one, or a read fails, the repeat looks again. It
+keeps looking for eight seconds, and gives the session two and the price and product
+four. Then it says "Another checkout is still open or being processed", with a link back to pricing: a
+new link from there finishes a checkout whose first click failed halfway. If that
+answer follows a failed read, there is one line `warning=signup-repeat-unread` with
+the error's type and code. A single one is a slow moment at Stripe; many mean the key
+or the network needs a look. A paid session answers already paid. In every other case, and for any
+other link, the buyer sees "This link has expired" as before. The mark is a `used:`
+row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
+as a link, and a newer link, an erasure or the retention run removes it.
 
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:

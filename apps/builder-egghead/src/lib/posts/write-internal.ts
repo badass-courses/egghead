@@ -48,6 +48,7 @@ import {
 	upsertPostToTypeSense,
 } from '../typesense/post'
 import { getPost } from './read'
+import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -125,6 +126,7 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 			.where(eq(contentResource.id, postId))
 	})
 	invalidatePosts([postId])
+	refreshWeb([postId])
 	await refreshPostInTypeSense(postId)
 }
 
@@ -147,7 +149,10 @@ export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 				})),
 			)
 		})
-		.then(() => writeLegacyTaggingsToEgghead(postId))
+		.then(() => {
+			refreshWeb([postId])
+			return writeLegacyTaggingsToEgghead(postId)
+		})
 }
 
 /**
@@ -206,6 +211,7 @@ export async function writePostUpdateToDatabase(input: {
 
 	if (local)
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
+	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
 
 	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
@@ -495,6 +501,7 @@ export async function deletePostFromDatabase(id: string) {
 		await endEggheadPlaylist(post.fields.eggheadPlaylistId)
 	}
 
+	const pages = await pagesBeforeDelete(id)
 	// The versions stay: they are the only way back to a deleted post's text.
 	await db.transaction(async (tx) => {
 		await tx
@@ -505,6 +512,7 @@ export async function deletePostFromDatabase(id: string) {
 			.where(eq(contentContributions.contentId, id))
 		await tx.delete(contentResource).where(eq(contentResource.id, id))
 	})
+	refreshWeb([id], [post.fields.slug], pages)
 
 	return true
 }
@@ -540,6 +548,7 @@ export async function deleteCourseBuilderResource(
 		return resource
 	})
 	invalidatePosts([id], slug ? [slug] : [])
+	refreshWeb([id])
 	await Promise.all([
 		type === 'post' && refreshPostInTypeSense(id),
 		(type === 'section' || row.fields?.postType === 'course') &&

@@ -227,6 +227,7 @@ function syntheticCourse(freeForever: boolean): CourseForPage {
     body: null,
     state: "published",
     visibilityState: null,
+    unlisted: false,
     access: "pro",
     instructorName: null,
     instructorImage: null,
