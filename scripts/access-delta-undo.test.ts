@@ -13,6 +13,7 @@ import { z } from "zod";
 
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
+import { blockListKeyMark } from "../apps/web/src/access/blocked-people";
 import { parseRailsAccessExport, type DeltaOp } from "../apps/web/src/access/rails-access-delta";
 import {
   databaseUserSha256,
@@ -3027,6 +3028,7 @@ void describe(
       readonly applyArgs: readonly string[];
       readonly cli: (
         args: readonly string[],
+        env?: Readonly<Record<string, string>>,
       ) => Promise<{ code: number | null; out: string; err: string }>;
     }
     /** The files of an import that is through, and the real command on them. */
@@ -3039,7 +3041,7 @@ void describe(
       const { hostname, username } = new URL(url);
       const planFile = path.join(dir, "plan.json");
       const applied = path.join(dir, "cursor.json");
-      const cli: CommandLine["cli"] = (args) =>
+      const cli: CommandLine["cli"] = (args, env = {}) =>
         new Promise((resolve, reject) => {
           const child = spawn(
             process.execPath,
@@ -3054,7 +3056,12 @@ void describe(
               ...args,
             ],
             {
-              env: { ...process.env, TZ: "UTC", TSX_TSCONFIG_PATH: "apps/web/tsconfig.json" },
+              env: {
+                ...process.env,
+                TZ: "UTC",
+                TSX_TSCONFIG_PATH: "apps/web/tsconfig.json",
+                ...env,
+              },
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
@@ -3083,6 +3090,9 @@ void describe(
               before: image,
             })),
             runtime: "local",
+            blockListKeyMark: await blockListKeyMark(KEY),
+            // Somebody was found with that key, so it was the right one.
+            blockedRailsUserIds: ["90001"],
           }),
         );
         await writeFile(applied, JSON.stringify(cursor));
@@ -3228,6 +3238,78 @@ void describe(
           { ops: [], planSha256: planSha256([]) },
           /applied cursor belongs to another plan/,
         );
+      });
+    });
+
+    void test("the command refuses a key that nothing shows to be right, unless a person checked it", async () => {
+      const world = (deletedAt: string | null): World => ({
+        ...onlyPerson(person("p1")),
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      const rows = await imported(world(null), world(PAST));
+      await commandLineFor(rows, async ({ dir, applyArgs, undoFile, cli }) => {
+        const untouched = await images();
+        const planFile = path.join(dir, "plan.json");
+        const saved = await readFile(planFile, "utf8");
+        const otherKey = "another-synthetic-key";
+        const other = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: otherKey };
+        const [mine, others] = (
+          await Promise.all([KEY, otherKey].map((key) => blockListKeyMark(key)))
+        ).map((mark) => ["--block-list-key-checked", mark]);
+        assert.ok(mine && others);
+        const refusesWith = async (
+          yes: readonly string[],
+          env: Readonly<Record<string, string>>,
+          why: RegExp,
+        ) => {
+          const runs = await Promise.all(
+            [yes, [...yes, ...applyArgs]].map((args) => cli(args, env)),
+          );
+          const right = env === other ? others : mine;
+          for (const refused of runs) {
+            assert.equal(refused.code, 1);
+            assert.match(refused.err, why);
+            assert.match(refused.err, /First compare it with the live site's key .* Only if it is/);
+            assert.ok(refused.err.includes(`pass ${right.join(" ")}`));
+            assert.doesNotMatch(refused.err, /another-synthetic|fixture-key/);
+          }
+        };
+        const refuses = async (env: Readonly<Record<string, string>>, why: RegExp) => {
+          await refusesWith([], env, why);
+          // Compared in one shell, and the command runs in another.
+          const [right, wrong] = env === other ? [others, mine] : [mine, others];
+          await refusesWith(wrong, env, /was given for another EGGHEAD_ERASURE_/);
+          assert.equal((await cli(right, env)).code, 0);
+        };
+        // Also when the import found somebody, and no yes would be needed.
+        await refusesWith(others, {}, /was given for another EGGHEAD_ERASURE_/);
+        await refuses(other, /isn't the key the import looked up the block list with/);
+        // From before the mark: nobody can tell, whichever key it is.
+        await writeFile(planFile, saved.replace(/"blockListKeyMark":"[0-9a-f]{16}"/, '"older":0'));
+        await refuses({}, /the plan doesn't say which key the import/);
+        // The same key, and the import found nobody with it: both can have the wrong one.
+        const foundNobody = saved.replace(
+          '"blockedRailsUserIds":["90001"]',
+          '"blockedRailsUserIds":[]',
+        );
+        assert.notEqual(foundNobody, saved);
+        await writeFile(planFile, foundNobody);
+        await refuses({}, /is the import's key, but the import left nobody alone/);
+        assert.deepEqual(await images(), untouched);
+        await assert.rejects(readFile(undoFile), /ENOENT/);
+        // The switch says the key was compared. It doesn't replace one.
+        const none = await cli(mine, { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "" });
+        assert.equal(none.code, 1);
+        assert.match(none.err, /key missing/);
+
+        await writeFile(planFile, foundNobody);
+        const done = await cli([...mine, ...applyArgs]);
+        assert.equal(done.code, 0, done.err);
+        assert.match(done.out, /"written":1/);
+        assert.notDeepEqual(await images(), untouched);
+        // Nothing to compare when the import found somebody with this very key.
+        await writeFile(planFile, saved);
+        assert.equal((await cli(applyArgs)).code, 0);
       });
     });
 

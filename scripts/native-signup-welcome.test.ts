@@ -6,6 +6,7 @@ import {
   SIGNUP_WELCOME_ERROR,
   SIGNUP_WELCOME_FAILURE,
   SIGNUP_WELCOME_SKIPPED,
+  paidReturn,
   sendNativeSignupWelcome,
   welcomeAnnouncedSignup,
   welcomeSignInUrl,
@@ -66,6 +67,53 @@ void test("welcome: one email with a token-only sign-in link, issued after the a
   assert.equal(url, `https://egghead.example/signin/link?t=${SECRET}&next=%2F`);
   assert.ok(email?.text.includes(url));
   assert.ok(!url.includes("member") && !url.includes("%40"));
+});
+
+void test("welcome: the link leads to the lesson, but a team's to its roster and anything else home", async () => {
+  const { deps, sent } = fakeDeps();
+  assert.equal(await sendNativeSignupWelcome("user-1", deps, false, "/lessons/first"), "sent");
+  assert.ok(
+    sent[0]?.text.includes(
+      `https://egghead.example/signin/link?t=${SECRET}&next=%2Flessons%2Ffirst`,
+    ),
+  );
+  const next = (team: boolean, returnTo?: string) =>
+    new URL(welcomeSignInUrl("https://egghead.example", SECRET, team, returnTo)).searchParams.get(
+      "next",
+    );
+  assert.equal(next(true, "/lessons/first"), "/team");
+  assert.equal(next(false), "/");
+  assert.equal(next(false, "https://elsewhere.example/lessons/first"), "/");
+  assert.equal(next(false, "//elsewhere.example"), "/");
+});
+
+const from = (success_url: unknown) => paidReturn({ id: "cs_live_fixture", success_url });
+void test("the lesson is read only from our own thanks address, and nothing throws", () => {
+  const thanks = "https://egghead.io/signup/thanks?session_id={CHECKOUT_SESSION_ID}";
+  assert.equal(from(thanks + "&returnTo=%2Flessons%2Ffirst"), "/lessons/first");
+  assert.equal(
+    from("https://egghead-web.vercel.app/signup/thanks?returnTo=%2Fcourses%2Ffirst%2Fsecond"),
+    "/courses/first/second",
+  );
+  for (const address of [
+    thanks,
+    thanks + "&returnTo=",
+    thanks + "&returnTo=%2Fprofile",
+    thanks + "&returnTo=https%3A%2F%2Felsewhere.example%2Flessons%2Ffirst",
+    // Two lessons: nobody can say which one is theirs.
+    thanks + "&returnTo=%2Flessons%2Ffirst&returnTo=%2Flessons%2Fsecond",
+    "https://egghead.io/thanks/subscription?returnTo=%2Flessons%2Ffirst",
+    "https://elsewhere.example/signup/thanks?returnTo=%2Flessons%2Ffirst",
+    "http://egghead.io/signup/thanks?returnTo=%2Flessons%2Ffirst",
+    "/signup/thanks?returnTo=%2Flessons%2Ffirst",
+    "",
+    null,
+    undefined,
+    7,
+  ])
+    assert.equal(from(address), undefined, String(address));
+  for (const session of [undefined, null, "cs_live_fixture", {}, []])
+    assert.equal(paidReturn(session), undefined);
 });
 
 void test("welcome copy is plain transactional mail with no tracking", () => {

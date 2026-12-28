@@ -12,7 +12,12 @@ import {
   membershipCheckoutOrigin,
   subscriptionCheckoutReady,
 } from "../../../subscriptions/configuration";
-import { individualPlan, individualPricing } from "../../../subscriptions/individual-pricing";
+import {
+  individualPlan,
+  individualPricing,
+  postedReturn,
+} from "../../../subscriptions/individual-pricing";
+import { returnQuery } from "@egghead/core/content-return";
 import {
   continueSignupCheckout,
   type SignupCheckoutOutcome,
@@ -34,12 +39,13 @@ export async function continueNativeSignupCheckout(formData: FormData) {
   if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
     await teamAction(formData, "guest");
   const plan = individualPlan(formData.get("plan"));
-  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
-    redirect(individualPricing(plan));
+  const returnTo = postedReturn(formData);
+  const pricing = individualPricing(plan, "start", returnTo);
+  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
   const user = await getCurrentUser();
-  if (user?.id) redirect(individualPricing(plan));
+  if (user?.id) redirect(pricing);
   const priceId = formData.get("priceId");
-  if (typeof priceId !== "string") redirect(`${individualPricing(plan)}&error=invalid-product`);
+  if (typeof priceId !== "string") redirect(`${pricing}&error=invalid-product`);
   const requestHeaders = await headers();
   const origin = membershipCheckoutOrigin(
     process.env["NEXT_PUBLIC_APP_URL"] ?? process.env["COURSEBUILDER_URL"],
@@ -53,6 +59,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
         linkToken: formData.get("t"),
         // Only a link that lost its offer reads this (reissueLostOffer).
         offer: startSignupQuote(formData, plan, requestHeaders),
+        returnTo,
         selection: {
           priceId,
           quotedCents: formData.get("quotedCents"),
@@ -68,12 +75,13 @@ export async function continueNativeSignupCheckout(formData: FormData) {
   } catch {
     // One fixed line: no error detail beside it (the signup alarm fence).
     console.error(SIGNUP_CHECKOUT_FAILURE);
-    redirect(`${individualPricing(plan)}&error=checkout`);
+    redirect(`${pricing}&error=checkout`);
   }
   if (outcome.kind === "redirect") redirect(outcome.url);
-  if (outcome.kind === "link_invalid") redirect("/signup/checkout?expired=1");
+  if (outcome.kind === "link_invalid")
+    redirect("/signup/checkout?expired=1" + returnQuery(returnTo));
   if (outcome.kind === "check_email") redirect(SIGNUP_CHECK_EMAIL_PATH);
   if (outcome.reason === "debit-balance") redirect("/checkout/support");
   if (outcome.reason === "already-paid") redirect("/signup/thanks");
-  redirect(`${individualPricing(plan)}&error=${outcome.reason}`);
+  redirect(`${pricing}&error=${outcome.reason}`);
 }

@@ -77,6 +77,21 @@ const failures: [string, () => Promise<Response>][] = [
   ["JSON of another shape", async () => Response.json({ message: "Not an account" })],
 ];
 
+/** No answer, until the browser gives the request up. */
+const silent = (_url: string, init?: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+  });
+/** A good answer whose body never ends. */
+const endless = async (_url: string, init?: RequestInit) =>
+  new Response(
+    new ReadableStream({
+      start(body) {
+        init?.signal?.addEventListener("abort", () => body.error(init.signal?.reason));
+      },
+    }),
+  );
+
 function header() {
   hooks.turn.slot = 0;
   hooks.turn.effect = 0;
@@ -134,12 +149,7 @@ it("claims nothing before the first answer", () => {
 });
 
 it("a check cut short by going to another page counts as no answer at all", async () => {
-  request.mockImplementationOnce(
-    (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-      }),
-  );
+  request.mockImplementationOnce(silent);
   header();
   request.mockReturnValueOnce(new Promise(() => {}));
   page.pathname = "/courses";
@@ -192,6 +202,57 @@ it("a failed check waits its minute like any other", async () => {
   await settled(async () => new Response(null, { status: 500 }));
   window.dispatchEvent(new Event("focus"));
   expect(request).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["no answer", silent],
+  ["a body that never ends", endless],
+])("a check that takes longer than ten seconds has failed: %s", async (_how, hanging) => {
+  await settled(member);
+  later();
+  vi.useFakeTimers({ now: Date.now(), toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockImplementationOnce(hanging);
+  window.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(9_900);
+  // Still open, so nothing else is asked.
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.lastCall?.[1]?.signal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(request.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
+  expect(header()).toEqual(MEMBER);
+  // A minute after it began, the next one goes out, and counts.
+  await vi.advanceTimersByTimeAsync(MINUTE);
+  request.mockResolvedValueOnce(nobody());
+  window.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(5);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(header()).toEqual(SIGNED_OUT);
+});
+
+it("a first check that takes too long offers sign-in and no prices", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockImplementationOnce(silent);
+  header();
+  await vi.advanceTimersByTimeAsync(9_900);
+  expect(header()).toEqual(UNKNOWN);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(header()).toEqual(FAILED_FIRST);
+});
+
+it("an answered check leaves no timer behind, and its claim has no limit", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockResolvedValueOnce(withClaim());
+  let claimed: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (claimed = resolve)));
+  header();
+  await vi.advanceTimersByTimeAsync(5);
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(page.router.refresh).not.toHaveBeenCalled();
+  claimed?.(new Response(null, { status: 204 }));
+  await vi.advanceTimersByTimeAsync(5);
+  expect(page.router.refresh).toHaveBeenCalledOnce();
 });
 
 const withClaim = () => {

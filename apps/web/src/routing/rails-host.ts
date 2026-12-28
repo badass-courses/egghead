@@ -16,7 +16,7 @@ const PAGE_REDIRECTS = new Map([
   ["/profile", "/profile"],
   ["/login", "/login"],
   ["/users/sign_in", "/login"],
-  ["/users/sign_up", "/login"],
+  ["/users/sign_up", "/pricing"],
   ["/users/github_passthrough", "/login"],
   ["/users/password/new", "/login"],
   ["/users/password/edit", "/login"],

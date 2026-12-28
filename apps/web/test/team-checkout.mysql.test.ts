@@ -143,6 +143,7 @@ const fixture = vi.hoisted(() => ({
   send: vi.fn(),
   subscription: vi.fn(),
   route: vi.fn(),
+  paidRoute: vi.fn(),
 }));
 vi.mock("../src/db/auth-database", () => ({
   getAuthMysqlPool: () => {
@@ -162,10 +163,15 @@ vi.mock("../src/subscriptions/catalog", () => ({
   getActiveMembershipProduct: fixture.product,
 }));
 // The legacy index is empty here, so a real route would send every buyer to Rails.
-vi.mock("../src/signup/signup-route", async (original) => ({
-  ...(await original<object>()),
-  resolveMembershipIdentity: fixture.route,
-}));
+vi.mock("../src/signup/signup-route", async (original) => {
+  const real = await original<typeof import("../src/signup/signup-route")>();
+  fixture.paidRoute.mockImplementation(real.resolvePaidSignupRoute);
+  return {
+    ...real,
+    resolveMembershipIdentity: fixture.route,
+    resolvePaidSignupRoute: fixture.paidRoute,
+  };
+});
 vi.mock("@egghead/core/egghead-catalogue", () => ({
   EGGHEAD_STRIPE_CATALOGUE: { products: ["prod_syntheticPro"], prices: [] },
 }));
@@ -5124,6 +5130,10 @@ async function returningBuyer(signedOut: boolean) {
     missing: "" as "" | "always" | "later",
     /** The customer was deleted at Stripe. */
     deleted: false,
+    /** A plan that Stripe's list doesn't show yet. */
+    unlisted: "",
+    /** How often their plans were listed. */
+    listed: 0,
     /** The next page opens, but its answer never arrives. The `earlier` release asked
      * for it without the plan in the way back. */
     loseAnswer: "" as "" | "today" | "earlier",
@@ -5279,9 +5289,12 @@ async function returningBuyer(signedOut: boolean) {
       if (path === "subscriptions") {
         expect(url.searchParams.get("customer")).toBe(customerId);
         const status = url.searchParams.get("status");
-        const shown = plans.filter((plan) =>
-          status ? status === "all" || plan.status === status : plan.status !== "canceled",
-        );
+        stripeState.listed += 1;
+        const shown = plans
+          .filter(({ id: planId }) => planId !== stripeState.unlisted)
+          .filter((plan) =>
+            status ? status === "all" || plan.status === status : plan.status !== "canceled",
+          );
         return stripeList(shown.map(asStripe));
       }
       if (path.startsWith("subscriptions/")) {
@@ -5757,9 +5770,9 @@ describe.each([
     [
       "someone else's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe-history",
+      "unmatched-plan",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe-history"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched-plan"],
     ["the first plan left an open invoice", state({ invoices: ["open"] }), "owes"],
     ["the first plan left a draft invoice", state({ invoices: ["draft"] }), "owes"],
     [
@@ -5789,6 +5802,20 @@ describe.each([
       warnings.mockRestore();
     },
   );
+
+  it("holds the second plan at once beside an ended one that names nobody, listed or not", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const order = await f.order();
+    f.stripeState.unlisted = f.second;
+    // Without that plan, delivery waits until Stripe lists the payment.
+    await expect(f.pay(order, f.second)).rejects.toThrow("Membership payment not visible yet");
+    expect(await hasCheckoutReceipt("held", f.second)).toBe(false);
+    beside(f, {});
+    f.stripeState.listed = 0;
+    await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+    expect(f.stripeState.listed).toBe(1);
+  });
 
   // The same ended plan with their own name on it is no reason to hold.
   it("delivers beside another ended plan of their own", async () => {
@@ -6149,7 +6176,12 @@ describe.each([
   });
 
   const running = (status: string) => (f: ReturningBuyer) => f.runAgain(f.first, status);
-  const refusedAs = { stripe: "stripe-history", owes: "owes", disputed: "disputed" } as const;
+  const refusedAs = {
+    stripe: "stripe-history",
+    unmatched: "unmatched-plan",
+    owes: "owes",
+    disputed: "disputed",
+  } as const;
   it.each([
     ...["active", "trialing", "past_due", "unpaid", "paused", "incomplete"].map(
       (status) => [`the first plan is ${status} at Stripe`, running(status), "stripe"] as const,
@@ -6157,19 +6189,19 @@ describe.each([
     [
       "someone else's ended plan is listed before theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe",
+      "unmatched",
     ],
     [
       "someone else's ended plan is listed after theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f), true),
-      "stripe",
+      "unmatched",
     ],
     [
       "another signed-out purchase's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await strangersGuestPlan(f)),
-      "stripe",
+      "unmatched",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched"],
     ["they have an open invoice", state({ invoices: ["open"] }), "owes"],
     ["they have an uncollectible invoice", state({ invoices: ["uncollectible"] }), "owes"],
     ["they have a draft invoice", state({ invoices: ["draft"] }), "owes"],
@@ -6191,7 +6223,7 @@ describe.each([
     const causes = refusalLog("billing-elsewhere");
     expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
     // Its record is gone, and with it the intent that would prove whose plan it was.
-    expect(causes()).toEqual([signedOut ? "stripe-history" : "owes"]);
+    expect(causes()).toEqual([signedOut ? "unmatched-plan" : "owes"]);
     expect([f.opened, f.toBuilder]).toEqual([[], []]);
   });
 
@@ -6336,4 +6368,391 @@ it("opens a signed-out buyer's second plan only while our own rows say it's thei
   await f.pool.query("DELETE FROM egghead_MerchantCustomer WHERE identifier=?", [f.customerId]);
   await refuses();
   expect(f.portalAsked).toHaveLength(1);
+});
+
+// The lesson someone came from, all the way to their welcome mail. The rows, delivery,
+// the mail's text and builder's own rules are real. Stripe, Postmark and the network
+// hop are fakes, and so is routing's answer: this database has no account lookup table.
+async function newBuyer() {
+  const price = { ...proFixturePrice("annual"), livemode: true };
+  const key = randomBytes(32).toString("hex");
+  const id = randomBytes(12).toString("hex");
+  const email = `lesson-${id}@example.invalid`;
+  const customerId = `cus_lesson${id}`;
+  const sessionId = `cs_live_lesson${id}`;
+  const sub = `sub_lesson${id}`;
+  const now = Math.floor(Date.now() / 1000);
+  const cents = proSeatCents("annual", 1);
+  const env: Record<string, string> = {
+    EGGHEAD_PRO_PRODUCT: price.product,
+    EGGHEAD_PRO_ANNUAL_PRICE: price.id,
+    SUBSCRIPTION_BUILDER_HMAC_KEY: key,
+    EGGHEAD_MEMBERSHIP_ADAPTER: "1",
+    EGGHEAD_MEMBERSHIP_SALES: "1",
+    EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+  };
+  for (const [name, value] of Object.entries({
+    ...env,
+    EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+    NEXT_PUBLIC_APP_URL: MEMBERSHIP_ORIGIN,
+    AUTH_URL: MEMBERSHIP_ORIGIN,
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "egghead <fixture@example.invalid>",
+  }))
+    vi.stubEnv(name, value);
+
+  const at = {
+    /** The page opens, but its answer never arrives. */
+    loseAnswer: false,
+    /** They pay on the first page: by now, as another click is told that its request
+     * differs, or as builder asks for the first one again. */
+    paid: false,
+    paysWhenRefused: false,
+    paysMeanwhile: false,
+  };
+  /** Every order that reached Stripe's page, as it was asked for, and its key. */
+  const asked: URLSearchParams[] = [];
+  const keys: string[] = [];
+  let customerMetadata: Record<string, string> = {};
+  /** Stripe makes one page for each key. */
+  const pages = new Map<string, { form: string; page: Record<string, unknown> }>();
+  const customer = () => ({
+    id: customerId,
+    object: "customer",
+    email,
+    livemode: true,
+    balance: 0,
+    metadata: customerMetadata,
+  });
+  const firstPage = () => [...pages.values()][0]?.page;
+  const subscription = () => ({
+    id: sub,
+    customer: customerId,
+    livemode: true,
+    status: "active",
+    created: now,
+    cancel_at_period_end: false,
+    metadata: firstPage()?.["metadata"],
+    items: {
+      has_more: false,
+      data: [{ quantity: 1, price, current_period_end: now + 365 * 86400 }],
+    },
+  });
+  /** Stripe's own record of a page, now. */
+  const current = (page = firstPage()) => ({
+    ...page,
+    ...(at.paid && page === firstPage()
+      ? { status: "complete", payment_status: "paid", subscription: sub, url: null }
+      : {}),
+  });
+  async function create(request: Request) {
+    const form = new URLSearchParams(await request.text());
+    const idempotencyKey = request.headers.get("idempotency-key") ?? "";
+    expect(idempotencyKey).toMatch(/^egghead-signup-checkout:/);
+    asked.push(form);
+    keys.push(idempotencyKey);
+    const known = pages.get(idempotencyKey);
+    // Stripe answers a known key only for exactly the same request.
+    if (known && known.form !== form.toString()) {
+      if (at.paysWhenRefused) at.paid = true;
+      return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
+    }
+    // A repeat gets the first answer again: still "open", whatever happened since.
+    const pageId = pages.size === 0 ? sessionId : `${sessionId}n${pages.size + 1}`;
+    const page = known?.page ?? {
+      ...completedSubscriptionCheckout.data.object,
+      id: pageId,
+      object: "checkout.session",
+      livemode: true,
+      status: "open",
+      mode: "subscription",
+      payment_status: "unpaid",
+      payment_intent: null,
+      payment_method_types: ["card"],
+      currency: "usd",
+      amount_subtotal: cents,
+      amount_total: cents,
+      customer: customerId,
+      subscription: null,
+      invoice: null,
+      created: now,
+      client_reference_id: form.get("client_reference_id"),
+      metadata: tagsOf(form, "metadata"),
+      expires_at: Number(form.get("expires_at")),
+      success_url: form.get("success_url"),
+      cancel_url: form.get("cancel_url"),
+      url: `https://checkout.stripe.com/c/pay/${pageId}`,
+    };
+    pages.set(idempotencyKey, { form: form.toString(), page });
+    if (at.loseAnswer) {
+      at.loseAnswer = false;
+      throw new TypeError("synthetic lost answer");
+    }
+    if (at.paysMeanwhile) at.paid = true;
+    return Response.json(page);
+  }
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const path = url.pathname.replace("/v1/", "");
+      const expands = (field: string) =>
+        [...url.searchParams].some(([name, value]) => name.startsWith("expand") && value === field);
+      if (path === "checkout/sessions" && request.method === "POST") return create(request);
+      const all = [...pages.values()].map(({ page }): Record<string, unknown> => current(page));
+      if (path === "checkout/sessions") {
+        // As at Stripe, a list has only what it was asked for.
+        const wanted = ["customer", "status"].flatMap((field) => {
+          const value = url.searchParams.get(field);
+          return value ? [[field, value] as const] : [];
+        });
+        return stripeList(
+          all.filter((page) => wanted.every(([field, value]) => page[field] === value)),
+        );
+      }
+      const one = all.find(({ id: known }) => path === `checkout/sessions/${String(known)}`);
+      if (one)
+        return Response.json({
+          ...one,
+          ...(expands("customer") ? { customer: customer() } : {}),
+          ...(expands("subscription") ? { subscription: subscription() } : {}),
+        });
+      if (path === `prices/${price.id}`) return Response.json(price);
+      if (path === `products/${price.product}`)
+        return Response.json({ ...proFixtureProduct, livemode: true });
+      if (path === "customers" && request.method === "POST") {
+        customerMetadata = tagsOf(new URLSearchParams(await request.text()), "metadata");
+        return Response.json(customer());
+      }
+      if (path === "customers" || path === "customers/search")
+        return stripeList(Object.keys(customerMetadata).length ? [customer()] : []);
+      if (path === `customers/${customerId}`) return Response.json(customer());
+      if (path === "subscriptions") return stripeList(at.paid ? [subscription()] : []);
+      if (path === `subscriptions/${sub}`) return Response.json(subscription());
+      if (path === "invoices") return stripeList([]);
+      throw new Error(`Unexpected Stripe request: ${request.method} ${path}`);
+    },
+  );
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: key,
+  });
+  const stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+  paymentsAdapter.stripe = stripe;
+  fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
+  sellOnly(paymentsAdapter, price, "annual");
+  fixture.subscription.mockImplementation(async (_provider: unknown, subId: string) =>
+    stripe.subscriptions.retrieve(subId),
+  );
+  const mails: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (!url.startsWith("https://builder.egghead.io/")) {
+      expect(new URL(url).hostname).toBe("api.postmarkapp.com");
+      const mail: unknown = await new Request(url, init).json();
+      const { To, TextBody } = z.object({ To: z.string(), TextBody: z.string() }).parse(mail);
+      expect(To).toBe(email);
+      mails.push(TextBody);
+      return Response.json({});
+    }
+    return handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
+      ...env,
+      VERCEL_ENV: "production",
+      VERCEL_PROJECT_ID: "prj_OtARiXifs2peRMefbLqjN0PxguRg",
+      STRIPE_SECRET_TOKEN: "sk_live_synthetic",
+    });
+  });
+  const db = getMembershipDatabase();
+  const identityHmac = await signupIdentityHmac(email);
+  /** They confirm the address from a lesson, and click Continue in the mail. */
+  async function click(returnTo: string | null = null) {
+    const link = await issueSignupCheckoutLink(db, {
+      identityHmac,
+      emailNormalized: email,
+      now: new Date(),
+    });
+    assert.equal(link.kind, "issued");
+    return continueSignupCheckout(
+      {
+        linkToken: link.linkToken,
+        returnTo,
+        selection: {
+          priceId: `${PRO_PRODUCT}-annual`,
+          quotedCents: String(cents),
+          plan: "annual",
+          origin: MEMBERSHIP_ORIGIN,
+          country: "US",
+        },
+      },
+      {
+        ...runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
+        route: async () => ({ kind: "cb_new" }),
+      },
+    );
+  }
+  return {
+    at,
+    asked,
+    /** How many pages there are at Stripe, and under how many keys they were asked for. */
+    opened: () => [pages.size, new Set(keys).size],
+    click,
+    mails,
+    page: { kind: "redirect", url: `https://checkout.stripe.com/c/pay/${sessionId}` },
+    /** Stripe's own record has whatever address the test puts there. */
+    readdress: (success_url: unknown) => Object.assign(firstPage() ?? {}, { success_url }),
+    /** They pay, and web's delivery runs. `saved` stands in for the lesson in the job's
+     * own record, read again after each step. */
+    async pay(saved?: unknown) {
+      const reread = (field: string, value: unknown) =>
+        saved !== undefined && field === "returnTo" ? saved : value;
+      at.paid = true;
+      fixture.paidRoute.mockResolvedValueOnce({ kind: "cb_new" });
+      const result = await runCheckoutCreation(
+        {
+          ...completedSubscriptionCheckout,
+          id: `evt_${id}`,
+          created: now,
+          object: "event",
+          livemode: true,
+          // The webhook drops both addresses from the event before it is stored.
+          data: { object: { ...current(), success_url: "", cancel_url: null } },
+        },
+        {
+          run: async (_name, work, ...args) =>
+            JSON.parse(JSON.stringify(await work(...args)), reread),
+          sendEvent: async () => ({ ids: ["fixture"] }),
+          waitForEvent: async () => {
+            throw new Error("Unexpected wait");
+          },
+        },
+        randomUUID(),
+      );
+      return result;
+    },
+    /** Where the one welcome mail's link leads. */
+    welcomedTo() {
+      expect(mails).toHaveLength(1);
+      const link = new URL(/https:\S+/.exec(mails[0] ?? "")?.[0] ?? "");
+      expect(link.origin + link.pathname).toBe(MEMBERSHIP_ORIGIN + "/signin/link");
+      return link.searchParams.get("next");
+    },
+  };
+}
+
+/** The lesson in both addresses of one order. */
+const back = (form: URLSearchParams) =>
+  [form.get("success_url"), form.get("cancel_url")].map((address) =>
+    new URL(address ?? "").searchParams.get("returnTo"),
+  );
+/** Everything else of it. */
+const purchase = (form: URLSearchParams) =>
+  [...form].map(([name, value]) => {
+    if (name !== "success_url" && name !== "cancel_url") return [name, value];
+    const address = new URL(value);
+    address.searchParams.delete("returnTo");
+    return [name, address.href];
+  });
+
+describe("a new member's way back to the lesson they came from", () => {
+  it("goes to Stripe's page, and from there into the welcome mail", async () => {
+    const f = await newBuyer();
+    expect(await f.click("/lessons/first")).toEqual(f.page);
+    expect(f.asked.map(back)).toEqual([["/lessons/first", "/lessons/first"]]);
+    expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+    expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  it("without a lesson, everything stays as it was", async () => {
+    const f = await newBuyer();
+    expect(await f.click()).toEqual(f.page);
+    expect(f.asked.map(back)).toEqual([[null, null]]);
+    expect(await f.pay()).toMatchObject({ status: "active" });
+    expect(f.welcomedTo()).toBe("/");
+  });
+
+  it.each([
+    ["missing", null],
+    ["someone else's", "https://elsewhere.example/signup/thanks?returnTo=%2Flessons%2Ffirst"],
+    ["unreadable", "not an address"],
+  ])(
+    "a paid page whose address is %s still gives the seat and today's mail",
+    async (_name, address) => {
+      const f = await newBuyer();
+      await f.click("/lessons/first");
+      f.readdress(address);
+      expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/");
+    },
+  );
+
+  it.each([7, null, { lesson: "/lessons/first" }, "//elsewhere.example"])(
+    "a job whose record has %j for a lesson still gives the seat and today's mail",
+    async (saved) => {
+      const f = await newBuyer();
+      await f.click("/lessons/first");
+      expect(await f.pay(saved)).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/");
+    },
+  );
+
+  /** The second lesson is refused under the same key, then the first request goes again. */
+  function expectOnePage(f: Awaited<ReturnType<typeof newBuyer>>) {
+    expect(f.opened()).toEqual([1, 1]);
+    expect(f.asked.map(back)).toEqual([
+      ["/lessons/first", "/lessons/first"],
+      ["/lessons/second", "/lessons/second"],
+      ["/lessons/first", "/lessons/first"],
+    ]);
+    // Nothing else of the order changed on the way.
+    const [first, ...again] = f.asked.map(purchase);
+    expect(again).toEqual([first, first]);
+  }
+
+  it("the answer got lost and they come back from another lesson: the page they have, and its lesson", async () => {
+    const f = await newBuyer();
+    f.at.loseAnswer = true;
+    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+    expect(await f.click("/lessons/second")).toEqual(f.page);
+    expectOnePage(f);
+    await f.pay();
+    expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  it.each([
+    ["before builder looks for it", "paysWhenRefused"],
+    ["as builder asks for it again", "paysMeanwhile"],
+  ] as const)(
+    "a click from another lesson, and they pay on that page %s: already paid, no second page",
+    async (_when, moment) => {
+      const f = await newBuyer();
+      f.at.loseAnswer = true;
+      await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+      f.at[moment] = true;
+      expect(await f.click("/lessons/second")).toEqual({ kind: "refused", reason: "already-paid" });
+      expect(f.at.paid).toBe(true);
+      expectOnePage(f);
+      // Their one order is delivered as ever, with its own lesson.
+      expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/lessons/first");
+    },
+  );
+
+  it("they had already paid on it: the running plan stops the click before builder is asked", async () => {
+    const f = await newBuyer();
+    f.at.loseAnswer = true;
+    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+    f.at.paid = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await f.click("/lessons/second")).toEqual({
+        kind: "refused",
+        reason: "billing-elsewhere",
+      });
+    } finally {
+      warn.mockRestore();
+    }
+    expect(f.asked).toHaveLength(1);
+  });
 });

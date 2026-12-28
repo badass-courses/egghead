@@ -127,6 +127,8 @@ export type MembershipRequest =
    */
   | {
       action: "signup-checkout";
+      /** The builder drops one that isn't a lesson or course, and sells all the same. */
+      returnTo?: string | undefined;
       expiresAt?: number | undefined;
       discount?: { selection: string; key: string } | undefined;
       signupIntentId: string;

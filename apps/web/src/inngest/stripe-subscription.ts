@@ -48,7 +48,7 @@ import {
   fulfillNativeSignupCheckout,
   isNativeSignupCheckout,
 } from "../signup/native-signup-fulfillment";
-import { welcomeAnnouncedSignup } from "../signup/native-signup-welcome";
+import { paidReturn, welcomeAnnouncedSignup } from "../signup/native-signup-welcome";
 import {
   alertOnRetriesExhausted,
   HANDED_OVER_ROW_WAIT_MS,
@@ -93,6 +93,8 @@ const checkoutRows = z.object({
   userId: z.string(),
   /** Set only by native signup fulfilment: the new member gets a welcome link. */
   signup: z.literal("native").optional(),
+  /** Where that link leads. Never a reason to hold a paid order. */
+  returnTo: z.string().optional().catch(undefined),
 });
 const checkoutResult = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), value: checkoutRows }),
@@ -476,9 +478,10 @@ export async function runCheckoutCreation(
       }
       const expanded = await provider.options.paymentsAdapter.getCheckoutSession(session.id);
       // A native signup guest has no user yet; its strict branch creates one.
-      return isNativeSignupCheckout(expanded)
-        ? fulfillNativeSignupCheckout(session, snapshot, expanded)
-        : fulfillMembershipCheckout(session, snapshot, expanded);
+      if (!isNativeSignupCheckout(expanded))
+        return fulfillMembershipCheckout(session, snapshot, expanded);
+      const rows = await fulfillNativeSignupCheckout(session, snapshot, expanded);
+      return { ...rows, returnTo: paidReturn(expanded) };
     },
     announce: checkoutAnnouncer(
       {

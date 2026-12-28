@@ -10,6 +10,7 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 const h = vi.hoisted(() => {
   const CLIENT = Symbol.for("egghead.test.client-component");
@@ -325,6 +326,7 @@ type Viewer = "signed-out" | "signed-in-without-access" | "member";
 function asViewer(viewer: Viewer) {
   h.currentUser.mockResolvedValue(viewer === "signed-out" ? null : { id: "synthetic-user" });
   h.currentUserFromRequest.mockResolvedValue({
+    user: viewer === "signed-out" ? null : { id: "synthetic-user" },
     contentAccess:
       viewer === "member"
         ? { granted: true, reason: "subscription" }
@@ -402,18 +404,48 @@ describe("a pro lesson refuses a denied viewer without naming its Mux stream", (
   }
 });
 
-describe("a paid lesson still makes a signed-out visitor its offer", () => {
-  const offers = [
-    // On egghead.io they sign in first, on the lesson itself.
-    { host: "https://egghead.io", cta: "login-or-subscribe", label: "Sign in or subscribe" },
-    { host: "https://egghead-web.example", cta: "pro-upgrade", label: "Get Pro" },
-  ];
-  for (const { host, cta, label } of offers) {
-    it(`${host}: lesson page, course lesson and embed`, async () => {
+/** Every way on that a page's locked player offers, in order. */
+function waysOn(page: string) {
+  return [...page.matchAll(/data-props="([^"]*data-access-cta[^"]*)"[^>]*>([^<]*)</g)].map(
+    ([, props = "", label]) => {
+      const link: unknown = JSON.parse(props.replaceAll("&quot;", '"').replaceAll("&amp;", "&"));
+      const { href } = z.object({ href: z.string() }).parse(link);
+      return [label, href];
+    },
+  );
+}
+
+describe("a paid lesson tells someone without access how to go on", () => {
+  const lesson = encodeURIComponent(`/lessons/${LESSON_SLUG}`);
+  const pricing = `/pricing?checkout=individual&returnTo=${lesson}`;
+  const plans = ["See membership plans", pricing];
+  const signIn = ["Sign in", `/login?callbackUrl=${lesson}`];
+  const getPro = ["Get Pro", pricing];
+  const browse = ["Browse courses", "/courses"];
+  const apex = "https://egghead.io";
+  const other = "https://egghead-web.example";
+  it.each([
+    ["signed out, plans on sale", apex, "signed-out", true, [plans, signIn]],
+    ["signed out, nothing on sale", apex, "signed-out", false, [signIn]],
+    ["signed in, plans on sale", apex, "signed-in-without-access", true, [getPro]],
+    ["signed in, nothing on sale", apex, "signed-in-without-access", false, [browse]],
+    ["another host, signed out", other, "signed-out", true, [getPro]],
+    ["another host, signed out, nothing on sale", other, "signed-out", false, [signIn]],
+    ["another host, signed in", other, "signed-in-without-access", true, [getPro]],
+    [
+      "another host, signed in, nothing on sale",
+      other,
+      "signed-in-without-access",
+      false,
+      [browse],
+    ],
+  ] as const)(
+    "%s: lesson page, course lesson and embed",
+    async (_name, host, viewer, onSale, ways) => {
       vi.stubEnv("EGGHEAD_RUNTIME", "production");
       vi.stubEnv("NEXT_PUBLIC_APP_URL", host);
-      h.ready.mockReturnValue(true);
-      asViewer("signed-out");
+      h.ready.mockReturnValue(onSale);
+      asViewer(viewer);
       serveDatabase(lessonFields({ isProContent: true }), false);
       const outputs = [await renderStandalone(), await renderEmbed()];
       h.course.value = syntheticCourse(false);
@@ -422,14 +454,12 @@ describe("a paid lesson still makes a signed-out visitor its offer", () => {
 
       for (const { page } of outputs) {
         expect(page).toContain("This lesson is available with an active egghead membership.");
-        expect(page).toContain(`&quot;data-access-cta&quot;:&quot;${cta}&quot;`);
-        expect(page).toContain(cta === "pro-upgrade" ? "/pricing?checkout=individual" : "/login?");
-        expect(page).toContain(`>${label}</client-component>`);
+        expect(waysOn(page)).toEqual(ways);
         expect(page).not.toContain("LessonMuxPlayer");
         expectNoMux(page);
       }
-    });
-  }
+    },
+  );
 });
 
 describe("an old stream reaches the Mux player only for a viewer with access", () => {
