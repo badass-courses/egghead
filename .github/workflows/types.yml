@@ -31,4 +31,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      # The builder's own typecheck leaves its tests out.
+      - run: pnpm --filter @egghead/builder typecheck:workshops
       - run: pnpm deletions:triage:test

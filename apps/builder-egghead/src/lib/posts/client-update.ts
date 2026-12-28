@@ -8,7 +8,6 @@ import {
 	PostAccessSchema,
 	PostStateSchema,
 	PostTypeSchema,
-	PostUpdate,
 	PostVisibilitySchema,
 } from '@/lib/posts'
 import { subject } from '@casl/ability'
@@ -85,24 +84,25 @@ async function trustedVideoResourceId(
 }
 
 /**
- * Builds the update the writer may trust: allowlisted client fields over the
- * stored values, the stored id, and a vetted videoResourceId.
+ * The access chosen by a caller that sends no choice of its own (`PUT /api/posts`):
+ * one that isn't what applies on egghead.io, which is what `getPost` answers. A
+ * whole old copy sent back counts as one too, as it does for every other field.
+ */
+export const sentAccess = (currentPost: Post, { fields }: ClientPostUpdate) =>
+	fields.access === currentPost.fields.access ? undefined : fields.access
+
+/**
+ * Builds the update the writer may trust: the allowlisted client fields, the
+ * stored id, and a vetted videoResourceId. A field that isn't there wasn't sent.
  */
 export async function trustedPostUpdate(
 	currentPost: Post,
 	update: ClientPostUpdate,
 	ability: AppAbility,
-): Promise<PostUpdate> {
-	const stored = currentPost.fields
+): Promise<ClientPostUpdate> {
 	return {
 		id: currentPost.id,
-		fields: {
-			...update.fields,
-			postType: update.fields.postType ?? stored.postType,
-			visibility: update.fields.visibility ?? stored.visibility,
-			access: update.fields.access ?? stored.access,
-			state: update.fields.state ?? stored.state,
-		},
+		fields: update.fields,
 		videoResourceId: await trustedVideoResourceId(
 			currentPost,
 			update.videoResourceId,

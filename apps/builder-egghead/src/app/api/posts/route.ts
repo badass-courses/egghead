@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
 import { PostActionSchema } from "@/lib/posts";
-import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
+import { ClientPostUpdateSchema, sentAccess, trustedPostUpdate } from "@/lib/posts/client-update";
 import { newPostSchema, PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query";
 import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
@@ -130,6 +130,7 @@ export async function PUT(request: NextRequest) {
     const updatedPost = await writePostUpdateToDatabase({
       currentPost: originalPost,
       postUpdate: await trustedPostUpdate(originalPost, validatedData.data, ability),
+      chosenAccess: sentAccess(originalPost, validatedData.data),
       action,
       updatedById: user.id,
     });

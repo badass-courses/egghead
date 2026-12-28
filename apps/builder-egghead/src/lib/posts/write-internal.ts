@@ -12,12 +12,12 @@ import {
 import {
 	generateContentHash,
 	Post,
+	PostAccess,
 	PostAction,
 	PostSchema,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
-import { courseAccessFromFields } from '@egghead/core/course-access'
 import { guid } from '@coursebuilder/utils/guid'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 import readingTime from 'reading-time'
@@ -45,10 +45,14 @@ import { requireEggheadProfile, usesCourseBuilderPosts } from '../posts-new-quer
 import {
 	refreshCourseChildren,
 	refreshPostInTypeSense,
+	removePostFromTypeSense,
 	upsertPostToTypeSense,
 } from '../typesense/post'
+import type { ClientPostUpdate } from './client-update'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
+import { savePostFields } from './save-fields'
+import { accessMarks } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -160,20 +164,36 @@ export async function updatePostTags(postId: string, tags: EggheadTag[]) {
  */
 export async function writePostUpdateToDatabase(input: {
 	currentPost?: Post
-	postUpdate: PostUpdate
+	postUpdate: ClientPostUpdate
+	/** Left out, nobody chose it: the save says nothing about it. */
+	chosenAccess?: PostAccess
 	action: PostAction
 	updatedById: string
 }) {
 	requirePublishingOpen()
 	const {
 		currentPost = await getPost(input.postUpdate.id),
-		postUpdate,
+		chosenAccess,
 		action = 'save',
 		updatedById,
 	} = input
 
 	if (!currentPost) {
 		throw new Error(`Post with id ${input.postUpdate.id} not found.`)
+	}
+
+	const stored = currentPost.fields
+	const sent = input.postUpdate.fields
+	const postUpdate: PostUpdate = {
+		...input.postUpdate,
+		fields: {
+			...sent,
+			postType: sent.postType ?? stored.postType,
+			visibility: sent.visibility ?? stored.visibility,
+			access: chosenAccess ?? stored.access,
+			state: sent.state ?? stored.state,
+			body: sent.body === undefined ? stored.body : sent.body,
+		},
 	}
 
 	if (!postUpdate.fields.title) {
@@ -197,16 +217,25 @@ export async function writePostUpdateToDatabase(input: {
 		if (eggheadLessonId && nextHash !== versionHash(currentPost))
 			eggheadUserId = (await requireEggheadProfile(updatedById)).id
 		const postGuid = postSlug.split('~')[1] || guid()
-		await syncLegacyPost(currentPost, postUpdate, action, postSlug, postGuid)
+		await syncLegacyPost(
+			currentPost,
+			postUpdate,
+			action,
+			postSlug,
+			postGuid,
+			chosenAccess,
+		)
 	}
 
 	const fields = local
-		? await publicationFields(currentPost, postUpdate, action, postSlug)
-		: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug }
+		? await publicationFields(currentPost, postUpdate, action)
+		: {}
 
-	await courseBuilderAdapter.updateContentResourceFields({
-		id: currentPost.id,
-		fields,
+	await savePostFields(currentPost.id, {
+		...sentFields(sent),
+		...fields,
+		slug: postSlug,
+		...(chosenAccess && accessMarks(chosenAccess)),
 	})
 
 	if (local)
@@ -255,6 +284,17 @@ export async function writePostUpdateToDatabase(input: {
 	return updatedPost
 }
 
+/**
+ * Only what was sent, so that it goes over the row as it is when it's saved. The
+ * access isn't in it: without a choice, a save says nothing about that. What
+ * getPost showed may be derived, or changed by someone else since.
+ */
+function sentFields({ access: _shown, ...sent }: ClientPostUpdate['fields']) {
+	return Object.fromEntries(
+		Object.entries(sent).filter(([, value]) => value !== undefined),
+	)
+}
+
 const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]
 
 async function syncLegacyPost(
@@ -263,6 +303,7 @@ async function syncLegacyPost(
 	action: PostAction,
 	postSlug: string,
 	postGuid: string,
+	chosenAccess: PostAccess | undefined,
 ) {
 	const lessonState = await determineEggheadLessonState(
 		action,
@@ -276,7 +317,7 @@ async function syncLegacyPost(
 
 	const isPublished = postUpdate.fields.state === 'published'
 
-	const access = await determineEggheadAccess(postUpdate?.fields?.access)
+	const access = chosenAccess && (await determineEggheadAccess(chosenAccess))
 
 	const duration = await getVideoDuration(currentPost.resources)
 	const timeToRead = Math.floor(
@@ -329,7 +370,7 @@ async function syncLegacyPost(
 			eggheadPlaylistId: currentPost.fields.eggheadPlaylistId,
 			state: lessonState,
 			visibilityState: lessonVisibilityState,
-			accessState: access ? 'pro' : 'free',
+			accessState: chosenAccess,
 		})
 
 		if (action === 'publish') {
@@ -385,37 +426,10 @@ async function linkedCourses(id: string) {
 	return courses
 }
 
-// getPost strips imported access markers and defaults a missing access to pro.
-// When the editor has not changed access, respect the learner reader's precedence.
-function storedAccess(
-	fields: Record<string, unknown>,
-	update: PostUpdate['fields'],
-	eligible: boolean,
-) {
-	if (update.postType === 'course') return courseAccessFromFields(fields)
-	if (update.postType !== 'lesson') return 'free'
-
-	for (const paid of [fields.isProContent, fields.is_pro_content])
-		if (typeof paid === 'boolean') return paid ? 'pro' : 'free'
-
-	// Legacy drafts can carry paid defaults even before a course is attached.
-	if (!eligible && fields.state === 'draft') return 'free'
-	if (typeof fields.freeAccess === 'boolean')
-		return fields.freeAccess ? 'free' : 'pro'
-	if (fields.free_forever === true) return 'free'
-	// A missing access (or free_forever: false alone) is not paid intent
-	// for a standalone lesson. Only linked lessons default to paid.
-	if (!eligible) return fields.access === 'pro' ? 'pro' : 'free'
-	if (fields.free_forever === false) return 'pro'
-	if (fields.access == null && fields.freeForever === true) return 'free'
-	return update.access
-}
-
 async function publicationFields(
 	current: Post,
 	update: PostUpdate,
 	action: PostAction,
-	slug: string,
 ) {
 	requireStagedIndex()
 	const row = await db.query.contentResource.findFirst({
@@ -431,17 +445,7 @@ async function publicationFields(
 	)
 		throw new Error('Post unavailable')
 	const stored = row.fields ?? {}
-	const { postType, visibility } = update.fields
-	const eligible =
-		postType === 'course' ||
-		(postType === 'lesson' && (await linkedCourses(current.id)).size > 0)
-	const access =
-		current.fields.access === update.fields.access
-			? storedAccess(stored, update.fields, eligible)
-			: eligible ||
-			  (update.fields.access === 'pro' && storedAccess(stored, update.fields, eligible) === 'pro')
-				? update.fields.access
-				: 'free'
+	const { visibility } = update.fields
 	const state = {
 		save: current.fields.state,
 		publish: 'published',
@@ -458,8 +462,6 @@ async function publicationFields(
 		(state === 'published' ? new Date().toISOString() : null)
 	const publishedAt = state === 'published' ? firstPublishedAt : null
 	return {
-		...update.fields,
-		slug,
 		state,
 		// A legacy private marker may be the only thing keeping a post hidden.
 		// An ordinary title edit must not clear it.
@@ -470,10 +472,6 @@ async function publicationFields(
 		firstPublishedAt,
 		publishedAt,
 		published_at: publishedAt,
-		access,
-		accessState: access,
-		isProContent: access === 'pro',
-		freeForever: access === 'free',
 	}
 }
 
@@ -495,13 +493,13 @@ export async function deletePostFromDatabase(id: string) {
 		return true
 	}
 
+	const pages = await pagesBeforeDelete(id)
 	if (post.fields.eggheadLessonId) {
 		await endEggheadLesson(post.fields.eggheadLessonId)
 	} else if (post.fields.eggheadPlaylistId) {
 		await endEggheadPlaylist(post.fields.eggheadPlaylistId)
 	}
 
-	const pages = await pagesBeforeDelete(id)
 	// The versions stay: they are the only way back to a deleted post's text.
 	await db.transaction(async (tx) => {
 		await tx
@@ -513,6 +511,12 @@ export async function deletePostFromDatabase(id: string) {
 		await tx.delete(contentResource).where(eq(contentResource.id, id))
 	})
 	refreshWeb([id], [post.fields.slug], pages)
+	try {
+		await removePostFromTypeSense(post)
+	} catch (error) {
+		// The post is gone. An error here would say it isn't.
+		console.error(`Post ${id} deleted, but not taken out of search`, error)
+	}
 
 	return true
 }

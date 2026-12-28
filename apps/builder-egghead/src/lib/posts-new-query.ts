@@ -34,6 +34,7 @@ import {
 	PostCreationError,
 } from './errors/post-errors'
 import { getPost } from './posts/read'
+import { accessMarks } from './posts/site-access'
 import { createNewPostVersion } from './posts-version-query'
 
 export const usesCourseBuilderPosts = () =>
@@ -161,7 +162,8 @@ async function createCourseBuilderDraft({
 			slug: `${slugify(title)}~${suffix}`,
 			state: 'draft',
 			visibility: 'public',
-			access: postType === 'course' ? 'pro' : 'free',
+			// As in the mode with Rails. Open by mistake is worse than locked.
+			...accessMarks('pro'),
 		}
 		await tx
 			.insert(contentResource)
