@@ -45,4 +45,9 @@ export const invalidReturns = [
   "/lessons/a?next=b",
   "/lessons/a#section",
   "/lessons/" + "a".repeat(504),
+  "/lessons/" + "a".repeat(20_000),
+  '/lessons/a"onfocus="b',
+  "/lessons/a'b",
+  "/lessons/<b>a",
+  "/lessons/a&returnTo=b",
 ];

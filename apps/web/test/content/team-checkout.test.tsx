@@ -455,7 +455,7 @@ describe("plain pricing", () => {
     [
       "a lesson to go back to",
       { returnTo: "/lessons/intro~123" },
-      // Only the way to sign in keeps it. The email form doesn't send it yet.
+      // The email form sends it once the address is being confirmed (regional-signup.test.tsx).
       'href="/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual%26plan%3Dannual%26returnTo%3D%252Flessons%252Fintro~123"',
       'name="returnTo" value="/lessons/intro~123"',
     ],

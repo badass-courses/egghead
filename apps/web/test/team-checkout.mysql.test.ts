@@ -5124,6 +5124,10 @@ async function returningBuyer(signedOut: boolean) {
     missing: "" as "" | "always" | "later",
     /** The customer was deleted at Stripe. */
     deleted: false,
+    /** A plan that Stripe's list doesn't show yet. */
+    unlisted: "",
+    /** How often their plans were listed. */
+    listed: 0,
     /** The next page opens, but its answer never arrives. The `earlier` release asked
      * for it without the plan in the way back. */
     loseAnswer: "" as "" | "today" | "earlier",
@@ -5279,9 +5283,12 @@ async function returningBuyer(signedOut: boolean) {
       if (path === "subscriptions") {
         expect(url.searchParams.get("customer")).toBe(customerId);
         const status = url.searchParams.get("status");
-        const shown = plans.filter((plan) =>
-          status ? status === "all" || plan.status === status : plan.status !== "canceled",
-        );
+        stripeState.listed += 1;
+        const shown = plans
+          .filter(({ id: planId }) => planId !== stripeState.unlisted)
+          .filter((plan) =>
+            status ? status === "all" || plan.status === status : plan.status !== "canceled",
+          );
         return stripeList(shown.map(asStripe));
       }
       if (path.startsWith("subscriptions/")) {
@@ -5757,9 +5764,9 @@ describe.each([
     [
       "someone else's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe-history",
+      "unmatched-plan",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe-history"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched-plan"],
     ["the first plan left an open invoice", state({ invoices: ["open"] }), "owes"],
     ["the first plan left a draft invoice", state({ invoices: ["draft"] }), "owes"],
     [
@@ -5789,6 +5796,20 @@ describe.each([
       warnings.mockRestore();
     },
   );
+
+  it("holds the second plan at once beside an ended one that names nobody, listed or not", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const order = await f.order();
+    f.stripeState.unlisted = f.second;
+    // Without that plan, delivery waits until Stripe lists the payment.
+    await expect(f.pay(order, f.second)).rejects.toThrow("Membership payment not visible yet");
+    expect(await hasCheckoutReceipt("held", f.second)).toBe(false);
+    beside(f, {});
+    f.stripeState.listed = 0;
+    await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+    expect(f.stripeState.listed).toBe(1);
+  });
 
   // The same ended plan with their own name on it is no reason to hold.
   it("delivers beside another ended plan of their own", async () => {
@@ -6149,7 +6170,12 @@ describe.each([
   });
 
   const running = (status: string) => (f: ReturningBuyer) => f.runAgain(f.first, status);
-  const refusedAs = { stripe: "stripe-history", owes: "owes", disputed: "disputed" } as const;
+  const refusedAs = {
+    stripe: "stripe-history",
+    unmatched: "unmatched-plan",
+    owes: "owes",
+    disputed: "disputed",
+  } as const;
   it.each([
     ...["active", "trialing", "past_due", "unpaid", "paused", "incomplete"].map(
       (status) => [`the first plan is ${status} at Stripe`, running(status), "stripe"] as const,
@@ -6157,19 +6183,19 @@ describe.each([
     [
       "someone else's ended plan is listed before theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe",
+      "unmatched",
     ],
     [
       "someone else's ended plan is listed after theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f), true),
-      "stripe",
+      "unmatched",
     ],
     [
       "another signed-out purchase's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await strangersGuestPlan(f)),
-      "stripe",
+      "unmatched",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched"],
     ["they have an open invoice", state({ invoices: ["open"] }), "owes"],
     ["they have an uncollectible invoice", state({ invoices: ["uncollectible"] }), "owes"],
     ["they have a draft invoice", state({ invoices: ["draft"] }), "owes"],
@@ -6191,7 +6217,7 @@ describe.each([
     const causes = refusalLog("billing-elsewhere");
     expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
     // Its record is gone, and with it the intent that would prove whose plan it was.
-    expect(causes()).toEqual([signedOut ? "stripe-history" : "owes"]);
+    expect(causes()).toEqual([signedOut ? "unmatched-plan" : "owes"]);
     expect([f.opened, f.toBuilder]).toEqual([[], []]);
   });
 

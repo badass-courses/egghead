@@ -79,6 +79,7 @@ export type SignupCheckoutDeps = {
     readonly emailNormalized: string;
     readonly plan: ProInterval;
     readonly quote: SignupQuote;
+    readonly returnTo?: string | null | undefined;
   }) => Promise<"sent" | "refused">;
   /** Slice 1's route, read fresh at the click: an identity can change since start. */
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
@@ -86,6 +87,7 @@ export type SignupCheckoutDeps = {
   readonly restart: (input: {
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
+    readonly returnTo?: string | null | undefined;
   }) => Promise<void>;
   /** Opens, reuses or recovers the session and records it (openSignupSession). */
   readonly open: (
@@ -120,6 +122,8 @@ export async function continueSignupCheckout(
     /** The posted offer checked again now (startSignupQuote): its quote,
      * `changed`, or null with no discount posted. */
     readonly offer?: SignupQuote | "changed" | null;
+    /** The lesson or course they came from, for a new email this click sends. */
+    readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
@@ -140,7 +144,11 @@ export async function continueSignupCheckout(
     );
   const route = await deps.route(claimed.emailNormalized);
   if (!NATIVE_ROUTES.has(route.kind)) {
-    await deps.restart({ emailNormalized: claimed.emailNormalized, plan: input.selection.plan });
+    await deps.restart({
+      emailNormalized: claimed.emailNormalized,
+      plan: input.selection.plan,
+      returnTo: input.returnTo,
+    });
     return { kind: "check_email" };
   }
   const opened = await deps.open(claimed, input.selection);
@@ -169,6 +177,7 @@ async function reissueLostOffer(
     readonly linkToken: unknown;
     readonly selection: SignupCheckoutSelection;
     readonly offer?: SignupQuote | "changed" | null;
+    readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
@@ -185,7 +194,7 @@ async function reissueLostOffer(
       ? { kind: "refused", reason: "checkout-retry" }
       : { kind: "refused", reason: "checkout-pending" };
   const sent = await deps
-    .reissue({ emailNormalized, plan, quote: offer })
+    .reissue({ emailNormalized, plan, quote: offer, returnTo: input.returnTo })
     .catch(() => "refused" as const);
   return sent === "sent" ? { kind: "check_email" } : { kind: "refused", reason: "checkout-retry" };
 }

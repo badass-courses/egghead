@@ -512,8 +512,7 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
     reissue: (input) => sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps()),
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
-    restart: ({ emailNormalized, plan }) =>
-      deferSignupStart({ emailNormalized, plan, origin }, runtimeSignupStartDeps),
+    restart: (input) => deferSignupStart({ ...input, origin }, runtimeSignupStartDeps),
     open: (claimed, selection) => openSignupCheckout(claimed, selection),
     now: () => new Date(),
   };

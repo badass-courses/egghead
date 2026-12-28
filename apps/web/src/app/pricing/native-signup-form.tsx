@@ -51,6 +51,7 @@ export function NativeSignupForm({
         ) : plan ? (
           <input name="plan" type="hidden" value={plan} />
         ) : null}
+        {returnTo && !team ? <input name="returnTo" type="hidden" value={returnTo} /> : null}
         <p className="text-sm font-semibold">
           We&rsquo;ll email a link to continue to <strong className="break-all">{shown}</strong>.
         </p>
