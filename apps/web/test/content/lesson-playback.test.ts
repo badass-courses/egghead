@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   end: vi.fn(),
   currentUser: vi.fn(),
   currentUserFromRequest: vi.fn(),
-  anonymousAccess: vi.fn(),
+  cookies: vi.fn(),
   entitlementLookup: vi.fn(),
   evaluateAccess: vi.fn(),
   stripeAdapter: vi.fn(),
@@ -27,17 +27,13 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 }));
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers(), cookies: mocks.cookies }));
 vi.mock("../../src/db/local-docker", () => ({
   createLocalMysqlConnection: async () => ({ execute: mocks.execute, end: mocks.end }),
 }));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: mocks.currentUser,
   getCurrentUserFromRequest: mocks.currentUserFromRequest,
-}));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: mocks.anonymousAccess,
 }));
 vi.mock("../../src/content/lesson-html-video", () => ({
   LessonHtmlVideo: () => "lesson-video",
@@ -74,7 +70,8 @@ beforeEach(() => {
   mocks.currentUserFromRequest.mockResolvedValue({
     contentAccess: { granted: false, reason: "denied" },
   });
-  mocks.anonymousAccess.mockResolvedValue({ canWatch: true });
+  // This browser has finished three lessons signed out, as many as it keeps.
+  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -137,7 +134,7 @@ for (const fields of [
     expect(denied.lesson.isProContent).toBe(true);
     expect(denied.html).toContain('data-video-state="gated"');
     expect(denied.html).not.toContain("lesson-video");
-    expect(mocks.anonymousAccess).not.toHaveBeenCalled();
+    expect(mocks.cookies).not.toHaveBeenCalled();
 
     mocks.currentUserFromRequest.mockResolvedValue({
       contentAccess: { granted: true, reason: "subscription" },
@@ -153,7 +150,6 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
   it(`free mode plays a published pro Mux lesson for ${viewer?.id ?? "anonymous"} without access lookups`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", "1");
     mocks.currentUser.mockResolvedValue(viewer);
-    mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
     const { html, lesson } = await playback(
       {
         state: "published",
@@ -169,7 +165,7 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     expect(facts).toContain("Free");
     expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
     expect(mocks.currentUser).not.toHaveBeenCalled();
-    expect(mocks.anonymousAccess).not.toHaveBeenCalled();
+    expect(mocks.cookies).not.toHaveBeenCalled();
     expectNoCommerceOrEntitlementReads();
   });
 
@@ -186,22 +182,19 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
   });
 }
 
-it("free mode bypasses the three-lesson sign-in wall for legacy published free lessons", async () => {
-  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
-  mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
-  const { html } = await playback({ isProContent: false });
-  expect(html).toContain("lesson-video");
-  expect(mocks.anonymousAccess).not.toHaveBeenCalled();
-  expectNoCommerceOrEntitlementReads();
-});
-
-for (const value of [undefined, "0", "true"]) {
-  it(`flag ${value} preserves the anonymous free-lesson sign-in wall`, async () => {
+for (const value of ["1", undefined, "0", "true"]) {
+  it(`flag ${value}: a free lesson plays signed out after three finished lessons`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
-    mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
-    const { html } = await playback({ state: "published", isProContent: false });
-    expect(html).toContain('data-video-state="gated"');
-    expect(html).toContain("Sign in to keep learning");
+    mocks.ready.mockReturnValue(true);
+    const { html, lesson } = await playback({ state: "published", isProContent: false });
+    expect(html).toBe("lesson-video");
+    const facts = renderToStaticMarkup(await LessonFactsExperience({ lesson }));
+    expect(facts).toContain('data-access-reason="free"');
+    // Nothing about the visitor is asked.
+    expect(mocks.cookies).not.toHaveBeenCalled();
+    expect(mocks.currentUser).not.toHaveBeenCalled();
+    expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
+    expectNoCommerceOrEntitlementReads();
   });
 }
 
@@ -246,7 +239,6 @@ it("keeps an author-free standalone CB lesson post on the free path", async () =
   const { html } = await playback({ postType: "lesson", access: "free" });
   expect(html).toContain("lesson-video");
   expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
-  expect(mocks.anonymousAccess).toHaveBeenCalledWith("synthetic-lesson");
 });
 
 it("preserves author-free CB course posts without consulting duplicate Rails rows", async () => {
@@ -283,14 +275,4 @@ it("offers Pro on the gated lesson only while sales are open, then plays after a
   expect(gated.html).not.toContain("lesson-video");
   mocks.currentUserFromRequest.mockResolvedValue({ contentAccess: { granted: true } });
   expect((await playback(fields, true)).html).toContain("lesson-video");
-});
-
-it("keeps the anonymous limit on sign-in even while checkout is open", async () => {
-  mocks.ready.mockReturnValue(true);
-  mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
-  const { html } = await playback({ isProContent: false });
-  expect(html).toContain('data-access-cta="anonymous-limit-login"');
-  expect(html).toContain('href="/login?callbackUrl=%2Fsynthetic-lesson"');
-  expect(html).not.toContain("/pricing");
-  expect(mocks.ready).not.toHaveBeenCalled();
 });

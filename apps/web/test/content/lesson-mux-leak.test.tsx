@@ -30,12 +30,16 @@ const h = vi.hoisted(() => {
     execute: vi.fn(),
     currentUser: vi.fn(),
     currentUserFromRequest: vi.fn(),
-    anonymousAccess: vi.fn(),
+    ready: vi.fn(),
   };
 });
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+// This browser has finished three lessons signed out, as many as it keeps.
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
+  cookies: async () => ({ get: () => ({ value: '["one","two","three"]' }) }),
+}));
 vi.mock("next/navigation", () => ({
   notFound: () => {
     throw new Error("not-found");
@@ -56,10 +60,7 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: h.currentUser,
   getCurrentUserFromRequest: h.currentUserFromRequest,
 }));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: h.anonymousAccess,
-}));
+vi.mock("../../src/subscriptions/configuration", () => ({ subscriptionCheckoutReady: h.ready }));
 vi.mock("../../src/content/lesson-progress-read", () => ({
   getLessonProgressSnapshot: async () => ({}),
 }));
@@ -362,7 +363,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.unstubAllEnvs();
   vi.stubGlobal("React", React);
-  h.anonymousAccess.mockResolvedValue({ canWatch: true });
+  h.ready.mockReturnValue(false);
   h.course.value = null;
 });
 
@@ -400,6 +401,36 @@ describe("a pro lesson refuses a denied viewer without naming its Mux stream", (
   }
 });
 
+describe("a paid lesson still makes a signed-out visitor its offer", () => {
+  const offers = [
+    // On egghead.io they sign in first, on the lesson itself.
+    { host: "https://egghead.io", cta: "login-or-subscribe", label: "Sign in or subscribe" },
+    { host: "https://egghead-web.example", cta: "pro-upgrade", label: "Get Pro" },
+  ];
+  for (const { host, cta, label } of offers) {
+    it(`${host}: lesson page, course lesson and embed`, async () => {
+      vi.stubEnv("EGGHEAD_RUNTIME", "production");
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", host);
+      h.ready.mockReturnValue(true);
+      asViewer("signed-out");
+      serveDatabase(lessonFields({ isProContent: true }), false);
+      const outputs = [await renderStandalone(), await renderEmbed()];
+      h.course.value = syntheticCourse(false);
+      serveDatabase(lessonFields({ isProContent: true }), true);
+      outputs.push(await renderCourseLesson());
+
+      for (const { page } of outputs) {
+        expect(page).toContain("This lesson is available with an active egghead membership.");
+        expect(page).toContain(`&quot;data-access-cta&quot;:&quot;${cta}&quot;`);
+        expect(page).toContain(cta === "pro-upgrade" ? "/pricing?checkout=individual" : "/login?");
+        expect(page).toContain(`>${label}</client-component>`);
+        expect(page).not.toContain("LessonMuxPlayer");
+        expectNoMux(page);
+      }
+    });
+  }
+});
+
 describe("an old stream reaches the Mux player only for a viewer with access", () => {
   const oldLesson = (access: Fields) => lessonFields(access, "https://old-host.example/poster.png");
 
@@ -428,12 +459,11 @@ describe("an old stream reaches the Mux player only for a viewer with access", (
     });
   }
 
-  it("the anonymous three-lesson wall refuses it too", async () => {
+  it("a free one plays signed out after three finished lessons", async () => {
     asViewer("signed-out");
     serveDatabase(oldLesson({ isProContent: false }), false, oldVideoFields);
     expect((await renderStandalone()).page).toContain(OLD_STREAM);
-    h.anonymousAccess.mockResolvedValue({ canWatch: false });
-    expect((await renderStandalone()).page).not.toContain("synthetic-stream");
+    expect((await renderEmbed()).page).toContain(OLD_STREAM);
   });
 });
 
@@ -509,12 +539,11 @@ describe("a free lesson keeps its poster and player for everyone", () => {
     });
   }
 
-  it("the anonymous three-lesson wall refuses the stream too", async () => {
+  it("embed, signed out", async () => {
     asViewer("signed-out");
-    h.anonymousAccess.mockResolvedValue({ canWatch: false });
     serveDatabase(lessonFields({ isProContent: false }), false);
-    const { page } = await renderStandalone();
-    expect(page).toContain("Sign in to keep learning");
-    expectNoMux(page);
+    const { page } = await renderEmbed();
+    expect(page).toContain('data-name="LessonMuxPlayer"');
+    expect(page).not.toContain("Access required");
   });
 });
