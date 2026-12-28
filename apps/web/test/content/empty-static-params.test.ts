@@ -60,6 +60,7 @@ vi.mock("../../src/content/lesson-page", () => ({
   LessonAccessExperience: io.lookup,
   StandaloneLessonPageStatic: io.lookup,
   CourseLessonPageStatic: io.lookup,
+  LessonPlayerExperience: () => null,
   LessonFactsExperience: io.lookup,
   LessonEmbedPageStatic: io.lookup,
 }));

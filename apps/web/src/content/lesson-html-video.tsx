@@ -2,7 +2,7 @@
 
 import { useRef } from "react";
 
-import { useLessonProgress } from "../progress/lesson-progress-provider";
+import { usePlayerCompletion } from "../progress/lesson-progress-provider";
 import { usePauseWhenHidden } from "./use-pause-when-hidden";
 
 export function LessonHtmlVideo({
@@ -18,7 +18,7 @@ export function LessonHtmlVideo({
   src: string;
   title: string;
 }) {
-  const { completeLesson } = useLessonProgress();
+  const completeLesson = usePlayerCompletion();
   const videoRef = useRef<HTMLVideoElement>(null);
 
   usePauseWhenHidden(videoRef);

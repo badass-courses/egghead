@@ -11,6 +11,7 @@ import { LESSON_PROGRESS_SOURCES } from "./lesson-progress-sources";
  * sees exactly the source the UI path stamps on the row.
  */
 const writes = vi.hoisted(() => ({
+  updateTag: vi.fn(),
   calls: [] as Array<{ completed: boolean; userId: string; resourceId: string; source: string }>,
 }));
 
@@ -23,7 +24,7 @@ vi.mock("../content/lesson", () => ({
 vi.mock("../content/course", () => ({
   getCourseBySlug: () => Promise.resolve(null),
 }));
-vi.mock("next/cache", () => ({ updateTag: () => undefined }));
+vi.mock("next/cache", () => ({ updateTag: writes.updateTag }));
 vi.mock("./anonymous-lesson-progress", () => ({
   recordAnonymousLessonCompletion: () => Promise.resolve({ status: "recorded" }),
 }));
@@ -48,6 +49,17 @@ const LEARNER_TOGGLED = new Date(Date.UTC(2026, 0, 1));
 describe("lesson toggle sources and the Rails progress import", () => {
   beforeEach(() => {
     writes.calls.length = 0;
+    writes.updateTag.mockClear();
+  });
+
+  it("invalidates prefetched progress after playback", async () => {
+    const result = await setLessonCompletion({
+      resourceId: "lesson_1",
+      completed: true,
+      source: "lesson_player_ended",
+    });
+    expect(result.status).toBe("saved");
+    expect(writes.updateTag).toHaveBeenCalledExactlyOnceWith("lesson-progress:learner");
   });
 
   it("uses the UI's own source list", () => {
@@ -64,6 +76,7 @@ describe("lesson toggle sources and the Rails progress import", () => {
       });
 
       expect(result.status).toBe("saved");
+      expect(writes.updateTag).toHaveBeenCalledExactlyOnceWith("lesson-progress:learner");
       expect(writes.calls).toEqual([
         { completed: false, userId: "learner", resourceId: "lesson_1", source },
       ]);
