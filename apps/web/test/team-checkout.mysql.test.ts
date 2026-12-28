@@ -13,7 +13,7 @@ import {
   getMembershipBillingPortalUrl,
   getMembershipBillingSummary,
 } from "../src/subscriptions/billing";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { checkoutSubscriptionId } from "../src/subscriptions/checkout-row";
 import * as runtime from "../src/runtime";
@@ -1525,16 +1525,17 @@ for (const [guest, customer] of [
     // The session was pinned, so it stays theirs.
     expect((await checkout.intentRow())?.state).toBe("pay_open");
   });
-  it(`a ${buyer} whose team order was just paid is stopped, and the log says so`, async () => {
+  it(`a ${buyer} whose team order was just paid is stopped, and told or logged why`, async () => {
     const checkout = await start("annual", 5, guest, customer);
     checkout.pay();
     const refused = refusalLog();
-    // A signed-in buyer's payment is already seen by the account checks.
-    const cause = guest ? "team-previous-session" : "held-payment";
-    expect(await checkout.click()).toBe(support);
-    expect(refused()).toEqual([cause]);
-    expect(await checkout.click(6)).toBe(support);
-    expect(refused()).toEqual([cause]);
+    // A guest reads that no payment is needed. A signed-in buyer's payment is already
+    // seen by the account checks, which send them to Support.
+    const [to, causes] = guest ? ["/signup/thanks", []] : [support, ["held-payment"]];
+    expect(await checkout.click()).toBe(to);
+    expect(refused()).toEqual(causes);
+    expect(await checkout.click(6)).toBe(to);
+    expect(refused()).toEqual(causes);
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
   });
   it(`a ${buyer} whose page opens just as team sales stop doesn't get it`, async () => {
@@ -1785,6 +1786,13 @@ async function untouched(checkout: Checkout, work: () => Promise<unknown>) {
   await work();
   expect([await checkout.intentRow(), checkout.creates(), checkout.closes()]).toEqual(before);
 }
+/** The next click reads the address, and then its first look at the mark fails. */
+function breakMarkRead({ db }: Checkout, error: Error) {
+  const real = db.transaction.bind(db);
+  const spy = vi.spyOn(db, "transaction");
+  spy.mockImplementationOnce(real).mockRejectedValueOnce(error);
+  onTestFinished(() => spy.mockRestore());
+}
 describe("a guest's team click that arrives again", () => {
   const pricing = teamPricing({ interval: "annual", quantity: 5 });
   const retry = pricing + "&error=checkout-retry";
@@ -1805,7 +1813,7 @@ describe("a guest's team click that arrives again", () => {
       );
   }
 
-  it("leads to the page the first one opened, for the same seats only", async () => {
+  it("leads to the page the first one opened", async () => {
     const checkout = await start("annual", 5, true);
     await untouched(checkout, async () => {
       expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
@@ -1828,6 +1836,17 @@ describe("a guest's team click that arrives again", () => {
   it("two at once both reach the page", async () => {
     const checkout = await start("annual", 5, true);
     const link = await checkout.individualLink();
+    // Both have read the address before either spends the link.
+    const both = gate();
+    const product = await fixture.product();
+    fixture.product.mockImplementationOnce(async () => {
+      await both.passed;
+      return product;
+    });
+    fixture.product.mockImplementationOnce(async () => {
+      both.open();
+      return product;
+    });
     await untouched(checkout, async () => {
       expect(await Promise.all([checkout.clickLink(link), checkout.clickLink(link)])).toEqual([
         CHECKOUT_URL,
@@ -1835,6 +1854,50 @@ describe("a guest's team click that arrives again", () => {
       ]);
     });
   });
+
+  it.each(["before it pins the order", "while Stripe makes the page"])(
+    "waits for a first one held up %s",
+    async (where) => {
+      const checkout = await start("annual", 5, true);
+      // Nothing of the order has reached Stripe yet.
+      await runSql(
+        "UPDATE egghead_NativeSignupIntent SET state='pay_opening', sessionId=NULL, sessionExpiresAt=NULL WHERE identityHmac=?",
+        checkout.identityHmac,
+      );
+      const link = await checkout.individualLink();
+      const creates = checkout.creates();
+      const reached = gate();
+      const held = gate();
+      const hold = async () => {
+        reached.open();
+        await held.passed;
+      };
+      if (where === "before it pins the order") {
+        const product = await fixture.product();
+        fixture.product.mockResolvedValueOnce(product).mockImplementationOnce(async () => {
+          await hold();
+          return product;
+        });
+      } else {
+        const { sessions } = checkout.stripe.checkout;
+        const real = sessions.create.bind(sessions);
+        vi.spyOn(sessions, "create").mockImplementationOnce(async (...args) => {
+          await hold();
+          return real(...args);
+        });
+      }
+      const first = checkout.clickLink(link);
+      await reached.passed;
+      expect((await checkout.intentRow())?.state).toBe("pay_opening");
+      const ended = vi.fn<() => void>();
+      const again = checkout.clickLink(link).finally(ended);
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(ended).not.toHaveBeenCalled();
+      held.open();
+      expect(await Promise.all([first, again])).toEqual([CHECKOUT_URL, CHECKOUT_URL]);
+      expect(checkout.creates() - creates).toBe(1);
+    },
+  );
 
   it("gets the first one's checks again", async () => {
     const checkout = await start("annual", 5, true);
@@ -1851,6 +1914,34 @@ describe("a guest's team click that arrives again", () => {
       expect(await checkout.clickLink(link)).toBe(support);
       expect(refused()).toEqual(["team-other-billing"]);
     });
+  });
+
+  it("doesn't get a page that is no longer sold", async () => {
+    const checkout = await start("annual", 5, true);
+    await untouched(checkout, async () => {
+      fixture.product.mockResolvedValueOnce(undefined);
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(pricing + "&error=changed");
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+      vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(support);
+    });
+  });
+
+  it("for the other kind of plan opens nothing, both ways round", async () => {
+    const team = await start("annual", 5, true);
+    await untouched(team, async () => {
+      expect(await individualClick(team.spentLink)).toEqual({ kind: "link_invalid" });
+    });
+    const individual = await start("annual", 5, true);
+    expect(await individual.click(6)).toContain("&expired=1");
+    const link = await individual.individualLink();
+    expect(await claimLink(individual, link)).not.toBeNull();
+    expect((await individual.intentRow())?.state).toBe("opening");
+    const refused = refusalLog();
+    await untouched(individual, async () => {
+      expect(await individual.clickLink(link)).toBe(support);
+    });
+    expect(refused()).toEqual(["team-attempt-blocked"]);
   });
 
   it("waits while the first one is opening the page", async () => {
@@ -1880,6 +1971,42 @@ describe("a guest's team click that arrives again", () => {
     const other = teamPricing({ interval: "annual", quantity: 6 }) + "&error=expired";
     expect(await checkout.clickLink(checkout.spentLink, 6)).toBe(other);
   }, 20_000);
+
+  it.each(["Stripe", "the database", "a check that never answers"])(
+    "looks again after one failed read, and says nothing about it: %s",
+    async (what) => {
+      const checkout = await start("annual", 5, true);
+      const { sessions } = checkout.stripe.checkout;
+      const reads = vi.spyOn(sessions, "retrieve");
+      const warn = vi.spyOn(console, "warn");
+      warn.mockClear();
+      fixture.route.mockResolvedValue(routed("cb_new"));
+      if (what === "Stripe") reads.mockRejectedValueOnce(new Error("synthetic"));
+      if (what === "the database") breakMarkRead(checkout, new Error("synthetic"));
+      const again = checkout.clickLink(checkout.spentLink);
+      if (what === "a check that never answers")
+        fixture.route.mockImplementationOnce(() => new Promise(() => {}));
+      expect(await again).toBe(CHECKOUT_URL);
+      expect(warn).not.toHaveBeenCalled();
+      // Each of its reads may take two seconds, once.
+      const limits = reads.mock.calls.flatMap((call: readonly unknown[]) => call[2] ?? []);
+      expect(limits.length).toBeGreaterThan(0);
+      const limit = z.object({ timeout: z.number().max(2000), maxNetworkRetries: z.literal(0) });
+      expect(z.array(limit).safeParse(limits).success).toBe(true);
+    },
+    20_000,
+  );
+
+  it("tries a lock conflict again at once", async () => {
+    const checkout = await start("annual", 5, true);
+    const deadlock = Object.assign(new Error("synthetic"), { errno: 1213 });
+    breakMarkRead(checkout, deadlock);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    onTestFinished(() => timers.mockRestore());
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
+    // Not a new look, which comes half a second later.
+    expect(timers.mock.calls.filter(([, ms]) => ms === 500)).toEqual([]);
+  });
 
   it("waits when Stripe can't be read, then says so once in the log", async () => {
     const checkout = await start("annual", 5, true);
@@ -1942,11 +2069,93 @@ describe("a guest's team click that arrives again", () => {
     const { db, identityHmac, opened } = checkout;
     await holdPaidTeamOrder(db, { identityHmac, sessionId: opened.id, now: new Date() });
     expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
-    await runSql(
-      "UPDATE egghead_NativeSignupIntent SET state='pay_fulfilled' WHERE identityHmac=?",
-      identityHmac,
+  });
+
+  it("after the delivery, says no payment is needed", async () => {
+    const checkout = await start("annual", 5, true);
+    await fulfill(checkout, "paid");
+    // Delivery wrote the new account onto the row, and took the address off it.
+    const [rows] = await runSql(
+      "SELECT state, userId IS NOT NULL AS delivered, email FROM egghead_NativeSignupIntent WHERE identityHmac=?",
+      checkout.identityHmac,
     );
-    expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+    expect(rows).toEqual([{ state: "pay_fulfilled", delivered: 1, email: null }]);
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink, 5, "existing_cb_account")).toBe(thanks);
+      expect(await checkout.clickLink(checkout.spentLink, 6, "existing_cb_account")).toBe(thanks);
+    });
+  });
+
+  it("after a payment for other seats, says no payment is needed, like the first one", async () => {
+    const checkout = await start("annual", 5, true);
+    const link = await checkout.individualLink();
+    checkout.pay();
+    const refused = refusalLog();
+    expect(await checkout.clickLink(link, 6)).toBe(thanks);
+    expect(await checkout.clickLink(link, 6)).toBe(thanks);
+    expect(refused()).toEqual([]);
+    expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
+    expect((await checkout.intentRow())?.state).toBe("pay_open");
+  });
+
+  it.each([
+    ["isn't paid", { payment_status: "unpaid" }],
+    ["is another order's", { client_reference_id: "another-intent" }],
+  ])("a completed page that %s leads to Support, and nothing is closed", async (_case, change) => {
+    const checkout = await start("annual", 5, true);
+    checkout.pay();
+    const { sessions } = checkout.stripe.checkout;
+    const real = sessions.retrieve.bind(sessions);
+    vi.spyOn(sessions, "retrieve").mockImplementation(async (id: string) =>
+      Object.assign(await real(id), change),
+    );
+    const refused = refusalLog();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(support);
+    });
+    expect(refused()).toEqual(["team-previous-session"]);
+  });
+
+  it("a payment that lands during the checks leads to the thanks page", async () => {
+    const checkout = await start("annual", 5, true);
+    const refused = refusalLog();
+    await untouched(checkout, async () => {
+      const again = checkout.clickLink(checkout.spentLink);
+      fixture.route.mockImplementationOnce(async () => {
+        checkout.pay();
+        return routed("cb_new");
+      });
+      expect(await again).toBe(thanks);
+    });
+    expect(refused()).toEqual([]);
+  });
+
+  it("a payment that makes a check refuse leads to the thanks page, and logs no refusal", async () => {
+    const checkout = await start("annual", 5, true);
+    const { subscriptions } = checkout.stripe;
+    const real = subscriptions.list.bind(subscriptions);
+    // The page still read as open. Then their new plan looks like other billing.
+    vi.spyOn(subscriptions, "list").mockImplementation((...args) => {
+      checkout.pay();
+      return real(...args);
+    });
+    const refused = refusalLog();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(thanks);
+    });
+    expect(refused()).toEqual([]);
+  });
+
+  it("a page that runs out during the checks is reviewed again, and only the first click records it", async () => {
+    const checkout = await start("annual", 5, true);
+    await untouched(checkout, async () => {
+      const again = checkout.clickLink(checkout.spentLink);
+      fixture.route.mockImplementationOnce(async () => {
+        checkout.lapse();
+        return routed("cb_new");
+      });
+      expect(await again).toBe(pricing + "&expired=1");
+    });
   });
 
   it("two minutes later finds a used link", async () => {
@@ -1986,6 +2195,7 @@ describe("a guest's team click that arrives again", () => {
 
   it("never opens a page whose customer is someone else's", async () => {
     const checkout = await start("annual", 5, true);
+    expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
     checkout.deleteCustomer();
     expect(await checkout.clickLink(checkout.spentLink)).toBe(used);
     const real = checkout.stripe.customers.retrieve.bind(checkout.stripe.customers);
@@ -2800,6 +3010,23 @@ async function settleGuest(linkToken: string) {
   assert.ok(services);
   return settleGuestTeamAttempt(services, linkToken, new Date());
 }
+/** The same link, posted by the individual form. */
+const individualClick = (linkToken: string) => {
+  fixture.route.mockResolvedValue(routed("cb_new"));
+  return continueSignupCheckout(
+    {
+      linkToken,
+      selection: {
+        priceId: PRO_PRODUCT + "-annual",
+        quotedCents: String(proSeatCents("annual", 1)),
+        plan: "annual",
+        origin: MEMBERSHIP_ORIGIN,
+        country: "US",
+      },
+    },
+    runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
+  );
+};
 const claimLink = (checkout: Checkout, linkToken: string) =>
   claimSignupCheckoutLink(checkout.db, { linkToken, now: new Date() });
 /** The click as the route runs it: the live settle and claim, with the route
@@ -3730,24 +3957,12 @@ for (const form of ["the same team form", "a team form with more seats", "the in
     const { length: asked } = checkout.calls;
     if (form === "the individual form")
       expect(
-        await continueSignupCheckout(
-          {
-            linkToken,
-            selection: {
-              priceId: PRO_PRODUCT + "-annual",
-              quotedCents: String(proSeatCents("annual", 1)),
-              plan: "annual",
-              origin: MEMBERSHIP_ORIGIN,
-              country: "US",
-            },
-          },
-          runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
-        ),
+        await individualClick(linkToken),
         // The click settles the link's team attempt first, finds it paid, and
         // stops before the claim: the link isn't spent and nothing is sold.
       ).toEqual({ kind: "refused", reason: "already-paid" });
     else {
-      // Their paid session is found and can't be closed.
+      // Their paid session is found, so there is nothing to refuse.
       const refused = refusalLog();
       expect(
         await openTeamCheckout({
@@ -3755,8 +3970,8 @@ for (const form of ["the same team form", "a team form with more seats", "the in
           quote: checkout.quoteFor(form === "the same team form" ? 5 : 9),
           requestOrigin: MEMBERSHIP_ORIGIN,
         }),
-      ).toBe(support);
-      expect(refused()).toEqual(["team-previous-session"]);
+      ).toBe("/signup/thanks");
+      expect(refused()).toEqual([]);
       // Everything asked of Stripe was a read, ending with that session.
       const asks = checkout.calls.slice(asked);
       expect(asks.filter((call) => !call.startsWith("GET "))).toEqual([]);

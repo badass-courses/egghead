@@ -916,8 +916,15 @@ eight seconds. Then it says "We couldn’t start checkout just now", and the tea
 asks for their email again: a new link leads to the same page. If that follows a failed
 read, there is one line `warning=team-repeat-unread` with the error's type and code, to
 be read like `signup-repeat-unread`. If the page has closed, they review their team plan
-again, and if it is paid, they see the thanks page. In every other case the link is a
-used one, as before.
+again. In every other case the link is a used one, as before.
+
+A guest whose team order is paid sees the thanks page, which says no payment is needed.
+That goes for a first click and a repeated one, for the same seats or others, whether
+the order is delivered yet or not. Before the delivery it takes Stripe's own word: the
+page is this order's, `complete` and `paid`. A completed page without a paid payment
+leads to Support, with `team-previous-session` in the log. Nobody has to report a
+delivery that never comes: `native-signup.team-sessions.paid-undelivered` (below) reads
+Stripe every day. One that came and was refused raises `paid-checkout-without-access`.
 
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:

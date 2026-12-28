@@ -268,28 +268,33 @@ export async function repeatedTeamClick(
   db: Database,
   input: { linkToken: string; now: Date },
 ): Promise<RepeatedTeamClick | null> {
-  return db.transaction(async (tx) => {
-    const link = await justSpentSignupLink(tx, input.linkToken, input.now);
-    const row = link && (await lockIdentity(tx, link.identityHmac));
-    if (!row || row.intentId !== link.intentId || row.userId !== null) return null;
-    if (row.state === "pay_fulfilled" || isHeldPayment(row.state)) return { state: "paid" };
-    // A refusal gave the attempt back, and that one never had a page.
-    if (row.state === "pay_expired") return row.sessionId ? { state: "closed" } : null;
-    if ((row.state !== "pay_opening" && row.state !== "pay_open") || !row.attemptOrder) return null;
-    const pin = readPaymentPin(row.attemptOrder);
-    if (row.state === "pay_opening" || !row.sessionId)
-      return { state: "opening", orderKey: pin.orderKey };
-    const { identityHmac, intentId } = link;
-    const attempt = {
-      identityHmac,
-      intentId,
-      userId: null,
-      attempt: row.attempt,
-      pin,
-      startedAt: row.attemptStartedAt,
-    };
-    return { state: "open", attempt, sessionId: row.sessionId };
-  });
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const link = await justSpentSignupLink(tx, input.linkToken, input.now);
+      const row = link && (await lockIdentity(tx, link.identityHmac));
+      if (!row || row.intentId !== link.intentId) return null;
+      // Before the user id: delivery writes the new account's onto the row.
+      if (row.state === "pay_fulfilled" || isHeldPayment(row.state)) return { state: "paid" };
+      if (row.userId !== null) return null;
+      // A refusal gave the attempt back, and that one never had a page.
+      if (row.state === "pay_expired") return row.sessionId ? { state: "closed" } : null;
+      if ((row.state !== "pay_opening" && row.state !== "pay_open") || !row.attemptOrder)
+        return null;
+      const pin = readPaymentPin(row.attemptOrder);
+      if (row.state === "pay_opening" || !row.sessionId)
+        return { state: "opening", orderKey: pin.orderKey };
+      const { identityHmac, intentId } = link;
+      const attempt = {
+        identityHmac,
+        intentId,
+        userId: null,
+        attempt: row.attempt,
+        pin,
+        startedAt: row.attemptStartedAt,
+      };
+      return { state: "open", attempt, sessionId: row.sessionId };
+    }),
+  );
 }
 
 // Pin once, after web preflight. Concurrent requests and lost replies must
