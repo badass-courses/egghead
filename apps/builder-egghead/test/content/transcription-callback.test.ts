@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   updateFields: vi.fn(),
   send: vi.fn(),
   fetch: vi.fn(),
+  session: vi.fn(),
 }));
 const emptyRequestScope = vi.hoisted(() => () => ({
   headers: async () => new Headers(),
@@ -45,7 +46,7 @@ vi.mock("@/db", () => ({
 }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
 vi.mock("@/server/auth", () => ({
-  getServerAuthSession: async () => ({ session: null }),
+  getServerAuthSession: mocks.session,
   getSdkAuthConfig: () => ({}),
 }));
 vi.mock("@/coursebuilder/openai-provider", () => ({
@@ -55,7 +56,8 @@ vi.mock("@/coursebuilder/stripe-provider", () => ({
   stripeProvider: { id: "stripe-test", name: "Stripe", type: "payment", options: {} },
 }));
 
-import { POST } from "../../src/app/api/coursebuilder/[...nextCourseBuilder]/route";
+import type { CourseBuilderAction } from "@coursebuilder/core/types";
+import { GET, POST } from "../../src/app/api/coursebuilder/[...nextCourseBuilder]/route";
 import {
   isTranscriptionCallback,
   verifyTranscriptionCallbacks,
@@ -98,6 +100,7 @@ beforeEach(() => {
     id === "video_1" ? { id, type: "videoResource", createdById: "uploader", fields: {} } : null,
   );
   mocks.send.mockResolvedValue({ ids: [] });
+  mocks.session.mockResolvedValue({ session: null });
   mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ request_id: "dg" }), { status: 200 }));
   vi.stubGlobal("fetch", mocks.fetch);
 });
@@ -206,14 +209,6 @@ describe("the guard runs first and passes everything else through unchanged", ()
     expect(core).not.toHaveBeenCalled();
   });
 
-  it("a non-transcription webhook through the real route reaches core, not the guard", async () => {
-    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const response = await POST(post("/api/coursebuilder/webhook/stripe", {}));
-    expect(await response.text()).not.toContain("invalid transcription callback");
-    expect(errors.mock.calls.some(([line]) => String(line).includes("transcription.callback.refused"))).toBe(false);
-    errors.mockRestore();
-  });
-
   it("recognises the Deepgram webhook the way core routes it", () => {
     expect(isTranscriptionCallback("https://b.test/api/coursebuilder/webhook/deepgram?x=1")).toBe(true);
     expect(isTranscriptionCallback("https://b.test/api/coursebuilder/webhook/Deepgram")).toBe(true);
@@ -221,5 +216,88 @@ describe("the guard runs first and passes everything else through unchanged", ()
     expect(isTranscriptionCallback("https://b.test/api/coursebuilder/webhook/stripe")).toBe(false);
     expect(isTranscriptionCallback("https://b.test/api/coursebuilder/srt")).toBe(false);
     expect(isTranscriptionCallback("https://b.test/api/other/webhook/deepgram")).toBe(false);
+  });
+});
+
+// TypeScript refuses this list when a package update adds or drops an action.
+const actions = Object.keys({
+  webhook: true,
+  srt: true,
+  session: true,
+  "subscribe-to-list": true,
+  checkout: true,
+  redeem: true,
+  "prices-formatted": true,
+  subscriber: true,
+  purchases: true,
+  lookup: true,
+  claimed: true,
+  nameUpdate: true,
+  transfer: true,
+  refund: true,
+  "create-magic-link": true,
+} satisfies Record<CourseBuilderAction, true>);
+
+describe("the builder answers only the CourseBuilder route it uses", () => {
+  const CALLBACK = "webhook/deepgram";
+  const editor = {
+    session: { user: { id: "editor", email: "editor@example.test", name: "Editor", roles: [{ name: "admin" }] } },
+  };
+  const closed = [
+    ...actions.flatMap((action) => [
+      action,
+      `${action}/`,
+      `${action}/stripe`,
+      `/${action}`,
+      `${action.charAt(0).toUpperCase()}${action.slice(1)}`,
+      `%${action.charCodeAt(0).toString(16)}${action.slice(1)}`,
+      `${CALLBACK}/${action}`,
+      `${action}?next=/api/coursebuilder/${CALLBACK}`,
+    ]),
+    "",
+    "srt/internal",
+    `${CALLBACK}/`,
+    `/${CALLBACK}`,
+    "webhook//deepgram",
+    "webhook/Deepgram",
+    "webhook/deepgra%6d",
+    "webhook%2Fdeepgram",
+    "future-action",
+  ];
+  // A right signature opens nothing else.
+  const request = (method: "GET" | "POST", path: string) => {
+    // As text: `searchParams` would write the slashes of a `next=` as %2F.
+    const signature = new URLSearchParams(signed("video_1")).toString();
+    const url = `https://builder.test/api/coursebuilder/${path}${path.includes("?") ? "&" : "?"}${signature}`;
+    return new NextRequest(url, {
+      method,
+      ...(method === "POST" ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ results }) } : {}),
+    });
+  };
+
+  it.each([
+    ["signed out", { session: null }],
+    ["an editor", editor],
+  ])("closes the others: %s", async (_, who) => {
+    mocks.session.mockResolvedValue(who);
+    expect(request("POST", `claimed?next=/api/coursebuilder/${CALLBACK}`).url).toContain(`=/api/coursebuilder/${CALLBACK}&`);
+    const asked = [
+      ...closed.flatMap((path) => [request("GET", path), request("POST", path)]),
+      // The callback is a POST only.
+      request("GET", CALLBACK),
+    ];
+    for (const one of asked) {
+      const response = await (one.method === "GET" ? GET() : POST(one));
+      const what = `${one.method} ${one.url}`;
+      expect({ what, status: response.status, body: await response.text() }).toEqual({ what, status: 404, body: "" });
+    }
+    expect(mocks.session).not.toHaveBeenCalled();
+    expectNoWrite();
+  });
+
+  it("answers the callback", async () => {
+    const response = await POST(request("POST", CALLBACK));
+    expect(response.status).toBe(200);
+    expect(mocks.updateFields).toHaveBeenCalledTimes(1);
   });
 });

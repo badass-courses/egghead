@@ -5,11 +5,10 @@ import { and, eq, isNull } from 'drizzle-orm'
 import { verifyMuxCaptions } from './mux-captions-signature'
 
 /**
- * Serving a video's captions to Mux. CourseBuilder's own
- * `/api/coursebuilder/srt/internal` answers any id or slug with no
- * credentials, so the proxy keeps it closed; this route answers only a signed
- * URL (see `mux-captions-signature.ts`), for exactly one live video resource,
- * and returns nothing but its SRT.
+ * Serving a video's captions to Mux, which fetches them itself and can't sign
+ * in. So this route answers only a signed URL (see
+ * `mux-captions-signature.ts`), for exactly one live video resource, and
+ * returns nothing but its SRT.
  */
 
 /** A live video resource's row, by exact id: never by slug, never another type. */

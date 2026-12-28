@@ -398,6 +398,8 @@ a second payment route. Keep server headers and replies out of logs.
    has to reach both projects at the same time. Until then every save in the
    builder logs `builder_web_refresh_failed` and egghead.io shows it up to an
    hour later.
+   A new key also makes every link to a profile that members have shared stop
+   working. Members find a new link on their own profile page.
 3. Confirm the same product and prices on both projects. Set
    `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.

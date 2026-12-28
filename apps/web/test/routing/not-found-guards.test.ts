@@ -189,8 +189,8 @@ void describe("shell module trees stay free of server session reads", () => {
 const KNOWN_SOFT_404_PAGES = [
   "local/workshops/[id]/page.tsx",
   "local/workshops/page.tsx",
-  "profile/[publicId]/page.tsx",
   "profile/page.tsx",
+  "profile/share/[token]/page.tsx",
   "team/invite/[token]/page.tsx",
   "workshops/[id]/page.tsx",
   "workshops/[id]/thanks/page.tsx",

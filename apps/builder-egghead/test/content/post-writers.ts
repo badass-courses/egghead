@@ -49,5 +49,4 @@ export const OTHER_WRITERS: Record<string, string> = {
   attachReminderEmailToEvent: "an event",
   detachReminderEmailFromEvent: "an event",
   updateReminderEmailHours: "an event",
-  updateResource: "nothing calls it",
 };
