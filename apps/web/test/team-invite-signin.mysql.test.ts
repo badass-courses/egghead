@@ -26,6 +26,7 @@ import {
 } from "../src/signup/native-signup-identifiers";
 import { deferSignupStart, sendSignupStartNow } from "../src/signup/native-signup-defer";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
+import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import type { SubscriptionState } from "../src/subscriptions/lifecycle";
@@ -1133,6 +1134,26 @@ describe("checkout link, sign-in link and payment note limit", () => {
       const sent = z.object({ To: z.literal(email), Subject: z.literal(who.subject) });
       for (const [, request] of post.mock.calls)
         sent.parse(JSON.parse(z.string().parse(request?.body)));
+    });
+
+    it("a server that dies after a slow first read leaves the press to the browser's next request", async () => {
+      const { input, own } = starts({ kind: "cb_new" });
+      const start = new Date();
+      let clock = start;
+      const request = (route: () => Promise<SignupRoute>) =>
+        planSignupStartEmail(
+          { ...input, press: "the-first-press-of-it" },
+          { ...own(), route, now: () => clock },
+        );
+      // It made its link, and died before the email.
+      const first = await request(async () => {
+        clock = after(start, 3);
+        return { kind: "cb_new" };
+      });
+      expect(first?.kind).toBe("continue_checkout");
+      clock = after(start, 10);
+      const next = await request(async () => ({ kind: "cb_new" }));
+      expect(next?.kind).toBe("continue_checkout");
     });
 
     it("someone we can't sell to: only a note that may have gone uses up its five minutes", async () => {

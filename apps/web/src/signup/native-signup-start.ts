@@ -138,11 +138,13 @@ export async function planSignupStartEmail(
   },
   deps: SignupStartPlanDeps,
 ): Promise<SignupStartPlan | null> {
+  const started = deps.now();
   const route = await deps.route(input.emailNormalized);
-  // After that read, so the few seconds a press is held cover less.
+  // Taken after that read, so a server that dies in it holds nothing. The seconds count
+  // from before it: a slow read must not hold the press past the browser's next request.
   if (
     input.press !== undefined &&
-    !(await deps.firstRequest(input.press, input.emailNormalized, deps.now()))
+    !(await deps.firstRequest(input.press, input.emailNormalized, started))
   )
     return null;
   const page = (path: string) => new URL(path, input.origin).href;
