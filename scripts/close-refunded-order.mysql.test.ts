@@ -1416,6 +1416,20 @@ for (const [failing, warning] of [
     assert.deepEqual(done.buyAgain, { address: "unread" });
     assert.ok(printed.some((line) => line.includes(`warning=${warning} `)));
   });
+void test("when only the last look at their customer fails, that is no answer either", async () => {
+  const { held } = await liveBuyer();
+  const { apply } = await close(held);
+  let looks = 0;
+  held.state.before = async (read) => {
+    // The first look asks whose plans these are. The next is checkout's own check.
+    if (read !== "customers.retrieve" || (await auditOf(held)).length === 0) return;
+    looks += 1;
+    if (looks === 2) throw outage();
+  };
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "unread" });
+});
 void test("an ended plan on their customer that isn't clearly theirs stops a new one", async () => {
   const held = await heldOrder({ state: "paid_pending", signedIn: true });
   const done = await (await close(held)).apply();
