@@ -88,6 +88,9 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			name: post.fields.title,
 			path: `/${post.fields.slug}`,
 			type: postType,
+			// Search says "Free" by this one. `getPost` answers what applies on
+			// egghead.io. As before on the old site, articles don't have it.
+			...(eggheadResource && { access_state: post.fields.access }),
 			image: post.fields.image || post.tags?.[0]?.tag?.fields?.image_url || '',
 			_tags: post.tags?.map(({ tag }) => tag.fields?.name),
 			...(primaryTagDbRow && {

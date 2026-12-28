@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 import { getAbility } from "../../src/ability";
 import type { Post } from "../../src/lib/posts";
+import { upsertPostToTypeSense } from "../../src/lib/typesense/post";
 import { getCourseBySlug } from "../../../web/src/content/course";
 import { getLessonBySlug } from "../../../web/src/content/lesson";
 import { lessonRequiresAccess } from "../../../web/src/content/lesson-access";
@@ -338,6 +339,11 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(after["body"]).toBe("new");
       const kept = Object.keys(chosen(was)).every((mark) => after[mark] === before[mark]);
       const [now, rails] = [await site(id), railsAccess()];
+      // Search gets the post with what applies on the page.
+      expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0]).toMatchObject({
+        id,
+        fields: { access: now },
+      });
       if (!kept || now !== was || rails.length !== 1 || rails[0] !== null)
         changed.push({ type, place, marks, was, now, after, rails });
     }
@@ -353,6 +359,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       for (const access of [other, was] as const) {
         mocks.rails.mockClear();
         const saved = await save(id, { access });
+        expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0]).toBe(saved);
         const result = [saved.fields.access, await shown(id), await site(id)];
         const rails = railsAccess();
         const after = await stored(id);
