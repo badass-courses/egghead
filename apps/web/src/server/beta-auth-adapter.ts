@@ -3,6 +3,7 @@ import {
   normalizeSuppressionEmail,
   type SuppressionCheck,
 } from "@egghead/core/erasure-suppression";
+import { sessionReadFailed, type SessionReadFailure } from "../coursebuilder/session-read";
 
 type AuthBoundary = {
   assertConfigured: () => void;
@@ -49,16 +50,22 @@ export function createBetaAuthAdapter(storage: () => Adapter, boundary: AuthBoun
     return user;
   }
   async function readSession(token: string) {
+    // The step that is running names a failure, so its error is never looked at.
+    let step: SessionReadFailure = "key";
     try {
       boundary.assertConfigured();
+      step = "other";
       const adapter = storage();
       if (!adapter.getSessionAndUser) throw new Error(unavailable);
+      step = "database";
       const found = await adapter.getSessionAndUser(token);
-      if (found) await assertIdentity(found.user.email);
-      return found ?? null;
+      // Only a session that isn't there, or a tombstone, is proved to be nobody's.
+      if (!found || (await boundary.isSuppressed(found.user.email))) return null;
+      return found;
     } catch {
-      // A tombstone, missing key or unavailable check is not a proved session.
+      // A missing key or an unavailable check is not a proved session either.
       // Do not revoke/delete a row, update a profile, or lift suppression here.
+      sessionReadFailed(step);
       return null;
     }
   }

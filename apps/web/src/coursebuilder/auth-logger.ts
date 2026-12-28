@@ -1,4 +1,5 @@
 import type { NextAuthConfig } from "next-auth";
+import { noteSessionReadFailed } from "./session-read";
 
 /** Every level set: Auth.js uses its default logger for any level left undefined. */
 type AuthLogger = Required<Pick<NonNullable<NextAuthConfig["logger"]>, "error" | "warn" | "debug">>;
@@ -113,7 +114,11 @@ function quietly(write: () => void) {
  */
 export function valueFreeAuthLogger(mode: AuthLogMode): AuthLogger {
   return {
-    error: (error) => quietly(() => console.error(`${ERROR_LINE[mode]} type=${errorType(error)}`)),
+    error: (error) => {
+      // Auth.js reports a session it couldn't extend or end here, and then says "no session".
+      noteSessionReadFailed();
+      quietly(() => console.error(`${ERROR_LINE[mode]} type=${errorType(error)}`));
+    },
     warn: (code) => quietly(() => console.warn(`${WARN_LINE[mode]} code=${warningCode(code)}`)),
     debug: () => undefined,
   };

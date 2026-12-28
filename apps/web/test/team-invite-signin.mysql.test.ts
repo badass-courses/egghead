@@ -17,7 +17,7 @@ import {
   type LimitedEmail,
 } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
-import { getAuthMysqlPool } from "../src/db/auth-database";
+import { getAuthMysqlPool, type AuthStatements } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
 import {
@@ -44,14 +44,23 @@ import {
 vi.mock("../src/db/auth-database", async () => {
   const { default: mysql } = await import("mysql2/promise");
   const { mysqlConnectionOptionsFromUrl } = await import("../src/db/local-docker");
-  let authPool: ReturnType<typeof mysql.createPool> | undefined;
+  let authPool: unknown;
   return {
     getAuthMysqlPool: () => {
       localOnly();
-      authPool ??= mysql.createPool({
-        ...mysqlConnectionOptionsFromUrl(z.string().parse(process.env["SUBSCRIPTION_MYSQL_URL"])),
-        timezone: "Z",
-      });
+      authPool ??= Object.assign(
+        mysql.createPool({
+          ...mysqlConnectionOptionsFromUrl(z.string().parse(process.env["SUBSCRIPTION_MYSQL_URL"])),
+          timezone: "Z",
+        }),
+        // Without the limit itself: login-only-canary.mysql.ts has the real pool. On a
+        // pool that a test breaks, the work meets the broken statements too.
+        {
+          within<T>(this: AuthStatements, _ms: number, work: (own: AuthStatements) => Promise<T>) {
+            return work(this);
+          },
+        },
+      );
       return authPool;
     },
   };
@@ -1155,6 +1164,25 @@ describe("checkout link, sign-in link and payment note limit", () => {
       const sent = z.object({ To: z.literal(email), Subject: z.literal(who.subject) });
       for (const [, request] of post.mock.calls)
         sent.parse(JSON.parse(z.string().parse(request?.body)));
+    });
+
+    it("an email that fails before the mail service is asked uses up nothing", async () => {
+      const { email, post, failed, press } = starts({ kind: "cb_new" });
+      vi.stubEnv("POSTMARK_API_KEY", undefined);
+      const names = Array.from({ length: 4 }, (_, index) => `press-without-a-key-${index}`);
+      expect(await mapInOrder(names, press)).toEqual([false, false, false, false]);
+      expect(failed.mock.calls).toEqual(
+        names.map(() => ["[signup] Native signup email failed alert=signup-email-failed"]),
+      );
+      const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+      const left = await rows(
+        "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE '%-send:%'",
+      );
+      expect(left.filter(({ identifier }) => mine.some((one) => one === identifier))).toEqual([]);
+      // The same press goes on as soon as the key is back.
+      vi.stubEnv("POSTMARK_API_KEY", "synthetic");
+      expect(await press("press-without-a-key-0")).toBe(true);
+      expect(post).toHaveBeenCalledOnce();
     });
 
     it("a server that dies after a slow first read leaves the press to the browser's next request", async () => {
