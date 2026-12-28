@@ -15,7 +15,9 @@ export class EmailUnansweredError extends Error {
     this.name = "EmailUnansweredError";
   }
 }
-/** Ask Postmark once. Nothing but this call may fail with an EmailUnansweredError. */
+/** Ask Postmark once. Nothing but this call may fail with an EmailUnansweredError, and
+ * nobody may wrap one in another error: the limit would then not count an email that may
+ * have gone. */
 export async function askPostmark(request: () => Promise<Pick<Response, "ok" | "status">>) {
   const { ok, status } = await request().catch((cause: unknown) => {
     throw new EmailUnansweredError("Postmark request failed without an answer", { cause });

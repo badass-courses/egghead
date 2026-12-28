@@ -187,7 +187,9 @@ export async function reserveSend(
  * holds the name for a few seconds, and `sent`, called just before the email goes, keeps
  * it for two minutes. So if its server dies before that, the browser's next request
  * sends the email. When the markers can't be read or saved, all of them go on.
- * `giveBack` frees the name too.
+ * `giveBack` frees the name too, unless `sent` ran out of time: its marker may then be
+ * saved late and hold this one press for up to two minutes. If its email was refused as
+ * well, a request the browser resends in that time sends none. Pressing again does.
  *
  * `sent` has a time limit, because the email waits for it. The counting before it has none:
  * a slow database would then let through more emails than the limit allows.
@@ -247,7 +249,8 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
         if (marker) press = { ...press, marks: [...press.marks, marker] };
       } catch {
         // The press is then free again after its few seconds. If time ran out, the marker
-        // may be there anyway. It names only this press, so another press isn't held up.
+        // may still be saved, and giveBack doesn't know it. It names only this press, so
+        // another press isn't held up.
       }
     },
     allow: async (kind: LimitedEmail, email: string, now: Date): Promise<boolean> => {
