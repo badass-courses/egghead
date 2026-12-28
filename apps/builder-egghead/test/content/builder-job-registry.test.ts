@@ -309,10 +309,10 @@ if (process.env.SWITCHB_REHEARSAL) {
 
 it('refreshes the lesson of an uploaded or transcribed video, and tries again after a failure', async () => {
 	await serve('true')
-	h.refresh.mockResolvedValueOnce(true)
+	h.refresh.mockResolvedValueOnce({ requests: 1, missed: 0 })
 	await invoke('video-web-refresh', { videoResourceId: 'video_1' })
 	expect(h.refresh.mock.calls).toEqual([[['video_1']]])
-	h.refresh.mockResolvedValueOnce(false)
+	h.refresh.mockResolvedValueOnce({ requests: 1, missed: 1 })
 	await expect(
 		invoke('video-web-refresh', { videoResourceId: 'video_1' }),
 	).rejects.toThrow('did not take')

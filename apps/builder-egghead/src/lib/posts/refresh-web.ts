@@ -70,10 +70,10 @@ async function pagesOf(saved: string[]) {
 		)
 }
 
-/** True when egghead.io took every request, or when there's nothing to tell it. */
+/** How many requests it took, and how many of them egghead.io didn't take. */
 export async function refreshWebNow(saved: string[], oldSlugs: string[] = []) {
 	const key = refreshKey()
-	if (!key) return true
+	if (!key) return { requests: 0, missed: 0 }
 	const pages = await pagesOf(saved)
 	const requests = contentRefreshes(
 		pages.map(({ id }) => id),
@@ -82,11 +82,14 @@ export async function refreshWebNow(saved: string[], oldSlugs: string[] = []) {
 	const taken = await Promise.all(
 		requests.map((request) => sendContentRefresh(request, key)),
 	)
-	return taken.every(Boolean)
+	return { requests: requests.length, missed: taken.filter((ok) => !ok).length }
 }
 
-const failed = () =>
-	console.error(JSON.stringify({ event: 'builder_web_refresh_failed' }))
+/** A long course takes several requests, so this says if only a part is missing. */
+const failed = (counts = {}) =>
+	console.error(
+		JSON.stringify({ event: 'builder_web_refresh_failed', ...counts }),
+	)
 
 /**
  * Call this once per save, after the write is committed, with the ids of what was
@@ -98,7 +101,8 @@ export function refreshWeb(saved: string[], oldSlugs: string[] = []) {
 	try {
 		after(async () => {
 			try {
-				if (!(await refreshWebNow(saved, oldSlugs))) failed()
+				const result = await refreshWebNow(saved, oldSlugs)
+				if (result.missed) failed(result)
 			} catch {
 				failed()
 			}

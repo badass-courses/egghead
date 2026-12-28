@@ -21,7 +21,7 @@ export const videoWebRefresh = inngest.createFunction(
 		const { videoResourceId } = event.data
 		if (!videoResourceId) return
 		await step.run('refresh egghead.io', async () => {
-			if (!(await refreshWebNow([videoResourceId])))
+			if ((await refreshWebNow([videoResourceId])).missed)
 				throw new Error('egghead.io did not take the refresh')
 		})
 	},

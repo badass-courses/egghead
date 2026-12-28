@@ -183,23 +183,34 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     ["a video: its lesson, as a course shows nothing of it", "video", pages("inside")],
     ["a video in no lesson", "loose", pages()],
   ])("%s", async (_, saved, expected) => {
-    expect(await refreshWebNow([saved])).toBe(true);
+    expect(await refreshWebNow([saved])).toMatchObject({ missed: 0 });
     expect(await asked()).toEqual(expected);
     // No body and no transcript is read.
     expect(statements.join().match(/`fields`/g)?.length ?? 0).toBeLessThanOrEqual(1);
   });
 
   it("adds the old address, and what was taken out of a course", async () => {
-    expect(await refreshWebNow(["other", "alone"], ["alone~old"])).toBe(true);
+    expect(await refreshWebNow(["other", "alone"], ["alone~old"])).toMatchObject({ missed: 0 });
     const { ids, slugs } = pages("other", "elsewhere", "gone", "alone");
     expect(await asked()).toEqual({ ids, slugs: [...slugs, "alone~old"].toSorted() });
   });
 
   it("a long course takes several requests", async () => {
-    expect(await refreshWebNow(["long"])).toBe(true);
+    expect(await refreshWebNow(["long"])).toEqual({ requests: 3, missed: 0 });
     expect(requests).toHaveLength(3);
     const parts = Array.from({ length: 40 }, (_, i) => `part_${i}`);
     expect(await asked()).toEqual(pages("long", ...parts));
+  });
+
+  it("says how much is missing when egghead.io takes only a part", async () => {
+    const answers = [204, 401, 204];
+    vi.stubGlobal("fetch", async () => new Response(null, { status: answers.shift() ?? 500 }));
+    refreshWeb(["long"]);
+    await mocks.after.mock.calls[0]?.[0]();
+    expect(answers).toEqual([]);
+    expect(logs).toEqual([
+      [JSON.stringify({ event: "builder_web_refresh_failed", requests: 3, missed: 1 })],
+    ]);
   });
 
   it("does it after the answer, and a failure is one line that doesn't reach the save", async () => {
@@ -211,19 +222,21 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     if (!work) throw new Error("Nothing was planned");
     await work();
     expect(requests).toHaveLength(1);
+    const refused = { event: "builder_web_refresh_failed", requests: 1, missed: 1 };
+    const first = [JSON.stringify(refused)];
+    expect(logs).toEqual([first]);
     const line = [JSON.stringify({ event: "builder_web_refresh_failed" })];
-    expect(logs).toEqual([line]);
     // The database is away.
     const query = vi.spyOn(pool, "query").mockRejectedValue(new Error("private"));
     await work();
     query.mockRestore();
-    expect(logs).toEqual([line, line]);
+    expect(logs).toEqual([first, line]);
     // Outside a request Next throws.
     mocks.after.mockImplementation(() => {
       throw new Error("outside a request scope");
     });
     expect(() => refreshWeb(["alone"])).not.toThrow();
-    expect(logs).toEqual([line, line, line]);
+    expect(logs).toEqual([first, line, line]);
   });
 
   it.each([
@@ -234,7 +247,7 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     vi.stubEnv(name, value);
     refreshWeb(["alone"]);
     expect(mocks.after).not.toHaveBeenCalled();
-    expect(await refreshWebNow(["alone"])).toBe(true);
+    expect(await refreshWebNow(["alone"])).toEqual({ requests: 0, missed: 0 });
     expect(statements).toEqual([]);
     expect(requests).toEqual([]);
     expect(logs).toEqual([]);
