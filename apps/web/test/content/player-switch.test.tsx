@@ -7,20 +7,29 @@ import * as React from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vitest";
 
-type PlayerElement = { source: unknown; pause: ReturnType<typeof vi.fn> };
-const h = vi.hoisted(() => ({ elements: Array<PlayerElement>(), playback: vi.fn() }));
+type PlayerElement = { end: () => void; source: unknown; pause: ReturnType<typeof vi.fn> };
+const h = vi.hoisted(() => ({
+  elements: Array<PlayerElement>(),
+  playback: vi.fn(),
+  save: vi.fn(),
+}));
 
 vi.mock("@mux/mux-player-react", async () => {
   const { useImperativeHandle, useState } = await import("react");
   return {
     default: function Player(props: {
+      onEnded: () => void;
       playbackId?: string;
       ref: React.Ref<PlayerElement>;
       src?: string;
     }) {
       // One element for as long as React keeps this instance, like the real one.
       const [element] = useState<PlayerElement>(() => {
-        const created = { source: props.src ?? props.playbackId, pause: vi.fn() };
+        const created = {
+          end: props.onEnded,
+          source: props.src ?? props.playbackId,
+          pause: vi.fn(),
+        };
         h.elements.push(created);
         return created;
       });
@@ -29,11 +38,16 @@ vi.mock("@mux/mux-player-react", async () => {
     },
   };
 });
-vi.mock("../../src/progress/lesson-progress-provider", () => ({
-  LessonProgressProvider: () => null,
-  useLessonProgress: () => ({ completeLesson: vi.fn() }),
+vi.mock("../../src/progress/lesson-progress-action", () => ({
+  setLessonCompletion: h.save,
+  saveLessonsWatchedSignedOut: vi.fn(),
 }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("../../src/progress/course-completion-review", () => ({
+  CourseCompletionReview: () => null,
+}));
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
+}));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => ({ id: "synthetic-user" }),
   getCurrentUserFromRequest: vi.fn(),
@@ -52,6 +66,10 @@ vi.mock("@egghead/ui/container", () => ({
 }));
 vi.mock("@egghead/ui/structure", () => ({ SectionHeader: () => null, Stack: () => null }));
 
+import {
+  CoursePlaybackProvider,
+  LessonProgressProvider,
+} from "../../src/progress/lesson-progress-provider";
 import type { LessonForPage } from "../../src/content/lesson";
 import { LessonPlayerExperience } from "../../src/content/lesson-page";
 import { PublicContentPage } from "../../src/content/public-resource-page";
@@ -84,7 +102,7 @@ function syntheticLesson(id: string): LessonForPage {
   };
 }
 
-function lessonPage(source: { muxPlaybackId: string } | { hlsUrl: string }) {
+async function lessonPage(source: { muxPlaybackId: string } | { hlsUrl: string }) {
   h.playback.mockResolvedValue({
     muxPlaybackId: null,
     hlsUrl: null,
@@ -92,7 +110,11 @@ function lessonPage(source: { muxPlaybackId: string } | { hlsUrl: string }) {
     posterUrl: null,
     ...source,
   });
-  return LessonPlayerExperience({ lesson: syntheticLesson(JSON.stringify(source)) });
+  return (
+    <CoursePlaybackProvider courseSlug="course">
+      {await LessonPlayerExperience({ lesson: syntheticLesson(JSON.stringify(source)) })}
+    </CoursePlaybackProvider>
+  );
 }
 
 function talkPage(videoHlsUrl: string) {
@@ -195,4 +217,63 @@ it("keeps the player, and what it plays, when the same video renders again", asy
   await show(root, await lessonPage({ hlsUrl: A }));
   expect(h.elements).toHaveLength(1);
   expect(h.elements[0]?.pause).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  "saves a playback end once when progress arrives first: %s",
+  async (progressFirst) => {
+    const root = bareRoot();
+    const id = "lesson";
+    h.save.mockReset().mockResolvedValue({ status: "saved", promptCourseReview: false });
+    h.playback.mockResolvedValue({ muxPlaybackId: "video" });
+    const player = await LessonPlayerExperience({ lesson: syntheticLesson(id) });
+    const page = (ready: boolean) => (
+      <CoursePlaybackProvider courseSlug="course">
+        {player}
+        {ready ? (
+          <LessonProgressProvider
+            course={{ id: "course", slug: "course", title: "Course", lessonCount: 2 }}
+            initialCompletedLessonIds={[]}
+            isAuthenticated
+            hasLessonsToSave={false}
+          >
+            {null}
+          </LessonProgressProvider>
+        ) : null}
+      </CoursePlaybackProvider>
+    );
+    await show(root, page(progressFirst));
+    const element = h.elements[0];
+    if (!element) throw new Error("Expected playback before progress");
+    await React.act(async () => element.end());
+    expect(h.save).toHaveBeenCalledOnce();
+    await show(root, page(true));
+    expect(h.elements).toHaveLength(1);
+    expect(element.pause).not.toHaveBeenCalled();
+    expect(h.save).toHaveBeenCalledExactlyOnceWith({
+      resourceId: id,
+      courseSlug: "course",
+      completed: true,
+      source: "lesson_player_ended",
+    });
+    await React.act(async () => root.unmount());
+  },
+);
+
+it("starts the completion write even if the learner leaves before progress loads", async () => {
+  const root = bareRoot();
+  h.save.mockReset().mockResolvedValue({ status: "saved", promptCourseReview: false });
+  await show(root, await lessonPage({ muxPlaybackId: "early" }));
+  const player = h.elements[0];
+  if (!player) throw new Error("Expected the player");
+  await React.act(async () => {
+    player.end();
+    root.unmount();
+  });
+  expect(h.save).toHaveBeenCalledExactlyOnceWith({
+    resourceId: JSON.stringify({ muxPlaybackId: "early" }),
+    courseSlug: "course",
+    completed: true,
+    source: "lesson_player_ended",
+  });
 });

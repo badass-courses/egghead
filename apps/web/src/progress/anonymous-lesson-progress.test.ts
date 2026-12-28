@@ -27,7 +27,10 @@ vi.mock("next/headers", () => ({
     },
   }),
 }));
-vi.mock("next/cache", () => ({ updateTag: (tag: string) => state.evicted.push(tag) }));
+vi.mock("next/cache", () => ({
+  io: async () => undefined,
+  updateTag: (tag: string) => state.evicted.push(tag),
+}));
 vi.mock("@coursebuilder/utils/logger", () => ({
   logger: { error: (_error: unknown, context: unknown) => state.logs.push(context) },
 }));
