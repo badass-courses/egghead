@@ -1139,6 +1139,8 @@ it("mail failure after the response keeps the fixed redacted operational signal"
   expect(logs).toEqual([]);
   await flushAfter();
   expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  // The mail service was asked and gave no answer: the email may have gone, so it counts.
+  expect(fixture.marks.size).toBe(1);
   assertPrivateLogs();
 });
 it("the assembled synthetic preview failure logs only after the acknowledgment", async () => {
