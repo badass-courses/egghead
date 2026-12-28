@@ -242,9 +242,16 @@ Stripe's page. Web's delivery checks all of it again once they have paid. If the
 order fails a check then, web holds it for someone to review ("Why a paid order is
 held").
 
-**An order that was already open counts too, today.** Someone can have two checkout
-pages open, pay one, see that plan end, and then pay the other. Delivery used to
-hold the second payment. It now delivers it if the rules above are met.
+**Two payment pages at once.** Before checkout opens another page for a signed-in
+buyer, it closes the one before. If it can't, it opens none. A page also closes by
+itself after 35 minutes. So nobody should be able to pay one, see that plan end, and
+then pay the other. If it happens anyway, because we lost track of a page, delivery
+decides by the rules above:
+
+- the first plan is over, with nothing owed or disputed: the second is delivered.
+  Before, it was held for a person;
+- the first plan still runs, or money is owed, or a payment was disputed: the second
+  is held, as before.
 
 Two Stripe keys need a right for this. Without it, first-time buyers notice nothing:
 
