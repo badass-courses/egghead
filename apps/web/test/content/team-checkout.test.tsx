@@ -286,6 +286,11 @@ it("defaults to two and preserves Builder's cancellation URL", async () => {
   expect(html).toContain("Checkout cancelled");
   expect(html).toContain("$1,770.00 every 3 months");
   expect(html).not.toContain("checkout=classic");
+  // Signed out, the same address still has the plan and the form for a new link.
+  f.user.mockResolvedValue(null);
+  const guest = await page({ interval: "quarterly", quantity: "30", cancelled: "1" });
+  expect(guest).toContain("$1,770.00 every 3 months");
+  expect(guest).toContain('id="native-signup-email"');
   expect(f.open).not.toHaveBeenCalled();
 });
 it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(
