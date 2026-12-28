@@ -1,4 +1,5 @@
 // Full-row undo images stay beside the private plan/cursor, never in receipts.
+// `rails-access-delta-undo.ts` writes them back.
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -6,6 +7,8 @@ import type { DeltaOp } from "./rails-access-delta";
 import type { EggheadDatabase } from "./rails-access-delta-store";
 
 type Connection = Pick<EggheadDatabase, "execute">;
+/** A row as `SELECT *` gives it, with times as text. */
+export type RowImage = Record<string, unknown>;
 export const undoRowSchema = z.object({
   table: z.enum([
     "egghead_User",
@@ -16,6 +19,8 @@ export const undoRowSchema = z.object({
   id: z.string(),
   before: z.record(z.string(), z.unknown()).nullable(),
   afterSha256: z.string().optional(),
+  /** Of a user as the import left them, without the columns a sign-in writes. Older cursors: none. */
+  afterWithoutSignInSha256: z.string().optional(),
 });
 export type UndoRow = z.infer<typeof undoRowSchema>;
 const ORDER = [
@@ -25,7 +30,7 @@ const ORDER = [
   "egghead_User",
 ];
 /** A transaction has one connection. Preserve dependency order, not parallel promises. */
-function serial<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
+export function serial<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
   return items.reduce((previous, item) => previous.then(() => run(item)), Promise.resolve());
 }
 function normalized(value: unknown): unknown {
@@ -43,6 +48,14 @@ export function rowHash(row: unknown) {
   return createHash("sha256")
     .update(JSON.stringify(normalized(row)))
     .digest("hex");
+}
+/** A sign-in by email link sets `emailVerified`, and MySQL then moves `updatedAt`. */
+export function rowHashWithoutSignIn(row: RowImage) {
+  const { emailVerified: _verified, updatedAt: _updated, ...rest } = row;
+  return rowHash(rest);
+}
+export function rowKey(row: Pick<UndoRow, "table" | "id">) {
+  return `${row.table}:${row.id}`;
 }
 function target(op: DeltaOp): Pick<UndoRow, "table" | "id"> {
   switch (op.kind) {
@@ -69,14 +82,17 @@ function target(op: DeltaOp): Pick<UndoRow, "table" | "id"> {
       throw new Error("Unknown delta operation");
   }
 }
-async function readRows(
+/** In table order, then id: every caller that locks takes the rows in the same order. */
+export async function readRows(
   db: Connection,
   rows: readonly Pick<UndoRow, "table" | "id">[],
   lock = false,
 ) {
-  const found = new Map<string, Record<string, unknown>>();
+  const found = new Map<string, RowImage>();
   const chunks = ORDER.flatMap((table) => {
-    const group = rows.filter((row) => row.table === table);
+    const group = rows
+      .filter((row) => row.table === table)
+      .toSorted((one, other) => (one.id < other.id ? -1 : one.id > other.id ? 1 : 0));
     return Array.from({ length: Math.ceil(group.length / 500) }, (_, index) => ({
       table,
       ids: group.slice(index * 500, (index + 1) * 500),
@@ -106,22 +122,32 @@ export async function captureUndo(db: Connection, ops: readonly DeltaOp[]): Prom
     Object.assign({}, row, { before: found.get(`${row.table}:${row.id}`) ?? null }),
   );
 }
-/** Lock and compare against the reviewed full row, not merely a projection. */
+/**
+ * Lock and compare against the reviewed full row, not merely a projection. A row in the
+ * journal may be in either state: a batch that ended between the journal and its commit
+ * left it as it was before, and every write can be repeated.
+ */
 export async function checkUndoBaseline(db: Connection, rows: readonly UndoRow[]) {
   const found = await readRows(db, rows, true);
   for (const row of rows) {
-    if (
-      rowHash(found.get(`${row.table}:${row.id}`) ?? null) !==
-      (row.afterSha256 ?? rowHash(row.before))
-    )
+    const now = rowHash(found.get(rowKey(row)) ?? null);
+    if (now !== rowHash(row.before) && now !== row.afterSha256)
       throw new Error(`row changed since review: ${row.table}/${row.id}; replan`);
   }
 }
 export async function stampUndo(db: Connection, rows: readonly UndoRow[]): Promise<UndoRow[]> {
   const found = await readRows(db, rows);
-  return rows.map((row) =>
-    Object.assign({}, row, { afterSha256: rowHash(found.get(`${row.table}:${row.id}`) ?? null) }),
-  );
+  return rows.map((row) => {
+    const now = found.get(rowKey(row)) ?? null;
+    return Object.assign(
+      {},
+      row,
+      { afterSha256: rowHash(now) },
+      row.table === "egghead_User" && now !== null
+        ? { afterWithoutSignInSha256: rowHashWithoutSignIn(now) }
+        : {},
+    );
+  });
 }
 export function undoForOps(rows: readonly UndoRow[], ops: readonly DeltaOp[]) {
   const keys = new Set(
@@ -137,86 +163,4 @@ export function undoForOps(rows: readonly UndoRow[], ops: readonly DeltaOp[]) {
   )
     throw new Error("undo images do not cover the selected operations exactly; replan");
   return selected;
-}
-/** One transaction, bulk reads/deletes: validate every row before changing any. */
-export async function rollbackRows(db: EggheadDatabase, rows: readonly UndoRow[], apply = false) {
-  return db.transaction(async (tx) => {
-    const found = await readRows(tx, rows, apply);
-    for (const row of rows) {
-      if (
-        !row.afterSha256 ||
-        rowHash(found.get(`${row.table}:${row.id}`) ?? null) !== row.afterSha256
-      )
-        throw new Error(
-          `rollback refused: ${row.table}/${row.id} changed since apply or has no apply proof`,
-        );
-    }
-    if (!apply) return { rows: rows.length, applied: false };
-    // Restore existing rows before deleting anything they may now reference.
-    await serial(ORDER, async (table) => {
-      const updates = rows.filter((row) => row.table === table && row.before !== null);
-      if (updates.length === 0) return;
-      const [columns] = await tx.execute(sql`SHOW COLUMNS FROM ${sql.identifier(table)}`);
-      const writable = new Set(
-        z
-          .array(z.object({ Field: z.string(), Extra: z.string() }))
-          .parse(columns)
-          .filter((column) => !/(?:VIRTUAL|STORED) GENERATED/.test(column.Extra))
-          .map((column) => column.Field),
-      );
-      await serial(updates, async (row) => {
-        const assignments = Object.entries(row.before ?? {})
-          .filter(([key]) => key !== "id" && writable.has(key))
-          .map(
-            ([key, value]) =>
-              sql`${sql.identifier(key)} = ${value !== null && typeof value === "object" ? JSON.stringify(value) : value}`,
-          );
-        await tx.execute(
-          sql`UPDATE ${sql.identifier(table)} SET ${sql.join(assignments, sql`, `)} WHERE id = ${row.id}`,
-        );
-      });
-    });
-    await serial(ORDER, async (table) => {
-      const creates = rows.filter((row) => row.table === table && row.before === null);
-      if (creates.length === 0) return;
-      const ids = sql.join(
-        creates.map((row) => sql`${row.id}`),
-        sql`, `,
-      );
-      const referenceColumns =
-        table === "egghead_User"
-          ? ["userId", "invitedById"]
-          : table === "egghead_Organization"
-            ? ["organizationId"]
-            : table === "egghead_OrganizationMembership"
-              ? ["organizationMembershipId"]
-              : [];
-      if (referenceColumns.length > 0) {
-        const [columns] = await tx.execute(
-          sql`SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME IN (${sql.join(
-            referenceColumns.map((column) => sql`${column}`),
-            sql`, `,
-          )})`,
-        );
-        await serial(
-          z
-            .array(z.object({ TABLE_NAME: z.string(), COLUMN_NAME: z.string() }))
-            .parse(columns)
-            // Vitess online-DDL copies are not app references. Exclude its literal
-            // prefix in code (no LIKE wildcards), not an app-prefix allowlist that
-            // could miss real references from other application tables.
-            .filter((column) => !column.TABLE_NAME.startsWith("_vt_")),
-          async (column) => {
-            const [references] = await tx.execute(
-              sql`SELECT 1 AS found FROM ${sql.identifier(column.TABLE_NAME)} WHERE ${sql.identifier(column.COLUMN_NAME)} IN (${ids}) LIMIT 1 FOR UPDATE`,
-            );
-            if (z.array(z.unknown()).parse(references).length > 0)
-              throw new Error(`rollback refused: new references to ${table}; nothing rolled back`);
-          },
-        );
-      }
-      await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE id IN (${ids})`);
-    });
-    return { rows: rows.length, applied: true };
-  });
 }
