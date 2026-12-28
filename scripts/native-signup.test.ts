@@ -34,6 +34,7 @@ import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   continueSignupCheckout,
+  repeatedSignupCheckout,
   openSignupSession,
   type SignupSessionPorts,
   type SignupStripeSession,
@@ -1106,6 +1107,10 @@ function checkoutDeps(
       calls.push(`claim:${token === LINK}`);
       return claimed;
     },
+    repeat: async (token) => {
+      calls.push(`repeat:${token === LINK}`);
+      return null;
+    },
     route: async (email) => {
       calls.push(`route:${email === EMAIL}`);
       return route;
@@ -1223,7 +1228,7 @@ void test("checkout click: an unusable link touches nothing else", async () => {
   assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
     kind: "link_invalid",
   });
-  assert.deepEqual(calls, ["team:false", "claim:false"]);
+  assert.deepEqual(calls, ["team:false", "claim:false", "repeat:false"]);
 });
 
 void test("checkout click: a team checkout that can't be settled yet waits, and the link is not spent", async () => {
@@ -1278,6 +1283,110 @@ void test("checkout click: a refusal records nothing", async () => {
     reason: "already-paid",
   });
   assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("the same click again waits for the first one's page, but eight seconds in all", async () => {
+  const opening = { state: "opening", emailNormalized: EMAIL } as const;
+  /** The page is there from look `ready` on. Every look at the row takes `row` ms, and
+   * every read of the session `stripe` ms and of the order `prices` ms, or its limit if
+   * that comes first. */
+  const wait = async (ready: number, row = 0, stripe = 0, prices = 0) => {
+    let at = 1_000_000;
+    let looks = 0;
+    const limits: number[] = [];
+    const orders: number[] = [];
+    const unread: unknown[] = [];
+    const late = new Error("Request timed out");
+    const outcome = await repeatedSignupCheckout(SELECTION, {
+      live: false,
+      click: async () => {
+        at += row;
+        return ++looks < ready
+          ? opening
+          : {
+              state: "open",
+              emailNormalized: EMAIL,
+              intentId: INTENT,
+              sessionId: "cs_x",
+              clickedAt: new Date(),
+            };
+      },
+      retrieve: async (id, limitMs) => {
+        limits.push(limitMs);
+        at += Math.min(stripe, limitMs);
+        if (stripe >= limitMs) throw late;
+        return page(id);
+      },
+      order: async (_session, limitMs) => {
+        orders.push(limitMs);
+        at += Math.min(prices, limitMs);
+        if (prices >= limitMs) throw late;
+        return { priceId: SELECTION.priceId, stripePriceId: "price_x", country: "US" };
+      },
+      unread: (error) => unread.push(error),
+      route: async () => ({ kind: "cb_new" }),
+      pause: async (ms) => {
+        at += ms;
+      },
+      clock: () => at,
+    });
+    // One report for a repeat that a read error left without an answer, none otherwise.
+    const errors = outcome?.kind === "refused" && limits.length > 0 ? [late] : [];
+    assert.deepEqual(unread, errors);
+    return { outcome, looks, limits, orders, took: at - 1_000_000 };
+  };
+  const page = (id: string): SignupStripeSession => ({
+    ...stripeSession(),
+    id,
+    url: "https://checkout.example/cs_x",
+    status: "open",
+    clientReferenceId: INTENT,
+    metadataIntentId: INTENT,
+    metadataPriceId: SELECTION.priceId,
+    metadataStripePriceId: "price_x",
+    totalCents: 2500,
+    expiresAt: Date.now() / 1000 + CHECKOUT_SESSION_SECONDS,
+  });
+  const redirect = { kind: "redirect", url: "https://checkout.example/cs_x" };
+  const pending = { kind: "refused", reason: "checkout-pending" };
+  // Twice a second.
+  assert.deepEqual(await wait(1), {
+    outcome: redirect,
+    looks: 1,
+    limits: [2000],
+    orders: [4000],
+    took: 0,
+  });
+  assert.deepEqual(await wait(16), {
+    outcome: redirect,
+    looks: 16,
+    limits: [500],
+    orders: [500],
+    took: 7500,
+  });
+  assert.deepEqual(await wait(17), {
+    outcome: pending,
+    looks: 16,
+    limits: [],
+    orders: [],
+    took: 7500,
+  });
+  // Slow reads of the row and of Stripe count too.
+  const slowRow = await wait(99, 600);
+  assert.deepEqual(slowRow.outcome, pending);
+  assert.equal(slowRow.took, 7 * 1100 - 500);
+  const slowStripe = await wait(1, 0, 3100);
+  assert.deepEqual(slowStripe.outcome, pending);
+  assert.deepEqual(slowStripe.limits, [2000, 2000, 2000, 500]);
+  assert.equal(slowStripe.took, 8000);
+  // So do slow reads of the price and the product, with a limit of their own.
+  const slowPrices = await wait(1, 0, 100, 5000);
+  assert.deepEqual(slowPrices.outcome, pending);
+  assert.deepEqual(slowPrices.orders, [4000, 3300]);
+  assert.equal(slowPrices.took, 8000);
+  // Even a look that starts too late asks for a limit Stripe's client accepts.
+  assert.deepEqual((await wait(1, 9000.5, 0)).limits, [1]);
+  assert.deepEqual((await wait(1, 6500.5, 0)).limits, [1499]);
 });
 
 void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {
@@ -1372,6 +1481,7 @@ function stripeWorld(
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
+      totalCents: 2500,
       expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       paymentStarted: false,
       livemode: false,
@@ -2285,6 +2395,7 @@ function stripeSession(): SignupStripeSession {
     metadataIntentId: null,
     metadataPriceId: null,
     metadataStripePriceId: null,
+    totalCents: null,
     expiresAt: 0,
     paymentStarted: false,
     livemode: false,

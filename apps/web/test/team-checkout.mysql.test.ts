@@ -120,7 +120,7 @@ import { hasCheckoutReceipt } from "../src/subscriptions/checkout-receipts";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
-import { SubscriptionDataError } from "../src/subscriptions/alerts";
+import { FixedMessageError, SubscriptionDataError } from "../src/subscriptions/alerts";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
 const fixture = vi.hoisted(() => ({
@@ -589,6 +589,57 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   };
 }
 
+/** The catalogue rows for one Pro price, which this database lacks. */
+function proCatalogue(
+  interval: TeamQuoteV1["interval"],
+  price: ReturnType<typeof proFixturePrice>,
+) {
+  const mapping = { merchantAccountId: "it-preview", status: 1 };
+  const localPrice = `${PRO_PRODUCT}-${interval}`;
+  const reads = {
+    getMerchantProductForProductId: async () => ({
+      ...mapping,
+      id: "mp",
+      productId: PRO_PRODUCT,
+      identifier: price.product,
+    }),
+    getMerchantPriceForPriceId: async () => ({
+      ...mapping,
+      priceId: localPrice,
+      merchantProductId: "mp",
+      identifier: price.id,
+    }),
+  };
+  const product = {
+    prices: [
+      {
+        id: localPrice,
+        productId: PRO_PRODUCT,
+        status: 1,
+        unitAmount: proSeatCents(interval, 1) / 100,
+        fields: {
+          offer: { offered: true },
+          stripe: {
+            identifier: price.id,
+            productIdentifier: price.product,
+            livemode: true,
+            active: true,
+            supported: false,
+            type: "recurring",
+            currency: "usd",
+            unitAmountMinor: null,
+            recurring: {
+              interval: price.recurring.interval,
+              intervalCount: price.recurring.interval_count,
+            },
+          },
+        },
+      },
+    ],
+  };
+  return { account: { findFirst: async () => mapping }, reads, product };
+}
+
 /** A signed-in buyer either already has a saved Stripe customer or gets one now. */
 type Customer = "saved" | "new";
 async function start(
@@ -684,7 +735,7 @@ async function start(
   });
   paymentsAdapter.stripe = stripe;
   fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
-  const mapping = { merchantAccountId: "it-preview", status: 1 };
+  const catalogue = proCatalogue(interval, price);
   // Saved customers go through the real membership writer and CourseBuilder's
   // adapter on it, as in production: the writer refuses any statement outside
   // its allowlist. Only the catalogue rows, which this database lacks, are stubbed.
@@ -695,55 +746,17 @@ async function start(
     payments: paymentsAdapter,
     db: {
       query: {
-        merchantAccount: { findFirst: async () => mapping },
+        merchantAccount: catalogue.account,
         merchantCustomer: writer.query.merchantCustomer,
       },
     },
     adapter: {
       getMerchantCustomerForUserId: real.getMerchantCustomerForUserId.bind(real),
       createMerchantCustomer: real.createMerchantCustomer.bind(real),
-      getMerchantProductForProductId: async () => ({
-        ...mapping,
-        id: "mp",
-        productId: quote.product,
-        identifier: price.product,
-      }),
-      getMerchantPriceForPriceId: async () => ({
-        ...mapping,
-        priceId: quote.localPrice,
-        merchantProductId: "mp",
-        identifier: price.id,
-      }),
+      ...catalogue.reads,
     },
   });
-  const catalogue = {
-    prices: [
-      {
-        id: quote.localPrice,
-        productId: quote.product,
-        status: 1,
-        unitAmount: proSeatCents(interval, 1) / 100,
-        fields: {
-          offer: { offered: true },
-          stripe: {
-            identifier: price.id,
-            productIdentifier: price.product,
-            livemode: true,
-            active: true,
-            supported: false,
-            type: "recurring",
-            currency: "usd",
-            unitAmountMinor: null,
-            recurring: {
-              interval: price.recurring.interval,
-              intervalCount: price.recurring.interval_count,
-            },
-          },
-        },
-      },
-    ],
-  };
-  fixture.product.mockResolvedValue(catalogue);
+  fixture.product.mockResolvedValue(catalogue.product);
   let afterBuilder: (() => Promise<unknown>) | null = null;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     expect(url).toBe("https://builder.egghead.io" + MEMBER_PATH);
@@ -887,7 +900,7 @@ async function start(
   }
   /** The builder's own catalogue read fails, after web's checks and before the pin. */
   function breakBuilderCatalogue() {
-    fixture.product.mockResolvedValueOnce(catalogue).mockResolvedValueOnce(undefined);
+    fixture.product.mockResolvedValueOnce(catalogue.product).mockResolvedValueOnce(undefined);
   }
   /** A day passes for the buyer's current attempt, well past the 23-hour replay window. */
   async function ageAttempt() {
@@ -2587,13 +2600,17 @@ async function recordClose(checkout: Checkout) {
   expect(await checkout.intentRow()).toMatchObject({ state: "pay_expired", email: null });
 }
 /** The click with the live route's own open, billing check included. */
-function guestClickToStripe(link: string) {
+function guestClickToStripe(
+  link: string,
+  plan: "annual" | "monthly" = "annual",
+  cents: number = proSeatCents(plan, 1),
+) {
   const live = runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN);
   const deps: SignupCheckoutDeps = { ...live, route: async () => ({ kind: "cb_new" }) };
   const selection = {
-    priceId: PRO_PRODUCT + "-annual",
-    quotedCents: String(proSeatCents("annual", 1)),
-    plan: "annual",
+    priceId: `${PRO_PRODUCT}-${plan}`,
+    quotedCents: String(cents),
+    plan,
     origin: MEMBERSHIP_ORIGIN,
     country: "US",
   } as const;
@@ -3776,6 +3793,210 @@ it("keeps signed-in individual Pro checkout off line_items through runCheckoutCr
     },
   ]);
 });
+
+/** A spent link whose payment page is open at Stripe, and the live wiring to read it. */
+async function spentLink(plan: "annual" | "monthly", selection?: string) {
+  const id = randomBytes(12).toString("hex");
+  const price = { ...proFixturePrice(plan), livemode: true };
+  const product = { ...proFixtureProduct, livemode: true };
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", randomBytes(32).toString("hex"));
+  vi.stubEnv("EGGHEAD_PRO_PRODUCT", price.product);
+  vi.stubEnv(`EGGHEAD_PRO_${plan.toUpperCase()}_PRICE`, price.id);
+  const terms = selection ? resolveDiscount(selection, plan, "US") : null;
+  const email = `guest-repeat-${id}@example.invalid`;
+  const identityHmac = await signupIdentityHmac(email);
+  const db = getMembershipDatabase();
+  const now = new Date();
+  const link = await issueSignupCheckoutLink(db, {
+    identityHmac,
+    emailNormalized: email,
+    now,
+    ...(terms ? { quote: pinSignupQuote(terms) } : {}),
+  });
+  assert.equal(link.kind, "issued");
+  const claimed = await claimSignupCheckoutLink(db, { linkToken: link.linkToken, now });
+  assert.ok(claimed);
+  const sessionId = `cs_live_repeat_${id}`;
+  const sessionExpiresAt = new Date(now.getTime() + 3600_000);
+  await recordSignupCheckoutSession(db, { claimed, sessionId, sessionExpiresAt, now });
+  const url = `https://checkout.stripe.com/c/pay/${sessionId}`;
+  const subtotal = proSeatCents(plan, 1);
+  const total = terms?.total ?? subtotal;
+  const session = {
+    ...completedSubscriptionCheckout.data.object,
+    id: sessionId,
+    url,
+    livemode: true,
+    status: "open",
+    created: Math.floor(now.getTime() / 1000),
+    currency: "usd",
+    subscription: null,
+    payment_intent: null,
+    amount_subtotal: subtotal,
+    amount_total: total,
+    payment_method_types: ["card"],
+    total_details: { amount_discount: subtotal - total, amount_shipping: 0, amount_tax: 0 },
+    client_reference_id: claimed.intentId,
+    metadata: {
+      signup_intent_id: claimed.intentId,
+      priceId: `${PRO_PRODUCT}-${plan}`,
+      stripePriceId: price.id,
+      country: "US",
+      ...(terms ? { egghead_discount: JSON.stringify(terms) } : {}),
+    },
+    expires_at: Math.floor(sessionExpiresAt.getTime() / 1000),
+  };
+  const answers = new Map<string, unknown>([
+    [`/v1/checkout/sessions/${sessionId}`, session],
+    [`/v1/prices/${price.id}`, price],
+    [`/v1/products/${product.id}`, product],
+  ]);
+  const asked: string[] = [];
+  const faults: (() => Promise<Response>)[] = [];
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const path = new URL(request.url).pathname;
+      asked.push(`${request.method} ${path}`);
+      const fault = faults.shift();
+      if (!fault) {
+        assert.ok(answers.has(path), `Unexpected Stripe request: ${path}`);
+        return Response.json(answers.get(path));
+      }
+      // Like fetch, end when Stripe's client gives up. A Request's own signal only
+      // follows the client's until the Request is collected.
+      return Promise.race([
+        fault(),
+        new Promise<never>((_, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError")),
+          );
+        }),
+      ]);
+    },
+  );
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  // This client would try again by itself.
+  paymentsAdapter.stripe = new Stripe("rk_live_synthetic", {
+    httpClient: http,
+    maxNetworkRetries: 2,
+  });
+  const catalogue = proCatalogue(plan, price);
+  fixture.services.mockReturnValue({
+    configuration: { live: true, productId: PRO_PRODUCT },
+    payments: paymentsAdapter,
+    db: { query: { merchantAccount: catalogue.account } },
+    adapter: catalogue.reads,
+  });
+  fixture.product.mockResolvedValue(catalogue.product);
+  const [read = "", ...order] = [...answers.keys()].map((path) => `GET ${path}`);
+  return {
+    click: () => guestClickToStripe(link.linkToken, plan, total),
+    page: { kind: "redirect", url },
+    session,
+    price,
+    asked,
+    faults,
+    /** The session's read, and the two reads that check the order. */
+    read,
+    order,
+    sessions: paymentsAdapter.stripe.checkout.sessions,
+  };
+}
+const OFFER_CHANGED = { kind: "refused", reason: "offer-changed" };
+
+it("the same Continue click again reads the recorded session at Stripe and leads back to it", async () => {
+  const { click, page, session, asked, faults, read, order, sessions } = await spentLink("annual");
+  // Read only: that session, then the price and the product it sells.
+  expect(await click()).toEqual(page);
+  expect(asked).toEqual([read, ...order]);
+  asked.length = 0;
+  session.status = "complete";
+  expect(await click()).toEqual({ kind: "refused", reason: "already-paid" });
+  expect(asked).toEqual([read]);
+  session.status = "open";
+  // From test mode on the live site: an error, not another look.
+  asked.length = 0;
+  session.livemode = false;
+  expect(await click()).toEqual(new Error("Invalid Stripe checkout session"));
+  expect(asked).toEqual([read]);
+  session.livemode = true;
+  // Stripe never answers one read and refuses the next. The third look finds it.
+  asked.length = 0;
+  faults.push(
+    () => new Promise(() => {}),
+    async () => Response.json({ error: { message: "busy" } }, { status: 429 }),
+  );
+  const retrieve = vi.spyOn(sessions, "retrieve");
+  const began = performance.now();
+  expect(await click()).toEqual(page);
+  // Two seconds for the silent read, and half a second before each new look.
+  expect(performance.now() - began).toBeGreaterThan(2900);
+  expect(performance.now() - began).toBeLessThan(6000);
+  expect(asked).toEqual([read, read, read, ...order]);
+  // Each look asks once, whatever the client's own setting.
+  expect(retrieve.mock.calls).toEqual(
+    [1, 2, 3].map(() => [session.id, {}, { timeout: 2000, maxNetworkRetries: 0 }]),
+  );
+}, 15_000);
+
+it("the same Continue click again never leads to a page whose price or offer no longer holds", async () => {
+  const full = await spentLink("annual");
+  expect(await full.click()).toEqual(full.page);
+  // The price behind the button is withdrawn: the first click's error, at once.
+  full.price.active = false;
+  expect(await full.click()).toEqual(
+    new FixedMessageError("Subscription offer does not match current Pro pricing"),
+  );
+  // An ordinary discounted link posts no offer, so the session says which one it was.
+  offer([coupon]);
+  const discounted = await spentLink("monthly", "coupon:SAVE");
+  expect(await discounted.click()).toEqual(discounted.page);
+  discounted.asked.length = 0;
+  offer([]);
+  expect(await discounted.click()).toEqual(OFFER_CHANGED);
+  offer([{ ...coupon, amount: { amountOffCents: 400 } }]);
+  expect(await discounted.click()).toEqual(OFFER_CHANGED);
+  expect(discounted.asked).toEqual([discounted.read, discounted.read]);
+  offer([coupon]);
+  expect(await discounted.click()).toEqual(discounted.page);
+});
+
+it("the same Continue click again gives the price and the product four seconds, then looks once more", async () => {
+  const { click, page, session, asked, faults, read, order } = await spentLink("annual");
+  faults.push(
+    async () => Response.json(session),
+    () => new Promise(() => {}),
+  );
+  const began = performance.now();
+  expect(await click()).toEqual(page);
+  expect(performance.now() - began).toBeGreaterThan(4400);
+  expect(performance.now() - began).toBeLessThan(7500);
+  expect(asked).toEqual([read, order[0], read, ...order]);
+}, 15_000);
+
+it("the same Continue click again ends within eight seconds when Stripe is down, with one line in the log", async () => {
+  const { click, asked, faults, read } = await spentLink("annual");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    faults.push(...Array.from({ length: 40 }, () => () => new Promise<Response>(() => {})));
+    const began = performance.now();
+    expect(await click()).toEqual({ kind: "refused", reason: "checkout-pending" });
+    expect(performance.now() - began).toBeGreaterThan(6900);
+    expect(performance.now() - began).toBeLessThan(9000);
+    expect(asked.every((each) => each === read)).toBe(true);
+    expect(warn.mock.calls).toEqual([
+      [
+        '[egghead-subscriptions] warning=signup-repeat-unread {"type":"StripeConnectionError","code":null}',
+      ],
+    ]);
+  } finally {
+    warn.mockRestore();
+  }
+}, 20_000);
 
 it("keeps guest individual checkout off line_items through MembershipStripePaymentAdapter and fulfills cleanly on MySQL", async () => {
   const price = { ...proFixturePrice("annual"), livemode: true };

@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Button } from "@egghead/ui/button";
 
 import { teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { SubmitButton } from "./submit-button";
 import { TeamFields } from "./team-review";
 import { startNativeSignup } from "./actions";
 import { individualSignIn } from "../../subscriptions/individual-pricing";
@@ -46,9 +47,9 @@ export function NativeSignupForm({
         <p className="text-sm font-semibold">
           We&rsquo;ll email a link to continue to <strong className="break-all">{shown}</strong>.
         </p>
-        <Button className="w-full" size="lg" type="submit">
+        <SubmitButton className="w-full" size="lg">
           Send the link
-        </Button>
+        </SubmitButton>
         <button className="text-sm underline" onClick={() => setConfirming(false)} type="button">
           Use a different email
         </button>
