@@ -589,6 +589,7 @@ void describe("every plan of theirs has to be over", () => {
     };
     assert.deepEqual(check(null, null), ["plan_not_over"]);
     assert.deepEqual(check(null, null, seen), [], "named, and not called somebody else's");
+    assert.deepEqual(check(OTHER, PERSON), ["plan_not_over"], "linked to them: whoever it names");
     // Somebody else's name is on the grant, or the account is linked to them.
     assert.deepEqual(check(OTHER, null), []);
     assert.deepEqual(check(null, OTHER), ["identity_unresolved"], "no plan of theirs");
