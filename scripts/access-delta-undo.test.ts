@@ -2291,6 +2291,80 @@ void describe(
       assert.equal((await access()).get("p1")?.size, 1);
     });
 
+    const liftBlocks = (railsUserId: string) =>
+      query(
+        "UPDATE egghead_ErasureSuppression SET liftedAt = ?, railsReturnedAt = ?, railsReturnedUserId = ?",
+        [PAST, PAST, railsUserId],
+      );
+
+    void test("somebody lifted between a look and its batch keeps their seat in a team in use", async () => {
+      const shared = {
+        egghead_User: [person("p1")],
+        egghead_Organization: [team("t1")],
+      };
+      const closed = seat("s1", "p1", "t1", false);
+      const cases: [string, readonly Row[]][] = [
+        ["the import added the seat", []],
+        ["the import opened it again", [closed]],
+      ];
+      await cases.reduce(async (previous, [what, seats]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(
+          { ...shared, egghead_OrganizationMembership: seats, egghead_Entitlement: [] },
+          {
+            ...shared,
+            egghead_OrganizationMembership: [seat("s1", "p1", "t1")],
+            egghead_Entitlement: [],
+          },
+        );
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+        );
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          // The first look is done, and no batch has been written.
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual([start.blockedPeople, start.open.close], [["p1"], 1], what);
+        assert.deepEqual([progress.written, progress.blocked, leftIn(end)], [0, [], ["s1 in_use"]]);
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
+    void test("a seat of an account that is gone ends, also in a team in use", async () => {
+      const world = (seats: readonly Row[]): World => ({
+        egghead_User: [person("p1"), person("p2"), person("p3")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: [],
+      });
+      const seats = [seat("s1", "p1", "t1"), seat("s2", "p2", "t1"), seat("s3", "p3", "t1")];
+      // The batch asks about the account that is gone alone, and together with somebody listed.
+      await [1, 10].reduce(async (previous, batchSize) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        // The import left p1 itself alone, so no row knows an address of theirs.
+        const all = await imported(world([]), world(seats));
+        const rows = all.filter(({ id }) => id !== "p1");
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+        );
+        await query("DELETE FROM egghead_User WHERE id = 'p1'");
+        await blockAddress("p2@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, { now, batchSize });
+        assert.deepEqual([start.blockedPeople.toSorted(), start.open.close], [["p1", "p2"], 2]);
+        assert.deepEqual([progress.written, leftIn(end)], [2, ["s3 in_use"]]);
+        const open = await query(
+          "SELECT id FROM egghead_OrganizationMembership WHERE JSON_EXTRACT(fields, '$.hasAccountMemberRole') = TRUE",
+        );
+        assert.deepEqual(open, [{ id: "s3" }], `batches of ${batchSize}`);
+      }, Promise.resolve());
+    });
+
     void test("a row of somebody blocked that stays after all is no longer called put back", async () => {
       const shared = {
         egghead_User: [person("p1")],
