@@ -1156,6 +1156,8 @@ it("the assembled synthetic preview failure logs only after the acknowledgment",
   expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
   expect(sent).toHaveLength(0);
   expect(JSON.stringify(logs)).not.toContain(email);
+  // The mail service was never asked, so none of the three emails is used up.
+  expect(fixture.marks.size).toBe(0);
   assertPrivateLogs();
 });
 it("suppression is rechecked after the response before any mail is sent", async () => {

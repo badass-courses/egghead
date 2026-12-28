@@ -7,7 +7,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { EmailRefusedError, sendEmail } from "../coursebuilder/email-delivery";
+import { EmailUnansweredError, sendEmail } from "../coursebuilder/email-delivery";
 import { getEnv } from "../env";
 import type { ProInterval } from "../subscriptions/public-offer";
 import {
@@ -66,8 +66,8 @@ export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
   await deliverSignupStartEmail(plan, to);
 };
 
-/** A start that fails before its email, and one whose email is refused, don't use up
- * one of the few this address gets. */
+/** A start whose email certainly didn't go doesn't use up one of the few this address
+ * gets. */
 async function planStart(
   input: Parameters<typeof planSignupStartEmail>[0],
   deps: SignupStartPlanDeps,
@@ -86,7 +86,7 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
     return await deliver();
   } catch (error) {
     // After no answer the email may have gone, so it still counts.
-    if (error instanceof EmailRefusedError) await deps.giveBackEmail();
+    if (!(error instanceof EmailUnansweredError)) await deps.giveBackEmail();
     throw error;
   }
 }

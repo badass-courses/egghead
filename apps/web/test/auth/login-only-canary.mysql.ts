@@ -672,6 +672,65 @@ it("a sign-in email the mail service refuses isn't counted; one that may have go
   await signIn(EMAIL);
   expect(fetches).toBe(1);
 });
+it("the marker for an email about to go waits two seconds for the database, then the email goes", async () => {
+  const { emailLimit } = await import("../../src/coursebuilder/send-window");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  // As the sign-up's start runs, after the answer.
+  const asDeferred = async (work: () => Promise<void>) => {
+    await withLoginOnlyDeferredWork(async () => {
+      deferLoginOnlyToken(async () => {
+        await work();
+        return false;
+      });
+      deferLoginOnlyDelivery(() => {});
+    });
+    await flushAfter();
+  };
+  const start = new Date();
+  const holder = await mysql.createConnection({
+    uri: process.env["LOGIN_CANARY_MYSQL_URL"] ?? "",
+    timezone: "Z",
+  });
+  const waits: number[] = [];
+  const free: boolean[] = [];
+  try {
+    await asDeferred(async () => {
+      const auth = () => getAuthMysqlPool("deferred-token");
+      // This saves the marker once, to learn its name.
+      const known = emailLimit(auth());
+      await known.first("a-press-that-waits", EMAIL, start);
+      await known.sent(start);
+      const [names] = await admin.query<Array<mysql.RowDataPacket & { [name: string]: string }>>(
+        "SELECT identifier, token FROM egghead_VerificationToken ORDER BY expires DESC LIMIT 1",
+      );
+      await admin.query("DELETE FROM egghead_VerificationToken");
+      const limit = emailLimit(auth());
+      expect(await limit.first("a-press-that-waits", EMAIL, start)).toBe(true);
+      // Another transaction holds that row, so saving it waits.
+      await holder.beginTransaction();
+      await holder.execute(
+        "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, ?, ?)",
+        [names[0]?.["identifier"] ?? "", names[0]?.["token"] ?? "", start],
+      );
+      const before = performance.now();
+      await limit.sent(start);
+      waits.push(performance.now() - before);
+      // Its connection is closed, so nobody after it gets a pool that is stuck.
+      await mapInOrder([1, 2, 3], async (name) => {
+        free.push(await emailLimit(auth()).first(`another-press-${name}`, EMAIL, start));
+      });
+      await holder.rollback();
+    });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(1900);
+    expect(waits[0]).toBeLessThan(5000);
+    expect(free).toEqual([true, true, true]);
+  } finally {
+    await holder.end();
+  }
+}, 20_000);
 it("a sign-in link that can't be saved isn't counted", async () => {
   // The binding row needs its own insert; a trigger refuses only that one.
   await admin.query(

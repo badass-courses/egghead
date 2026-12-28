@@ -4,7 +4,7 @@
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
-import { EmailRefusedError } from "../../src/coursebuilder/email-delivery";
+import { EmailUnansweredError } from "../../src/coursebuilder/email-delivery";
 import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
@@ -65,8 +65,8 @@ vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
     fixture.events.push("send");
-    if (fixture.deliveryFails) throw new Error("no delivery to " + email.to);
-    if (fixture.refused) throw new EmailRefusedError(422);
+    if (fixture.deliveryFails) throw new EmailUnansweredError("no delivery to " + email.to);
+    if (fixture.refused) throw new Error("refused for " + email.to);
     fixture.sent.push(email);
     return { status: "sent" };
   },
