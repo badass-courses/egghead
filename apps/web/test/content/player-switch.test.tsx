@@ -47,6 +47,7 @@ vi.mock("../../src/progress/course-completion-review", () => ({
 }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(),
+  cookies: async () => new Map(),
 }));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => ({ id: "synthetic-user" }),
