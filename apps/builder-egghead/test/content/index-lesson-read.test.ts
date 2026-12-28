@@ -138,11 +138,15 @@ it.each([
 ] as const)("a %s that is %s says so in search", async (postType, access, free) => {
   tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
   tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
-  await upsertPostToTypeSense(post({ postType, access, eggheadPlaylistId: PLAYLIST }), "save");
-  const [document] = mocks.upsert.mock.lastCall ?? [];
-  expect(document?.access_state).toBe(postType === "article" ? undefined : access);
-  // egghead.io only marks lessons.
-  expect(searchResultFromLegacyDocument(document)?.free).toBe(free);
+  const saved = post({ postType, access, eggheadPlaylistId: PLAYLIST });
+  await upsertPostToTypeSense(saved, "save");
+  await upsertPostToTypeSense(saved, "publish");
+  expect(mocks.upsert).toHaveBeenCalledTimes(2);
+  for (const [document] of mocks.upsert.mock.calls) {
+    expect(document.access_state).toBe(postType === "article" ? undefined : access);
+    // egghead.io only marks lessons.
+    expect(searchResultFromLegacyDocument(document)?.free).toBe(free);
+  }
 });
 
 it.each([
