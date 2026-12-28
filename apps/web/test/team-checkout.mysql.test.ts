@@ -28,6 +28,7 @@ import {
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
 import { MEMBER_PATH } from "@egghead/core/membership-request";
+import type { ProInterval } from "@egghead/core/membership-offer";
 import { quoteTeam, type TeamQuoteV1 } from "@egghead/core/team-offer";
 import { handleMembershipRequest } from "../../builder-egghead/src/server/membership/requests";
 import { completedSubscriptionCheckout } from "../../../scripts/subscription-checkout-fixture";
@@ -195,6 +196,76 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
+
+/** The one plan on sale, and the services web sells and delivers it with. */
+function sellOnly(
+  paymentsAdapter: MembershipStripePaymentAdapter,
+  price: ReturnType<typeof proFixturePrice>,
+  interval: ProInterval,
+) {
+  const localPrice = PRO_PRODUCT + "-" + interval;
+  const mapping = { merchantAccountId: "it-preview", status: 1 };
+  // Saved customers go through the real membership writer and CourseBuilder's
+  // adapter on it, as in production: the writer refuses any statement outside
+  // its allowlist. Only the catalogue rows, which this database lacks, are stubbed.
+  const writer = getMembershipDatabase();
+  const real = mySqlDrizzleAdapter(writer, mysqlTable);
+  fixture.services.mockReturnValue({
+    configuration: { live: true, productId: PRO_PRODUCT },
+    payments: paymentsAdapter,
+    db: {
+      query: {
+        merchantAccount: { findFirst: async () => mapping },
+        merchantCustomer: writer.query.merchantCustomer,
+      },
+    },
+    adapter: {
+      getMerchantCustomerForUserId: real.getMerchantCustomerForUserId.bind(real),
+      createMerchantCustomer: real.createMerchantCustomer.bind(real),
+      getMerchantProductForProductId: async () => ({
+        ...mapping,
+        id: "mp",
+        productId: PRO_PRODUCT,
+        identifier: price.product,
+      }),
+      getMerchantPriceForPriceId: async () => ({
+        ...mapping,
+        priceId: localPrice,
+        merchantProductId: "mp",
+        identifier: price.id,
+      }),
+    },
+  });
+  const catalogue = {
+    prices: [
+      {
+        id: localPrice,
+        productId: PRO_PRODUCT,
+        status: 1,
+        unitAmount: proSeatCents(interval, 1) / 100,
+        fields: {
+          offer: { offered: true },
+          stripe: {
+            identifier: price.id,
+            productIdentifier: price.product,
+            livemode: true,
+            active: true,
+            supported: false,
+            type: "recurring",
+            currency: "usd",
+            unitAmountMinor: null,
+            recurring: {
+              interval: price.recurring.interval,
+              intervalCount: price.recurring.interval_count,
+            },
+          },
+        },
+      },
+    ],
+  };
+  fixture.product.mockResolvedValue(catalogue);
+  return catalogue;
+}
 
 type Order = ReturnType<typeof paidTeam>;
 type Individual = {
@@ -682,66 +753,7 @@ async function start(
   });
   paymentsAdapter.stripe = stripe;
   fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
-  const mapping = { merchantAccountId: "it-preview", status: 1 };
-  // Saved customers go through the real membership writer and CourseBuilder's
-  // adapter on it, as in production: the writer refuses any statement outside
-  // its allowlist. Only the catalogue rows, which this database lacks, are stubbed.
-  const writer = getMembershipDatabase();
-  const real = mySqlDrizzleAdapter(writer, mysqlTable);
-  fixture.services.mockReturnValue({
-    configuration: { live: true, productId: quote.product },
-    payments: paymentsAdapter,
-    db: {
-      query: {
-        merchantAccount: { findFirst: async () => mapping },
-        merchantCustomer: writer.query.merchantCustomer,
-      },
-    },
-    adapter: {
-      getMerchantCustomerForUserId: real.getMerchantCustomerForUserId.bind(real),
-      createMerchantCustomer: real.createMerchantCustomer.bind(real),
-      getMerchantProductForProductId: async () => ({
-        ...mapping,
-        id: "mp",
-        productId: quote.product,
-        identifier: price.product,
-      }),
-      getMerchantPriceForPriceId: async () => ({
-        ...mapping,
-        priceId: quote.localPrice,
-        merchantProductId: "mp",
-        identifier: price.id,
-      }),
-    },
-  });
-  const catalogue = {
-    prices: [
-      {
-        id: quote.localPrice,
-        productId: quote.product,
-        status: 1,
-        unitAmount: proSeatCents(interval, 1) / 100,
-        fields: {
-          offer: { offered: true },
-          stripe: {
-            identifier: price.id,
-            productIdentifier: price.product,
-            livemode: true,
-            active: true,
-            supported: false,
-            type: "recurring",
-            currency: "usd",
-            unitAmountMinor: null,
-            recurring: {
-              interval: price.recurring.interval,
-              intervalCount: price.recurring.interval_count,
-            },
-          },
-        },
-      },
-    ],
-  };
-  fixture.product.mockResolvedValue(catalogue);
+  const catalogue = sellOnly(paymentsAdapter, price, interval);
   let afterBuilder: (() => Promise<unknown>) | null = null;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     expect(url).toBe("https://builder.egghead.io" + MEMBER_PATH);
@@ -1363,8 +1375,8 @@ for (const interval of ["monthly", "quarterly", "annual"] as const) {
 }
 const CHECKOUT_URL = "https://checkout.stripe.com/c/pay/fixture";
 /** Each call gives the causes `warning=checkout-refused` named since the last one. */
-function refusalLog() {
-  const warn = vi.spyOn(console, "warn");
+function refusalLog(reason = "contact-support") {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   warn.mockClear();
   return () => {
     const lines = warn.mock.calls.map(([line]) => String(line));
@@ -1372,7 +1384,7 @@ function refusalLog() {
     return lines
       .filter((line) => line.includes("warning=checkout-refused"))
       .map((line) => {
-        expect(line).toContain('"reason":"contact-support"');
+        expect(line).toContain(`"reason":"${reason}"`);
         return /"cause":"([^"]+)"}$/.exec(line)?.[1];
       });
   };
@@ -4183,6 +4195,15 @@ describe("a signed-out buyer's discounted link sent while their team checkout wa
   });
 });
 
+/** The `name[key]=value` pairs of one Stripe form field. */
+function tagsOf(form: URLSearchParams, name: string) {
+  return Object.fromEntries(
+    [...form].flatMap(([field, value]) =>
+      field.startsWith(`${name}[`) ? [[field.slice(name.length + 1, -1), value]] : [],
+    ),
+  );
+}
+
 const stripeList = (data: unknown[]) => Response.json({ object: "list", data, has_more: false });
 
 // Someone whose plan here has ended buys again on the customer they already have
@@ -4197,18 +4218,23 @@ async function returningBuyer(signedOut: boolean) {
   const customerId = `cus_again${id}`;
   const db = getMembershipDatabase();
   const pool = getEggheadMysqlPool();
-  const opened = new Date();
-  const now = Math.floor(opened.getTime() / 1000);
+  const openedAt = new Date();
+  const now = Math.floor(openedAt.getTime() / 1000);
   const env: Record<string, string> = {
     EGGHEAD_PRO_PRODUCT: price.product,
     EGGHEAD_PRO_ANNUAL_PRICE: price.id,
     SUBSCRIPTION_BUILDER_HMAC_KEY: key,
     EGGHEAD_MEMBERSHIP_ADAPTER: "1",
+    EGGHEAD_MEMBERSHIP_SALES: "1",
+    EGGHEAD_TEAM_CHECKOUT_ENABLED: "1",
+    EGGHEAD_TEAM_WRITES_ENABLED: "1",
     SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: portalProfile.id,
   };
   for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
   vi.stubEnv("NEXT_PUBLIC_APP_URL", MEMBERSHIP_ORIGIN);
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", key);
 
   type Plan = {
     id: string;
@@ -4218,6 +4244,8 @@ async function returningBuyer(signedOut: boolean) {
   };
   const plans: Plan[] = [];
   const stripeState = { invoices: [] as string[], balance: 0, disputed: false, chargesDown: false };
+  /** Every order builder opened on Stripe's page: its key, and what it asked for. */
+  const opened: Array<{ key: string; form: URLSearchParams }> = [];
   let customerMetadata: Record<string, string> = {};
   const asStripe = (plan: Plan) => ({
     ...plan,
@@ -4239,6 +4267,38 @@ async function returningBuyer(signedOut: boolean) {
     metadata: customerMetadata,
   });
   const sessions = new Map<string, Record<string, unknown>>();
+  /** Stripe opens one page per key. */
+  function open(orderKey: string, form: URLSearchParams) {
+    const repeated = opened.findIndex((row) => row.key === orderKey);
+    const at = repeated === -1 ? opened.push({ key: orderKey, form }) - 1 : repeated;
+    const sessionId = `cs_live_again${at}${id}`;
+    const existing = sessions.get(sessionId);
+    if (existing) return existing;
+    const cents = proSeatCents("annual", 1);
+    const session = {
+      ...completedSubscriptionCheckout.data.object,
+      id: sessionId,
+      object: "checkout.session",
+      livemode: true,
+      status: "open",
+      mode: "subscription",
+      payment_status: "unpaid",
+      payment_intent: null,
+      currency: "usd",
+      amount_subtotal: cents,
+      amount_total: cents,
+      customer: form.get("customer"),
+      subscription: null,
+      invoice: null,
+      client_reference_id: form.get("client_reference_id"),
+      metadata: tagsOf(form, "metadata"),
+      line_items: { object: "list", has_more: false, data: [{ quantity: 1, price }] },
+      expires_at: Number(form.get("expires_at")),
+      url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+    };
+    sessions.set(sessionId, session);
+    return session;
+  }
   const portalAsked: string[] = [];
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -4246,10 +4306,38 @@ async function returningBuyer(signedOut: boolean) {
       const url = new URL(request.url);
       const path = url.pathname.replace("/v1/", "");
       const [last = ""] = path.split("/").toReversed();
-      if (path.startsWith("checkout/sessions/")) return Response.json(sessions.get(last));
+      if (path === "checkout/sessions" && request.method === "POST")
+        return Response.json(
+          open(
+            request.headers.get("idempotency-key") ?? "",
+            new URLSearchParams(await request.text()),
+          ),
+        );
+      if (path.startsWith("checkout/sessions/")) {
+        const session = sessions.get(path.split("/")[2] ?? "");
+        assert.ok(session);
+        if (last === "expire") {
+          expect(session["status"]).toBe("open");
+          Object.assign(session, { status: "expired", url: null });
+        }
+        return Response.json(
+          // Only an order opened here names its customer by id unless asked.
+          url.searchParams.toString().includes("customer")
+            ? { ...session, customer: customer() }
+            : session,
+        );
+      }
+      if (path === `prices/${price.id}`) return Response.json(price);
+      if (path === "customers" && request.method === "POST")
+        throw new Error("A returning buyer keeps the customer they have");
       if (path === "customers" || path === "customers/search") return stripeList([customer()]);
       if (path === `customers/${customerId}`) return Response.json(customer());
-      if (path === "subscriptions") return stripeList(plans.map(asStripe));
+      if (path === "subscriptions") {
+        const status = url.searchParams.get("status");
+        return stripeList(
+          plans.filter((plan) => status === "all" || plan.status === status).map(asStripe),
+        );
+      }
       if (path.startsWith("subscriptions/")) {
         const plan = plans.find((row) => row.id === last);
         assert.ok(plan);
@@ -4290,10 +4378,8 @@ async function returningBuyer(signedOut: boolean) {
   const stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
   paymentsAdapter.stripe = stripe;
   fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
-  fixture.services.mockReturnValue({
-    configuration: { live: true, productId: PRO_PRODUCT },
-    payments: paymentsAdapter,
-  });
+  sellOnly(paymentsAdapter, price, "annual");
+  fixture.route.mockResolvedValue({ kind: "existing_cb_account" });
   fixture.subscription.mockImplementation(async (_provider: unknown, subId: string) =>
     stripe.subscriptions.retrieve(subId),
   );
@@ -4365,16 +4451,19 @@ async function returningBuyer(signedOut: boolean) {
     const issued = await issueSignupCheckoutLink(db, {
       identityHmac: await signupIdentityHmac(email),
       emailNormalized: email,
-      now: opened,
+      now: openedAt,
     });
     assert.equal(issued.kind, "issued");
-    const claimed = await claimSignupCheckoutLink(db, { linkToken: issued.linkToken, now: opened });
+    const claimed = await claimSignupCheckoutLink(db, {
+      linkToken: issued.linkToken,
+      now: openedAt,
+    });
     assert.ok(claimed);
     await recordSignupCheckoutSession(db, {
       claimed,
       sessionId: `cs_live_${first}`,
-      sessionExpiresAt: new Date(opened.getTime() + 3600_000),
-      now: opened,
+      sessionExpiresAt: new Date(openedAt.getTime() + 3600_000),
+      now: openedAt,
     });
     customerMetadata = signupGuestCustomerMetadata(claimed.intentId);
     const { metadata } = hostedSignupCheckout({
@@ -4403,7 +4492,7 @@ async function returningBuyer(signedOut: boolean) {
         db,
         live: true,
         env: process.env,
-        now: () => opened,
+        now: () => openedAt,
         newUserId: () => randomUUID(),
         identityHmac: signupIdentityHmac,
         isSuppressed: async () => false,
@@ -4431,6 +4520,8 @@ async function returningBuyer(signedOut: boolean) {
       stripeCustomerId: customerId,
     });
     userId = made.userId;
+    // Their sign-in link confirms the address, as Auth.js records it.
+    await pool.query("UPDATE egghead_User SET emailVerified=UTC_TIMESTAMP(3) WHERE id=?", [userId]);
   } else {
     await pool.query(
       "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
@@ -4475,6 +4566,41 @@ async function returningBuyer(signedOut: boolean) {
     });
     return () => store.reconcile(snapshot, { owner: "cb", stripeCustomerId: customerId });
   }
+  /** They choose the yearly plan on the pricing page. */
+  const buy = (returnTo?: string) =>
+    createMembershipCheckout({
+      ...(returnTo ? { returnTo } : {}),
+      user: { id: userId, email },
+      offer: "individual",
+      productId: PRO_PRODUCT,
+      priceId: `${PRO_PRODUCT}-annual`,
+      quantity: 1,
+      quotedCents: String(proSeatCents("annual", 1)),
+      requestOrigin: MEMBERSHIP_ORIGIN,
+      country: "US",
+    });
+  /** They choose five yearly seats instead. */
+  function buyTeam() {
+    const quote = quoteTeam(
+      { interval: "annual", quantity: 5 },
+      { country: "US", mode: "live", pinnedPrice: price.id },
+    );
+    assert.ok(quote);
+    return openTeamCheckout({
+      buyer: { user: { id: userId, email } },
+      quote,
+      requestOrigin: MEMBERSHIP_ORIGIN,
+    });
+  }
+  /** The order Stripe's page took last, as its payment reaches web. */
+  function placed() {
+    const form = opened.at(-1)?.form;
+    assert.ok(form);
+    const metadata = tagsOf(form, "metadata");
+    // Stripe stamps the plan from its own copy, and delivery reads both.
+    expect(tagsOf(form, "subscription_data[metadata]")).toEqual(metadata);
+    return { metadata, reference: form.get("client_reference_id") ?? "" };
+  }
   const seat = (sub: string) => hasCheckoutSeat(userId, checkoutSubscriptionId(sub), sub);
   const second = `sub_second${id}`;
   expect(await seat(first)).toBe(true);
@@ -4488,6 +4614,18 @@ async function returningBuyer(signedOut: boolean) {
     pool,
     id,
     order,
+    opened,
+    buy,
+    buyTeam,
+    placed,
+    /** Where Stripe has each opened page, in order. */
+    statuses: () => opened.map((_page, at) => sessions.get(`cs_live_again${at}${id}`)?.["status"]),
+    /** Stripe says the plan runs, whatever web was told. */
+    runAgain(sub: string) {
+      const plan = plans.find((row) => row.id === sub);
+      assert.ok(plan);
+      Object.assign(plan, { status: "active", ended_at: null });
+    },
     pay,
     end,
     seat,
@@ -4571,6 +4709,105 @@ describe.each([
     const order = await f.order();
     await expect(f.pay(order, f.second)).rejects.toThrow("charges could not be read");
     expect(await f.seat(f.second)).toBe(false);
+  });
+
+  it("sells the second plan on the customer they have, and delivers it", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    expect(await f.buy()).toEqual({
+      status: "ready",
+      url: expect.stringContaining("https://checkout.stripe.com/c/pay/"),
+    });
+    expect(f.opened).toHaveLength(1);
+    expect(f.opened[0]?.form.get("customer")).toBe(f.customerId);
+    const intent = f.customerMetadata["signup_intent_id"];
+    expect(f.toBuilder).toEqual([
+      expect.objectContaining({ action: "checkout", userId: f.userId, customerId: f.customerId }),
+    ]);
+    // Their own plan here is over. That isn't an old-site plan, which needs routing.
+    expect(f.toBuilder[0]).not.toHaveProperty("lapsedReturner");
+    if (signedOut) expect(f.toBuilder[0]).toHaveProperty("signupIntentId", intent);
+    else expect(f.toBuilder[0]).not.toHaveProperty("signupIntentId");
+    expect(await f.pay(f.placed(), f.second)).toMatchObject({ status: "active", seatCount: 1 });
+    expect(await f.seat(f.second)).toBe(true);
+    // They have a plan again, so there is nothing more to sell.
+    expect(await f.buy()).toEqual({ status: "refused", reason: "existing" });
+    expect(f.opened).toHaveLength(1);
+  });
+
+  it("buys a third time once the second plan is over too", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    await f.pay(f.placed(), f.second);
+    await f.end(f.second)();
+    expect(await f.buy()).toMatchObject({ status: "ready" });
+    const third = `sub_third${f.id}`;
+    expect(await f.pay(f.placed(), third)).toMatchObject({ status: "active" });
+    expect([await f.seat(f.first), await f.seat(f.second), await f.seat(third)]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it("a second click opens the same page, and a changed choice closes it first", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const one = await f.buy();
+    expect(one).toMatchObject({ status: "ready" });
+    expect(await f.buy()).toEqual(one);
+    expect(f.opened).toHaveLength(1);
+    const { metadata } = f.placed();
+    const other = await f.buy("/courses/synthetic");
+    expect(other).toMatchObject({ status: "ready" });
+    expect(other).not.toEqual(one);
+    expect(f.opened).toHaveLength(2);
+    expect(f.statuses()).toEqual(["expired", "open"]);
+    const closes = f.toBuilder.filter((asked) => JSON.stringify(asked).includes('"expire"'));
+    expect(closes).toEqual([
+      {
+        action: "expire",
+        userId: f.userId,
+        customerId: f.customerId,
+        organizationId: metadata["organizationId"],
+        attempt: metadata["egghead_checkout_id"],
+        sessionId: expect.stringMatching(/^cs_live_/),
+        ...(signedOut ? { signupIntentId: f.customerMetadata["signup_intent_id"] } : {}),
+      },
+    ]);
+  });
+
+  it.each([
+    ["the first plan still runs at Stripe", null, "stripe-history", "billing-elsewhere"],
+    ["they owe for the first plan", { invoices: ["open"] }, "owes", "billing-elsewhere"],
+    ["they disputed a payment", { disputed: true }, "disputed", "billing-elsewhere"],
+    ["the charges can't be read", { chargesDown: true }, "charges-unread", "checkout-retry"],
+  ] as const)("sells nothing when %s", async (_reason, state, cause, reason) => {
+    const f = await returningBuyer(signedOut);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const causes = refusalLog(reason);
+    await f.end(f.first)();
+    if (state) Object.assign(f.stripeState, state);
+    else f.runAgain(f.first);
+    expect(await f.buy()).toEqual({ status: "refused", reason });
+    expect(causes()).toEqual([cause]);
+    expect(f.opened).toEqual([]);
+    expect(f.toBuilder).toEqual([]);
+    const said = errors.mock.calls.filter(([line]) => line === "[billing] Charges were not read");
+    expect(said).toHaveLength(cause === "charges-unread" ? 1 : 0);
+    expect(JSON.stringify(said)).not.toContain(f.customerId);
+    errors.mockRestore();
+  });
+
+  it("a team still goes to Support, and the log says why", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const causes = refusalLog();
+    expect(await f.buyTeam()).toBe("/checkout/support");
+    // A finished signup keeps its one order row, so that buyer stops before billing.
+    expect(causes()).toEqual([signedOut ? "team-attempt-blocked" : "team-earlier-plan"]);
+    expect(f.opened).toEqual([]);
   });
 
   it("never delivers to anyone but the customer's owner", async () => {

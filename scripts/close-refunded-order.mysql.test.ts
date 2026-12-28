@@ -9,6 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, before as beforeAll, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
 import {
@@ -118,6 +119,8 @@ type Options = {
   state: string;
   /** A signed-in team buyer, with the reservation their order holds. */
   signedIn?: boolean;
+  /** The rest of what checkout stamps on a signed-in order. */
+  tags?: (userId: string) => Record<string, string>;
   /** Our record never learned which session Stripe made. */
   sessionless?: boolean;
   sessionExpiresAt?: number | null;
@@ -135,7 +138,7 @@ async function heldOrder(options: Options) {
   const intentId = randomUUID();
   const userId = options.signedIn ? `buyer-${n}` : null;
   const metadata: Record<string, string> = userId
-    ? { userId, egghead_checkout_id: pin.id }
+    ? { ...(options.tags ? options.tags(userId) : {}), userId, egghead_checkout_id: pin.id }
     : { signup: "native", signup_intent_id: intentId, egghead_checkout_id: intentId };
   const fake = refundedStripe();
   const at = secondsAgo(4 * 3600);
@@ -1296,7 +1299,44 @@ void test("closing isn't the same as being able to buy here", async () => {
   assert.deepEqual(done.buyAgain, blocked);
 });
 
-void test("a signed-in buyer's own ended plan still stops a new one", async () => {
+/** What checkout stamps on a signed-in team order. */
+const teamTags = (userId: string) => ({
+  site: "egghead.io",
+  egghead_checkout: "membership-v1",
+  egghead_owner: "cb",
+  egghead_team: "team-volume-v1",
+  organizationId: personalOrgId(userId),
+  bulk: "true",
+  productId: PRO_PRODUCT,
+  priceId: `${PRO_PRODUCT}-annual`,
+});
+void test("a signed-in buyer whose own plan is over can buy a new one, but not a team", async () => {
+  const held = await heldOrder({ state: "paid_pending", signedIn: true, tags: teamTags });
+  const done = await (await close(held)).apply();
+  assert.deepEqual(done.buyAgain, { address: "ours", individual: true, team: false });
+});
+void test("a dispute on any payment of theirs stops a new plan", async () => {
+  const held = await heldOrder({ state: "paid_pending", signedIn: true, tags: teamTags });
+  const { apply } = await close(held);
+  // An older payment, on a session that isn't part of this order.
+  held.state.before = async (read) => {
+    if (read === "charges.list") held.charge.disputed = true;
+  };
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
+});
+void test("when their charges can't be read, it says so instead of guessing", async () => {
+  const held = await heldOrder({ state: "paid_pending", signedIn: true, tags: teamTags });
+  const { apply } = await close(held);
+  held.state.before = async (read) => {
+    if (read === "charges.list") throw outage();
+  };
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "unread" });
+});
+void test("an ended plan on their customer that isn't clearly theirs stops a new one", async () => {
   const held = await heldOrder({ state: "paid_pending", signedIn: true });
   const done = await (await close(held)).apply();
   assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });

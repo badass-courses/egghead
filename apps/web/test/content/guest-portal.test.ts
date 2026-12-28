@@ -1,7 +1,16 @@
 import { ERASURE_SENTINEL_EMAIL } from "@egghead/core/erasure-sentinel";
-import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
+import {
+  membershipCustomerMetadata,
+  PRO_PRODUCT,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import { describe, expect, it, vi } from "vitest";
-import { guestOwnerPortal, isGuestPlan } from "../../src/subscriptions/guest-portal";
+import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import {
+  buyerPlanOwner,
+  guestOwnerPortal,
+  isGuestPlan,
+} from "../../src/subscriptions/guest-portal";
 
 // Someone who bought while signed out: web proves the owner from its own
 // subscription and customer rows before it asks the builder for a session.
@@ -127,5 +136,101 @@ describe("guest owner portal", () => {
     expect(isGuestPlan(membershipCustomerMetadata(userId))).toBe(false);
     expect(isGuestPlan({})).toBe(false);
     expect(isGuestPlan(undefined)).toBe(false);
+  });
+});
+
+const orderTags = (id = intentId) => ({
+  site: "egghead.io",
+  egghead_checkout: "membership-v1",
+  egghead_owner: "cb",
+  signup: "native",
+  signup_intent_id: id,
+  egghead_checkout_id: id,
+  bulk: "false",
+  productId: PRO_PRODUCT,
+  priceId: `${PRO_PRODUCT}-annual`,
+});
+function stripeWith(customer: object, metadata: object = orderTags()) {
+  const { stripe } = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  const list = vi.fn(async () => ({ data: [{ id: "sub_guest", metadata }], has_more: false }));
+  Object.assign(stripe.customers, { retrieve: async () => customer });
+  Object.assign(stripe.subscriptions, { list });
+  return { stripe, list };
+}
+const noDatabase = () => {
+  throw new Error("Nothing to prove, so nothing to read");
+};
+
+// Which ended plans count as this buyer's own when they buy again. The rest of the
+// path runs on MySQL in team-checkout.mysql.test.ts.
+describe("the owner of a saved customer's plans", () => {
+  const guest = { id: "cus_guest", metadata: signupGuestCustomerMetadata(intentId) };
+
+  it("adds the intent of a signed-out purchase our rows give this user", async () => {
+    const { stripe, list } = stripeWith(guest);
+    const { db } = world();
+    await expect(buyerPlanOwner(stripe, () => db, userId, "cus_guest")).resolves.toEqual({
+      userId,
+      signupIntentId: intentId,
+    });
+    expect(list).toHaveBeenCalledExactlyOnceWith({
+      customer: "cus_guest",
+      status: "canceled",
+      limit: 100,
+    });
+  });
+
+  it.each([
+    [
+      "another user owns the plan",
+      {
+        native: [
+          nativeOwner({
+            userId: "someone_else",
+            subscriptionFields: { ownerId: "someone_else" },
+            customerUserId: "someone_else",
+          }),
+        ],
+      },
+    ],
+    ["the customer row is someone else's", { native: [nativeOwner({ customerUserId: "other" })] }],
+    ["the plan has no row here", { native: [] }],
+  ])("leaves the intent out when %s", async (_, overrides) => {
+    const { stripe } = stripeWith(guest);
+    const { db, calls } = world(overrides);
+    await expect(buyerPlanOwner(stripe, () => db, userId, "cus_guest")).resolves.toEqual({
+      userId,
+    });
+    expect(calls).not.toEqual([]);
+  });
+
+  it("leaves it out when no ended plan carries that intent", async () => {
+    const { stripe } = stripeWith(guest, orderTags("6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e"));
+    await expect(buyerPlanOwner(stripe, noDatabase, userId, "cus_guest")).resolves.toEqual({
+      userId,
+    });
+  });
+
+  it.each([
+    ["a customer that names a user", { id: "c", metadata: membershipCustomerMetadata(userId) }],
+    ["a deleted customer", { id: "c", deleted: true }],
+  ])("asks nothing more about %s", async (_, customer) => {
+    const { stripe, list } = stripeWith(customer);
+    await expect(buyerPlanOwner(stripe, noDatabase, userId, "cus_guest")).resolves.toEqual({
+      userId,
+    });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("asks Stripe nothing without a saved customer", async () => {
+    const { stripe } = stripeWith(guest);
+    const retrieve = vi.spyOn(stripe.customers, "retrieve");
+    await expect(buyerPlanOwner(stripe, noDatabase, userId, undefined)).resolves.toEqual({
+      userId,
+    });
+    expect(retrieve).not.toHaveBeenCalled();
   });
 });

@@ -266,8 +266,8 @@ export async function uncoveredBillingOverlap(
 /**
  * What egghead billing the email has, other than incomplete, expired attempts.
  * Team checkout sells only on `none`: `ended` is there so a refusal can say in
- * the log that every earlier plan is over, with `owner` also this buyer's own on
- * their customer here. No invoice is read.
+ * the log that every earlier plan is over. With `owner` that includes the ones they
+ * bought signed in on their customer here. No invoice is read.
  * `triedSubscriptionId` is the unfinished subscription of the open session the
  * buyer is resuming, if a card was tried there.
  */

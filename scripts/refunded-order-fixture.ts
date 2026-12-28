@@ -92,7 +92,8 @@ export function refundedStripe() {
           { limit },
         ),
       ),
-    retrieve: (id: string) => read("customers.retrieve", () => ({ id, balance: 0 })),
+    retrieve: (id: string) =>
+      read("customers.retrieve", () => ({ id, balance: 0, metadata: { site: "egghead.io" } })),
   });
   Object.assign(stripe.checkout.sessions, {
     retrieve: (id: string) =>
@@ -163,6 +164,15 @@ export function refundedStripe() {
       ),
   });
   Object.assign(stripe.charges, {
+    list: ({ customer, ...input }: Page & { customer: string }) =>
+      read("charges.list", () =>
+        page(
+          state.charges.filter((charge) =>
+            state.invoices.some((row) => row.customer === customer && row.charge === charge.id),
+          ),
+          input,
+        ),
+      ),
     retrieve: (id: string) =>
       read("charges.retrieve", () => {
         const found = state.charges.find((row) => row.id === id);

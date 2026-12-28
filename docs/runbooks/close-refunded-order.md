@@ -142,6 +142,8 @@ checkout does:
 
 - **`individual` and `team`** say which kind they can buy. Once it's closed, send them
   the link to buy only for a kind that says `true`.
+- **`individual` is `true` for a member whose own plan here is over,** this order's
+  included, unless they owe something or ever disputed a payment.
 - **`team` is `false` for anyone with an ended egghead plan,** and this order's own
   canceled plan counts. They need Support to set up a team.
 - **`address` is `ours`** when this site can sign them up. Anything else means it
