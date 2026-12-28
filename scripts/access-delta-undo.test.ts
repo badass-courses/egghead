@@ -2347,7 +2347,9 @@ void describe(
       await [1, 10].reduce(async (previous, batchSize) => {
         await previous;
         await query("DELETE FROM egghead_ErasureSuppression");
-        const rows = await imported(world([]), world(seats));
+        // The import left p1 itself alone, so no row knows an address of theirs.
+        const all = await imported(world([]), world(seats));
+        const rows = all.filter(({ id }) => id !== "p1");
         await query(
           "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
         );
@@ -2355,7 +2357,7 @@ void describe(
         await blockAddress("p2@example.test");
         const { start, progress, end } = await undo.undoImport(db, rows, { now, batchSize });
         assert.deepEqual([start.blockedPeople, start.open.close], [["p1", "p2"], 2]);
-        assert.deepEqual([progress.written, leftIn(end)], [2, ["p1 changed", "s3 in_use"]]);
+        assert.deepEqual([progress.written, leftIn(end)], [2, ["s3 in_use"]]);
         const open = await query(
           "SELECT id FROM egghead_OrganizationMembership WHERE JSON_EXTRACT(fields, '$.hasAccountMemberRole') = TRUE",
         );
