@@ -10,8 +10,9 @@ export const BUILD_OPEN = 3;
 export const BUILD_WAIT_MS = 10_000;
 
 /** Turns for `most` holders at once. `take` resolves with the way to give the turn
- * back, which counts once however often it is called. */
-export function turns(most: number, waitMs: number) {
+ * back, which counts once however often it is called. `ahead` hears of each one that
+ * went ahead without a turn. */
+export function turns(most: number, waitMs: number, ahead: () => void) {
   let taken = 0;
   const waiting = new Set<() => void>();
 
@@ -31,7 +32,9 @@ export function turns(most: number, waitMs: number) {
     waiting.add(go);
     // Being called ends the pause early, with an error that says only that.
     await pause(waitMs, undefined, { signal: called.signal }).catch(() => undefined);
-    if (waiting.has(go)) go();
+    if (!waiting.has(go)) return;
+    go();
+    ahead();
   };
 
   return async function take() {

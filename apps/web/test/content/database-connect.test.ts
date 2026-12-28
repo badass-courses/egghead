@@ -106,8 +106,8 @@ async function database(...answers: Answer[]) {
     return address.port;
   };
   open.push({ server, sockets });
-  /** The server ends the connection it has had longest. */
-  const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.destroy();
+  /** The server resets the connection it has had longest, without a goodbye. */
+  const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.resetAndDestroy();
   return { listen, statements, behaviour, connects: () => connects, dropOldest, server };
 }
 
@@ -309,7 +309,8 @@ it("a visitor never waits for another", async () => {
 });
 
 it("reads that each hold one connection and need a second don't block each other for good", async () => {
-  const take = turns(2, 50);
+  const ahead = vi.fn<() => void>();
+  const take = turns(2, 50, ahead);
   const start = Date.now();
   const read = async () => {
     const giveFirst = await take();
@@ -319,6 +320,8 @@ it("reads that each hold one connection and need a second don't block each other
   };
   await Promise.all([read(), read(), read()]);
   expect(Date.now() - start).toBeGreaterThanOrEqual(45);
+  expect(ahead).toHaveBeenCalled();
+  ahead.mockClear();
   // Nothing is left behind: two turns are free again, and the third waits.
   const gives = [await take(), await take()];
   const third = take().then(() => "in");
@@ -327,10 +330,43 @@ it("reads that each hold one connection and need a second don't block each other
   );
   gives[0]?.();
   expect(await third).toBe("in");
+  expect(ahead).not.toHaveBeenCalled();
+});
+
+it("one that went ahead still counts, so the next waits for both", async () => {
+  const take = turns(1, 80, () => {});
+  const giveFirst = await take();
+  // Goes ahead beside the first.
+  const giveSecond = await take();
+  const next = take().then(() => "in");
+  const waits = async () =>
+    Promise.race([next, new Promise((done) => setTimeout(done, 20, "waits"))]);
+  giveFirst();
+  expect(await waits()).toBe("waits");
+  giveSecond();
+  expect(await waits()).toBe("in");
+});
+
+it("a build's read that waited too long says so in the log", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("greet");
+  const port = await db.listen();
+  vi.resetModules();
+  const turnsFile = "../../src/db/build-turns";
+  vi.doMock(turnsFile, async (original) => ({ ...(await original<object>()), BUILD_WAIT_MS: 50 }));
+  const { connectMysql: connect } = await import("../../src/db/connect");
+  vi.doUnmock(turnsFile);
+  const held = await Promise.all(
+    Array.from({ length: BUILD_OPEN + 1 }, async () => connect(options(port))),
+  );
+  for (const connection of held) connection.destroy();
+  expect(warnings.mock.calls).toEqual([
+    ['[egghead-db] warning=build-turn-skipped {"waitedMs":50}'],
+  ]);
 });
 
 it("a turn given back twice counts once", async () => {
-  const take = turns(1, 10_000);
+  const take = turns(1, 10_000, () => {});
   const give = await take();
   give();
   give();

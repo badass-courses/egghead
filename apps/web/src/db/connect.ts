@@ -47,7 +47,11 @@ function lostConnect(error: unknown): string | null {
  * Not `Math.random()`: under Cache Components, Next stops a prerender that calls it. */
 const spread = (ms: number) => ms * (1 + ((performance.now() * 1000) % 1));
 
-const takeBuildTurn = turns(BUILD_OPEN, BUILD_WAIT_MS);
+const takeBuildTurn = turns(BUILD_OPEN, BUILD_WAIT_MS, () =>
+  console.warn(
+    `[egghead-db] warning=build-turn-skipped ${JSON.stringify({ waitedMs: BUILD_WAIT_MS })}`,
+  ),
+);
 
 /** Runs `closed` once the connection's socket is gone, whoever closed it. */
 function whenClosed(connection: mysql.Connection, closed: () => void) {
