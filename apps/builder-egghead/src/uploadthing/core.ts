@@ -5,6 +5,7 @@ import {
 	newUploadedVideoId,
 } from '@/server/video-parent-access'
 import { createUploadthing, type FileRouter } from 'uploadthing/next'
+import { UploadThingError } from 'uploadthing/server'
 import { z } from 'zod'
 
 import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
@@ -12,13 +13,17 @@ import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
 const f = createUploadthing()
 
 export const ourFileRouter = {
-	videoUploader: f({ video: { maxFileSize: '8GB', maxFileCount: 5 } })
+	videoUploader: f(
+		{ video: { maxFileSize: '8GB', maxFileCount: 5 } },
+		// The page waits for the id that onUploadComplete returns.
+		{ awaitServerData: true },
+	)
 		.input(
 			z.object({
 				parentResourceId: z.string().optional(),
 			}),
 		)
-		.middleware(async ({ req, input }) => {
+		.middleware(async ({ req, input, files }) => {
 			try {
 				const { session, ability } = await getServerAuthSession()
 
@@ -41,6 +46,14 @@ export const ourFileRouter = {
 					!(await canUploadVideoUnder(ability, input.parentResourceId))
 				) {
 					throw new Error('Unauthorized - cannot update the parent resource')
+				}
+
+				// A parent has one video, so several would replace each other.
+				if (input?.parentResourceId && files.length > 1) {
+					throw new UploadThingError({
+						code: 'TOO_MANY_FILES',
+						message: 'Upload one video at a time here.',
+					})
 				}
 
 				console.log('UploadThing middleware: User authorized', {
@@ -70,13 +83,15 @@ export const ourFileRouter = {
 					key: opts.file.key,
 				})
 
+				// The handler uses fileName as the new row's id: mint it here, never
+				// from the client's file name. The name stays as the title.
+				const videoResourceId = newUploadedVideoId(opts.file.name)
+
 				await inngest.send({
 					name: VIDEO_UPLOADED_EVENT,
 					data: {
 						originalMediaUrl: opts.file.url,
-						// The handler uses fileName as the new row's id: mint it here,
-						// never from the client's file name. The name stays as the title.
-						fileName: newUploadedVideoId(opts.file.name),
+						fileName: videoResourceId,
 						title: opts.file.name || 'untitled',
 						parentResourceId: opts.metadata.parentResourceId,
 						fileKey: opts.file.key,
@@ -87,10 +102,15 @@ export const ourFileRouter = {
 				})
 
 				console.log('Successfully sent event to Inngest')
+
+				// UploadThing hands this to the page, which waits for that row.
+				return { videoResourceId }
 			} catch (error) {
 				console.error('Error in onUploadComplete:', error)
 				// Don't throw here to prevent the client from receiving an error
-				// after the upload is already complete
+				// after the upload is already complete. No id tells the page that
+				// nothing will come of this upload.
+				return { videoResourceId: null }
 			}
 		}),
 } satisfies FileRouter

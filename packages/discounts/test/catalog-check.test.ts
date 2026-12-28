@@ -122,3 +122,14 @@ it("only reads expanded coupons with an explicit test key and never follows redi
     }),
   );
 });
+
+it("checks only current database offers and refuses an entirely expired catalog", async () => {
+  const read = vi.fn(async () => regional);
+  const expired = { ...fixed, expiresAt: 10 };
+  const current = await checkCatalog({ product: "pro", discounts: [expired, parity] }, read, 10000);
+  expect(current.ok).toBe(true);
+  expect(read).toHaveBeenCalledExactlyOnceWith(parity.coupon);
+  expect((await checkCatalog({ product: "pro", discounts: [expired] }, read, 10000)).ok).toBe(
+    false,
+  );
+});

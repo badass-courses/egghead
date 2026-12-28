@@ -12,7 +12,7 @@ import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { completedSubscriptionCheckout } from "./subscription-checkout-fixture";
 import { installProFixture, proFixturePrice, proFixtureProduct } from "./subscription-pro-fixture";
 import { offers } from "./discounted-pro-offers";
-import { seedDiscounts } from "./discount-rows";
+import { seedDiscounts } from "./discounted-pro-rows";
 import { expectedRenewalCents } from "../packages/discounts/catalog-check";
 
 const url = process.env["SUBSCRIPTION_MYSQL_URL"];

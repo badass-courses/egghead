@@ -9,11 +9,10 @@ import { courseBuilderCoreFunctions } from "@coursebuilder/server";
 import { addSrtToMuxAssetHandler } from "@coursebuilder/video-processing/functions/add-srt-to-mux-asset";
 
 /**
- * Mux captions (G1). CourseBuilder's caption step sent Mux an unsigned
- * /api/coursebuilder/srt/internal URL, which the proxy closes (and which
- * would serve any resource's SRT by id or slug if opened), and deleted the
- * old captions before adding the new track. The builder replaces it with a
- * signed caption route and an add-then-delete Inngest function.
+ * Mux captions (G1). CourseBuilder's caption step sends Mux to a route that is
+ * closed on the builder, and deletes the old captions before adding the new
+ * track. The builder replaces it with a signed caption route and an
+ * add-then-delete Inngest function.
  */
 
 const SECRET = "test-secret-for-captions";
@@ -59,7 +58,7 @@ const { signMuxCaptions, verifyMuxCaptions, signedMuxCaptionsUrl, MUX_CAPTIONS_T
 );
 const { serveMuxCaptions, findVideoSrt } = await import("../../src/server/mux-captions");
 const { signTranscriptionCallback } = await import("../../src/coursebuilder/transcription-callback-signature");
-const { builderCoreFunctions, REPLACED_CORE_FUNCTION_IDS } = await import("../../src/inngest/core-functions");
+const { builderCoreFunctions, LIVE_UPDATE_ONLY_FUNCTION_IDS, REPLACED_CORE_FUNCTION_IDS } = await import("../../src/inngest/core-functions");
 const captions = await import("../../src/inngest/functions/mux-captions");
 const { decideAccess } = await import("../../src/server/access-policy");
 // Called inside tests only, so this file still loads against older code.
@@ -189,7 +188,9 @@ describe("the package caption step is filtered out and replaced", () => {
     // letting the old unsigned, delete-first step run alongside ours.
     expect(srtListeners(courseBuilderCoreFunctions)).toEqual([...REPLACED_CORE_FUNCTION_IDS]);
     expect(srtListeners(builderCoreFunctions)).toEqual([]);
-    expect(builderCoreFunctions).toHaveLength(courseBuilderCoreFunctions.length - REPLACED_CORE_FUNCTION_IDS.size);
+    expect(builderCoreFunctions).toHaveLength(
+      courseBuilderCoreFunctions.length - REPLACED_CORE_FUNCTION_IDS.size - LIVE_UPDATE_ONLY_FUNCTION_IDS.size,
+    );
   });
 
   it("registers the builder's function on SRT-ready in the Inngest config", () => {

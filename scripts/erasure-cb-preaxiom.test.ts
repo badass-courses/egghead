@@ -504,6 +504,7 @@ void test("known Axiom and custody precedence; unresolved sources or binding dis
       const input = await fixture();
       input.facts.erasureAt = "2026-01-01T00:00:00Z";
       input.facts.authoritySource = source;
+      input.facts.activityAfterDeletion = 0;
       const plan = await planFixture(input);
       assert.equal(plan.candidates[0]?.authoritySource, source);
       assert.equal(plan.candidates[0]?.group, "delete");
@@ -620,15 +621,16 @@ void test("complete but ambiguous binding holds only that person; actual partial
 });
 
 void test("clockless authority cannot override existing paid or coverage holds", async () => {
-  await sequence(["stripe-recent-paid", "rails-purchase", "coverage"] as const, async (kind) => {
+  const kinds = ["stripe-recent-paid", "stripe-in-flight", "rails-purchase", "coverage"] as const;
+  await sequence(kinds, async (kind) => {
     const input = await fixture();
-    if (kind === "stripe-recent-paid")
+    if (kind === "stripe-recent-paid" || kind === "stripe-in-flight")
       input.stripe.set("synthetic", {
         live: 0,
         latest: 0,
         complete: true,
         openDisputes: 0,
-        recentPaid: true,
+        ...(kind === "stripe-in-flight" ? { moneyInFlight: true } : { recentPaid: true }),
       });
     else if (kind === "rails-purchase")
       input.facts.purchases.push({
@@ -642,6 +644,7 @@ void test("clockless authority cannot override existing paid or coverage holds",
       ];
     const plan = await planFixture(input);
     assert.notEqual(plan.candidates[0]?.group, "delete", kind);
+    if (kind.startsWith("stripe")) assert.equal(plan.candidates[0]?.holdReason, "paid", kind);
     assert.equal(
       plan.candidates[0]?.authoritySource,
       undefined,
@@ -823,4 +826,435 @@ void test("dispute permission failure is stripe_unknown; open disputed guest ide
     const plan = await planFixture(input);
     assert.equal(plan.candidates[0]?.holdReason, denied ? "stripe_unknown" : "paid");
   });
+});
+
+/** A deleted account (Rails 17) whose address is on a newer Rails account (Rails 41) today. */
+async function withNewerAccount() {
+  const input = await fixture();
+  const binding = input.facts.preAxiomBindings?.[0];
+  assert.ok(binding);
+  binding.otherLiveUsers = 1;
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
+    activityAfterDeletion: 0,
+    authoritySource: "axiom-completed-deletion-start",
+    resolvedRailsUserId: null,
+    railsUserCount: 2,
+    ownRailsUserId: "17",
+    newerRailsAccounts: [{ railsUserId: "41", createdAt: "2026-02-01T00:00:00.000Z" }],
+  });
+  return input;
+}
+
+void test("a deleted account goes by its own Rails id when a newer account has its address", async () => {
+  const input = await withNewerAccount();
+  const imported = { userId: "synthetic", createdAt: "2025-12-01T00:00:00Z" };
+  input.snapshot["egghead_ResourceProgress"] = [
+    { ...imported, resourceId: "r", fields: '{"source":"rails_progress_import"}' },
+  ];
+  input.snapshot["egghead_Entitlement"] = [
+    { ...imported, id: "e", sourceType: "rails_legacy_basic_role" },
+  ];
+  input.snapshot["egghead_LegacyFeedToken"] = [{ ...imported, id: "t" }];
+  const plan = await planFixture(input);
+  const [candidate] = plan.candidates;
+  assert.equal(candidate?.group, "delete");
+  assert.deepEqual(candidate?.newerRailsUserIds, ["41"]);
+  const receipt = publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 });
+  assert.equal(receipt.newerRailsAccounts, 1);
+  assert.equal(receipt.targets[0]?.newerRailsAccounts, 1);
+  assert.equal(JSON.stringify(receipt).includes('"41"'), false, "counted, never named, in public");
+});
+
+void test("an account that only the log binds may go beside a newer one, and not without", async () => {
+  const input = await withNewerAccount();
+  for (const binding of input.facts.preAxiomBindings ?? []) binding.optOutSource = "log";
+  assert.equal((await planFixture(input)).candidates[0]?.group, "delete");
+  const undated = await fixture();
+  for (const binding of undated.facts.preAxiomBindings ?? []) binding.optOutSource = "log";
+  assert.equal((await planFixture(undated)).candidates[0]?.holdReason, "binding_unclear");
+});
+
+void test("anything unclear about the newer account, or any use of the old one, holds", async () => {
+  type Input = Awaited<ReturnType<typeof fixture>>;
+  const newer = (accounts: NonNullable<Input["facts"]["newerRailsAccounts"]>, live = 1) => {
+    return (input: Input) => {
+      input.facts.newerRailsAccounts = accounts;
+      const binding = input.facts.preAxiomBindings?.[0];
+      if (binding) binding.otherLiveUsers = live;
+    };
+  };
+  const later = "2026-02-01T00:00:00.000Z";
+  const used = (table: string, row: Record<string, string | null> = {}) => {
+    return (input: Input) => {
+      input.snapshot[`egghead_${table}`] = [
+        { id: "row", userId: "synthetic", createdAt: "2025-12-01T00:00:00Z", ...row },
+      ];
+    };
+  };
+  const cases: [string, string, (input: Input) => void][] = [
+    [
+      "created before the deletion",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: "2025-12-31T23:59:59.999Z" }]),
+    ],
+    [
+      "created at the moment of the deletion",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: "2026-01-01T00:00:00.000Z" }]),
+    ],
+    ...["User", "Entitlement", "LegacyFeedToken"].map(
+      (table): [string, string, (input: Input) => void] => [
+        `somebody else's ${table}`,
+        "newer_account_unclear",
+        (input) => {
+          const other = { id: "other", createdAt: "2025-12-01T00:00:00Z" };
+          (input.snapshot[`egghead_${table}`] ??= []).push(
+            table === "User"
+              ? { ...other, email: null, fields: '{"sourceUserId":"synthetic"}' }
+              : {
+                  ...other,
+                  userId: "someone",
+                  sourceUserId: "synthetic",
+                  sourceType: "rails_legacy_basic_role",
+                },
+          );
+        },
+      ],
+    ),
+    ["no creation date", "newer_account_unclear", newer([{ railsUserId: "41", createdAt: null }])],
+    [
+      "a log that doesn't say when the first deletion started",
+      "newer_account_unclear",
+      (input) => {
+        input.facts.firstDeletionStartedAt = null;
+      },
+    ],
+    [
+      "one of two is older",
+      "newer_account_unclear",
+      newer(
+        [
+          { railsUserId: "41", createdAt: later },
+          { railsUserId: "42", createdAt: "2025-01-01T00:00:00.000Z" },
+        ],
+        2,
+      ),
+    ],
+    [
+      "a live account nobody named",
+      "newer_account_unclear",
+      newer([{ railsUserId: "41", createdAt: later }], 2),
+    ],
+    [
+      "the newer account is this one",
+      "newer_account_unclear",
+      newer([{ railsUserId: "17", createdAt: later }]),
+    ],
+    [
+      "the facts are another account's",
+      "binding_unclear",
+      (input) => {
+        input.facts.ownRailsUserId = "18";
+      },
+    ],
+    [
+      "the new-site account is bound to the newer Rails account",
+      "binding_unclear",
+      (input) => {
+        Object.assign(input.snapshot["egghead_User"]?.[0] ?? {}, {
+          legacyRailsUserId: "41",
+          fields: '{"legacyRailsUserId":"41"}',
+        });
+      },
+    ],
+    [
+      "the old account isn't scrambled",
+      "binding_unclear",
+      (input) => {
+        const binding = input.facts.preAxiomBindings?.[0];
+        if (binding) binding.scrambled = false;
+      },
+    ],
+    [
+      "a verified address",
+      "cb_activity:User",
+      (input) => {
+        Object.assign(input.snapshot["egghead_User"]?.[0] ?? {}, {
+          emailVerified: "2025-12-01T00:00:00Z",
+        });
+      },
+    ],
+    ...[
+      "Session",
+      "Account",
+      "VerificationToken",
+      "LessonProgress",
+      "ResourceProgress",
+      "Purchase",
+      "PersonalAccessToken",
+      "DeviceAccessToken",
+      "DeviceVerification",
+      "UserRole",
+      "UserPermission",
+      // Not on the undated rule's list: it is the "nothing else" half of this one.
+      "Profile",
+      "UserPrefs",
+      "CommunicationPreference",
+      "NativeSignupIntent",
+      "MemberEmailChange",
+      "MerchantCustomer",
+    ].map((table): [string, string, (input: Input) => void] => [
+      table,
+      `cb_activity:${table}`,
+      used(table),
+    ]),
+    [
+      "a grant of our own",
+      "cb_activity:Entitlement",
+      used("Entitlement", { sourceType: "stripe_subscription" }),
+    ],
+    [
+      "an open dispute",
+      "paid",
+      (input) => {
+        input.stripe.set("synthetic", { live: 0, latest: 0, complete: true, openDisputes: 1 });
+      },
+    ],
+    [
+      "disputes not read",
+      "stripe_unknown",
+      (input) => {
+        input.stripe.set("synthetic", { live: 0, latest: 0, complete: true });
+      },
+    ],
+  ];
+  await sequence(cases, async ([name, reason, alter]) => {
+    const input = await withNewerAccount();
+    alter(input);
+    const [candidate] = (await planFixture(input)).candidates;
+    // Any session at all already counts as a return.
+    const group = name === "Session" ? "returned" : "held: unresolved coverage";
+    assert.equal(candidate?.group, group, name);
+    assert.equal(candidate?.holdReason, reason, name);
+  });
+});
+
+void test("a newer account made between two deletions is compared with the first one", async () => {
+  // Deleted, a new account 25 seconds later, and the deletion run once more after that.
+  const input = await withNewerAccount();
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:01:14.000Z",
+    newerRailsAccounts: [{ railsUserId: "41", createdAt: "2026-01-01T00:00:25.000Z" }],
+    onlyOwnScrambledAddress: true,
+    lastSignInAt: "2026-01-01T01:50:00.000Z",
+    previousSignInAt: null,
+    activityAfterDeletion: 0,
+  });
+  assert.equal((await planFixture(input)).candidates[0]?.group, "delete");
+});
+
+type EvidenceFacts = Awaited<ReturnType<typeof fixture>>["facts"];
+const personAfterSignIn = async (
+  facts: Partial<EvidenceFacts>,
+  snapshot: Record<string, Record<string, string>[]> = {},
+) => {
+  const input = await fixture();
+  Object.assign(input.facts, {
+    erasureAt: "2026-01-01T00:00:00.000Z",
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
+    authoritySource: "axiom-completed-deletion-start",
+    onlyOwnScrambledAddress: true,
+    lastSignInAt: "2026-01-01T07:55:00.000Z",
+    previousSignInAt: "2025-12-31T23:59:59.999Z",
+    sameSignInIp: false,
+    activityAfterDeletion: 0,
+    ...facts,
+  });
+  Object.assign(input.snapshot, snapshot);
+  return (await planFixture(input)).candidates[0];
+};
+const groupAfterSignIn = async (...input: Parameters<typeof personAfterSignIn>) =>
+  (await personAfterSignIn(...input))?.group;
+void test("a sign-in within a day of the deletion isn't a return when no address leads to the account", async () => {
+  const second = "2026-01-01T07:54:00.000Z";
+  const day = "2026-01-02T00:00:00.000Z";
+  const stays: [string, Partial<EvidenceFacts>][] = [
+    ["one sign-in", {}],
+    ["the only one ever", { previousSignInAt: null }],
+    ["two from one IP address", { previousSignInAt: second, sameSignInIp: true }],
+    ["exactly a day after the first start", { lastSignInAt: day }],
+    ["runs that take ten minutes", { lastDeletionCompletedAt: "2026-01-01T00:10:00.000Z" }],
+  ];
+  await sequence(stays, async ([name, facts]) => {
+    assert.equal(await groupAfterSignIn(facts), "delete", name);
+  });
+  const after = { createdAt: "2026-01-01T07:55:00.000Z" };
+  const returned: [string, Partial<EvidenceFacts>, Record<string, Record<string, string>[]>?][] = [
+    // The day counts from the first start, not from the last completion.
+    ["a millisecond more than a day", { lastSignInAt: "2026-01-02T00:00:00.001Z" }],
+    ["two from different IP addresses", { previousSignInAt: second }],
+    ["two without an IP address", { previousSignInAt: second, sameSignInIp: undefined }],
+    ["two, one at the very start", { previousSignInAt: "2026-01-01T00:00:00.000Z" }],
+    ["a second one nobody read", { previousSignInAt: undefined, sameSignInIp: true }],
+    ["a second more than ten minutes", { lastDeletionCompletedAt: "2026-01-01T00:10:01.000Z" }],
+    ["no start in the log", { firstDeletionStartedAt: null }],
+    ["activity in Rails afterwards", { activityAfterDeletion: 1 }],
+    ["activity nobody counted", { activityAfterDeletion: undefined }],
+    ["another address on the account", { onlyOwnScrambledAddress: false }],
+    ["evidence that doesn't say", { onlyOwnScrambledAddress: undefined }],
+    ["no completion in the log", { lastDeletionCompletedAt: null }],
+    ["a subscription afterwards", { subscriptions: [{ ...after, live: false }] }],
+    [
+      "a purchase afterwards",
+      { purchases: [{ ...after, unrefunded: false, selfInitiated: true }] },
+    ],
+    [
+      "a session on the new site",
+      {},
+      { egghead_Session: [{ sessionToken: "s", userId: "synthetic", ...after }] },
+    ],
+    [
+      "a lesson on the new site",
+      {},
+      { egghead_ResourceProgress: [{ userId: "synthetic", resourceId: "r", ...after }] },
+    ],
+  ];
+  await sequence(returned, async ([name, facts, snapshot]) => {
+    assert.equal(await groupAfterSignIn(facts, snapshot), "returned", name);
+  });
+});
+
+const importFields = (
+  value: Record<string, unknown>,
+  source: unknown = "rails_progress_import",
+) => ({
+  fields: JSON.stringify({ source, railsImport: value }),
+});
+
+// Our import wrote rows after some deletions. The person did nothing.
+void test("only an unchanged row of our own progress import isn't a return", async () => {
+  const at = "2026-11-21 21:06:53.433";
+  const stamp = { runId: "r", at, action: "insert", completedAt: "2021-05-04 10:00:00.000" };
+  const untouched = {
+    userId: "synthetic",
+    resourceId: "r",
+    completedAt: "2021-05-04 10:00:00.000",
+    createdAt: "2026-11-21 21:06:53.600",
+    updatedAt: at,
+    fields: JSON.stringify({ source: "rails_progress_import", railsImport: stamp }),
+  };
+  const facts = { lastSignInAt: null, previousSignInAt: null };
+  const group = (row: Record<string, string>, table = "ResourceProgress") =>
+    groupAfterSignIn(facts, { [`egghead_${table}`]: [{ ...untouched, ...row }] });
+  assert.equal(await group({}), "delete");
+  // The receipt says how many rows after the deletion were left out.
+  const ignored = async (rows: Record<string, string>[]) =>
+    (await personAfterSignIn(facts, { egghead_ResourceProgress: rows }))?.ignoredImportRows;
+  const before = "2025-11-21 21:06:53.433";
+  const old = {
+    ...untouched,
+    resourceId: "old",
+    createdAt: before,
+    updatedAt: before,
+    ...importFields({ ...stamp, at: before }),
+  };
+  assert.equal(await ignored([untouched, { ...untouched, resourceId: "second" }, old]), 2);
+  assert.equal(await ignored([old]), undefined, "none after the deletion");
+  assert.equal(await group({ createdAt: "2026-11-21 21:07:53.433" }), "delete", "a minute later");
+  const later = "2026-11-21 21:06:53.434";
+  const held: [string, Record<string, string>][] = [
+    ["finished after the deletion", { completedAt: "2026-06-01 00:00:00.000" }],
+    ["changed since", { updatedAt: later }],
+    ["a time that isn't the row's", importFields({ ...stamp, at: later })],
+    [
+      "no milliseconds",
+      { ...importFields({ ...stamp, at: at.slice(0, 19) }), updatedAt: at.slice(0, 19) },
+    ],
+    [
+      "no such day",
+      {
+        ...importFields({ ...stamp, at: "2026-99-21 21:06:53.433" }),
+        updatedAt: "2026-99-21 21:06:53.433",
+      },
+    ],
+    ["no time", importFields({ ...stamp, at: undefined })],
+    ["a time that isn't text", importFields({ ...stamp, at: 1 })],
+    ["there before the import", importFields({ ...stamp, prior: { fields: {} } })],
+    ["an empty earlier state", importFields({ ...stamp, prior: null })],
+    ["an update", importFields({ ...stamp, action: "update" })],
+    ["no action", importFields({ ...stamp, action: undefined })],
+    ["another source", importFields(stamp, "lesson_page")],
+    ["no source", { fields: JSON.stringify({ railsImport: stamp }) }],
+    ["only the source", { fields: '{"source":"rails_progress_import"}' }],
+    ["a stamp that is a list", { fields: '{"source":"rails_progress_import","railsImport":[]}' }],
+    ["a stamp that is null", { fields: '{"source":"rails_progress_import","railsImport":null}' }],
+    ["fields that aren't JSON", { fields: "{" }],
+    // Not the moment the import wrote the row, so somebody else's.
+    ["added more than a minute later", { createdAt: "2026-11-21 21:07:53.434" }],
+    ["added more than a minute before", { createdAt: "2026-11-21 21:05:53.432" }],
+    ["another date on the row", { lastUsedAt: "2026-06-01 00:00:00.000" }],
+  ];
+  await sequence(held, async ([name, row]) => {
+    assert.equal(await group(row), "returned", name);
+  });
+  assert.equal(await group({}, "LessonProgress"), "returned", "another table");
+});
+
+// Someone still signed in from before needs no new sign-in to go on using Rails.
+void test("activity in Rails after the deletion is a return, with or without a new sign-in", async () => {
+  const log = {
+    firstDeletionStartedAt: "2026-01-01T00:00:00.000Z",
+    lastDeletionCompletedAt: "2026-01-01T00:00:01.000Z",
+    authoritySource: "axiom-completed-deletion-start" as const,
+  };
+  const receipt = { authoritySource: "custody-erase-receipt" as const };
+  // Evidence from before the export wrote either of the log's two times.
+  const older = { authoritySource: "axiom-completed-deletion-start" as const };
+  await sequence([log, receipt, older], async (source) => {
+    await sequence([null, "2025-12-31T00:00:00.000Z"], async (lastSignInAt) => {
+      const candidate = async (activityAfterDeletion: number | undefined) => {
+        const input = await fixture();
+        const erasureAt = "2026-01-01T00:00:00.000Z";
+        Object.assign(input.facts, { erasureAt, lastSignInAt, ...source, activityAfterDeletion });
+        return (await planFixture(input)).candidates[0];
+      };
+      const name = `${source.authoritySource}, last sign-in ${lastSignInAt}`;
+      assert.equal((await candidate(0))?.group, "delete", name);
+      assert.equal((await candidate(1))?.group, "returned", name);
+      const unread = await candidate(undefined);
+      assert.equal(unread?.group, "held: unresolved coverage", name);
+      assert.ok(unread?.blockers.includes("RAILS_ACTIVITY_NOT_READ"), name);
+    });
+  });
+  const newer = await withNewerAccount();
+  newer.facts.activityAfterDeletion = 1;
+  assert.equal((await planFixture(newer)).candidates[0]?.group, "returned");
+});
+
+void test("without a proven deletion date a newer account still holds, and so does older evidence", async () => {
+  const undated = await withNewerAccount();
+  undated.facts.erasureAt = null;
+  delete undated.facts.authoritySource;
+  assert.equal((await planFixture(undated)).candidates[0]?.holdReason, "returned");
+  const older = await withNewerAccount();
+  delete older.facts.ownRailsUserId;
+  delete older.facts.newerRailsAccounts;
+  assert.equal((await planFixture(older)).candidates[0]?.holdReason, "binding_unclear");
+});
+
+void test("a payment after the deletion still says so", async () => {
+  const input = await withNewerAccount();
+  input.stripe.set("synthetic", {
+    live: 0,
+    latest: 0,
+    complete: true,
+    openDisputes: 0,
+    paidChargesAfterErasure: 1,
+  });
+  assert.equal((await planFixture(input)).candidates[0]?.group, "charged after erasure");
 });

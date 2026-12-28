@@ -55,11 +55,15 @@ it("maps the default coupon to the sale and the ppp type to regional pricing", (
     ...new Set(decodeCoupons([{ ...record, ...patch }]).map((row) => row.selection)),
   ];
   expect(selections({ default: true })).toEqual(["sale"]);
-  expect(selections({ type: "ppp", code: null })).toEqual(["ppp"]);
+  expect(
+    selections({ type: "ppp", code: null, fields: { duration: { kind: "forever" } } }),
+  ).toEqual(["ppp"]);
 });
 
 it.each<Partial<CouponRecord>>([
   { fields: { eligibilityCondition: { type: "hasValidProductPurchase", productId: "other" } } },
+  { type: "ppp" },
+  { type: "ppp", fields: { duration: { kind: "repeating", months: 2 } } },
   { maxUses: 10 },
   { code: null },
   { stripeCoupon: null },

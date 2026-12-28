@@ -4,7 +4,13 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { contentResourceSlugSql } from "./resource-slug";
-import { publishedResourceSql, routeableLessonResourceSql } from "./publication";
+import { replacedLessonDestination } from "../routing/replaced-lessons";
+import {
+  listedResourceSql,
+  notUnlistedSql,
+  publishedResourceSql,
+  routeableLessonResourceSql,
+} from "./publication";
 import {
   STANDALONE_PUBLIC_CONTENT_FAMILIES,
   canonicalPodcastPath,
@@ -125,7 +131,7 @@ async function courseRows(connection: Awaited<ReturnType<typeof createLocalMysql
       SELECT ${courseSlugSql} AS path, course.updatedAt
       FROM egghead_ContentResource course
       WHERE course.deletedAt IS NULL
-        ${publishedResourceSql("course")}
+        ${listedResourceSql("course")}
         AND ${courseSlugSql} IS NOT NULL
         AND ${courseSlugSql} != ''
         AND ${courseResourceCondition("course")}
@@ -159,6 +165,7 @@ async function collectionLessonRows(
           ON lesson.id = directLink.resourceId
          AND lesson.deletedAt IS NULL
          ${routeableLessonResourceSql("lesson")}
+         ${notUnlistedSql("lesson")}
         WHERE ${courseResourceCondition("course")}
           AND ${lessonResourceCondition("lesson")}
           AND ${courseSlugSql} IS NOT NULL
@@ -186,6 +193,7 @@ async function collectionLessonRows(
           ON lesson.id = lessonLink.resourceId
          AND lesson.deletedAt IS NULL
          ${routeableLessonResourceSql("lesson")}
+         ${notUnlistedSql("lesson")}
         WHERE ${courseResourceCondition("course")}
           AND section.type = 'section'
           AND ${lessonResourceCondition("lesson")}
@@ -219,6 +227,7 @@ async function standaloneLessonRows(
         FROM egghead_ContentResource lesson
         WHERE lesson.deletedAt IS NULL
           ${routeableLessonResourceSql("lesson")}
+          ${notUnlistedSql("lesson")}
           AND ${lessonSlugSql} IS NOT NULL
           AND ${lessonSlugSql} != ''
           AND ${lessonResourceCondition("lesson")}
@@ -257,7 +266,9 @@ async function standaloneLessonRows(
 
   return rows
     .filter((row) => row.path)
-    .map((row) => sitemapEntry(standaloneContentPath(row.path ?? ""), row.updatedAt, 0.7));
+    .map((row) => ({ path: standaloneContentPath(row.path ?? ""), updatedAt: row.updatedAt }))
+    .filter(({ path }) => !replacedLessonDestination(path))
+    .map(({ path, updatedAt }) => sitemapEntry(path, updatedAt, 0.7));
 }
 
 async function publicContentRows(
@@ -284,7 +295,7 @@ async function publicContentRows(
         MAX(resource.updatedAt) AS updatedAt
       FROM egghead_ContentResource resource
       WHERE resource.deletedAt IS NULL
-        ${publishedResourceSql("resource")}
+        ${listedResourceSql("resource")}
         AND ${resourceSlugSql} IS NOT NULL
         AND ${resourceSlugSql} != ''
         AND ${familySql} IN (${placeholders(families)})

@@ -37,18 +37,17 @@ import {
   SUBSCRIPTION_DELETED_EVENT,
 } from "../subscriptions/webhook-contract";
 import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
-import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
+import { hasCheckoutReceipt, heldCheckoutSince } from "../subscriptions/checkout-receipts";
 import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
-export const CHECKOUT_ROW_WAIT_MS = 15 * 60 * 1000;
-
 /**
- * A handed-over team (team seats S5) has no checkout metadata, so the checkout
- * window above never covers it. While CB owns its customer and has no row yet,
- * the billing function sleeps this long and reconciles again, at most
- * MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min = 2 h 15 min. That is past a
- * handback's flip (written 15 minutes ahead) and the adoption runner's retries,
- * so the wait ends with the row, with the handback, or with an alert.
+ * A handed-over team (team seats S5) has no checkout metadata, so it never
+ * takes the checkout retry in handleSubscriptionBillingEvent. While CB owns its
+ * customer and has no row yet, the billing function sleeps this long and
+ * reconciles again, at most MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min =
+ * 2 h 15 min. That is past a handback's flip (written 15 minutes ahead) and the
+ * adoption runner's retries, so the wait ends with the row, with the handback,
+ * or with an alert.
  */
 export const HANDED_OVER_ROW_WAIT_MS = 15 * 60 * 1000;
 export const MAX_HANDED_OVER_ROW_WAITS = 9;
@@ -99,7 +98,25 @@ export type SubscriptionBillingDeps = {
     stripeCustomerId: string | null;
     disputedSubscriptionId: string;
   }) => Promise<{ disputeId: string } & DisputeCancelPlan>;
+  /**
+   * When the checkout function held this paid subscription with no row (its
+   * `held` receipt, written with the park's alarm), in epoch ms. Null: not
+   * held, or the receipt's time is unreadable. Omitted: never held.
+   */
+  checkoutHeldSince?: (stripeSubscriptionId: string) => Promise<number | null>;
 };
+
+/** A hold keeps its subscription's events quiet for 7 days. The shortest plan
+ * is monthly, so a renewal on a hold nobody finished always alerts (Yolk, PR 252).
+ * No trial can take its first charge inside the window either: Pro sells only
+ * monthly, quarterly and yearly (`proInterval`), and builder refuses a price
+ * with `trial_period_days` (apps/builder-egghead/src/server/membership/stripe.ts).
+ * Anyone who adds a trial or a plan shorter than a month must revisit this
+ * number (Opus, PR 252).
+ */
+export const HELD_QUIET_MS = 7 * 24 * 60 * 60 * 1000;
+export const holdStillQuiet = (heldAt: number, nowMs: number) =>
+  nowMs >= heldAt && nowMs - heldAt < HELD_QUIET_MS;
 
 const subscriptionCustomerSchema = z.object({
   customer: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]),
@@ -142,6 +159,7 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     return getSubscriptionStore().reconcile(snapshot, ownership);
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
+  checkoutHeldSince: (stripeSubscriptionId) => heldCheckoutSince(stripeSubscriptionId),
   cancelDisputedSubscription: (stripeSubscriptionId) => {
     const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
@@ -401,6 +419,10 @@ export async function loadSnapshotStep(
  * own throws (and retries); not-owner and bad data are acknowledged. With
  * `stillOwned`, the step reads ownership first, inside its own body, so every
  * Inngest retry of the step reads it again; not owned returns `handed-back`.
+ * With `held`, a missing row that would retry is first checked against the
+ * checkout's hold, on every attempt, since the event can arrive before the
+ * park: a held one returns `held` instead of throwing. The caller decides
+ * whether the hold still counts (under 7 days old).
  */
 export async function reconcileStep(
   run: StepRun,
@@ -409,14 +431,17 @@ export async function reconcileStep(
   detail: Detail,
   notReady: "retry" | "acknowledge" = "retry",
   stillOwned?: () => Promise<boolean>,
+  held?: () => Promise<boolean>,
 ) {
   const outcome = reconciledSchema.parse(
     await run(name, async () => {
       if (stillOwned && !(await stillOwned()))
         return { ok: true as const, value: { status: "handed-back" } };
       const result = await captureDataError(reconcile);
-      if (result.ok && result.value.status === "not-ready" && notReady === "retry")
+      if (result.ok && result.value.status === "not-ready" && notReady === "retry") {
+        if (held && (await held())) return { ok: true as const, value: { status: "held" } };
         throw new SubscriptionNotReadyError();
+      }
       return result;
     }),
   );
@@ -443,6 +468,12 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   const original = objectField(objectField(event, "data"), "event");
   const stripeEvent = objectField(objectField(original, "data"), "stripeEvent");
   const stripeEventId = objectField(stripeEvent, "id");
+  // Name the subscription, so the desk can match the alert to the one it
+  // canceled. Subscription events and the billing signals this app publishes
+  // carry the subscription id there; a `sub_` check keeps any other object's id
+  // (a receipt or renewal run's) out of the field.
+  const objectId = objectField(objectField(stripeEvent, "data"), "object");
+  const subscriptionId = objectField(objectId, "id");
   const name = objectField(error, "name");
   const message = objectField(error, "message");
   const fixedMessage = safeFixedErrorMessage(error, event);
@@ -455,6 +486,9 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
         ? String(objectField(original, "name"))
         : null,
     stripeEventId: typeof stripeEventId === "string" ? stripeEventId : null,
+    ...(typeof subscriptionId === "string" && /^sub_[A-Za-z0-9]+$/.test(subscriptionId)
+      ? { stripeSubscriptionId: subscriptionId }
+      : {}),
     error: typeof name === "string" ? name : "UnknownError",
     ...(fixedMessage !== null ? { message: fixedMessage } : {}),
   });
@@ -524,6 +558,27 @@ export type SubscriptionBillingEvent = {
     signal?: { type: string; objectId?: string };
   };
 };
+
+/**
+ * A subscription whose first invoice was never paid: a declined first card, or
+ * someone testing cards. Stripe keeps it `incomplete` for 23 hours, then
+ * `incomplete_expired`. A subscription that has paid is never `incomplete`, so
+ * the status alone proves it. An event that says money moved contradicts the
+ * status, so it is not covered.
+ *
+ * Quiet is safe because a payment sends its own events here:
+ * `dispatchBillingSignal` publishes `invoice.paid` and
+ * `invoice.payment_succeeded` for every CB-owned subscription. If it can't, it
+ * alerts and answers non-2xx, so Stripe sends them again.
+ */
+function neverPaid(status: SubscriptionSnapshot["status"], signalType: string | undefined) {
+  return (
+    (status === "incomplete" || status === "incomplete_expired") &&
+    (signalType === undefined ||
+      signalType === "customer.subscription.created" ||
+      signalType === "invoice.payment_failed")
+  );
+}
 
 function customerOf(value: unknown) {
   if (typeof value === "string" && value) return value;
@@ -603,20 +658,55 @@ export async function handleSubscriptionBillingEvent(
     ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"].includes(
       event.data.signal?.type ?? "",
     );
-  // Native guest teams carry a validated checkout time before an owner
-  // exists. Only the absence of that clock permits the separate handover wait.
+  // CourseBuilder checkouts (signed-in, native guest teams and native guest
+  // individuals) carry a validated checkout time before their row exists.
+  // Only the absence of that clock permits the separate handover wait.
   const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
-  const checkoutWindowExpired =
-    snapshot.checkoutCreatedAt !== undefined &&
-    (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
+  const checkoutHeldSince = deps.checkoutHeldSince;
+  const unpaid = neverPaid(snapshot.status, signal ? (event.data.signal?.type ?? "") : undefined);
+  // A checkout event retries for its row at any age, so a payment late in a
+  // long session still finds it (Yolk, PR 236). Inngest's retries bound it, and
+  // an event that still has no row then alerts not-ready-retries-exhausted
+  // naming its subscription. A waiting retry holds no concurrency slot. It does
+  // not read Stripe again: the snapshot is its own memoized step, so a retry
+  // reconciles the first read. That is safe because reconcileBilling ignores a
+  // read older than the row's last observation and never reopens a canceled
+  // row, so a late retry can't undo what later events wrote.
   const reconciled = await reconcileStep(
     run,
     "reconcile subscription",
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
-    canRaceCheckout && nativeCheckout && !checkoutWindowExpired ? "retry" : "acknowledge",
+    canRaceCheckout && nativeCheckout && !unpaid ? "retry" : "acknowledge",
+    undefined,
+    checkoutHeldSince
+      ? async () => {
+          const heldAt = await checkoutHeldSince(snapshot.stripeSubscriptionId);
+          return heldAt !== null && holdStillQuiet(heldAt, deps.now?.() ?? Date.now());
+        }
+      : undefined,
   );
+  // A held signup (parked, or otherwise held by the checkout function) has paid
+  // and has no row on purpose; its park already alerted. Its own events say so
+  // in a receipt instead of exhausting retries, for 7 days from the hold. Only
+  // the retry path checks, so a refund still alerts unmatched-billing-signal,
+  // and a payment on an expired session or a missed delivery, which leave no
+  // held receipt, still alert. So does a renewal or cancel on an older hold: a
+  // renewal means the buyer was charged again with no access.
+  if (reconciled.status === "held") {
+    reportSubscriptionReceipt("held-checkout", { ...detail, signal: event.data.signal?.type });
+    return { status: "skipped", reason: "held-checkout" } as const;
+  }
   if (reconciled.status === "not-ready") {
+    // No row is due before a payment, and a payment sends its own events.
+    if (unpaid) {
+      // The type tells a burst of declined cards from one ordinary decline.
+      reportSubscriptionReceipt("never-paid-subscription", {
+        ...detail,
+        signal: event.data.signal?.type,
+      });
+      return { status: "skipped", reason: "never-paid-subscription" } as const;
+    }
     // Not a checkout: a handed-over team whose adoption has not written its row.
     const customer = routing.stripeCustomerId;
     const handedOver =
@@ -637,7 +727,6 @@ export async function handleSubscriptionBillingEvent(
     });
     if (handedOver?.kind === "exhausted")
       reportSubscriptionAlert("handed-over-row-wait-exhausted", detail);
-    else if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
     else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
     return { status: "skipped", reason: "no-local-subscription" } as const;
   }

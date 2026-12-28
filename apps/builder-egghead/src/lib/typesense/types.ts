@@ -1,3 +1,4 @@
+import { PostAccessSchema } from '@/lib/posts/schemas'
 import { EggheadTagSchema } from '@/lib/tags'
 import * as z from 'zod'
 
@@ -18,6 +19,7 @@ export const TypesenseInstructorSchema = z.object({
  */
 export const TypesensePostSchema = z.object({
 	type: z.string().optional(),
+	access_state: PostAccessSchema.optional(),
 	id: z.string().optional(),
 	name: z.string().optional(),
 	title: z.string().optional(),

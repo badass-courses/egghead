@@ -9,10 +9,10 @@ import { z } from 'zod'
  * `video/resource-created`, which would also run the builder's Rails
  * `UPDATE lessons` sync. Deepgram's callback then does what an upload does:
  * it writes `fields.transcript`, `srt` and `wordLevelSrt` and sends
- * `video/srt-ready`. It also sends `video/transcript-ready`, which for a
- * parent with no description asks the resource chat for an SEO description:
- * one LLM call, streamed to a party room, not written anywhere. The report
- * counts those.
+ * `video/srt-ready`. It also sends `video/transcript-ready`. That used to
+ * cost one LLM call for a parent with no description; the builder no longer
+ * registers that job (`src/inngest/core-functions.ts`). The report still
+ * counts those parents.
  *
  * Inputs are ids files, not a query: the queue (`cbParent`, `durationS`) and
  * the parent-to-video map (`parent`, `videoResource`). The dry run reads and
@@ -161,7 +161,7 @@ export type BackfillReport = {
 	skipped: Record<SkipReason, number>
 	orderable: number
 	minutes: { all: number; orderable: number; ordered: number }
-	/** Orderable videos whose parent has no description: one SEO LLM call each. */
+	/** Orderable videos whose parent has no description. */
 	seoCalls: number
 	limit: number | null
 	ordered: number

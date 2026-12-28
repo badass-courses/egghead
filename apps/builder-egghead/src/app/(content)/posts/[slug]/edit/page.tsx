@@ -4,6 +4,7 @@ import { notFound, redirect } from 'next/navigation'
 import { Layout } from '@/components/app/layout'
 import Spinner from '@/components/spinner'
 import { courseBuilderAdapter } from '@/db'
+import { postEditPath } from '@/lib/posts/edit-path'
 import { getLatestLessonsForUser, getPost } from '@/lib/posts/read'
 import { getEditorTags } from '@/lib/tags-query'
 import { getCachedEggheadInstructors } from '@/lib/users'
@@ -62,6 +63,16 @@ export default async function PostPage(props: {
 		redirect(`/${postToEdit?.fields?.slug}`)
 	}
 
+	// Opened by slug: move to the address a rename can't break.
+	if (
+		params.slug !== mainPost.id ||
+		(courseContext && resourceSlug !== postToEdit.id)
+	) {
+		redirect(
+			postEditPath(mainPost.id, courseContext ? postToEdit.id : undefined),
+		)
+	}
+
 	const videoResource =
 		postToEdit.resources
 			?.map((resource) => resource.resource)
@@ -98,7 +109,6 @@ export default async function PostPage(props: {
 					instructorLoader={instructorLoader}
 					latestLessonsLoader={latestLessonsLoader}
 					isAdmin={isAdmin}
-					courseSlug={params.slug}
 					courseContext={courseContext}
 				/>
 			</React.Suspense>

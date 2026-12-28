@@ -37,7 +37,12 @@ export async function checkCatalog(
 ) {
   const parsed = input.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid-input" } as const;
-  const { product, discounts, coupons } = parsed.data;
+  const { product, coupons } = parsed.data;
+  // Active database rows can outlive their expiry. Offline fixtures remain strict.
+  const discounts = retrieve
+    ? parsed.data.discounts.filter((row) => row.expiresAt === null || row.expiresAt * 1000 > now)
+    : parsed.data.discounts;
+  if (!discounts.length) return { ok: false, reason: "invalid-input" } as const;
   const fixtures = new Map(coupons?.map((c) => [c.id, c]));
   if (retrieve ? coupons !== undefined : !coupons || fixtures.size !== coupons.length)
     return { ok: false, reason: "invalid-source" } as const;

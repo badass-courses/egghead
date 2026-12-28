@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
 import type { ReactNode } from "react";
@@ -5,6 +6,31 @@ import { Container } from "@egghead/ui/container";
 import { cn } from "@egghead/ui/utils";
 
 import { getHomeContent, type HomeContentItem, type HomeStats } from "../content/home";
+import { SHARE_PICTURE } from "../content/share-picture";
+
+const TITLE = "egghead.io - Learn Web Development from Expert Developers";
+
+/** What a shared link to the home page shows, on Slack or X for example. */
+const PREVIEW = {
+  title: TITLE,
+  description:
+    "Master modern web development with expert-led courses and tutorials on React, TypeScript, Next.js, and AI-powered development tools.",
+  images: [SHARE_PICTURE],
+};
+
+export const metadata: Metadata = {
+  title: TITLE,
+  description:
+    "Learn modern web development with expert-led courses, tutorials, and workshops. Master React, TypeScript, Next.js, AI tools like Claude Code and Cursor, and more with hands-on video lessons.",
+  alternates: { canonical: "https://egghead.io/" },
+  openGraph: {
+    ...PREVIEW,
+    url: "https://egghead.io/",
+    siteName: "egghead.io",
+    type: "website",
+  },
+  twitter: { ...PREVIEW, card: "summary_large_image", site: "@eggheadio" },
+};
 
 /* List card language from egghead-brand/components.html ("Latest lessons"
    card): one surface card, header row with a View-all chip, divided rows

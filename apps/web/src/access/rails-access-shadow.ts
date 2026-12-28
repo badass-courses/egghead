@@ -223,6 +223,16 @@ function cbGrantsForUser(index: SnapshotIndex, userId: string): Map<string, CbGr
   return grants;
 }
 
+/** Which of these CourseBuilder users have all access at that moment, from any row at all. */
+export function usersWithAllAccess(
+  snapshot: CbSnapshot,
+  userIds: readonly string[],
+  nowMs: number,
+): ReadonlySet<string> {
+  const index = indexSnapshot(snapshot, nowMs);
+  return new Set(userIds.filter((userId) => cbGrantsForUser(index, userId).has(ALL_ACCESS)));
+}
+
 export interface UserShadow {
   readonly cbUserId: string | null;
   readonly railsUserIds: readonly string[];

@@ -9,7 +9,10 @@ import { test } from "node:test";
 import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
+import { normalizeEmail } from "../apps/web/src/access/rails-access-delta";
+import { FORMER_ADDRESS_STATES } from "../apps/web/src/db/member-email-changes";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import { allowedMembershipStatement } from "../apps/web/src/subscriptions/writer-statements";
 import {
   LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL,
   LegacyIdentityKeyRefused,
@@ -203,6 +206,7 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
 type Fake = {
   suppressed?: boolean;
   existing?: boolean;
+  former?: boolean;
   linkedElsewhere?: boolean;
   hits?: readonly LegacyIdentityHit[];
   run?: CompletedRun | null;
@@ -217,6 +221,7 @@ function fakeReaders(fake: Fake) {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => (calls.push("suppression"), fake.suppressed ?? false),
     cbUserExists: async () => (calls.push("cb-user"), fake.existing ?? false),
+    isFormerAddress: async () => (calls.push("former"), fake.former ?? false),
     railsIdHeldByOtherCbUser: async () => (calls.push("cb-link"), fake.linkedElsewhere ?? false),
     legacyIndex: {
       lookup: async (_email, eligibleFrom) => {
@@ -327,6 +332,27 @@ void test("routing table: every route and reason, index before the CB account", 
       { hits: [hit(1)], linkedElsewhere: true },
       { kind: "rails", reason: "rails_id_already_linked" },
     ],
+    // The index still lists the old address of a member who came from Rails and
+    // was moved here: their account keeps its Rails id.
+    [
+      { former: true, hits: [hit(1)], linkedElsewhere: true },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [
+      { former: true, hits: [hit(1, true)], linkedElsewhere: true },
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
+    // An address a recorded change moved a member off starts no account and no
+    // link, whatever the index says. Whoever holds it now is still a member.
+    [
+      { former: true, hits: [] },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [
+      { former: true, hits: [hit(RAILS_IDS.linkable)] },
+      { kind: "rails", reason: "former_address" },
+    ],
+    [{ former: true, existing: true, hits: [] }, { kind: "existing_cb_account" }],
     [{ indexError: true }, { kind: "rails", reason: "index_unavailable" }],
     [{ run: null }, { kind: "rails", reason: "index_unavailable" }],
     [
@@ -379,6 +405,8 @@ void test("read order and eligibility floor: the index lookup is bounded by the 
     "cb-user",
   ]);
   assert.deepEqual(floors, [RUN.seq]);
+  // Former addresses are read last, once no account holds the address.
+  assert.deepEqual((await route({ hits: [] })).calls.slice(-2), ["cb-user", "former"]);
   // A key mismatch stops before the lookup: no digest under the wrong key is read.
   const mismatch = await route({ keyFingerprint: "0".repeat(64), hits: [hit(1)] });
   assert.deepEqual(mismatch.calls, ["suppression", "freshness", "fingerprint"]);
@@ -386,6 +414,7 @@ void test("read order and eligibility floor: the index lookup is bounded by the 
 });
 
 const LEAK = "leaky.person@example.test";
+const MIXED_CASE = " \tMixed.Case@Example.TEST\n ";
 const LEAK_HMAC = "d".repeat(64);
 /** A driver error shaped like mysql2's, quoting an address and a digest. */
 function driverError() {
@@ -398,6 +427,69 @@ function driverError() {
     },
   );
 }
+
+const failRead = async () => {
+  throw driverError();
+};
+const unavailableCases: Record<string, Partial<SignupRouteReaders["legacyIndex"]>> = {
+  no_run: { newestCompletedRun: async () => null },
+  stale: {
+    newestCompletedRun: async () => ({ ...RUN, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 }),
+  },
+  future: {
+    newestCompletedRun: async () => ({ ...RUN, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }),
+  },
+  key_mismatch: { keyFingerprint: async () => "0".repeat(64) },
+  key_refused: { keyFingerprint: failRead },
+  run_read_failed: { newestCompletedRun: failRead },
+  lookup_failed: { lookup: failRead },
+};
+
+for (const [cause, overrides] of Object.entries(unavailableCases)) {
+  void test(`index fallback: ${cause} logs only the fixed cause, never driver details`, async (t) => {
+    const log = t.mock.method(console, "error", () => {});
+    const { readers } = fakeReaders({});
+    const result = await on(() =>
+      resolveSignupRoute(
+        { emailNormalized: LEAK, now: NOW },
+        {
+          ...readers,
+          legacyIndex: { ...readers.legacyIndex, ...overrides },
+        },
+      ),
+    );
+    assert.deepEqual(result, { kind: "rails", reason: "index_unavailable" });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [[`[egghead-subscriptions] alert=signup-index-unavailable {"cause":"${cause}"}`]],
+    );
+  });
+}
+
+void test("healthy, suppressed and live Rails routes do not alert", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  assert.deepEqual((await route({})).result, { kind: "cb_new" });
+  assert.deepEqual((await route({ suppressed: true })).result, {
+    kind: "rails",
+    reason: "suppressed",
+  });
+  assert.deepEqual((await route({ hits: [hit(1, true)] })).result, {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  assert.equal(log.mock.callCount(), 0);
+});
+
+void test("a failed index alert still routes to Rails", async (t) => {
+  const log = t.mock.method(console, "error", () => {
+    throw new Error("log unavailable");
+  });
+  assert.deepEqual((await route({ run: null })).result, {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.equal(log.mock.callCount(), 1);
+});
 
 function assertValueFree(error: unknown, expected: new (...args: never[]) => Error, code: string) {
   assert.ok(error instanceof expected);
@@ -585,6 +677,7 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
     const cases: readonly [Promise<unknown>, string][] = [
       [readers.isSuppressed(LEAK), "suppression_read_failed"],
       [readers.cbUserExists(LEAK), "cb_user_read_failed"],
+      [readers.isFormerAddress(LEAK), "former_address_read_failed"],
       [readers.railsIdHeldByOtherCbUser(parseRailsUserId(1), LEAK), "cb_user_read_failed"],
       [readers.legacyIndex.lookup(LEAK, 1), "index_read_failed"],
       [readers.legacyIndex.newestCompletedRun(), "index_read_failed"],
@@ -603,6 +696,35 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
   );
 });
 
+void test("the former-address read names exactly FORMER_ADDRESS_STATES, and hashes as the import does", async () => {
+  const sent: { sql: string; values: readonly unknown[] | undefined }[] = [];
+  const client: SqlQueryClient = {
+    query: async (sql: string, values?: unknown[]) => {
+      sent.push({ sql, values });
+      return [[], []];
+    },
+  };
+  await withEnv(keyed, () =>
+    mysqlSignupRouteReaders(client).isFormerAddress(normalizeLegacyIdentityEmail(MIXED_CASE)),
+  );
+  const [read] = sent;
+  assert.ok(read);
+  const states = /state IN \(([^)]*)\)/.exec(read.sql)?.[1];
+  assert.deepEqual(
+    states?.split(", ").map((state) => state.replaceAll("'", "")),
+    [...FORMER_ADDRESS_STATES],
+  );
+  // The membership writer allows this exact statement, so its list is the same.
+  assert.equal(allowedMembershipStatement(read.sql), true);
+  // The import trims the Rails email, then takes the suppression HMAC.
+  assert.deepEqual(read.values, [
+    await suppressionHmac(normalizeEmail(MIXED_CASE), SUPPRESSION_KEY),
+  ]);
+  assert.deepEqual(read.values, [
+    await suppressionHmac("mixed.case@example.test", SUPPRESSION_KEY),
+  ]);
+});
+
 void test("through the router, driver errors never surface; index failures route to Rails", async () => {
   const run = (pattern: RegExp) =>
     withEnv({ ...keyed, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }, () =>
@@ -619,6 +741,9 @@ void test("through the router, driver errors never surface; index failures route
   );
   await assert.rejects(run(/legacyRailsUserId = \?/), (error) =>
     assertValueFree(error, SignupRouteReadFailed, "cb_user_read_failed"),
+  );
+  await assert.rejects(run(/MemberEmailChange/), (error) =>
+    assertValueFree(error, SignupRouteReadFailed, "former_address_read_failed"),
   );
   // Ordered: process.env is shared, so cases must not overlap.
   assert.deepEqual(

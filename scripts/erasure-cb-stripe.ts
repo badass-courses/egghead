@@ -2,7 +2,10 @@ import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
+import { date } from "./erasure-cb-date";
 import { refuse, errorCode } from "./erasure-cb-evidence";
+import { canHaveEarlierPayment, type EarlierCharge } from "./erasure-cb-earlier-payment";
+import { readsOpenDisputes } from "./erasure-cb-preaxiom";
 export function isRunLevelStripeFailure(error: unknown) {
   const code = errorCode(error);
   return (
@@ -31,6 +34,8 @@ export type BillingIdentity = {
   coverageGaps?: string[];
   subscriptionIds?: string[];
   checkoutChargeIds?: string[];
+  /** A purchase here or in Rails from the last year that wasn't refunded. */
+  hasRecentPurchase?: boolean;
   rails: RailsFacts | undefined;
 };
 const customerPage = z.object({
@@ -47,6 +52,8 @@ const chargeRecord = z.object({
   id: z.string(),
   created: z.number(),
   paid: z.boolean(),
+  status: z.string().optional(),
+  captured: z.boolean().optional(),
   refunded: z.boolean(),
   amount_refunded: z.number().optional(),
   amount: z.number().optional(),
@@ -65,6 +72,24 @@ const chargePage = z.object({ data: z.array(chargeRecord), has_more: z.boolean()
 const liveStates = new Set(["active", "trialing", "past_due", "unpaid"]);
 
 type Charge = z.infer<typeof chargeRecord>;
+/** Not over yet: a bank debit on its way, or a card payment nobody has captured.
+ * A state that wasn't read, or that this code doesn't know, isn't over either. */
+const isInFlight = (charge: Charge): boolean =>
+  charge.status !== "failed" &&
+  !(charge.status === "succeeded" && (charge.captured === true || charge.refunded));
+/** A payment attempt that ended, or that needs the person to start again. */
+const idlePaymentIntents = new Set([
+  "succeeded",
+  "canceled",
+  "requires_payment_method",
+  "requires_confirmation",
+]);
+const paymentPage = z.object({
+  data: z.array(z.object({ id: z.string(), status: z.string().nullable() })),
+  has_more: z.boolean(),
+});
+/** The deletion's time, read as the rules read it. NaN without one. */
+const deletionTime = (identity: BillingIdentity): number => date(identity.rails?.erasureAt) ?? NaN;
 type GuestFailureCause =
   | { code: "timeout" | "network" | "pagination_invalid" | "other" }
   | { code: "http"; status: number };
@@ -124,11 +149,15 @@ export type GuestLedger = {
   knownCustomers: Map<string, Set<string>>;
   seen: Set<string>;
   unattributedPaidCharges: number;
+  /** Ids of pending charges without an address, until a later scan reads one again and it
+   * has settled, failed or got an address. */
+  unattributedPendingCharges: Set<string>;
   fullScans: number;
   deltaScans: number;
   fullScanMs: number;
   maxPageMs: number;
   customerReadMs: Map<string, number>;
+  disputeScanMs: number;
 };
 export function createGuestLedger(): GuestLedger {
   return {
@@ -138,11 +167,13 @@ export function createGuestLedger(): GuestLedger {
     knownCustomers: new Map(),
     seen: new Set(),
     unattributedPaidCharges: 0,
+    unattributedPendingCharges: new Set(),
     fullScans: 0,
     deltaScans: 0,
     fullScanMs: 0,
     maxPageMs: 0,
     customerReadMs: new Map(),
+    disputeScanMs: 0,
   };
 }
 
@@ -156,6 +187,8 @@ export function guestLedgerDiagnostics(ledger: GuestLedger) {
     guestFailure: ledger.state.kind === "unavailable" ? ledger.state.failure : null,
     unattributedPaidGuestCharges:
       ledger.state.kind === "ready" ? ledger.unattributedPaidCharges : null,
+    unattributedPendingGuestCharges:
+      ledger.state.kind === "ready" ? ledger.unattributedPendingCharges.size : null,
   };
 }
 
@@ -216,7 +249,7 @@ export async function readStripe(input: {
             Math.min(
               input.asOf - 365 * 86400000,
               ...input.identities.map((identity) => {
-                const at = Date.parse(identity.rails?.erasureAt ?? "");
+                const at = deletionTime(identity);
                 return Number.isFinite(at) ? at : input.asOf;
               }),
             ) / 1000,
@@ -257,17 +290,29 @@ export async function readStripe(input: {
         if (cursor) params.set("starting_after", cursor);
         const page = await guestPage(params);
         await sequence(page.data, async (charge) => {
-          if (
-            charge.created < since ||
-            charge.customer ||
-            !charge.paid ||
-            ledger.seen.has(charge.id)
-          )
+          if (charge.created < since || charge.customer) return;
+          if (ledger.seen.has(charge.id)) {
+            // Scans overlap, and a pending charge can settle in between. The newer copy counts.
+            for (const [id, held] of ledger.matches)
+              ledger.matches.set(
+                id,
+                held.map((copy) => (copy.id === charge.id ? charge : copy)),
+              );
             return;
-          ledger.seen.add(charge.id);
+          }
+          if (!charge.paid && !isInFlight(charge)) {
+            ledger.unattributedPendingCharges.delete(charge.id);
+            return;
+          }
           const emails = [charge.billing_details?.email, charge.receipt_email].flatMap((email) =>
             typeof email === "string" && normalizeSuppressionEmail(email) ? [email] : [],
           );
+          if (!emails.length && !charge.paid) {
+            ledger.unattributedPendingCharges.add(charge.id);
+            return;
+          }
+          ledger.seen.add(charge.id);
+          ledger.unattributedPendingCharges.delete(charge.id);
           if (!emails.length) {
             ledger.unattributedPaidCharges++;
             return;
@@ -310,14 +355,14 @@ export async function readStripe(input: {
   }
   // Clockless authority needs current open disputes, not a one-year charge
   // window. One bounded, GET-only scan covers both customers and guest charges.
-  let disputes: { customer: string | null; hashes: string[] }[] | null = [];
-  if (
-    input.identities.some(
-      (identity) => identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt,
-    )
-  ) {
+  // Somebody with a date and an earlier payment needs them too, and a payment
+  // shows only while their charges are read. So the first who needs them starts it.
+  type OpenDispute = { customer: string | null; hashes: string[] };
+  let disputeScan: Promise<OpenDispute[] | null> | undefined;
+  const readDisputes = async (): Promise<OpenDispute[] | null> => {
+    const started = performance.now();
     try {
-      const open = new Array<{ customer: string | null; hashes: string[] }>();
+      const open = new Array<OpenDispute>();
       const closed = new Set(["won", "lost", "warning_closed"]);
       const scanDisputes = async (cursor: string, pages: number): Promise<void> => {
         if (pages >= 100) refuse("STRIPE_DISPUTE_READ_BUDGET_EXCEEDED");
@@ -359,14 +404,73 @@ export async function readStripe(input: {
         await scanDisputes(next, pages + 1);
       };
       await scanDisputes("", 0);
-      disputes = open;
+      return open;
     } catch {
       // Missing permission, timeout, malformed data or budget is never empty.
-      disputes = null;
+      return null;
+    } finally {
+      ledger.disputeScanMs = Math.max(ledger.disputeScanMs, performance.now() - started);
     }
-  }
+  };
+  const openDisputes = () => (disputeScan ??= readDisputes());
+  // As before, people without a date or with a newer account don't wait for a payment.
+  if (input.identities.some((identity) => readsOpenDisputes(identity.rails))) await openDisputes();
+  /**
+   * Whether an invoice can still be paid or a payment is on its way. Undefined if
+   * that can't be read.
+   *
+   * Each read is about a later step than the one before: a draft becomes an open
+   * invoice, that starts a payment, and that ends in a charge. So one that moves on
+   * while we read shows up in the next read. The charges were read before all of
+   * these, so they are read again, and any we haven't seen counts.
+   */
+  const hasPaymentInFlight = async (
+    customers: ReadonlySet<string>,
+    seenCharges: ReadonlySet<string>,
+    chargesSince: number,
+  ): Promise<boolean | undefined> => {
+    const some = async (
+      pathname: string,
+      filter: Record<string, string>,
+      counts: (row: { id: string; status: string | null }) => boolean,
+      cursor = "",
+    ): Promise<boolean> => {
+      const params = new URLSearchParams({ ...filter, limit: "100" });
+      if (cursor) params.set("starting_after", cursor);
+      const page = paymentPage.parse(await get(pathname, params));
+      if (page.data.some(counts)) return true;
+      if (!page.has_more) return false;
+      const next = page.data.at(-1)?.id;
+      if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
+      return some(pathname, filter, counts, next);
+    };
+    try {
+      let found = false;
+      await sequence([...customers].toSorted(), async (customer) => {
+        found ||=
+          (await some("invoices", { customer, status: "draft" }, () => true)) ||
+          (await some("invoices", { customer, status: "open" }, () => true)) ||
+          (await some(
+            "payment_intents",
+            { customer },
+            ({ status }) => status === null || !idlePaymentIntents.has(status),
+          )) ||
+          (await some(
+            "charges",
+            { customer, "created[gte]": String(chargesSince) },
+            ({ id }) => !seenCharges.has(id),
+          ));
+      });
+      return found;
+    } catch {
+      // Missing permission, timeout or malformed data is never "nothing".
+      return undefined;
+    }
+  };
   await sequence(input.identities, async (identity) => {
     const readStarted = performance.now();
+    // An hour early, in case our clock is wrong. Charges we have seen don't count again.
+    const chargesSince = Math.floor(Date.now() / 1000) - 3600;
     // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
     const customers = new Set([
       ...identity.customerIds,
@@ -382,13 +486,14 @@ export async function readStripe(input: {
         identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
           ? identity.rails.preAxiomReadComplete === true
           : identity.rails?.coverage === "complete",
-      ...(identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
-        ? { openDisputes: 0 }
-        : {}),
+      ...(readsOpenDisputes(identity.rails) ? { openDisputes: 0 } : {}),
       paidChargeIdsAfterErasure: new Array<string>(),
       returnedChargeIds: new Array<string>(),
+      earlierCharges: new Array<EarlierCharge>(),
       coverageGaps: [...(identity.coverageGaps ?? [])],
     };
+    let paidSinceErasure = false;
+    let chargeInFlight = false;
     const unresolved = () => {
       if (!state.coverageGaps.includes("STRIPE_ID_UNRESOLVED"))
         state.coverageGaps.push("STRIPE_ID_UNRESOLVED");
@@ -416,8 +521,25 @@ export async function readStripe(input: {
     const observeCharge = (charge: z.infer<typeof chargeRecord>) => {
       if (seenCharges.has(charge.id)) return;
       seenCharges.add(charge.id);
-      const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+      const erasedAt = deletionTime(identity);
       const invoice = charge.invoice;
+      // Stripe's times are whole seconds. One from the second of the deletion
+      // counts as after it.
+      const earlier = (charge.created + 1) * 1000 <= erasedAt;
+      if (charge.paid && !earlier) paidSinceErasure = true;
+      if (isInFlight(charge)) chargeInFlight = true;
+      if (charge.paid && !charge.refunded && earlier)
+        state.earlierCharges.push({
+          id: charge.id,
+          at: charge.created * 1000,
+          amountRefunded: charge.amount_refunded ?? null,
+          kind:
+            invoice === undefined || typeof invoice === "string"
+              ? "unknown"
+              : invoice?.subscription
+                ? "plan"
+                : "bought",
+        });
       // A new subscription's own charges prove return, not historical billing.
       // Live subscriptions and independent paid evidence still win the group.
       if (
@@ -583,7 +705,7 @@ export async function readStripe(input: {
           }
         };
         const charges = async (cursor: string): Promise<void> => {
-          const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+          const erasedAt = deletionTime(identity);
           const since = Math.min(
             input.asOf - 365 * 86400000,
             Number.isFinite(erasedAt) ? erasedAt : input.asOf,
@@ -614,22 +736,45 @@ export async function readStripe(input: {
       state.complete = false;
       state.coverageGaps.push("STRIPE_READ_TIMEOUT");
     }
-    if (identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt) {
-      if (disputes === null) {
-        state.complete = false;
-        state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");
-      } else
+    for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
+    // Whom an earlier payment holds and nothing else at Stripe does. The answers
+    // below matter only for them.
+    const heldByPayment =
+      canHaveEarlierPayment(identity.rails) &&
+      state.live === 0 &&
+      !paidSinceErasure &&
+      !chargeInFlight &&
+      (state.recentPaid || identity.hasRecentPurchase === true);
+    const required = readsOpenDisputes(identity.rails);
+    if (required || heldByPayment) {
+      const disputes = await openDisputes();
+      if (disputes !== null)
         state.openDisputes = disputes.filter(
           (dispute) =>
             (dispute.customer !== null && customers.has(dispute.customer)) ||
             dispute.hashes.includes(identity.hmac),
         ).length;
+      else if (required) {
+        state.complete = false;
+        state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");
+      }
+      // Otherwise it stays unread, and an earlier payment holds the person as before.
     }
-    for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
     if (ledger.state.kind === "unavailable") state.coverageGaps.push("GUEST_CHARGES_UNCHECKED");
+    const answered = state.complete && !state.coverageGaps.length;
+    const moneyInFlight =
+      chargeInFlight ||
+      (heldByPayment && answered && state.openDisputes === 0
+        ? await hasPaymentInFlight(customers, seenCharges, chargesSince)
+        : undefined);
     ledger.knownCustomers.set(identity.id, customers);
     ledger.customerReadMs.set(identity.id, performance.now() - readStarted);
-    evidence.set(identity.id, state);
+    evidence.set(identity.id, {
+      ...state,
+      // Both stay out unless the answer is known.
+      ...(paidSinceErasure || answered ? { paidSinceErasure } : {}),
+      ...(moneyInFlight === undefined ? {} : { moneyInFlight }),
+    });
   });
   return evidence;
 }

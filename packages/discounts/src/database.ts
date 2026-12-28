@@ -36,6 +36,7 @@ function decode(record: CouponRecord) {
   // Nothing here counts redemptions. Set a limit on the Stripe coupon instead.
   if (!fields.success || record.maxUses !== -1) return null;
   const { plans, duration } = fields.data;
+  if (record.type === "ppp" && duration.kind !== "forever") return null;
   const rows = discountCatalog.safeParse(
     [...new Set(plans)].map((interval) => ({
       selection: selection(record),

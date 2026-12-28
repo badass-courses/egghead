@@ -14,6 +14,15 @@ if (noindex !== "" && noindex !== "1") {
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  experimental: {
+    // Next 16.5 joins every course or podcast that has a prebuilt page into one
+    // route pattern when it builds for Vercel. Vercel refuses a pattern over
+    // 4,096 characters, which is about 90 of them. Turned off, each course or
+    // podcast gets its own routes, as on 16.2. Next 16.6 removes this setting
+    // and always joins them, so that upgrade needs another answer first.
+    // scripts/check-vercel-routes.ts measures the result after each build.
+    collapseAdapterRoutes: false,
+  },
   // Recovery redirects need both _rsc and the RSC header. Next strips both
   // before proxy.ts when it normalizes the request.
   skipProxyUrlNormalize: true,
@@ -31,6 +40,22 @@ const nextConfig: NextConfig = {
           { key: "Pragma", value: "no-cache" },
         ],
       })),
+      // A sign-in link and a continue-to-checkout link carry their secret in ?t= too,
+      // for a button whose POST needs its Origin (the join link's note below).
+      ...["/signin/link/:path*", "/signup/checkout"].map((source) => ({
+        source,
+        headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
+      })),
+      // A shared profile's address opens it, so it isn't sent on to other sites.
+      // strict-origin for the reason below: a browser keeps this page's policy for the
+      // pages opened from it.
+      {
+        source: "/profile/share/:path*",
+        headers: [
+          { key: "Referrer-Policy", value: "strict-origin" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow" },
+        ],
+      },
       // An invitee's join link carries its single-use secret in ?t=.
       // strict-origin sends only the origin as Referer, never the path or
       // query, and keeps a real Origin on the join form's same-origin POST.

@@ -3,11 +3,15 @@ import { NextResponse, type NextRequest } from "next/server";
 import { retiredMemberFeed } from "./feeds/retired";
 import {
   contentGapDestination,
+  courseHomeDestination,
   legacyPricingDestination,
+  movedPageDestination,
+  oldMailDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
+import { replacedLessonDestination } from "./routing/replaced-lessons";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
@@ -16,6 +20,18 @@ export function proxy(request: NextRequest) {
   // condition in next.config.ts; platform ingress must preserve Host.
   if (!isRailsHost(request)) {
     const pathname = request.nextUrl.pathname;
+    const oldMail = oldMailDestination(pathname, request.nextUrl.search);
+    if (oldMail) {
+      return request.method === "GET" || request.method === "HEAD"
+        ? NextResponse.redirect(oldMail, {
+            status: 307,
+            headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+          })
+        : new Response(null, {
+            status: 405,
+            headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
+          });
+    }
     const publicRead =
       (request.method === "GET" || request.method === "HEAD") &&
       !request.headers.has("next-action");
@@ -47,6 +63,16 @@ export function proxy(request: NextRequest) {
           status: 307,
           headers: PRIVATE_HEADERS,
         });
+    }
+    const permanent =
+      courseHomeDestination(pathname) ??
+      movedPageDestination(pathname) ??
+      replacedLessonDestination(pathname);
+    if (permanent && publicRead) {
+      return NextResponse.redirect(new URL(permanent, EGGHEAD_ORIGIN), {
+        status: 308,
+        headers: PRIVATE_HEADERS,
+      });
     }
     const destination = contentGapDestination(pathname);
     if (destination && publicRead) {

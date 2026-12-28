@@ -3,6 +3,8 @@ import { notFound } from "next/navigation";
 
 import { PublicContentPage } from "./public-resource-page";
 import { getPublicContentBySlug, type PublicContentFamily } from "./public-resource";
+import { pageRobots } from "./publication";
+import { SHARE_PICTURE } from "./share-picture";
 
 export async function getPublicContentMetadata({
   canonicalPrefix,
@@ -25,12 +27,14 @@ export async function getPublicContentMetadata({
     alternates: {
       canonical: `https://egghead.io${canonicalPath}`,
     },
+    robots: pageRobots(resource),
     openGraph: resource
       ? {
           title: resource.title,
           description: resource.description,
           url: `https://egghead.io${canonicalPath}`,
           type: "article",
+          images: [SHARE_PICTURE],
         }
       : undefined,
   };

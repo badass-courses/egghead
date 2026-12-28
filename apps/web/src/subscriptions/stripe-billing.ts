@@ -1,3 +1,4 @@
+import { isGuestIndividualMark } from "./guest-individual-mark";
 import { isGuestTeamMark, hasTeamMark } from "./team-fulfillment";
 import { PRO_PRODUCT } from "./public-offer";
 import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
@@ -72,7 +73,10 @@ export function normalizeStripeBillingSnapshot(
     ((billing.metadata["signup"] === undefined &&
       typeof billing.metadata["organizationId"] === "string" &&
       typeof billing.metadata["userId"] === "string") ||
-      isGuestTeamMark(billing.metadata, billing["livemode"]))
+      isGuestTeamMark(billing.metadata, billing["livemode"]) ||
+      // A native guest individual checkout: its row waits on fulfilment,
+      // never on a team handover.
+      isGuestIndividualMark(billing.metadata))
       ? { checkoutCreatedAt: billing.created }
       : {}),
     seats: getStripeSubscriptionQuantity(rawSubscription),

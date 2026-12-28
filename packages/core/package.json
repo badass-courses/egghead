@@ -4,11 +4,17 @@
   "type": "module",
   "exports": {
     "./course-access": "./src/course-access.ts",
+    "./lesson-access": "./src/lesson-access.ts",
+    "./publication": "./src/publication.ts",
     "./content-return": "./src/content-return.ts",
     "./membership-offer": "./src/membership-offer.ts",
+    "./own-plan": "./src/own-plan.ts",
     "./team-offer": "./src/team-offer.ts",
+    "./session-billing": "./src/session-billing.ts",
+    "./checkout-session": "./src/checkout-session.ts",
     "./team-session": "./src/team-session.ts",
     "./membership-request": "./src/membership-request.ts",
+    "./content-refresh": "./src/content-refresh.ts",
     "./erasure-read-indexes": "./src/erasure-read-indexes.ts",
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",
@@ -24,6 +30,7 @@
     "./workshops": "./src/workshops.ts",
     "./owner-timeline": "./src/owner-timeline.ts",
     "./egghead-tenant": "./src/egghead-tenant.ts",
+    "./rails-portal": "./src/rails-portal.ts",
     "./egghead-catalogue": "./src/egghead-catalogue.ts"
   },
   "scripts": {

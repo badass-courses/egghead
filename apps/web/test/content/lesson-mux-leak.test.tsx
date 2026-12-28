@@ -30,12 +30,14 @@ const h = vi.hoisted(() => {
     execute: vi.fn(),
     currentUser: vi.fn(),
     currentUserFromRequest: vi.fn(),
-    anonymousAccess: vi.fn(),
+    ready: vi.fn(),
+    cookies: vi.fn(),
+    headers: vi.fn(),
   };
 });
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/headers", () => ({ headers: h.headers, cookies: h.cookies }));
 vi.mock("next/navigation", () => ({
   notFound: () => {
     throw new Error("not-found");
@@ -56,10 +58,7 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: h.currentUser,
   getCurrentUserFromRequest: h.currentUserFromRequest,
 }));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: h.anonymousAccess,
-}));
+vi.mock("../../src/subscriptions/configuration", () => ({ subscriptionCheckoutReady: h.ready }));
 vi.mock("../../src/content/lesson-progress-read", () => ({
   getLessonProgressSnapshot: async () => ({}),
 }));
@@ -136,6 +135,9 @@ const PLAYBACK_ID = "SyntheticPlaybackId00leak";
 const LESSON_SLUG = "synthetic-pro-lesson";
 const COURSE_SLUG = "synthetic-course";
 const MUX_MARKERS = ["image.mux.com", "stream.mux.com", "mux.com/", PLAYBACK_ID];
+// A lesson that still plays from the host before Mux. Its address isn't signed either.
+const OLD_STREAM = "https://old-host.example/synthetic-stream/hls/synthetic-stream.m3u8";
+const oldVideoFields: Fields = { hlsUrl: OLD_STREAM };
 
 type Fields = Record<string, unknown>;
 
@@ -154,13 +156,13 @@ function lessonFields(
   };
 }
 
-const videoFields: Fields = {
+const muxVideoFields: Fields = {
   muxPlaybackId: PLAYBACK_ID,
   hlsUrl: `https://stream.mux.com/${PLAYBACK_ID}.m3u8`,
 };
 
 /* Answers each lesson query by shape, so old and new readers both work. */
-function serveDatabase(fields: Fields, parentCourse: boolean) {
+function serveDatabase(fields: Fields, parentCourse: boolean, videoFields = muxVideoFields) {
   const lesson = {
     id: "synthetic-lesson-id",
     type: "lesson",
@@ -225,6 +227,7 @@ function syntheticCourse(freeForever: boolean): CourseForPage {
     body: null,
     state: "published",
     visibilityState: null,
+    unlisted: false,
     access: "pro",
     instructorName: null,
     instructorImage: null,
@@ -359,7 +362,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.unstubAllEnvs();
   vi.stubGlobal("React", React);
-  h.anonymousAccess.mockResolvedValue({ canWatch: true });
+  h.ready.mockReturnValue(false);
+  h.headers.mockResolvedValue(new Headers());
   h.course.value = null;
 });
 
@@ -395,6 +399,74 @@ describe("a pro lesson refuses a denied viewer without naming its Mux stream", (
       expectNoMux(metadata);
     });
   }
+});
+
+describe("a paid lesson still makes a signed-out visitor its offer", () => {
+  const offers = [
+    // On egghead.io they sign in first, on the lesson itself.
+    { host: "https://egghead.io", cta: "login-or-subscribe", label: "Sign in or subscribe" },
+    { host: "https://egghead-web.example", cta: "pro-upgrade", label: "Get Pro" },
+  ];
+  for (const { host, cta, label } of offers) {
+    it(`${host}: lesson page, course lesson and embed`, async () => {
+      vi.stubEnv("EGGHEAD_RUNTIME", "production");
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", host);
+      h.ready.mockReturnValue(true);
+      asViewer("signed-out");
+      serveDatabase(lessonFields({ isProContent: true }), false);
+      const outputs = [await renderStandalone(), await renderEmbed()];
+      h.course.value = syntheticCourse(false);
+      serveDatabase(lessonFields({ isProContent: true }), true);
+      outputs.push(await renderCourseLesson());
+
+      for (const { page } of outputs) {
+        expect(page).toContain("This lesson is available with an active egghead membership.");
+        expect(page).toContain(`&quot;data-access-cta&quot;:&quot;${cta}&quot;`);
+        expect(page).toContain(cta === "pro-upgrade" ? "/pricing?checkout=individual" : "/login?");
+        expect(page).toContain(`>${label}</client-component>`);
+        expect(page).not.toContain("LessonMuxPlayer");
+        expectNoMux(page);
+      }
+    });
+  }
+});
+
+describe("an old stream reaches the Mux player only for a viewer with access", () => {
+  const oldLesson = (access: Fields) => lessonFields(access, "https://old-host.example/poster.png");
+
+  for (const viewer of ["signed-out", "signed-in-without-access", "member"] as const) {
+    it(`standalone, course lesson and embed pages, ${viewer}`, async () => {
+      asViewer(viewer);
+      const outputs = [];
+      serveDatabase(oldLesson({ isProContent: true }), false, oldVideoFields);
+      outputs.push(await renderStandalone(), await renderEmbed());
+      h.course.value = syntheticCourse(false);
+      serveDatabase(oldLesson({ isProContent: true }), true, oldVideoFields);
+      outputs.push(await renderCourseLesson());
+
+      for (const { page, metadata } of outputs) {
+        expect(metadata).not.toContain("synthetic-stream");
+        if (viewer === "member") {
+          expect(page).toContain('data-name="LessonMuxPlayer"');
+          expect(page).toContain(OLD_STREAM);
+        } else {
+          expect(page).toContain('data-video-state="gated"');
+          expect(page).not.toContain("LessonMuxPlayer");
+          expect(page).not.toContain("synthetic-stream");
+        }
+        expect(page).not.toContain("LessonHtmlVideo");
+      }
+    });
+  }
+
+  it("a free one plays signed out, whatever the browser holds", async () => {
+    asViewer("signed-out");
+    serveDatabase(oldLesson({ isProContent: false }), false, oldVideoFields);
+    expect((await renderStandalone()).page).toContain(OLD_STREAM);
+    expect((await renderEmbed()).page).toContain(OLD_STREAM);
+    expect(h.cookies).not.toHaveBeenCalled();
+    expect(h.headers).not.toHaveBeenCalled();
+  });
 });
 
 describe("a stored Mux poster in any spelling stays out of a denied render", () => {
@@ -469,12 +541,11 @@ describe("a free lesson keeps its poster and player for everyone", () => {
     });
   }
 
-  it("the anonymous three-lesson wall refuses the stream too", async () => {
+  it("embed, signed out", async () => {
     asViewer("signed-out");
-    h.anonymousAccess.mockResolvedValue({ canWatch: false });
     serveDatabase(lessonFields({ isProContent: false }), false);
-    const { page } = await renderStandalone();
-    expect(page).toContain("Sign in to keep learning");
-    expectNoMux(page);
+    const { page } = await renderEmbed();
+    expect(page).toContain('data-name="LessonMuxPlayer"');
+    expect(page).not.toContain("Access required");
   });
 });

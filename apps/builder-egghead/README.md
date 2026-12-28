@@ -143,8 +143,7 @@ $ pnpm db:seed
 
 ### Start the Local Dev Server
 
-1. `pnpm dev` to start the app on localhost in watch mode with inngest and
-   partykit
+1. `pnpm dev` to start the app on localhost in watch mode
 
 ### Create an Admin User
 

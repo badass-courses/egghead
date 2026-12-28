@@ -1,5 +1,6 @@
-// Copied verbatim from egghead-next src/pages/privacy.mdx at 992ec9a1.
-// Only the MDX layout wrapper is dropped; the copy is otherwise unchanged.
+// Copied from egghead-next src/pages/privacy.mdx at 992ec9a1, without the MDX layout
+// wrapper. The content owner approved the refund rule and the lines about account
+// updates on December 27, 2026; test/content/approved-wording.test.ts holds them.
 // Change the copy only with the content owner's approval.
 
 export const termsTitle = "Terms & Conditions";
@@ -51,7 +52,7 @@ We shall not be liable to you or to any third-party for any modification, price 
 
 ## Section 5: Products or Services
 
-Certain products or services may be available exclusively online through the website. These products or services may have limited quantities and are subject to return or exchange only according to our Return Policy.
+Certain products or services may be available exclusively online through the website. These products or services may have limited quantities and are subject to return or exchange only according to our Refund Policy.
 
 We have made every effort to display as accurately as possible the colors and images of our products that appear at the store. We cannot guarantee that your computer monitor’s display of any color will be accurate.
 
@@ -63,9 +64,9 @@ We do not warrant that the quality of any products, services, information, or ot
 
 We reserve the right to refuse any order you place with us. We may, in our sole discretion, limit or cancel quantities purchased per person, per household or per order. These restrictions may include orders placed by or under the same customer account, the same credit card, and/or orders that use the same billing and/or shipping address. In the event that we make a change to or cancel an order, we may attempt to notify you by contacting the e-mail and/or billing address/phone number provided at the time the order was made. We reserve the right to limit or prohibit orders that, in our sole judgment, appear to be placed by dealers, resellers or distributors.
 
-You agree to provide current, complete and accurate purchase and account information for all purchases made at our store. You agree to promptly update your account and other information, including your email address and credit card numbers and expiration dates, so that we can complete your transactions and contact you as needed.
+You agree to provide current, complete and accurate purchase and account information for all purchases made at our store. You agree to promptly update your account and other information, including your email address and credit card numbers and expiration dates, or ask us at support@egghead.io, so that we can complete your transactions and contact you as needed.
 
-For more detail, please review our Returns Policy.
+For more detail, please review our Refund Policy.
 
 ## Section 7: Optional Tools
 
@@ -158,13 +159,11 @@ Questions about the Terms of Service should be sent to us at support@egghead.io.
 
 ## Refund Policy
 
-Our refund policy lasts 30 days. If 30 days have gone by since your purchase, unfortunately we can’t offer you a refund or exchange.
+Our refund policy lasts 30 days. If 30 days have gone by since your purchase or last renewal, unfortunately we can’t offer you a refund or exchange.
 
 There are certain situations where only partial refunds are granted: (if applicable)
 
 Any item not in its original condition, is damaged or missing parts for reasons not due to our error.
-
-Any item that is returned more than 30 days after delivery
 
 ### Refunds (if applicable)
 
@@ -178,7 +177,7 @@ If you haven’t received a refund yet, first check your bank account again. The
 
 ### Sale items (if applicable)
 
-Only regular priced items may be refunded, unfortunately sale items cannot be refunded.
+The same rule applies to sale items: 30 days from the purchase or the last renewal.
 
 ## Privacy Policy
 

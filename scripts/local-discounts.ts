@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { getPPPDiscountPercent } from "@coursebuilder/commerce/parity-coupon";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { seedDiscounts, type CouponSeed } from "./discount-rows";
+import { seedDiscounts, type CouponSeed } from "./discounted-pro-rows";
 import mysql from "mysql2/promise";
 import { resolveAuthSecret } from "../apps/web/src/coursebuilder/auth-secret";
 import {

@@ -3,10 +3,9 @@ import { Suspense, use } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { PostPlayer } from '@/app/(content)/posts/_components/post-player'
-import { reprocessTranscript } from '@/app/(content)/posts/[slug]/edit/actions'
+import { VideoIsStuck } from '@/components/content/video-is-stuck'
 import { NewLessonVideoForm } from '@/components/resources-crud/new-lesson-video-form'
-import { env } from '@/env.mjs'
-import { useTranscript } from '@/hooks/use-transcript'
+import { useEditorVideo } from '@/hooks/use-editor-video'
 import {
 	Post,
 	POST_TYPES_WITH_VIDEO,
@@ -21,7 +20,7 @@ import {
 } from '@/lib/posts-query'
 import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
-import { api } from '@/trpc/react'
+import { TranscriptIsSlow } from '@/transcript-editor/transcript-dialog'
 import { getOGImageUrlForResourceAPI } from '@/utils/get-og-image-url-for-resource'
 import { RefreshCcw } from 'lucide-react'
 import type { UseFormReturn } from 'react-hook-form'
@@ -49,7 +48,6 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from '@coursebuilder/ui'
-import { useSocket } from '@coursebuilder/ui/hooks/use-socket'
 import { MetadataFieldState } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-state'
 import { MetadataFieldVisibility } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-visibility'
 import AdvancedTagSelectorWithPrimary from '@coursebuilder/ui/resources-crud/tag-selector-with-primary'
@@ -82,50 +80,15 @@ export const PostMetadataFormFields: React.FC<{
 		string | null | undefined
 	>(initialVideoResourceId)
 
-	const { data: videoResource, refetch } = api.videoResources.get.useQuery({
-		videoResourceId: videoResourceId,
-	})
+	const { videoResource, waitingFor, slow, failed, reprocess } =
+		useEditorVideo(videoResourceId)
+	const transcriptPending = waitingFor === 'transcript' && !slow
 
 	const [videoUploadStatus, setVideoUploadStatus] = React.useState<
 		'loading' | 'finalizing upload'
 	>('loading')
 
 	const [replacingVideo, setReplacingVideo] = React.useState(false)
-
-	const [transcript, setTranscript] = useTranscript({
-		videoResourceId,
-		initialTranscript: videoResource?.transcript,
-	})
-
-	useSocket({
-		room: videoResourceId,
-		host: env.NEXT_PUBLIC_PARTY_KIT_URL,
-		onMessage: async (messageEvent) => {
-			try {
-				const data = JSON.parse(messageEvent.data)
-
-				switch (data.name) {
-					case 'video.asset.ready':
-					case 'videoResource.created':
-						if (data.body.id) {
-							setVideoResourceId(data.body.id)
-						}
-
-						router.refresh()
-						refetch()
-						break
-					case 'transcript.ready':
-						setTranscript(data.body)
-						refetch()
-						break
-					default:
-						break
-				}
-			} catch (error) {
-				// nothing to do
-			}
-		},
-	})
 
 	const primaryTagImageUrl = post.tags?.find(
 		(tagRow) => tagRow.tagId === post.fields.primaryTagId,
@@ -153,9 +116,6 @@ export const PostMetadataFormFields: React.FC<{
 											setVideoUploadStatus('finalizing upload')
 											setVideoResourceId(videoResourceId)
 										}}
-										onVideoResourceCreated={(videoResourceId) =>
-											setVideoResourceId(videoResourceId)
-										}
 									/>
 									<Button
 										variant="ghost"
@@ -178,13 +138,15 @@ export const PostMetadataFormFields: React.FC<{
 												Replace Video
 											</Button>
 										</div>
-									) : videoResource ? (
-										<div className="bg-muted flex aspect-video h-full w-full items-center justify-center p-5">
-											video is {videoResource.state}
-										</div>
 									) : (
-										<div className="bg-muted flex aspect-video h-full w-full items-center justify-center p-5">
-											video is {videoUploadStatus}
+										<div className="bg-muted flex aspect-video h-full w-full flex-col items-center justify-center gap-3 p-5">
+											video is {videoResource?.state ?? videoUploadStatus}
+											{(failed || (waitingFor === 'video' && slow)) && (
+												<VideoIsStuck
+													state={videoResource?.state}
+													onReplace={() => setReplacingVideo(true)}
+												/>
+											)}
 										</div>
 									)}
 								</>
@@ -196,9 +158,6 @@ export const PostMetadataFormFields: React.FC<{
 									setVideoUploadStatus('finalizing upload')
 									setVideoResourceId(videoResourceId)
 								}}
-								onVideoResourceCreated={(videoResourceId) =>
-									setVideoResourceId(videoResourceId)
-								}
 							/>
 						)}
 					</Suspense>
@@ -401,10 +360,8 @@ export const PostMetadataFormFields: React.FC<{
 											variant="ghost"
 											size="icon"
 											type="button"
-											onClick={async (event) => {
-												event.preventDefault()
-												await reprocessTranscript({ videoResourceId })
-											}}
+											onClick={reprocess}
+											disabled={transcriptPending || failed}
 											title="Reprocess"
 										>
 											<RefreshCcw className="w-3" />
@@ -417,8 +374,13 @@ export const PostMetadataFormFields: React.FC<{
 							</TooltipProvider>
 						)}
 					</div>
+					{waitingFor === 'transcript' && slow && (
+						<TranscriptIsSlow transcript={videoResource.transcript} />
+					)}
 					<ReactMarkdown className="prose prose-sm dark:prose-invert before:from-background before:bg-linear-to-t relative mt-3 h-48 max-w-none overflow-hidden before:absolute before:bottom-0 before:left-0 before:z-10 before:h-24 before:w-full before:to-transparent before:content-[''] md:h-auto md:before:h-0">
-						{transcript ? transcript : 'Transcript Processing'}
+						{waitingFor && !slow
+							? 'Transcript Processing'
+							: videoResource.transcript || 'No transcript'}
 					</ReactMarkdown>
 				</div>
 			)}

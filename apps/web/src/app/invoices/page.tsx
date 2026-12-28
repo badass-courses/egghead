@@ -35,8 +35,9 @@ export default function InvoicesPage() {
         <MembershipReceipts />
       </Suspense>
       <p>
-        Need a workshop receipt, an older invoice, or help finding the billing option? Email{" "}
-        <SupportEmail /> with the purchase date if you know it. Please leave out card details.
+        Has your membership ended, or do you need a receipt for a workshop or another one-time
+        purchase? Email <SupportEmail /> with the purchase date if you know it. Please leave out
+        card details.
       </p>
     </RecoveryPage>
   );

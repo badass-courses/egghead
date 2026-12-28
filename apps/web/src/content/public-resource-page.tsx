@@ -3,8 +3,10 @@ import Image from "next/image";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
 
+import { isHlsStream } from "./hls-stream";
 import { MarkdownContent } from "./markdown-content";
 import type { PublicContentResource } from "./public-resource";
+import { PublicStreamPlayer } from "./public-stream-player";
 
 export async function PublicContentPage({
   eyebrow,
@@ -15,17 +17,22 @@ export async function PublicContentPage({
 }) {
   "use cache";
 
+  const videoUrl = resource.videoHlsUrl ?? resource.videoDashUrl;
+  const poster = resource.thumbnailUrl ?? resource.imageUrl;
+
   return (
     <Container as="main" size="narrow">
       <SectionHeader description={resource.description} eyebrow={eyebrow} title={resource.title} />
-      {resource.videoHlsUrl || resource.videoDashUrl ? (
+      {videoUrl && isHlsStream(videoUrl) ? (
+        <PublicStreamPlayer key={videoUrl} poster={poster} src={videoUrl} title={resource.title} />
+      ) : videoUrl ? (
         <video
           aria-label={`${resource.title} video`}
           className="egghead-video breakout"
           controls
-          poster={resource.thumbnailUrl ?? resource.imageUrl ?? undefined}
+          poster={poster ?? undefined}
           preload="metadata"
-          src={resource.videoHlsUrl ?? resource.videoDashUrl ?? undefined}
+          src={videoUrl}
         >
           <track kind="captions" />
         </video>

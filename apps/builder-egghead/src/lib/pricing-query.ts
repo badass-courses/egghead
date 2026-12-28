@@ -12,7 +12,7 @@ import {
 	type FormatPricesForProductOptions,
 } from '@coursebuilder/commerce/types'
 
-import { getProducts } from './products-query'
+import { getProducts } from './products-read'
 
 export async function getPricingData(
 	options: Partial<FormatPricesForProductOptions>,

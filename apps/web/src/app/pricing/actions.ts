@@ -128,6 +128,7 @@ export async function startNativeSignup(formData: FormData) {
   await deferSignupStart(
     {
       emailNormalized: accepted.emailNormalized,
+      press: accepted.press,
       plan,
       origin: getSiteUrl(),
       ...(quote ? { quote } : {}),

@@ -33,6 +33,8 @@ export type RetiredRoute = {
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
 import contentGaps from "./content-gap-redirects.json";
+import { COURSE_HOME_LINKS } from "./course-home-links";
+import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
 // Finite public content gaps captured from the live sitemaps and 720h request
 // paths on 2026-11-30. The public proxy uses this lookup after Next's existing
@@ -55,6 +57,46 @@ export function contentGapDestination(pathname: string): string | undefined {
   return contentGapRedirects.get(path);
 }
 
+// The proxy sends these, not a Next redirect: Next copies the whole query to
+// the destination, and these are other sites.
+export function courseHomeDestination(pathname: string): string | undefined {
+  return COURSE_HOME_LINKS.get(pathname.endsWith("/") ? pathname.slice(0, -1) : pathname);
+}
+
+// Use the final lesson URL here. A root lesson slug can redirect again to its course.
+const movedPages = new Map<string, string>([
+  [
+    "/create-interactive-ai-tools-with-claude-codes-askuserquestion~vlf9f",
+    "/claude-code-is-a-platform-not-an-app~vlf9f",
+  ],
+  [
+    "/create-a-table-component-with-shadcn-and-tanstack-table~tpbzo",
+    "/headless-mobile-friendly-data-tables-with-tanstack-table-and-react~hrp4w/display-tabular-data-in-react-with-tanstack-table~tpbzo",
+  ],
+  [
+    "/grab-and-open-urls~51odm",
+    "/get-started-with-vimium~3t5f7/grab-and-open-urls-with-vimium~51odm",
+  ],
+  [
+    "/write-a-proprety-based-check-with-type-script-and-fast-check~3cxqa",
+    "/write-a-property-based-test-with-type-script-and-fast-check~3cxqa",
+  ],
+  [
+    "/control-ai-claude-skills-output-with-examples~vuns3",
+    "/the-essential-guide-to-claude-code-skills~7349k/control-claude-skills-output-with-references-and-examples~vuns3",
+  ],
+  [
+    "/secure-your-skills-with-custom-pre-tool-hooks~dhqko",
+    "/the-essential-guide-to-claude-code-skills~7349k/secure-your-claude-skills-with-custom-pre-tool-use-hooks~dhqko",
+  ],
+  ["/i/kent-c-dodds/atom.xml", "/i/kent-c-dodds/rss.xml"],
+]);
+
+export function movedPageDestination(pathname: string): string | undefined {
+  const path = pathname.replaceAll(/%7e/gi, "~").toLowerCase();
+  return movedPages.get(path.endsWith("/") ? path.slice(0, -1) : path);
+}
+
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
 
 // beforeFiles rewrites that serve content from another route (no 410). The
@@ -66,6 +108,10 @@ export const CONTENT_REWRITES: readonly ContentRewrite[] = [
   ...FEED_RSS_SUFFIX_REWRITES,
 ];
 
+// Leave these six paths to the proxy so they skip the old workshop slug and drop the query.
+const pastWorkshops = "(?:claude-code(?:/boss)?|cursor(?:/team)?|codex|software-factory)";
+const workshopId = `:id((?!${pastWorkshops}/?$)[^/]+)`;
+
 export const LEGACY_REDIRECTS = [
   // Workshops: egghead-next served /workshop/<id>; CourseBuilder serves /workshops/<id>.
   { id: "live-events", source: "/live-events", destination: "/workshops" },
@@ -73,17 +119,16 @@ export const LEGACY_REDIRECTS = [
   { id: "workshop-email", source: "/workshop/email", destination: "/workshops" },
   {
     id: "workshop-subpage",
-    source: "/workshop/:id/:page(boss|team)",
+    source: `/workshop/${workshopId}/:page(boss|team)`,
     destination: "/workshops/:id",
   },
   { id: "workshop-thanks", source: "/workshop/:id/thanks", destination: "/workshops/:id/thanks" },
-  { id: "workshop", source: "/workshop/:id", destination: "/workshops/:id" },
+  { id: "workshop", source: `/workshop/${workshopId}`, destination: "/workshops/:id" },
   {
     // Any other /workshop/<id>/* path keeps its workshop id. Invoices,
     // power-user reference pages and their keyframe images stay separate.
     id: "workshop-fallback",
-    source:
-      "/workshop/:id((?!invoice(?:/|$))[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)",
+    source: `/workshop/:id((?!invoice(?:/|$)|${pastWorkshops}/?$)[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)`,
     destination: "/workshops/:id",
     temporary: true,
   },
@@ -99,7 +144,6 @@ export const LEGACY_REDIRECTS = [
   { id: "instructor-dashboard", source: "/instructor", destination: "/profile" },
   { id: "update-billing", source: "/update_billing.html", destination: "/profile" },
   { id: "confirm", source: "/confirm", destination: "/profile" },
-  { id: "confirmed", source: "/confirmed", destination: "/profile" },
   { id: "confirm-membership", source: "/confirm/membership", destination: "/profile" },
   { id: "team-invite", source: "/team-invite/:token", destination: "/team/invite/:token" },
   { id: "team-rails", source: "/team/:rest((?!invite/).+)", destination: "/team" },
@@ -127,6 +171,40 @@ export const LEGACY_REDIRECTS = [
   { id: "browse", source: "/browse/:all*", destination: "/q" },
   // Instructor pages are search placeholders until an instructor page exists.
   { id: "instructors", source: "/instructors", destination: "/q", temporary: true },
+  // Search finds an instructor by name, so an address that no longer spells the
+  // name needs a rule. "kentcdodds" still does, so it has none.
+  {
+    id: "former-instructor-hiroko-nishimura",
+    source: `/instructors/:former(${formerInstructorSlugPattern("hiroko-nishimura")})/:rest((?!feed(?:$|[./])).+)?`,
+    destination: "/q?instructor=hiroko-nishimura",
+    temporary: true,
+  },
+  {
+    id: "former-instructor-resources-hiroko-nishimura",
+    source: `/q/resources-by-:former(${formerInstructorSlugPattern("hiroko-nishimura")})`,
+    destination: "/q?instructor=hiroko-nishimura",
+  },
+  {
+    id: "former-instructor-topic-hiroko-nishimura",
+    source: `/q/:topic([^/]+?)-resources-by-:former(${formerInstructorSlugPattern("hiroko-nishimura")})`,
+    destination: "/q?q=:topic&instructor=hiroko-nishimura",
+  },
+  {
+    id: "former-instructor-matias-hernandez",
+    source: `/instructors/:former(${formerInstructorSlugPattern("matias-hernandez")})/:rest((?!feed(?:$|[./])).+)?`,
+    destination: "/q?instructor=matias-hernandez",
+    temporary: true,
+  },
+  {
+    id: "former-instructor-resources-matias-hernandez",
+    source: `/q/resources-by-:former(${formerInstructorSlugPattern("matias-hernandez")})`,
+    destination: "/q?instructor=matias-hernandez",
+  },
+  {
+    id: "former-instructor-topic-matias-hernandez",
+    source: `/q/:topic([^/]+?)-resources-by-:former(${formerInstructorSlugPattern("matias-hernandez")})`,
+    destination: "/q?q=:topic&instructor=matias-hernandez",
+  },
   {
     id: "instructor",
     source: "/instructors/:instructor",
@@ -265,9 +343,76 @@ export const LEGACY_REDIRECTS = [
   // /playlists/new is retired below, so the alias skips it.
   { id: "playlist", source: "/playlists/:slug((?!new$)[^/]+)", destination: "/courses/:slug" },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
+  { id: "series", source: "/series/:slug", destination: "/courses/:slug" },
   { id: "rails-article-index", source: "/articles", destination: "/blog" },
+  // Articles that were never imported go to related resources for now. The
+  // open-source one was: it only has a new address.
+  {
+    id: "old-article-new-to-angularjs",
+    source: "/articles/new-to-angularjs-start-learning-here",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-coding-screencast",
+    source: "/articles/recording-a-great-coding-screencast",
+    destination: "/q?q=screencast",
+    temporary: true,
+  },
+  {
+    id: "old-article-angularjs-directive",
+    source: "/articles/an-introduction-to-the-angularjs-directive-part-1",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-react-flux",
+    source: "/articles/gentle-introduction-to-the-react-flux-architecture",
+    destination: "/q/flux",
+    temporary: true,
+  },
+  {
+    id: "old-article-angularjs-cheat-sheets",
+    source:
+      "/articles/angularjs-core-services-directive-definition-object-and-ui-router-cheat-sheets",
+    destination: "/q/angularjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-open-source",
+    source: "/articles/get-started-contributing-to-javascript-open-source",
+    destination: "/get-started-contributing-to-java-script-open-source~wxufb",
+  },
+  {
+    id: "old-article-mastering-react",
+    source: "/articles/mastering-react-on-egghead-io",
+    destination: "/q/react",
+    temporary: true,
+  },
+  {
+    id: "old-article-callbags-rxjs",
+    source: "/articles/comparing-callbags-to-rxjs-for-reactive-programming",
+    destination: "/q/rxjs",
+    temporary: true,
+  },
+  {
+    id: "old-article-redux-sagas",
+    source: "/articles/async-actions-with-redux-sagas",
+    destination: "/q/redux",
+    temporary: true,
+  },
+  {
+    id: "old-article-what-is-state",
+    source: "/articles/what-is-state-why-do-i-need-to-manage-it",
+    destination: "/q?q=state+management",
+    temporary: true,
+  },
   // /articles/<slug> and any Rails subpage under it (edit, versions, ...).
   { id: "rails-article", source: "/articles/:slug/:rest*", destination: "/blog/:slug" },
+
+  // Neither the old site nor this one had these, but visitors type them.
+  { id: "contact-us", source: "/contact-us", destination: "/contact" },
+  { id: "contactus", source: "/contactus", destination: "/contact" },
 
   { id: "sitemap-gz", source: "/sitemap.xml.gz", destination: "/sitemap.xml" },
 ] as const satisfies readonly LegacyRedirect[];
@@ -494,6 +639,12 @@ export function retiredRouteDestination(id: string) {
 // query in its server component payload even when the page ignores params.
 // Only these exact paths are recovery links. Keep other workshops untouched.
 const recoveryLinks = [
+  { source: "(?:terms|privacy-policy|terms-of-service|terms-of-use)", to: "/privacy" },
+  { source: "invoice(?:/.+)?", to: "/invoices" },
+  { source: "transaction_receipt(?:/.+)?", to: "/invoices" },
+  { source: "email-change-request(?:/.+)?", to: "/profile" },
+  { source: "gifts(?:/(?!claim(?:/|$)).+)?", to: "/gifts/claim" },
+  { source: `workshop/${pastWorkshops}`, to: "/workshops" },
   { source: "(?:invoices|workshop/(?:(?:claude-code|cursor)/)?invoice)/[^/]+", to: "/invoices" },
   { source: "gifts/claim/[^/]+", to: "/gifts/claim" },
   { source: "account-ownership-transfer/[^/]+", to: "/account-ownership-transfer" },
@@ -511,7 +662,7 @@ export function recoveryDestination(pathname: string, query: URLSearchParams, is
   for (const { pattern, to } of recoveryLinks) {
     if (pattern.test(pathname)) return to;
   }
-  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1).toLowerCase() : pathname;
+  const normalized = (pathname.endsWith("/") ? pathname.slice(0, -1) : pathname).toLowerCase();
   const page = recoveryPages.find((path) => path === normalized);
   if (!page) return null;
   if (pathname !== page) return page;
@@ -519,11 +670,38 @@ export function recoveryDestination(pathname: string, query: URLSearchParams, is
   return query.size ? page : null;
 }
 
+// Mail sent before the move links to these two pages, with the reader's contact
+// ID in the query. The old app still does the work, on this host. A redirect in
+// Next's config would run before the proxy and could not set the headers that
+// keep the ID out of caches and referrers.
+export const OLD_MAIL_ORIGIN = "https://beta.egghead.io";
+const oldMailPages = ["unsubscribed", "confirmed"];
+const oldMailPattern = new RegExp(`^/(${oldMailPages.join("|")})/?$`, "i");
+
+// Mail about a workshop links to its invoice, which the old app still shows. It
+// takes only this shape of ID (isChargeId in egghead-next) and sends every other
+// address back to this site, so those must stay with the recovery links.
+const oldInvoicePattern = /^\/(workshop\/(?:(?:claude-code|cursor)\/)?invoice)\/([^/]+)\/?$/i;
+const chargeIdPattern = /^(?:ch|py)_[A-Za-z0-9]+$/;
+
+/** The same page on the old app. `search` is passed on as it came, but an invoice has none. */
+export function oldMailDestination(pathname: string, search: string) {
+  const page = oldMailPattern.exec(pathname)?.[1]?.toLowerCase();
+  if (page) return `${OLD_MAIL_ORIGIN}/${page}${search}`;
+  const [, invoice, id] = oldInvoicePattern.exec(pathname) ?? [];
+  if (!invoice || !id || !chargeIdPattern.test(id)) return null;
+  return `${OLD_MAIL_ORIGIN}/${invoice.toLowerCase()}/${id}`;
+}
+
 // Keep the generic slash redirect after the specific legacy twins. It must
 // never copy an ID or old query into a cached Location before the proxy runs.
 // Next matches case-insensitively, so the proxy normalizes case siblings too.
 const proxySlashPaths = [
   "forever",
+  ...oldMailPages,
+  ...Array.from(movedPages.keys(), (path) =>
+    path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),
+  ),
   ...recoveryLinks.map(({ source }) => source),
   ...recoveryPages.map((path) => path.slice(1)),
 ].join("|");
