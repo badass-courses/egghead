@@ -165,24 +165,8 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   // An old classic link means plain pricing. It can't loop: on the apex, no
   // signup email points here (native-signup-start.ts).
   const plain = selector === undefined || selector === "classic";
-  if (teamsOpen && plain && !query["session_id"]) {
-    return (
-      <section className={subscriptionPanelClassName}>
-        <h1 className="text-center text-3xl font-black">Choose your membership</h1>
-        <Link
-          className="text-center underline"
-          href={individualPricing(individualPlan(query["plan"]), "start", returnTo)}
-        >
-          Individual Pro
-        </Link>
-        <Link className="text-center underline" href={TEAM_PRICING}>
-          Team Pro
-        </Link>
-      </section>
-    );
-  }
-  if (!team && individual && selector !== "individual" && !(apex && plain))
-    return <ClosedMembershipPricing />;
+  const forOne = selector === "individual" || (teamsOpen && plain);
+  if (!team && individual && !forOne && !(apex && plain)) return <ClosedMembershipPricing />;
   if (typeof query["session_id"] === "string")
     redirect(checkoutConfirmation(query["session_id"], returnTo));
   const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
@@ -202,7 +186,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     checkoutAvailable && process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1";
   const guestDiscountsAvailable = discountsAvailable && !team && nativeSignup;
   const country =
-    (discountsAvailable && user?.id && selector === "individual") || guestDiscountsAvailable
+    (discountsAvailable && user?.id && forOne) || guestDiscountsAvailable
       ? discountCountry(await headers())
       : null;
   const teamRegion = team ? teamCountry(await headers()) : "";
@@ -407,6 +391,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           </p>
         </div>
       )}
+      {showsPlans && teamsOpen ? (
+        <p className="text-center font-semibold">
+          {team ? "Just for you? " : "Buying for a team? "}
+          <Link
+            className="underline"
+            href={team ? individualPricing(requested, "start", returnTo) : TEAM_PRICING}
+          >
+            {team ? "See individual plans" : "See Team Pro plans"}
+          </Link>
+        </p>
+      ) : null}
     </section>
   );
 }
