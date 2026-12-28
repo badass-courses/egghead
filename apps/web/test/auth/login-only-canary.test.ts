@@ -3251,13 +3251,13 @@ async function clickJoin(
   return again ? clickJoin(form, claim, origin, requestBase, again) : response;
 }
 /** One join request as the browser sends it, and what it answers; nothing follows. */
-async function joinOnce(form: Record<string, string>) {
+async function joinOnce(form: Record<string, string>, origin = BASE) {
   const { NextRequest } = await import("next/server");
   const { POST } = await import("../../src/app/team/invite/join/route");
   return POST(
     new NextRequest(`${BASE}/team/invite/join`, {
       method: "POST",
-      headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
+      headers: { origin, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(form),
     }),
   );
@@ -3380,6 +3380,8 @@ it("team invite: the join button's first request, sent up to three times, spends
   expect([...fixture.tokens.keys()]).toEqual(rows);
   expect(joinRows()).toHaveLength(1);
   await Promise.all(places.map((finish) => finish?.() ?? Promise.resolve()));
+  // Another site's form isn't even sent back.
+  expect((await joinOnce({ t, invite: token }, "https://evil.example.test")).status).toBe(403);
   const claim = creatingClaim();
   const marked = "/team/invite/join?again=1";
   // Another site can't get in by setting the marker itself.
