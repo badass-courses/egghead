@@ -262,6 +262,18 @@ it("fulfilment asks routing again: Rails alive since the start refuses the paid 
   // Per buyer: still lapsed clears, alive again refuses.
   expect(outcomes).toEqual([false, true, false, true]);
 });
+it("an ended plan that still owes refuses with its own reason, without asking routing", async () => {
+  const stripe = stripeWith([railsPlan]);
+  Object.assign(stripe.invoices, {
+    list: async (query: { status: string }) => ({
+      data: query.status === "open" ? [{ id: "in_open" }] : [],
+      has_more: false,
+    }),
+  });
+  const read = { readers: () => readers({ failSuppression: true }), now };
+  expect(await checkoutBilling(stripe, email, guest, read)).toEqual({ refused: "owes" });
+  expect(await checkoutBillingRefused(stripe, email, guest, read)).toBe(true);
+});
 it("no egghead history never consults routing", async () => {
   const failing = readers({ failSuppression: true });
   expect(
@@ -326,16 +338,16 @@ it.each([
   "10 old customers: the %s start refuses, reserving its customer's slot",
   async (_name, buyer, account) => {
     const clear = () => readers({ hits: lapsedHit, ...account });
-    expect(await checkoutBilling(historyOf(10), email, buyer, { readers: clear, now })).toBe(
-      "refused",
-    );
+    expect(await checkoutBilling(historyOf(10), email, buyer, { readers: clear, now })).toEqual({
+      refused: "stripe-history",
+    });
   },
 );
 it("the read ceiling is unchanged: 11 customers at fulfilment refuse", async () => {
   const clear = () => readers({ hits: lapsedHit });
   expect(
     await checkoutBilling(historyOf(10, paidOnNew), email, guest, { ...onNew, readers: clear }),
-  ).toBe("refused");
+  ).toEqual({ refused: "stripe-history" });
 });
 it("a signed-in start with its own customer reserves nothing", async () => {
   const account = readers({ hits: lapsedHit, ...own });
@@ -377,7 +389,8 @@ it("a stamped fulfilment routes even when the history now reads none", async () 
       checkoutBilling(stripe, email, signedIn, { ...read, stamped: true, readers: () => routed }),
     ),
   );
-  expect(answers).toEqual(["refused", "refused", "lapsed"]);
+  const refused = { refused: "stripe-history" };
+  expect(answers).toEqual([refused, refused, "lapsed"]);
   // Unstamped, the same read is an ordinary checkout and never routes.
   const failing = readers({ failSuppression: true });
   expect(await checkoutBilling(stripe, email, signedIn, { ...read, readers: () => failing })).toBe(

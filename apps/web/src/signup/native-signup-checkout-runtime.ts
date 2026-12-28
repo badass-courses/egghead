@@ -12,6 +12,7 @@ import {
 import {
   checkoutSupportReference,
   FixedMessageError,
+  reportCheckoutRefused,
   reportSubscriptionAlert,
 } from "../subscriptions/alerts";
 import {
@@ -22,7 +23,7 @@ import { getActiveMembershipProduct, getMembershipServices } from "../subscripti
 import { verifyHostedMembershipPrice } from "../subscriptions/checkout";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import {
-  checkoutBillingRefused,
+  checkoutBilling,
   runtimeLapsedReturnerReaders,
   type LapsedReturnerReaders,
 } from "../subscriptions/lapsed-returner";
@@ -358,8 +359,17 @@ export function signupSessionPorts(
       return expireLocalSignupSession(stripe, sessionId);
     },
     // Ended-only history clears only when routing's checks clear it again here.
-    billingElsewhere: (emailNormalized) =>
-      checkoutBillingRefused(stripe, emailNormalized, { kind: "guest" }, { readers }),
+    billingElsewhere: async (emailNormalized) => {
+      const billing = await checkoutBilling(
+        stripe,
+        emailNormalized,
+        { kind: "guest" },
+        { readers },
+      );
+      if (typeof billing !== "object") return false;
+      reportCheckoutRefused("billing-elsewhere", billing.refused);
+      return true;
+    },
     ...store,
     alert: (code, sessionId) =>
       reportSubscriptionAlert(code, { reference: checkoutSupportReference(sessionId) }),
