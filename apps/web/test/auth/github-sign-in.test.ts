@@ -1237,7 +1237,7 @@ describe("with either GitHub setting missing", () => {
       await import("../../src/coursebuilder/auth-config");
     expect([isGithubAuthConfigured(), isGithubConnectAvailable()]).toEqual([false, false]);
     const callback = await request(new Map(), `callback/github?code=${CODE}`);
-    expect(callback.headers.get("location")).toBe(`${BASE}/login?error=Configuration`);
+    expect(callback.headers.get("location")).toBe(`${BASE}/login`);
     expect(db.sql).toEqual([]);
   });
 });
@@ -1341,7 +1341,7 @@ describe("beta keeps its own GitHub sign-in", () => {
     vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
     vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
   });
-  it("links a matched member and asks GitHub for no state", async () => {
+  it("links a matched member", async () => {
     const jar: Jar = new Map();
     const { authorize, location } = await signIn(jar);
     expect([...authorize.searchParams.keys()].toSorted()).toEqual([
@@ -1351,6 +1351,7 @@ describe("beta keeps its own GitHub sign-in", () => {
       "redirect_uri",
       "response_type",
       "scope",
+      "state",
     ]);
     expect(location).toBe(`${BASE}/profile`);
     expect(await sessionUser(jar)).toBe("member");

@@ -7,6 +7,8 @@ settings:
 overrides:
   '@internationalized/date': 3.12.2
   '@coursebuilder/next>next': 16.5.3
+  '@coursebuilder/next>next-auth': 5.0.0-beta.32
+  '@coursebuilder/ui>@auth/core': 0.41.3
 
 patchedDependencies:
   '@coursebuilder/adapter-drizzle@3.1.3': e22331dbcfec4cf8835833caa627719b3b2344a51487a946e6fe1566b119902d
@@ -30,13 +32,13 @@ importers:
         version: 0.1.6(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
       '@coursebuilder/next':
         specifier: 0.0.42
-        version: 0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)
+        version: 0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)
       '@coursebuilder/server':
         specifier: 0.2.3
         version: 0.2.3(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
       '@coursebuilder/ui':
         specifier: 2.5.5
-        version: 2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@4.0.0)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.9.3)(ws@8.20.1)
+        version: 2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@4.0.0)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.9.3)(ws@8.20.1)
       '@coursebuilder/utils':
         specifier: 1.1.6
         version: 1.1.6(@babel/runtime@7.29.7)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
@@ -120,8 +122,8 @@ importers:
         specifier: ^1.42.1
         version: 1.61.0(@types/react@19.2.7)(react@19.2.3)
       '@auth/core':
-        specifier: 0.37.2
-        version: 0.37.2(nodemailer@6.10.1)
+        specifier: 0.41.3
+        version: 0.41.3
       '@aws-sdk/client-s3':
         specifier: ^3.525.0
         version: 3.1065.0
@@ -151,7 +153,7 @@ importers:
         version: 0.1.3(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       '@coursebuilder/next':
         specifier: 0.0.42
-        version: 0.0.42(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next-auth@5.0.0-beta.25(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)(zod@4.4.3)
+        version: 0.0.42(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next-auth@5.0.0-beta.32(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)(zod@4.4.3)
       '@coursebuilder/nodash':
         specifier: 0.0.3
         version: 0.0.3
@@ -160,7 +162,7 @@ importers:
         version: 0.2.3(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)
       '@coursebuilder/ui':
         specifier: 2.5.5
-        version: 2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@3.11.5)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.4.5)(ws@8.20.1)
+        version: 2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@3.11.5)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.4.5)(ws@8.20.1)
       '@coursebuilder/utils':
         specifier: 1.1.6
         version: 1.1.6(@babel/runtime@7.29.7)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)
@@ -321,8 +323,8 @@ importers:
         specifier: 16.5.3
         version: 16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       next-auth:
-        specifier: 5.0.0-beta.25
-        version: 5.0.0-beta.25(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3)
+        specifier: 5.0.0-beta.32
+        version: 5.0.0-beta.32(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
       next-axiom:
         specifier: 1.9.1
         version: 1.9.1(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
@@ -332,9 +334,6 @@ importers:
       next-themes:
         specifier: ^0.3
         version: 0.3.0(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
-      nodemailer:
-        specifier: ^6.7.2
-        version: 6.10.1
       nuqs:
         specifier: ^2.2.3
         version: 2.8.9(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
@@ -502,8 +501,8 @@ importers:
   apps/web:
     dependencies:
       '@auth/core':
-        specifier: 0.37.2
-        version: 0.37.2(nodemailer@6.10.1)
+        specifier: 0.41.3
+        version: 0.41.3
       '@coursebuilder/adapter-drizzle':
         specifier: 3.1.3
         version: 3.1.3(patch_hash=e22331dbcfec4cf8835833caa627719b3b2344a51487a946e6fe1566b119902d)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(drizzle-orm@0.36.0(@opentelemetry/api@1.9.1)(@planetscale/database@1.19.0)(@types/pg@8.15.6)(@types/react@19.2.7)(mysql2@3.22.5(@types/node@20.19.42))(pg@8.21.0)(react@19.2.3))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
@@ -518,7 +517,7 @@ importers:
         version: 1.0.8(@opentelemetry/api@1.9.1)(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(typescript@5.9.3)
       '@coursebuilder/next':
         specifier: 0.0.42
-        version: 0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)
+        version: 0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)
       '@coursebuilder/utils':
         specifier: 1.1.6
         version: 1.1.6(@babel/runtime@7.29.7)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
@@ -565,8 +564,8 @@ importers:
         specifier: 16.5.3
         version: 16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       next-auth:
-        specifier: 5.0.0-beta.25
-        version: 5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3)
+        specifier: 5.0.0-beta.32
+        version: 5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
       react:
         specifier: 19.2.3
         version: 19.2.3
@@ -885,12 +884,12 @@ packages:
     peerDependencies:
       react: ^16.8.0 || ^17.0.0 || ^18.0.0
 
-  '@auth/core@0.37.2':
-    resolution: {integrity: sha512-kUvzyvkcd6h1vpeMAojK2y7+PAV5H+0Cc9+ZlKYDFhDY31AlvsB+GW5vNO4qE3Y07KeQgvNO9U0QUx/fN62kBw==}
+  '@auth/core@0.41.3':
+    resolution: {integrity: sha512-sJ3JMHHkXMD3aOjopv7mOBTO1Ocw4b0fAEXJBz6k7YHLpYQI6C40jCUPc5fNvUKxXRXNE1/sRISA15UrwWJBTw==}
     peerDependencies:
       '@simplewebauthn/browser': ^9.0.1
       '@simplewebauthn/server': ^9.0.2
-      nodemailer: ^6.8.0
+      nodemailer: ^7.0.7 || ^8.0.5
     peerDependenciesMeta:
       '@simplewebauthn/browser':
         optional: true
@@ -1320,7 +1319,7 @@ packages:
     resolution: {integrity: sha512-deI9whtfjFLWONrR5HkDVC+liEkzsj4DZLbascoE4DbuXuMNXq64j8EyrifQ1B8qycFbp8tva+elIp2yqRlu4Q==}
     peerDependencies:
       next: 16.5.3
-      next-auth: 5.0.0-beta.25
+      next-auth: 5.0.0-beta.32
       react: 19.2.3
 
   '@coursebuilder/nodash@0.0.3':
@@ -5929,9 +5928,6 @@ packages:
   '@types/cookie@0.4.1':
     resolution: {integrity: sha512-XW/Aa8APYr6jSVVA1y/DEIZX0/GMKLEVekNG727R8cs56ahETkRAy/3DR7+fJyh7oUgGwNQaRfXCun0+KbWY7Q==}
 
-  '@types/cookie@0.6.0':
-    resolution: {integrity: sha512-4Kh9a6B2bQciAhf7FSuMRRkUWecJgJu9nPnx3yzpsfXX/c50REIqpHY4C82bXP90qrLtXtkDxTZosYO3UpOwlA==}
-
   '@types/cors@2.8.19':
     resolution: {integrity: sha512-mFNylyeyqN93lfe/9CSxOGREz8cpzAhH+E93xJ4xWQf62V8sQ/24reV2nyzUWM6H6Xji+GGHpkbLe7pVoUEskg==}
 
@@ -8650,9 +8646,6 @@ packages:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
 
-  jose@5.10.0:
-    resolution: {integrity: sha512-s+3Al/p9g32Iq+oqXxkW//7jk2Vig6FF1CFqzVXoTUXt2qz89YWbL+OwS17NFYEvxC35n0FKeGO2LGYSxeM2Gg==}
-
   jose@6.2.13:
     resolution: {integrity: sha512-7TIg10ZE1x82YediN+lcrPNvGMKge9yFHQD+Qho/b8y2adfugU3AsvvHfxV0fzyFllT6l9xCjf4RWY9g/Z9PJQ==}
 
@@ -9378,14 +9371,14 @@ packages:
   neo-async@2.6.2:
     resolution: {integrity: sha512-Yd3UES5mWCSqR+qNT93S3UoYUkqAZ9lLg8a7g9rimsWmYGK8cVToA4/sF3RrshdyV3sAGMXVUmpMYOw+dLpOuw==}
 
-  next-auth@5.0.0-beta.25:
-    resolution: {integrity: sha512-2dJJw1sHQl2qxCrRk+KTQbeH+izFbGFPuJj5eGgBZFYyiYYtvlrBeUw1E/OJJxTRjuxbSYGnCTkUIRsIIW0bog==}
+  next-auth@5.0.0-beta.32:
+    resolution: {integrity: sha512-CGlChIEWZ6LltNVxrE5yiySMID+Idpmry47JYA5lLwgD8Sx02a8M65VL0TWVz9nbnOioS/tCW/rP/0+mE7Qp4Q==}
     peerDependencies:
       '@simplewebauthn/browser': ^9.0.1
       '@simplewebauthn/server': ^9.0.2
-      next: ^14.0.0-0 || ^15.0.0-0
-      nodemailer: ^6.6.5
-      react: ^18.2.0 || ^19.0.0-0
+      next: ^14.0.0-0 || ^15.0.0 || ^16.0.0
+      nodemailer: ^7.0.7 || ^8.0.5
+      react: ^18.2.0 || ^19.0.0
     peerDependenciesMeta:
       '@simplewebauthn/browser':
         optional: true
@@ -9476,10 +9469,6 @@ packages:
   node-releases@2.0.47:
     resolution: {integrity: sha512-Uzmd6LXpouKo8EUK68IjH4+E01w/hXyV3R3g/geCJo+rXLNfh1xucB+LOzYEOQPSiUK3h/xZf0cQGcSsmyL2Og==}
     engines: {node: '>=18'}
-
-  nodemailer@6.10.1:
-    resolution: {integrity: sha512-Z+iLaBGVaSjbIzQ4pX6XV41HrooLsQ10ZWPUehGmuantvzWoDVBnmsdUcOIDM1t+yPor5pDhVlDESgOMEGxhHA==}
-    engines: {node: '>=6.0.0'}
 
   nopt@1.0.10:
     resolution: {integrity: sha512-NWmpvLSqUrgrAC9HCuxEvb+PSloHpqVu+FqcO4eeF2h5qYRhA7ev6KvelyQAKtegUbC6RypJnlEOhd8vloNKYg==}
@@ -9883,13 +9872,16 @@ packages:
     resolution: {integrity: sha512-9ZhXKM/rw350N1ovuWHbGxnGh/SNJ4cnxHiM0rxE4VN41wsg8P8zWn9hv/buK00RP4WvlOyr/RBDiptyxVbkZQ==}
     engines: {node: '>=0.10.0'}
 
-  preact-render-to-string@5.2.3:
-    resolution: {integrity: sha512-aPDxUn5o3GhWdtJtW0svRC2SS/l8D9MAgo2+AWml+BhDImb27ALf04Q2d+AHqUUOc6RdSXFIBVa2gxzgMKgtZA==}
+  preact-render-to-string@6.5.11:
+    resolution: {integrity: sha512-ubnauqoGczeGISiOh6RjX0/cdaF8v/oDXIjO85XALCQjwQP+SB4RDXXtvZ6yTYSjG+PC1QRP2AhPgCEsM2EvUw==}
     peerDependencies:
       preact: '>=10'
 
   preact@10.11.3:
     resolution: {integrity: sha512-eY93IVpod/zG3uMF22Unl8h9KkrcKIRs2EGar8hwLZZDU1lkjph303V9HZBwufh2s736U6VXuhD109LYqPoffg==}
+
+  preact@10.24.3:
+    resolution: {integrity: sha512-Z2dPnBnMUfyQfSQ+GBdsGa16hz35YmLmtTLhM169uW944hYL6xzTYkJjC07j+Wosz733pMWx0fgON3JNw1jJQA==}
 
   prelude-ls@1.2.1:
     resolution: {integrity: sha512-vkcDPrRZo1QZLbn5RLGPpg/WmIQ65qoWWhcGKf/b5eplkkarX0m9z8ppCat4mlOqUsWpyNuYgO3VRyrYHSzX5g==}
@@ -9960,9 +9952,6 @@ packages:
     resolution: {integrity: sha512-N2MylSdi48+5N/6S5j+maeHbUSIzzZ5uOcX5Hm4QpV8Dkb1HFjfAKTKX6yNPJQD9AhcT3ifHNB66tWTTJDi11Q==}
     engines: {node: '>=14'}
     hasBin: true
-
-  pretty-format@3.8.0:
-    resolution: {integrity: sha512-WuxUnVtlWL1OfZFQFuqvnvs6MiAGk9UNsBostyBOB0Is9wb5uRESevA6rnl/rkksXaGX3GzZhPup5d6Vp1nFew==}
 
   prism-react-renderer@2.1.0:
     resolution: {integrity: sha512-I5cvXHjA1PVGbGm1MsWCpvBCRrYyxEri0MC7/JbfIfYfcXAxHyO5PaUjs3A8H5GW6kJcLhTHxxMaOZZpRZD2iQ==}
@@ -11900,17 +11889,13 @@ snapshots:
       - '@types/react'
       - supports-color
 
-  '@auth/core@0.37.2(nodemailer@6.10.1)':
+  '@auth/core@0.41.3':
     dependencies:
       '@panva/hkdf': 1.2.1
-      '@types/cookie': 0.6.0
-      cookie: 0.7.1
-      jose: 5.10.0
+      jose: 6.2.13
       oauth4webapi: 3.8.6
-      preact: 10.11.3
-      preact-render-to-string: 5.2.3(preact@10.11.3)
-    optionalDependencies:
-      nodemailer: 6.10.1
+      preact: 10.24.3
+      preact-render-to-string: 6.5.11(preact@10.24.3)
 
   '@aws-crypto/crc32@5.2.0':
     dependencies:
@@ -13389,13 +13374,13 @@ snapshots:
       unified: 11.0.5
       unist-util-visit: 5.1.0
 
-  '@coursebuilder/next@0.0.42(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next-auth@5.0.0-beta.25(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)(zod@4.4.3)':
+  '@coursebuilder/next@0.0.42(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next-auth@5.0.0-beta.32(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)(zod@4.4.3)':
     dependencies:
       '@coursebuilder/core': 3.1.2(patch_hash=d0e17617bc1a3c151e81af25b2b3f26567c5a76cb5a657371cc46346bb11c51d)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.4.5)
       '@coursebuilder/server': 0.2.3(@babel/core@7.29.7)(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(lightningcss@1.33.0)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.15)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.4.5)(ws@8.20.1)
       inngest: 3.54.2(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.4.5)(zod@4.4.3)
       next: 16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
-      next-auth: 5.0.0-beta.25(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3)
+      next-auth: 5.0.0-beta.32(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
       react: 19.2.3
     transitivePeerDependencies:
       - '@babel/core'
@@ -13438,13 +13423,13 @@ snapshots:
       - ws
       - zod
 
-  '@coursebuilder/next@0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)':
+  '@coursebuilder/next@0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)':
     dependencies:
       '@coursebuilder/core': 3.1.2(patch_hash=d0e17617bc1a3c151e81af25b2b3f26567c5a76cb5a657371cc46346bb11c51d)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.9.3)
       '@coursebuilder/server': 0.2.3(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@swc/core@1.3.101(@swc/helpers@0.5.24))(@swc/helpers@0.5.24)(eslint@10.4.1(jiti@2.7.0))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(postcss@8.5.30)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
       inngest: 3.54.2(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.9.3)(zod@4.4.3)
       next: 16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
-      next-auth: 5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3)
+      next-auth: 5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
       react: 19.2.3
     transitivePeerDependencies:
       - '@babel/core'
@@ -13487,13 +13472,13 @@ snapshots:
       - ws
       - zod
 
-  '@coursebuilder/next@0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)':
+  '@coursebuilder/next@0.0.42(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next-auth@5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3))(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)(zod@4.4.3)':
     dependencies:
       '@coursebuilder/core': 3.1.2(patch_hash=d0e17617bc1a3c151e81af25b2b3f26567c5a76cb5a657371cc46346bb11c51d)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.9.3)
       '@coursebuilder/server': 0.2.3(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
       inngest: 3.54.2(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(typescript@5.9.3)(zod@4.4.3)
       next: 16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
-      next-auth: 5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3)
+      next-auth: 5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3)
       react: 19.2.3
     transitivePeerDependencies:
       - '@babel/core'
@@ -13706,13 +13691,13 @@ snapshots:
       - webpack-cli
       - ws
 
-  '@coursebuilder/ui@2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@3.11.5)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.4.5)(ws@8.20.1)':
+  '@coursebuilder/ui@2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@opentelemetry/core@2.7.1(@opentelemetry/api@1.9.1))(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@3.11.5)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.4.5)(ws@8.20.1)':
     dependencies:
       '@atlaskit/pragmatic-drag-and-drop': 1.8.1
       '@atlaskit/pragmatic-drag-and-drop-flourish': 1.2.2(@types/react@19.2.7)(react@19.2.3)
       '@atlaskit/pragmatic-drag-and-drop-hitbox': 1.2.0
       '@atlaskit/pragmatic-drag-and-drop-live-region': 1.4.0
-      '@auth/core': 0.37.2(nodemailer@6.10.1)
+      '@auth/core': 0.41.3
       '@codemirror/commands': 6.10.3
       '@codemirror/lang-javascript': 6.2.5
       '@codemirror/lang-markdown': 6.5.0
@@ -13821,7 +13806,6 @@ snapshots:
       - joi
       - koa
       - next
-      - nodemailer
       - nope-validator
       - prosemirror-model
       - prosemirror-state
@@ -13835,13 +13819,13 @@ snapshots:
       - ws
       - yup
 
-  '@coursebuilder/ui@2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@4.0.0)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.9.3)(ws@8.20.1)':
+  '@coursebuilder/ui@2.5.5(@babel/runtime@7.29.7)(@codemirror/autocomplete@6.20.3)(@codemirror/lint@6.9.7)(@codemirror/theme-one-dark@6.1.3)(@emotion/is-prop-valid@0.8.8)(@standard-schema/spec@1.1.0)(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(ajv-formats@2.1.1(ajv@8.20.0))(ajv@8.20.0)(effect@4.0.0)(express@5.3.0)(hono@4.13.14)(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(prosemirror-model@1.25.12)(prosemirror-state@1.4.4)(prosemirror-view@1.42.5)(typescript@5.9.3)(ws@8.20.1)':
     dependencies:
       '@atlaskit/pragmatic-drag-and-drop': 1.8.1
       '@atlaskit/pragmatic-drag-and-drop-flourish': 1.2.2(@types/react@19.2.7)(react@19.2.3)
       '@atlaskit/pragmatic-drag-and-drop-hitbox': 1.2.0
       '@atlaskit/pragmatic-drag-and-drop-live-region': 1.4.0
-      '@auth/core': 0.37.2(nodemailer@6.10.1)
+      '@auth/core': 0.41.3
       '@codemirror/commands': 6.10.3
       '@codemirror/lang-javascript': 6.2.5
       '@codemirror/lang-markdown': 6.5.0
@@ -13950,7 +13934,6 @@ snapshots:
       - joi
       - koa
       - next
-      - nodemailer
       - nope-validator
       - prosemirror-model
       - prosemirror-state
@@ -18206,8 +18189,6 @@ snapshots:
 
   '@types/cookie@0.4.1': {}
 
-  '@types/cookie@0.6.0': {}
-
   '@types/cors@2.8.19':
     dependencies:
       '@types/node': 24.13.1
@@ -21601,8 +21582,6 @@ snapshots:
 
   jiti@2.7.0: {}
 
-  jose@5.10.0: {}
-
   jose@6.2.13: {}
 
   joycon@3.1.1: {}
@@ -22510,21 +22489,19 @@ snapshots:
 
   neo-async@2.6.2: {}
 
-  next-auth@5.0.0-beta.25(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3):
+  next-auth@5.0.0-beta.32(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3):
     dependencies:
-      '@auth/core': 0.37.2(nodemailer@6.10.1)
+      '@auth/core': 0.41.3
       next: 16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       react: 19.2.3
     optionalDependencies:
-      nodemailer: 6.10.1
 
-  next-auth@5.0.0-beta.25(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(nodemailer@6.10.1)(react@19.2.3):
+  next-auth@5.0.0-beta.32(next@16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3):
     dependencies:
-      '@auth/core': 0.37.2(nodemailer@6.10.1)
+      '@auth/core': 0.41.3
       next: 16.5.3(@opentelemetry/api@1.9.1)(@types/node@20.19.42)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       react: 19.2.3
     optionalDependencies:
-      nodemailer: 6.10.1
 
   next-axiom@1.9.1(next@16.5.3(@babel/core@7.29.7)(@opentelemetry/api@1.9.1)(@types/node@24.13.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react@19.2.3):
     dependencies:
@@ -22648,8 +22625,6 @@ snapshots:
       formdata-polyfill: 4.0.10
 
   node-releases@2.0.47: {}
-
-  nodemailer@6.10.1: {}
 
   nopt@1.0.10:
     dependencies:
@@ -23072,12 +23047,13 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  preact-render-to-string@5.2.3(preact@10.11.3):
+  preact-render-to-string@6.5.11(preact@10.24.3):
     dependencies:
-      preact: 10.11.3
-      pretty-format: 3.8.0
+      preact: 10.24.3
 
   preact@10.11.3: {}
+
+  preact@10.24.3: {}
 
   prelude-ls@1.2.1: {}
 
@@ -23086,8 +23062,6 @@ snapshots:
       prettier: 3.8.4
 
   prettier@3.8.4: {}
-
-  pretty-format@3.8.0: {}
 
   prism-react-renderer@2.1.0(react@18.3.1):
     dependencies:

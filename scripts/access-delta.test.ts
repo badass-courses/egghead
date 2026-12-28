@@ -70,6 +70,7 @@ import {
   subscription,
   STRIPE_NATIVE_ENTITLEMENT,
 } from "./access-delta.fixtures";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   analysisClockMs,
   analyze,
@@ -4405,6 +4406,90 @@ void describe(
       ]);
       assert.equal(seat[0]?.["deletedAt"], null);
       assert.equal((await runtimeAccess(ids.user("105"))).granted, true);
+    });
+
+    void test("a plan bought here stays exactly as it is when the import gives its buyer their Rails id", async () => {
+      await resetToJuly();
+      // Three accounts made here, each with a plan and a seat. Rails knows the first
+      // from a course purchase and the second from a plan that is over; the third it
+      // doesn't know at all.
+      const made = [
+        { id: CB_NATIVE_LINK_USER, email: "linked@example.test" },
+        { id: "made-here-160", email: "u160@example.test" },
+        { id: CB_NATIVE_STRIPE_USER, email: "stripe-native@example.test" },
+      ];
+      const ends = "2027-10-01 00:00:00.000";
+      await mapInOrder(made, async ({ id, email }) => {
+        await query(
+          "INSERT IGNORE INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, 'Made here', 'user', '{}')",
+          [id, email],
+        );
+        await query("INSERT INTO egghead_Organization (id, name, fields) VALUES (?, ?, '{}')", [
+          `org-${id}`,
+          `egghead-personal:${id}`,
+        ]);
+        await query(
+          "INSERT INTO egghead_OrganizationMembership (id, organizationId, role, invitedById, userId, fields) VALUES (?, ?, 'user', ?, ?, '{}')",
+          [`seat-${id}`, `org-${id}`, id, id],
+        );
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, ?, ?, 'stripe_subscription', ?, ?, ?)",
+          [
+            `plan-${id}`,
+            id,
+            `org-${id}`,
+            `seat-${id}`,
+            `local-${id}`,
+            JSON.stringify({ status: "active", stripeSubscriptionId: `sub_${id}` }),
+            ends,
+          ],
+        );
+      });
+      const people = exportWith([
+        JSON.stringify(railsUser("160")),
+        JSON.stringify(
+          subscription("9160", "7160", "canceled", 1, "2026-08-01T00:00:00.000Z", [
+            member("8160", "160", { member: true, owner: true }),
+          ]),
+        ),
+      ]);
+      /** Each buyer's plan, seat and organization, byte for byte. */
+      const bought = () =>
+        Promise.all(
+          ["Entitlement", "OrganizationMembership", "Organization"].map((table, index) =>
+            query(
+              `SELECT * FROM egghead_${table} WHERE id IN (?, ?, ?) ORDER BY id`,
+              made.map(({ id }) => `${["plan", "seat", "org"][index]}-${id}`),
+            ),
+          ),
+        );
+      const railsIds = async () =>
+        (
+          await query(
+            "SELECT legacyRailsUserId FROM egghead_User WHERE id IN (?, ?, ?) ORDER BY FIELD(id, ?, ?, ?)",
+            [...made, ...made].map(({ id }) => id),
+          )
+        ).map((row) => row["legacyRailsUserId"]);
+      const access = async () =>
+        (await Promise.all(made.map(({ id }) => runtimeAccess(id)))).map((row) => row.granted);
+      const untouched = await bought();
+      assert.deepEqual(
+        untouched.map((rows) => rows.length),
+        [3, 3, 3],
+      );
+      assert.deepEqual(await railsIds(), [null, null, null]);
+      assert.deepEqual(await access(), [true, true, true]);
+
+      const first = (await run.analyzeDatabase(db, people, NOW_MS, SMALL)).plan.ops;
+      await applyAll(first, cursorFor(first), { batchSize: 50 }, people);
+      assert.deepEqual(await railsIds(), ["111", "160", null]);
+      assert.deepEqual(await bought(), untouched);
+      assert.deepEqual(await access(), [true, true, true]);
+
+      // From now on they have a Rails id. The next import has nothing left to do.
+      const second = await run.analyzeDatabase(db, people, NOW_MS, SMALL);
+      assert.equal(second.plan.ops.length, 0);
+      assert.deepEqual(await bought(), untouched);
     });
 
     void test("#9: a signup between plan and apply fails the batch loudly; the next dry run links", async () => {

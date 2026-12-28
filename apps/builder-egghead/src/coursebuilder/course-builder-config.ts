@@ -1,4 +1,3 @@
-import { emailProvider } from '@/coursebuilder/email-provider'
 import { openaiProvider } from '@/coursebuilder/openai-provider'
 import { stripeProvider } from '@/coursebuilder/stripe-provider'
 import { transcriptProvider } from '@/coursebuilder/transcript-provider'
@@ -19,7 +18,6 @@ export const courseBuilderConfig: NextCourseBuilderConfig = {
 	providers: [
 		transcriptProvider,
 		openaiProvider,
-		emailProvider,
 		stripeProvider,
 	],
 	basePath: '/api/coursebuilder',

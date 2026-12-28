@@ -267,7 +267,7 @@ export async function readBuyAgain(
       ),
       hasOverlappingBilling(stripe, emailNormalized, customerId),
     ]);
-    return { address: "ours", individual: billing !== "refused", team: !otherBilling };
+    return { address: "ours", individual: typeof billing !== "object", team: !otherBilling };
   } catch {
     // Never a reason to undo or hide a close. The operator asks again.
     return { address: "unread" };

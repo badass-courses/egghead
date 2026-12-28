@@ -35,7 +35,7 @@ import {
   checkoutSupportReference,
   logFingerprint,
   reportSubscriptionReceipt,
-  reportSubscriptionWarning,
+  reportCheckoutRefused,
   FixedMessageError,
   safeErrorSummary,
 } from "./alerts";
@@ -50,7 +50,6 @@ import {
   checkoutBilling,
   runtimeLapsedReturnerReaders,
   unlinkedBuyerRefusal,
-  type CheckoutBilling,
 } from "./lapsed-returner";
 import { resolveProPrice } from "./volume-price";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
@@ -319,7 +318,7 @@ export async function verifyHostedMembershipPrice({
 
 /** Refuse a signed-in buyer, and log which rule did it. Never an address or an id. */
 function refuseBuyer<Reason extends string>(reason: Reason, cause: string) {
-  reportSubscriptionWarning("checkout-refused", { reason, cause });
+  reportCheckoutRefused(reason, cause);
   return { status: "refused", reason } as const;
 }
 
@@ -484,7 +483,7 @@ export async function createMembershipCheckout(input: {
           input.discount === undefined ? undefined : { country, offer: input.discount },
         )
       : null;
-  let billing: CheckoutBilling = "clear";
+  let billing: "clear" | "lapsed" = "clear";
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
@@ -503,13 +502,14 @@ export async function createMembershipCheckout(input: {
     // A lapsed Rails payer buys on a fresh CB customer only after routing's own
     // suppression and legacy-index checks also clear the address; the session
     // is then stamped so fulfilment routes again (PR 230 r3).
-    billing = await checkoutBilling(
+    const history = await checkoutBilling(
       payments.stripe,
       user.email,
       { kind: "signed-in", userId: user.id },
       { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders },
     );
-    if (billing === "refused") return refuseBuyer("billing-elsewhere", "stripe-history");
+    if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
+    billing = history;
     await membershipPortalConfiguration(payments.stripe);
   }
   const { organization } = await ensurePersonalOrganization({

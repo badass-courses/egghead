@@ -215,7 +215,7 @@ export async function fulfillMembershipCheckout(
       ]);
       // An ended history the start didn't stamp appeared between the start
       // and payment: that start never routed it, so hold it, as main did.
-      refused = own === "refused" || (own === "lapsed" && !stamped) || uncovered;
+      refused = typeof own === "object" || (own === "lapsed" && !stamped) || uncovered;
     } catch (error) {
       // A routing read that fails can't clear a paid buyer: hold for the
       // desk, as for any overlap. Stripe read errors still retry.

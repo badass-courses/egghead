@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import { currentTeamQuote, reviewTerms } from "../../src/subscriptions/team-review";
+import { openTeamCheckout } from "../../src/subscriptions/team-checkout";
 import { TEAM_PRICING, teamPricing, teamSignIn } from "../../src/subscriptions/team-pricing";
 import { membershipLogin } from "../../src/subscriptions/individual-pricing";
 import { legacyPricingDestination } from "../../src/routing/legacy-redirects";
@@ -22,6 +23,7 @@ const f = vi.hoisted(() => ({
   user: vi.fn(),
   products: vi.fn(),
   team: vi.fn(),
+  memberships: vi.fn(),
   subscription: vi.fn(),
   seat: vi.fn(),
   headers: vi.fn(),
@@ -104,7 +106,7 @@ vi.mock("../../src/signup/signup-route", () => ({
 }));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: () => ({
-    select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+    select: () => ({ from: () => ({ where: () => ({ limit: f.memberships }) }) }),
   }),
 }));
 vi.mock("../../src/subscriptions/database", () => ({
@@ -127,7 +129,7 @@ vi.mock("../../src/subscriptions/volume-price", () => ({
   }),
 }));
 vi.mock("../../src/subscriptions/pilot", () => ({
-  hasOverlappingBilling: async () => false,
+  strictBilling: async () => "none",
   membershipPortalConfiguration: vi.fn(),
 }));
 // Settling an old individual reservation is proven on the real writer in
@@ -227,6 +229,7 @@ beforeEach(() => {
   f.writes.mockReturnValue(true);
   f.user.mockResolvedValue(owner);
   f.team.mockResolvedValue(null);
+  f.memberships.mockResolvedValue([]);
   f.subscription.mockResolvedValue(null);
   f.products.mockResolvedValue([{ id: "egghead-pro", name: "Pro", fields: {}, prices }]);
   f.route.mockResolvedValue({ kind: "existing_cb_account" });
@@ -372,6 +375,15 @@ it("carries the selection through lost login and signed-in resume", async () => 
   });
   expect(f.advance).toHaveBeenCalledOnce();
 });
+const supportLine = (cause: string) =>
+  `[egghead-subscriptions] warning=checkout-refused {"reason":"contact-support","cause":"${cause}"}`;
+/** The `checkout-refused` lines logged from here on. */
+function refusals() {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  warn.mockClear();
+  return () =>
+    warn.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("refused"));
+}
 it("settles an old individual checkout before reserving a signed-in team", async () => {
   f.settle.mockResolvedValue("pending");
   const pending = teamPricing(choice) + "&error=checkout-pending";
@@ -386,7 +398,9 @@ it("settles an old individual checkout before reserving a signed-in team", async
   expect(html).toContain("Another checkout is still open or being processed. Try again shortly.");
   expect(html).not.toContain("Subscribe for");
   f.settle.mockResolvedValue("support");
+  const refused = refusals();
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(refused()).toEqual([supportLine("team-earlier-checkout")]);
   expect(f.reserve).not.toHaveBeenCalled();
 });
 it("sends someone the old site bills to their membership, not to a second plan", async () => {
@@ -698,12 +712,36 @@ it("the team flag cannot open a checkout before the team writer is available", a
   expect(f.defer).not.toHaveBeenCalled();
 });
 
+it("a log line that fails doesn't change a refusal", async () => {
+  f.reserve.mockResolvedValue({ kind: "blocked" });
+  const failing = vi.spyOn(console, "warn").mockImplementation(() => {
+    throw new Error("log failed");
+  });
+  // Not through the form: that sends any error to Support too.
+  const order = { buyer: { user: owner }, quote: quote(), requestOrigin: origin };
+  expect(await openTeamCheckout(order)).toBe("/checkout/support");
+  expect(failing).toHaveBeenCalledExactlyOnceWith(supportLine("team-attempt-blocked"));
+  failing.mockRestore();
+});
 it("gives an owner management instead of a second team, even without a seat", async () => {
   f.team.mockResolvedValue({ id: "owned", ownerHasSeat: false });
   const html = await page();
   expect(html).toContain('href="/team"');
   expect(html).not.toContain('name="quotedCents"');
+  const refused = refusals();
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(refused()).toEqual([supportLine("team-owner")]);
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["manages a team", [{ fields: { hasAccountOwnerRole: true } }]],
+  ["belongs to too many accounts to check", Array.from({ length: 101 }, () => ({ fields: null }))],
+])("sends someone who %s to Support instead of a second team", async (_, rows) => {
+  f.memberships.mockResolvedValue(rows);
+  const refused = refusals();
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(refused()).toEqual([supportLine("team-owner")]);
   expect(f.reserve).not.toHaveBeenCalled();
 });
 
