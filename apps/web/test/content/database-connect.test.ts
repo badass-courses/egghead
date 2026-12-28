@@ -1,18 +1,30 @@
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type Server, type Socket } from "node:net";
+import { setTimeout as pause } from "node:timers/promises";
 import { TLSSocket } from "node:tls";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import mysql2 from "mysql2";
 import mysql from "mysql2/promise";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { GET as health } from "../../src/app/api/health/db/route";
 import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "../../src/db/build-turns";
+import { GOODBYE_MS } from "../../src/db/close-connection";
 import { BUILD_PLAN, LIVE_PLAN, connectMysql, connectWithRetries } from "../../src/db/connect";
-import { createEggheadMysqlConnection } from "../../src/db/local-docker";
+import { closeEggheadMysqlPool, createEggheadMysqlConnection } from "../../src/db/local-docker";
+import { progressTransaction } from "../../src/progress/progress-writer";
+
+vi.mock("next/server", async (original) => ({
+  ...(await original<typeof import("next/server")>()),
+  connection: async () => undefined,
+}));
 
 // A lost connect gets two more tries. The server here is a real one on a real port, so
 // mysql2 and the network decide what each failure looks like.
 
-type Answer = "greet" | "silent" | "hang up" | "stall" | "bad tls" | "tls";
+type Answer = "greet" | "quiet login" | "silent" | "hang up" | "stall" | "bad tls" | "tls";
 const PASSWORD = "synthetic";
 const quick = { tries: [1, 2, 3].map(() => ({ limitMs: 60, pauseMs: 1 })), budgetMs: 5000 };
 /** TLS without a certificate, so no key has to stand here. */
@@ -28,6 +40,7 @@ beforeEach(() => {
   warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await Promise.all(
@@ -54,8 +67,8 @@ function tlsGreeting() {
   return Buffer.concat([Buffer.from([body.length, 0, 0, 0]), body]);
 }
 
-/** Takes the login over TLS, whoever it is, and closes at the next word. */
-function greetOverTls(socket: Socket) {
+/** Takes the login over TLS, whoever it is, and closes at the next word, or says nothing more. */
+function greetOverTls(socket: Socket, quiet: boolean) {
   socket.write(tlsGreeting());
   socket.once("data", (asked: Buffer) => {
     socket.pause();
@@ -65,7 +78,9 @@ function greetOverTls(socket: Socket) {
     secure.on("error", () => {});
     secure.once("data", () => {
       secure.write(Buffer.from([7, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]));
-      secure.once("data", () => secure.end());
+      secure.once("data", () => {
+        if (!quiet) secure.end();
+      });
     });
   });
 }
@@ -75,7 +90,7 @@ async function database(...answers: Answer[]) {
   const sockets = new Set<Socket>();
   const statements: string[] = [];
   /** What the server does with a statement. */
-  const behaviour = { dropStatements: false, ignoreGoodbye: false };
+  const behaviour = { dropStatements: false, ignoreGoodbye: false, ignoreStatements: false };
   let connects = 0;
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
@@ -86,12 +101,17 @@ async function database(...answers: Answer[]) {
     const answer = answers[Math.min(connects, answers.length - 1)];
     connects += 1;
     if (answer === "silent") return;
+    if (answer === "quiet login") {
+      socket.write(tlsGreeting());
+      socket.resume();
+      return;
+    }
     if (answer === "hang up") {
       socket.end();
       return;
     }
     if (answer === "tls") {
-      greetOverTls(socket);
+      greetOverTls(socket, behaviour.ignoreStatements);
       return;
     }
     if (answer === "stall") {
@@ -108,10 +128,13 @@ async function database(...answers: Answer[]) {
       Object.assign({ stream: socket }, { isServer: true }),
     );
     connection.on("error", () => {});
+    connection.on("quit", () => {
+      if (!behaviour.ignoreGoodbye) socket.end();
+    });
     const run = (sql: string) => {
       statements.push(sql);
       if (behaviour.dropStatements) socket.destroy();
-      else connection.writeOk();
+      else if (!behaviour.ignoreStatements) connection.writeOk();
     };
     // The driver's server side announces a SET as if it were a prepared statement.
     for (const event of ["query", "stmt_prepare"]) connection.on(event, run);
@@ -143,7 +166,27 @@ async function database(...answers: Answer[]) {
   open.push({ server, sockets });
   /** The server resets the connection it has had longest, without a goodbye. */
   const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.resetAndDestroy();
-  return { listen, statements, behaviour, connects: () => connects, dropOldest, server };
+  /** How many of the first clients still have their end open. One that only said goodbye takes
+   * these bytes. One that is gone answers the first ones with a reset, and the second fail. */
+  const stillThere = async (first = sockets.size) => {
+    const asked = [...sockets].slice(0, first);
+    const ask = async () => {
+      for (const socket of asked) if (!socket.destroyed) socket.write("anyone?");
+      await pause(50);
+    };
+    await ask();
+    await ask();
+    return asked.filter((socket) => !socket.destroyed).length;
+  };
+  return {
+    listen,
+    statements,
+    behaviour,
+    connects: () => connects,
+    dropOldest,
+    stillThere,
+    server,
+  };
 }
 
 const options = (port: number, change: mysql.ConnectionOptions = {}) => ({
@@ -242,24 +285,171 @@ it.each([
   expect(connect).toHaveBeenCalledTimes(tries);
 });
 
-it("starts no new try once the time is used up, however the server spent it", async () => {
+const TOO_LONG = { code: "DATABASE_LOGIN_TOO_LONG" };
+const tooLongLine = (limitMs: number, build = false) => [
+  `[egghead-db] warning=login-too-long ${JSON.stringify({ limitMs, build })}`,
+];
+
+it("ends all tries together at the limit, however the server spent the time", async () => {
   // It greets, so mysql2 waits without a limit. Then it says nothing, and hangs up.
   const db = await database("stall");
   const port = await db.listen();
-  const lost = { code: "PROTOCOL_CONNECTION_LOST" };
   await expect(
     connectWithRetries(options(port), { ...quick, budgetMs: 100 }),
-  ).rejects.toMatchObject(lost);
+  ).rejects.toMatchObject(TOO_LONG);
   expect(db.connects()).toBe(1);
-  expect(warnings).not.toHaveBeenCalled();
-  // All tries count together: 150 ms leave time for a second one, 300 for no third.
+  expect(warnings.mock.calls).toEqual([tooLongLine(100)]);
+  // 150 ms leave time for a second try, and that one is cut.
   await expect(
-    connectWithRetries(options(port), { ...quick, budgetMs: 200 }),
-  ).rejects.toMatchObject(lost);
+    connectWithRetries(options(port), { ...quick, budgetMs: 250 }),
+  ).rejects.toMatchObject(TOO_LONG);
   expect(db.connects()).toBe(3);
-  await expect(connectWithRetries(options(port), quick)).rejects.toMatchObject(lost);
+  await expect(connectWithRetries(options(port), quick)).rejects.toMatchObject({
+    code: "PROTOCOL_CONNECTION_LOST",
+  });
   expect(db.connects()).toBe(6);
 });
+
+it("starts no try when the limit came during the pause", async () => {
+  const db = await database("hang up", "greet");
+  const tries = [150, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
+  await expect(
+    connectWithRetries(options(await db.listen()), { tries, budgetMs: 100 }),
+  ).rejects.toMatchObject(TOO_LONG);
+  expect(db.connects()).toBe(1);
+});
+
+it("a login that took its time leaves no limit behind", async () => {
+  const db = await database("greet");
+  const connection = await connectWithRetries(options(await db.listen()), {
+    ...quick,
+    budgetMs: 100,
+  });
+  await new Promise((done) => setTimeout(done, 150));
+  await connection.query("SELECT 1");
+  connection.destroy();
+  expect(warnings).not.toHaveBeenCalled();
+});
+
+/** Only the clocks of this site. The network and mysql2 keep their own. */
+const holdClocks = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+/** Real time, while the clocks are held. */
+const until = async (ready: () => boolean): Promise<void> => {
+  if (ready()) return;
+  await pause(5);
+  await until(ready);
+};
+
+it.each(["", "?sslaccept=strict"])(
+  "a login that goes quiet ends at the connect's own limit, and the connection is gone %s",
+  async (tls) => {
+    const db = await database("quiet login");
+    db.behaviour.ignoreGoodbye = true;
+    const port = await db.listen();
+    vi.stubEnv("DATABASE_URL", `mysql://synthetic-user:${PASSWORD}@127.0.0.1:${port}/a_test${tls}`);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    holdClocks();
+    let status = 0;
+    const asked = health().then((response) => (status = response.status));
+    await until(() => db.connects() === 1);
+    await pause(50);
+    await vi.advanceTimersByTimeAsync(LIVE_PLAN.budgetMs - 1);
+    await pause(50);
+    expect(status).toBe(0);
+    // Two seconds before the health check's own limit.
+    await vi.advanceTimersByTimeAsync(1);
+    await asked;
+    expect(status).toBe(503);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    expect(log.mock.calls).toEqual([
+      ['{"event":"health.db.failed","code":"DATABASE_LOGIN_TOO_LONG"}'],
+    ]);
+    expect(warnings.mock.calls).toEqual([tooLongLine(10_000)]);
+    expect(db.connects()).toBe(1);
+    expect(await db.stillThere()).toBe(0);
+  },
+);
+
+it("the health check closes a connection whose question hangs, and doesn't wait for a goodbye", async () => {
+  const db = await database("greet");
+  db.behaviour.ignoreGoodbye = true;
+  db.behaviour.ignoreStatements = true;
+  point(await db.listen());
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  holdClocks();
+  const asked = health();
+  await until(() => db.statements.length === 1);
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect((await asked).status).toBe(503);
+  expect(await db.stillThere()).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+  // The test's server writes a line of its own.
+  expect(log).toHaveBeenCalledWith('{"event":"health.db.failed","code":"NO_ANSWER_IN_TIME"}');
+});
+
+it.each([
+  ["destroy", async (connection: mysql.Connection) => connection.destroy()],
+  ["end", async (connection: mysql.Connection) => connection.end()],
+])("leaves no clock running when the server answers our goodbye: %s", async (_, goodbye) => {
+  const db = await database("greet");
+  const port = await db.listen();
+  holdClocks();
+  const connection = await connectMysql(options(port));
+  await goodbye(connection);
+  await pause(50);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(await db.stillThere()).toBe(0);
+});
+
+it("a save that hangs loses its connection for good, and the next one gets its place", async () => {
+  const db = await database("greet");
+  db.behaviour.ignoreGoodbye = true;
+  db.behaviour.ignoreStatements = true;
+  point(await db.listen());
+  holdClocks();
+  const saved = expect(progressTransaction(async () => "saved")).rejects.toThrow(
+    "The progress database took too long",
+  );
+  await until(() => db.statements.length === 1);
+  await vi.advanceTimersByTimeAsync(5000);
+  await saved;
+  vi.useRealTimers();
+  expect(await db.stillThere()).toBe(0);
+  db.behaviour.ignoreStatements = false;
+  expect(await progressTransaction(async () => "saved")).toBe("saved");
+  expect(db.connects()).toBe(2);
+  db.behaviour.ignoreGoodbye = false;
+  await closeEggheadMysqlPool();
+});
+
+const runFile = promisify(execFile);
+const child = fileURLToPath(new URL("database-close.child.ts", import.meta.url));
+const repo = fileURLToPath(new URL("../../../../", import.meta.url));
+it.each([
+  ["login goes quiet", "quiet login", "DATABASE_LOGIN_TOO_LONG"],
+  ["nothing to do", "tls", "closed"],
+  ["closed twice", "tls", "closed"],
+  ["a statement hangs", "tls", "CONNECTION_CLOSED_HERE"],
+  ["a statement hangs, and we say goodbye", "tls", "CONNECTION_CLOSED_HERE, done, closed 1"],
+  ["a statement hangs in a pool of one", "tls", "CONNECTION_CLOSED_HERE, next done"],
+] as const)(
+  "over TLS the process lives on: %s",
+  async (what, answer, result) => {
+    const db = await database(answer);
+    db.behaviour.ignoreGoodbye = true;
+    db.behaviour.ignoreStatements = true;
+    const port = await db.listen();
+    // Rejects if the process ends with an error.
+    const { stdout } = await runFile(
+      process.execPath,
+      ["--import", "tsx", child, what, String(port)],
+      { cwd: repo },
+    );
+    expect(JSON.parse(stdout)).toBe(result);
+  },
+  20_000,
+);
 
 it("a build's page gets a second try, too", async () => {
   vi.stubEnv("NEXT_PHASE", "phase-production-build");
@@ -377,20 +567,43 @@ it("a build opens a few connections at a time, and each one that closes lets the
   await settle();
 });
 
-it("a connection dropped here gives its turn back, even if the server never answers", async () => {
-  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+it.each([
+  ["destroy", async (connection: mysql.Connection) => connection.destroy()],
+  ["end", async (connection: mysql.Connection) => connection.end()],
+])(
+  "our goodbye gives the turn back once the socket is gone, whatever the server does: %s",
+  async (_, goodbye) => {
+    vi.stubEnv("NEXT_PHASE", "phase-production-build");
+    const db = await database("greet");
+    db.behaviour.ignoreGoodbye = true;
+    const port = await db.listen();
+    const held = await Promise.all(
+      Array.from({ length: BUILD_OPEN }, async () => connectMysql(options(port))),
+    );
+    const next = connectMysql(options(port));
+    await settle();
+    expect(db.connects()).toBe(BUILD_OPEN);
+    const start = performance.now();
+    await Promise.all(held.map(goodbye));
+    await settle();
+    expect(db.connects()).toBe(BUILD_OPEN);
+    const last = await next;
+    expect(performance.now() - start).toBeGreaterThanOrEqual(GOODBYE_MS - 5);
+    expect(performance.now() - start).toBeLessThan(GOODBYE_MS + 1500);
+    expect(db.connects()).toBe(BUILD_OPEN + 1);
+    expect(await db.stillThere(BUILD_OPEN)).toBe(0);
+    db.behaviour.ignoreGoodbye = false;
+    last.destroy();
+  },
+);
+
+it("a visitor's connection is closed for good as well", async () => {
   const db = await database("greet");
   db.behaviour.ignoreGoodbye = true;
-  const port = await db.listen();
-  const held = await Promise.all(
-    Array.from({ length: BUILD_OPEN }, async () => connectMysql(options(port))),
-  );
-  const next = connectMysql(options(port));
-  await settle();
-  expect(db.connects()).toBe(BUILD_OPEN);
-  for (const connection of held) connection.destroy();
-  (await next).destroy();
-  expect(db.connects()).toBe(BUILD_OPEN + 1);
+  const connection = await connectMysql(options(await db.listen()));
+  await connection.end();
+  await pause(GOODBYE_MS + 100);
+  expect(await db.stillThere()).toBe(0);
 });
 
 it("a connection over TLS keeps its turn until it is closed", async () => {

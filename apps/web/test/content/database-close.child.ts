@@ -1,0 +1,80 @@
+// Runs in a process of its own, started by `database-connect.test.ts`: over TLS, a wrong close
+// ends the whole process. Usage: database-close.child.ts <case> <port>
+import { setTimeout as pause } from "node:timers/promises";
+import mysql from "mysql2/promise";
+import { closeNow, endForSure } from "../../src/db/close-connection";
+import { connectWithRetries } from "../../src/db/connect";
+
+const [, , name = "", port] = process.argv;
+const options = {
+  host: "127.0.0.1",
+  port: Number(port),
+  user: "synthetic-user",
+  password: "synthetic",
+  database: "connect_test",
+  // TLS without a certificate, as in the test's server.
+  ssl: {
+    ciphers: "AECDH-AES256-SHA:@SECLEVEL=0",
+    maxVersion: "TLSv1.2",
+    rejectUnauthorized: false,
+  },
+};
+const open = async (budgetMs = 5000) =>
+  connectWithRetries(options, { tries: [{ limitMs: budgetMs, pauseMs: 0 }], budgetMs });
+const pool = () => mysql.createPool({ ...options, connectionLimit: 1 });
+
+/** How it ended, or that it didn't. */
+const ending = async (work: Promise<unknown>) =>
+  Promise.race([
+    work.then(
+      () => "done",
+      (error: unknown) => (error instanceof Error && "code" in error ? error.code : "other"),
+    ),
+    pause(4000, "never"),
+  ]);
+
+const cases: Record<string, () => Promise<unknown>> = {
+  "login goes quiet": async () => ending(open(200)),
+  "nothing to do": async () => {
+    closeNow(await open());
+    return "closed";
+  },
+  "closed twice": async () => {
+    const connection = await open();
+    closeNow(connection);
+    closeNow(connection);
+    return "closed";
+  },
+  "a statement hangs": async () => {
+    const connection = await open();
+    const asked = ending(connection.query("SELECT 1"));
+    await pause(50);
+    closeNow(connection);
+    return asked;
+  },
+  "a statement hangs, and we say goodbye": async () => {
+    const connection = await open();
+    let closed = 0;
+    endForSure(connection, () => (closed += 1));
+    const asked = ending(connection.query("SELECT 1"));
+    const ended = await ending(connection.end());
+    await pause(50);
+    return `${String(await asked)}, ${String(ended)}, closed ${closed}`;
+  },
+  "a statement hangs in a pool of one": async () => {
+    const one = pool();
+    const connection = await one.getConnection();
+    const asked = ending(connection.execute("SELECT ?", [1]));
+    const next = ending(one.getConnection());
+    await pause(50);
+    closeNow(connection);
+    connection.release();
+    return `${String(await asked)}, next ${String(await next)}`;
+  },
+};
+
+const result = await cases[name]?.();
+// A second error would come now.
+await pause(100);
+console.log(JSON.stringify(result));
+process.exit(0);
