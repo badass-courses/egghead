@@ -134,7 +134,7 @@ for (const status of [
   "anonymous_limit_reached",
   "authentication_required",
 ] as const) {
-  it(`free mode removes the ${status} sign-in prompt without changing flag-off feedback`, () => {
+  it(`${status}: signed-out feedback points to sign-in, and in free mode it doesn't`, () => {
     const result = { status, promptCourseReview: false } as const;
     expect(feedbackForResult(result, true, true).message ?? "").not.toContain("Sign in");
     if (status === "anonymous_saved") {
@@ -142,7 +142,10 @@ for (const status of [
       expect(feedbackForResult(result, true, true).message).toBe("Lesson watched.");
     } else {
       expect(feedbackForResult(result, true, false).message).toBe(
-        "Progress is saved only when you’re signed in.",
+        "This lesson wasn’t saved. Sign in to save your progress.",
+      );
+      expect(feedbackForResult(result, false, false).message).toBe(
+        "This change wasn’t saved. Sign in to save your progress.",
       );
       expect(feedbackForResult(result, true, true).message).toBeNull();
     }

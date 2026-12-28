@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   currentUser: vi.fn(),
   currentUserFromRequest: vi.fn(),
   cookies: vi.fn(),
+  headers: vi.fn(),
   entitlementLookup: vi.fn(),
   evaluateAccess: vi.fn(),
   stripeAdapter: vi.fn(),
@@ -27,7 +28,7 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 }));
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers(), cookies: mocks.cookies }));
+vi.mock("next/headers", () => ({ headers: mocks.headers, cookies: mocks.cookies }));
 vi.mock("../../src/db/local-docker", () => ({
   createLocalMysqlConnection: async () => ({ execute: mocks.execute, end: mocks.end }),
 }));
@@ -70,6 +71,7 @@ beforeEach(() => {
   mocks.currentUserFromRequest.mockResolvedValue({
     contentAccess: { granted: false, reason: "denied" },
   });
+  mocks.headers.mockResolvedValue(new Headers());
   // This browser has finished three lessons signed out, as many as it keeps.
   mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
 });
@@ -192,6 +194,7 @@ for (const value of ["1", undefined, "0", "true"]) {
     expect(facts).toContain('data-access-reason="free"');
     // Nothing about the visitor is asked.
     expect(mocks.cookies).not.toHaveBeenCalled();
+    expect(mocks.headers).not.toHaveBeenCalled();
     expect(mocks.currentUser).not.toHaveBeenCalled();
     expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
     expectNoCommerceOrEntitlementReads();

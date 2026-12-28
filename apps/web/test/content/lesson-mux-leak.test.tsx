@@ -31,15 +31,13 @@ const h = vi.hoisted(() => {
     currentUser: vi.fn(),
     currentUserFromRequest: vi.fn(),
     ready: vi.fn(),
+    cookies: vi.fn(),
+    headers: vi.fn(),
   };
 });
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-// This browser has finished three lessons signed out, as many as it keeps.
-vi.mock("next/headers", () => ({
-  headers: async () => new Headers(),
-  cookies: async () => ({ get: () => ({ value: '["one","two","three"]' }) }),
-}));
+vi.mock("next/headers", () => ({ headers: h.headers, cookies: h.cookies }));
 vi.mock("next/navigation", () => ({
   notFound: () => {
     throw new Error("not-found");
@@ -364,6 +362,7 @@ beforeEach(() => {
   vi.unstubAllEnvs();
   vi.stubGlobal("React", React);
   h.ready.mockReturnValue(false);
+  h.headers.mockResolvedValue(new Headers());
   h.course.value = null;
 });
 
@@ -459,11 +458,13 @@ describe("an old stream reaches the Mux player only for a viewer with access", (
     });
   }
 
-  it("a free one plays signed out after three finished lessons", async () => {
+  it("a free one plays signed out, whatever the browser holds", async () => {
     asViewer("signed-out");
     serveDatabase(oldLesson({ isProContent: false }), false, oldVideoFields);
     expect((await renderStandalone()).page).toContain(OLD_STREAM);
     expect((await renderEmbed()).page).toContain(OLD_STREAM);
+    expect(h.cookies).not.toHaveBeenCalled();
+    expect(h.headers).not.toHaveBeenCalled();
   });
 });
 
