@@ -23,10 +23,10 @@ vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/db", () => ({
   db: { query: { contentResource: { findFirst: mocks.findVideo } } },
   courseBuilderAdapter: {
-    updateContentResourceFields: mocks.updateFields,
     getVideoResource: mocks.getVideoResource,
   },
 }));
+vi.mock("@/lib/posts/save-fields", () => ({ savePostFields: mocks.updateFields }));
 vi.mock("@/lib/egghead", () => ({
   getEggheadUserProfile: async () => ({ id: 77 }),
   syncEggheadResourceInstructor: vi.fn(),
@@ -116,7 +116,7 @@ const edit = (fields: Record<string, unknown>, extra: Record<string, unknown> = 
   ...extra,
 });
 
-const storedFields = () => mocks.updateFields.mock.lastCall?.[0]?.fields;
+const storedFields = () => mocks.updateFields.mock.lastCall?.[1];
 
 beforeEach(() => {
   vi.clearAllMocks();

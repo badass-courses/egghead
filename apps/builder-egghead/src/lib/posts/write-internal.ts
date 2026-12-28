@@ -12,6 +12,7 @@ import {
 import {
 	generateContentHash,
 	Post,
+	PostAccess,
 	PostAction,
 	PostSchema,
 	PostUpdate,
@@ -49,6 +50,8 @@ import {
 } from '../typesense/post'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
+import { savePostFields } from './save-fields'
+import { accessMarks } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -183,6 +186,11 @@ export async function writePostUpdateToDatabase(input: {
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
 	const local = usesCourseBuilderPosts()
 	const { eggheadLessonId } = currentPost.fields
+	// getPost says what applies on egghead.io, so anything else was chosen here.
+	const chosenAccess =
+		postUpdate.fields.access === currentPost.fields.access
+			? undefined
+			: postUpdate.fields.access
 	// Set whenever this save needs a version, because the fields hashed below are
 	// the ones stored. The hashes can only differ if someone else's save landed
 	// in between, and that save adds its own version.
@@ -197,17 +205,21 @@ export async function writePostUpdateToDatabase(input: {
 		if (eggheadLessonId && nextHash !== versionHash(currentPost))
 			eggheadUserId = (await requireEggheadProfile(updatedById)).id
 		const postGuid = postSlug.split('~')[1] || guid()
-		await syncLegacyPost(currentPost, postUpdate, action, postSlug, postGuid)
+		await syncLegacyPost(
+			currentPost,
+			postUpdate,
+			action,
+			postSlug,
+			postGuid,
+			chosenAccess,
+		)
 	}
 
 	const fields = local
 		? await publicationFields(currentPost, postUpdate, action, postSlug)
-		: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug }
+		: legacyFields(currentPost, postUpdate, postSlug, chosenAccess)
 
-	await courseBuilderAdapter.updateContentResourceFields({
-		id: currentPost.id,
-		fields,
-	})
+	await savePostFields(currentPost.id, fields)
 
 	if (local)
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
@@ -255,6 +267,24 @@ export async function writePostUpdateToDatabase(input: {
 	return updatedPost
 }
 
+/**
+ * A save in which nobody chose the access says nothing about it, neither here nor
+ * in Rails. What getPost showed may be derived, or changed by someone else since.
+ */
+function legacyFields(
+	currentPost: Post,
+	postUpdate: PostUpdate,
+	slug: string,
+	chosenAccess: PostAccess | undefined,
+) {
+	const { access: _shown, ...fields } = {
+		...currentPost.fields,
+		...postUpdate.fields,
+		slug,
+	}
+	return { ...fields, ...(chosenAccess && accessMarks(chosenAccess)) }
+}
+
 const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]
 
 async function syncLegacyPost(
@@ -263,6 +293,7 @@ async function syncLegacyPost(
 	action: PostAction,
 	postSlug: string,
 	postGuid: string,
+	chosenAccess: PostAccess | undefined,
 ) {
 	const lessonState = await determineEggheadLessonState(
 		action,
@@ -276,7 +307,7 @@ async function syncLegacyPost(
 
 	const isPublished = postUpdate.fields.state === 'published'
 
-	const access = await determineEggheadAccess(postUpdate?.fields?.access)
+	const access = chosenAccess && (await determineEggheadAccess(chosenAccess))
 
 	const duration = await getVideoDuration(currentPost.resources)
 	const timeToRead = Math.floor(
@@ -329,7 +360,7 @@ async function syncLegacyPost(
 			eggheadPlaylistId: currentPost.fields.eggheadPlaylistId,
 			state: lessonState,
 			visibilityState: lessonVisibilityState,
-			accessState: access ? 'pro' : 'free',
+			accessState: chosenAccess,
 		})
 
 		if (action === 'publish') {

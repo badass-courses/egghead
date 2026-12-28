@@ -27,8 +27,9 @@ vi.mock("@/lib/egghead", async () => ({
 }));
 vi.mock("@/db", () => ({
   db: { transaction: mocks.deleteRows },
-  courseBuilderAdapter: { updateContentResourceFields: vi.fn(), getVideoResource: vi.fn() },
+  courseBuilderAdapter: { getVideoResource: vi.fn() },
 }));
+vi.mock("@/lib/posts/save-fields", () => ({ savePostFields: vi.fn() }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
 
 const { createEggheadCourse } = await import("@/lib/egghead/course");

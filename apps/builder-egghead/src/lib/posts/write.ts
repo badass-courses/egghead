@@ -14,7 +14,6 @@ import {
 	PostAction,
 	PostActionSchema,
 	PostSchema,
-	PostUpdate,
 } from '@/lib/posts'
 import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
@@ -39,7 +38,11 @@ import {
 	usesCourseBuilderPosts,
 	writeNewPostToDatabase,
 } from '../posts-new-query'
-import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
+import {
+	ClientPostUpdateSchema,
+	trustedPostUpdate,
+	type ClientPostUpdate,
+} from './client-update'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -113,7 +116,7 @@ export async function createPost(input: NewPost) {
  * Performs authorization check and handles revalidation
  */
 export async function updatePost(
-	input: PostUpdate,
+	input: ClientPostUpdate,
 	action: PostAction = 'save',
 ) {
 	const { session, ability } = await getServerAuthSession()

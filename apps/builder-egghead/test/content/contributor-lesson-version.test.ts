@@ -56,12 +56,13 @@ vi.mock("@/db", () => ({
     }),
     query: { contributionTypes: { findFirst: async () => null } },
   },
-  courseBuilderAdapter: {
-    getVideoResource: vi.fn(),
-    updateContentResourceFields: async ({ id, fields }: Pick<Post, "id" | "fields">) => {
-      mocks.posts.set(id, { ...PostSchema.parse(mocks.posts.get(id)), fields });
-      mocks.stored(id);
-    },
+  courseBuilderAdapter: { getVideoResource: vi.fn() },
+}));
+vi.mock("@/lib/posts/save-fields", () => ({
+  savePostFields: async (id: string, fields: Partial<Post["fields"]>) => {
+    const post = PostSchema.parse(mocks.posts.get(id));
+    mocks.posts.set(id, { ...post, fields: { ...post.fields, ...fields } });
+    mocks.stored(id, fields);
   },
 }));
 
@@ -338,6 +339,18 @@ describe("a step that fails after the save", () => {
     expect(mocks.posts.size).toBe(1);
     expect(versions()).toHaveLength(1);
   });
+});
+
+it("savePost only takes the access the author chose, not the one a page happens to send", async () => {
+  ways.browser.signIn("writer");
+  const id = existingLesson();
+  const fields = { ...changes("First title"), access: "free" as const };
+  // A page from before this rule sends no choice either.
+  await savePost({ id, fields }, "save");
+  expect(mocks.stored.mock.lastCall?.[1]).not.toHaveProperty("access");
+  expect(await savePost({ id, fields }, "save")).toHaveProperty("post.fields.access", "pro");
+  expect(await savePost({ id, fields }, "save", "free")).toHaveProperty("post.fields.access", "free");
+  expect(mocks.stored.mock.lastCall?.[1]).toMatchObject({ access: "free", isProContent: false });
 });
 
 it("savePost doesn't dress up other errors as a refusal", async () => {
