@@ -515,8 +515,11 @@ async function main() {
   const planPath = path.join(outDir, "plan.json");
   const cursorPath = path.join(outDir, "cursor.json");
   const existingCursor = await readFile(cursorPath, "utf8").then(parseCursor, () => null);
-  if (mode === "dry-run" && existingCursor && !existingCursor.complete) {
-    usage(`${outDir} holds an unfinished apply (cursor.json); dry-run into a NEW --out folder`);
+  // Its plan would be written over, and only with that one can the import be resumed or undone.
+  if (mode === "dry-run" && existingCursor) {
+    usage(
+      `${outDir} holds ${existingCursor.complete ? "a finished" : "an unfinished"} apply (cursor.json); dry-run into a NEW --out folder`,
+    );
   }
   if (mode === "apply" && existingCursor && !existingCursor.complete) {
     usage(

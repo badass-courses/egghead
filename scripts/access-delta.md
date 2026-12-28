@@ -26,7 +26,7 @@ ADR-0006 note: grants follow Rails `is_pro?` today. Live legacy backing (an acti
 
 ## Desk commands
 
-The export needs a Rails read connection, and the dry run needs a CourseBuilder read connection. Neither prints secrets. Keep every output folder in a private directory outside any git work tree (`$WORK` below). The tool refuses an `--out` inside a work tree and sets every `--out` to mode 0700, including existing folders. Without `--out`, a dry run writes to a new folder under `$XDG_STATE_HOME/egghead-access-delta` (default `~/.local/state`). `plan.json` holds customer emails and names; it must never leave that directory.
+The export needs a Rails read connection, and the dry run needs a CourseBuilder read connection. Neither prints secrets. Keep every output folder in a private directory outside any git work tree (`$WORK` below). The tool refuses an `--out` inside a work tree and sets every `--out` to mode 0700, including existing folders. A dry run refuses a folder that holds an apply, halfway or finished: writing over its `plan.json` would leave that import without a resume or an undo. Without `--out`, a dry run writes to a new folder under `$XDG_STATE_HOME/egghead-access-delta` (default `~/.local/state`). `plan.json` holds customer emails and names; it must never leave that directory.
 
 1. Count the legacy backing paths (once per rehearsal; aggregates only):
 
