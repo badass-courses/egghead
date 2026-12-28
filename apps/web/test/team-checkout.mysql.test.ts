@@ -77,6 +77,7 @@ import {
   checkoutAnnouncer,
   handleCheckoutSessionCompleted,
   runCheckoutCreation,
+  alertOnCheckoutRetriesExhausted,
 } from "../src/inngest/stripe-subscription";
 import {
   builderTeamCheckout,
@@ -131,7 +132,7 @@ import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
 import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
 import { teamPricing, teamSignIn } from "../src/subscriptions/team-pricing";
 import { FixedMessageError, SubscriptionDataError } from "../src/subscriptions/alerts";
-import { ChargesUnreadError } from "../src/subscriptions/pilot";
+import { EndedPlanUnreadError, MissingCustomerError } from "../src/subscriptions/pilot";
 import { NonRetriableError } from "inngest";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
@@ -607,9 +608,10 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       customerDeleted = true;
     },
     /** Another egghead plan at the same address, from some other checkout. */
-    subscribeElsewhere: (state: string) => {
+    subscribeElsewhere: (state: string, stamp: { userId?: string } = {}) => {
       elsewhere.push({
         ...subscription,
+        metadata: { ...subscription.metadata, ...stamp },
         id: subscription.id + "Other",
         status: state,
         ended_at: state === "canceled" ? 1_700_000_000 : null,
@@ -1505,8 +1507,7 @@ for (const [guest, customer] of [
   );
   it(`a ${buyer} whose earlier plan is over is told apart on the way back to an open session`, async () => {
     const checkout = await start("annual", 5, guest, customer);
-    // On a signed-in buyer's own customer any past plan counts, whoever's it was.
-    const cause = guest ? "team-earlier-plan" : "team-other-billing";
+    const cause = "team-earlier-plan";
     const refused = refusalLog();
     checkout.subscribeElsewhere("canceled");
     expect(await checkout.click()).toBe(support);
@@ -1518,6 +1519,14 @@ for (const [guest, customer] of [
     expect(refused()).toEqual([cause]);
     expect([checkout.creates(), checkout.closes()]).toEqual([1, 1]);
   });
+  if (!guest)
+    it(`a ${buyer} with an ended plan that names someone else isn't taken for its owner`, async () => {
+      const checkout = await start("annual", 5, guest, customer);
+      const refused = refusalLog();
+      checkout.subscribeElsewhere("canceled", { userId: "someone-else" });
+      expect(await checkout.click()).toBe(support);
+      expect(refused()).toEqual(["team-other-billing"]);
+    });
   it(`a ${buyer} coming back to an open session is told why routing refuses`, async () => {
     const checkout = await start("annual", 5, guest, customer);
     const refused = refusalLog();
@@ -1632,18 +1641,6 @@ const refusals: Refusal[] = [
     name: "an earlier plan is over",
     reason: "other-billing",
     cause: "team-earlier-plan",
-    only: "guest",
-    refuse: async (checkout) => {
-      checkout.subscribeElsewhere("canceled");
-      expect(await checkout.click(6)).toBe(support);
-    },
-    clear: (checkout) => checkout.endElsewhere(),
-  },
-  {
-    name: "an earlier plan on their own customer is over",
-    reason: "other-billing",
-    cause: "team-other-billing",
-    only: "signed",
     refuse: async (checkout) => {
       checkout.subscribeElsewhere("canceled");
       expect(await checkout.click(6)).toBe(support);
@@ -5117,11 +5114,28 @@ async function returningBuyer(signedOut: boolean) {
     invoices: [] as string[],
     balance: 0,
     disputed: false,
-    /** The list Stripe refuses to show. */
+    /** The one path Stripe refuses to show. */
     unread: "",
+    /** Closing a page goes wrong: Stripe refuses, or it closes and the answer gets
+     * lost on the way to builder or to web. Or they pay just before it arrives. */
+    closing: "" as "" | "refused" | "lost to builder" | "lost to web" | "paid first",
+    /** Stripe has no such customer: from the start, or only by the time their plans
+     * are listed. */
+    missing: "" as "" | "always" | "later",
+    /** The customer was deleted at Stripe. */
+    deleted: false,
+    /** The next page opens, but its answer never arrives. The `earlier` release asked
+     * for it without the plan in the way back. */
+    loseAnswer: "" as "" | "today" | "earlier",
+    /** A page takes a moment to open, so another click can arrive meanwhile. */
+    slow: false,
   };
   /** Every order builder opened on Stripe's page: its key, and what it asked for. */
   const opened: Array<{ key: string; form: URLSearchParams }> = [];
+  /** The pages whose address left Stripe. Nobody can pay on any other. */
+  const handedOut = new Set<string>();
+  /** The keys of requests Stripe is still working on. */
+  const running = new Set<string>();
   let customerMetadata: Record<string, string> = {};
   const asStripe = (plan: Plan) => ({
     ...plan,
@@ -5134,14 +5148,17 @@ async function returningBuyer(signedOut: boolean) {
       data: [{ quantity: 1, price, current_period_end: now + 365 * 86400 }],
     },
   });
-  const customer = () => ({
-    id: customerId,
-    object: "customer",
-    email,
-    livemode: true,
-    balance: stripeState.balance,
-    metadata: customerMetadata,
-  });
+  const customer = () =>
+    stripeState.deleted
+      ? { id: customerId, object: "customer", deleted: true }
+      : {
+          id: customerId,
+          object: "customer",
+          email,
+          livemode: true,
+          balance: stripeState.balance,
+          metadata: customerMetadata,
+        };
   const sessions = new Map<string, Record<string, unknown>>();
   /** Stripe opens one page per key. */
   function open(orderKey: string, form: URLSearchParams) {
@@ -5175,6 +5192,41 @@ async function returningBuyer(signedOut: boolean) {
     sessions.set(sessionId, session);
     return session;
   }
+  async function create(request: Request) {
+    const orderKey = request.headers.get("idempotency-key") ?? "";
+    const form = new URLSearchParams(await request.text());
+    if (running.has(orderKey))
+      return Response.json(
+        { error: { type: "invalid_request_error", code: "idempotency_key_in_use" } },
+        { status: 409 },
+      );
+    running.add(orderKey);
+    try {
+      if (stripeState.slow) await new Promise((resolve) => setTimeout(resolve, 150));
+      const lost = stripeState.loseAnswer;
+      if (lost) {
+        stripeState.loseAnswer = "";
+        if (lost === "earlier")
+          form.set("cancel_url", (form.get("cancel_url") ?? "").replace("&plan=annual", ""));
+        open(orderKey, form);
+        throw new TypeError("synthetic lost answer");
+      }
+      // Stripe answers a known key only for exactly the same request.
+      const known = opened.find((row) => row.key === orderKey);
+      if (known && known.form.toString() !== form.toString())
+        return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
+      const payable = [...sessions.values()].filter(
+        (row) => row["status"] === "open" && handedOut.has(String(row["id"])),
+      );
+      const session = open(orderKey, form);
+      // Never two pages at once that somebody could pay on.
+      expect(payable.filter((row) => row !== session)).toEqual([]);
+      handedOut.add(String(session["id"]));
+      return Response.json(session);
+    } finally {
+      running.delete(orderKey);
+    }
+  }
   const portalAsked: string[] = [];
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -5182,25 +5234,37 @@ async function returningBuyer(signedOut: boolean) {
       const url = new URL(request.url);
       const path = url.pathname.replace("/v1/", "");
       const [last = ""] = path.split("/").toReversed();
+      if (
+        stripeState.missing &&
+        ((path === `customers/${customerId}` && stripeState.missing === "always") ||
+          url.searchParams.get("customer") === customerId)
+      )
+        return Response.json(
+          { error: { type: "invalid_request_error", code: "resource_missing" } },
+          { status: 404 },
+        );
       if (path === stripeState.unread)
         return Response.json({ error: { type: "invalid_request_error" } }, { status: 403 });
-      if (path === "checkout/sessions" && request.method === "POST")
-        return Response.json(
-          open(
-            request.headers.get("idempotency-key") ?? "",
-            new URLSearchParams(await request.text()),
-          ),
-        );
+      if (path === "checkout/sessions" && request.method === "POST") return create(request);
       if (path.startsWith("checkout/sessions/")) {
         const session = sessions.get(path.split("/")[2] ?? "");
         assert.ok(session);
         if (last === "expire") {
-          expect(session["status"]).toBe("open");
+          if (stripeState.closing === "refused")
+            return Response.json({ error: { type: "api_error" } }, { status: 500 });
+          if (stripeState.closing === "paid first")
+            Object.assign(session, { status: "complete", payment_status: "paid", url: null });
+          if (session["status"] !== "open")
+            return Response.json({ error: { type: "invalid_request_error" } }, { status: 400 });
           Object.assign(session, { status: "expired", url: null });
+          if (stripeState.closing === "lost to builder")
+            throw new TypeError("synthetic lost answer");
         }
         return Response.json(
-          // Only an order opened here names its customer by id unless asked.
-          url.searchParams.toString().includes("customer")
+          // Stripe names a customer by id unless it is asked for the whole record.
+          [...url.searchParams].some(
+            ([name, value]) => name.startsWith("expand") && value === "customer",
+          )
             ? { ...session, customer: customer() }
             : session,
         );
@@ -5208,7 +5272,9 @@ async function returningBuyer(signedOut: boolean) {
       if (path === `prices/${price.id}`) return Response.json(price);
       if (path === "customers" && request.method === "POST")
         throw new Error("A returning buyer keeps the customer they have");
-      if (path === "customers" || path === "customers/search") return stripeList([customer()]);
+      // Stripe leaves a deleted customer out of its lists.
+      if (path === "customers" || path === "customers/search")
+        return stripeList(stripeState.deleted ? [] : [customer()]);
       if (path === `customers/${customerId}`) return Response.json(customer());
       if (path === "subscriptions") {
         expect(url.searchParams.get("customer")).toBe(customerId);
@@ -5265,13 +5331,25 @@ async function returningBuyer(signedOut: boolean) {
   );
   const toBuilder: unknown[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    toBuilder.push(await new Request(url, init).json());
-    return handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
-      ...env,
-      VERCEL_ENV: "production",
-      VERCEL_PROJECT_ID: "prj_OtARiXifs2peRMefbLqjN0PxguRg",
-      STRIPE_SECRET_TOKEN: "sk_live_synthetic",
-    });
+    const asked: unknown = await new Request(url, init).json();
+    toBuilder.push(asked);
+    const answer = await handleMembershipRequest(
+      new Request(url, init),
+      MEMBER_PATH,
+      async () => stripe,
+      {
+        ...env,
+        VERCEL_ENV: "production",
+        VERCEL_PROJECT_ID: "prj_OtARiXifs2peRMefbLqjN0PxguRg",
+        STRIPE_SECRET_TOKEN: "sk_live_synthetic",
+      },
+    );
+    if (
+      stripeState.closing === "lost to web" &&
+      z.object({ action: z.literal("expire") }).safeParse(asked).success
+    )
+      throw new TypeError("synthetic lost answer");
+    return answer;
   });
 
   type PaidOrder = { metadata: Record<string, string>; reference: string };
@@ -5302,6 +5380,7 @@ async function returningBuyer(signedOut: boolean) {
     sessions.set(session.id, { ...session, customer: customer(), subscription: asStripe(plan) });
     return { session, plan };
   }
+  let delivered: unknown;
   /** Web's delivery runs on a paid order. */
   async function pay(paid: PaidOrder, sub: string) {
     const { session } = charge(paid, sub);
@@ -5313,6 +5392,7 @@ async function returningBuyer(signedOut: boolean) {
       livemode: true,
       data: { object: session },
     };
+    delivered = event;
     return runCheckoutCreation(
       event,
       {
@@ -5473,6 +5553,15 @@ async function returningBuyer(signedOut: boolean) {
       requestOrigin: MEMBERSHIP_ORIGIN,
     });
   }
+  /** The order Stripe's page took last, as its payment reaches web. */
+  function placed() {
+    const form = opened.at(-1)?.form;
+    assert.ok(form);
+    const metadata = tagsOf(form, "metadata");
+    // Stripe stamps the plan from its own copy, and delivery reads both.
+    expect(tagsOf(form, "subscription_data[metadata]")).toEqual(metadata);
+    return { metadata, reference: form.get("client_reference_id") ?? "" };
+  }
   const seat = (sub: string) => hasCheckoutSeat(userId, checkoutSubscriptionId(sub), sub);
   const second = `sub_second${id}`;
   expect(await seat(first)).toBe(true);
@@ -5491,7 +5580,34 @@ async function returningBuyer(signedOut: boolean) {
     opened,
     buy,
     buyTeam,
+    placed,
+    /** Where Stripe has each opened page, in order. */
+    statuses: () => opened.map((_page, at) => sessions.get(`cs_live_again${at}${id}`)?.["status"]),
+    /** The pages somebody could pay on now. */
+    payable: () =>
+      opened.flatMap((_page, at) => {
+        const page = sessions.get(`cs_live_again${at}${id}`);
+        return page?.["status"] === "open" && handedOut.has(String(page["id"]))
+          ? [page["url"]]
+          : [];
+      }),
+    /** Stripe says the plan isn't over, whatever web was told. */
+    runAgain(sub: string, status = "active") {
+      const plan = plans.find((row) => row.id === sub);
+      assert.ok(plan);
+      Object.assign(plan, { status, ended_at: null });
+    },
     pay,
+    /** Stripe's event for the last paid order. */
+    delivered: () => delivered,
+    /** They pay on the page that was opened last, and web hasn't heard yet. */
+    payPage(sub: string) {
+      const page = sessions.get(`cs_live_again${opened.length - 1}${id}`);
+      assert.ok(page);
+      const { metadata } = placed();
+      plans.push({ id: sub, status: "active", ended_at: null, metadata });
+      Object.assign(page, { status: "complete", payment_status: "paid", subscription: sub });
+    },
     end,
     seat,
     toBuilder,
@@ -5501,9 +5617,37 @@ async function returningBuyer(signedOut: boolean) {
 
 type ReturningBuyer = Awaited<ReturnType<typeof returningBuyer>>;
 
-/** One more ended plan on their customer, listed before their own. */
-const beside = (f: ReturningBuyer, metadata: Record<string, string>) =>
-  f.plans.unshift({ id: `sub_beside${f.id}`, status: "canceled", ended_at: 1, metadata });
+/** One more ended plan on their customer, listed before their own or `last`. */
+function beside(f: ReturningBuyer, metadata: Record<string, string>, last = false) {
+  const plan = { id: `sub_beside${f.id}`, status: "canceled", ended_at: 1, metadata };
+  if (last) f.plans.push(plan);
+  else f.plans.unshift(plan);
+}
+const someoneElses = async (f: ReturningBuyer) => ({
+  ...(await f.order()).metadata,
+  userId: "someone-else",
+});
+
+/** What another person's signed-out purchase stamps: an intent, and no user. We know
+ * that purchase, and whose it was. */
+async function strangersGuestPlan(f: ReturningBuyer) {
+  const signupIntentId = randomUUID();
+  await f.pool.query(
+    "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, attempt, userId, expiresAt) VALUES (?, ?, 'fulfilled', 1, ?, UTC_TIMESTAMP(3) + INTERVAL 1 DAY)",
+    [randomBytes(32).toString("hex"), signupIntentId, `stranger-${f.id}`],
+  );
+  const { metadata } = hostedSignupCheckout({
+    signupIntentId,
+    productId: PRO_PRODUCT,
+    priceId: `${PRO_PRODUCT}-annual`,
+    country: "US",
+    stripePriceId: "price_synthetic",
+    customerId: f.customerId,
+    origin: MEMBERSHIP_ORIGIN,
+  });
+  expect(metadata).not.toHaveProperty("userId");
+  return metadata;
+}
 
 /** The second order is paid and held: no seat, and Support hears of it. The alert names
  * the order, and its receipt and the one its later billing events find are both kept. */
@@ -5539,6 +5683,9 @@ async function untilCustomerLock(
   await new Promise((resolve) => setTimeout(resolve, 20));
   return untilCustomerLock(pool, customerId, deadline);
 }
+
+const OWNER_UNREAD = ["owner-unread", "plan-owner-unreadable"] as const;
+const PLANS_UNREAD = ["plans-unread", "plans-unreadable"] as const;
 
 describe.each([
   ["a customer that names them", false],
@@ -5609,8 +5756,7 @@ describe.each([
     ],
     [
       "someone else's ended plan is on their customer",
-      async (f: ReturningBuyer) =>
-        beside(f, { ...(await f.order()).metadata, userId: "someone-else" }),
+      async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
       "stripe-history",
     ],
     ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe-history"],
@@ -5653,18 +5799,16 @@ describe.each([
     expect(await f.seat(f.second)).toBe(true);
   });
 
-  it.each([
-    ["charges", ChargesUnreadError],
-    ["invoices", Stripe.errors.StripeError],
-  ] as const)(
+  it.each(["charges", "invoices"])(
     "tries again when the %s can't be read, and delivers once they can",
-    async (list, kind) => {
+    async (list) => {
       const f = await returningBuyer(signedOut);
       await f.end(f.first)();
       f.stripeState.unread = list;
       const order = await f.order();
       const failed = await f.pay(order, f.second).catch((error: unknown) => error);
-      expect(failed).toBeInstanceOf(kind);
+      expect(failed).toBeInstanceOf(EndedPlanUnreadError);
+      expect(failed).toMatchObject({ unread: list });
       // Inngest gives up at once on this one, whatever wraps it.
       expect(failed).not.toBeInstanceOf(NonRetriableError);
       expect(await f.seat(f.second)).toBe(false);
@@ -5675,21 +5819,42 @@ describe.each([
     },
   );
 
-  // Checkout opens in its own PR. Until then every way in refuses, as before.
-  it("still sells them nothing, signed in", async () => {
-    const f = await returningBuyer(signedOut);
-    await f.end(f.first)();
-    const alone = refusalLog("billing-elsewhere");
-    expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
-    expect(alone()).toEqual(["stripe-history"]);
-    const team = refusalLog();
-    expect(await f.buyTeam()).toBe("/checkout/support");
-    // A finished signup keeps its one order row, so that buyer stops before billing.
-    expect(team()).toEqual([signedOut ? "team-attempt-blocked" : "team-other-billing"]);
-    expect([f.opened, f.toBuilder]).toEqual([[], []]);
-  });
+  it.each([
+    // The first read of the customer fails, before anybody asks about plans.
+    ["always", []],
+    ["later", ['[egghead-subscriptions] alert=plan-customer-missing {"read":"plans"}']],
+  ] as const)(
+    "alarms Support when Stripe can't find a paid order's customer (%s)",
+    async (missing, lines) => {
+      const f = await returningBuyer(signedOut);
+      await f.end(f.first)();
+      const order = await f.order();
+      f.stripeState.missing = missing;
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => errors.mockRestore());
+      const error = await f.pay(order, f.second).catch((failed: unknown) => failed);
+      if (missing === "later") expect(error).toBeInstanceOf(MissingCustomerError);
+      else expect(error).toMatchObject({ code: "resource_missing" });
+      expect(error).not.toBeInstanceOf(NonRetriableError);
+      expect(errors.mock.calls).toEqual(lines.map((line) => [line]));
+      // Inngest tries again, and then says that somebody paid.
+      await alertOnCheckoutRetriesExhausted({
+        error,
+        event: { data: { event: { data: { stripeEvent: f.delivered() } } } },
+      });
+      const detail = {
+        sessionSuffix: checkoutSupportReference(`cs_live_${f.second}`),
+        reason: "retries-exhausted",
+      };
+      expect(errors).toHaveBeenLastCalledWith(
+        `[egghead-subscriptions] alert=paid-checkout-without-access ${JSON.stringify(detail)}`,
+      );
+      expect(await f.seat(f.second)).toBe(false);
+    },
+  );
 
-  it("still sells them nothing, signed out", async () => {
+  // Buying again is for someone signed in: their account is what proves the customer.
+  it("sells them nothing signed out, and sends a sign-in link", async () => {
     const f = await returningBuyer(signedOut);
     await f.end(f.first)();
     // Their address has an account, so the pricing page sends a sign-in link.
@@ -5759,6 +5924,327 @@ describe.each([
       await other.query("ROLLBACK");
       other.release();
     }
+  });
+
+  it("sells the second plan on the customer they have, and delivers it", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    expect(await f.buy()).toEqual({
+      status: "ready",
+      url: expect.stringContaining("https://checkout.stripe.com/c/pay/"),
+    });
+    expect(f.opened).toHaveLength(1);
+    expect(f.opened[0]?.form.get("customer")).toBe(f.customerId);
+    const intent = f.customerMetadata["signup_intent_id"];
+    expect(f.toBuilder).toEqual([
+      expect.objectContaining({ action: "checkout", userId: f.userId, customerId: f.customerId }),
+    ]);
+    // Their own plan here is over. That isn't an old-site plan, which needs routing.
+    expect(f.toBuilder[0]).not.toHaveProperty("lapsedReturner");
+    if (signedOut) expect(f.toBuilder[0]).toHaveProperty("signupIntentId", intent);
+    else expect(f.toBuilder[0]).not.toHaveProperty("signupIntentId");
+    expect(await f.pay(f.placed(), f.second)).toMatchObject({ status: "active", seatCount: 1 });
+    expect(await f.seat(f.second)).toBe(true);
+    // They have a plan again, so there is nothing more to sell.
+    expect(await f.buy()).toEqual({ status: "refused", reason: "existing" });
+    expect(f.opened).toHaveLength(1);
+  });
+
+  it("buys a third time once the second plan is over too", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    await f.pay(f.placed(), f.second);
+    await f.end(f.second)();
+    expect(await f.buy()).toMatchObject({ status: "ready" });
+    const third = `sub_third${f.id}`;
+    expect(await f.pay(f.placed(), third)).toMatchObject({ status: "active" });
+    expect([await f.seat(f.first), await f.seat(f.second), await f.seat(third)]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it("goes back from Stripe to the plan they chose", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    expect(f.opened[0]?.form.get("cancel_url")).toBe(
+      `${MEMBERSHIP_ORIGIN}/pricing?checkout=individual&plan=annual&cancelled=1`,
+    );
+  });
+
+  it("opens the page an earlier release opened, when its answer was lost", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.loseAnswer = "earlier";
+    await expect(f.buy()).rejects.toThrow("Membership payments are unavailable");
+    expect(await f.buy()).toEqual({
+      status: "ready",
+      url: expect.stringContaining("https://checkout.stripe.com/c/pay/"),
+    });
+    expect(f.opened).toHaveLength(1);
+    expect(f.opened[0]?.form.get("cancel_url")).not.toContain("plan=");
+    expect(f.statuses()).toEqual(["open"]);
+  });
+
+  it.each(["today", "earlier"] as const)(
+    "after a lost answer (%s's release), another choice waits, then opens the only page they can reach",
+    async (release) => {
+      const f = await returningBuyer(signedOut);
+      await f.end(f.first)();
+      f.stripeState.loseAnswer = release;
+      await expect(f.buy()).rejects.toThrow("Membership payments are unavailable");
+      expect(await f.buy("/courses/synthetic")).toEqual({
+        status: "refused",
+        reason: "checkout-pending",
+      });
+      expect([f.opened.length, f.payable()]).toEqual([1, []]);
+      const asked = Math.floor(Date.now() / 1000);
+      vi.setSystemTime(Date.now() + 121_000);
+      onTestFinished(() => void vi.useRealTimers());
+      const other = await f.buy("/courses/synthetic");
+      expect(other).toMatchObject({ status: "ready" });
+      // Web never learned of the first page, so it stays open at Stripe until its 35
+      // minutes are over. Nobody has its address.
+      expect(f.statuses()).toEqual(["open", "open"]);
+      expect(f.payable()).toEqual([expect.stringContaining("https://checkout.stripe.com/c/pay/")]);
+      expect(other).toMatchObject({ url: f.payable()[0] });
+      const until = Number(f.opened[0]?.form.get("expires_at"));
+      expect(until).toBeGreaterThan(asked);
+      expect(until).toBeLessThanOrEqual(asked + 35 * 60);
+      // Back to the first choice: a new page again, never the lost one beside another.
+      const back = await f.buy();
+      expect(back).toMatchObject({ status: "ready" });
+      expect(f.payable()).toHaveLength(1);
+      expect(back).toMatchObject({ url: f.payable()[0] });
+      expect(f.statuses()).toEqual(["open", "expired", "open"]);
+    },
+  );
+
+  it.each([
+    ["the same choice", undefined],
+    ["another choice", "/courses/synthetic"],
+  ])("two clicks at once, with %s, never open two pages", async (_choice, second) => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.slow = true;
+    const answers = await Promise.allSettled([f.buy(), f.buy(second)]);
+    // One click can fail or be told to wait. Whoever gets a page gets the same one.
+    const urls = answers.flatMap((answer) =>
+      answer.status === "fulfilled" && answer.value.status === "ready" ? [answer.value.url] : [],
+    );
+    expect(new Set(urls)).toEqual(new Set(f.payable()));
+    expect(urls).not.toEqual([]);
+    expect([f.opened.length, f.payable().length]).toEqual([1, 1]);
+    // The fake holds that nothing is payable beside a new page.
+    expect(await f.buy(second)).toMatchObject({ status: "ready" });
+    expect(f.payable()).toHaveLength(1);
+  });
+
+  it("sells nothing more while a paid second plan is held", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    const order = f.placed();
+    // They dispute the first plan's payment while Stripe's page is open.
+    f.stripeState.disputed = true;
+    await heldSecond(f, "checkout-billing-overlap", () => f.pay(order, f.second));
+    const causes = refusalLog("billing-elsewhere");
+    expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
+    // The payment they made still runs at Stripe, so nothing more is sold.
+    expect(causes()).toEqual(["stripe-history"]);
+    expect(f.opened).toHaveLength(1);
+  });
+
+  it("a second click opens the same page, and a changed choice closes it first", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const one = await f.buy();
+    expect(one).toMatchObject({ status: "ready" });
+    expect(await f.buy()).toEqual(one);
+    expect(f.opened).toHaveLength(1);
+    const { metadata } = f.placed();
+    f.toBuilder.length = 0;
+    const other = await f.buy("/courses/synthetic");
+    expect(other).toMatchObject({ status: "ready" });
+    expect(other).not.toEqual(one);
+    expect(f.opened).toHaveLength(2);
+    expect(f.statuses()).toEqual(["expired", "open"]);
+    // The old page is closed before the new one is asked for.
+    expect(f.toBuilder).toEqual([
+      {
+        action: "expire",
+        userId: f.userId,
+        customerId: f.customerId,
+        organizationId: metadata["organizationId"],
+        attempt: metadata["egghead_checkout_id"],
+        sessionId: expect.stringMatching(/^cs_live_/),
+        ...(signedOut ? { signupIntentId: f.customerMetadata["signup_intent_id"] } : {}),
+      },
+      expect.objectContaining({ action: "checkout", returnTo: "/courses/synthetic" }),
+    ]);
+  });
+
+  it.each([
+    ["refuses to close the old page", "refused", ["open"]],
+    ["closes it and web never hears", "lost to web", ["expired"]],
+  ] as const)("opens no second page when Stripe %s", async (_what, closing, left) => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    f.stripeState.closing = closing;
+    expect(await f.buy("/courses/synthetic")).toEqual({
+      status: "refused",
+      reason: "checkout-pending",
+    });
+    expect(f.statuses()).toEqual(left);
+    // Their next click closes it, or finds it closed, and opens the one page.
+    f.stripeState.closing = "";
+    expect(await f.buy("/courses/synthetic")).toMatchObject({ status: "ready" });
+    expect(f.statuses()).toEqual(["expired", "open"]);
+  });
+
+  it("looks again when Stripe's answer to the close is lost, and opens the one page", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    f.stripeState.closing = "lost to builder";
+    expect(await f.buy("/courses/synthetic")).toMatchObject({ status: "ready" });
+    expect(f.statuses()).toEqual(["expired", "open"]);
+  });
+
+  it("opens no second page when the old one was just paid", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    f.payPage(f.second);
+    const causes = refusalLog("billing-elsewhere");
+    expect(await f.buy("/courses/synthetic")).toEqual({
+      status: "refused",
+      reason: "billing-elsewhere",
+    });
+    expect(causes()).toEqual(["stripe-history"]);
+    // Paid a moment later, after the billing check: builder reads the page first.
+    f.plans.pop();
+    expect(await f.buy("/courses/synthetic")).toEqual({
+      status: "refused",
+      reason: "checkout-pending",
+    });
+    expect(f.statuses()).toEqual(["complete"]);
+  });
+
+  it("opens no second page when they pay just before the close, and Stripe refuses it", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await f.buy();
+    f.stripeState.closing = "paid first";
+    expect(await f.buy("/courses/synthetic")).toEqual({
+      status: "refused",
+      reason: "checkout-pending",
+    });
+    expect(f.statuses()).toEqual(["complete"]);
+  });
+
+  const running = (status: string) => (f: ReturningBuyer) => f.runAgain(f.first, status);
+  const refusedAs = { stripe: "stripe-history", owes: "owes", disputed: "disputed" } as const;
+  it.each([
+    ...["active", "trialing", "past_due", "unpaid", "paused", "incomplete"].map(
+      (status) => [`the first plan is ${status} at Stripe`, running(status), "stripe"] as const,
+    ),
+    [
+      "someone else's ended plan is listed before theirs",
+      async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
+      "stripe",
+    ],
+    [
+      "someone else's ended plan is listed after theirs",
+      async (f: ReturningBuyer) => beside(f, await someoneElses(f), true),
+      "stripe",
+    ],
+    [
+      "another signed-out purchase's ended plan is on their customer",
+      async (f: ReturningBuyer) => beside(f, await strangersGuestPlan(f)),
+      "stripe",
+    ],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe"],
+    ["they have an open invoice", state({ invoices: ["open"] }), "owes"],
+    ["they have an uncollectible invoice", state({ invoices: ["uncollectible"] }), "owes"],
+    ["they have a draft invoice", state({ invoices: ["draft"] }), "owes"],
+    ["they disputed a payment", state({ disputed: true }), "disputed"],
+  ] as const)("sells nothing when %s", async (_reason, change, cause) => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    await change(f);
+    const causes = refusalLog("billing-elsewhere");
+    expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
+    expect(causes()).toEqual([refusedAs[cause]]);
+    expect([f.opened, f.toBuilder]).toEqual([[], []]);
+  });
+
+  it("sells nothing on a customer that was deleted at Stripe", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.deleted = true;
+    const causes = refusalLog("billing-elsewhere");
+    expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
+    // Its record is gone, and with it the intent that would prove whose plan it was.
+    expect(causes()).toEqual([signedOut ? "stripe-history" : "owes"]);
+    expect([f.opened, f.toBuilder]).toEqual([[], []]);
+  });
+
+  it.each([
+    ["charges", "charges-unread", "charges-unreadable"],
+    ["invoices", "invoices-unread", "invoices-unreadable"],
+    ["customer", "owner-unread", "plan-owner-unreadable"],
+    // For a signed-out purchase's customer, the proof of the owner reads them first.
+    ["subscriptions", ...(signedOut ? OWNER_UNREAD : PLANS_UNREAD)],
+  ])("asks them to try again when the %s can't be read", async (what, cause, alert) => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.unread = what === "customer" ? `customers/${f.customerId}` : what;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => errors.mockRestore());
+    const causes = refusalLog("checkout-retry");
+    expect(await f.buy()).toEqual({ status: "refused", reason: "checkout-retry" });
+    expect(causes()).toEqual([cause]);
+    expect([f.opened, f.toBuilder]).toEqual([[], []]);
+    // A key without the right stops every such buyer, so the first one is an alert.
+    expect(errors.mock.calls).toEqual([
+      [
+        `[egghead-subscriptions] alert=${alert} {"name":"Error","type":"StripePermissionError","code":null}`,
+      ],
+    ]);
+    // Once Stripe answers, they can buy.
+    f.stripeState.unread = "";
+    expect(await f.buy()).toMatchObject({ status: "ready" });
+  });
+
+  it("sends them to Support when Stripe doesn't have their customer", async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    f.stripeState.missing = "always";
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => errors.mockRestore());
+    const causes = refusalLog();
+    expect(await f.buy()).toEqual({ status: "refused", reason: "contact-support" });
+    expect(causes()).toEqual(["customer-missing"]);
+    expect(errors.mock.calls).toEqual([
+      ['[egghead-subscriptions] alert=plan-customer-missing {"read":"owner"}'],
+    ]);
+    expect([f.opened, f.toBuilder]).toEqual([[], []]);
+  });
+
+  it(`a team buyer still goes to Support, ${signedOut ? "before billing is asked" : "because of the earlier plan"}`, async () => {
+    const f = await returningBuyer(signedOut);
+    await f.end(f.first)();
+    const causes = refusalLog();
+    expect(await f.buyTeam()).toBe("/checkout/support");
+    // A finished signup keeps its one order row, so that buyer stops before billing.
+    expect(causes()).toEqual([signedOut ? "team-attempt-blocked" : "team-earlier-plan"]);
+    expect(f.opened).toEqual([]);
   });
 
   it("never delivers to anyone but the customer's owner", async () => {

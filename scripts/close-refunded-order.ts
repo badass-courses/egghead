@@ -111,7 +111,7 @@ const proof = (plan: ClosePlan) =>
 /** Read everything and judge it. Writes nothing. */
 export async function planClose(deps: CloseDeps, request: CloseRequest) {
   const read = await readOrder(deps, request, new Date(Date.now()).toISOString());
-  return { ...read, buyAgain: await readBuyAgain(deps.stripe, deps.db, read.email) };
+  return { ...read, buyAgain: await readBuyAgain(deps, deps.db, read.email) };
 }
 
 const auditRows = z.array(z.object({ resolvedAt: z.string() }));
@@ -228,7 +228,7 @@ export async function applyClose(
       ...earlier,
       // From the approved plan. Stripe isn't asked again, and one can fail later.
       refundsAsApproved: proof(plan),
-      buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
+      buyAgain: await readBuyAgain(deps, db, email, plan.identityHmac),
     };
   if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseClose("PLAN_EXPIRED");
   const current = await readOrder(deps, request, plan.createdAt);
@@ -242,7 +242,7 @@ export async function applyClose(
     refunds: proof(plan),
     stripeReadAt: current.readAt.toISOString(),
     closedAt: at.toISOString(),
-    buyAgain: await readBuyAgain(deps.stripe, db, email, plan.identityHmac),
+    buyAgain: await readBuyAgain(deps, db, email, plan.identityHmac),
   };
 }
 

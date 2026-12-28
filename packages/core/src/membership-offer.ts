@@ -75,6 +75,8 @@ export function isMembershipCustomer(metadata: Record<string, string>, userId: s
   );
 }
 
+const planQuery = (plan: ProInterval | undefined) => (plan ? `plan=${plan}&` : "");
+
 /** Session metadata key: a lapsed Rails payer's checkout, whose fulfilment
  * must re-run signup routing. Server-set; a customer cannot supply it. */
 export const LAPSED_RETURNER_MARK = "egghead_lapsed_returner";
@@ -98,6 +100,7 @@ export function hostedMembershipCheckout({
   discount,
   lapsedReturner,
   expiresAt,
+  plan,
 }: {
   userId: string;
   organizationId: string;
@@ -116,6 +119,8 @@ export function hostedMembershipCheckout({
   lapsedReturner?: boolean | undefined;
   /** Unix seconds; omitted, Stripe keeps a session open for 24 hours. */
   expiresAt?: number | undefined;
+  /** Stays chosen on pricing when the buyer goes back from Stripe's page. */
+  plan?: ProInterval;
 }) {
   const suffix = returnQuery(returnTo);
   const metadata = {
@@ -145,7 +150,7 @@ export function hostedMembershipCheckout({
     metadata: lapsedReturner ? { ...metadata, [LAPSED_RETURNER_MARK]: "1" } : metadata,
     subscription_data: { metadata },
     success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}${suffix}`,
-    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1${suffix}`,
+    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}${planQuery(plan)}cancelled=1${suffix}`,
   };
 }
 
@@ -240,6 +245,7 @@ export function hostedSignupCheckout({
   stripePriceId,
   customerId,
   origin,
+  plan,
 }: {
   signupIntentId: string;
   productId: string;
@@ -251,6 +257,8 @@ export function hostedSignupCheckout({
   expiresAt?: number | undefined;
   attempt?: number;
   discount?: { coupon: string; snapshot: string };
+  /** As in hostedMembershipCheckout. */
+  plan?: ProInterval;
 }) {
   const metadata = {
     site: "egghead.io",
@@ -279,7 +287,7 @@ export function hostedSignupCheckout({
     metadata,
     subscription_data: { metadata },
     success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${origin}/pricing?checkout=individual&cancelled=1`,
+    cancel_url: `${origin}/pricing?checkout=individual&${planQuery(plan)}cancelled=1`,
   };
 }
 

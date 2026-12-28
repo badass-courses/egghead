@@ -6899,7 +6899,7 @@ void describe(
         };
         assert.match((await go(...yes("171"))).stderr, /gate FAIL/);
         const asked = await said("receipt.json");
-        assert.match(asked.failures, /1 lose Pro access by this plan .*: users 171;/);
+        assert.match(asked.failures, /1 lose Pro access by this plan .*: users 171 from 20[^ ]+Z;/);
         const accept = yes("171", "loses:171");
         assert.match((await go(...accept)).stderr, /gate pass/);
 

@@ -1977,13 +1977,17 @@ export function buildReceipt(
   const blockedOnManaged = analysis.blockedPeople.filter(
     (person) => person.managedSubscriptionIds.length > 0,
   );
-  const reviewedLosses = context.reviewedBlockedLosses ?? [];
-  const blockedLosses = [
-    ...reviewedLosses,
-    ...analysis.blockedAccess.losses.filter(
-      (loss) => !reviewedLosses.some((known) => known.railsUserId === loss.railsUserId),
-    ),
-  ];
+  // Each person once, from the earlier date. On a resume a reviewed loss may have happened
+  // already, and one still to come can have moved up.
+  const lossesFrom = new Map<string, string>();
+  for (const { railsUserId, at } of [
+    ...(context.reviewedBlockedLosses ?? []),
+    ...analysis.blockedAccess.losses,
+  ]) {
+    const known = lossesFrom.get(railsUserId);
+    if (known === undefined || Date.parse(at) < Date.parse(known)) lossesFrom.set(railsUserId, at);
+  }
+  const blockedLosses = [...lossesFrom].map(([railsUserId, at]) => ({ railsUserId, at }));
   const blocked = {
     /** False: there was no key to look anybody up with. */
     checked: blockList.checked,
@@ -1992,7 +1996,8 @@ export function buildReceipt(
     noneMatches: noneMatches(blockList),
     acceptedNoneMatches: gate.acceptNoBlockListMatch,
     count: analysis.blockedPeople.length,
-    // One yes for who is left alone and for who loses access by this plan.
+    // One yes for who is left alone and for who loses access by this plan. Without the
+    // dates: the receipt and the message show those.
     sha256: railsIdListSha256([
       ...analysis.blockedPeople.map((person) => person.railsUserId),
       ...blockedLosses.map((loss) => `loses:${loss.railsUserId}`),
@@ -2155,7 +2160,7 @@ export function buildReceipt(
           blocked.access.losses.length === 0
             ? ""
             : `${blocked.access.losses.length} lose Pro access by this plan (access.losses): users ${blocked.access.losses
-                .map((change) => change.railsUserId)
+                .map((change) => `${change.railsUserId} from ${change.at}`)
                 .join(", ")}; `
         }check the list, then pass --accept-blocked-people with its sha256`,
     );

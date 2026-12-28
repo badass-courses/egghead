@@ -1,6 +1,7 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { isUserOrder } from '@egghead/core/own-plan'
 import { membershipCustomerMetadata, signupGuestCustomerMetadata } from '@egghead/core/membership-offer'
+import { BILLING_ALERTS } from '../../src/server/membership/session-billing'
 import {
 	customerId,
 	expire,
@@ -158,6 +159,24 @@ it.each(both)('refuses a second plan on %s while money is owed', async (_, signe
 	f.invoices.mockRejectedValue(new Error('outage'))
 	expect((await f.send(f.buy)).status).toBe(503)
 	expect(f.open).not.toHaveBeenCalled()
+})
+
+it("says so when builder's key can't read what they owe, and sells nothing", async () => {
+	const f = buyer(false)
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	const refusedWith = async (type: string) => {
+		log.mockClear()
+		f.invoices.mockRejectedValue(Object.assign(new Error('key rk_live_x'), { type }))
+		expect((await f.send(f.buy)).status, type).toBe(503)
+		return log.mock.calls
+	}
+	for (const type of ['StripePermissionError', 'StripeAuthenticationError'])
+		expect(await refusedWith(type)).toEqual([[BILLING_ALERTS.individual.forbidden]])
+	// These pass, so the buyer can try again.
+	for (const type of ['StripeConnectionError', 'StripeAPIError', 'StripeRateLimitError'])
+		expect(await refusedWith(type)).toEqual([])
+	expect(f.open).not.toHaveBeenCalled()
+	log.mockRestore()
 })
 
 it('takes a customer only as what it is: named by user, or by exactly this intent', async () => {

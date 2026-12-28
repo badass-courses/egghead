@@ -205,15 +205,16 @@ void describe("somebody blocked stays exactly as they are", () => {
     });
     const theirs = [{ railsUserId: PERSON, at: at(0) }];
     const withLoss = { acceptBlockedPeople: railsIdListSha256([PERSON, `loses:${PERSON}`]) };
-    const lost = /1 lose Pro access by this plan .*: users 301;/;
-    assert.match(failures(result).join(), lost);
-    assert.match(failures(result, accept).join(), lost, "an old yes doesn't cover a loss");
+    const lost = `1 lose Pro access by this plan (access.losses): users 301 from ${at(0)};`;
+    const isAsked = (list: readonly string[]) => list.length === 1 && list[0]?.includes(lost);
+    assert.ok(isAsked(failures(result)));
+    assert.ok(isAsked(failures(result, accept)), "an old yes doesn't cover a loss");
     assert.deepEqual(failures(result, withLoss), []);
 
     // A run for a colleague alone can't take it: it has to name everybody on the team.
     assert.throws(() => analysisForUsers(result.analysis, [OTHER]), /include every Rails member/);
     const chosen = { ...result, analysis: analysisForUsers(result.analysis, people) };
-    assert.match(failures(chosen, accept).join(), lost);
+    assert.ok(isAsked(failures(chosen, accept)));
     assert.deepEqual(failures(chosen, withLoss), []);
 
     // A resume after their team's row has gone: nothing shows the loss now but the plan.
@@ -224,10 +225,21 @@ void describe("somebody blocked stays exactly as they are", () => {
     assert.deepEqual(resumed(theirs).gate.failures, []);
     assert.deepEqual(resumed(theirs).proCrossCheck.blocked.access.losses, theirs);
     assert.equal(resumed([]).gate.failures.length, 1);
-    // Still to come and reviewed: listed once. Never reviewed: it needs a yes of its own.
-    assert.deepEqual(resumed([{ railsUserId: PERSON, at: at(-1) }], result).gate.failures, []);
-    const other = [{ railsUserId: OTHER, at: at(0) }];
-    assert.equal(resumed(other, result).gate.failures.length, 1);
+    // Still to come and reviewed: listed once, from the earlier date, and the yes still fits.
+    for (const [reviewed, shown] of [
+      [-1, -1],
+      [40, 0],
+    ] as const) {
+      const { gate, proCrossCheck } = resumed([{ railsUserId: PERSON, at: at(reviewed) }], result);
+      const losses = [{ railsUserId: PERSON, at: at(shown) }];
+      assert.deepEqual([gate.failures, proCrossCheck.blocked.access.losses], [[], losses]);
+    }
+    // Never reviewed: the yes to somebody else's loss doesn't cover it.
+    const other = [{ railsUserId: OTHER, at: at(3) }];
+    const oldYes = { acceptBlockedPeople: railsIdListSha256([PERSON, `loses:${OTHER}`]) };
+    const { gate, proCrossCheck } = receipt(result, oldYes, [], [], other);
+    assert.equal(gate.failures.length, 1);
+    assert.deepEqual(proCrossCheck.blocked.access.losses, [...other, ...theirs]);
   });
 
   void test("access that differs only later is found, with the moment it starts", () => {

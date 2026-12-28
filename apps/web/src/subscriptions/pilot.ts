@@ -4,7 +4,7 @@ import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provid
 import { z } from "zod";
 import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
-import { FixedMessageError } from "./alerts";
+import { FixedMessageError, reportSubscriptionAlert, reportUnreadable } from "./alerts";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import {
   guestCustomerIntent,
@@ -118,7 +118,9 @@ async function historyOver(
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
-      page: await stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      page: await readEndedPlan("plans", () =>
+        stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      ),
     })),
   );
   let foundPurchase = false;
@@ -172,12 +174,50 @@ async function historyOver(
   };
 }
 
-/** A charge that couldn't be read is never a charge without a dispute. */
-export class ChargesUnreadError extends FixedMessageError {
-  constructor(cause: unknown) {
-    super("The customer's charges could not be read");
-    this.name = "ChargesUnreadError";
+const UNREADABLE = {
+  plans: "plans-unreadable",
+  charges: "charges-unreadable",
+  invoices: "invoices-unreadable",
+  owner: "plan-owner-unreadable",
+} as const;
+
+/** A read about a customer's plans failed. That is never a no: not "no plan", not
+ * "no dispute", not "nothing owed", not "somebody else's plan". */
+export class EndedPlanUnreadError extends FixedMessageError {
+  readonly unread: keyof typeof UNREADABLE;
+  constructor(unread: keyof typeof UNREADABLE, cause: unknown) {
+    super("A customer's billing records could not be read");
+    this.name = "EndedPlanUnreadError";
+    this.unread = unread;
     this.cause = cause;
+  }
+}
+
+/** Our rows name a customer that Stripe doesn't have. Asking again won't find it, so
+ * a person has to look. */
+export class MissingCustomerError extends FixedMessageError {
+  constructor() {
+    super("A customer on record is missing at Stripe");
+    this.name = "MissingCustomerError";
+  }
+}
+const missingAtStripe = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "resource_missing";
+
+/** Logged here, so that checkout, delivery and the refund tool all say it. */
+export async function readEndedPlan<T>(
+  what: keyof typeof UNREADABLE,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (missingAtStripe(error)) {
+      reportSubscriptionAlert("plan-customer-missing", { read: what });
+      throw new MissingCustomerError();
+    }
+    reportUnreadable(UNREADABLE[what], error);
+    throw new EndedPlanUnreadError(what, error);
   }
 }
 
@@ -185,9 +225,7 @@ export class ChargesUnreadError extends FixedMessageError {
  * than one page holds need a person, so they count as disputed, and so
  * does a charge that doesn't say. */
 async function everDisputed(stripe: StripeClient, customer: string): Promise<boolean> {
-  const page = await stripe.charges.list({ customer, limit: 100 }).catch((error: unknown) => {
-    throw new ChargesUnreadError(error);
-  });
+  const page = await readEndedPlan("charges", () => stripe.charges.list({ customer, limit: 100 }));
   return page.has_more || page.data.some((charge) => !Object.is(charge.disputed, false));
 }
 
@@ -227,8 +265,8 @@ export async function billingOverlap(
     owner,
   );
   if (history.kind !== "ended") return history.kind;
-  const owing = await Promise.all(
-    Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
+  const owing = await readEndedPlan("invoices", () =>
+    Promise.all(Array.from(history.customers, (customer) => stillOwes(stripe, customer))),
   );
   if (owing.some(Boolean)) return "owes";
   if (history.own !== null) {
@@ -266,7 +304,8 @@ export async function uncoveredBillingOverlap(
 /**
  * What egghead billing the email has, other than incomplete, expired attempts.
  * Team checkout sells only on `none`: `ended` is there so a refusal can say in
- * the log that every earlier plan is over. No invoice is read.
+ * the log that every earlier plan is over. With `owner` that includes the ones they
+ * bought signed in on their customer here. No invoice is read.
  * `triedSubscriptionId` is the unfinished subscription of the open session the
  * buyer is resuming, if a card was tried there.
  */
@@ -276,6 +315,7 @@ export async function strictBilling(
   customerId?: string,
   paidSubscriptionId?: string,
   triedSubscriptionId?: string,
+  owner?: PlanOwner,
 ): Promise<BillingHistory["kind"]> {
   const history = await billingHistory(
     stripe,
@@ -285,6 +325,7 @@ export async function strictBilling(
     false,
     undefined,
     triedSubscriptionId,
+    owner,
   );
   return history.kind;
 }

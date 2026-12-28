@@ -62,6 +62,24 @@ export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
 }
 
+/** What to report when payments aren't set up here, so nothing could be asked. */
+export const NOT_CONFIGURED = { name: "NotConfigured", type: "not-configured" };
+/** Trying again can't get past these until a person fixes our setup. */
+const SETUP_FAULTS = new Set<string | null>([
+  "StripeAuthenticationError",
+  "StripePermissionError",
+  NOT_CONFIGURED.type,
+]);
+
+/** A read that failed while a buyer waits: an alert when our own setup is at
+ * fault, since it stops every buyer, or else a warning. Only the error's name, type
+ * and code are logged: a driver or Stripe error can carry an address or an id. */
+export function reportUnreadable(alert: string, error: unknown, detail: Detail = {}) {
+  const { name, type, code } = safeErrorSummary(error);
+  const report = SETUP_FAULTS.has(type) ? reportSubscriptionAlert : reportSubscriptionWarning;
+  report(alert, { ...detail, name, type, code });
+}
+
 /** Twelve hex characters of a SHA-256: names a session or attempt in a log
  * without the value itself. */
 export function logFingerprint(value: string) {
@@ -136,7 +154,8 @@ function stringField(value: object, key: string) {
  * never logged.
  */
 export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
-  "The customer's charges could not be read",
+  "A customer's billing records could not be read",
+  "A customer on record is missing at Stripe",
   // Receipt delivery, journal and handler
   "Receipt suppression key missing or invalid",
   "Receipt suppression lookup unavailable",
