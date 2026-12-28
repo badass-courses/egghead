@@ -15,7 +15,9 @@ const NAV_LINKS = [{ href: "/workshops", label: "Workshops", prefetch: null }];
 /** The page is made for each visitor, so nobody loads it before a click. */
 const PRICING_LINK = { href: "/pricing", label: "Pricing", prefetch: false };
 
-export type SiteAccountState = "authenticated" | "anonymous" | "unknown";
+/** `unknown` until the first answer. `unchecked` when that check failed: the
+ * visitor can sign in, and nothing here takes them for a visitor without access. */
+export type SiteAccountState = "authenticated" | "anonymous" | "unchecked" | "unknown";
 
 type SiteNavAccount = {
   displayName: string;
@@ -89,7 +91,7 @@ function AccountLink({
   mobile?: boolean;
 }) {
   const authenticated = accountState === "authenticated";
-  const anonymous = accountState === "anonymous";
+  const offersSignIn = accountState === "anonymous" || accountState === "unchecked";
   const accountName = account?.displayName || "Profile";
   const proLabel = account?.hasProSubscription ? "Pro" : "Free";
 
@@ -100,7 +102,7 @@ function AccountLink({
         mobile
           ? "flex items-center justify-center gap-2 px-4 pt-[13px] pb-[11px] text-center"
           : "hidden items-center gap-2 px-5 pt-[11px] pb-[9px] lg:flex",
-        anonymous
+        offersSignIn
           ? "border border-yolk-shadow/40 bg-yolk-grad text-yolk-foreground shadow-btn hover:shadow-btn-hover"
           : "border border-border-strong bg-raised-grad text-foreground shadow-btn-ghost",
       )}
@@ -122,7 +124,7 @@ function AccountLink({
           </span>
         </span>
       ) : (
-        <span>{anonymous ? "Sign in" : "Account"}</span>
+        <span>{offersSignIn ? "Sign in" : "Account"}</span>
       )}
     </Link>
   );
