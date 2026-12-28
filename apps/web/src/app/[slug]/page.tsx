@@ -15,6 +15,7 @@ import {
   type PublicContentFamily,
 } from "../../content/public-resource";
 import { renderPublicContentRoute } from "../../content/public-route";
+import { pageRobots } from "../../content/publication";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../content/routes";
 import { slugParamOrNotFound } from "../../routing/slug-param";
 
@@ -67,6 +68,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${course.canonicalPath}`,
       },
+      robots: pageRobots(course),
       openGraph: {
         title: course.title,
         description: course.description,
@@ -105,6 +107,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${publicResource.canonicalPath}`,
       },
+      robots: pageRobots(publicResource),
       openGraph: {
         title: publicResource.title,
         description: publicResource.description,
@@ -123,6 +126,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${lesson.canonicalPath}`,
       },
+      robots: pageRobots(lesson),
       openGraph: {
         title: lesson.title,
         description: lesson.description,
