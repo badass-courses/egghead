@@ -3,7 +3,7 @@ import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
@@ -704,6 +704,177 @@ it("assembled canary exposes only magic links without GitHub credentials", async
   await noSession();
   assertPrivateLogs();
 });
+describe("a provider this site doesn't have", () => {
+  const UNKNOWN_PATHS = [
+    "signin/google",
+    "signin/google/",
+    "signin//google",
+    "signin/GitHub",
+    "signin/%67ithub",
+    "signin/%",
+    "signin/google?error=OAuthSignin&callbackUrl=https%3A%2F%2Felsewhere.example.test",
+    "callback/google?code=synthetic&state=synthetic",
+    "callback/email?token=synthetic&email=member%40example.test",
+    "callback/POSTMARK?token=synthetic&email=member%40example.test",
+  ];
+  async function expectLoginPage(paths: string[]) {
+    const body = new URLSearchParams({ callbackUrl: "https://elsewhere.example.test/" });
+    await paths.reduce(async (previous, path) => {
+      await previous;
+      await [{}, { method: "POST", body }].reduce(async (before, options) => {
+        await before;
+        const response = await request(path, options);
+        expect([path, response.status]).toEqual([path, 302]);
+        expect(response.headers.get("location")).toBe(`${BASE}/login`);
+        const mode = { ...options, headers: { "X-Auth-Return-Redirect": "1" } };
+        expect(await (await request(path, mode)).json()).toEqual({ url: `${BASE}/login` });
+      }, Promise.resolve());
+    }, Promise.resolve());
+    expect(logs).toEqual([]);
+    expect(fixture.sql).toEqual([]);
+    expect(sent).toEqual([]);
+  }
+
+  it("goes to the login page with no error, no log line and no SQL", async () => {
+    await expectLoginPage(UNKNOWN_PATHS);
+  });
+
+  it("GitHub counts as unknown exactly while it is not configured", async () => {
+    vi.stubEnv("GITHUB_CLIENT_SECRET", undefined);
+    await expectLoginPage([...UNKNOWN_PATHS, "signin/github", "callback/github?code=synthetic"]);
+    vi.resetModules();
+    vi.stubEnv("GITHUB_CLIENT_SECRET", "synthetic-github-secret");
+    const callback = await request("callback/github?code=synthetic");
+    expect(callback.headers.get("location")).toMatch(/\/login\?error=/);
+  });
+
+  it("goes on to Auth.js while a broken configuration hides the names", async () => {
+    vi.stubEnv("AUTH_SECRET", undefined);
+    const signin = await request("signin/google");
+    expect(signin.headers.get("location")).toBe(`${BASE}/login?error=Configuration`);
+    expect((await request("callback/google")).status).toBe(500);
+    expect(logs).not.toEqual([]);
+  });
+
+  it("answers while every sign-in place is taken", async () => {
+    const { admitLoginOnlyRequest, LOGIN_ONLY_MAX_HELD_REQUESTS } =
+      await import("../../src/coursebuilder/login-only-response-floor");
+    const held = Array.from({ length: LOGIN_ONLY_MAX_HELD_REQUESTS }, () =>
+      admitLoginOnlyRequest(),
+    );
+    try {
+      expect((await request("signin")).status).toBe(429);
+      logs.length = 0;
+      await expectLoginPage(["signin/google", "callback/google"]);
+    } finally {
+      await Promise.all(held.map((finish) => (finish ? finish() : Promise.resolve())));
+    }
+  });
+
+  it("uses the origin in AUTH_URL, never the one that was asked", async () => {
+    const response = await request("https://other.example.test/api/auth/signin/google");
+    expect(response.headers.get("location")).toBe(`${BASE}/login`);
+  });
+
+  it("leaves every other auth address to Auth.js", async () => {
+    expect((await request("session")).status).toBe(200);
+    expect((await request("csrf")).status).toBe(200);
+    expect((await request("providers")).status).toBe(200);
+    expect((await request("nothing/google")).status).toBe(400);
+    await [
+      "signin",
+      "signout",
+      "error",
+      "verify-request",
+      "webauthn-options",
+      "webauthn-options/google",
+    ].reduce(async (previous, path) => {
+      await previous;
+      const response = await request(path);
+      expect([path, response.headers.get("location")]).not.toEqual([path, `${BASE}/login`]);
+    }, Promise.resolve());
+  });
+});
+
+/** The session as the site's own pages read it. */
+async function readSession() {
+  const { auth } = await import("../../src/server/auth");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  return withLoginOnlyRequestPhase(() => auth());
+}
+
+it("a broken configuration reads as signed out, never as a session", async () => {
+  await signIn(MEMBER);
+  await request(capturedLink());
+  fixture.headers.set(
+    "cookie",
+    [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
+  );
+  expect(await readSession()).toMatchObject({ user: { email: MEMBER } });
+
+  vi.resetModules();
+  vi.stubEnv("AUTH_SECRET", undefined);
+  const broken = await request("session");
+  expect(broken.status).toBe(500);
+  expect(await broken.json()).toHaveProperty("message");
+  // Any truthy answer here would pass a bare "is there a session" check.
+  expect(await readSession()).toBeNull();
+});
+
+/** Every character as `%xx`, the letters too. */
+const percentEncode = (value: string) =>
+  [...Buffer.from(value)].map((byte) => `%${byte.toString(16).padStart(2, "0")}`).join("");
+
+it.each([
+  ["as mailed", (link: URL) => link],
+  ["with a slash at the end", (link: URL) => new URL(`${link.pathname}/${link.search}`, link)],
+  [
+    "with double slashes",
+    (link: URL) => new URL(`/api/auth//callback//postmark${link.search}`, link),
+  ],
+  [
+    "with every character of the query encoded",
+    (link: URL) => {
+      const query = [...link.searchParams].map(
+        ([name, value]) => `${name}=${percentEncode(value)}`,
+      );
+      return new URL(`${link.pathname}?${query.join("&")}`, link);
+    },
+  ],
+  [
+    "with small letters in its encoded characters",
+    (link: URL) =>
+      new URL(
+        link.pathname + link.search.replace(/%[0-9A-F]{2}/g, (code) => code.toLowerCase()),
+        link,
+      ),
+  ],
+  [
+    "with capital letters in its encoded characters",
+    (link: URL) =>
+      new URL(
+        link.pathname + link.search.replace(/%[0-9a-f]{2}/g, (code) => code.toUpperCase()),
+        link,
+      ),
+  ],
+])("an emailed link signs the member in %s", async (_spelling, spell) => {
+  await signIn(MEMBER);
+  const link = new URL(capturedLink());
+  expect(link.origin + link.pathname).toBe(`${BASE}/api/auth/callback/postmark`);
+  const callback = await request(spell(link).href);
+  expect(callback.headers.get("location")).toBe(`${BASE}/profile`);
+  expect(await (await request("session")).json()).toMatchObject({ user: { email: MEMBER } });
+});
+
+it("an emailed link with its address in capitals still gets the answer of a wrong link", async () => {
+  await signIn(MEMBER);
+  const link = new URL(capturedLink());
+  link.searchParams.set("email", MEMBER.toUpperCase());
+  const callback = await request(link.href);
+  expect(callback.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+});
+
 it("actual callback signs in the unchanged existing member once and reads the session", async () => {
   await signIn(MEMBER);
   expect(sent).toHaveLength(1);

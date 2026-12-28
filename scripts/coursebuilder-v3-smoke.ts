@@ -90,4 +90,47 @@ assert.deepEqual(
   "every next pin must equal apps/web's; change them together",
 );
 console.log(`Next ${web.next} is pinned the same in both apps and the workspace override`);
+// One Auth.js everywhere, for the same reason: these two packages ask for an
+// exact older copy.
+const authPins = z.object({
+  dependencies: z.object({ "next-auth": z.string(), "@auth/core": z.string() }),
+});
+const authPinsOf = (file: string) => {
+  const { dependencies } = authPins.parse(JSON.parse(rootFile(file)));
+  return { nextAuth: dependencies["next-auth"], core: dependencies["@auth/core"] };
+};
+const workspaceOverride = (name: string) =>
+  rootFile("pnpm-workspace.yaml")
+    .split("\n")
+    .find((line) => line.startsWith(`  "${name}": `))
+    ?.split('"')[3];
+const webAuth = authPinsOf("apps/web/package.json");
+assert.deepEqual(
+  {
+    builder: authPinsOf("apps/builder-egghead/package.json"),
+    override: {
+      nextAuth: workspaceOverride("@coursebuilder/next>next-auth"),
+      core: workspaceOverride("@coursebuilder/ui>@auth/core"),
+    },
+  },
+  { builder: webAuth, override: webAuth },
+  "every next-auth and @auth/core pin must equal apps/web's; change them together",
+);
+// The pins alone don't show it: any other package may ask for its own older
+// version. This proves exactly one version, not one installed copy.
+const lockedVersions = (name: string) => {
+  const versions = rootFile("pnpm-lock.yaml")
+    .split("\n")
+    .map((line) => /^ {2}'?((?:@[^/]+\/)?[^@'/]+)@([^(':]+)['(:]/.exec(line))
+    .flatMap((match) => (match?.[1] === name && match[2] ? [match[2]] : []));
+  return [...new Set(versions)];
+};
+assert.deepEqual(
+  { nextAuth: lockedVersions("next-auth"), core: lockedVersions("@auth/core") },
+  { nextAuth: [webAuth.nextAuth], core: [webAuth.core] },
+  "pnpm-lock.yaml must hold exactly one version of next-auth and one of @auth/core",
+);
+console.log(
+  `Exactly one version of each: next-auth ${webAuth.nextAuth}, @auth/core ${webAuth.core}`,
+);
 console.log("CourseBuilder v3 auth and form boundaries passed (offline)");

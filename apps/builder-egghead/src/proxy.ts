@@ -30,7 +30,11 @@ export async function proxy(req: NextRequest, context = {}) {
 	}
 
 	const { auth } = await import('@/server/auth')
-	return auth((request) => applyAccess(request, request.auth?.user))(req, context)
+	// Auth.js types this as a route handler, so it asks for params. Nothing reads them.
+	return auth((request) => applyAccess(request, request.auth?.user))(req, {
+		params: Promise.resolve({}),
+		...context,
+	})
 }
 
 function applyAccess(req: NextRequest, user?: { id?: string; roles?: { name: string }[] }) {

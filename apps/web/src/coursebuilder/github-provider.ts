@@ -30,9 +30,8 @@ type GithubProviderOptions = {
   normalizeIdentifier?: (email: string) => string;
   /**
    * Existing-member sign-in: this lookup alone decides who signs in. It also
-   * brings a `state` check next to PKCE, a time limit on every GitHub request,
-   * and a failed email request fails the sign-in instead of counting as "no
-   * verified email".
+   * brings a time limit on every GitHub request, and a failed email request
+   * fails the sign-in instead of counting as "no verified email".
    */
   findMember?: FindGithubMember;
 };
@@ -193,8 +192,9 @@ export function createGithubProvider({
     clientSecret,
     allowDangerousEmailAccountLinking: true,
     authorization: { params: { scope: GITHUB_OAUTH_SCOPE } },
+    checks: ["pkce", "state"],
     // Auth.js makes the token request itself, through this fetch.
-    ...(findMember ? { checks: ["pkce", "state"], [customFetch]: githubFetch } : {}),
+    ...(findMember ? { [customFetch]: githubFetch } : {}),
     userinfo: {
       url: `${GITHUB_API_BASE_URL}/user`,
       async request({ tokens }: { tokens: { access_token?: string } }) {
