@@ -11,10 +11,11 @@ import {
 } from '@/db/schema'
 import {
 	NewPost,
+	PostAccess,
+	PostAccessSchema,
 	PostAction,
 	PostActionSchema,
 	PostSchema,
-	PostUpdate,
 } from '@/lib/posts'
 import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
@@ -39,8 +40,14 @@ import {
 	usesCourseBuilderPosts,
 	writeNewPostToDatabase,
 } from '../posts-new-query'
-import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
+import {
+	ClientPostUpdateSchema,
+	sentAccess,
+	trustedPostUpdate,
+	type ClientPostUpdate,
+} from './client-update'
 import { getPost } from './read'
+import { refreshWeb } from './refresh-web'
 import {
 	deletePostFromDatabase,
 	writePostUpdateToDatabase,
@@ -97,7 +104,12 @@ export async function createPost(input: NewPost) {
 		...data,
 		createdById: session.user.id,
 	})
-	await inngest.send({ name: POST_CREATED_EVENT, data: { post } })
+	try {
+		await inngest.send({ name: POST_CREATED_EVENT, data: { post } })
+	} catch (error) {
+		// The post exists. An error here would send its author off to make another.
+		console.error(`Post ${post.id} created, but its event was not sent`, error)
+	}
 	revalidateTag('posts', 'max')
 	return post
 }
@@ -105,10 +117,15 @@ export async function createPost(input: NewPost) {
 /**
  * Updates a post based on the provided input and action
  * Performs authorization check and handles revalidation
+ *
+ * `chosenAccess` is what the author picked. It counts even if it already applies:
+ * a lesson that is paid because of its course can be set to paid for itself, by a
+ * caller that passes it. The editor's form only passes a value it didn't show.
  */
 export async function updatePost(
-	input: PostUpdate,
+	input: ClientPostUpdate,
 	action: PostAction = 'save',
+	chosenAccess?: PostAccess,
 ) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
@@ -116,7 +133,8 @@ export async function updatePost(
 	// PostUpdate is only a compile-time type here; the client can send any
 	// fields. Parse against the client allowlist before anything else.
 	const parsedInput = ClientPostUpdateSchema.safeParse(input)
-	if (!parsedInput.success) {
+	const chosen = PostAccessSchema.optional().safeParse(chosenAccess)
+	if (!parsedInput.success || !chosen.success) {
 		throw new Error('Invalid post update')
 	}
 
@@ -146,6 +164,7 @@ export async function updatePost(
 	return writePostUpdateToDatabase({
 		currentPost,
 		postUpdate: await trustedPostUpdate(currentPost, parsedInput.data, ability),
+		chosenAccess: chosen.data ?? sentAccess(currentPost, parsedInput.data),
 		action: parsedAction.data,
 		updatedById: user.id,
 	})
@@ -209,7 +228,10 @@ async function changeCourseBuilderTag(
 	})
 	revalidateTag('posts', 'max')
 	if (resource.type === 'event') revalidateTag('events', 'max')
-	if (resource.type === 'post') await refreshPostInTypeSense(postId)
+	if (resource.type === 'post') {
+		refreshWeb([postId])
+		await refreshPostInTypeSense(postId)
+	}
 }
 
 /**
@@ -219,11 +241,12 @@ async function changeCourseBuilderTag(
 export async function addTagToPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'add')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	await db.insert(contentResourceTagTable).values({
 		contentResourceId: postId,
 		tagId,
 	})
+	if (resource.type === 'post') refreshWeb([postId])
 	await writeLegacyTaggingsToEgghead(postId)
 
 	const post = await db.query.contentResource.findFirst({
@@ -257,7 +280,7 @@ export async function addTagToPost(postId: string, tagId: string) {
 export async function setPrimaryTagToPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'primary')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
 	})
@@ -275,6 +298,7 @@ export async function setPrimaryTagToPost(postId: string, tagId: string) {
 			},
 		})
 		.where(eq(contentResource.id, postId))
+	if (resource.type === 'post') refreshWeb([postId])
 }
 
 /**
@@ -284,7 +308,7 @@ export async function setPrimaryTagToPost(postId: string, tagId: string) {
 export async function removeTagFromPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'remove')
-	await requireCanManageResource(postId)
+	const { resource } = await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
 	})
@@ -297,6 +321,7 @@ export async function removeTagFromPost(postId: string, tagId: string) {
 				eq(contentResourceTagTable.tagId, tagId),
 			),
 		)
+	if (resource.type === 'post') refreshWeb([postId])
 	await writeLegacyTaggingsToEgghead(postId)
 
 	if (post?.fields?.primaryTagId === tagId) {
@@ -385,6 +410,7 @@ export async function updatePostInstructor(postId: string, userId: string) {
 				.where(eq(contentResource.id, postId))
 		})
 		revalidateTag('posts', 'max')
+		refreshWeb([postId])
 		await refreshPostInTypeSense(postId)
 		return
 	}
@@ -397,6 +423,8 @@ export async function updatePostInstructor(postId: string, userId: string) {
 			createdById: userId,
 		})
 		.where(eq(contentResource.id, postId))
+	// Runs after the answer, so also after the way back below.
+	refreshWeb([postId])
 
 	try {
 		await syncEggheadResourceInstructor(postId, userId)

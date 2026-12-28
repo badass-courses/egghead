@@ -74,7 +74,8 @@ const NOW = Date.parse("2026-11-18T12:00:00.000Z");
 const PERIOD_END = Math.floor(NOW / 1000) + 400 * 24 * 3600;
 const FRESH_PERIOD_END = PERIOD_END + 30 * 24 * 3600;
 const RUN = `h${Date.now().toString(36)}`;
-const RUN_NUMBER = String(Date.now()).slice(-9);
+// Rails ids never start with 0, and the store refuses one that does.
+const RUN_NUMBER = `1${String(Date.now()).slice(-8)}`;
 const PRODUCT = `handover-pro-${RUN}`;
 const OTHER_PRODUCT = `handover-other-${RUN}`;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));

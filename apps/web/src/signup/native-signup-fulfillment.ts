@@ -17,6 +17,7 @@ import {
   type SubscriptionDataErrorCode,
 } from "../subscriptions/alerts";
 import { getMembershipServices } from "../subscriptions/catalog";
+import { guestIndividualStamp } from "../subscriptions/guest-individual-mark";
 import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
 import {
   expandDiscountInvoice,
@@ -54,28 +55,8 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const id = z.string().min(1).max(191);
 const reference = z.union([id, z.object({ id }).transform((value) => value.id)]);
 const intent = z.uuidv4();
-const guestStamp = z
-  .object({
-    site: z.literal("egghead.io"),
-    egghead_owner: z.literal("cb"),
-    egghead_checkout: z.literal("membership-v1"),
-    egghead_checkout_id: intent,
-    signup: z.literal(NATIVE_SIGNUP_MARK),
-    signup_intent_id: intent,
-    productId: z.literal(PRO_PRODUCT),
-    priceId: id,
-    bulk: z.literal("false"),
-    egghead_discount: z.string().optional(),
-  })
-  .passthrough()
-  .refine(
-    (tags) =>
-      tags["egghead_team"] === undefined &&
-      tags["orderKey"] === undefined &&
-      tags["userId"] === undefined &&
-      tags["organizationId"] === undefined &&
-      tags["client_id"] === undefined,
-  );
+// Shared with the billing snapshot, which recognises the same stamp.
+const guestStamp = guestIndividualStamp;
 const guestSession = z.object({
   id,
   status: z.literal("complete"),

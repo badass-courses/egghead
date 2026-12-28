@@ -7,7 +7,7 @@ import type { NextRequest } from 'next/server'
 import { USER_CREATED_EVENT } from '@/inngest/events/user-created'
 import { inngest } from '@/inngest/inngest.server'
 import { addRoleToUser } from '@/lib/users'
-import NextAuth, { type DefaultSession, type NextAuthConfig } from 'next-auth'
+import NextAuth, { type DefaultSession, type NextAuthConfig, type NextAuthRequest } from 'next-auth'
 import { z } from 'zod'
 
 import { userSchema } from '@coursebuilder/core/schemas'
@@ -115,11 +115,15 @@ export const authOptions: Omit<NextAuthConfig, 'providers'> & { providers: Retur
 
 			const role: Role = dbUser?.role || 'user'
 
+			// The browser reads this answer. Auth.js passes in whole stored rows,
+			// so name each value the pages use, as the staff sign-in does.
 			return {
-				...session,
+				expires: session.expires,
 				user: {
-					...session.user,
 					id: user.id,
+					email: user.email,
+					name: user.name,
+					image: user.image,
 					role,
 					// Inactive or deleted assignments and roles grant nothing (sec-044).
 					roles: activeRoles(userRoles),
@@ -177,9 +181,11 @@ export const signIn: typeof rails.signIn = (...args) => {
 }
 
 // Builder uses the server session and proxy overloads of Auth.js.
-type ProxyArgs = Parameters<typeof rails.auth>
+type ProxyArgs = [handler: (request: NextAuthRequest) => Response]
 export function auth(): Promise<import('next-auth').Session | null>
-export function auth(...args: ProxyArgs): ReturnType<typeof rails.auth>
+export function auth(
+	...args: ProxyArgs
+): (request: NextRequest, context: { params: Promise<object> }) => void | Response | Promise<void | Response>
 export function auth(...args: [] | ProxyArgs) {
 	const selected = currentAuth()
 	return args.length ? selected.auth(...args) : selected.auth()

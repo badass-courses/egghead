@@ -5,7 +5,7 @@ import {
 	getActiveEvents,
 	getAllEvents,
 	getPastEventIds,
-} from '@/lib/events-query'
+} from '@/lib/events-read'
 import { getServerAuthSession } from '@/server/auth'
 import { format } from 'date-fns'
 import { CalendarIcon, PlusCircleIcon } from 'lucide-react'

@@ -56,7 +56,9 @@ it("dry-run dependencies expose no sender, journal, raw database or writer/provi
     ]);
     expect(mocks.connect).toHaveBeenCalledWith(expect.objectContaining({ uri: readerUrl }));
     expect(await dryRunRenewals(runtime.deps, "2026-02-21", runtime.suppressed)).toEqual([]);
-    expect(await runtime.suppressed("reader-canary@example.invalid", 1)).toBe(false);
+    expect(
+      await runtime.suppressed({ email: "reader-canary@example.invalid", legacyUserId: null }, 1),
+    ).toBe(false);
     expect(mocks.execute.mock.calls[0]).toEqual(["SET SESSION TRANSACTION READ ONLY"]);
     expect(
       mocks.execute.mock.calls.every(([sql]) =>
@@ -68,6 +70,30 @@ it("dry-run dependencies expose no sender, journal, raw database or writer/provi
     await runtime.close();
   }
   expect(mocks.end).toHaveBeenCalledTimes(1);
+});
+it("the dry run asks about the plan's owner, not only their address", async () => {
+  const runtime = await renewalReadDependencies({
+    RENEWAL_READER_DATABASE_URL: readerUrl,
+    STRIPE_SECRET_TOKEN: "sk_test_synthetic_reader",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-reader-hmac-key",
+  });
+  const lifted = {
+    liftedAt: new Date(300_000),
+    railsReturnedAt: new Date(100_000),
+    railsReturnedUserId: "20",
+    reErasedAt: null,
+  };
+  const suppressed = (legacyUserId: string | null) => {
+    mocks.execute.mockResolvedValueOnce([[lifted], []]);
+    return runtime.suppressed({ email: "owner@example.invalid", legacyUserId }, 200);
+  };
+  try {
+    expect(await suppressed("20")).toBe(false);
+    expect(await suppressed("21")).toBe(true);
+    expect(await suppressed(null)).toBe(true);
+  } finally {
+    await runtime.close();
+  }
 });
 it("refuses a reader session that cannot become read-only and closes it", async () => {
   mocks.execute.mockRejectedValueOnce(new Error("Read-only session refused"));

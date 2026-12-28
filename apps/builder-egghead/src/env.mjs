@@ -60,9 +60,6 @@ export const env = createEnv({
 		GITHUB_CLIENT_SECRET: z.string().optional(),
 		TWITTER_CLIENT_ID: z.string().optional(),
 		TWITTER_CLIENT_SECRET: z.string().optional(),
-		EMAIL_SERVER_HOST: z.string().optional(),
-		EMAIL_SERVER_PORT: z.string().optional(),
-		POSTMARK_KEY: z.string().optional(),
 		SLACK_TOKEN: z.string().optional(),
 		SLACK_DEFAULT_CHANNEL_ID: z.string().optional(),
 		EGGHEAD_PUBLIC_URL: z.string().optional(),
@@ -79,8 +76,6 @@ export const env = createEnv({
 	 */
 	client: {
 		NEXT_PUBLIC_APP_NAME: z.string(),
-		NEXT_PUBLIC_PARTYKIT_ROOM_NAME: z.string(),
-		NEXT_PUBLIC_PARTY_KIT_URL: z.string(),
 		NEXT_PUBLIC_URL: z.string(),
 		NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME: z.string(),
 		NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET: z.string(),
@@ -105,8 +100,6 @@ export const env = createEnv({
 		INNGEST_EVENT_KEY: process.env.INNGEST_EVENT_KEY,
 		INNGEST_SIGNING_KEY: process.env.INNGEST_SIGNING_KEY,
 		INNGEST_APP_NAME: process.env.INNGEST_APP_NAME,
-		NEXT_PUBLIC_PARTYKIT_ROOM_NAME: process.env.NEXT_PUBLIC_PARTYKIT_ROOM_NAME,
-		NEXT_PUBLIC_PARTY_KIT_URL: process.env.NEXT_PUBLIC_PARTY_KIT_URL,
 		NEXT_PUBLIC_SUPPORT_EMAIL: process.env.NEXT_PUBLIC_SUPPORT_EMAIL,
 		NEXT_PUBLIC_SUPPORT_PHYSICAL_ADDRESS:
 			process.env.NEXT_PUBLIC_SUPPORT_PHYSICAL_ADDRESS,
@@ -127,9 +120,6 @@ export const env = createEnv({
 		TWITTER_CLIENT_SECRET: process.env.TWITTER_CLIENT_SECRET,
 		UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
 		UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
-		EMAIL_SERVER_HOST: process.env.EMAIL_SERVER_HOST,
-		EMAIL_SERVER_PORT: process.env.EMAIL_SERVER_PORT,
-		POSTMARK_KEY: process.env.POSTMARK_KEY,
 		NEXT_PUBLIC_SITE_TITLE: process.env.NEXT_PUBLIC_SITE_TITLE,
 		SLACK_TOKEN: process.env.SLACK_TOKEN,
 		SLACK_DEFAULT_CHANNEL_ID: process.env.SLACK_DEFAULT_CHANNEL_ID,

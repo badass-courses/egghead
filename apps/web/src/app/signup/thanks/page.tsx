@@ -2,7 +2,10 @@ import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { checkoutSupportReference } from "../../../subscriptions/alerts";
 
-export const metadata = { title: "Thanks for subscribing | egghead" };
+export const metadata = {
+  title: "Thanks for subscribing | egghead",
+  robots: { index: false, follow: false },
+};
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 

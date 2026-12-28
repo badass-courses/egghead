@@ -35,6 +35,22 @@ export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
     return Number(rows[0]?.["count"] ?? 0);
   }
 
+  // The erasure guard refuses every verification token without its key or
+  // its table, so each magic link would fail with Verification. Say so once.
+  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) {
+    throw new Error(
+      "The MySQL auth store needs EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY (a synthetic value): without it every magic link is refused",
+    );
+  }
+  const suppressionTable = await count(
+    "SELECT COUNT(*) AS count FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'egghead_ErasureSuppression'",
+  );
+  if (suppressionTable === 0) {
+    throw new Error(
+      "The MySQL auth store needs egghead_ErasureSuppression: load apps/builder-egghead/test/fixtures/live-schema.sql (pnpm auth:linking:mysql-test does)",
+    );
+  }
+
   return {
     name: "mysql",
     adapter: createAuthJsAdapter(getCourseBuilderAdapter()),
@@ -82,6 +98,14 @@ export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
       );
       const userId = rows[0]?.["userId"];
       return typeof userId === "string" ? userId : null;
+    },
+    accountToken: async (provider, providerAccountId) => {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        "SELECT access_token FROM egghead_Account WHERE provider = ? AND providerAccountId = ?",
+        [provider, providerAccountId],
+      );
+      const token = rows[0]?.["access_token"];
+      return typeof token === "string" ? token : null;
     },
     accountCount: () => count("SELECT COUNT(*) AS count FROM egghead_Account"),
     userCount: () => count("SELECT COUNT(*) AS count FROM egghead_User"),

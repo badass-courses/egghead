@@ -24,6 +24,7 @@ import {
 import { instructorPodcastChannel, isInstructorSlug } from "./instructor-podcast";
 import { typesenseInstructorPodcastSource } from "./instructor-podcast-source";
 import { renderRss } from "./rss";
+import { currentInstructorSlug } from "../routing/former-instructor-slugs";
 
 export async function publicFeedXml(): Promise<string> {
   "use cache";
@@ -67,7 +68,12 @@ export async function playlistFeedXml(param: string): Promise<string | null> {
   return course ? renderRss(playlistFeedChannel(course)) : null;
 }
 
+/** A former address serves the current one's feed, so its links are current too. */
 export async function instructorFeedXml(slug: string): Promise<string | null> {
+  return cachedInstructorFeedXml(currentInstructorSlug(slug));
+}
+
+async function cachedInstructorFeedXml(slug: string): Promise<string | null> {
   "use cache";
   cacheTag("egghead-content");
   cacheTag(`egghead-feed:instructor:${slug}`);
@@ -85,7 +91,7 @@ export async function instructorFeedXml(slug: string): Promise<string | null> {
  */
 export async function instructorPodcastXml(slug: string): Promise<string | null> {
   if (!isInstructorSlug(slug)) return null;
-  return cachedInstructorPodcastXml(slug);
+  return cachedInstructorPodcastXml(currentInstructorSlug(slug));
 }
 
 async function cachedInstructorPodcastXml(slug: string): Promise<string | null> {

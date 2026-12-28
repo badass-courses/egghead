@@ -3,8 +3,9 @@ import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import { z } from "zod";
 import type { VerificationToken } from "@auth/core/adapters";
-import { getAuthMysqlPool, type AuthSqlConnection, type AuthSqlPool } from "../db/auth-database";
+import { getAuthMysqlPool, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
+import { authTransaction } from "../db/auth-transaction";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
 import { requireAuthSecret } from "../coursebuilder/auth-secret";
 import { signInLinkIdentifier } from "../signup/signin-link";
@@ -29,24 +30,6 @@ function bindingIdentifier(input: { identifier: string; token: string }) {
     .digest("hex")}`;
 }
 
-async function tokenTransaction<T>(
-  operation: (connection: AuthSqlConnection) => Promise<T>,
-  client: AuthSqlPool,
-) {
-  const connection = await client.getConnection();
-  try {
-    await connection.beginTransaction();
-    const result = await operation(connection);
-    await connection.commit();
-    return result;
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
-}
-
 /** Two existing-table rows, same expiry and prepared INSERT, one atomic write.
  * The ordinary pair is Auth.js's email/hash; its non-email sibling holds the
  * issuing CB user id. No schema change or dependence on app/DB clock agreement.
@@ -59,7 +42,7 @@ export async function createLoginOnlyToken(
   if (!isLoginOnlyDeferredExecution()) throw new Error("Token issuance requires deferred work");
   if (!parseBetaAuthEmail(token.identifier).success || !userId)
     throw new Error("Invalid token binding");
-  await tokenTransaction(async (connection) => {
+  await authTransaction(async (connection) => {
     await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
       token.identifier,
       token.token,
@@ -86,7 +69,7 @@ export async function consumeLoginOnlyToken(input: {
   const email = parseBetaAuthEmail(input.identifier);
   // A binding row is never a sign-in token, even at the direct adapter seam.
   if (!email.success || email.data !== input.identifier) return null;
-  return tokenTransaction(async (connection) => {
+  return authTransaction(async (connection) => {
     const [rows] = await connection.execute(
       { sql: AUTH_QUERY_FINGERPRINTS.tokenByPair, dateStrings: true },
       [input.identifier, input.token],
@@ -185,7 +168,7 @@ export class ConsumedSignupLink {
  * expired, unknown and ambiguous links are burned (when present) and refused.
  */
 async function burnLink(identifier: string, now: Date): Promise<string | null> {
-  return tokenTransaction(async (connection) => {
+  return authTransaction(async (connection) => {
     const [rows] = await connection.execute(
       { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
       [identifier],
@@ -233,7 +216,7 @@ async function mintPairFor(userId: string, now: Date, expectedEmail: string | nu
     token: createHash("sha256").update(`${raw}${requireAuthSecret()}`).digest("hex"),
     expires: new Date(now.getTime() + CONSUMED_LINK_TOKEN_TTL_MS),
   };
-  await tokenTransaction(async (connection) => {
+  await authTransaction(async (connection) => {
     await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
       token.identifier,
       token.token,

@@ -62,9 +62,15 @@ export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
 }
 
+/** Twelve hex characters of a SHA-256: names a session or attempt in a log
+ * without the value itself. */
+export function logFingerprint(value: string) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
 /** Shared by the buyer's help link, operator receipt and log, never an access token. */
 export function checkoutSupportReference(sessionId: string) {
-  return createHash("sha256").update(sessionId).digest("hex").slice(0, 12);
+  return logFingerprint(sessionId);
 }
 
 /** Eligible sessions include trials. The durable caller deduplicates by session. */
@@ -130,6 +136,7 @@ function stringField(value: object, key: string) {
  * never logged.
  */
 export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
+  "The customer's charges could not be read",
   // Receipt delivery, journal and handler
   "Receipt suppression key missing or invalid",
   "Receipt suppression lookup unavailable",
@@ -158,6 +165,9 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
   "Membership event delivery is unavailable",
   "Membership payments are unavailable",
   "Membership payment not visible yet",
+  "Membership Stripe provider is unavailable",
+  "Stripe customer has too many plans to read",
+  "A running membership could not be read",
   "Membership portal is not configured",
   "Unsafe membership portal configuration",
   "A Stripe secret or restricted key is required",

@@ -17,6 +17,11 @@
  *
  * 3. One user (the on-demand path): add `--user <cbUserId>`.
  *
+ * 4. A second or later import: `--top-up`, on the dry run and on the apply. It
+ *    only adds missing rows. An existing row is never changed; the receipt
+ *    counts why each one stayed. `--would-update-out <file>` is required and
+ *    lists, as private JSON lines, the rows a first import would have completed.
+ *
  * `--unmapped-out <file>` writes every distinct Rails lesson and series with
  * no CB row, as JSON lines with ids, slugs and how many matched learners
  * completed it. No learner data.
@@ -30,11 +35,20 @@
  * reads need EGGHEAD_BETA_DB_APPROVED=true; beta writes also need
  * EGGHEAD_PROGRESS_IMPORT_APPLY_APPROVED=true. Production writes require
  * EGGHEAD_PROGRESS_IMPORT_PRODUCTION_APPROVED=true and --confirm-database
- * matching SELECT DATABASE(), plus a conflict-free inserts-only dry-run receipt.
+ * matching SELECT DATABASE(), plus a conflict-free inserts-only dry-run receipt,
+ * or a top-up's.
  * --pause-ms sleeps between write transactions (default 0).
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  createReadStream,
+  existsSync,
+  fchmodSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { parseArgs } from "node:util";
 
 import {
@@ -74,6 +88,19 @@ function writeJson(path: string, value: unknown) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
 
+/**
+ * Opens the private list of rows a top-up left alone. A new run needs a new
+ * file; a resume adds to the one it already has.
+ */
+function openPrivateList(path: string, resuming: boolean) {
+  if (!resuming && existsSync(path)) {
+    throw new Error(`--would-update-out ${path} already exists. Name a new file for a new run.`);
+  }
+  const file = openSync(path, resuming ? "a" : "wx", 0o600);
+  fchmodSync(file, 0o600);
+  return file;
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -88,6 +115,8 @@ async function main() {
       "batch-size": { type: "string" },
       "max-rows-per-transaction": { type: "string" },
       "unmapped-out": { type: "string" },
+      "top-up": { type: "boolean", default: false },
+      "would-update-out": { type: "string" },
       "max-users": { type: "string" },
       receipt: { type: "string" },
       user: { type: "string" },
@@ -98,6 +127,19 @@ async function main() {
   if (!values.source) throw new Error("--source <rails-progress.jsonl> is required");
   if (!existsSync(values.source)) throw new Error(`--source file not found: ${values.source}`);
   const after = nonNegativeIntegerOption("after", values.after);
+  const topUp = values["top-up"];
+  const wouldUpdateOut = values["would-update-out"];
+  if (topUp && values.user) {
+    throw new Error("--top-up is for the bulk import; it does not apply to --user.");
+  }
+  if (topUp && !wouldUpdateOut) {
+    throw new Error(
+      "--top-up needs --would-update-out <file> for the private list of rows it left alone.",
+    );
+  }
+  if (!topUp && wouldUpdateOut) {
+    throw new Error("--would-update-out belongs to --top-up.");
+  }
 
   const source = jsonlRailsProgressSource(values.source);
   const sourceSha256 = await sha256File(values.source);
@@ -125,7 +167,7 @@ async function main() {
   try {
     // Checked before any write: the receipt must be for this file and this database.
     if (values.apply && expectDryRun) {
-      assertDryRunReceiptMatches(readFileSync(expectDryRun, "utf8"), sourceSha256, identity);
+      assertDryRunReceiptMatches(readFileSync(expectDryRun, "utf8"), sourceSha256, identity, topUp);
     }
 
     if (values.user && values["unmapped-out"]) {
@@ -191,6 +233,8 @@ async function main() {
       };
       writeJson(values.cursor, next);
     };
+    const wouldUpdateFile =
+      wouldUpdateOut === undefined ? undefined : openPrivateList(wouldUpdateOut, cursor !== null);
     // Persist the runId before anything is written.
     if (values.apply) saveCursor(afterRailsUserId);
 
@@ -208,6 +252,15 @@ async function main() {
       ...(maxUsers === undefined ? {} : { maxUsers }),
       ...(maxRowsPerTransaction === undefined ? {} : { maxRowsPerTransaction }),
       unmapped,
+      topUp,
+      onWouldUpdate: ({ railsUserId, resourceId }) => {
+        if (wouldUpdateFile === undefined) return;
+        appendFileSync(
+          wouldUpdateFile,
+          `${JSON.stringify({ runId, railsUserId, resourceId })}\n`,
+          "utf8",
+        );
+      },
       onBeforeWrite: ({ cbUserIds }) => {
         if (manifestPath) {
           appendFileSync(manifestPath, `${JSON.stringify({ runId, cbUserIds })}\n`, "utf8");

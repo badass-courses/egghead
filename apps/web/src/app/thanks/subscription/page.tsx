@@ -19,7 +19,10 @@ import { getOwnedTeamSubscription } from "../../../subscriptions/team";
 import { formatMembershipCost, getMembershipBillingSummary } from "../../../subscriptions/billing";
 import { MembershipStatusRefresh } from "./membership-status-refresh";
 
-export const metadata = { title: "Thanks for subscribing | egghead" };
+export const metadata = {
+  title: "Thanks for subscribing | egghead",
+  robots: { index: false, follow: false },
+};
 const panel =
   "mx-auto grid w-full max-w-[38rem] gap-6 rounded-[1.75rem] border border-border-strong bg-surface-grad p-6 text-center shadow-card-deep sm:p-9";
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };

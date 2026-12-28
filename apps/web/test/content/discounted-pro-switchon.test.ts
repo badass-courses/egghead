@@ -17,6 +17,17 @@ const ports = vi.hoisted(() => ({
   builder: vi.fn(),
   session: vi.fn(),
   organization: vi.fn(),
+  oldSite: vi.fn(),
+  unlinked: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/imported-billing", () => ({ paysOnOldSite: ports.oldSite }));
+vi.mock("../../src/subscriptions/lapsed-returner", async (original) => ({
+  ...(await original<object>()),
+  unlinkedBuyerRefusal: ports.unlinked,
+}));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: vi.fn(),
+  getMembershipSqlClient: vi.fn(),
 }));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
@@ -50,6 +61,9 @@ vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: ports.subscription,
   hasLibraryAccess: ports.covered,
 }));
+vi.mock("../../src/signup/native-signup-runtime", () => ({
+  buyerHasHeldPayment: async () => false,
+}));
 vi.mock("../../src/subscriptions/personal-organization", () => ({
   ensurePersonalOrganization: ports.organization,
 }));
@@ -77,7 +91,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   }),
 }));
 const buyer = { id: "buyer", email: "buyer@example.test" };
-const verified = { email: buyer.email, verified: new Date(), imported: 42 };
+const verified = { email: buyer.email, verified: new Date(), railsUserId: 42 };
 const row = {
   selection: "coupon:SAVE",
   interval: "monthly",
@@ -99,6 +113,7 @@ beforeEach(() => {
   ports.suppressed.mockResolvedValue(false);
   ports.subscription.mockResolvedValue(null);
   ports.covered.mockResolvedValue(false);
+  ports.oldSite.mockResolvedValue(false);
   ports.list.mockResolvedValue({ data: [{ id: "prior" }], has_more: false });
   ports.search.mockResolvedValue({ data: [], has_more: false });
   ports.history.mockResolvedValue({ data: [], has_more: false });
@@ -149,7 +164,6 @@ it("parks the erased identity before a suppression lookup", async () => {
 });
 it.each([
   ["unverified", [{ ...verified, verified: null }]],
-  ["unimported", [{ ...verified, imported: null }]],
   ["changed email", [{ ...verified, email: "changed@example.test" }]],
   ["missing account", []],
 ] as const)("holds %s buyers for support", async (_label, accounts) => {
@@ -158,6 +172,21 @@ it.each([
   expect(ports.list).not.toHaveBeenCalled();
 });
 const billing = "/pricing?checkout=individual&plan=monthly&error=billing-elsewhere";
+it("asks about unimported buyers by address, and about no one else", async () => {
+  // Past the account checks, the unread customer history refuses the sale.
+  ports.list.mockResolvedValue({ has_more: true, data: [] });
+  await refused(billing);
+  expect(ports.unlinked).not.toHaveBeenCalled();
+  expect(ports.list).toHaveBeenCalledOnce();
+  ports.account.mockResolvedValue([{ ...verified, railsUserId: null }]);
+  ports.unlinked.mockResolvedValue("live_rails_subscription");
+  await refused(billing);
+  expect(ports.unlinked.mock.lastCall?.[0]).toBe(buyer.email);
+  expect(ports.list).toHaveBeenCalledOnce();
+  ports.unlinked.mockResolvedValue(null);
+  await refused(billing);
+  expect(ports.list).toHaveBeenCalledTimes(2);
+});
 it.each(["active", "past_due", "canceled"])(
   "keeps %s Rails billing out of a second checkout",
   async (status) => {
@@ -175,6 +204,24 @@ it.each(["active", "past_due", "canceled"])(
     expect(ports.history).toHaveBeenCalledWith({ customer: "prior", status: "all", limit: 100 });
   },
 );
+it("keeps out someone the old site bills, whatever address Stripe has for them", async () => {
+  ports.oldSite.mockResolvedValue(true);
+  await refused(billing);
+  expect(ports.oldSite).toHaveBeenCalledExactlyOnceWith(buyer.id);
+  // Stripe isn't searched by address: that finds nothing here.
+  expect(ports.list).not.toHaveBeenCalled();
+});
+it("asks them to try again when the old site's plans can't be read", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  ports.oldSite.mockRejectedValue(new Error("payer@example.invalid"));
+  await refused("/pricing?checkout=individual&plan=monthly&error=checkout-retry");
+  expect(log.mock.calls).toEqual([["[billing] Old-site plan was not read", "other"]]);
+});
+it("doesn't look for an old plan once access already decides", async () => {
+  ports.covered.mockResolvedValue(true);
+  await refused("/courses");
+  expect(ports.oldSite).not.toHaveBeenCalled();
+});
 it.each(["list", "search", "history"] as const)("refuses incomplete %s results", async (port) => {
   ports[port].mockResolvedValue({ has_more: true, data: [] });
   await refused(billing);

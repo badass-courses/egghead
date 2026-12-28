@@ -44,15 +44,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 		post.fields.state === 'published' && post.fields.visibility === 'public'
 
 	if (!shouldIndex) {
-		try {
-			await client
-				.collections(collectionName)
-				.documents(String(post.fields.eggheadLessonId))
-				.delete()
-		} catch (error) {
-			console.error('Error deleting post from Typesense index:', error)
-			// Still continue execution rather than failing the whole process
-		}
+		await removePostFromTypeSense(post)
 	} else {
 		// eggheadResource is either a lesson or a playlist
 		const eggheadResource = await getEggheadResource(post)
@@ -88,6 +80,9 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			name: post.fields.title,
 			path: `/${post.fields.slug}`,
 			type: postType,
+			// Search says "Free" by this one. `getPost` answers what applies on
+			// egghead.io. As before on the old site, articles don't have it.
+			...(eggheadResource && { access_state: post.fields.access }),
 			image: post.fields.image || post.tags?.[0]?.tag?.fields?.image_url || '',
 			_tags: post.tags?.map(({ tag }) => tag.fields?.name),
 			...(primaryTagDbRow && {
@@ -154,6 +149,8 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 					}),
 					updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 				})
+			// Only now, so that the post is never missing from search.
+			await removeEntries(post, resourceId)
 		} catch (error) {
 			console.error('Error upserting post to Typesense index:', error)
 
@@ -170,6 +167,57 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			// Still continue execution rather than failing the whole process
 		}
 	}
+}
+
+/**
+ * Where a post can be in the old index: by its number from Rails, also under the
+ * old site's names like `lesson_10`, or by the last part of its own id.
+ *
+ * Its kind can be changed, and its numbers stay. So this goes by what the post
+ * has, not by what it is now.
+ *
+ * The old site numbered lessons (talks among them), playlists, podcasts and series
+ * each from 1, so one number can stand for any of them. An id of our own can be
+ * all digits too. The kinds keep to our own entries.
+ */
+function searchEntries({ id, fields }: Post) {
+	const numbered = (key: unknown, kinds: string[]) =>
+		key
+			? [{ kinds, ids: [`${key}`, ...kinds.map((kind) => `${kind}_${key}`)] }]
+			: []
+	return [
+		...numbered(fields.eggheadLessonId, ['lesson', 'talk']),
+		...numbered(fields.eggheadPlaylistId, ['playlist']),
+		{ kinds: ['article', 'podcast'], ids: [`${id.split('_').pop()}`] },
+	]
+}
+
+/** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
+async function removeEntries(post: Post, kept?: string) {
+	const filter_by = searchEntries(post)
+		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
+		.filter(({ ids }) => ids.length)
+		.map(
+			({ kinds, ids }) =>
+				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
+		)
+		.join(' || ')
+	if (!filter_by) return
+	try {
+		await createTypesenseClient()
+			.collections(getTypesenseCollectionName())
+			.documents()
+			.delete({ filter_by })
+	} catch (error) {
+		console.error('Error deleting post from Typesense index:', error)
+	}
+}
+
+/** Takes a post out of search, also when its row is gone. */
+export async function removePostFromTypeSense(post: Post) {
+	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id)
+	requireIndexOpen()
+	await removeEntries(post)
 }
 
 export async function updatePostInTypeSense(

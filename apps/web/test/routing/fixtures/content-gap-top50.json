@@ -36,7 +36,7 @@
   },
   {
     "source": "/courses/start-learning-react",
-    "destination": "/",
+    "destination": "/the-beginner-s-guide-to-react",
     "rank": 8
   },
   {
@@ -46,7 +46,7 @@
   },
   {
     "source": "/workshop/claude-code",
-    "destination": "/q/claude-code",
+    "destination": "/workshops",
     "rank": 10
   },
   {

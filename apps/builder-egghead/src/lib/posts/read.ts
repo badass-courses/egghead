@@ -33,6 +33,7 @@ import {
 import { last } from '@coursebuilder/nodash'
 
 import { logger } from '../utils/logger'
+import { siteAccess } from './site-access'
 import type { MinimalPost } from './types'
 
 function livePost() {
@@ -58,6 +59,33 @@ function withLiveChildren<
 				!deletedAt && resource && !resource.deletedAt,
 		),
 	}
+}
+
+/** Imported courses have no `postType`. It would become the default, "lesson". */
+function withKind<
+	T extends { type: string; fields: Record<string, unknown> | null },
+>(post: T) {
+	return post.type === 'course'
+		? { ...post, fields: { postType: 'course', ...post.fields } }
+		: post
+}
+
+/**
+ * The parsed posts, with `access` as it applies on egghead.io. The field alone can
+ * say something else, and an editor must see what their lesson really does.
+ */
+async function withSiteAccess(
+	posts: Post[],
+	stored: Parameters<typeof siteAccess>[0],
+): Promise<Post[]> {
+	const access = await siteAccess(stored)
+	return posts.map((post) => ({
+		...post,
+		fields: {
+			...post.fields,
+			access: access.get(post.id) ?? post.fields.access,
+		},
+	}))
 }
 
 /**
@@ -134,7 +162,9 @@ export async function getPost(slug: string): Promise<Post | null> {
 	})
 
 	if (!postData) return null
-	const parsedPost = PostSchema.safeParse(withLiveChildren(postData))
+	const parsedPost = PostSchema.safeParse(
+		withKind(withLiveChildren(postData)),
+	)
 	if (!parsedPost.success) {
 		console.error(
 			'Error parsing post',
@@ -144,7 +174,10 @@ export async function getPost(slug: string): Promise<Post | null> {
 		return null
 	}
 
-	const post = parsedPost.data
+	const [post = parsedPost.data] = await withSiteAccess(
+		[parsedPost.data],
+		[postData],
+	)
 
 	if (!post.currentVersionId) {
 		await createNewPostVersion(post)
@@ -405,7 +438,7 @@ export async function getAllPosts(
 		return []
 	}
 
-	return postsParsed.data
+	return withSiteAccess(postsParsed.data, posts)
 }
 
 /**
@@ -470,7 +503,7 @@ export async function getAllPostsForUser(
 		return []
 	}
 
-	return postsParsed.data
+	return withSiteAccess(postsParsed.data, posts)
 }
 
 /**
@@ -513,23 +546,6 @@ export async function getCoursesForPost(postId: string) {
 				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'course'`,
 			),
 		)
-}
-
-/**
- * Get all post IDs
- */
-export async function getAllPostIds() {
-	return await db.query.contentResource
-		.findMany({
-			where: and(
-				livePost(),
-				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'lesson'`,
-			),
-			columns: {
-				id: true,
-			},
-		})
-		.then((posts) => posts.map((post) => post.id))
 }
 
 /**

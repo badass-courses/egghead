@@ -1,17 +1,17 @@
 "use client";
 
 import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { SubmitButton } from "./submit-button";
 import { TeamFields, TeamTotal } from "./team-review";
 import Link from "next/link";
 import { useState } from "react";
-import { Button } from "@egghead/ui/button";
 
 import { startSubscriptionCheckout } from "./actions";
 import { NativeSignupForm } from "./native-signup-form";
 import { classicPricing, individualSignIn } from "../../subscriptions/individual-pricing";
 
 import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
-import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
+import type { DisplayDiscount, RegionalPrice } from "../../subscriptions/discount-pricing";
 import { MAX_TEAM_SEATS, MIN_TEAM_SEATS } from "../../subscriptions/team-contracts";
 
 export type SubscriptionOption = {
@@ -19,6 +19,8 @@ export type SubscriptionOption = {
   priceId: string;
   volume?: ProInterval | null;
   discount?: DisplayDiscount | null | "unavailable";
+  /** The lower price for one person in this buyer's country, for them to pick. */
+  regional?: RegionalPrice | null;
   label: string;
   intervalCount: number;
   name: string;
@@ -40,6 +42,8 @@ type SubscriptionOptionsProps = {
   options: SubscriptionOption[];
   signedIn: boolean;
   defaultPriceId: string | undefined;
+  /** They came back with the regional price already picked. */
+  regionalPicked?: boolean;
 };
 
 function IncludedIcon() {
@@ -71,11 +75,13 @@ export function SubscriptionOptions({
   options,
   signedIn,
   defaultPriceId,
+  regionalPicked = false,
 }: SubscriptionOptionsProps) {
   const [selectedPriceId, setSelectedPriceId] = useState(
     () => defaultPriceId ?? options.at(0)?.priceId ?? "",
   );
   const [quantity, setQuantity] = useState(1);
+  const [useRegional, setUseRegional] = useState(regionalPicked);
   const selectedOption =
     options.find((option) => option.priceId === selectedPriceId) ?? options.at(0);
 
@@ -91,8 +97,11 @@ export function SubscriptionOptions({
   const unitCents = selectedOption.volume
     ? proSeatCents(selectedOption.volume, quantity)
     : Math.round(selectedOption.unitAmount * 100);
-  const unavailable = selectedOption.discount === "unavailable";
-  const discount = selectedOption.discount === "unavailable" ? null : selectedOption.discount;
+  const regional = teamPurchase || !checkoutAvailable ? null : selectedOption.regional;
+  const picked = regional && useRegional ? regional : selectedOption.discount;
+  const unavailable = picked === "unavailable";
+  // A discount's total is for one person, and checkout takes none for a team.
+  const discount = picked === "unavailable" || teamPurchase ? null : picked;
   const quotedCents = discount?.total ?? unitCents * quantity;
   const pricePerSeat = selectedOption.volume
     ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(unitCents / 100)
@@ -177,6 +186,29 @@ export function SubscriptionOptions({
             </p>
           </div>
 
+          {regional ? (
+            <div className="mx-auto grid w-full max-w-[24rem] gap-3 rounded-2xl bg-well p-4 text-left text-sm shadow-well">
+              <p className="font-semibold">
+                It looks like you’re in {regional.country}. The regular price for one person is{" "}
+                {regional.percentOff}% lower there.
+              </p>
+              <label className="flex min-h-11 cursor-pointer items-center gap-3 font-extrabold">
+                <input
+                  aria-label="Use the regional price"
+                  checked={useRegional}
+                  className="size-5 shrink-0"
+                  name="regionalPrice"
+                  onChange={(event) => setUseRegional(event.currentTarget.checked)}
+                  type="checkbox"
+                />
+                Use the regional price
+              </label>
+              <p className="text-xs font-semibold text-muted-foreground">
+                It can’t be used for a team or together with another discount.
+              </p>
+            </div>
+          ) : null}
+
           {individual ? (
             <div className="grid gap-2 text-sm">
               {nativeSignup ? null : (
@@ -250,11 +282,11 @@ export function SubscriptionOptions({
             ) : null}
             <input name="quotedCents" type="hidden" value={quotedCents} />
             <input name="quantity" type="hidden" value={quantity} />
-            <Button className="w-full" disabled={!checkoutAvailable} size="lg" type="submit">
+            <SubmitButton className="w-full" disabled={!checkoutAvailable} size="lg">
               {teamPurchase
                 ? `Subscribe for ${quantity} seats`
                 : `Subscribe ${intervalLabel.toLowerCase()}`}
-            </Button>
+            </SubmitButton>
             {!configured ? (
               <p className="text-xs font-semibold text-muted-foreground">
                 Subscription checkout is not configured yet.
@@ -268,7 +300,7 @@ export function SubscriptionOptions({
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
             href={
               individual
-                ? individualSignIn(selectedOption.volume, "start", returnTo)
+                ? individualSignIn(selectedOption.volume, "start", returnTo, discount?.selection)
                 : "/login?callbackUrl=/pricing"
             }
           >
@@ -366,9 +398,7 @@ export function TeamOptions({
           {signedIn ? (
             <form action={startSubscriptionCheckout}>
               <TeamFields review={review} />
-              <Button type="submit" size="lg">
-                Subscribe for {review.quantity} seats
-              </Button>
+              <SubmitButton size="lg">Subscribe for {review.quantity} seats</SubmitButton>
             </form>
           ) : nativeSignup ? (
             <NativeSignupForm plan={review.interval} team={review} />

@@ -1,10 +1,15 @@
 import { getMembershipDatabase } from "../../../subscriptions/database";
-import { discountCountry } from "../../../subscriptions/discount-pricing";
-import { hasSignupQuote, reviewSignupQuote } from "../../../signup/native-signup-intent-store";
+import { discountCountry, displayDiscount } from "../../../subscriptions/discount-pricing";
+import { resolveDiscount } from "@egghead/discounts/catalog";
+import {
+  hasSignupQuote,
+  quotedLinkLostOffer,
+  reviewSignupQuote,
+} from "../../../signup/native-signup-intent-store";
 import { currentSignupDiscount, signupDiscountEnabled } from "../../../signup/signup-discount";
 import { headers } from "next/headers";
 import { parseTeamSelection } from "@egghead/core/team-offer";
-import { Button } from "@egghead/ui/button";
+import { ContinueToPaymentButton, SubmitButton } from "../../pricing/submit-button";
 import { TeamFields, TeamTotal } from "../../pricing/team-review";
 import { nativeSignupStartAvailable } from "../../../signup/native-signup-runtime";
 import {
@@ -27,7 +32,10 @@ import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
 
-export const metadata = { title: "Continue to checkout | egghead" };
+export const metadata = {
+  title: "Continue to checkout | egghead",
+  robots: { index: false, follow: false },
+};
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 
@@ -86,7 +94,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         <form action={continueNativeSignupCheckout}>
           <input name="t" type="hidden" value={token} />
           <TeamFields review={review} />
-          <Button type="submit">Continue to payment</Button>
+          <SubmitButton>Continue to payment</SubmitButton>
         </form>
         <Link className="underline" href={pricing}>
           Change seats or billing interval
@@ -118,7 +126,23 @@ async function SignupCheckoutBody({ searchParams }: Props) {
     discounted && signupDiscountEnabled()
       ? await reviewSignupQuote(getMembershipDatabase(), token, new Date())
       : null;
-  const terms = quote ? currentSignupDiscount(quote, plan, discountCountry(await headers())) : null;
+  const country = discountCountry(await headers());
+  // A discounted link sent while this guest's team checkout held the row never
+  // stored its offer. Show the current one for its selection, as pricing does;
+  // the click checks it again before anything closes and emails a new link.
+  // Read only: mail scanners open these links.
+  const lost =
+    discounted && !quote && signupDiscountEnabled() && plan
+      ? (await quotedLinkLostOffer(getMembershipDatabase(), token, new Date()))
+        ? displayDiscount(query, plan, country)
+        : null
+      : null;
+  const current = lost && lost !== "unavailable" ? lost : null;
+  const terms = quote
+    ? currentSignupDiscount(quote, plan, country)
+    : current && plan
+      ? resolveDiscount(current.selection, plan, country)
+      : null;
   if (discounted && !terms) redirect(changed);
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>
     membershipPrices(product).flatMap((price) => {
@@ -160,12 +184,13 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         <input name="plan" type="hidden" value={chosen.volume} />
         <input name="priceId" type="hidden" value={chosen.priceId} />
         <input name="quotedCents" type="hidden" value={quotedCents} />
-        <button
-          className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"
-          type="submit"
-        >
-          Continue to payment
-        </button>
+        {current ? (
+          <>
+            <input name="discountSelection" type="hidden" value={current.selection} />
+            <input name="discountKey" type="hidden" value={current.key} />
+          </>
+        ) : null}
+        <ContinueToPaymentButton />
       </form>
     </>
   );

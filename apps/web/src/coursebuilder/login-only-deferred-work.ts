@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduleLoginOnlyEmail } from "./login-only-email";
+import { reportSignInEmailNotSent, type SignInEmailNotSent } from "./sign-in-email-not-sent";
 import {
   createDeferredLoginOnlyStorage,
   type DeferredLoginOnlyStorage,
@@ -16,6 +17,7 @@ export const LOGIN_ONLY_TOKEN_FAILURE = "[auth] Login-only token persistence fai
 type DeferredWork = {
   enteredAt: number;
   phase: "active" | "acknowledged" | "cancelled";
+  notSent?: SignInEmailNotSent;
   persist?: (storage: DeferredLoginOnlyStorage) => Promise<boolean>;
   send?: (storage: DeferredLoginOnlyStorage) => void | PromiseLike<void>;
 };
@@ -30,6 +32,14 @@ function current() {
 export function deferLoginOnlyToken(persist: NonNullable<DeferredWork["persist"]>) {
   const state = current();
   if (state.phase === "active") state.persist = persist;
+}
+
+/** Nobody to email: only remember why. The line is written after the response,
+ * in the task every request schedules, so the answer and its timing don't change.
+ */
+export function deferLoginOnlyNotSent(reason: SignInEmailNotSent) {
+  const state = current();
+  if (state.phase === "active") state.notSent = reason;
 }
 
 export function deferLoginOnlyDelivery(send: NonNullable<DeferredWork["send"]>) {
@@ -102,6 +112,7 @@ export function withLoginOnlyDeferredWork<T>(operation: () => Promise<T>) {
       if (state.phase !== "cancelled") {
         state.phase = "acknowledged";
         scheduleLoginOnlyEmail(async () => {
+          if (state.notSent) reportSignInEmailNotSent(state.notSent);
           if (!state.persist || !state.send) return;
           await runBoundedLoginOnlyDeferredWork(
             () =>

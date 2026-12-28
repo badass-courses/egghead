@@ -26,9 +26,11 @@ const step = "size-11 text-xl font-bold disabled:opacity-30";
 
 export function MembershipPicker({
   initialPlan,
+  offerQuery,
   returnTo,
 }: {
   initialPlan: ProInterval;
+  offerQuery: string;
   returnTo: string | null;
 }) {
   const [team, setTeam] = useState(false);
@@ -205,7 +207,7 @@ export function MembershipPicker({
                 <p className="mt-1 text-sm text-muted-foreground">
                   {team
                     ? `${quantity} seats × ${dollars.format(unit)} per seat`
-                    : `1 seat · Billed ${period.frequency}`}
+                    : `1 seat · List price · Billed ${period.frequency}`}
                 </p>
                 {savings > 0 && (
                   <p className="mt-2 w-fit rounded-md bg-yolk-grad px-2 py-1 text-xs font-bold text-yolk-foreground">
@@ -226,7 +228,7 @@ export function MembershipPicker({
               href={
                 team
                   ? teamPricing({ interval, quantity })
-                  : individualPricing(interval, "start", returnTo)
+                  : individualPricing(interval, "start", returnTo) + offerQuery
               }
             >
               Review {plan} →

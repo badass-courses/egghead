@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
+    // One worker per core is too many on a shared machine.
+    maxWorkers: 4,
+    minWorkers: 1,
     // Keep the real PlanetScale driver in Vitest's module graph so its external
     // Client wire can be replaced without mocking the application DB facade.
     // NextAuth's extensionless Next imports need Vite transformation, as in the

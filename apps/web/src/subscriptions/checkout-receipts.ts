@@ -15,12 +15,15 @@ export type CheckoutReceiptKind =
   | "access-alarm"
   | "announcement"
   | "activation"
-  | "identity-collision";
+  | "identity-collision"
+  | "held";
 export const checkoutReceiptId = (kind: CheckoutReceiptKind, key: string) =>
   `cb_checkout_${createHash("sha256").update(`${kind}:${key}`).digest("hex")}`;
 
 /** Redacted, app-owned audit receipts, not copies of foreign Stripe events.
  * The merchant-account lock serializes claims across pooled connections/hosts.
+ * A `held` receipt records when it was first claimed; a later claim leaves it,
+ * and its time, alone.
  */
 export async function claimCheckoutReceipt(
   kind: CheckoutReceiptKind,
@@ -56,7 +59,7 @@ export async function claimCheckoutReceipt(
       kind,
       suffix: checkoutSupportReference(key),
       reason,
-      ...(kind === "activation" ? { claimedAt: Date.now() } : {}),
+      ...(kind === "activation" || kind === "held" ? { claimedAt: Date.now() } : {}),
     };
     if (kind === "activation") {
       // A verified seat is a pending send. The same Inngest run can resume
@@ -100,13 +103,47 @@ export async function hasCheckoutReceipt(
     .limit(1);
   return Boolean(row);
 }
-/** The durable receipt is the authoritative alarm; console is its projection. */
+/** When the checkout function held this subscription: its `held` receipt's
+ * `claimedAt`. Null when there is no receipt, or its time is missing or
+ * unreadable, so a damaged receipt never quiets an alert.
+ */
+export async function heldCheckoutSince(
+  stripeSubscriptionId: string,
+  db = getMembershipDatabase(),
+) {
+  const [row] = await db
+    .select({ payload: merchantEvents.payload })
+    .from(merchantEvents)
+    .where(eq(merchantEvents.id, checkoutReceiptId("held", stripeSubscriptionId)));
+  if (!row) return null;
+  const parsed = z.object({ claimedAt: z.number().int().nonnegative() }).safeParse(row.payload);
+  return parsed.success ? parsed.data.claimedAt : null;
+}
+/** The durable receipt is the authoritative alarm; console is its projection.
+ * `heldSubscriptionId` names a paid checkout held with no row. Its `held`
+ * receipt quiets that subscription's own billing events, so it is written only
+ * after the alert line: a held receipt means the alert was logged. A new alarm
+ * logs at once, before `held` is read, so a read that keeps failing never
+ * silences it. A crash before `held` is written leaves billing loud, and the
+ * retry logs again. So the line repeats until `held` exists, even when the
+ * alarm was claimed before (an earlier `retries-exhausted`, or a crash after
+ * the claim). A redelivery of a finished hold logs nothing. A rare duplicate
+ * line is the accepted cost.
+ */
 export async function reportCheckoutFailure(
   event: unknown,
   reason: string,
   claim = claimCheckoutReceipt,
+  heldSubscriptionId?: string,
+  heldExists = (stripeSubscriptionId: string) => hasCheckoutReceipt("held", stripeSubscriptionId),
 ) {
   const sessionId = checkoutFailureSession(event);
-  if (sessionId && (await claim("access-alarm", sessionId, reason)))
-    reportPaidCheckoutWithoutAccess(event, reason);
+  if (!sessionId) return;
+  const fresh = await claim("access-alarm", sessionId, reason);
+  if (fresh) reportPaidCheckoutWithoutAccess(event, reason);
+  if (!heldSubscriptionId) return;
+  const held = await heldExists(heldSubscriptionId);
+  if (held) return;
+  if (!fresh) reportPaidCheckoutWithoutAccess(event, reason);
+  await claim("held", heldSubscriptionId, reason);
 }

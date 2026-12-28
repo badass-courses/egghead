@@ -22,6 +22,7 @@ import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 export const metadata: Metadata = {
   title: "Team invitation | egghead",
   description: "Accept an invitation to an egghead team membership.",
+  robots: { index: false, follow: false },
 };
 
 type InviteSearchParams = {

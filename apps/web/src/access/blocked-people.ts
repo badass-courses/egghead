@@ -1,0 +1,76 @@
+// People the access import leaves alone, because an address of theirs is on the
+// block list (`egghead_ErasureSuppression`): somebody asked for that account to be
+// deleted. The import must not bring them back, and one of them must not stop
+// everybody else either. So the plan holds them by name from the start.
+//
+// No database here: the store reads the rows.
+import {
+  createSuppressionCheck,
+  normalizeSuppressionEmail,
+  suppressionHmac,
+} from "@egghead/core/erasure-suppression";
+import { storedLiftOpensFor, type StoredLift } from "./account-lift";
+
+export interface BlockedPeople {
+  /** False: there was no key to look anybody up with, so the lists say nothing. */
+  readonly checked: boolean;
+  /**
+   * Rails ids with a blocked address: the one in Rails, or the one of a CourseBuilder
+   * account of theirs. A lift for exactly that Rails account opens an address again.
+   */
+  readonly railsUserIds: readonly string[];
+  /** Rails ids on the block list whose every address is lifted for them. */
+  readonly liftedRailsUserIds: readonly string[];
+}
+
+export const BLOCK_LIST_NOT_CHECKED: BlockedPeople = {
+  checked: false,
+  railsUserIds: [],
+  liftedRailsUserIds: [],
+};
+export const NOBODY_BLOCKED: BlockedPeople = { ...BLOCK_LIST_NOT_CHECKED, checked: true };
+
+export type BlockListRow = StoredLift & { readonly hmac: string };
+type Verdict = "clear" | "lifted" | "blocked";
+
+/** What the block list says about an address, for one Rails account. */
+export function blockListLookup(rows: readonly BlockListRow[], key: string, now: number) {
+  const byHmac = new Map(rows.map((row) => [row.hmac, row]));
+  // One key import for everybody; almost nobody is listed and needs the second look.
+  const listed = createSuppressionCheck({
+    purpose: "import",
+    key: () => key,
+    contains: async (hmac) => byHmac.has(hmac),
+  });
+  return async (email: string, railsUserId: string | null): Promise<Verdict> => {
+    if (!(await listed(email))) return "clear";
+    const row = byHmac.get(await suppressionHmac(email, key));
+    return row !== undefined && storedLiftOpensFor(row, railsUserId, now) ? "lifted" : "blocked";
+  };
+}
+
+export async function findBlocked(
+  people: readonly { readonly railsUserId: string; readonly emails: readonly (string | null)[] }[],
+  lookup: ReturnType<typeof blockListLookup>,
+): Promise<BlockedPeople> {
+  const verdicts = await Promise.all(
+    people.map(async ({ railsUserId, emails }) => {
+      // A missing address is no evidence of anything: the planner holds those people itself.
+      const known = [...new Set(emails)].filter(
+        (email): email is string => email !== null && normalizeSuppressionEmail(email) !== "",
+      );
+      const found = await Promise.all(known.map((email) => lookup(email, railsUserId)));
+      const verdict: Verdict = found.includes("blocked")
+        ? "blocked"
+        : found.includes("lifted")
+          ? "lifted"
+          : "clear";
+      return { railsUserId, verdict };
+    }),
+  );
+  const idsOf = (wanted: Verdict) =>
+    verdicts
+      .flatMap(({ railsUserId, verdict }) => (verdict === wanted ? [railsUserId] : []))
+      .toSorted((a, b) => Number(a) - Number(b));
+  return { checked: true, railsUserIds: idsOf("blocked"), liftedRailsUserIds: idsOf("lifted") };
+}

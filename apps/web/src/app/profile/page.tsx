@@ -10,13 +10,19 @@ import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 
 import { normalizeRequestCountry } from "../../access/evaluate";
-import { isEmailAuthConfigured, isGithubAuthConfigured } from "../../coursebuilder/auth-config";
+import {
+  isEmailAuthConfigured,
+  isGithubAuthConfigured,
+  isGithubConnectAvailable,
+} from "../../coursebuilder/auth-config";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { isLoginOnlyCanary } from "../../coursebuilder/login-only-canary";
 import { getPrivateAccountProfile } from "../../profile/data";
 import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
 import { getEnv } from "../../env";
-import { getMembershipBillingSummary } from "../../subscriptions/billing";
+import { getMemberBilling } from "../../subscriptions/billing";
+import { pastDueNotice } from "../../subscriptions/past-due-notice";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
 import { productionWriterRequested } from "../../subscriptions/production";
@@ -27,14 +33,17 @@ import {
   completionFilterFromSearchParam,
 } from "./completion-filter-controls";
 import { GithubAccountControl } from "./github-account-control";
+import { MemberGithubControl } from "./member-github-control";
 import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
 import { SignOutButton } from "./sign-out-button";
+import { SupportEmail } from "../recovery";
 
 export const metadata: Metadata = {
   title: "Your profile | egghead",
   description: "Manage your egghead account and learning profile.",
+  robots: { index: false, follow: false },
 };
 
 const profilePanelClassName = "rounded-2xl border border-border-strong bg-surface-grad shadow-card";
@@ -155,25 +164,53 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
 
   const teammateMembership =
     teamMembership && teamMembership.ownerId !== currentUser.id ? teamMembership : null;
-  const membershipBilling =
-    isEggheadFreeMode() || teammateMembership
-      ? null
-      : await getMembershipBillingSummary(currentUser.id);
+  const billing = isEggheadFreeMode() ? null : await getMemberBilling(currentUser.id);
+  // They pay, or may, and we can't show for what. Never "Subscribe".
+  const billingUnavailable = billing === "unavailable";
+  const foundBilling = billing === "unavailable" ? null : billing;
+  // A teammate can also pay for a plan of their own. The team's is never read.
+  const membershipBilling = teammateMembership && !foundBilling?.running ? null : foundBilling;
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
+  // The plan, Manage Membership and cancel. Someone can pay for a plan without
+  // library access: a past-due member while Stripe still retries the card, or a
+  // team's owner without a seat. Both need them.
+  const hasRunningPlan = Boolean(membershipBilling?.running);
+  // The dates and price of a plan that ended would read as today's.
+  const runningBilling = hasRunningPlan ? membershipBilling : null;
+  // Stripe's period is the unpaid one, so its end says nothing about access.
+  const endsUnpaid = Boolean(runningBilling?.pastDue && runningBilling.cancelAtPeriodEnd);
+  const showsBillingControls = hasRunningPlan || (!teammateMembership && hasLibraryMembership);
+  // A past-due plan always shows what the notice names (above).
+  const pastDueText = pastDueNotice(membershipBilling);
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
-  const membershipDescription = isEggheadFreeMode()
-    ? "The full egghead library is free to watch. Sign-in is optional."
-    : !hasLibraryMembership && staffAccount
-      ? staffAccount.description
-      : teammateMembership
-        ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.`
-        : hasLibraryMembership
-          ? "Your membership includes the full egghead library."
-          : hasIncludedCourses
-            ? "Your included courses and free resources remain available. Subscribe for full library access."
-            : "Free resources remain available. Subscribe for full library access.";
+  const membershipDescription = isEggheadFreeMode() ? (
+    "The full egghead library is free to watch. Sign-in is optional."
+  ) : !hasLibraryMembership && staffAccount ? (
+    staffAccount.description
+  ) : teammateMembership ? (
+    `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.${hasRunningPlan ? " You also pay for a plan of your own." : ""}`
+  ) : hasLibraryMembership ? (
+    "Your membership includes the full egghead library." // Not "subscribe": they have a plan, beside its notice and buttons.
+  ) : membershipBilling?.pastDue ? (
+    "Your membership has a payment problem."
+  ) : hasRunningPlan ? (
+    <>
+      You manage this plan, but your own account doesn’t have library access. If you need it, email{" "}
+      <SupportEmail />.
+    </>
+  ) : billingUnavailable ? (
+    hasIncludedCourses ? (
+      "Your included courses and free resources remain available."
+    ) : (
+      "Free resources remain available."
+    )
+  ) : hasIncludedCourses ? (
+    "Your included courses and free resources remain available. Subscribe for full library access."
+  ) : (
+    "Free resources remain available. Subscribe for full library access."
+  );
 
   return (
     <main>
@@ -194,23 +231,25 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               </div>
             </div>
 
-            <div className="grid gap-3 lg:justify-items-start">
-              <div>
-                <h2 className="text-lg font-black">Public learning profile</h2>
-                <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-                  Preview and share the learning activity other people can see.
-                </p>
+            {profile.publicProfilePath ? (
+              <div className="grid gap-3 lg:justify-items-start">
+                <div>
+                  <h2 className="text-lg font-black">Public learning profile</h2>
+                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                    Preview and share your learning activity. Anyone with the link can see it.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Link
+                    className="press inline-flex items-center justify-center rounded-lg border border-border-strong bg-surface-grad px-4 py-2 text-sm font-extrabold text-foreground shadow-btn-ghost"
+                    href={profile.publicProfilePath}
+                  >
+                    View public profile
+                  </Link>
+                  <ShareProfileButton path={profile.publicProfilePath} />
+                </div>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <Link
-                  className="press inline-flex items-center justify-center rounded-lg border border-border-strong bg-surface-grad px-4 py-2 text-sm font-extrabold text-foreground shadow-btn-ghost"
-                  href={profile.publicProfilePath}
-                >
-                  View public profile
-                </Link>
-                <ShareProfileButton path={profile.publicProfilePath} />
-              </div>
-            </div>
+            ) : null}
           </div>
         </header>
 
@@ -264,13 +303,19 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
               <p className="flex items-center gap-2 text-sm font-extrabold text-muted-foreground">
                 <span
                   aria-hidden
-                  className={`size-2.5 shrink-0 rounded-full ${hasLibraryMembership || staffAccount ? "bg-sage" : "bg-rust"}`}
+                  className={`size-2.5 shrink-0 rounded-full ${hasLibraryMembership || staffAccount || (hasRunningPlan && !membershipBilling?.pastDue) ? "bg-sage" : "bg-rust"}`}
                 />
                 {hasLibraryMembership
                   ? "Membership active"
                   : staffAccount
                     ? staffAccount.status
-                    : "No active membership"}
+                    : hasRunningPlan
+                      ? membershipBilling?.pastDue
+                        ? "Payment problem"
+                        : "Membership active"
+                      : billingUnavailable
+                        ? "Membership not loaded"
+                        : "No active membership"}
               </p>
               <h2
                 className="mt-3 text-balance text-3xl font-black tracking-tight"
@@ -282,7 +327,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     ? "Full library access"
                     : staffAccount
                       ? staffAccount.heading
-                      : "Unlock the full library"}
+                      : hasRunningPlan || billingUnavailable
+                        ? "Your membership"
+                        : "Unlock the full library"}
               </h2>
               <p className="mt-2 max-w-[62ch] text-pretty text-base text-muted-foreground">
                 {membershipDescription}
@@ -305,49 +352,67 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     ) : null}
                   </div>
                 </dl>
-              ) : hasLibraryMembership ? (
+              ) : null}
+              {showsBillingControls ? (
                 <dl className="mt-5 grid max-w-2xl gap-x-8 gap-y-3 border-t border-border pt-4 sm:grid-cols-3">
                   <div className="min-w-0">
                     <dt className="text-xs font-extrabold text-muted-foreground">Active plan</dt>
                     <dd className="mt-1 break-words font-extrabold">
-                      {membershipBilling?.billingInterval ?? "Billing details unavailable"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs font-extrabold text-muted-foreground">Cost</dt>
-                    <dd className="mt-1 font-extrabold">
-                      {membershipBilling?.cost ?? "Not available"}
+                      {runningBilling?.billingInterval ?? "Billing details unavailable"}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-xs font-extrabold text-muted-foreground">
-                      {membershipBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
+                      {runningBilling?.costIsNextInvoice ? "Next invoice" : "Cost"}
                     </dt>
                     <dd className="mt-1 font-extrabold">
-                      {membershipBilling
-                        ? formatMembershipDate(membershipBilling.renewsAt)
-                        : "Billing details unavailable"}
+                      {runningBilling?.cost ??
+                        // Set to end: nothing more will be charged, unless a payment failed.
+                        // Stripe still tries that one.
+                        (runningBilling?.costIsNextInvoice &&
+                        runningBilling.cancelAtPeriodEnd &&
+                        !runningBilling.pastDue
+                          ? "None"
+                          : "Not available")}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs font-extrabold text-muted-foreground">
+                      {runningBilling?.cancelAtPeriodEnd ? "Access through" : "Renews"}
+                    </dt>
+                    <dd className="mt-1 font-extrabold">
+                      {endsUnpaid
+                        ? "Not available"
+                        : runningBilling?.renewsAt
+                          ? formatMembershipDate(runningBilling.renewsAt)
+                          : "Billing details unavailable"}
                     </dd>
                   </div>
                 </dl>
               ) : null}
-              {!teammateMembership && membershipBilling?.cancelAtPeriodEnd ? (
+              {runningBilling?.cancelAtPeriodEnd && runningBilling.renewsAt && !endsUnpaid ? (
                 <p className="mt-3 text-sm font-bold text-rust">
-                  Your membership is set to end on{" "}
-                  {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.
+                  Your membership is set to end on {formatMembershipDate(runningBilling.renewsAt)}{" "}
+                  and will not renew.
                 </p>
               ) : null}
-              {!teammateMembership &&
-              membershipBilling?.pastDue &&
-              !membershipBilling.cancelAtPeriodEnd ? (
+              {pastDueText ? (
+                <p className="mt-3 text-sm font-bold text-rust">{pastDueText}</p>
+              ) : null}
+              {billingUnavailable ? (
                 <p className="mt-3 text-sm font-bold text-rust">
-                  Your last payment did not go through. Update your card under Manage Membership, or
-                  cancel below.
+                  We couldn’t load your billing. Email <SupportEmail /> and we’ll help.
+                </p>
+              ) : null}
+              {membershipBilling?.oldPlan ? (
+                <p className="mt-3 text-sm font-bold text-rust">
+                  You {membershipBilling.oldPlan === "running" ? "also" : "may also"} pay for an
+                  older egghead plan. Email <SupportEmail /> to change or cancel it.
                 </p>
               ) : null}
             </div>
 
-            {hasLibraryMembership && !teammateMembership ? (
+            {showsBillingControls ? (
               <div className="grid w-full justify-items-stretch gap-3 md:w-auto md:min-w-48">
                 {teamSubscription ? (
                   <Link
@@ -362,7 +427,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     <form action={manageMembership}>
                       <ManageMembershipButton />
                     </form>
-                    {membershipBilling.pastDue && !membershipBilling.cancelAtPeriodEnd ? (
+                    {membershipBilling.pastDue &&
+                    !membershipBilling.cancelAtPeriodEnd &&
+                    !membershipBilling.supportCancels ? (
                       <form action={cancelMembership}>
                         <CancelMembershipButton />
                       </form>
@@ -383,7 +450,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {staffAccount.actionLabel}
                 </a>
               </div>
-            ) : !hasLibraryMembership && !isEggheadFreeMode() ? (
+            ) : !hasLibraryMembership && !billingUnavailable && !isEggheadFreeMode() ? (
               <div className="grid justify-items-stretch gap-3 md:justify-items-center">
                 <Link
                   className="press inline-flex w-full items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] text-base font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover md:min-w-44"
@@ -585,7 +652,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     />
                   </label>
                   <p className="-mt-3 text-xs text-muted-foreground" id="profile-email-note">
-                    Email changes are not available yet.
+                    To change your email, write to support@egghead.io.
                   </p>
 
                   <Button className="justify-self-start" size="sm" type="submit" variant="ghost">
@@ -600,11 +667,19 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 <h2 className="text-2xl font-black tracking-tight" id="accounts-heading">
                   Connected accounts
                 </h2>
-                <GithubAccountControl
-                  connected={profile.githubConnection.connected}
-                  connectionAvailable={isGithubAuthConfigured()}
-                  disconnectAllowed={profile.githubConnection.disconnectAllowed}
-                />
+                {isLoginOnlyCanary() ? (
+                  <MemberGithubControl
+                    emailSignInAvailable={profile.emailSignInAvailable}
+                    githubSignInOn={isGithubAuthConfigured()}
+                    state={profile.memberGithub}
+                  />
+                ) : (
+                  <GithubAccountControl
+                    connected={profile.githubConnection.connected}
+                    connectionAvailable={isGithubConnectAvailable()}
+                    disconnectAllowed={profile.githubConnection.disconnectAllowed}
+                  />
+                )}
                 <p className="mt-3 text-xs text-muted-foreground">
                   Connection details are private and never appear on your public profile.
                 </p>

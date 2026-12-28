@@ -35,6 +35,7 @@ function readers(live: boolean, suppressed = false): SignupRouteReaders {
   return {
     isSuppressed: async () => suppressed,
     cbUserExists: async () => false,
+    isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,
     legacyIndex: {
       newestCompletedRun: async () => ({

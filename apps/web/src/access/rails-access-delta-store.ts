@@ -5,12 +5,11 @@
 
 import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzle-orm";
 
-import {
-  createSuppressionCheck,
-  isImportIdentitySuppressed,
-} from "@egghead/core/erasure-suppression";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
+import { FORMER_ADDRESS_STATES, memberEmailChanges } from "../db/member-email-changes";
+import { isMissingTableError } from "../db/missing-table";
 import {
   entitlements,
   merchantSubscription,
@@ -19,12 +18,24 @@ import {
   subscription,
   users,
 } from "../db/schema";
+import { storedLiftOpensFor } from "./account-lift";
+import {
+  BLOCK_LIST_NOT_CHECKED,
+  blockListLookup,
+  findBlocked,
+  type BlockedPeople,
+  type BlockListRow,
+} from "./blocked-people";
 import { adoptedTeam, type HandedOverTeam } from "./handed-over";
 import {
+  accountsOf,
   DELTA_OWNED_SOURCE_TYPES,
   normalizeEmail,
+  opPerson,
+  PLAN_END,
   SUBSCRIPTION_SOURCE_TYPE,
   projectionIds,
+  revokedStamp,
   type CbEntitlement,
   type CbMembership,
   type CbSnapshot,
@@ -72,6 +83,16 @@ export const DEFAULT_READ_OPTIONS: SnapshotReadOptions = {
   consistent: true,
 };
 
+/** The plans with a `GrantSubscriptionMap` row. Fails closed: "none" would let Rails' dates win. */
+export function mappedPlanIds(rows: unknown): string[] {
+  if (!Array.isArray(rows)) throw new Error("GrantSubscriptionMap did not return rows");
+  return rows.map((row: unknown) => {
+    const sourceId = textOrNull(asRecord(row)["sourceId"]);
+    if (sourceId === null) throw new Error("GrantSubscriptionMap has a row without a sourceId");
+    return sourceId;
+  });
+}
+
 export class UserCreateCollisionError extends Error {
   override readonly name = "UserCreateCollisionError";
 }
@@ -84,6 +105,11 @@ export class UserWriteConflictError extends Error {
 /** An op reached a team CourseBuilder adopted after the plan (R5); the batch rolls back. */
 export class HandedOverConflictError extends Error {
   override readonly name = "HandedOverConflictError";
+}
+
+/** The grant writer moved a plan's end after the plan was read; the batch rolls back. */
+export class PlanEndMovedError extends Error {
+  override readonly name = "PlanEndMovedError";
 }
 
 function chunks<T>(values: readonly T[], size: number): T[][] {
@@ -241,15 +267,161 @@ async function emailWeights(
   });
 }
 
-async function readAll(
+/**
+ * Users whose Rails email in this export is an address a recorded change moved
+ * them off. Until the table's reviewed DDL is applied there are none.
+ */
+async function readMovedOffExportEmail(
+  reader: Reader,
+  railsExport: RailsAccessExport,
+  matched: readonly { id: string; legacyRailsUserId: string | null }[],
+) {
+  const changes = await reader
+    .select({ userId: memberEmailChanges.userId, oldHmac: memberEmailChanges.oldHmac })
+    .from(memberEmailChanges)
+    .where(inArray(memberEmailChanges.state, [...FORMER_ADDRESS_STATES]))
+    .catch((error: unknown) => {
+      if (isMissingTableError(error)) return [];
+      throw error;
+    });
+  if (changes.length === 0) return [];
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) throw new Error("Erasure suppression key missing; recorded email changes unreadable");
+  const moved = new Set(changes.map((change) => `${change.userId} ${change.oldHmac}`));
+  const changedUsers = new Set(changes.map((change) => change.userId));
+  const railsEmail = new Map(railsExport.users.map((user) => [user.railsUserId, user.email]));
+  const checked = await Promise.all(
+    matched
+      .filter((user) => changedUsers.has(user.id))
+      .map(async (user) => {
+        const email = normalizeEmail(railsEmail.get(user.legacyRailsUserId ?? "") ?? "");
+        if (!email) return [];
+        return moved.has(`${user.id} ${await suppressionHmac(email, key)}`) ? [user.id] : [];
+      }),
+  );
+  return checked.flat().toSorted();
+}
+
+const SUPPRESSION_KEY = "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY";
+const blockListColumns = {
+  hmac: erasureSuppression.hmac,
+  liftedAt: erasureSuppression.liftedAt,
+  railsReturnedAt: erasureSuppression.railsReturnedAt,
+  railsReturnedUserId: erasureSuppression.railsReturnedUserId,
+  reErasedAt: erasureSuppression.reErasedAt,
+};
+function blockListRow(row: {
+  hmac: string;
+  liftedAt: Date | null;
+  railsReturnedAt: Date | null;
+  railsReturnedUserId: string | null;
+  reErasedAt: Date | null;
+}): BlockListRow {
+  return {
+    hmac: row.hmac,
+    liftedAt: isoOrNull(row.liftedAt),
+    railsReturnedAt: isoOrNull(row.railsReturnedAt),
+    railsReturnedUserId: row.railsReturnedUserId,
+    reErasedAt: isoOrNull(row.reErasedAt),
+  };
+}
+/** Every row, lifted or not. */
+async function readBlockList(reader: Reader) {
+  const rows = await reader.select(blockListColumns).from(erasureSuppression);
+  return rows.map(blockListRow);
+}
+
+type Matched = Pick<CbSnapshot, "users" | "exportEmailKeys">;
+
+/** Who in the export is on the block list, by their address in Rails or on an account here. */
+async function readBlocked(
+  reader: Reader,
+  railsExport: RailsAccessExport,
+  matched: Matched,
+): Promise<BlockedPeople> {
+  const key = process.env[SUPPRESSION_KEY];
+  if (!key) return BLOCK_LIST_NOT_CHECKED;
+  const rows = await readBlockList(reader);
+  const ids = new Set(railsExport.users.map((user) => user.railsUserId));
+  const accounts = accountsOf(railsExport, matched, ids);
+  const emailOf = new Map(matched.users.map((user) => [user.id, user.email]));
+  return findBlocked(
+    railsExport.users.map((user) => ({
+      railsUserId: user.railsUserId,
+      emails: [
+        user.email,
+        ...[...(accounts.get(user.railsUserId) ?? [])].map((id) => emailOf.get(id) ?? null),
+      ],
+    })),
+    blockListLookup(rows, key, Date.now()),
+  );
+}
+
+/**
+ * Before the first write: nobody is on the block list whom the plan doesn't hold by
+ * name, and no op is for anybody on it. The plan was reviewed with that list, so
+ * somebody erased since then stops the run instead of being left out quietly.
+ */
+export async function assertBlockedAreHeld(
+  db: EggheadDatabase,
+  railsExport: RailsAccessExport,
+  ops: readonly DeltaOp[],
+  held: ReadonlySet<string>,
+  options: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
+) {
+  const key = process.env[SUPPRESSION_KEY];
+  if (!key) {
+    throw new Error("Erasure suppression key missing; access import refused before writes");
+  }
+  const { matched } = await readMatchedUsers(db, railsExport, options);
+  const blocked = await readBlocked(db, railsExport, matched);
+  const newly = blocked.railsUserIds.filter((id) => !held.has(id));
+  const targets = new Map(
+    ops.flatMap((op) => {
+      const { userId, railsUserId } = opPerson(op);
+      return userId === null ? [] : [[JSON.stringify([userId, railsUserId]), op] as const];
+    }),
+  );
+  const people = [...targets.values()].map(opPerson);
+  const rows = await lookupIn(
+    options,
+    [...new Set(people.flatMap(({ userId }) => (userId === null ? [] : [userId])))],
+    (ids) =>
+      db.select({ id: users.id, email: users.email }).from(users).where(inArray(users.id, ids)),
+  );
+  const emailOf = new Map(rows.map((row) => [row.id, row.email]));
+  const lookup = blockListLookup(await readBlockList(db), key, Date.now());
+  const verdicts = await Promise.all(
+    people.map(async ({ userId, railsUserId }) => {
+      const email = emailOf.get(userId ?? "") ?? "";
+      return normalizeSuppressionEmail(email) === "" ? "clear" : lookup(email, railsUserId);
+    }),
+  );
+  const reached = verdicts.filter((verdict) => verdict === "blocked").length;
+  if (newly.length === 0 && reached === 0) return;
+  throw new Error(
+    `Erasure suppression matched: ${newly.length} people in the export are on the block list and the plan doesn't hold them, ` +
+      `and ${reached} accounts it writes for are on it; access import refused before writes. ` +
+      "Dry-run into a NEW --out folder, review it and --apply that plan",
+  );
+}
+
+function lookupIn<R>(
+  options: SnapshotReadOptions,
+  values: readonly string[],
+  read: (chunk: string[]) => Promise<R[]>,
+) {
+  return mapLimited(chunks(values, options.chunkSize), options.concurrency, read).then((results) =>
+    results.flat(),
+  );
+}
+
+/** The CourseBuilder accounts the export can name, by Rails id or by address. */
+async function readMatchedUsers(
   reader: Reader,
   railsExport: RailsAccessExport,
   options: SnapshotReadOptions,
-): Promise<CbSnapshot> {
-  const lookup = <R>(values: readonly string[], read: (chunk: string[]) => Promise<R[]>) =>
-    mapLimited(chunks(values, options.chunkSize), options.concurrency, read).then((results) =>
-      results.flat(),
-    );
+) {
   const userColumns = {
     id: users.id,
     email: users.email,
@@ -258,6 +430,61 @@ async function readAll(
   const emails = [
     ...new Set(railsExport.users.map((user) => normalizeEmail(user.email)).filter(Boolean)),
   ];
+  const byRailsId = await lookupIn(
+    options,
+    railsExport.users.map((user) => user.railsUserId),
+    (ids) => reader.select(userColumns).from(users).where(inArray(users.legacyRailsUserId, ids)),
+  );
+  const byEmail = await lookupIn(options, emails, (batch) => usersByEmail(reader, batch));
+  const column = await emailColumnCollation(reader);
+  const weights = await lookupIn(options, emails, (batch) => emailWeights(reader, batch, column));
+  const found = new Map<string, { user: CbUser; matched: Set<string> }>();
+  const remember = (row: { id: string; email: string; legacyRailsUserId: string | null }) => {
+    const entry = found.get(row.id) ?? {
+      user: {
+        id: row.id,
+        email: row.email,
+        legacyRailsUserId: row.legacyRailsUserId,
+        matchedExportEmails: [],
+      },
+      matched: new Set<string>(),
+    };
+    found.set(row.id, entry);
+    return entry;
+  };
+  for (const row of byRailsId) remember(row);
+  for (const row of byEmail) {
+    const entry = remember(row);
+    if (row.probeEmail) entry.matched.add(row.probeEmail);
+  }
+  const matched: Matched = {
+    // Sorted so the snapshot does not depend on chunk size or query order.
+    users: [...found.values()]
+      .map(
+        ({ user, matched: addresses }): CbUser => ({
+          id: user.id,
+          email: user.email,
+          legacyRailsUserId: user.legacyRailsUserId,
+          matchedExportEmails: [...addresses].toSorted(),
+        }),
+      )
+      .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    exportEmailKeys: Object.fromEntries(
+      weights
+        .map((row): [string, string] => [row.email, row.weight])
+        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    ),
+  };
+  return { byRailsId, matched };
+}
+
+async function readAll(
+  reader: Reader,
+  railsExport: RailsAccessExport,
+  options: SnapshotReadOptions,
+): Promise<CbSnapshot> {
+  const lookup = <R>(values: readonly string[], read: (chunk: string[]) => Promise<R[]>) =>
+    lookupIn(options, values, read);
   const wantedOrganizations = [
     ...new Set(
       railsExport.subscriptions
@@ -267,13 +494,9 @@ async function readAll(
     ),
   ];
 
-  const byRailsId = await lookup(
-    railsExport.users.map((user) => user.railsUserId),
-    (ids) => reader.select(userColumns).from(users).where(inArray(users.legacyRailsUserId, ids)),
-  );
-  const byEmail = await lookup(emails, (batch) => usersByEmail(reader, batch));
-  const column = await emailColumnCollation(reader);
-  const weights = await lookup(emails, (batch) => emailWeights(reader, batch, column));
+  const { byRailsId, matched } = await readMatchedUsers(reader, railsExport, options);
+  const movedOffExportEmail = await readMovedOffExportEmail(reader, railsExport, byRailsId);
+  const blocked = await readBlocked(reader, railsExport, matched);
   const entitlementRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({
@@ -328,6 +551,10 @@ async function readAll(
     .toSorted((a, b) =>
       a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
     );
+  const [mapRows] = await reader.execute(
+    sql`SELECT sourceId FROM GrantSubscriptionMap ORDER BY sourceId`,
+  );
+  const mappedSourceIds = mappedPlanIds(mapRows);
   const membershipRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({
@@ -346,43 +573,8 @@ async function readAll(
     reader.select({ id: organization.id }).from(organization).where(inArray(organization.id, ids)),
   );
 
-  const found = new Map<string, { user: CbUser; matched: Set<string> }>();
-  const remember = (row: { id: string; email: string; legacyRailsUserId: string | null }) => {
-    const entry = found.get(row.id) ?? {
-      user: {
-        id: row.id,
-        email: row.email,
-        legacyRailsUserId: row.legacyRailsUserId,
-        matchedExportEmails: [],
-      },
-      matched: new Set<string>(),
-    };
-    found.set(row.id, entry);
-    return entry;
-  };
-  for (const row of byRailsId) remember(row);
-  for (const row of byEmail) {
-    const entry = remember(row);
-    if (row.probeEmail) entry.matched.add(row.probeEmail);
-  }
-
   return {
-    // Sorted so the snapshot does not depend on chunk size or query order.
-    users: [...found.values()]
-      .map(
-        ({ user, matched }): CbUser => ({
-          id: user.id,
-          email: user.email,
-          legacyRailsUserId: user.legacyRailsUserId,
-          matchedExportEmails: [...matched].toSorted(),
-        }),
-      )
-      .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
-    exportEmailKeys: Object.fromEntries(
-      weights
-        .map((row): [string, string] => [row.email, row.weight])
-        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-    ),
+    ...matched,
     entitlements: entitlementRows.map(
       (row): CbEntitlement => ({
         id: row.id,
@@ -408,6 +600,9 @@ async function readAll(
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
     handedOver,
+    mappedSourceIds,
+    movedOffExportEmail,
+    blocked,
   };
 }
 
@@ -537,39 +732,41 @@ async function updateUserEmail(
   }
 }
 
+/**
+ * The last look at the block list, inside the transaction that writes. A lift counts
+ * only for the op's own Rails account, and an op without one is refused.
+ */
 async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
-  const check = createSuppressionCheck({
-    purpose: "import",
-    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-    contains: async (hmac) => {
-      const rows = await writer
-        .select({ hmac: erasureSuppression.hmac })
-        .from(erasureSuppression)
-        .where(eq(erasureSuppression.hmac, hmac))
-        .limit(1);
-      return rows.length > 0;
-    },
-  });
+  const key = process.env[SUPPRESSION_KEY];
   // Even organization-only plans must not write when the key is unset.
-  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) {
-    throw new Error("Erasure suppression key missing; access import refused");
-  }
+  if (!key) throw new Error("Erasure suppression key missing; access import refused");
+  const { userId, railsUserId } = opPerson(op);
   const emails: string[] = [];
   if (op.kind === "user_create") emails.push(op.user.email);
   if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
-  const userId =
-    "userId" in op
-      ? op.userId
-      : "membership" in op
-        ? op.membership.userId
-        : "entitlement" in op
-          ? op.entitlement.userId
-          : null;
-  if (userId) {
+  if (userId !== null) {
     const row = await readUser(writer, userId);
     if (row) emails.push(row.email);
   }
-  if (await isImportIdentitySuppressed({ identities: emails.map((email) => ({ email })), check }))
+  const verdicts = await Promise.all(
+    [...new Set(emails)].map(async (email) => {
+      // No address to look up is never permission.
+      if (normalizeSuppressionEmail(email) === "") return true;
+      const hmac = await suppressionHmac(email, key);
+      const read = () =>
+        writer
+          .select(blockListColumns)
+          .from(erasureSuppression)
+          .where(eq(erasureSuppression.hmac, hmac))
+          .limit(1);
+      if ((await read()).length === 0) return false;
+      // An erasure ends the lift before it deletes anything. The shared lock makes it
+      // wait for this transaction, so it then finds whatever was written.
+      const [row] = await read().for("share");
+      return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
+    }),
+  );
+  if (verdicts.some(Boolean))
     throw new Error("Erasure suppression matched; access batch rolled back");
 }
 
@@ -746,14 +943,57 @@ async function assertOrganizationNotAdopted(writer: Writer, organizationId: stri
 }
 
 /**
+ * A new grant on a mapped plan takes its end from the plan's open grants. The batch
+ * doesn't write those, so its row checks don't see a renewal that moved them. The
+ * writer only reads the map row; what it locks FOR UPDATE is every grant of the
+ * plan, so this takes the same rows. Ended grants never hold the latest end while
+ * one is open, so all that aren't deleted count.
+ */
+async function assertPlanEnds(writer: Writer, batch: readonly DeltaOp[]) {
+  const ends = new Map<string, Set<number>>();
+  for (const op of batch) {
+    if (!("entitlement" in op) || !op.reasons.includes(PLAN_END)) continue;
+    const { sourceId, expiresAt } = op.entitlement;
+    const wanted = ends.get(sourceId) ?? new Set<number>();
+    ends.set(sourceId, wanted.add(expiresAt === null ? Number.NaN : Date.parse(expiresAt)));
+  }
+  await inOrder(
+    [...ends].toSorted(([a], [b]) => (a < b ? -1 : 1)),
+    async ([sourceId, wanted]) => {
+      const rows = await writer
+        .select({ expiresAt: entitlements.expiresAt, deletedAt: entitlements.deletedAt })
+        .from(entitlements)
+        .where(
+          and(
+            eq(entitlements.sourceType, SUBSCRIPTION_SOURCE_TYPE),
+            eq(entitlements.sourceId, sourceId),
+          ),
+        )
+        .orderBy(asc(entitlements.id))
+        .for("update");
+      const now = Math.max(
+        ...rows.flatMap((row) =>
+          row.deletedAt === null && row.expiresAt !== null ? [row.expiresAt.getTime()] : [],
+        ),
+      );
+      if ([...wanted].some((end) => end !== now))
+        throw new PlanEndMovedError(
+          `The grant writer moved the end of plan ${sourceId} after the plan was read. ` +
+            "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
+        );
+    },
+  );
+}
+
+/**
  * R5: an adoption that committed after the plan was read must stop this batch,
  * before anything in it is written. The batch checks every organization and
  * Rails source it writes into, for the row it proposes and the row it
  * overwrites (r1 B2).
  *
  * Locks follow S5 adoption's order (r2 B3), so the two never wait on each other
- * in a cycle: (1) every Rails source, through the map row; (2) the rows the
- * batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
+ * in a cycle: (1) every Rails source, through the map row; (2) the grants of the
+ * plans whose end it gives, then the rows the batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
  * where adoption writes its marker last. A row that the locked read shows on a
  * source the batch did not lock in (1) moved after the plan and stops the batch.
  */
@@ -763,6 +1003,7 @@ async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[
   await inOrder([...checked.sources].toSorted(), (sourceId) =>
     assertSourceNotAdopted(writer, sourceId),
   );
+  await assertPlanEnds(writer, batch);
   const locked = await touchExisting(writer, batch, true);
   await inOrder(
     [...new Set([...checked.organizations, ...locked.organizations])].toSorted(),
@@ -862,13 +1103,14 @@ async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
       return;
     }
     case "entitlement_revoke":
-    case "entitlement_expire":
+    case "entitlement_expire": {
+      const stamp = revokedStamp(op);
       await writer
         .update(entitlements)
         .set({
           deletedAt: now,
           updatedAt: now,
-          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', 'rails_access_delta', '$.revokedReason', ${op.kind === "entitlement_expire" ? "expired" : "not_granted_by_rails"})`,
+          metadata: sql`JSON_SET(COALESCE(${entitlements.metadata}, JSON_OBJECT()), '$.revokedBy', ${stamp.revokedBy}, '$.revokedReason', ${stamp.revokedReason})`,
         })
         .where(
           and(
@@ -878,6 +1120,7 @@ async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
           ),
         );
       return;
+    }
   }
 }
 

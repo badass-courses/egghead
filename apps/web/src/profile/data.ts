@@ -12,19 +12,19 @@ import {
   parentCourseRouteContextsForLessonIds,
   type ParentCourseRouteContext,
 } from "../content/lesson-route-context";
-import { publishedResourceSql } from "../content/publication";
+import { publishedResourceSql, routeableLessonResourceSql } from "../content/publication";
 import {
   collectionPath,
   legacyPublicContentPath,
   STANDALONE_PUBLIC_CONTENT_FAMILIES,
   type PublicContentFamily,
 } from "../content/routes";
+import { GITHUB_DISCONNECTED_FIELD } from "../coursebuilder/github-disconnected";
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { gravatarUrlForEmail } from "./gravatar";
 import {
   currentLearningStreakDays,
   ownerScopedNameUpdate,
-  parsePublicProfileId,
   projectPublicLearnerProfile,
   requireProfileOwner,
   type ProfileCompletion,
@@ -32,7 +32,13 @@ import {
   type ProfileCompletionFilter,
   type PublicLearnerProfile,
 } from "./contracts";
-import { summarizeGithubConnection, type GithubConnectionState } from "./github-disconnect";
+import {
+  memberGithubState,
+  summarizeGithubConnection,
+  type GithubConnectionState,
+  type MemberGithubState,
+} from "./github-disconnect";
+import { openSharedProfile, sharedProfilePath } from "./share-link";
 
 type MysqlConnection = Awaited<ReturnType<typeof createLocalMysqlConnection>>;
 
@@ -41,6 +47,7 @@ type PrivateUserRow = RowDataPacket & {
   name: string | null;
   email: string;
   createdAt: Date | null;
+  githubDisconnected: number;
 };
 
 type PublicUserRow = RowDataPacket & {
@@ -95,8 +102,12 @@ export type PrivateAccountProfile = {
   name: string | null;
   email: string;
   memberSince: Date | null;
-  publicProfilePath: string;
+  /** Null without a key to make a shared link with, or with an id that can't be in one. */
+  publicProfilePath: string | null;
   githubConnection: GithubConnectionState;
+  /** Existing-member mode's own answer. */
+  memberGithub: MemberGithubState;
+  emailSignInAvailable: boolean;
   learningAccess: {
     libraryWide: boolean;
     courseSpecific: PrivateAccessibleCourse[];
@@ -133,7 +144,9 @@ export function escapeMysqlLikePattern(value: string) {
 }
 
 export const PRIVATE_PROFILE_USER_SQL = `
-  SELECT user.id, user.name, user.email, user.createdAt
+  SELECT user.id, user.name, user.email, user.createdAt,
+    COALESCE(JSON_CONTAINS_PATH(user.fields, 'one', '$.${GITHUB_DISCONNECTED_FIELD}'), 0)
+      AS githubDisconnected
   FROM egghead_User user
   WHERE user.id = ?
   LIMIT 1
@@ -186,6 +199,20 @@ const PROFILE_RESOURCE_FAMILY_SQL = `
   )
 `;
 
+/**
+ * What a learner finished counts and shows while its page still opens. A retired
+ * lesson keeps its page; every other family has one only while it is published.
+ */
+const OPEN_COMPLETION_SQL = `
+  AND (
+    (TRUE ${publishedResourceSql("resource")})
+    OR (
+      ${PROFILE_RESOURCE_FAMILY_SQL} = CAST('lesson' AS BINARY)
+      ${routeableLessonResourceSql("resource")}
+    )
+  )
+`;
+
 export const ROUTABLE_PROFILE_COMPLETION_SQL = `
   AND JSON_TYPE(JSON_EXTRACT(resource.fields, '$.slug')) = 'STRING'
   AND LOWER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.slug')))) NOT IN ('', 'null')
@@ -207,7 +234,7 @@ export const PUBLISHED_COMPLETION_STATS_SQL = `
    AND resource.deletedAt IS NULL
   WHERE progress.userId = ?
     AND progress.completedAt IS NOT NULL
-    ${publishedResourceSql("resource")}
+    ${OPEN_COMPLETION_SQL}
 `;
 
 export const PUBLISHED_LEARNING_DAYS_SQL = `
@@ -219,7 +246,7 @@ export const PUBLISHED_LEARNING_DAYS_SQL = `
   WHERE progress.userId = ?
     AND progress.completedAt IS NOT NULL
     AND ${PROFILE_RESOURCE_FAMILY_SQL} IN (CAST('lesson' AS BINARY), CAST('course' AS BINARY))
-    ${publishedResourceSql("resource")}
+    ${OPEN_COMPLETION_SQL}
   ORDER BY completionDay DESC
 `;
 
@@ -319,7 +346,7 @@ async function readPublishedCompletions(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${familyFilterSql}
         ORDER BY progress.completedAt DESC, progress.resourceId ASC
@@ -408,7 +435,7 @@ async function readPublishedCompletionPage(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${filterSql}
       `,
@@ -432,7 +459,7 @@ async function readPublishedCompletionPage(
          AND resource.deletedAt IS NULL
         WHERE progress.userId = ?
           AND progress.completedAt IS NOT NULL
-          ${publishedResourceSql("resource")}
+          ${OPEN_COMPLETION_SQL}
           ${ROUTABLE_PROFILE_COMPLETION_SQL}
           ${filterSql}
         ORDER BY progress.completedAt ${orderSql}, progress.resourceId ASC
@@ -538,6 +565,7 @@ export async function getPrivateAccountProfile(input: {
 
   if (!identity.user) return null;
 
+  const emailSignInAvailable = input.emailAuthConfigured && Boolean(identity.user.email.trim());
   const access = evaluateAccessEntitlementRows(entitlementRows, {
     requestCountry: input.requestCountry,
   });
@@ -550,11 +578,13 @@ export async function getPrivateAccountProfile(input: {
     name: identity.user.name,
     email: identity.user.email,
     memberSince: identity.user.createdAt,
-    publicProfilePath: `/profile/${encodeURIComponent(identity.user.id)}`,
-    githubConnection: summarizeGithubConnection(
-      identity.accounts,
-      input.emailAuthConfigured && Boolean(identity.user.email.trim()),
-    ),
+    publicProfilePath: sharedProfilePath(identity.user.id),
+    githubConnection: summarizeGithubConnection(identity.accounts, emailSignInAvailable),
+    memberGithub: memberGithubState({
+      accounts: identity.accounts,
+      disconnected: identity.user.githubDisconnected === 1,
+    }),
+    emailSignInAvailable,
     learningAccess: {
       libraryWide: access.granted,
       courseSpecific,
@@ -600,10 +630,9 @@ export async function getPrivateLearningProgress(input: {
   }
 }
 
-export async function getPublicLearnerProfile(
-  candidatePublicId: string,
-): Promise<PublicLearnerProfile | null> {
-  const publicId = parsePublicProfileId(candidatePublicId);
+/** Only the token of a link its owner shared opens anything (share-link.ts). */
+export async function getPublicLearnerProfile(token: string): Promise<PublicLearnerProfile | null> {
+  const publicId = openSharedProfile(token);
   if (!publicId) return null;
 
   const connection = await createLocalMysqlConnection();
@@ -626,10 +655,9 @@ export async function getPublicLearnerProfile(
   }
 }
 
-export async function getPublicProfileGravatarUrl(
-  candidatePublicId: string,
-): Promise<string | null> {
-  const publicId = parsePublicProfileId(candidatePublicId);
+/** Only for the preview image, which is drawn here: the address is made from their email. */
+export async function getPublicProfileGravatarUrl(token: string): Promise<string | null> {
+  const publicId = openSharedProfile(token);
   if (!publicId) return null;
 
   const connection = await createLocalMysqlConnection();

@@ -3,14 +3,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
-import { TEAM_CHECKOUT_TTL_SECONDS } from "@egghead/core/team-session";
+import { CHECKOUT_SESSION_SECONDS } from "@egghead/core/checkout-session";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { nativeSignupIntents as intents, paymentResolutions } from "../db/native-signup-intents";
+import {
+  isHeldPayment,
+  nativeSignupIntents as intents,
+  paymentResolutions,
+} from "../db/native-signup-intents";
 import { organization, organizationMemberships, users } from "../db/schema";
 import {
   burnSignupLink,
+  justSpentSignupLink,
+  markSpentSignupLink,
   parseSignupLinkToken,
   retryIdentityWrite,
   SIGNUP_CHECKOUT_TOKEN_TTL_MS,
@@ -43,10 +49,14 @@ type Buyer =
   | { kind: "signed"; userId: string; organizationId: string };
 type Decision =
   | { kind: "blocked" }
+  /** A guest's link that can't be spent. The same click again gets this too
+   * (repeatedTeamClick). */
+  | { kind: "link-unusable" }
   | { kind: "create" | "recover"; attempt: PaymentAttempt }
   | { kind: "inspect" | "expire"; attempt: PaymentAttempt; sessionId: string };
 
 const blocked = { kind: "blocked" } as const;
+const linkUnusable = { kind: "link-unusable" } as const;
 const fieldsSchema = z.record(z.string(), z.unknown());
 const mirror = z.object({
   paymentVersion: z.literal(1),
@@ -190,7 +200,8 @@ export async function reservePaymentAttempt(
           row.expiresAt <= now ||
           !(await burnSignupLink(tx, identityHmac, link.secretHash, now))
         )
-          return blocked;
+          return linkUnusable;
+        await markSpentSignupLink(tx, identityHmac, link.secretHash, now);
       }
       if (!fresh) {
         if (!row || !prior) return blocked;
@@ -239,6 +250,53 @@ export async function reservePaymentAttempt(
   );
 }
 
+/** What a guest's team click did moments ago, when the same click arrives again. */
+export type RepeatedTeamClick =
+  /** The order is reserved, and its page isn't recorded yet. */
+  | { readonly state: "opening"; readonly orderKey: string }
+  | { readonly state: "open"; readonly attempt: PaymentAttempt; readonly sessionId: string }
+  /** The page is closed: it ran out, or the click was for other seats. */
+  | { readonly state: "closed" }
+  | { readonly state: "paid" };
+
+/**
+ * The same click again: a browser resends a POST whose answer got lost, and people
+ * click twice. Null unless exactly this link was spent moments ago (justSpentSignupLink)
+ * on a team order. Changes nothing.
+ */
+export async function repeatedTeamClick(
+  db: Database,
+  input: { linkToken: string; now: Date },
+): Promise<RepeatedTeamClick | null> {
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const link = await justSpentSignupLink(tx, input.linkToken, input.now);
+      const row = link && (await lockIdentity(tx, link.identityHmac));
+      if (!row || row.intentId !== link.intentId) return null;
+      // Before the user id: delivery writes the new account's onto the row.
+      if (row.state === "pay_fulfilled" || isHeldPayment(row.state)) return { state: "paid" };
+      if (row.userId !== null) return null;
+      // A refusal gave the attempt back, and that one never had a page.
+      if (row.state === "pay_expired") return row.sessionId ? { state: "closed" } : null;
+      if ((row.state !== "pay_opening" && row.state !== "pay_open") || !row.attemptOrder)
+        return null;
+      const pin = readPaymentPin(row.attemptOrder);
+      if (row.state === "pay_opening" || !row.sessionId)
+        return { state: "opening", orderKey: pin.orderKey };
+      const { identityHmac, intentId } = link;
+      const attempt = {
+        identityHmac,
+        intentId,
+        userId: null,
+        attempt: row.attempt,
+        pin,
+        startedAt: row.attemptStartedAt,
+      };
+      return { state: "open", attempt, sessionId: row.sessionId };
+    }),
+  );
+}
+
 // Pin once, after web preflight. Concurrent requests and lost replies must
 // use byte-identical Stripe create parameters for this attempt's key.
 export async function pinTeamExpiry(
@@ -268,12 +326,120 @@ export async function pinTeamExpiry(
         return null;
       if (row.sessionExpiresAt) return Math.floor(row.sessionExpiresAt.getTime() / 1000);
       if (sessionId !== undefined) return null;
-      const expiresAt = Math.floor(current.getTime() / 1000) + TEAM_CHECKOUT_TTL_SECONDS;
+      const expiresAt = Math.floor(current.getTime() / 1000) + CHECKOUT_SESSION_SECONDS;
       await tx
         .update(intents)
         .set({ sessionExpiresAt: new Date(expiresAt * 1000), updatedAt: current })
         .where(eq(intents.identityHmac, attempt.identityHmac));
       return expiresAt;
+    }),
+  );
+}
+
+/**
+ * Why a release did or did not happen:
+ * - `released`: done;
+ * - `pinned`: the attempt reached the pin, or a session, so it may have reached
+ *   Stripe. The normal answer after a late refusal or on the resume path;
+ * - `already-released`: another request on the same order released it first;
+ * - `not-current`: the row is now another attempt, or no longer opening;
+ * - `mirror-mismatch`: the personal organization no longer holds this
+ *   attempt's mirror, so the buyer may stay blocked and needs a look.
+ */
+export type ReleaseResult =
+  | "released"
+  | "pinned"
+  | "already-released"
+  | "not-current"
+  | "mirror-mismatch";
+
+/**
+ * Give back an attempt that a refusal stopped before it could reach Stripe.
+ * `builderTeamCheckout` pins the session expiry before its only create, and the
+ * builder accepts no team create without that expiry. So a `pay_opening` row
+ * with neither a session nor a pinned expiry cannot have a Stripe session.
+ * Anything else stays as it is: a pinned attempt may have reached Stripe.
+ * A second tab is safe either way: if it pinned first, nothing is released;
+ * if the release came first, `pinTeamExpiry` finds no `pay_opening` row.
+ */
+export async function releaseUnpinnedAttempt(
+  db: Database,
+  attempt: PaymentAttempt,
+  now: () => Date = () => new Date(),
+): Promise<ReleaseResult> {
+  assertTeamWritesAllowed();
+  const { identityHmac, userId } = attempt;
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, identityHmac);
+      if (
+        !row ||
+        row.intentId !== attempt.intentId ||
+        row.attempt !== attempt.attempt ||
+        row.userId !== userId ||
+        row.attemptOrder !== attempt.pin.raw
+      )
+        return "not-current";
+      if (
+        row.state === "pay_open" ||
+        // Paid and held while this request was at Stripe.
+        row.state === "paid_pending" ||
+        (row.state === "pay_opening" && (row.sessionId !== null || row.sessionExpiresAt !== null))
+      )
+        return "pinned";
+      // A release leaves no session and no pinned expiry; a recorded expiry keeps its session.
+      if (row.state === "pay_expired" && row.sessionId === null && row.sessionExpiresAt === null)
+        return "already-released";
+      if (row.state !== "pay_opening") return "not-current";
+      const writeMirror =
+        userId === null ? null : await lockOrganization(tx, userId, attempt.pin.id);
+      if (userId !== null && !writeMirror) return "mirror-mismatch";
+      const current = now();
+      await tx
+        .update(intents)
+        .set({
+          email: null,
+          state: "pay_expired",
+          sessionId: null,
+          expiresAt: current,
+          updatedAt: current,
+        })
+        .where(eq(intents.identityHmac, identityHmac));
+      await writeMirror?.(null);
+      return "released";
+    }),
+  );
+}
+
+/** `finished`: a delivery of this session already gave access. `unmatched`:
+ * the buyer's record names another session, or none. */
+export type TeamOrderHold = "held" | "finished" | "unmatched";
+
+/**
+ * Record that a paid team order is held. The caller has read this session from
+ * Stripe as complete and paid. Our record names a session only after a strict
+ * readback of its order, so the session id is the whole match, under the same
+ * lock as fulfilment. The order goes to `paid_pending`, which a later delivery
+ * still finishes, and a signed-in buyer's organization keeps its reservation.
+ */
+export async function holdPaidTeamOrder(
+  db: Database,
+  input: { identityHmac: string; sessionId: string; now: Date },
+): Promise<TeamOrderHold> {
+  assertTeamWritesAllowed();
+  const { identityHmac, sessionId, now } = input;
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, identityHmac);
+      if (row?.sessionId !== sessionId) return "unmatched";
+      if (row.state === "pay_fulfilled") return "finished";
+      if (isHeldPayment(row.state)) return "held";
+      if (row.state !== "pay_open") return "unmatched";
+      await tx
+        .update(intents)
+        .set({ email: null, state: "paid_pending", sessionId, expiresAt: now, updatedAt: now })
+        .where(eq(intents.identityHmac, identityHmac));
+      return "held";
     }),
   );
 }

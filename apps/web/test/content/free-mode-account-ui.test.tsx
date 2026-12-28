@@ -28,6 +28,7 @@ vi.mock("../../src/server/auth", () => ({ signIn: vi.fn(), signOut: vi.fn() }));
 vi.mock("../../src/server/self-service-sign-in", () => ({ signInFromOwnForm: vi.fn() }));
 vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
   readAnonymousCompletedLessonIds: async () => [],
+  hasLessonsToSaveFor: async () => false,
 }));
 vi.mock("../../src/progress/resource-progress", () => ({
   readCompletedResourceIdsForUser: vi.fn(),
@@ -96,29 +97,56 @@ for (const value of ["1", undefined, "0", "true"]) {
     await stream.allReady;
     const login = await new Response(stream).text();
     const email = renderToStaticMarkup(<CheckYourEmailPage />);
-    for (const html of [login, email]) {
-      expect(html).not.toContain(pausedCopy);
-      expect(html).not.toContain('href="mailto:support@egghead.io"');
-    }
+    for (const html of [login, email]) expect(html).not.toContain(pausedCopy);
+    expect(login).not.toContain('href="mailto:support@egghead.io"');
     {
       expect(login).toContain("Sign-in is temporarily unavailable.");
-      expect(email).toContain("Use the link in the email to finish signing in.");
+      expect(email).toContain("If we have an account for that address");
     }
   });
 }
+
+it("check-your-email promises a link only to an address with an account, and says what to do next", () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "0");
+  const html = renderToStaticMarkup(<CheckYourEmailPage />);
+  expect(
+    html
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  ).toBe(
+    [
+      "One more step",
+      "Check your email",
+      "If we have an account for that address, a sign-in link is on its way. It works once.",
+      "It can take a minute. If nothing arrives, check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
+      "Still nothing? Email support@egghead.io and we’ll look for your account.",
+      "Free lessons play without signing in.",
+    ].join(" "),
+  );
+  expect(html).toContain('href="mailto:support@egghead.io"');
+  // No request input: the page can't tell one address from another.
+  expect(CheckYourEmailPage).toHaveLength(0);
+});
 
 for (const status of [
   "anonymous_saved",
   "anonymous_limit_reached",
   "authentication_required",
 ] as const) {
-  it(`free mode removes the ${status} sign-in prompt without changing flag-off feedback`, () => {
+  it(`${status}: signed-out feedback points to sign-in, and in free mode it doesn't`, () => {
     const result = { status, promptCourseReview: false } as const;
     expect(feedbackForResult(result, true, true).message ?? "").not.toContain("Sign in");
-    expect(feedbackForResult(result, true, false).message).toContain("Sign in");
     if (status === "anonymous_saved") {
+      expect(feedbackForResult(result, true, false).message).toContain("Sign in");
       expect(feedbackForResult(result, true, true).message).toBe("Lesson watched.");
     } else {
+      expect(feedbackForResult(result, true, false).message).toBe(
+        "This lesson wasn’t saved. Sign in to save your progress.",
+      );
+      expect(feedbackForResult(result, false, false).message).toBe(
+        "This change wasn’t saved. Sign in to save your progress.",
+      );
       expect(feedbackForResult(result, true, true).message).toBeNull();
     }
   });

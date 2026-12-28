@@ -12,6 +12,7 @@ import {
 	EGGHEAD_API_V1_BASE_URL,
 	EggheadLessonState,
 	EggheadLessonVisibilityState,
+	EggheadPublicationRow,
 } from './types'
 
 /**
@@ -76,19 +77,50 @@ export async function createEggheadLesson(input: {
 
 	const eggheadLessonId = eggheadLessonResult.rows[0].id
 
-	await inngest.send({
-		name: EGGHEAD_LESSON_CREATED_EVENT,
-		data: {
-			id: eggheadLessonId,
-		},
-	})
+	try {
+		await inngest.send({
+			name: EGGHEAD_LESSON_CREATED_EVENT,
+			data: {
+				id: eggheadLessonId,
+			},
+		})
+	} catch (error) {
+		// Stopping here would leave this lesson with no post in the builder.
+		console.error(
+			`Lesson ${eggheadLessonId} created, but its event was not sent`,
+			error,
+		)
+	}
 
 	return eggheadLessonId
 }
 
 /**
+ * Ends a lesson whose post is being deleted: `retired` if it was published,
+ * `cancelled` if it wasn't. The list holds the states Rails can cancel from.
+ * A lesson that is already `cancelled` stays so, whatever its publish date.
+ * `updateEggheadLesson` has the same rule for an archive.
+ */
+export async function endEggheadLesson(eggheadLessonId: number) {
+	return eggheadPgQuery(
+		`UPDATE lessons SET
+			state = CASE
+				WHEN state = 'cancelled' THEN 'cancelled'
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END
+		WHERE id = $1`,
+		[eggheadLessonId],
+	)
+}
+
+/**
  * Updates an existing lesson in the Egghead API
- * @param input - The lesson update input
+ * @param input - The lesson update input. A `retired` state cancels the lesson
+ * instead if it isn't published, by the rule in `endEggheadLesson`.
  */
 export async function updateEggheadLesson(input: {
 	eggheadLessonId: number
@@ -98,7 +130,8 @@ export async function updateEggheadLesson(input: {
 	published: boolean
 	state: string
 	visibilityState: string
-	access: boolean
+	/** Whether it's for members. Left out, Rails keeps what it has. */
+	access?: boolean
 	duration: number
 	hlsUrl?: string
 	body?: string
@@ -118,7 +151,15 @@ export async function updateEggheadLesson(input: {
 	} = input
 	await eggheadPgQuery(
 		`UPDATE lessons SET
-			state = $1,
+			state = CASE
+				WHEN $1 <> 'retired' THEN $1
+				WHEN state = 'cancelled' THEN 'cancelled'
+				WHEN published_at IS NULL AND state IN (
+					'proposed', 'accepted', 'claimed', 'submitted',
+					'updated', 'rejected', 'approved'
+				) THEN 'cancelled'
+				ELSE 'retired'
+			END,
 			duration = $2,
 			updated_at = NOW(),
 			visibility_state = $3,
@@ -127,8 +168,8 @@ export async function updateEggheadLesson(input: {
 			slug = $6,
 			guid = $7,
 			summary = $8,
-      is_pro_content = $10,
-      free_forever = NOT $10,
+      is_pro_content = COALESCE(CAST($10 AS boolean), is_pro_content),
+      free_forever = COALESCE(NOT CAST($10 AS boolean), free_forever),
       published = $11
 		WHERE id = $9`,
 		[
@@ -141,7 +182,7 @@ export async function updateEggheadLesson(input: {
 			guid,
 			body,
 			eggheadLessonId,
-			access,
+			access ?? null,
 			published,
 		],
 	)
@@ -238,44 +279,44 @@ export async function syncEggheadResourceInstructor(
 }
 
 /**
- * Gets a lesson from the Egghead API by its ID
+ * Reads a lesson's publication date from the database, whatever its state.
+ * The column holds UTC with no zone, which the driver would read as local time.
  * @param eggheadLessonId - The Egghead lesson ID
- * @returns The Egghead lesson data
  */
 export async function getEggheadLesson(eggheadLessonId: number) {
-	const response = await fetch(
-		`https://app.egghead.io/api/v1/lessons/${eggheadLessonId}`,
+	const { rows } = await eggheadPgQuery(
+		`SELECT id, published_at AT TIME ZONE 'UTC' AS published_at
+		FROM lessons WHERE id = $1`,
+		[eggheadLessonId],
 	)
 
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch lesson: ${response.status} ${response.statusText}`,
-		)
+	if (!rows[0]) {
+		throw new Error(`Lesson ${eggheadLessonId} not found`)
 	}
 
-	return response.json()
+	return EggheadPublicationRow.parse(rows[0])
 }
 
 /**
- * Creates a new version of an Egghead lesson
+ * Creates a new version of an Egghead lesson. It checks no permission and must
+ * stay server-only: the caller has already checked that this person may create
+ * or edit the post, from a browser session or from an API token.
  * @param eggheadLessonId - The Egghead lesson ID
+ * @param eggheadUserId - The Egghead user who made the change
  * @param versionNote - The version note
  */
-export async function createEggheadLessonVersion(
-	eggheadLessonId: number,
-	versionNote: string,
-) {
-	const { ability, session } = await getServerAuthSession()
-
-	if (!session?.user?.id || ability.cannot('manage', 'all')) {
-		throw new Error('Unauthorized')
-	}
-
-	const eggheadUser = await getEggheadUserProfile(session?.user?.id)
-
+export async function createEggheadLessonVersion({
+	eggheadLessonId,
+	eggheadUserId,
+	versionNote,
+}: {
+	eggheadLessonId: number
+	eggheadUserId: number
+	versionNote: string
+}) {
 	const columns = ['lesson_id', 'notes', 'user_id', 'created_at']
 
-	const values = [eggheadLessonId, versionNote, eggheadUser.id, new Date()]
+	const values = [eggheadLessonId, versionNote, eggheadUserId, new Date()]
 
 	const placeholders = columns.map((_, index) => `$${index + 1}`).join(', ')
 

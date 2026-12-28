@@ -56,7 +56,7 @@ export function submittedTeamReview(
     "quantity",
     "quotedCents",
     "orderKey",
-    ...(step === "guest" ? ["t"] : step === "email" ? ["email", "confirmed"] : []),
+    ...(step === "guest" ? ["t"] : step === "email" ? ["email", "confirmed", "press"] : []),
   ]);
   for (const name of form.keys()) {
     if (!name.startsWith("$ACTION_") && (!allowed.has(name) || form.getAll(name).length !== 1))

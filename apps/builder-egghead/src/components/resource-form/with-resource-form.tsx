@@ -1,6 +1,4 @@
 import * as React from 'react'
-import { env } from '@/env.mjs'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { ResourceType as ResourceTypeFromTypes } from '@/lib/resource-types'
 import { ResourceCreationConfig } from '@/lib/resources'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
@@ -13,6 +11,7 @@ import { ContentResource } from '@coursebuilder/core/schemas'
 import { EditResourcesForm } from '@coursebuilder/ui/resources-crud/edit-resources-form'
 import { ResourceTool } from '@coursebuilder/ui/resources-crud/edit-resources-tool-panel'
 
+import { noAssistant } from './no-assistant'
 import { ResourceProvider } from './resource-context'
 
 /**
@@ -179,11 +178,6 @@ export interface ResourceFormProps<
 	resource: T
 	form?: UseFormReturn<T>
 }
-/**
- * Default tools available in the resource editor
- * These tools are automatically included in every resource form
- */
-const defaultTools: BaseTool[] = [{ id: 'assistant' }]
 
 /**
  * Higher-order component that provides common resource form functionality.
@@ -195,7 +189,6 @@ const defaultTools: BaseTool[] = [{ id: 'assistant' }]
  * - Mobile/desktop responsive form rendering
  * - Standardized tool panel integration
  * - List editor integration
- * - Resource chat capabilities
  * - Image upload support
  *
  * @template T - Resource type extending ContentResource with BaseResourceFields
@@ -241,10 +234,7 @@ export function withResourceForm<
 		const ResourceFormComponent = EditResourcesForm
 
 		// Revert back to original processing of custom tools without resource injection
-		const tools = [
-			...defaultTools,
-			...(config.customTools ?? []),
-		] as ResourceTool[]
+		const tools = (config.customTools ?? []) as ResourceTool[]
 
 		// Extract available resource types and default resource type based on config format
 		let availableResourceTypes: string[] = ['article']
@@ -326,15 +316,7 @@ export function withResourceForm<
 						// ) : null
 						null
 					}
-					availableWorkflows={[
-						{
-							value: `${config.resourceType}-chat-default`,
-							label: `${config.resourceType.charAt(0).toUpperCase() + config.resourceType.slice(1)} Chat`,
-							default: true,
-						},
-					]}
-					sendResourceChatMessage={sendResourceChatMessage}
-					hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+					{...noAssistant}
 					user={session?.user}
 					tools={tools}
 					theme={forcedTheme || theme}

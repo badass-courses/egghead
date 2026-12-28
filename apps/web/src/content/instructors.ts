@@ -7,7 +7,7 @@ import {
   instructorMatchKey,
   normalizeInstructorDisplayName,
 } from "@egghead/core/instructor-encoding";
-import { publishedResourceSql } from "./publication";
+import { listedResourceSql } from "./publication";
 import type { LegacySearchIndexDocument } from "./search-document";
 import {
   createEggheadTypesenseSearchClient,
@@ -51,7 +51,7 @@ async function contributorRows(): Promise<ContributorRow[]> {
         JOIN egghead_User user ON user.id = contribution.userId
         JOIN egghead_ContentResource resource ON resource.id = contribution.contentId
         WHERE resource.deletedAt IS NULL
-          ${publishedResourceSql("resource")}
+          ${listedResourceSql("resource")}
           AND user.name IS NOT NULL
           AND user.name != ''
         GROUP BY user.id, user.name

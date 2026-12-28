@@ -39,6 +39,10 @@ const guarded = bridgeTarget(raw, "root", "root");
 if (!guarded.local || !/^[a-z0-9_]+_test$/.test(guarded.url.pathname.slice(1)))
   throw new Error("Physical bridge suite refuses nonlocal or non-test schemas");
 
+const handoverFields = (state: string) => ({
+  handover: { state, sourceId: "9001", organizationId: ids.org("7001") },
+});
+
 await test("physical MySQL grant-only refresh: exclusions, concurrent custody changes, readback and no-op rerun", async (t) => {
   const db = await mysql.createConnection({
     host: guarded.url.hostname,
@@ -160,6 +164,34 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
         f.snapshot = await read();
         assert.equal((await buildBridgePlan(f)).ops.length, 0);
         assert.equal((await bridgeMismatch(f)).alarm, false);
+      },
+    );
+    await t.test(
+      "a plan and a batch both read the teams CourseBuilder owns, and refuse a marker they can't read",
+      async () => {
+        const insert = (id: string, fields: unknown) =>
+          db.execute(
+            "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, fields) VALUES (?, ?, 'p', 'm', ?)",
+            [id, ids.org("7001"), JSON.stringify(fields)],
+          );
+        const batch = () => store.transaction((tx) => tx.snapshot([]));
+        const adopted = [{ sourceId: "9001", organizationId: ids.org("7001") }];
+        await insert("plain", { seats: 1 });
+        await insert("released", handoverFields("released"));
+        assert.deepEqual((await read()).handedOver, []);
+        await insert("adopted", handoverFields("adopted"));
+        assert.deepEqual((await read()).handedOver, adopted);
+        assert.deepEqual((await batch()).handedOver, adopted);
+        await db.execute("DELETE FROM egghead_Subscription WHERE id = 'adopted'");
+        // The same marker, stored as a JSON string.
+        await insert("adopted", JSON.stringify(handoverFields("adopted")));
+        assert.deepEqual((await read()).handedOver, adopted);
+        assert.deepEqual((await batch()).handedOver, adopted);
+        await db.execute("DELETE FROM egghead_Subscription WHERE id = 'adopted'");
+        await insert("broken", { handover: { state: "adopted" } });
+        await assert.rejects(read(), /does not parse/);
+        await assert.rejects(batch(), /does not parse/);
+        await db.execute("DELETE FROM egghead_Subscription");
       },
     );
     await t.test(

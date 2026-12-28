@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
 import { PostActionSchema } from "@/lib/posts";
-import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
+import { ClientPostUpdateSchema, sentAccess, trustedPostUpdate } from "@/lib/posts/client-update";
 import { newPostSchema, PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query";
 import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
@@ -17,6 +17,9 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
+
+const refusal = ({ message, code, status }: PostWriteRefusal) =>
+  NextResponse.json({ error: message, code }, { status, headers: corsHeaders });
 
 export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders });
@@ -82,7 +85,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(newPost, { status: 201, headers: corsHeaders });
   } catch (error) {
     if (error instanceof PostWriteRefusal) {
-      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders });
+      return refusal(error);
     }
     return NextResponse.json(
       { error: "Failed to create post" },
@@ -127,11 +130,15 @@ export async function PUT(request: NextRequest) {
     const updatedPost = await writePostUpdateToDatabase({
       currentPost: originalPost,
       postUpdate: await trustedPostUpdate(originalPost, validatedData.data, ability),
+      chosenAccess: sentAccess(originalPost, validatedData.data),
       action,
       updatedById: user.id,
     });
     return NextResponse.json(updatedPost, { headers: corsHeaders });
   } catch (error) {
+    if (error instanceof PostWriteRefusal) {
+      return refusal(error);
+    }
     console.error("Failed to update post", error);
     return NextResponse.json(
       { error: "Failed to update post" },

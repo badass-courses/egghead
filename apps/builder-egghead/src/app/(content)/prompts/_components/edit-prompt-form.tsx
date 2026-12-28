@@ -2,8 +2,7 @@
 
 import * as React from 'react'
 import { onPromptSave } from '@/app/(content)/prompts/[slug]/edit/actions'
-import { env } from '@/env.mjs'
-import { sendResourceChatMessage } from '@/lib/ai-chat-query'
+import { noAssistant } from '@/components/resource-form/no-assistant'
 import { PromptSchema, type Prompt } from '@/lib/prompts'
 import { updatePrompt } from '@/lib/prompt-actions'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
@@ -51,15 +50,7 @@ export function EditPromptForm({ prompt }: EditPromptFormProps) {
 			resourceSchema={PromptSchema}
 			getResourcePath={(slug) => `/prompts/${slug}`}
 			updateResource={updatePrompt}
-			availableWorkflows={[
-				{
-					value: 'prompt-prompt-default-g8v77',
-					label: 'Prompt Chat',
-					default: true,
-				},
-			]}
-			sendResourceChatMessage={sendResourceChatMessage}
-			hostUrl={env.NEXT_PUBLIC_PARTY_KIT_URL}
+			{...noAssistant}
 			user={session?.user}
 			onSave={onPromptSave}
 		>

@@ -3,19 +3,16 @@ import {
 	attachVideoResourceToPost,
 	detachVideoResourceFromPost,
 } from '@/lib/video-resource-attachments'
-import {
-	getAllVideoResources,
-	getPaginatedVideoResources,
-} from '@/lib/video-resource-query'
+import { getPaginatedVideoResources } from '@/lib/video-resource-read'
 import {
 	createTRPCRouter,
+	editorProcedure,
 	protectedProcedure,
-	publicProcedure,
 } from '@/trpc/api/trpc'
 import { z } from 'zod'
 
 export const videoResourceRouter = createTRPCRouter({
-	get: publicProcedure
+	get: editorProcedure
 		.input(
 			z.object({
 				videoResourceId: z.string().nullable().optional(),
@@ -24,7 +21,7 @@ export const videoResourceRouter = createTRPCRouter({
 		.query(async ({ input }) => {
 			return courseBuilderAdapter.getVideoResource(input.videoResourceId)
 		}),
-	getPaginated: protectedProcedure
+	getPaginated: editorProcedure
 		.input(
 			z
 				.object({

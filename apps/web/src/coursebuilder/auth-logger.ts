@@ -18,7 +18,7 @@ const WARN_LINE: Record<AuthLogMode, string> = {
 };
 
 /**
- * Every `AuthError.type` in the installed @auth/core (0.37.2, `errors.js`). A
+ * Every `AuthError.type` in the installed @auth/core (0.41.3, `errors.js`). A
  * fixed list, never a pattern: a type that isn't here prints `unknown`, so an
  * upgrade's new type can't carry a value into a log line (r1 Sol B1). A test
  * pins this list to the installed package's exported classes.

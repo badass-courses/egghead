@@ -343,7 +343,7 @@ const TreeItem = memo(function TreeItem({
 
 	// Check if this item is active based on resource query parameter
 	const resourceParam = searchParams.get('resource')
-	const isActive = resourceParam === item.itemData?.resource?.fields?.slug
+	const isActive = resourceParam === item.id
 
 	return (
 		<div className="px-2">

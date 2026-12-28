@@ -4,6 +4,7 @@ import React from 'react'
 import Script from 'next/script'
 import { env } from '@/env.mjs'
 import { createImageResource } from '@/lib/image-resource-query'
+import { api } from '@/trpc/react'
 import { useSession } from 'next-auth/react'
 
 import { Button } from '@coursebuilder/ui'
@@ -13,6 +14,7 @@ export const CloudinaryUploadButton: React.FC<{ dir: string; id: string }> = ({
 	id,
 }) => {
 	const session = useSession()
+	const utils = api.useUtils()
 	const cloudinaryRef = React.useRef<any>(null)
 	const widgetRef = React.useRef<any>(null)
 	const containerRef = React.useRef<HTMLDivElement>(null)
@@ -49,7 +51,7 @@ export const CloudinaryUploadButton: React.FC<{ dir: string; id: string }> = ({
 									createImageResource({
 										asset_id: result.info.asset_id,
 										secure_url: result.info.url,
-									})
+									}).then(() => utils.imageResources.getAll.invalidate())
 								}
 							},
 						)

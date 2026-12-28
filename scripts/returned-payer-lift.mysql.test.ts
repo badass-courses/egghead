@@ -1,4 +1,5 @@
 // Synthetic-only physical proof. Requires a fresh local returned_lift_*_test database.
+// Run it once per kind: RETURNED_LIFT_KIND=proven_return (the default) or kept_account.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
@@ -20,6 +21,7 @@ import {
   renewalEmail,
   sendRenewalNotice,
 } from "../apps/web/src/subscriptions/renewal/delivery";
+import { mysqlSuppressionLookup } from "../apps/web/src/access/erasure-suppression";
 import { sendEmail } from "../apps/web/src/coursebuilder/email-delivery";
 import { getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
 import {
@@ -27,7 +29,7 @@ import {
   emptyProgressImportReceipt,
   UnmappedContentTally,
 } from "../apps/web/src/progress/import";
-import { liftFixture } from "./returned-payer-lift.test";
+import { deletionFiles, keptLiftFixture, liftFixture } from "./returned-payer-lift.test";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
 
 const raw = process.env["RETURNED_LIFT_MYSQL_URL"];
@@ -38,7 +40,12 @@ const schema = target.url.pathname.slice(1);
 if (!target.local || !/^returned_lift_[a-z0-9_]+_test$/.test(schema))
   throw new Error("Returned lift physical suite refuses nonlocal or non-test schemas");
 
-await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback and re-erasure", async (t) => {
+const kind = process.env["RETURNED_LIFT_KIND"] ?? "proven_return";
+if (kind !== "proven_return" && kind !== "kept_account")
+  throw new Error("RETURNED_LIFT_KIND must be proven_return or kept_account");
+const keptRun = kind === "kept_account";
+
+await test(`native MySQL (${kind}): fresh proof, lift-only update, audit, retry, rollback and re-erasure`, async (t) => {
   const options = {
     host: target.url.hostname,
     port: Number(target.url.port),
@@ -56,7 +63,7 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
     const ddl = await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8");
     await db.execute(ddl.slice(ddl.indexOf("CREATE TABLE egghead_ErasureSuppressionAudit")));
-    const f = await liftFixture();
+    const f = keptRun ? await keptLiftFixture() : await liftFixture();
     const hash = f.proof.subjects[0]?.hmac;
     assert.ok(hash);
     await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
@@ -71,6 +78,7 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     const originalUser = canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User"));
     const planned = await planReturnedLifts({ ...f, snapshot: await readLiftSnapshot(db) });
     assert.equal(planned.counts.paidPlanned, 1);
+    assert.equal(planned.counts.kinds[kind], 1);
     const now = Date.parse("2026-12-10T00:01:00.000Z");
     const liftStatements: string[] = [];
     const rearmStatements: string[] = [];
@@ -95,6 +103,7 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
         challenge,
         capturedAt: new Date(now).toISOString(),
       }),
+      loadDeletionRequests: async () => deletionFiles(new Date(now).toISOString()),
     };
     await t.test("stale source refuses with no update or audit", async () => {
       const before = canonicalBridge(await readLiftSnapshot(db));
@@ -185,11 +194,32 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     await t.test(
       "only lift provenance changes; earlier self-sign-in and marketing tombstone survive",
       async () => {
-        assert.deepEqual(await applyReturnedLifts(input), { lifted: 1, alreadyApplied: 0 });
+        assert.deepEqual(await applyReturnedLifts(input), {
+          lifted: 1,
+          liftedKept: keptRun ? 1 : 0,
+          alreadyApplied: 0,
+        });
+        assert.deepEqual(
+          await bridgeRows(
+            db,
+            "SELECT action, authorityKind FROM egghead_ErasureSuppressionAudit WHERE hmac=?",
+            [hash],
+          ),
+          [
+            keptRun
+              ? { action: "kept_on_rails", authorityKind: "rails_kept_deletion_opt_out" }
+              : { action: "returned_on_rails", authorityKind: "rails_return_proof" },
+          ],
+        );
         const lifted = (await readLiftSnapshot(db)).rows[0];
         assert.equal(lifted?.liftedAt, "2026-12-02T00:00:00.000Z");
         assert.equal(lifted?.liftedSource, "self sign-in");
         assert.equal(lifted?.railsReturnedUserId, "20");
+        // A kept account is dated by the deletion, not by its age or activity.
+        assert.equal(
+          lifted?.railsReturnedAt,
+          keptRun ? "2026-11-01T00:00:00.000Z" : "2026-12-01T00:00:00.000Z",
+        );
         assert.equal(
           canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")),
           originalUser,
@@ -210,7 +240,11 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
           (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
           1,
         );
-        assert.deepEqual(await applyReturnedLifts(input), { lifted: 0, alreadyApplied: 1 });
+        assert.deepEqual(await applyReturnedLifts(input), {
+          lifted: 0,
+          liftedKept: 0,
+          alreadyApplied: 1,
+        });
         assert.equal(
           (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
           1,
@@ -218,7 +252,7 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
       },
     );
     await t.test(
-      "a genuinely lifted payer cannot receive generic mail or be imported; only the fixed renewal path sends",
+      "a genuinely lifted payer gets no generic mail; only their own Rails account is imported, and the fixed renewal path sends",
       async () => {
         const noticeDb = await mysql.createConnection({ ...options, database: schema });
         const names = [
@@ -289,38 +323,53 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
               courseRowsWithRailsPlaylistId: 0,
             },
           };
-          const receipt = emptyProgressImportReceipt({
-            mode: "apply",
-            runId: "synthetic",
-            source: "fixture",
-            afterRailsUserId: 0,
-            catalog,
-            startedAt: new Date(now),
-          });
           const before = canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User"));
-          await importProgressBatch({
-            db,
-            catalog,
-            receipt,
-            unmapped: new UnmappedContentTally(),
-            apply: true,
-            now: new Date(now),
-            users: [
-              {
-                railsUserId: 20,
-                email: recipient.email,
-                lastActiveAt: new Date(now),
-                lessons: [],
-                series: [],
-              },
-            ],
+          const imported = async (railsUserId: number, at: number) => {
+            const receipt = emptyProgressImportReceipt({
+              mode: "apply",
+              runId: "synthetic",
+              source: "fixture",
+              afterRailsUserId: 0,
+              catalog,
+              startedAt: new Date(at),
+            });
+            await importProgressBatch({
+              db,
+              catalog,
+              receipt,
+              unmapped: new UnmappedContentTally(),
+              apply: true,
+              now: new Date(at),
+              users: [
+                {
+                  railsUserId,
+                  email: recipient.email,
+                  lastActiveAt: new Date(at),
+                  lessons: [],
+                  series: [],
+                },
+              ],
+            });
+            assert.equal(receipt.transactions, 0);
+            const { suppressedByErasure, matchedByLegacyRailsUserId } = receipt.users;
+            return { suppressedByErasure, matchedByLegacyRailsUserId };
+          };
+          const held = { suppressedByErasure: 1, matchedByLegacyRailsUserId: 0 };
+          assert.deepEqual(await imported(20, now), {
+            suppressedByErasure: 0,
+            matchedByLegacyRailsUserId: 1,
           });
-          assert.equal(receipt.users.suppressedByErasure, 1);
-          assert.equal(receipt.users.matchedByLegacyRailsUserId, 0);
-          assert.equal(receipt.users.matchedByEmail, 0);
-          assert.equal(receipt.transactions, 0);
-          assert.equal(receipt.rows.inserted, 0);
-          assert.equal(receipt.rows.updated, 0);
+          // The deleted account's own history, and a run from before the lift.
+          assert.deepEqual(await imported(10, now), held);
+          assert.deepEqual(await imported(20, Date.parse("2026-12-01T12:00:00.000Z")), held);
+          // The stored times mean the same whatever zone the session is in.
+          await sequenceBridge(["+05:30", "-08:00", "+00:00"], async (zone) => {
+            await db.query("SET time_zone = ?", [zone]);
+            const lookup = mysqlSuppressionLookup(db, () => Date.parse("2026-12-02T00:00:00.000Z"));
+            assert.equal(await lookup.forAccount("20").check(recipient.email), false, zone);
+            const early = mysqlSuppressionLookup(db, () => Date.parse("2026-12-01T23:59:59.999Z"));
+            assert.equal(await early.forAccount("20").check(recipient.email), true, zone);
+          });
           assert.equal(canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")), before);
           const callerInput = {
             recipient,
@@ -360,6 +409,8 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     const checkRenewal = renewalSuppression({
       db: renewalDb,
       key: f.key,
+      // The plan is newer than the lift, so nobody needs to know who owns it.
+      ownerRailsUserId: null,
       subscriptionCreated: Math.floor((now + 1000) / 1000),
       now: () => now + 10_000,
     });
@@ -399,7 +450,10 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
           snapshot: await readLiftSnapshot(db),
         });
         assert.equal(replanned.counts.planned, 0);
-        assert.equal(replanned.held[0]?.reason, "re_erasure_newer_than_return");
+        assert.equal(
+          replanned.held[0]?.reason,
+          keptRun ? "kept_re_erased" : "re_erasure_newer_than_return",
+        );
         assert.equal(
           canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")),
           originalUser,
