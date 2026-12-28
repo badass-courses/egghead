@@ -24,7 +24,8 @@ import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
 import { membershipPortalConfiguration, strictBilling } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
-import { reportCheckoutRefused, safeErrorSummary } from "./alerts";
+import { safeErrorSummary } from "./alerts";
+import { type CheckoutRefusalCause, reportCheckoutRefused } from "./checkout-refusal-log";
 import { settleIndividualReservation } from "./individual-settle";
 import type { PaymentAttempt } from "./team-attempt";
 import {
@@ -41,7 +42,7 @@ type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 const support = "/checkout/support";
 
 /** Where a buyer our checks turn away goes. The log names the rule, once per click. */
-function sendToSupport(cause: string) {
+function sendToSupport(cause: CheckoutRefusalCause) {
   reportCheckoutRefused("contact-support", cause);
   return support;
 }
@@ -242,7 +243,10 @@ type TeamRefusal =
 
 /** Back to a page of ours, which says why itself. */
 const sendBack = (refusal: TeamRefusal, url: string) => ({ url, refusal });
-const refuse = (refusal: TeamRefusal, cause: string) => ({ url: sendToSupport(cause), refusal });
+const refuse = (refusal: TeamRefusal, cause: CheckoutRefusalCause) => ({
+  url: sendToSupport(cause),
+  refusal,
+});
 
 /** A team is sold only to someone with no other plan. The log keeps apart someone
  * whose earlier plans are all over: Support sets their team up by hand. */

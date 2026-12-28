@@ -65,9 +65,15 @@ export type MembershipRequest =
       lapsedReturner?: true | undefined;
       /** Pinned per attempt, so a replayed create sends the same parameters. */
       expiresAt?: number | undefined;
+      /** Here and on `expire` and `portal`: the customer was made by a signed-out
+       * purchase with this intent, and has no user id. Web proves from its own rows
+       * that this user owns it; the builder checks that it carries exactly this
+       * intent, and changes nothing on it. */
+      signupIntentId?: string | undefined;
     }
   | {
       action: "expire";
+      signupIntentId?: string | undefined;
       userId: string;
       organizationId: string;
       customerId: string;
@@ -78,6 +84,7 @@ export type MembershipRequest =
    * once. Without it, builder picks the page from the plan it reads. */
   | {
       action: "portal";
+      signupIntentId?: string | undefined;
       userId: string;
       customerId: string;
       subscriptionId: string;

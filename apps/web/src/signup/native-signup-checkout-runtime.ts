@@ -12,11 +12,11 @@ import {
 import {
   checkoutSupportReference,
   FixedMessageError,
-  reportCheckoutRefused,
   reportSubscriptionAlert,
   reportSubscriptionWarning,
   safeErrorSummary,
 } from "../subscriptions/alerts";
+import { reportCheckoutRefused } from "../subscriptions/checkout-refusal-log";
 import {
   builderSignupCheckout,
   expireBuilderSignupCheckout,
