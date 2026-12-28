@@ -756,7 +756,7 @@ function commerceStore() {
   const organization = { id: organizationId, name: "egghead-personal:" + buyer.id, fields: {} };
   const subscriptions: Row[] = [];
   const rows = new Map<unknown, Row[]>([
-    [tables.users, [{ ...buyer, verified: true, imported: 1 }]],
+    [tables.users, [{ ...buyer, verified: true, railsUserId: 1 }]],
     [tables.organization, [organization]],
     [
       tables.organizationMemberships,
@@ -1139,6 +1139,21 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     );
     expect(ports.team).not.toHaveBeenCalled();
   });
+  /** The signed-in checkout is refused for the buyer's Stripe history, and logs just that. */
+  async function refusedForBilling() {
+    const form = checkoutForm(await pricing());
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(startSubscriptionCheckout(form)).rejects.toThrow("billing-elsewhere");
+      expect(warned.mock.calls).toEqual([
+        [
+          '[egghead-subscriptions] warning=checkout-refused {"reason":"billing-elsewhere","cause":"stripe-history"}',
+        ],
+      ]);
+    } finally {
+      warned.mockRestore();
+    }
+  }
   it("refuses a former payer with unresolved billing history", async () => {
     const store = commerceStore();
     store.history.mockResolvedValue({
@@ -1155,9 +1170,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       ],
       has_more: false,
     });
-    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
-      "billing-elsewhere",
-    );
+    await refusedForBilling();
     expect(ports.individual).not.toHaveBeenCalled();
   });
 
@@ -1748,9 +1761,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     const [row] = store.table(tables.users);
     if (!row) throw new Error("Missing buyer row");
     store.table(tables.users).unshift({ ...row, id: "someone-else" });
-    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
-      "billing-elsewhere",
-    );
+    await refusedForBilling();
     expect(ports.individual).not.toHaveBeenCalled();
   });
   it.each([
@@ -1780,9 +1791,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
         },
       };
     });
-    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
-      "billing-elsewhere",
-    );
+    await refusedForBilling();
     expect(ports.individual).not.toHaveBeenCalled();
   });
   it.each([
@@ -1795,9 +1804,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   ])("still refuses a Rails plan %s, without asking routing", async (_name, patch) => {
     const store = lapsedReturner([{ ...endedRailsPlan, ...patch }]);
     ports.identity.mockClear();
-    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
-      "billing-elsewhere",
-    );
+    await refusedForBilling();
     expect(ports.individual).not.toHaveBeenCalled();
     expect(store.invoices).not.toHaveBeenCalled();
     expect(ports.identity).not.toHaveBeenCalled();
@@ -1808,9 +1815,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       data: query?.status === "uncollectible" ? [{ id: "in_old" }] : [],
       has_more: false,
     }));
-    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
-      "billing-elsewhere",
-    );
+    await refusedForBilling();
     expect(ports.individual).not.toHaveBeenCalled();
   });
 
