@@ -307,6 +307,9 @@ it("their own ended plan clears only when the buyer is named, and a dispute has 
   expect(await checkoutBilling(stripe, email, signedIn, read)).toEqual({
     refused: "stripe-history",
   });
+  expect(
+    await checkoutBilling(stripe, email, signedIn, { ...read, owner: { userId: "other" } }),
+  ).toEqual({ refused: "unmatched-plan" });
   disputed = true;
   expect(await checkoutBilling(stripe, email, signedIn, { ...read, owner })).toEqual({
     refused: "disputed",

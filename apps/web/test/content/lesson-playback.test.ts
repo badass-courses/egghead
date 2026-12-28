@@ -72,8 +72,8 @@ beforeEach(() => {
     contentAccess: { granted: false, reason: "denied" },
   });
   mocks.headers.mockResolvedValue(new Headers());
-  // This browser has finished three lessons signed out, as many as it keeps.
-  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
+  // This browser has finished four lessons signed out, as many as it keeps.
+  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three","four"]' }) });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -185,7 +185,7 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
 }
 
 for (const value of ["1", undefined, "0", "true"]) {
-  it(`flag ${value}: a free lesson plays signed out after three finished lessons`, async () => {
+  it(`flag ${value}: a free lesson plays signed out after four finished lessons`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
     mocks.ready.mockReturnValue(true);
     const { html, lesson } = await playback({ state: "published", isProContent: false });
@@ -280,7 +280,8 @@ it("keeps a free-forever course lesson on the free path even with older pro inte
 it("offers Pro on the gated lesson only while sales are open, then plays after access is granted", async () => {
   const fields = { isProContent: true };
   const closed = await playback(fields, true);
-  expect(closed.html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
+  // The address that pricing accepts too, so the way to the plans keeps the lesson.
+  expect(closed.html).toContain('href="/login?callbackUrl=%2Flessons%2Fsynthetic-lesson"');
   expect(closed.html).not.toContain("/pricing");
   mocks.ready.mockReturnValue(true);
   const gated = await playback(fields, true);

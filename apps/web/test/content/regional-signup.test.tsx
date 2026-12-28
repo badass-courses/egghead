@@ -230,6 +230,23 @@ it("the team form sends only what the server takes for a team", () => {
   expect(submittedTeamReview(data, "US", "signed")).toBeNull();
 });
 
+it("sends the lesson they came from with the email, and nothing without one", () => {
+  const sent = (returnTo?: string) => {
+    const signup = mount(NativeSignupForm);
+    const form = () => signup({ plan: "annual", ...(returnTo ? { returnTo } : {}) });
+    call(form()(({ props }) => props["id"] === "native-signup-email").props["onChange"], {
+      currentTarget: { value: "buyer@example.invalid" },
+    });
+    call(form()(({ type }) => type === "form").props["onSubmit"], {
+      preventDefault: () => {},
+      currentTarget: { reportValidity: () => true },
+    });
+    return press(form()(({ type }) => type === "form")).getAll("returnTo");
+  };
+  expect(sent("/lessons/intro~123")).toEqual(["/lessons/intro~123"]);
+  expect(sent()).toEqual([]);
+});
+
 it("follows the box, also once the email is being confirmed", () => {
   const buyer = visit(false);
   buyer.confirmEmail();

@@ -766,18 +766,19 @@ it.each([
   expect(await paid.read(owner)).toBe("overlap");
 });
 it.each([
-  ["no end date from Stripe", { ended_at: null }, signedIn],
-  ["a plan still running", { status: "active", ended_at: null }, signedIn],
-  ["a plan that failed to renew", { status: "past_due", ended_at: null }, signedIn],
-  ["another person's plan", { metadata: { ...ownStamp, userId: "other" } }, signedIn],
-  ["a plan with no stamp", { metadata: {} }, signedIn],
-  ["a signed-out plan nobody vouched for", { metadata: guestStamp }, signedIn],
+  ["no end date from Stripe", { ended_at: null }, signedIn, "overlap"],
+  ["a plan still running", { status: "active", ended_at: null }, signedIn, "overlap"],
+  ["a plan that failed to renew", { status: "past_due", ended_at: null }, signedIn, "overlap"],
+  ["another person's plan", { metadata: { ...ownStamp, userId: "other" } }, signedIn, "unmatched"],
+  ["a plan with no stamp", { metadata: {} }, signedIn, "unmatched"],
+  ["a signed-out plan nobody vouched for", { metadata: guestStamp }, signedIn, "unmatched"],
   [
     "another signed-out purchase's plan",
     { metadata: guestStamp },
     { ...signedOut, signupIntentId: otherIntent },
+    "unmatched",
   ],
-])("%s on their customer is still a conflict", async (_name, patch, owner) => {
+])("%s on their customer is still a conflict", async (_name, patch, owner, answer) => {
   const other = { ...ownEnded, id: "sub_other", ...patch };
   const second = { ...plan, id: "sub_second" };
   const lists = [
@@ -791,9 +792,33 @@ it.each([
   ];
   await mapInOrder(lists, async ({ plans, paid }) => {
     const api = returning(plans);
-    expect(await api.read(owner, paid)).toBe("overlap");
+    expect(await api.read(owner, paid)).toBe(answer);
     expect(api.charges).not.toHaveBeenCalled();
+    expect(api.invoices).not.toHaveBeenCalled();
+    // A team sells beside neither, and its log says the same for both.
+    expect(
+      await strictBilling(api.stripe, "buyer@example.test", customer.id, paid, undefined, owner),
+    ).toBe("overlap");
   });
+});
+it("a plan that can still bill counts before an ended one that isn't theirs", async () => {
+  const strangers = { ...ownEnded, id: "sub_other", metadata: {} };
+  const runs = { ...ownEnded, id: "sub_runs", status: "active", ended_at: null };
+  const oldSite = { ...endedPlan, id: "sub_old", status: "active", ended_at: null };
+  const second = { ...plan, id: "sub_second" };
+  const read = ([own, old, paid]: [object[], object[], string?]) =>
+    returning(own, old).read(signedIn, paid);
+  const lists: [object[], object[], string?][] = [
+    [[strangers, runs], []],
+    [[runs, strangers], []],
+    [[strangers], [oldSite]],
+    [[second, strangers, runs], [], second.id],
+  ];
+  expect(await Promise.all(lists.map(read))).toEqual(lists.map(() => "overlap"));
+  // Held at once, not read again until the payment shows up in Stripe's list
+  // ("holds the second plan at once …" in team-checkout.mysql.test.ts).
+  expect(await read([[strangers], [], second.id])).toBe("unmatched");
+  expect(await read([[strangers], [{ ...endedPlan, id: "sub_old" }]])).toBe("unmatched");
 });
 it("two ended plans of their own are no other billing either, unless the list is cut short", async () => {
   const both = [ownEnded, { ...ownEnded, id: "sub_second", metadata: guestStamp }];

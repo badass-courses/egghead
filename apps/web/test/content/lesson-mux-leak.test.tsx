@@ -542,6 +542,38 @@ describe("a free lesson keeps its poster and player for everyone", () => {
     });
   }
 
+  for (const count of [4, 5_000]) {
+    it(`signed out with ${count} finished lessons: lesson page, course lesson and embed`, async () => {
+      asViewer("signed-out");
+      const value = JSON.stringify(Array.from({ length: count }, (_, index) => `lesson-${index}`));
+      h.cookies.mockResolvedValue({ get: () => ({ value }) });
+      const pages = async (isProContent: boolean) => {
+        h.course.value = null;
+        serveDatabase(lessonFields({ isProContent }), false);
+        const alone = [await renderStandalone(), await renderEmbed()];
+        h.course.value = syntheticCourse(!isProContent);
+        serveDatabase(lessonFields({ isProContent }), true);
+        return [...alone, await renderCourseLesson()].map(({ page }) => page);
+      };
+      for (const page of await pages(false)) {
+        expect(page).toContain('data-name="LessonMuxPlayer"');
+        expect(page).toContain(PLAYBACK_ID);
+        expect(page).not.toContain("Sign in to continue");
+      }
+      // Nothing about the visitor is read, so the page can be cached for everyone.
+      expect(h.cookies).not.toHaveBeenCalled();
+      expect(h.headers).not.toHaveBeenCalled();
+      expect(h.currentUser).not.toHaveBeenCalled();
+      expect(h.currentUserFromRequest).not.toHaveBeenCalled();
+
+      for (const page of await pages(true)) {
+        expect(page).toContain('data-video-state="gated"');
+        expect(page).not.toContain("LessonMuxPlayer");
+        expectNoMux(page);
+      }
+    });
+  }
+
   it("embed, signed out", async () => {
     asViewer("signed-out");
     serveDatabase(lessonFields({ isProContent: false }), false);

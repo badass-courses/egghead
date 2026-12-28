@@ -1,6 +1,7 @@
 import mysql from "mysql2/promise";
 import { getEnv } from "../env";
 import { connectMysql } from "./connect";
+import { createPool } from "./create-pool";
 import { getEggheadRuntime, isReadOnlyBeta, type EggheadRuntime } from "../runtime";
 
 export { getEggheadRuntime, type EggheadRuntime } from "../runtime";
@@ -217,7 +218,7 @@ export function getEggheadMysqlPool() {
   if (getDatabaseReadOnlyMode()) {
     throw new Error("The shared pool is not available in EGGHEAD_DB_READ_ONLY mode.");
   }
-  const connection = mysql.createPool(mysqlConnectionOptionsFromUrl(rawUrl));
+  const connection = createPool(mysqlConnectionOptionsFromUrl(rawUrl));
   pool = isReadOnlyBeta() ? guardReadOnly(connection) : connection;
 
   return pool;

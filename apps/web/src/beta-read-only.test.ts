@@ -34,7 +34,11 @@ vi.mock("mysql2/promise", () => {
   return {
     default: {
       createConnection: async () => connection,
-      createPool: () => ({ ...connection, getConnection: async () => connection }),
+      createPool: () => ({
+        ...connection,
+        getConnection: async () => connection,
+        pool: { on: () => {} },
+      }),
     },
   };
 });

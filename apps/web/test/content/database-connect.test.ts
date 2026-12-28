@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
+import { readdir, readFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { setTimeout as pause } from "node:timers/promises";
 import { TLSSocket } from "node:tls";
@@ -11,8 +12,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { GET as health } from "../../src/app/api/health/db/route";
 import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "../../src/db/build-turns";
-import { GOODBYE_MS } from "../../src/db/close-connection";
+import { GOODBYE_MS, socketOf } from "../../src/db/close-connection";
 import { BUILD_PLAN, LIVE_PLAN, connectMysql, connectWithRetries } from "../../src/db/connect";
+import { POOL_LOGIN_MS, createPool } from "../../src/db/create-pool";
 import { closeEggheadMysqlPool, createEggheadMysqlConnection } from "../../src/db/local-docker";
 import { progressTransaction } from "../../src/progress/progress-writer";
 
@@ -32,7 +34,9 @@ type Answer =
   | "stall"
   | "bad tls"
   | "tls"
-  | "tls, quiet login";
+  | "tls, quiet login"
+  | "tls, refuse"
+  | "refuse";
 const PASSWORD = "synthetic";
 const plan = (...limits: number[]) => ({
   tries: limits.map((limitMs) => ({ limitMs, pauseMs: 1 })),
@@ -80,9 +84,19 @@ function tlsGreeting() {
   return Buffer.concat([Buffer.from([body.length, 0, 0, 0]), body]);
 }
 
+/** The server's word that it won't. It says so and leaves the connection open. */
+function refusal(number: number, code: number, message: string) {
+  const body = Buffer.concat([Buffer.from([0xff, code & 0xff, code >> 8]), Buffer.from(message)]);
+  return Buffer.concat([Buffer.from([body.length, 0, 0, number]), body]);
+}
+
 /** Takes the login over TLS, whoever it is, and closes at the next word, or says nothing more:
- * from the login on, or after it. */
-function greetOverTls(socket: Socket, quiet: false | "login" | "statement", login: () => void) {
+ * from the login on, or after it. Or refuses the login. */
+function greetOverTls(
+  socket: Socket,
+  quiet: false | "login" | "statement" | "refuse",
+  login: () => void,
+) {
   socket.write(tlsGreeting());
   socket.once("data", (asked: Buffer) => {
     socket.pause();
@@ -92,7 +106,8 @@ function greetOverTls(socket: Socket, quiet: false | "login" | "statement", logi
     secure.on("error", () => {});
     secure.once("data", () => {
       login();
-      if (quiet === "login") return;
+      if (quiet === "refuse") secure.write(refusal(3, 1045, "#28000Access denied"));
+      if (quiet === "login" || quiet === "refuse") return;
       secure.write(Buffer.from([7, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]));
       secure.once("data", () => {
         if (!quiet) secure.end();
@@ -124,15 +139,25 @@ async function database(...answers: Answer[]) {
       socket.once("data", () => (unanswered += 1));
       return;
     }
+    if (answer === "refuse") {
+      // In place of a greeting.
+      socket.write(refusal(0, 1040, "Too many connections"));
+      return;
+    }
     if (answer === "hang up") {
       socket.end();
       return;
     }
-    if (answer === "tls" || answer === "tls, quiet login") {
-      const quiet = behaviour.ignoreStatements && "statement";
-      greetOverTls(socket, answer === "tls" ? quiet : "login", () => {
-        if (answer !== "tls") unanswered += 1;
-      });
+    if (answer === "tls") {
+      greetOverTls(socket, behaviour.ignoreStatements && "statement", () => {});
+      return;
+    }
+    if (answer === "tls, quiet login") {
+      greetOverTls(socket, "login", () => (unanswered += 1));
+      return;
+    }
+    if (answer === "tls, refuse") {
+      greetOverTls(socket, "refuse", () => {});
       return;
     }
     if (answer === "stall") {
@@ -488,6 +513,23 @@ const repo = fileURLToPath(new URL("../../../../", import.meta.url));
 it.each([
   ["login goes quiet", "quiet login", "DATABASE_LOGIN_TOO_LONG", 1],
   ["login goes quiet", "tls, quiet login", "DATABASE_LOGIN_TOO_LONG", 1],
+  [
+    "logins go quiet in a pool of one",
+    "quiet login",
+    "HANDSHAKE_SSL_ERROR, HANDSHAKE_SSL_ERROR, 0 open",
+    2,
+  ],
+  ["logins go quiet in a pool of one", "tls, quiet login", "ECONNRESET, ECONNRESET, 0 open", 2],
+  ["refused, and not closed", "refuse", "ER_CON_COUNT_ERROR", 0],
+  ["refused, and not closed, in a pool of one", "refuse", "ER_CON_COUNT_ERROR, 1 open, then 0", 0],
+  ["refused, and not closed", "tls, refuse", "ER_ACCESS_DENIED_ERROR", 0],
+  [
+    "refused, and not closed, in a pool of one",
+    "tls, refuse",
+    "ER_ACCESS_DENIED_ERROR, 1 open, then 0",
+    0,
+  ],
+  ["open for longer than a login may take, in a pool of one", "tls", "1 open", 0],
   ["nothing to do", "tls", "closed", 0],
   ["closed twice", "tls", "closed", 0],
   ["a statement hangs", "tls", "CONNECTION_CLOSED_HERE", 0],
@@ -512,6 +554,59 @@ it.each([
   },
   20_000,
 );
+
+it("a pool's connection outlives the login's limit without TLS, too", async () => {
+  const db = await database("greet");
+  const pool = createPool(options(await db.listen()));
+  holdClocks();
+  await pool.query("SELECT 1");
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(POOL_LOGIN_MS);
+  await pool.query("SELECT 1");
+  expect(db.connects()).toBe(1);
+  expect(warnings).not.toHaveBeenCalled();
+  await pool.end();
+});
+
+/** `mysql.createPool(…)` under any name, or taken from the driver by its own name. */
+const DRIVERS_POOL =
+  /\.createPool\(|import (?!type )[^;]*\bcreatePool\b[^;]*from "mysql2(?:\/promise)?"/;
+
+it.each([
+  ["quiet login", "ECONNRESET", false],
+  ["refuse", "ER_CON_COUNT_ERROR", true],
+] as const)("a pool says once that it closed a login: %s", async (answer, code, atOnce) => {
+  const db = await database(answer);
+  const pool = createPool(options(await db.listen()));
+  holdClocks();
+  let heard: unknown = null;
+  const asked = pool.query("SELECT 1").catch((error: unknown) => (heard = error));
+  await until(() => db.unanswered() === 1 || heard !== null);
+  expect(heard !== null).toBe(atOnce);
+  await vi.advanceTimersByTimeAsync(POOL_LOGIN_MS - 1);
+  expect(warnings).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await asked;
+  expect(heard).toMatchObject({ code });
+  expect(warnings.mock.calls).toEqual([
+    ['[egghead-db] warning=pool-login-closed {"limitMs":10000,"build":false}'],
+  ]);
+  expect(await db.stillThere()).toBe(0);
+});
+
+it("every pool of this site has the login's limit", async () => {
+  const source = fileURLToPath(new URL("../../src/", import.meta.url));
+  const pools: string[] = [];
+  const files = (await readdir(source, { recursive: true })).filter(
+    (file) => /\.tsx?$/.test(file) && !/\.(test|integration|planetscale-smoke)\./.test(file),
+  );
+  await Promise.all(
+    files.map(async (file) => {
+      if (DRIVERS_POOL.test(await readFile(source + file, "utf8"))) pools.push(file);
+    }),
+  );
+  expect(pools).toEqual(["db/create-pool.ts"]);
+});
 
 it("a build's page gets a second try, too", async () => {
   vi.stubEnv("NEXT_PHASE", "phase-production-build");
@@ -673,6 +768,9 @@ it("closes a connection for good that can't even send its goodbye", async () => 
     connection.query(`SELECT '${"x".repeat(30_000_000)}'`),
   ).rejects.toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
   await pause(50);
+  expect(socketOf(Object(Reflect.get(connection, "connection")))?.writableLength).toBeGreaterThan(
+    0,
+  );
   connection.destroy();
   await asked;
 });
