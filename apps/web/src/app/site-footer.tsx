@@ -151,6 +151,9 @@ export function SiteFooter() {
             <Link className="hover:text-foreground" href="/privacy">
               Privacy
             </Link>
+            <Link className="hover:text-foreground" href="/contact">
+              Contact
+            </Link>
           </nav>
 
           <span className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-surface-grad px-3 py-1.5 text-[11px] font-extrabold text-muted-foreground shadow-btn-ghost">
