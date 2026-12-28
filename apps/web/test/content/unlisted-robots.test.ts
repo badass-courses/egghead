@@ -49,6 +49,7 @@ vi.mock("../../src/content/public-resource-page", () => ({ PublicContentPage: ()
 import { generateMetadata as entryMetadata } from "../../src/app/[slug]/[entry]/page";
 import { generateMetadata as rootMetadata } from "../../src/app/[slug]/page";
 import { getPublicContentMetadata } from "../../src/content/public-route";
+import { isUnlisted } from "../../src/content/publication";
 
 const page = (unlisted: boolean) => ({
   title: "A page",
@@ -102,4 +103,19 @@ it("a public lesson in an unlisted course may be found", async () => {
   io.course.mockResolvedValue({ ...page(true), lessons: [page(false)] });
   io.lesson.mockResolvedValue(page(false));
   expect((await entry()).robots).toBeNull();
+});
+
+it("is not unlisted without a value", () => {
+  expect(isUnlisted({})).toBe(false);
+});
+
+it.each([null, "", "null", "public", "pro", "indexed", "private", true])(
+  "is not unlisted: %j",
+  (visibility) => {
+    expect(isUnlisted({ visibility })).toBe(false);
+  },
+);
+
+it.each(["unlisted", "UNLISTED", " unlisted "])("is unlisted: %j", (visibility) => {
+  expect(isUnlisted({ visibility })).toBe(true);
 });
