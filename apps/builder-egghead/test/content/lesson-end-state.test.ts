@@ -15,7 +15,10 @@ vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
-vi.mock("@/lib/typesense/post", () => ({ upsertPostToTypeSense: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({
+  removePostFromTypeSense: vi.fn(),
+  upsertPostToTypeSense: vi.fn(),
+}));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: vi.fn() }));
 vi.mock("@/lib/egghead/auth", () => ({
   getEggheadToken: vi.fn(),

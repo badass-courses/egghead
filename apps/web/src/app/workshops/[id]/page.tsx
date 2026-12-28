@@ -1,4 +1,5 @@
-import { Suspense } from "react";
+import type { Metadata } from "next";
+import { cache, Suspense } from "react";
 import { isEggheadFreeMode } from "../../../free-mode";
 import { connection } from "next/server";
 import { notFound } from "next/navigation";
@@ -7,10 +8,29 @@ import { WorkshopLandingPage } from "../../../workshops/landing-page";
 import { getWorkshopPayments } from "../../../workshops/payments";
 import { canPurchaseWorkshop } from "../../../workshops/checkout-contract";
 
-async function PublishedWorkshopPage({ params }: { params: Promise<{ id: string }> }) {
+type WorkshopProps = { params: Promise<{ id: string }> };
+
+/** One read for the title and the page. */
+const readWorkshop = cache(async (id: string) => {
   await connection();
+  return getPublishedWorkshop(id);
+});
+
+export async function generateMetadata({ params }: WorkshopProps): Promise<Metadata> {
+  const workshop = await readWorkshop((await params).id);
+  if (!workshop) return { title: "Workshop not found | egghead" };
+  return {
+    title: `${workshop.fields.title} | egghead`,
+    description: workshop.fields.description,
+    alternates: {
+      canonical: `https://egghead.io/workshops/${encodeURIComponent(workshop.id)}`,
+    },
+  };
+}
+
+async function PublishedWorkshopPage({ params }: WorkshopProps) {
   const { id } = await params;
-  const workshop = await getPublishedWorkshop(id);
+  const workshop = await readWorkshop(id);
   if (!workshop) notFound();
   const offer = isEggheadFreeMode() ? null : await getWorkshopOffer(workshop);
   const checkoutAvailable =
@@ -30,7 +50,7 @@ async function PublishedWorkshopPage({ params }: { params: Promise<{ id: string 
     />
   );
 }
-export default function WorkshopPage(props: { params: Promise<{ id: string }> }) {
+export default function WorkshopPage(props: WorkshopProps) {
   return (
     <Suspense fallback={<output>Loading workshop…</output>}>
       <PublishedWorkshopPage {...props} />

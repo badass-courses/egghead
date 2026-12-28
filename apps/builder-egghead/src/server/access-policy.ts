@@ -106,7 +106,7 @@ export function decideAccess(pathname: string, requester: Requester): Access {
 	// Only these exact machine routes authenticate the signed request body.
 	if (pathname === '/api/egghead/membership' || pathname === '/api/egghead/membership-setup') return 'allow'
 	// Mux fetches captions with no credentials; the route checks the URL's
-	// signature. CourseBuilder's unsigned /api/coursebuilder/srt stays closed.
+	// signature.
 	if (pathname === '/api/mux/captions') return 'allow'
 	if (PUBLIC_FILES.has(pathname)) return 'allow'
 	if (PUBLIC_PREFIXES.some((p) => matches(pathname, p))) return 'allow'

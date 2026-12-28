@@ -181,11 +181,20 @@ describe("updatePost keeps server-owned fields from the stored row (sec-20261214
       description: "new description",
       github: "https://github.com/x/y",
       access: "free",
-      state: "published",
     });
+    expect(storedFields()).not.toHaveProperty("state");
     expect(storedFields()).not.toHaveProperty("summary");
     expect(storedFields()).not.toHaveProperty("eggheadLessonId");
   });
+});
+
+it("leaves the text in Rails alone when none was sent, and empties it when that was", async () => {
+  await saveFromClient({ id: "post_1", fields: { title: "Renamed lesson" } });
+  expect(mocks.updateEggheadLesson.mock.lastCall?.[0]).toMatchObject({ body: "old body" });
+  expect(storedFields()).not.toHaveProperty("body");
+  await saveFromClient(edit({ body: null }));
+  expect(mocks.updateEggheadLesson.mock.lastCall?.[0]).toMatchObject({ body: "" });
+  expect(storedFields()).toMatchObject({ body: null });
 });
 
 it("keeps the default Rails publication clock and version mirror", async () => {

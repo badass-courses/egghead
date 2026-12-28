@@ -406,6 +406,8 @@ a second payment route. Keep server headers and replies out of logs.
    has to reach both projects at the same time. Until then every save in the
    builder logs `builder_web_refresh_failed` and egghead.io shows it up to an
    hour later.
+   A new key also makes every link to a profile that members have shared stop
+   working. Members find a new link on their own profile page.
 3. Confirm the same product and prices on both projects. Set
    `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.
@@ -908,6 +910,26 @@ other link, the buyer sees "This link has expired" as before. The mark is a `use
 row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
 as a link, and a newer link, an erasure or the retention run removes it.
 
+A guest's team link works the same way (`repeatedTeamCheckout`). For two minutes, the
+same click sent again for the same seats leads to the page the first one opened, after
+the first click's own checks. It opens and closes nothing. While the first click is
+still opening the page, or closing one for other seats, the repeat looks again for up to
+eight seconds. Then it says "We couldn’t start checkout just now", and the team page
+asks for their email again: a new link leads to the same page. If that follows a failed
+read, there is one line `warning=team-repeat-unread` with the error's type and code, to
+be read like `signup-repeat-unread`. If the page has closed, they review their team plan
+again. In every other case the link is a used one, as before.
+
+A guest whose team order is paid sees the thanks page, which says no payment is needed.
+That goes for a first click and a repeated one, for the same seats or others, whether
+the order is delivered yet or not. Before the delivery it takes Stripe's own word: the
+page is this order's, `complete` and `paid`. A completed page without a paid payment
+leads to Support, with `team-previous-session` in the log. Nobody has to report a
+delivery that never comes: `native-signup.team-sessions.paid-undelivered` (below) reads
+Stripe every day. One that came and was refused raises `paid-checkout-without-access`.
+If such a payment is refunded before its delivery, they go on seeing that no payment is
+needed until [the order is closed](../../../../docs/runbooks/close-refunded-order.md).
+
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:
 
@@ -1242,7 +1264,9 @@ For Support:
   the click. The buyer sees the check-email page only once that email went. If
   it couldn't be sent, they see `error=checkout-retry`; the team checkout is
   closed by then, so a new start from pricing stores the discount and works.
-  Two clicks at once send one email; the other sees `checkout-pending`.
+  Two clicks at once send one email; the other sees `checkout-pending`. If the
+  same click arrives again after that, the buyer sees "This link has expired". The
+  new email has the right link.
 - **A guest team create that never answered** (`pay_opening`) answers
   `checkout-pending` on every click. From the same point
   `native-signup.team-create.stuck` counts it daily, and Lockjaw resolves it
@@ -1438,7 +1462,7 @@ one sent back because their individual checkout is still pending
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over, or a past plan on their own customer here. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan. |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.                 |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up. This check reads no invoices, so look for unpaid ones first.                                                   |
-| `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, the email link was used already or ran out, or the address can't buy.                                                                              |
+| `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, the email link was used already, was replaced by a newer one or ran out, or the address can't buy.                                                 |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or any past plan on their own customer here. Or the address has too many customers to read.                                                                          |
 | `team-owner`                                                                                               | They own a team already, or manage one. Or they belong to too many accounts to check.                                                                                                                                        |
 | `team-identity`                                                                                            | A signed-in team buyer whose address no longer leads to an account here.                                                                                                                                                     |

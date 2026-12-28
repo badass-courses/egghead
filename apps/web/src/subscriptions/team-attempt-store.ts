@@ -15,6 +15,8 @@ import {
 import { organization, organizationMemberships, users } from "../db/schema";
 import {
   burnSignupLink,
+  justSpentSignupLink,
+  markSpentSignupLink,
   parseSignupLinkToken,
   retryIdentityWrite,
   SIGNUP_CHECKOUT_TOKEN_TTL_MS,
@@ -47,10 +49,14 @@ type Buyer =
   | { kind: "signed"; userId: string; organizationId: string };
 type Decision =
   | { kind: "blocked" }
+  /** A guest's link that can't be spent. The same click again gets this too
+   * (repeatedTeamClick). */
+  | { kind: "link-unusable" }
   | { kind: "create" | "recover"; attempt: PaymentAttempt }
   | { kind: "inspect" | "expire"; attempt: PaymentAttempt; sessionId: string };
 
 const blocked = { kind: "blocked" } as const;
+const linkUnusable = { kind: "link-unusable" } as const;
 const fieldsSchema = z.record(z.string(), z.unknown());
 const mirror = z.object({
   paymentVersion: z.literal(1),
@@ -194,7 +200,8 @@ export async function reservePaymentAttempt(
           row.expiresAt <= now ||
           !(await burnSignupLink(tx, identityHmac, link.secretHash, now))
         )
-          return blocked;
+          return linkUnusable;
+        await markSpentSignupLink(tx, identityHmac, link.secretHash, now);
       }
       if (!fresh) {
         if (!row || !prior) return blocked;
@@ -239,6 +246,53 @@ export async function reservePaymentAttempt(
         kind: "create",
         attempt: { identityHmac, intentId, userId, attempt, pin: desired, startedAt: now },
       };
+    }),
+  );
+}
+
+/** What a guest's team click did moments ago, when the same click arrives again. */
+export type RepeatedTeamClick =
+  /** The order is reserved, and its page isn't recorded yet. */
+  | { readonly state: "opening"; readonly orderKey: string }
+  | { readonly state: "open"; readonly attempt: PaymentAttempt; readonly sessionId: string }
+  /** The page is closed: it ran out, or the click was for other seats. */
+  | { readonly state: "closed" }
+  | { readonly state: "paid" };
+
+/**
+ * The same click again: a browser resends a POST whose answer got lost, and people
+ * click twice. Null unless exactly this link was spent moments ago (justSpentSignupLink)
+ * on a team order. Changes nothing.
+ */
+export async function repeatedTeamClick(
+  db: Database,
+  input: { linkToken: string; now: Date },
+): Promise<RepeatedTeamClick | null> {
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const link = await justSpentSignupLink(tx, input.linkToken, input.now);
+      const row = link && (await lockIdentity(tx, link.identityHmac));
+      if (!row || row.intentId !== link.intentId) return null;
+      // Before the user id: delivery writes the new account's onto the row.
+      if (row.state === "pay_fulfilled" || isHeldPayment(row.state)) return { state: "paid" };
+      if (row.userId !== null) return null;
+      // A refusal gave the attempt back, and that one never had a page.
+      if (row.state === "pay_expired") return row.sessionId ? { state: "closed" } : null;
+      if ((row.state !== "pay_opening" && row.state !== "pay_open") || !row.attemptOrder)
+        return null;
+      const pin = readPaymentPin(row.attemptOrder);
+      if (row.state === "pay_opening" || !row.sessionId)
+        return { state: "opening", orderKey: pin.orderKey };
+      const { identityHmac, intentId } = link;
+      const attempt = {
+        identityHmac,
+        intentId,
+        userId: null,
+        attempt: row.attempt,
+        pin,
+        startedAt: row.attemptStartedAt,
+      };
+      return { state: "open", attempt, sessionId: row.sessionId };
     }),
   );
 }

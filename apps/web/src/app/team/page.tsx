@@ -25,6 +25,7 @@ import { TeamInviteLink } from "./team-invite-link";
 export const metadata: Metadata = {
   title: "Your team | egghead",
   description: "Assign and manage seats on your egghead team membership.",
+  robots: { index: false, follow: false },
 };
 
 type TeamSearchParams = {

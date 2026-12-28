@@ -12,7 +12,8 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }
 vi.mock("@/lib/egghead", () => ({}));
 vi.mock("@/lib/posts-new-query", () => ({ usesCourseBuilderPosts: () => false }));
 vi.mock("@/lib/posts-version-query", () => ({}));
-vi.mock("@/lib/typesense/post", () => ({}));
+const mocks = vi.hoisted(() => ({ search: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({ removePostFromTypeSense: mocks.search }));
 vi.mock("@coursebuilder/video-processing/mux", () => ({}));
 vi.mock("@/lib/posts/read", () => ({
   getPost: async (id: string) => ({
@@ -79,6 +80,7 @@ const left = () =>
 const all = (ids: string[]) => ({ posts: ids, outline: ids, credits: ids, versions: ids });
 
 beforeEach(() => {
+  mocks.search.mockReset();
   vi.stubEnv("BUILDER_PUBLISHING_PAUSED", undefined);
   store = new sqlite.DatabaseSync(":memory:");
   for (const [table, column] of Object.values(tables))
@@ -96,4 +98,19 @@ it("keeps every row if one of the deletes fails", async () => {
     BEGIN SELECT RAISE(ABORT, 'database went away'); END`);
   await expect(deletePostFromDatabase("post_gone")).rejects.toThrow("database went away");
   expect(left()).toEqual(all(["post_gone", "post_kept"]));
+  expect(mocks.search).not.toHaveBeenCalled();
+});
+
+it("takes the post out of search once it's gone, and is done even if that fails", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  let then: unknown;
+  mocks.search.mockImplementation(async () => {
+    then = left();
+    throw new Error("index paused");
+  });
+  await expect(deletePostFromDatabase("post_gone")).resolves.toBe(true);
+  expect(mocks.search.mock.calls).toEqual([[expect.objectContaining({ id: "post_gone" })]]);
+  expect(then).toEqual({ ...all(["post_kept"]), versions: ["post_gone", "post_kept"] });
+  expect(log).toHaveBeenCalledTimes(1);
+  log.mockRestore();
 });

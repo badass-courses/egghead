@@ -320,10 +320,13 @@ it("the notice names a way on only when it stands below it", async () => {
   const busy = "Another checkout is still open or being processed. Try again in a few minutes";
   expect(await notice({ cancelled: "1" })).toBe("Checkout cancelled.");
   expect(await notice({ error: "checkout-pending" })).toBe(`${busy}, or start again from pricing.`);
+  const failed = "We couldn’t start checkout. Please try again";
+  expect(await notice({ error: "checkout" })).toBe(`${failed} from pricing.`);
   // No way to a new link while sign-up is off.
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   expect(await notice({ cancelled: "1" })).toBe("Checkout cancelled.");
   expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
+  expect(await notice({ error: "checkout" })).toBe(`${failed} in a few minutes.`);
   // A member has the plans right there, and with sign-up on they need no link either.
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   mocks.user.mockResolvedValue({ id: "member" });
@@ -331,6 +334,7 @@ it("the notice names a way on only when it stands below it", async () => {
     "Checkout cancelled. Choose a billing option to try again.",
   );
   expect(await notice({ error: "checkout-pending" })).toBe(`${busy}.`);
+  expect(await notice({ error: "checkout" })).toBe(`${failed} in a few minutes.`);
 });
 it.each([
   ["they have access", () => mocks.coverage.mockResolvedValue(true), "already has access"],
@@ -377,15 +381,36 @@ it("a signed-out buyer isn't sent back to pricing when sales have just closed", 
   expect(NOTICE.exec(html)?.[1]).toMatch(/Try again in a few minutes\.$/);
   expect(html).not.toContain("Back to pricing");
 });
+it("a signed-out buyer whose offer ended is told to review a price only when one is shown", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const offer = { checkout: "individual", plan: "quarterly", error: "offer-changed" };
+  const shown = await page(offer);
+  expect(NOTICE.exec(shown)?.[1]).toBe(
+    "Your offer has changed or expired. Review the current price and confirm your email again to continue.",
+  );
+  expect(shown).toContain('id="native-signup-email"');
+  const gone = await page({ ...offer, plan: "weekly" });
+  expect(NOTICE.exec(gone)?.[1]).toBe("Your offer has changed or expired.");
+  expect(gone).toContain("That billing option is unavailable");
+  mocks.writes.mockReturnValueOnce(true).mockReturnValue(false);
+  const closed = await page(offer);
+  expect(NOTICE.exec(closed)?.[1]).toBe("Your offer has changed or expired.");
+  expect(closed).toContain("New memberships are closed.");
+});
 it.each([null, { id: "member" }])(
   "a repeated error that names other billing says so and shows no plans (%j)",
   async (user) => {
     apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
     mocks.user.mockResolvedValue(user);
     const error = ["checkout", "billing-elsewhere"];
     const html = await page({ checkout: "individual", plan: "quarterly", error });
     expect(NOTICE.exec(html)?.[1]).toContain("You may already have an egghead subscription.");
     expect(html).toContain('href="/checkout/support"');
+    // They may have paid elsewhere, so no way to a new link either.
+    expect(html).not.toContain("Back to pricing");
     expect(html).not.toContain('name="priceId"');
   },
 );
@@ -436,7 +461,7 @@ it.each(["invalid-email", "unconfirmed"])(
     vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
     const offer = { checkout: "individual", plan: "monthly" };
     const generic = await page({ ...offer, error: "checkout" });
-    expect(generic).toContain("We couldn’t start checkout. Please refresh the page and try again.");
+    expect(generic).toContain("We couldn’t start checkout. Please try again in a few minutes.");
     const html = await page({ ...offer, error });
     expect(html).toBe(generic);
     expect(html).not.toContain("Enter a valid email address.");
@@ -623,17 +648,17 @@ it.each([undefined, "0", "true"])(
 );
 
 it.each([
-  ["0", "0"],
-  ["0", "1"],
-  ["1", "0"],
+  ["0", "0", "in a few minutes"],
+  ["0", "1", "in a few minutes"],
+  ["1", "0", "from pricing"],
 ])(
   "keeps offer-changed on the previous payment help screen with signup %s and discounts %s",
-  async (signup, discounts) => {
+  async (signup, discounts, again) => {
     apex();
     vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", signup);
     vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", discounts);
     const html = await page({ checkout: "individual", plan: "monthly", error: "offer-changed" });
-    expect(html).toContain("We couldn’t start checkout. Please refresh the page and try again.");
+    expect(html).toContain(`We couldn’t start checkout. Please try again ${again}.`);
     expect(html).toContain('href="/profile"');
     expect(html).toContain('href="/checkout/support"');
     expect(html).not.toContain("Review the current price");

@@ -35,6 +35,7 @@ import { resolveProPrice } from "../subscriptions/volume-price";
 import {
   openSignupSession,
   repeatedSignupCheckout,
+  within,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
@@ -437,15 +438,6 @@ async function signupOrder(
     },
     terms: volume.terms,
   };
-}
-
-/** `work`, or an error after `limitMs`. What was asked goes on, and nobody waits for it. */
-async function within<Result>(limitMs: number, work: Promise<Result>): Promise<Result> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Signup order read took too long")), limitMs);
-  });
-  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 /**
