@@ -3,10 +3,10 @@ import {
   type SuppressionCheck,
   type SuppressionPurpose,
 } from "@egghead/core/erasure-suppression";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lt, ne, not, or } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
-import { erasureSuppression } from "../db/erasure-suppression";
+import { DO_NOT_CONTACT_SOURCE, erasureSuppression } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import type { getEggheadDatabase } from "../db/adapter";
 import { storedLiftOpensFor } from "./account-lift";
@@ -42,6 +42,39 @@ export function runtimeSuppressionCheck(
     },
   });
   return async (email: string) => {
+    requireBetaAuthSuppressionKey();
+    return check(email);
+  };
+}
+
+/** Lifted, not erased again, and never someone who asked not to be contacted. */
+const openAgain = and(
+  ne(erasureSuppression.source, DO_NOT_CONTACT_SOURCE),
+  isNotNull(erasureSuppression.liftedAt),
+  or(
+    isNull(erasureSuppression.reErasedAt),
+    lt(erasureSuppression.reErasedAt, erasureSuppression.liftedAt),
+  ),
+);
+
+/** For mail that someone with an account here just asked for: their sign-in link, or the
+ * note that we have their payment. Every other mail keeps `runtimeSuppressionCheck("send")`,
+ * which a lift doesn't open. The caller must have found the account. */
+export function accountMailSuppressionCheck(): SuppressionCheck {
+  const check = createSuppressionCheck({
+    purpose: "send",
+    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    contains: async (hmac) => {
+      const { getEggheadDatabase } = await import("../db/adapter");
+      const rows = await getEggheadDatabase()
+        .select({ hmac: erasureSuppression.hmac })
+        .from(erasureSuppression)
+        .where(and(eq(erasureSuppression.hmac, hmac), openAgain && not(openAgain)))
+        .limit(1);
+      return rows.length > 0;
+    },
+  });
+  return async (email) => {
     requireBetaAuthSuppressionKey();
     return check(email);
   };

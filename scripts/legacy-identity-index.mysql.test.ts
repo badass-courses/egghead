@@ -129,12 +129,18 @@ before(async () => {
   );
   await db.query(liveTable("egghead_User"));
   await db.query(liveTable("egghead_ErasureSuppression"));
+  // scripts/sql/returned-payer-lift.sql adds this column.
+  await db.query("ALTER TABLE egghead_ErasureSuppression ADD COLUMN reErasedAt timestamp(3) NULL");
   await db.query(
-    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', NULL), (?, 'fixture', CURRENT_TIMESTAMP(3))",
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', NULL), (?, 'fixture', CURRENT_TIMESTAMP(3)), (?, 'fixture', CURRENT_TIMESTAMP(3))",
     [
       await suppressionHmac(PEOPLE.suppressed, SUPPRESSION_KEY),
       await suppressionHmac("lifted.person@example.test", SUPPRESSION_KEY),
+      await suppressionHmac("lifted.member@example.test", SUPPRESSION_KEY),
     ],
+  );
+  await db.query(
+    "INSERT INTO egghead_User (id, email, fields) VALUES ('u-lifted', 'lifted.member@example.test', JSON_OBJECT())",
   );
   // Stored casing differs from the normalised lookup on purpose.
   await db.query(
@@ -224,8 +230,9 @@ const HEALTHY: readonly [string, SignupRoute][] = [
   // PEOPLE.live also has a CB account: the live Rails subscription wins.
   [PEOPLE.live, { kind: "rails", reason: "live_rails_subscription" }],
   [PEOPLE.suppressed, { kind: "rails", reason: "suppressed" }],
-  // A lifted suppression still routes to Rails until the fresh-consent slice.
+  // A lifted suppression with no account here starts nothing.
   ["lifted.person@example.test", { kind: "rails", reason: "suppressed" }],
+  ["lifted.member@example.test", { kind: "existing_cb_account" }],
   [PEOPLE.existing, { kind: "existing_cb_account" }],
   // Imported CB member whose own Rails id is the index hit: just an account.
   [PEOPLE.imported, { kind: "existing_cb_account" }],

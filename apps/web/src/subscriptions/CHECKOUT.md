@@ -498,7 +498,8 @@ plan, one source of ongoing billing and working access. The front desk records
 the outcome. Do not automatically issue a refund or contact the customer.
 The same alarm on a session stamped `egghead_lapsed_returner=1` means a
 lapsed Rails payer's purchase that routing no longer clears at fulfilment
-(Rails alive again, a suppression row, or the legacy index unavailable).
+(Rails alive again, a suppression row nobody lifted, or the legacy index
+unavailable).
 Check the legacy index and Rails before any repair.
 
 #### Why a paid order is held
@@ -571,7 +572,8 @@ subscription for it.
 **Once this site is egghead.io, nobody is sent to the existing site.** A held
 address gets a sign-in link if it has an account here. Otherwise it gets that
 same email. If the cause is ours (a stale index, the flag off), the email says to
-try again later. An erased address gets nothing.
+try again later. An erased address gets nothing. If its suppression was lifted, it
+gets the sign-in link when it has an account here, and nothing when it doesn't.
 
 Each address gets at most one of these emails every 5 minutes. The log line is
 `warning=signup-held` with the reason, never an address.
@@ -1495,7 +1497,7 @@ one sent back because their individual checkout is still pending
 | `cause`                                                                                                    | What it means                                                                                                                                                                                                     |
 | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `missing-email`                                                                                            | The account has no usable address.                                                                                                                                                                                |
-| `suppressed`                                                                                               | The address is on the erasure list.                                                                                                                                                                               |
+| `suppressed`                                                                                               | The address is on the erasure list, and it wasn't lifted or has no account here.                                                                                                                                  |
 | `unverified`                                                                                               | They never confirmed the address. Signing in with an email link does; GitHub doesn't.                                                                                                                             |
 | `address-changed`                                                                                          | The account's address isn't the session's any more.                                                                                                                                                               |
 | `held-payment`                                                                                             | They have paid and their access isn't finished.                                                                                                                                                                   |

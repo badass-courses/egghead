@@ -168,6 +168,7 @@ const membershipStatements = new Set([
   // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
   // hand-written and read-only, sent on this primary pool by native signup.
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
+  "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? AND source <> ? AND liftedAt IS NOT NULL AND (reErasedAt IS NULL OR reErasedAt < liftedAt) LIMIT 1",
   // PR 172 H3: the address comes back so the caller compares it exactly.
   "SELECT email FROM egghead_User WHERE email = ? LIMIT 1",
   "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",

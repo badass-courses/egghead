@@ -58,6 +58,16 @@ await mapInOrder(
   ],
   (statement) => db.query(statement),
 );
+// The live-schema fixture is older than these columns.
+await mapInOrder(
+  fixtureStatements(
+    (await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8")).replace(
+      /^--.*$/gm,
+      "",
+    ),
+  ),
+  (statement) => db.query(statement),
+);
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 process.env["DATABASE_URL"] = schemaUrl.href;
@@ -599,6 +609,194 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   } finally {
     await plain.end();
     await admin.query(`DROP DATABASE \`${bare}\``);
+  }
+});
+
+const minutesAgo = (minutes?: number) =>
+  minutes === undefined ? null : new Date(Date.now() - minutes * 60_000);
+
+void test("who the pricing page's form may email when an address was suppressed", async () => {
+  const previous = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const sent: { to: string; subject: string }[] = [];
+  globalThis.fetch = async (input, init) => {
+    assert.equal(input, "https://api.postmarkapp.com/email");
+    const mail = z
+      .object({ To: z.string(), Subject: z.string() })
+      .parse(JSON.parse(z.string().parse(init?.body)));
+    sent.push({ to: mail.To, subject: mail.Subject });
+    return Response.json({ MessageID: "synthetic" });
+  };
+  Object.assign(process.env, {
+    EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-suppression-key-not-a-real-secret",
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32),
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+  });
+  try {
+    const { legacyIdentityKey, legacyIdentityKeyFingerprint } =
+      await import("../apps/web/src/signup/legacy-identity-hmac");
+    const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
+    const { deliverSignupStartEmail } = await import("../apps/web/src/signup/native-signup-defer");
+    const { sendEmail, sendAccountEmail } =
+      await import("../apps/web/src/coursebuilder/email-delivery");
+    const { existingUserId, issueSignInLink } = await import("../apps/web/src/signup/signin-link");
+    const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261215T110000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
+      [
+        "0".repeat(64),
+        Date.now() - 1000,
+        Date.now() - 500,
+        await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env)),
+      ],
+    );
+    /** One start, as the form's deferred work does it: the plan, then its delivery. */
+    const start = async (email: string, paid = false) => {
+      const identityHmac = await signupIdentityHmac(email);
+      const made: string[] = [];
+      sent.length = 0;
+      const plan = await planSignupStartEmail(
+        { emailNormalized: email, plan: "monthly", origin: "https://egghead.example" },
+        {
+          route: (emailNormalized) =>
+            resolveSignupRoute({ emailNormalized, now: Date.now() }, readers),
+          intentStoreReady: async () => true,
+          identityHmac: signupIdentityHmac,
+          hasHeldPayment: async () => paid,
+          classicSells: () => false,
+          reserveSend: async () => true,
+          allowEmail: async () => true,
+          firstRequest: async () => true,
+          emailSent: async () => {},
+          giveBackEmail: async () => {},
+          issueCheckoutLink: async () => {
+            made.push("checkout");
+            return issue(identityHmac, new Date(), email);
+          },
+          existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
+          issueSignInLink: async (input) => {
+            made.push("sign-in");
+            return issueSignInLink(db, input);
+          },
+          signInOrigin: async () => "https://egghead.example",
+          now: () => new Date(),
+        },
+      );
+      const delivery = plan ? (await deliverSignupStartEmail(plan, email)).status : null;
+      return { made, delivery, subjects: sent.map((mail) => mail.subject) };
+    };
+    const account = (id: string, email: string) =>
+      db.query("INSERT INTO egghead_User (id, email, name) VALUES (?, ?, 'Synthetic')", [
+        id,
+        email,
+      ]);
+    /** A block list row. The times are minutes ago. */
+    const listed = async (
+      email: string,
+      row: { source?: string; lifted?: number; erasedAgain?: number } = {},
+    ) => {
+      await db.query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, reErasedAt) VALUES (?, ?, ?, ?)",
+        [
+          await signupIdentityHmac(email),
+          row.source ?? "fixture",
+          minutesAgo(row.lifted),
+          minutesAgo(row.erasedAgain),
+        ],
+      );
+    };
+    const nothing = { made: [], delivery: null, subjects: [] };
+    const signIn = { made: ["sign-in"], delivery: "sent", subjects: ["Sign in to egghead"] };
+
+    assert.deepEqual(await start("nobody@example.invalid"), {
+      made: ["checkout"],
+      delivery: "sent",
+      subjects: ["Continue to your egghead membership"],
+    });
+    const open = "lifted-member@example.invalid";
+    await account("lifted-member", open);
+    await listed(open, { lifted: 5 });
+    assert.deepEqual(await start(open), signIn);
+    // We have a payment of theirs: they hear of it, and get no link.
+    assert.deepEqual(await start(open, true), {
+      made: [],
+      delivery: "sent",
+      subjects: ["We received your egghead payment"],
+    });
+    const before = "lifted-before@example.invalid";
+    await account("lifted-before", before);
+    await listed(before, { lifted: 5, erasedAgain: 9 });
+    assert.deepEqual(await start(before), signIn);
+
+    const closed: readonly {
+      why: string;
+      member: boolean;
+      row: Parameters<typeof listed>[1];
+    }[] = [
+      { why: "blocked-member", member: true, row: {} },
+      { why: "blocked", member: false, row: {} },
+      { why: "lifted-without-account", member: false, row: { lifted: 5 } },
+      { why: "erased-after-lift", member: true, row: { lifted: 5, erasedAgain: 1 } },
+      { why: "erased-with-lift", member: true, row: { lifted: 5, erasedAgain: 5 } },
+      {
+        why: "never-contact",
+        member: true,
+        row: { source: "support_do_not_contact", lifted: 5 },
+      },
+    ];
+    await mapInOrder(closed, async ({ why, member, row }) => {
+      const email = `${why}@example.invalid`;
+      if (member) await account(why, email);
+      await listed(email, row);
+      assert.deepEqual(await start(email), nothing, why);
+      assert.deepEqual(await start(email, true), nothing, why);
+      // The sender asks for itself, whatever was planned. Only the plan knows of accounts.
+      const mail = { from: "f@example.invalid", to: email, subject: "s", text: "t", html: "h" };
+      const { status } = await sendAccountEmail(mail, { apiKey: "synthetic", log: () => {} });
+      assert.equal(status, why === "lifted-without-account" ? "sent" : "erased", why);
+    });
+
+    // Their account was deleted since, with the block or without it.
+    await db.query("DELETE FROM egghead_User WHERE id = 'lifted-before'");
+    assert.deepEqual(await start(before), nothing);
+
+    // A lift opens those two emails and no other, not even another one of the form's.
+    sent.length = 0;
+    const mail = { from: "f@example.invalid", to: open, subject: "s", text: "t", html: "h" };
+    const options = { apiKey: "synthetic", log: () => {} };
+    assert.deepEqual(await sendEmail(mail, options), { status: "erased" });
+    const url = "https://egghead.example/";
+    await mapInOrder(
+      ["continue_checkout", "checkout_help", "checkout_unavailable", "team_support"] as const,
+      async (kind) =>
+        assert.deepEqual(await deliverSignupStartEmail({ kind, url }, open), { status: "erased" }),
+    );
+    // A block that lands after the plan was made still stops it.
+    await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
+      await signupIdentityHmac(open),
+    ]);
+    assert.deepEqual(await deliverSignupStartEmail({ kind: "sign_in", url }, open), {
+      status: "erased",
+    });
+    // Without the key nobody can be looked up, so nothing goes.
+    Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+    const refused = await deliverSignupStartEmail(
+      { kind: "sign_in", url },
+      "nobody@example.invalid",
+    ).then(
+      ({ status }) => status,
+      () => "threw",
+    );
+    assert.ok(["erased", "threw"].includes(refused), refused);
+    assert.deepEqual(sent, []);
+  } finally {
+    process.env = previous;
+    globalThis.fetch = realFetch;
+    await db.query("DELETE FROM egghead_ErasureSuppression");
+    await db.query("DELETE FROM egghead_LegacyIdentityIndexRun");
+    await db.query("DELETE FROM egghead_User");
   }
 });
 

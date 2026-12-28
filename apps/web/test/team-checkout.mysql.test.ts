@@ -1330,6 +1330,7 @@ function worker(checkout: Checkout, event: unknown, voidInvoice = false) {
               cbUserExists: async () => Boolean(actor),
               isFormerAddress: async () => false,
               isSuppressed: async () => false,
+              isLifted: async () => false,
               railsIdHeldByOtherCbUser: async () => false,
               legacyIndex: {
                 lookup: async () => [],
@@ -4752,6 +4753,7 @@ it("keeps guest individual checkout off line_items through MembershipStripePayme
         cbUserExists: async () => false,
         isFormerAddress: async () => false,
         isSuppressed: async () => false,
+        isLifted: async () => false,
         railsIdHeldByOtherCbUser: async () => false,
         legacyIndex: {
           lookup: async () => [],
@@ -5476,6 +5478,7 @@ async function returningBuyer(signedOut: boolean) {
           cbUserExists: async () => false,
           isFormerAddress: async () => false,
           isSuppressed: async () => false,
+          isLifted: async () => false,
           railsIdHeldByOtherCbUser: async () => false,
           legacyIndex: {
             lookup: async () => [],

@@ -36,6 +36,7 @@ type Hit = { railsUserId: string; hasLiveRailsSubscription: boolean };
 function readers(
   options: {
     suppressed?: boolean;
+    lifted?: boolean;
     /** The CB account stored under the address, if any. */
     account?: string;
     hits?: readonly Hit[];
@@ -48,6 +49,7 @@ function readers(
       if (options.failSuppression) throw new Error("outage");
       return options.suppressed ?? false;
     },
+    isLifted: async () => options.lifted ?? false,
     cbUserExists: async () => options.account !== undefined,
     isFormerAddress: async () => false,
     cbUserIdForEmail: async () => options.account ?? null,
