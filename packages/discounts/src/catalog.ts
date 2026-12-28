@@ -27,6 +27,7 @@ export const discountRequest = z.strictObject({
   selection: row.shape.selection,
   key: z.string().regex(/^[a-f0-9]{64}$/),
 });
+export const paymentDiscount = discountRequest.extend({ snapshot: z.string().min(1).max(1024) });
 const snapshot = row.extend({
   country: countryCode,
   subtotal: z.int().positive(),
@@ -136,4 +137,25 @@ export function readDiscount(value: string, created: number, stage: "checkout" |
     return null;
   }
   return null;
+}
+
+/** Only for authenticated web-to-Builder requests. Reprice the server's offer
+ * at checkout time without giving Builder access to the membership database. */
+export function verifyPaymentDiscount(
+  request: z.infer<typeof paymentDiscount>,
+  interval: ProInterval,
+  country: string,
+  env: Environment,
+) {
+  if (env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1") unavailable();
+  const terms = readDiscount(request.snapshot, Date.now() / 1000, "checkout");
+  if (
+    !terms ||
+    terms.interval !== interval ||
+    terms.country !== country ||
+    terms.selection !== request.selection ||
+    discountKey(terms) !== request.key
+  )
+    unavailable();
+  return terms;
 }

@@ -1961,8 +1961,13 @@ A positive starting or ending balance raises `alert=signup-debit-balance`.
 Check the invoice and the paid-access hold before retrying delivery.
 
 Set `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` on both web and builder to start
-discounted orders. Both read the offers from the same coupon tables on each
-request, so a change needs no deploy. An offer is two active (`status = 1`) rows:
+discounted orders. Web reads the coupon tables and includes the accepted offer
+in its signed payment request. Builder checks the plan, country, expiry, price,
+offer key and Stripe coupon without opening a database connection. Deploy both
+apps before enabling discounts. A version mismatch refuses a new discounted
+checkout and leaves paid orders on their existing fulfillment path.
+
+An offer is two active (`status = 1`) rows:
 
 - `egghead_MerchantCoupon` holds the Stripe coupon ID in `identifier`, and
   either `percentageDiscount` (0.20 is 20%) or `amountDiscount` in cents.
@@ -2000,7 +2005,7 @@ only the first monthly payment uses `amountDiscount = 999` and these fields:
   redemptions on the Stripe coupon instead.
   Keep the coupon valid for accepted orders. Use only coupons approved for
   direct redemption on Pro. Promotion-code restrictions are not evaluated.
-- Before enabling, verify both database users can `SELECT` from the two coupon
+- Before enabling, verify the web database user can `SELECT` from the two coupon
   tables, the builder can read the mapped Stripe coupons and the web
   membership reader can retrieve the original invoice with expanded discounts.
   Rehearse each offer with test-mode Stripe, verify a paid lesson, and update

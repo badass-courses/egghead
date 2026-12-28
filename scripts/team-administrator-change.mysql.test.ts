@@ -491,7 +491,7 @@ const billingPage = async (fake: Fake, team: Team, userId: string) => {
     guest: { action: "guest-portal" as const, ...common, signupIntentId: team.intentId },
     moved: { action: "adopted-portal" as const, ...common },
   }[team.origin];
-  return runPayment(fake.stripe, input, randomUUID(), PORTAL_ENV, destination, async () => []);
+  return runPayment(fake.stripe, input, randomUUID(), PORTAL_ENV, destination);
 };
 
 // --- Running the script ----------------------------------------------------

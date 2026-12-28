@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { verifyDiscount } from '@egghead/discounts/catalog'
+import { verifyPaymentDiscount } from '@egghead/discounts/catalog'
 import { verifyStripeCoupon, matchesDiscountSession } from '@egghead/discounts/stripe'
 import {
 	hostedMembershipCheckout,
@@ -16,7 +16,7 @@ import {
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isOver, isOwnCustomer, isOwnPlan, isUserOrder, stillOwes } from '@egghead/core/own-plan'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
-import type { Client, DiscountReader, Environment } from './requests'
+import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
 import { railsPortal } from './rails-portal'
@@ -189,8 +189,7 @@ export async function runPayment(
 	input: MembershipRequest,
 	requestId: string,
 	env: Environment,
-	destination: MembershipDestination,
-	discounts: DiscountReader
+	destination: MembershipDestination
 ) {
 	if (
 		input.action === 'team-checkout' || input.action === 'team-signup-checkout' ||
@@ -204,7 +203,7 @@ export async function runPayment(
 		}
 		return teamPayment(stripe, input, env, destination)
 	}
-	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination, discounts)
+	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
@@ -277,7 +276,7 @@ export async function runPayment(
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
 	const terms = input.discount
-		? verifyDiscount(input.discount, interval, input.country, await discounts(), env)
+		? verifyPaymentDiscount(input.discount, interval, input.country, env)
 		: null
 	if (terms) {
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })

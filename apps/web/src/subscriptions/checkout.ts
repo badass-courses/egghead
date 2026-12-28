@@ -575,7 +575,15 @@ export async function createMembershipCheckout(input: {
       ? await builderCheckout({
           action: "checkout",
           ...(checkoutReservation.returnTo ? { returnTo: checkoutReservation.returnTo } : {}),
-          ...(terms ? { discount: { selection: terms.selection, key: discountKey(terms) } } : {}),
+          ...(terms
+            ? {
+                discount: {
+                  selection: terms.selection,
+                  key: discountKey(terms),
+                  snapshot: JSON.stringify(terms),
+                },
+              }
+            : {}),
           ...(billing === "lapsed" ? { lapsedReturner: true } : {}),
           userId: user.id,
           organizationId: organization.id,

@@ -1289,7 +1289,7 @@ it('native signup checkout: a full-price session closes at the expiry web reserv
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	// A malformed or past expiry never reaches Stripe, discounted or not.
 	const env = { ...signupLive, EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1' }
-	const discount = { selection: 'sale', key: '0'.repeat(64) }
+	const discount = { selection: 'sale', key: '0'.repeat(64), snapshot: '{}' }
 	// Well formed: only the bad expiry below can earn it a 400.
 	expect((await f.send({ ...signup, discount, expiresAt }, env)).status).toBe(503)
 	f.provider.mockClear()
@@ -1624,7 +1624,7 @@ for (const signedIn of [true, false]) {
 it.each(['annual', 'quarterly', 'monthly'] as const)(
 	'validates the %s offer independently and sends one card-only discount',
 	async (interval) => {
-		const { send, open, session, readCoupon, discounts, provider, getProfile } = fixture(interval)
+		const { send, open, session, readCoupon, provider, getProfile } = fixture(interval)
 		const row = {
 			selection: 'coupon:SAVE',
 			coupon: 'synthetic',
@@ -1633,14 +1633,13 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 			expiresAt: null,
 			duration: { kind: 'repeating', months: 6 },
 		} satisfies DiscountRow
-		discounts.mockResolvedValue([row])
 		const env = {
 			...live,
 			EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
 		}
 		const terms = resolveDiscount(row.selection, interval, sale.country, [row], env)
 		if (!terms) throw new Error('Missing discount')
-		const discount = { selection: row.selection, key: discountKey(terms) }
+		const discount = { selection: row.selection, key: discountKey(terms), snapshot: JSON.stringify(terms) }
 		const request = {
 			...sale,
 			priceId: 'egghead-pro-' + interval,
@@ -1702,20 +1701,19 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 	}
 )
 
-it('binds a signed guest request to both switches, the catalog, coupon and exact card total', async () => {
+it('binds a signed guest request to both switches, the offer, coupon and exact card total', async () => {
 	const f = signupFixture()
 	const row = {
 		selection: 'sale', interval: 'annual', coupon: 'synthetic', amount: { percentOff: 20 },
 		duration: { kind: 'repeating', months: 15 }, expiresAt: null,
 	} satisfies DiscountRow
-	f.discounts.mockResolvedValue([row])
 	const env = {
 		...signupLive,
 		EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
 	}
 	const terms = resolveDiscount(row.selection, 'annual', signup.country, [row], env)
 	if (!terms) throw new Error('Missing discount')
-	const discount = { selection: row.selection, key: discountKey(terms) }
+	const discount = { selection: row.selection, key: discountKey(terms), snapshot: JSON.stringify(terms) }
 	// Exactly what live web asks for: 24 hours by its clock, here 2 seconds ahead.
 	const webNow = Date.now()
 	vi.spyOn(Date, 'now').mockReturnValue(webNow - 2000)
@@ -1724,11 +1722,12 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
 	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
 	expect(f.provider).not.toHaveBeenCalled()
-	expect(f.discounts).not.toHaveBeenCalled()
-	f.discounts.mockResolvedValueOnce([])
-	expect((await f.send(request, env)).status).toBe(503)
-	f.discounts.mockRejectedValueOnce(new Error('database unavailable'))
-	expect((await f.send(request, env)).status).toBe(503)
+	const missing = { selection: discount.selection, key: discount.key }
+	expect((await f.send({ ...request, discount: missing }, env)).status).toBe(400)
+	for (const patch of [{ total: 1 }, { coupon: 'other' }, { expiresAt: 1 }]) {
+		const altered = { ...discount, snapshot: JSON.stringify({ ...terms, ...patch }) }
+		expect((await f.send({ ...request, discount: altered }, env)).status).toBe(503)
+	}
 	expect((await f.send({ ...request, country: 'SK' }, env)).status).toBe(503)
 	const coupon = {
 		id: row.coupon, valid: true, livemode: true, redeem_by: null, amount_off: null,

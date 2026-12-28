@@ -178,7 +178,15 @@ it.each(["full price", "discounted"] as const)(
       email,
       ...order,
       expiresAt: EXPIRY,
-      ...(discounted ? { discount: { selection: quote.selection, key: quote.key } } : {}),
+      ...(discounted
+        ? {
+            discount: {
+              selection: quote.selection,
+              key: quote.key,
+              snapshot: JSON.stringify(terms),
+            },
+          }
+        : {}),
     });
     // The offer keeps its own end date, a week later than this session's.
     expect(terms.expiresAt).toBe(row.expiresAt);

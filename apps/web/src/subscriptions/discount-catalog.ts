@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { getEggheadDatabase } from "../db/adapter";
 import { coupon, merchantCoupon } from "../db/schema";
 
-/** Pro offers from the coupon tables. Builder runs the same query. */
+/** Pro offers from the coupon tables. */
 export async function loadDiscounts() {
   if (process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1") return [];
   const records = await getEggheadDatabase()

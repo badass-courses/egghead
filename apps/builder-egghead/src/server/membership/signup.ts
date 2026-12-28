@@ -1,4 +1,4 @@
-import { verifyDiscount } from '@egghead/discounts/catalog'
+import { verifyPaymentDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
 import { canCloseSession } from '@egghead/core/session-billing'
 import {
@@ -12,7 +12,7 @@ import {
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
-import type { Client, DiscountReader, Environment } from './requests'
+import type { Client, Environment } from './requests'
 import {
 	assertSettled,
 	assertTimeToClose,
@@ -56,14 +56,13 @@ export async function runSignupCheckout(
 	stripe: Client,
 	input: SignupCheckout,
 	env: Environment,
-	destination: MembershipDestination,
-	discounts: DiscountReader
+	destination: MembershipDestination
 ) {
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
 	const terms = input.discount
-		? verifyDiscount(input.discount, interval, input.country, await discounts(), env)
+		? verifyPaymentDiscount(input.discount, interval, input.country, env)
 		: null
 	if (terms) {
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })

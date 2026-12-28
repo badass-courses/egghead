@@ -151,7 +151,13 @@ function openLiveSession(
 ): Promise<SignupResult> {
   return builderSignupCheckout({
     ...(body.discount && claimed.quote
-      ? { discount: { selection: claimed.quote.selection, key: claimed.quote.key } }
+      ? {
+          discount: {
+            selection: claimed.quote.selection,
+            key: claimed.quote.key,
+            snapshot: body.discount.snapshot,
+          },
+        }
       : {}),
     expiresAt: body.expiresAt,
     action: "signup-checkout",

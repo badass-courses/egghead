@@ -6,7 +6,7 @@ import {
   hostedTeamCheckout,
   membershipCustomerMetadata,
 } from "@egghead/core/membership-offer";
-import { verifyDiscount } from "@egghead/discounts/catalog";
+import { verifyPaymentDiscount } from "@egghead/discounts/catalog";
 import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
 import * as tables from "../../src/db/schema";
 import { nativeSignupIntents } from "../../src/db/native-signup-intents";
@@ -913,7 +913,7 @@ function simulateBuilder() {
   ports.individual.mockImplementation(async (input: Parameters<typeof builderCheckout>[0]) => {
     const { discount, ...request } = input;
     const terms = discount
-      ? verifyDiscount(discount, "annual", input.country, discountRows.current)
+      ? verifyPaymentDiscount(discount, "annual", input.country, process.env)
       : null;
     const hosted = hostedMembershipCheckout({
       ...request,

@@ -22,7 +22,7 @@ import {
 	signMembershipRequest,
 	openMembershipReply,
 } from '@egghead/core/membership-request'
-import { handleMembershipRequest, type DiscountReader, type Environment } from '../../src/server/membership/requests'
+import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
 
 export const key = 'a'.repeat(64)
 export const operator = 'b'.repeat(64)
@@ -219,10 +219,9 @@ export function fixture(interval: ProInterval = 'annual') {
 		retrieve: getProfile,
 	})
 	const provider = vi.fn(async () => stripe)
-	const discounts = vi.fn<DiscountReader>(async () => [])
 	const send = async (input: unknown, env: Environment = live) => {
 		const request = signed(input)
-		const response = await handleMembershipRequest(request, MEMBER_PATH, provider, env, discounts)
+		const response = await handleMembershipRequest(request, MEMBER_PATH, provider, env)
 		if (!response.ok) return response
 		const sealed = await response.json()
 		return Response.json(openMembershipReply(sealed, key, request.headers))
@@ -234,7 +233,6 @@ export function fixture(interval: ProInterval = 'annual') {
 		readPrice,
 		readProduct,
 		readCoupon,
-		discounts,
 		session,
 		order,
 		open,
