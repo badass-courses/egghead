@@ -408,6 +408,14 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
 });
 const plainPage = (query: Record<string, string> = {}) =>
   render(<Pricing searchParams={Promise.resolve(query)} />);
+/** Where the page's link to the other kind of plan leads, followed as a buyer would. */
+function otherPlans(html: string) {
+  const [, link] = /(?:for a team|for you)\? <a class="underline" href="([^"]+)"/.exec(html) ?? [];
+  if (!link) throw new Error("No link to the other plans");
+  const query = Object.fromEntries(new URL(link.replaceAll("&amp;", "&"), origin).searchParams);
+  return render(<Pricing searchParams={Promise.resolve(query)} />);
+}
+const memberForm = 'name="priceId" value="egghead-pro-';
 describe("plain pricing", () => {
   beforeEach(() => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
@@ -440,15 +448,53 @@ describe("plain pricing", () => {
   });
 
   it.each([
-    ["nothing else", {}, "$150"],
-    ["a plan", { plan: "monthly" }, "$25"],
-    ["a way back", { returnTo: "/lessons/intro~123" }, 'value="/lessons/intro~123"'],
-    ["a coupon", { plan: "annual", coupon: "not-a-coupon" }, "This discount is unavailable"],
-    ["the regional price", { plan: "annual", ppp: "1" }, "$37.50"],
-    ["a cancelled checkout", { cancelled: "1" }, "Checkout cancelled."],
-    ["an error", { error: "checkout-pending" }, "Another checkout is still open"],
-    ["a plan that isn't sold", { plan: "weekly" }, "That billing option is unavailable."],
-  ])("is the individual page, also for an old classic link: %s", async (_, query, shows) => {
+    ["nothing else", {}, 'id="native-signup-email"', memberForm + 'annual"'],
+    ["a plan", { plan: "monthly" }, 'aria-label="$25 total', memberForm + 'monthly"'],
+    [
+      "a lesson to go back to",
+      { returnTo: "/lessons/intro~123" },
+      // Only the way to sign in keeps it. The email form doesn't send it yet.
+      'href="/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual%26plan%3Dannual%26returnTo%3D%252Flessons%252Fintro~123"',
+      'name="returnTo" value="/lessons/intro~123"',
+    ],
+    [
+      "a coupon that isn't one",
+      { plan: "annual", coupon: "not-a-coupon" },
+      "This discount is unavailable for this plan.",
+      "This discount is unavailable for this plan.",
+    ],
+    [
+      "the regional price",
+      { plan: "annual", ppp: "1" },
+      "$37.50 due today",
+      'name="quotedCents" value="3750"',
+    ],
+    [
+      "a cancelled checkout",
+      { cancelled: "1" },
+      "Back to pricing</a>",
+      "Checkout cancelled. Choose a billing option to try again.",
+    ],
+    [
+      "an error",
+      { error: "checkout-pending" },
+      "in a few minutes, or start again from pricing.",
+      "Try again in a few minutes.",
+    ],
+    [
+      "a checkout to go on with",
+      { plan: "monthly", resume: "1" },
+      "Check your membership",
+      memberForm,
+    ],
+    [
+      "a plan that isn't sold",
+      { plan: "weekly" },
+      "That billing option is unavailable.",
+      "That billing option is unavailable.",
+    ],
+  ])("is the individual page, also for an old classic link: %s", async (...row) => {
+    const [, query, guestSees, memberSees] = row;
     const same = async () => {
       const individual = await page({ checkout: "individual", ...query });
       // Not toBe: a difference would print both pages whole.
@@ -456,9 +502,9 @@ describe("plain pricing", () => {
       expect((await plainPage({ checkout: "classic", ...query })) === individual).toBe(true);
       return individual;
     };
-    const guest = await same();
+    expect(await same()).toContain(guestSees);
     f.user.mockResolvedValue(owner);
-    expect(guest + (await same())).toContain(shows);
+    expect(await same()).toContain(memberSees);
   });
 
   it("offers a signed-in buyer their regional price, and sends the same form", async () => {
@@ -479,14 +525,45 @@ describe("plain pricing", () => {
     expect(html).not.toContain("Buying for a team?");
   });
 
-  it("the team page leads back, to the plan they came for", async () => {
-    const html = await page({ plan: "monthly", returnTo: "/lessons/intro~123" });
-    expect(html).toContain(
-      'Just for you? <a class="underline" href="/pricing?checkout=individual&amp;plan=monthly&amp;returnTo=%2Flessons%2Fintro~123">',
+  it("takes someone to the team plans and back with their plan and lesson", async () => {
+    const query = { plan: "monthly", returnTo: "/lessons/intro~123" };
+    const team = await otherPlans(await plainPage(query));
+    expect(team).toContain("Team Pro");
+    expect(team).toContain("US$50.00 every month");
+    expect(team).not.toContain("Buying for a team?");
+    const back = await otherPlans(team);
+    expect(back === (await plainPage(query))).toBe(true);
+    expect(back).toContain('aria-label="$25 total');
+    expect(back).toContain("%252Flessons%252Fintro~123");
+    // Without either, it goes the same way.
+    expect((await otherPlans(await otherPlans(await plainPage()))) === (await plainPage())).toBe(
+      true,
     );
-    expect(html).not.toContain("Buying for a team?");
     // Not beside a notice that leaves no plan to choose.
     expect(await page({ error: "checkout-pending" })).not.toContain("Just for you?");
+  });
+
+  it("offers no team plans to someone who has a team", async () => {
+    f.user.mockResolvedValue(owner);
+    f.team.mockResolvedValue({ id: "team" });
+    const html = await plainPage();
+    expect(html).toContain(memberForm + 'annual"');
+    expect(html).not.toContain("Buying for a team?");
+    expect(await page()).toContain("Your account already has access.");
+  });
+
+  it("sends a buyer who comes back from paying to their confirmation", async () => {
+    const query = { session_id: "cs_test_synthetic", returnTo: "/lessons/intro~123" };
+    const thrown: unknown[] = [];
+    const stream = await renderToReadableStream(<Pricing searchParams={Promise.resolve(query)} />, {
+      onError: (error) => void thrown.push(error),
+    });
+    await stream.allReady;
+    expect(thrown).toEqual([
+      new Error(
+        "redirect:/thanks/subscription?session_id=cs_test_synthetic&returnTo=%2Flessons%2Fintro~123",
+      ),
+    ]);
   });
 
   it("stays as it was while teams are closed", async () => {
