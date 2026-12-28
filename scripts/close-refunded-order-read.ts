@@ -2,6 +2,7 @@
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import type { Connection } from "mysql2/promise";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
+import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { z } from "zod";
 import { hasHeldPayment, sessionWasPaid } from "../apps/web/src/signup/native-signup-runtime";
 import { storedEmailIs } from "../apps/web/src/signup/stored-email";
@@ -117,6 +118,18 @@ async function savedCustomers(db: Connection, userIds: readonly string[]) {
     [userIds],
   );
   return mapped.parse(rows);
+}
+
+const products = z.array(z.object({ merchantAccountId: z.string(), status: z.coerce.number() }));
+/** The merchant account checkout sells memberships on. */
+async function sellingAccount(db: Connection) {
+  const [rows] = await db.query(
+    "SELECT merchantAccountId, status FROM egghead_MerchantProduct WHERE productId = ? LIMIT 1",
+    [PRO_PRODUCT],
+  );
+  const [product] = products.parse(rows);
+  if (product?.status !== 1) throw new Error("The membership isn't on sale here");
+  return product.merchantAccountId;
 }
 
 /** Customers with a plan stamped for this order or its buyer. Stripe's search
@@ -245,6 +258,7 @@ const noWrite = () => Promise.reject(new Error("This only reads"));
 async function takesCustomer(
   { stripe, live }: BuyAgainDeps,
   user: z.infer<typeof accounts>[number],
+  merchantAccountId: string,
   saved: z.infer<typeof mapped>[number] | undefined,
   signupIntentId: string | undefined,
 ) {
@@ -252,7 +266,7 @@ async function takesCustomer(
   try {
     await getCheckoutCustomer({
       user,
-      merchantAccountId: saved.merchantAccountId,
+      merchantAccountId,
       live,
       signupIntentId,
       adapter: {
@@ -304,7 +318,11 @@ export async function readBuyAgain(
       return { address: "payment_held", individual: false, team: false };
     const [user] = await accountsAt(db, emailNormalized);
     const userId = user?.id ?? null;
-    const [saved] = await savedCustomers(db, userId === null ? [] : [userId]);
+    // Checkout uses the customer saved for the account it sells on, and no other.
+    const account = userId === null ? null : await sellingAccount(db);
+    const saved = (await savedCustomers(db, userId === null ? [] : [userId])).find(
+      (row) => row.merchantAccountId === account,
+    );
     const customerId = saved?.identifier;
     const owner = userId ? await buyerPlanOwner(stripe, () => db, userId, customerId) : undefined;
     const [billing, otherBilling, taken] = await Promise.all([
@@ -320,7 +338,7 @@ export async function readBuyAgain(
         },
       ),
       hasOverlappingBilling(stripe, emailNormalized, customerId),
-      user ? takesCustomer(deps, user, saved, owner?.signupIntentId) : true,
+      user && account ? takesCustomer(deps, user, account, saved, owner?.signupIntentId) : true,
     ]);
     return {
       address: "ours",

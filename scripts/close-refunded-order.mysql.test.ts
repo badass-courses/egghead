@@ -95,6 +95,10 @@ beforeAll(async () => {
     (statement) => db.query(statement),
   );
   await db.query(
+    "INSERT INTO egghead_MerchantProduct (id, merchantAccountId, productId, status, identifier) VALUES ('product', 'account', ?, 1, 'prod_synthetic')",
+    [PRO_PRODUCT],
+  );
+  await db.query(
     "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
     [await suppressionKeyFingerprint(KEY)],
   );
@@ -1350,6 +1354,60 @@ void test("a customer switched off here sells them nothing", async () => {
   const done = await (await close(held)).apply();
   assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
 });
+void test("someone else's ended plan on their customer stops a new one", async () => {
+  const { held } = await liveBuyer();
+  held.state.plans.push({
+    ...held.plan,
+    id: `sub_else${held.n}`,
+    metadata: { ...held.plan.metadata, userId: "someone-else" },
+  });
+  const done = await (await close(held)).apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
+});
+// A user can have a customer on more than one merchant account. Checkout uses the
+// one on the account it sells on. The other one here was switched off.
+for (const [listed, id] of [
+  ["before", "a"],
+  ["after", "z"],
+])
+  void test(`a customer on another merchant account, listed ${listed} theirs, changes nothing`, async () => {
+    const { held } = await liveBuyer();
+    await db.query(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'retired', ?, 0)",
+      [`${id}-${held.n}`, held.userId, `cus_retired${held.n}`],
+    );
+    const done = await (await close(held)).apply();
+    assert.deepEqual(done.buyAgain, { address: "ours", individual: true, team: false });
+  });
+void test("a customer on another merchant account alone isn't one checkout would use", async () => {
+  const { held } = await liveBuyer();
+  await db.query(
+    "UPDATE egghead_MerchantCustomer SET merchantAccountId = 'retired', status = 0 WHERE userId = ?",
+    [held.userId],
+  );
+  // Checkout would make them a new one, so the old one isn't checked as theirs.
+  const { apply } = await close(held);
+  held.state.reads.length = 0;
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "ours", individual: true, team: false });
+  assert.ok(!held.state.reads.includes("charges.list"));
+});
+void test("it gives no answer when the membership isn't on sale here", async () => {
+  const { held } = await liveBuyer();
+  const { apply } = await close(held);
+  const onSale = (status: number) =>
+    db.query("UPDATE egghead_MerchantProduct SET status = ? WHERE id = 'product'", [status]);
+  await onSale(0);
+  try {
+    const done = await apply();
+    assert.equal(done.state, "closed");
+    assert.deepEqual(done.buyAgain, { address: "unread" });
+  } finally {
+    await onSale(1);
+  }
+});
 
 /** They first bought signed out. That customer names the purchase and no user; only
  * our own rows say whose the purchase was. */
@@ -1402,6 +1460,7 @@ for (const [failing, warning] of [
   ["charges.list", "charges-unreadable"],
   ["invoices.list", "invoices-unreadable"],
   ["customers.retrieve", "plan-owner-unreadable"],
+  ["subscriptions.list", "plans-unreadable"],
 ] as const)
   void test(`when ${failing} fails, it says so instead of guessing`, async () => {
     const { held } = await liveBuyer();
@@ -1416,19 +1475,35 @@ for (const [failing, warning] of [
     assert.deepEqual(done.buyAgain, { address: "unread" });
     assert.ok(printed.some((line) => line.includes(`warning=${warning} `)));
   });
-void test("when only the last look at their customer fails, that is no answer either", async () => {
-  const { held } = await liveBuyer();
-  const { apply } = await close(held);
-  let looks = 0;
-  held.state.before = async (read) => {
-    // The first look asks whose plans these are. The next is checkout's own check.
-    if (read !== "customers.retrieve" || (await auditOf(held)).length === 0) return;
-    looks += 1;
-    if (looks === 2) throw outage();
+// Three checks look at the customer: whose plans these are, what they owe, and checkout's
+// own. The first two say so when they fail. Failing each look in turn proves the third.
+void test("when only checkout's own look at their customer fails, that is no answer either", async () => {
+  const run = async (failing: number) => {
+    const { held } = await liveBuyer();
+    const { apply } = await close(held);
+    let looks = 0;
+    held.state.before = async (read) => {
+      if (read !== "customers.retrieve" || (await auditOf(held)).length === 0) return;
+      looks += 1;
+      if (looks === failing) throw outage();
+    };
+    printed.length = 0;
+    const { state, buyAgain } = await apply();
+    assert.equal(state, "closed");
+    const said = printed.flatMap((line) => /warning=(\S+)-unreadable /.exec(line)?.[1] ?? []);
+    return { looks, buyAgain, said: said.join() };
   };
-  const done = await apply();
-  assert.equal(done.state, "closed");
-  assert.deepEqual(done.buyAgain, { address: "unread" });
+  assert.deepEqual(await run(0), {
+    looks: 3,
+    buyAgain: { address: "ours", individual: true, team: false },
+    said: "",
+  });
+  const failed = await mapInOrder([1, 2, 3], run);
+  for (const { buyAgain } of failed) assert.deepEqual(buyAgain, { address: "unread" });
+  assert.deepEqual(
+    new Set(failed.map(({ said }) => said)),
+    new Set(["plan-owner", "invoices", ""]),
+  );
 });
 void test("an ended plan on their customer that isn't clearly theirs stops a new one", async () => {
   const held = await heldOrder({ state: "paid_pending", signedIn: true });
