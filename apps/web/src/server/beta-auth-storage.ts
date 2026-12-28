@@ -1,5 +1,12 @@
 import { allowEmail } from "../coursebuilder/send-window";
-import { deferLoginOnlyToken } from "../coursebuilder/login-only-deferred-work";
+import {
+  deferLoginOnlyNotSent,
+  deferLoginOnlyToken,
+} from "../coursebuilder/login-only-deferred-work";
+import {
+  reportSignInEmailNotSent,
+  type SignInEmailNotSent,
+} from "../coursebuilder/sign-in-email-not-sent";
 import { isSafeSignInEmail } from "@egghead/core/email-identity";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -33,7 +40,15 @@ const requestReader: EligibilityReader = {
   getUserByEmail: (email) => getAuthUserForLoginOnlyEligibility(email),
 };
 
-async function eligibleUser(email: string, reader: EligibilityReader, boundUserId?: string) {
+type EligibleUser = NonNullable<Awaited<ReturnType<EligibilityReader["getUserByEmail"]>>>;
+/** `refusal` is missing when a read failed: that has its own line, and no reason. */
+type Eligibility = { user: EligibleUser } | { user: null; refusal?: SignInEmailNotSent };
+
+async function eligibility(
+  email: string,
+  reader: EligibilityReader,
+  boundUserId?: string,
+): Promise<Eligibility> {
   requireConstrainedAuth();
   let failed = false;
   async function read<T>(operation: () => Promise<T>): Promise<T | null> {
@@ -50,16 +65,19 @@ async function eligibleUser(email: string, reader: EligibilityReader, boundUserI
   const user = await read(() => reader.getUserByEmail(email));
   const returnedSuppressed = await read(() => reader.isSuppressed(user?.email ?? email));
   if (failed) console.error("[auth] Login-only identity lookup failed");
+  if (failed) return { user: null };
+  if (requestedSuppressed || returnedSuppressed) return { user: null, refusal: "blocked" };
   if (
-    failed ||
-    requestedSuppressed ||
-    returnedSuppressed ||
     !user ||
     normalizeSuppressionEmail(email) !== normalizeSuppressionEmail(user.email) ||
     (boundUserId !== undefined && user.id !== boundUserId)
   )
-    return null;
-  return user;
+    return { user: null, refusal: "no_account" };
+  return { user };
+}
+
+async function eligibleUser(...request: Parameters<typeof eligibility>) {
+  return (await eligibility(...request)).user;
 }
 
 const sameEmail = (left: string, right: string) =>
@@ -125,9 +143,17 @@ export function createDeferredLoginOnlyStorage() {
     isSuppressed: reader.isSuppressed,
     getUserByEmail: (email: string) => eligibleUser(email, reader),
     persist: async (token: Parameters<typeof createLoginOnlyToken>[0], userId: string) => {
-      if (!(await eligibleUser(token.identifier, reader, userId))) return false;
+      // Runs after the response, so a reason can be logged at once.
+      const member = await eligibility(token.identifier, reader, userId);
+      if (!member.user) {
+        if (member.refusal) reportSignInEmailNotSent(member.refusal);
+        return false;
+      }
       // Only a member's address is ever counted. Past the limit no link is made.
-      if (!(await allowEmail(client, "signin", token.identifier, new Date()))) return false;
+      if (!(await allowEmail(client, "signin", token.identifier, new Date()))) {
+        reportSignInEmailNotSent("limit");
+        return false;
+      }
       await createLoginOnlyToken(token, userId, client);
       return true;
     },
@@ -162,9 +188,12 @@ export function getLoginOnlyAuthStorage() {
     async createVerificationToken(
       token: Parameters<NonNullable<typeof adapter.createVerificationToken>>[0],
     ) {
-      const user = await eligibleUser(token.identifier, requestReader);
-      if (!user) return token;
-      const userId = user.id;
+      const member = await eligibility(token.identifier, requestReader);
+      if (!member.user) {
+        if (member.refusal) deferLoginOnlyNotSent(member.refusal);
+        return token;
+      }
+      const userId = member.user.id;
       deferLoginOnlyToken((deferred) => deferred.persist(token, userId));
       return token;
     },
