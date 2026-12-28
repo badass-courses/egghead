@@ -173,10 +173,7 @@ beforeEach(async () => {
     [EMAIL],
   );
 });
-afterAll(async () => {
-  // First, because the rest throws when the setup failed: suites run later on
-  // the same server read NOW() in its own zone again.
-  if (serverZone) await admin?.query("SET GLOBAL time_zone = ?", [serverZone]);
+async function endPools() {
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
@@ -191,10 +188,30 @@ afterAll(async () => {
     deferLoginOnlyDelivery(() => {});
   });
   await flushAfter();
-  await admin?.end();
+}
+afterAll(async () => {
+  // Each step runs whatever the ones before it did, and every failure is reported.
+  const steps = [
+    // First: suites run later on the same server read NOW() in its own zone again.
+    async () => {
+      if (serverZone) await admin.query("SET GLOBAL time_zone = ?", [serverZone]);
+    },
+    // Throws when the setup failed.
+    endPools,
+    async () => admin?.end(),
+  ];
+  const failures: unknown[] = [];
+  await mapInOrder(steps, async (step) => {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  if (failures.length > 0) throw new AggregateError(failures, "the clean-up failed");
 });
 async function request(path: string, body?: URLSearchParams, jar = cookies, runAfter = true) {
   const { NextRequest } = await import("next/server");
