@@ -284,6 +284,10 @@ it.each([
     expect(await page(offer)).toContain('id="native-signup-email"');
     mocks.user.mockResolvedValue({ id: "member" });
     expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
+    // Without the form there, the link would lead nowhere new.
+    mocks.user.mockResolvedValue(null);
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+    expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
   },
 );
 it.each([{ error: "billing-elsewhere" }, { resume: "1" }])(
@@ -380,6 +384,15 @@ function apex() {
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
 }
+
+it("on egghead.io, sign-in says who gets a link and where new people go", async () => {
+  const note = "We only send a link to an address that has an account.";
+  expect(await login("/")).not.toContain(note);
+  apex();
+  const html = await login("/some-course/some-lesson");
+  expect(html).toContain(note);
+  expect(html).toMatch(/href="\/pricing"[^>]*>See membership plans</);
+});
 
 it("opens bare apex pricing, preserving the plan and eligibility through sign-in", async () => {
   apex();

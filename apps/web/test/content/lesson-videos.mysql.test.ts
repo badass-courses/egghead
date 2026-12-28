@@ -22,10 +22,6 @@ vi.mock("../../src/coursebuilder/current-user", () => ({
     contentAccess: { granted: viewer.member },
   }),
 }));
-vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
-  ANONYMOUS_LESSON_LIMIT: 3,
-  anonymousLessonAccess: async () => ({ canWatch: true }),
-}));
 vi.mock("../../src/content/lesson-progress-read", () => ({
   getLessonProgressSnapshot: async () => ({}),
 }));

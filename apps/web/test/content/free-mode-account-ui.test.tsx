@@ -121,7 +121,7 @@ it("check-your-email promises a link only to an address with an account, and say
       "If we have an account for that address, a sign-in link is on its way. It works once.",
       "It can take a minute. If nothing arrives, check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
       "Still nothing? Email support@egghead.io and we’ll look for your account.",
-      "You can watch a few free lessons without signing in.",
+      "Free lessons play without signing in.",
     ].join(" "),
   );
   expect(html).toContain('href="mailto:support@egghead.io"');
@@ -134,13 +134,19 @@ for (const status of [
   "anonymous_limit_reached",
   "authentication_required",
 ] as const) {
-  it(`free mode removes the ${status} sign-in prompt without changing flag-off feedback`, () => {
+  it(`${status}: signed-out feedback points to sign-in, and in free mode it doesn't`, () => {
     const result = { status, promptCourseReview: false } as const;
     expect(feedbackForResult(result, true, true).message ?? "").not.toContain("Sign in");
-    expect(feedbackForResult(result, true, false).message).toContain("Sign in");
     if (status === "anonymous_saved") {
+      expect(feedbackForResult(result, true, false).message).toContain("Sign in");
       expect(feedbackForResult(result, true, true).message).toBe("Lesson watched.");
     } else {
+      expect(feedbackForResult(result, true, false).message).toBe(
+        "This lesson wasn’t saved. Sign in to save your progress.",
+      );
+      expect(feedbackForResult(result, false, false).message).toBe(
+        "This change wasn’t saved. Sign in to save your progress.",
+      );
       expect(feedbackForResult(result, true, true).message).toBeNull();
     }
   });
