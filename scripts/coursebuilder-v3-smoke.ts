@@ -116,5 +116,18 @@ assert.deepEqual(
   { builder: webAuth, override: webAuth },
   "every next-auth and @auth/core pin must equal apps/web's; change them together",
 );
-console.log(`next-auth ${webAuth.nextAuth} is pinned the same everywhere`);
+// The pins alone don't show it: any other package may bring its own older copy.
+const lockedVersions = (name: string) => {
+  const versions = rootFile("pnpm-lock.yaml")
+    .split("\n")
+    .map((line) => /^ {2}'?((?:@[^/]+\/)?[^@'/]+)@([^(':]+)['(:]/.exec(line))
+    .flatMap((match) => (match?.[1] === name && match[2] ? [match[2]] : []));
+  return [...new Set(versions)];
+};
+assert.deepEqual(
+  { nextAuth: lockedVersions("next-auth"), core: lockedVersions("@auth/core") },
+  { nextAuth: [webAuth.nextAuth], core: [webAuth.core] },
+  "pnpm-lock.yaml must hold one version each of next-auth and @auth/core",
+);
+console.log(`next-auth ${webAuth.nextAuth} is the only one, with @auth/core ${webAuth.core}`);
 console.log("CourseBuilder v3 auth and form boundaries passed (offline)");

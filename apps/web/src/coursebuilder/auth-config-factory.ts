@@ -28,12 +28,17 @@ type CreateAuthConfigOptions = {
 
 /**
  * Auth.js's own normalizer folds a full-width address into its plain twin, so
- * the refusal in `signIn` would never see what was typed. Ours keeps it.
+ * the refusal in `signIn` would never see what was typed. Ours keeps it, and
+ * always wins: Auth.js lets `options` beat every other field of a provider,
+ * and calls a provider function first, so that is done here.
  */
-function keepTypedEmail(provider: NextAuthConfig["providers"][number]) {
-  return typeof provider !== "function" && provider.type === "email"
-    ? { normalizeIdentifier: normalizeBetaAuthEmail, ...provider }
-    : provider;
+function keepTypedEmail(entry: NextAuthConfig["providers"][number]) {
+  const provider = typeof entry === "function" ? entry() : entry;
+  if (provider.type !== "email") return entry;
+  return {
+    ...provider,
+    options: { ...provider.options, normalizeIdentifier: normalizeBetaAuthEmail },
+  };
 }
 
 /**

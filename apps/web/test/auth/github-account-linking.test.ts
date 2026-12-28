@@ -21,6 +21,7 @@ import { after, afterEach, beforeEach, test, type TestContext } from "node:test"
 import { Auth } from "@auth/core";
 import GithubProvider, { type GitHubEmail } from "@auth/core/providers/github";
 import PostmarkProvider from "@auth/core/providers/postmark";
+import type { NextAuthConfig } from "next-auth";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -82,21 +83,35 @@ type TestAuthConfig = ReturnType<typeof createAuthConfig> & {
 
 /** Refusals are expected here; collect them instead of printing them as failures. */
 const authErrors: string[] = [];
-const quietLogger = { error: (error: Error) => void authErrors.push(error.name) };
+/** What went wrong underneath, in the words of the code that refused. */
+const authCauses: string[] = [];
+const quietLogger = {
+  error: (error: Error) => {
+    authErrors.push(error.name);
+    const cause: unknown = Reflect.get(Object(error.cause), "err");
+    if (cause instanceof Error) authCauses.push(cause.message);
+  },
+};
 
-function eggheadConfig(sentLinks: string[] = []): TestAuthConfig {
+const recordingPostmark = (sentLinks: string[]) =>
+  PostmarkProvider({
+    apiKey: "test-postmark-key",
+    from: "egghead test <no-reply@egghead.local>",
+    sendVerificationRequest: async ({ url }) => {
+      sentLinks.push(url);
+    },
+  });
+
+function eggheadConfig(
+  sentLinks: string[] = [],
+  emailProvider: NextAuthConfig["providers"][number] = recordingPostmark(sentLinks),
+): TestAuthConfig {
   return {
     ...createAuthConfig({
       adapter: store.adapter,
       providers: [
         createGithubProvider({ clientId: "test-client", clientSecret: "test-client-secret" }),
-        PostmarkProvider({
-          apiKey: "test-postmark-key",
-          from: "egghead test <no-reply@egghead.local>",
-          sendVerificationRequest: async ({ url }) => {
-            sentLinks.push(url);
-          },
-        }),
+        emailProvider,
       ],
       secret: SECRET,
     }),
@@ -130,6 +145,7 @@ let githubIdentity: FakeGithubIdentity | null = null;
 beforeEach(async () => {
   await store.reset();
   authErrors.length = 0;
+  authCauses.length = 0;
   githubIdentity = null;
   globalThis.fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -328,6 +344,12 @@ for (const [label, issuer, accepted] of [
       assert.equal(landed.searchParams.has("error"), !accepted);
       assert.equal(await sessionUserId(config, jar), accepted ? existing : null);
       assert.equal(await githubOwner(verifiedOwner.id), accepted ? existing : null);
+      // Refused for that address, and not for some other reason.
+      assert.deepEqual(authErrors, accepted ? [] : ["CallbackRouteError"]);
+      assert.deepEqual(
+        authCauses,
+        accepted ? [] : ['unexpected "iss" (issuer) response parameter value'],
+      );
     },
   );
 }
@@ -752,6 +774,85 @@ for (const [label, owner, lookAlike] of LOOK_ALIKES) {
       assert.equal(await store.accountCount(), 0);
       assert.equal(await store.userCount(), 1);
       assert.deepEqual(refusals(), [refusalLine("github")]);
+    },
+  );
+}
+
+/** The existing user's address with its first letter typed full-width. */
+const FULL_WIDTH = EXISTING_EMAIL.replace("e", "\uff45");
+/** What Auth.js does by itself: the full-width letter becomes the plain one. */
+const foldingNormalizer = (email: string) => email.normalize("NFKC").toLowerCase().trim();
+
+/** No token and no mail for `typed`, while the plain address still gets both. */
+async function assertRefusedAtRequest(config: TestAuthConfig, sentLinks: string[], typed: string) {
+  await requestMagicLink(config, typed);
+  assert.deepEqual(sentLinks, []);
+  assert.deepEqual(await store.tokenIdentifiers(), []);
+  await requestMagicLink(config, EXISTING_EMAIL);
+  assert.equal(sentLinks.length, 1);
+  assert.deepEqual(await store.tokenIdentifiers(), [EXISTING_EMAIL]);
+}
+
+for (const [label, typed] of [
+  ["a full-width letter", FULL_WIDTH],
+  ["a full-width @ in the local part", "existing\uff20other@example.test"],
+  ["a full-width @ in the domain", "existing@example.test\uff20other.test"],
+  ["a full-width @ and no plain one", "existing\uff20example.test"],
+  ["two @", "existing@example.test@other.test"],
+  ["a quote", '"existing"@example.test'],
+  ["a list with a comma", "existing@example.test,other@example.test"],
+  ["a control character", "existing\u0000@example.test"],
+] as const) {
+  void test(name(`an address with ${label} gets no token and no mail`), async (t) => {
+    captureRefusals(t);
+    await store.seedUser(EXISTING_EMAIL);
+    const sentLinks: string[] = [];
+    await assertRefusedAtRequest(eggheadConfig(sentLinks), sentLinks, typed);
+  });
+}
+
+for (const [label, shape] of [
+  ["given as a function", (provider) => () => provider],
+  [
+    "with its own normalizer in `options`",
+    (provider) => ({
+      ...provider,
+      options: { ...provider.options, normalizeIdentifier: foldingNormalizer },
+    }),
+  ],
+  [
+    "with its own normalizer next to `options`",
+    (provider) => ({ ...provider, normalizeIdentifier: foldingNormalizer }),
+  ],
+  [
+    "with an empty normalizer",
+    (provider) => {
+      const emptied = { ...provider };
+      Reflect.set(emptied, "normalizeIdentifier", undefined);
+      return emptied;
+    },
+  ],
+  [
+    "given as a function, with its own normalizer in both places",
+    (provider) => () => ({
+      ...provider,
+      normalizeIdentifier: foldingNormalizer,
+      options: { ...provider.options, normalizeIdentifier: foldingNormalizer },
+    }),
+  ],
+] as const satisfies readonly (readonly [
+  string,
+  (provider: ReturnType<typeof recordingPostmark>) => NextAuthConfig["providers"][number],
+])[]) {
+  void test(
+    name(`an email provider ${label} still sees a full-width address as typed`),
+    async (t) => {
+      const refusals = captureRefusals(t);
+      await store.seedUser(EXISTING_EMAIL);
+      const sentLinks: string[] = [];
+      const config = eggheadConfig(sentLinks, shape(recordingPostmark(sentLinks)));
+      await assertRefusedAtRequest(config, sentLinks, FULL_WIDTH);
+      assert.deepEqual(refusals(), [refusalLine("request")]);
     },
   );
 }
