@@ -179,7 +179,8 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     });
     const { html } = await playback({ state: "draft", isProContent: true });
     expect(html).not.toContain("lesson-video");
-    expect(html).not.toContain("Sign in or subscribe");
+    expect(html).not.toContain("Sign in");
+    expect(html).not.toContain("See membership plans");
     expectNoCommerceOrEntitlementReads();
   });
 }
@@ -280,7 +281,8 @@ it("keeps a free-forever course lesson on the free path even with older pro inte
 it("offers Pro on the gated lesson only while sales are open, then plays after access is granted", async () => {
   const fields = { isProContent: true };
   const closed = await playback(fields, true);
-  expect(closed.html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
+  // The address that pricing accepts too, so the way to the plans keeps the lesson.
+  expect(closed.html).toContain('href="/login?callbackUrl=%2Flessons%2Fsynthetic-lesson"');
   expect(closed.html).not.toContain("/pricing");
   mocks.ready.mockReturnValue(true);
   const gated = await playback(fields, true);

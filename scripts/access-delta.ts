@@ -126,7 +126,7 @@ function usage(message?: string): never {
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
-      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] " +
+      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] [--accept-no-block-list-match <key mark>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -337,6 +337,7 @@ async function main() {
       "accept-carry-not-signed-in": { type: "string" },
       "accept-active-without-access": { type: "string" },
       "accept-blocked-people": { type: "string" },
+      "accept-no-block-list-match": { type: "string" },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
       "bare-pro-active-days": { type: "string" },
@@ -435,6 +436,7 @@ async function main() {
     acceptCarryNotSignedIn,
     acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
     acceptBlockedPeople: values["accept-blocked-people"] ?? null,
+    acceptNoBlockListMatch: values["accept-no-block-list-match"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
     allowBackingGrowth: values["allow-backing-growth"],
@@ -617,6 +619,7 @@ async function main() {
           managedOtherRemovals: built.backingGrants.managedEnds.otherRemovals.ops,
           keptForWriterSha256: built.writerPlans.kept.sha256,
           blockedRailsUserIds: analysis.snapshot.blocked.railsUserIds,
+          blockListKeyMark: analysis.snapshot.blocked.keyMark,
           blockedLosses: built.proCrossCheck.blocked.access.losses,
         }),
       );
@@ -648,6 +651,10 @@ async function main() {
         keptForWriter: {
           reviewed: plan.keptForWriterSha256,
           now: built.writerPlans.kept.sha256,
+        },
+        keyMark: {
+          reviewed: plan.blockListKeyMark,
+          now: analysis.snapshot.blocked.keyMark,
         },
         ...(mode === "resume"
           ? {
@@ -804,6 +811,11 @@ async function main() {
         ? `access-delta: blocked_people ${blocked.count} left alone (sha256 ${blocked.sha256}), ${blocked.withRunningPlan} with a running plan, ${blocked.onPaidManagedTeams.count} on paid managed teams, ${blocked.activePro} active pro; ${blocked.lifted.count} more are lifted for their account`
         : "access-delta: blocked_people not checked, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY isn't set",
     );
+    if (blocked.noneMatches)
+      console.error(
+        `access-delta: block_list_no_match 0 people of the export are on the block list, which has ${blocked.entries} entries; ` +
+          (blocked.acceptedNoneMatches ? "accepted, the key was checked" : "check the key"),
+      );
     if (pass === "full") {
       console.error(
         `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.given} given, ${carried.unknownPlans.count} named plans the import doesn't know; ` +

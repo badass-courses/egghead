@@ -104,7 +104,7 @@ A kept account needs all of these:
 6. No second erasure of the address is recorded. If one is, the account is held as `kept_re_erased`, whatever the times say.
 7. A person has read the case and approved it. They also check for a second erasure that isn't recorded, because the plan can't see one.
 
-Rails doesn't record when an address moves. A finished change request is deleted, and `users.email` being unique shows only that the deleted account let go of the address at some point, perhaps long before. So the plan names what dates the move, as `moveProof`:
+Rails doesn't record when an address moves. A finished change request is deleted. An open one is deleted too when that member's password changes or their account is deleted, so a proof without a request never shows that nobody asked for the address earlier. And `users.email` being unique shows only that the deleted account let go of the address at some point, perhaps long before. So the plan names what dates the move, as `moveProof`:
 
 | `moveProof`               | What it means                                                                                                                                                                                                                                                                                        |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

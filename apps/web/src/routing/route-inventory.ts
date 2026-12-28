@@ -614,12 +614,12 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   // Sign-in and account.
   page("/login", "login.tsx", "/login", served("/login")),
   page("/logout", "logout.tsx", "/logout", served("/logout")),
-  page("/signup", "signup/index.tsx", "/signup", redirect("signup", "/login")),
+  page("/signup", "signup/index.tsx", "/signup", redirect("signup", "/pricing")),
   page(
     "/signup/[topic]",
     "signup/[topic].tsx",
     "/signup/react",
-    redirect("signup-topic", "/login"),
+    redirect("signup-topic", "/pricing"),
   ),
   page("/redirect", "redirect.tsx", "/redirect", redirect("post-login-redirect", "/")),
   page(
@@ -1258,6 +1258,12 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
   ),
   nextRedirect("/lessons/new", "legacyRoutes", "/lessons/new", retire("rails-lessons-new")),
   nextRedirect("/watch/:all*", "legacyRoutes", "/watch/123", retire("rails-watch")),
+  nextRedirect(
+    "/users/sign_up",
+    "legacyRoutes",
+    "/users/sign_up",
+    redirect("rails-sign-up", "/pricing"),
+  ),
   nextRedirect("/users/:all*", "legacyRoutes", "/users/sign_in", redirect("rails-users", "/login")),
   nextRedirect("/koudoku/:all*", "legacyRoutes", "/koudoku/subscriptions", retire("rails-koudoku")),
   nextRedirect("/admin/:all*", "legacyRoutes", "/admin/users", retire("rails-admin")),

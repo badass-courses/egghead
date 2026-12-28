@@ -9,6 +9,7 @@ import {
   planIsOver,
   type CarryRefusal,
 } from "../apps/web/src/access/bare-pro-carry";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import {
   projectionIds,
   simulateApply,
@@ -961,7 +962,7 @@ void describe("people on the list without a recent sign-in", () => {
     ]);
     const blocked: CbSnapshot = {
       ...EMPTY,
-      blocked: { checked: true, railsUserIds: [PERSON], liftedRailsUserIds: [] },
+      blocked: { ...NOBODY_BLOCKED, railsUserIds: [PERSON] },
     };
     for (const yes of [[OTHER], people]) {
       const result = load(long, { notSignedIn: yes }, blocked);
@@ -1041,7 +1042,7 @@ void describe("people on the list without a recent sign-in", () => {
     const everybody = [...people, "303", "304"];
     const onList: CbSnapshot = {
       ...onWriter(EMPTY),
-      blocked: { checked: true, railsUserIds: ["304"], liftedRailsUserIds: [] },
+      blocked: { ...NOBODY_BLOCKED, railsUserIds: ["304"] },
     };
     // 303 signed in yesterday, and their plan's writer says it ended.
     const lines = [

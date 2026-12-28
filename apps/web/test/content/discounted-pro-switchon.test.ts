@@ -143,9 +143,9 @@ async function refused(destination: string) {
   expect(ports.builder).not.toHaveBeenCalled();
   expect(ports.session).not.toHaveBeenCalled();
 }
-it("routes current subscribers to their subscription", async () => {
+it("routes current subscribers to the page that knows their subscription", async () => {
   ports.subscription.mockResolvedValue({ id: "existing" });
-  await refused("/thanks/subscription?existing=true");
+  await refused("/pricing?checkout=individual&plan=monthly");
 });
 it("routes imported access to courses", async () => {
   ports.covered.mockResolvedValue(true);

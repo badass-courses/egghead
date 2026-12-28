@@ -151,14 +151,16 @@ export const LEGACY_REDIRECTS = [
   { id: "egghead-for-teams", source: "/egghead-for-teams", destination: "/pricing" },
   { id: "pricing-email", source: "/pricing/email", destination: "/pricing" },
 
-  // Sign-in: Auth.js owns /login; Rails Devise and egghead-next signup pages go there.
-  { id: "signup", source: "/signup", destination: "/login" },
+  // Joining: the old sign-up pages lead to the plans. /login only lets members in.
+  { id: "signup", source: "/signup", destination: "/pricing" },
   // Native signup's own pages (/signup/checkout, /signup/thanks) are CourseBuilder routes.
   {
     id: "signup-topic",
     source: "/signup/:topic((?!(?:checkout|thanks)(?:/|$))[^/]+)",
-    destination: "/login",
+    destination: "/pricing",
   },
+  { id: "rails-sign-up", source: "/users/sign_up", destination: "/pricing" },
+  // Sign-in: Auth.js owns /login; Rails' other account pages go there.
   { id: "rails-users", source: "/users/:all*", destination: "/login" },
   { id: "post-login-redirect", source: "/redirect", destination: "/" },
 
