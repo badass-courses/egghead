@@ -58,9 +58,9 @@ const markRows = z.array(
  * marker may be there anyway, and then it holds its slot until it expires. Uses
  * only the reviewed token statements.
  *
- * Requests at the same moment can hit a database deadlock. MySQL undid that
- * statement, so nothing was written, and the claim starts again from the read
- * after a short random pause. No other failure is tried again.
+ * Requests at the same moment can hit a database deadlock. MySQL undid it, so that
+ * statement wrote nothing, and the claim starts again from the read after a short
+ * random pause. No other failure is tried again.
  *
  * Renewal is atomic per slot: an expired marker is removed only by a delete
  * conditioned on `expires <= now`, so a concurrent request can never delete the

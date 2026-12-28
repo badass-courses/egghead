@@ -663,8 +663,23 @@ describe("checkout link, sign-in link and payment note limit", () => {
     // A real deadlock, every time: eight requests wait to write the first marker while
     // another transaction holds it. That one is undone, all eight may go on at once,
     // and MySQL ends all but one of them.
+    const base = auth();
+    const execute = base.execute.bind(base);
+    let deadlocks = 0;
+    const counting = new Proxy(base, {
+      get: (target, property) =>
+        property === "execute"
+          ? (...args: Parameters<typeof execute>) =>
+              execute(...args).catch((error: unknown) => {
+                if (error instanceof Error && "code" in error && error.code === "ER_LOCK_DEADLOCK")
+                  deadlocks++;
+                throw error;
+              })
+          : Reflect.get(target, property),
+    });
     const burst = async (round: number) => {
       const email = `limit-deadlock-${round}-${RUN}@example.invalid`;
+      deadlocks = 0;
       await untilWaiting(0);
       const holder = await pool().getConnection();
       try {
@@ -674,20 +689,31 @@ describe("checkout link, sign-in link and payment note limit", () => {
           [sendWindowIdentifier("signin-link-send", await suppressionHmac(email, key)), now],
         );
         const answers = Promise.all(
-          Array.from({ length: 8 }, () => allowEmail(auth(), "signin", email, now)),
+          Array.from({ length: 8 }, () => allowEmail(counting, "signin", email, now)),
         );
         await untilWaiting(8);
         await holder.rollback();
-        return (await answers).filter(Boolean).length;
+        const allowed = (await answers).filter(Boolean).length;
+        // Without a deadlock this would prove nothing.
+        expect(deadlocks).toBeGreaterThan(0);
+        return allowed;
       } finally {
         await holder.rollback();
         holder.release();
       }
     };
-    const allowed = await mapInOrder(
-      Array.from({ length: 10 }, (_, round) => round),
-      burst,
-    );
+    // The requests are already running while this test holds the lock, which can take
+    // longer than the half second they have. The four tries still count.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    let allowed: number[];
+    try {
+      allowed = await mapInOrder(
+        Array.from({ length: 10 }, (_, round) => round),
+        burst,
+      );
+    } finally {
+      clock.mockRestore();
+    }
     expect(allowed).toEqual(Array.from({ length: 10 }, () => 3));
     const lines = warned.mock.calls.map(([line]) => String(line));
     expect(lines.filter((line) => line.includes("email-limit-unavailable"))).toEqual([]);
@@ -745,6 +771,18 @@ describe("checkout link, sign-in link and payment note limit", () => {
     expect(await allowEmail(failing("ECONNRESET", 1), "signin", other, now)).toBe(true);
     expect(asked).toHaveLength(2);
     expect(warned.mock.calls).toEqual([[line], [line], [line]]);
+
+    // Half a second after the first try no other one starts, however few there were.
+    warned.mockClear();
+    const late = failing("ER_LOCK_DEADLOCK", 1);
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(501);
+    try {
+      expect(await allowEmail(late, "signin", `late-${email}`, now)).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(asked).toEqual([tokenByIdentifier, createToken]);
+    expect(warned.mock.calls).toEqual([[line]]);
     warned.mockRestore();
   });
 
