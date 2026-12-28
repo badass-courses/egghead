@@ -781,7 +781,14 @@ describe("a provider this site doesn't have", () => {
     expect((await request("csrf")).status).toBe(200);
     expect((await request("providers")).status).toBe(200);
     expect((await request("nothing/google")).status).toBe(400);
-    await ["signin", "signout", "error", "verify-request"].reduce(async (previous, path) => {
+    await [
+      "signin",
+      "signout",
+      "error",
+      "verify-request",
+      "webauthn-options",
+      "webauthn-options/google",
+    ].reduce(async (previous, path) => {
       await previous;
       const response = await request(path);
       expect([path, response.headers.get("location")]).not.toEqual([path, `${BASE}/login`]);
@@ -822,6 +829,10 @@ const percentEncode = (value: string) =>
 it.each([
   ["as mailed", (link: URL) => link],
   ["with a slash at the end", (link: URL) => new URL(`${link.pathname}/${link.search}`, link)],
+  [
+    "with double slashes",
+    (link: URL) => new URL(`/api/auth//callback//postmark${link.search}`, link),
+  ],
   [
     "with every character of the query encoded",
     (link: URL) => {

@@ -42,15 +42,23 @@ let offered: ReadonlySet<string> | undefined;
 /**
  * Whether Auth.js offers a provider of exactly this name; it compares the raw
  * path segment, case and all. Auth.js is asked once, so there is no second list
- * to keep. If it can't say, every request goes on to it as before.
+ * to keep. Only a real list is remembered: without one, the request goes on to
+ * Auth.js as before, and the next request asks again.
  */
 async function isOffered(request: Request, name: string) {
   if (!offered) {
-    const providers = new NextRequest(new URL("/api/auth/providers", request.url));
-    const answer = await authGet(providers).catch(() => undefined);
-    if (!answer?.ok) return true;
-    const names: unknown = await answer.json();
-    offered = new Set(Object.keys(Object(names)));
+    try {
+      const url = new URL("/api/auth/providers", request.url);
+      const answer = await authGet(new NextRequest(url));
+      if (!answer.ok) return true;
+      const list: unknown = await answer.json();
+      if (typeof list !== "object" || list === null || Array.isArray(list)) return true;
+      const names = Object.keys(list);
+      if (names.length === 0) return true;
+      offered = new Set(names);
+    } catch {
+      return true;
+    }
   }
   return offered.has(name);
 }

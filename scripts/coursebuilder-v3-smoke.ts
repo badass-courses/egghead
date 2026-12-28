@@ -116,7 +116,8 @@ assert.deepEqual(
   { builder: webAuth, override: webAuth },
   "every next-auth and @auth/core pin must equal apps/web's; change them together",
 );
-// The pins alone don't show it: any other package may bring its own older copy.
+// The pins alone don't show it: any other package may ask for its own older
+// version. This proves exactly one version, not one installed copy.
 const lockedVersions = (name: string) => {
   const versions = rootFile("pnpm-lock.yaml")
     .split("\n")
@@ -127,7 +128,9 @@ const lockedVersions = (name: string) => {
 assert.deepEqual(
   { nextAuth: lockedVersions("next-auth"), core: lockedVersions("@auth/core") },
   { nextAuth: [webAuth.nextAuth], core: [webAuth.core] },
-  "pnpm-lock.yaml must hold one version each of next-auth and @auth/core",
+  "pnpm-lock.yaml must hold exactly one version of next-auth and one of @auth/core",
 );
-console.log(`next-auth ${webAuth.nextAuth} is the only one, with @auth/core ${webAuth.core}`);
+console.log(
+  `Exactly one version of each: next-auth ${webAuth.nextAuth}, @auth/core ${webAuth.core}`,
+);
 console.log("CourseBuilder v3 auth and form boundaries passed (offline)");
