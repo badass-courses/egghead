@@ -24,6 +24,8 @@ export type SignupCheckoutSelection = {
   readonly plan: ProInterval | null;
   readonly origin: string;
   readonly country: string;
+  /** Where Stripe's page leads back to. Not part of the order: see openSignupSession. */
+  readonly returnTo?: string | null | undefined;
 };
 
 export type OpenedSignupSession = {
@@ -122,7 +124,7 @@ export async function continueSignupCheckout(
     /** The posted offer checked again now (startSignupQuote): its quote,
      * `changed`, or null with no discount posted. */
     readonly offer?: SignupQuote | "changed" | null;
-    /** The lesson or course they came from, for a new email this click sends. */
+    /** The lesson or course they came from, for Stripe's page or a new email. */
     readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
@@ -151,7 +153,7 @@ export async function continueSignupCheckout(
     });
     return { kind: "check_email" };
   }
-  const opened = await deps.open(claimed, input.selection);
+  const opened = await deps.open(claimed, { ...input.selection, returnTo: input.returnTo });
   if (opened.kind === "refused") return opened;
   return { kind: "redirect", url: opened.session.url };
 }
@@ -460,7 +462,8 @@ const CREATE_SETTLE_SECONDS = 60;
  *   was created under it, so begin a new attempt, but only while it is still
  *   unpinned (r3 p1); otherwise wait. A pinned order is replayed under the
  *   attempt's own idempotency key with its reserved expiry, so Stripe returns
- *   the original session. A changed discount, or an expiry too near for Stripe
+ *   the original session. Only the lesson to go back to isn't pinned: if this
+ *   click has another one, the builder finds the original page. A changed discount, or an expiry too near for Stripe
  *   to accept a create, looks up the original session instead.
  */
 export async function openSignupSession(

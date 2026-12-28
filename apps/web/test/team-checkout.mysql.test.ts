@@ -143,6 +143,7 @@ const fixture = vi.hoisted(() => ({
   send: vi.fn(),
   subscription: vi.fn(),
   route: vi.fn(),
+  paidRoute: vi.fn(),
 }));
 vi.mock("../src/db/auth-database", () => ({
   getAuthMysqlPool: () => {
@@ -162,10 +163,15 @@ vi.mock("../src/subscriptions/catalog", () => ({
   getActiveMembershipProduct: fixture.product,
 }));
 // The legacy index is empty here, so a real route would send every buyer to Rails.
-vi.mock("../src/signup/signup-route", async (original) => ({
-  ...(await original<object>()),
-  resolveMembershipIdentity: fixture.route,
-}));
+vi.mock("../src/signup/signup-route", async (original) => {
+  const real = await original<typeof import("../src/signup/signup-route")>();
+  fixture.paidRoute.mockImplementation(real.resolvePaidSignupRoute);
+  return {
+    ...real,
+    resolveMembershipIdentity: fixture.route,
+    resolvePaidSignupRoute: fixture.paidRoute,
+  };
+});
 vi.mock("@egghead/core/egghead-catalogue", () => ({
   EGGHEAD_STRIPE_CATALOGUE: { products: ["prod_syntheticPro"], prices: [] },
 }));
@@ -6341,4 +6347,335 @@ it("opens a signed-out buyer's second plan only while our own rows say it's thei
   await f.pool.query("DELETE FROM egghead_MerchantCustomer WHERE identifier=?", [f.customerId]);
   await refuses();
   expect(f.portalAsked).toHaveLength(1);
+});
+
+// The lesson someone came from, all the way to their welcome mail. The rows, delivery,
+// the mail's text and builder's own rules are real. Stripe, Postmark and the network
+// hop are fakes, and so is routing's answer: this database has no account lookup table.
+async function newBuyer() {
+  const price = { ...proFixturePrice("annual"), livemode: true };
+  const key = randomBytes(32).toString("hex");
+  const id = randomBytes(12).toString("hex");
+  const email = `lesson-${id}@example.invalid`;
+  const customerId = `cus_lesson${id}`;
+  const sessionId = `cs_live_lesson${id}`;
+  const sub = `sub_lesson${id}`;
+  const now = Math.floor(Date.now() / 1000);
+  const cents = proSeatCents("annual", 1);
+  const env: Record<string, string> = {
+    EGGHEAD_PRO_PRODUCT: price.product,
+    EGGHEAD_PRO_ANNUAL_PRICE: price.id,
+    SUBSCRIPTION_BUILDER_HMAC_KEY: key,
+    EGGHEAD_MEMBERSHIP_ADAPTER: "1",
+    EGGHEAD_MEMBERSHIP_SALES: "1",
+    EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+  };
+  for (const [name, value] of Object.entries({
+    ...env,
+    EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+    NEXT_PUBLIC_APP_URL: MEMBERSHIP_ORIGIN,
+    AUTH_URL: MEMBERSHIP_ORIGIN,
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "egghead <fixture@example.invalid>",
+  }))
+    vi.stubEnv(name, value);
+
+  const at = {
+    /** The page opens, but its answer never arrives. */
+    loseAnswer: false,
+    /** They pay on it: by now, or as another click asks for it again. */
+    paid: false,
+    paysMeanwhile: false,
+  };
+  /** Every order that reached Stripe's page, as it was asked for. */
+  const asked: URLSearchParams[] = [];
+  let customerMetadata: Record<string, string> = {};
+  let page: Record<string, unknown> | null = null;
+  const customer = () => ({
+    id: customerId,
+    object: "customer",
+    email,
+    livemode: true,
+    balance: 0,
+    metadata: customerMetadata,
+  });
+  const subscription = () => ({
+    id: sub,
+    customer: customerId,
+    livemode: true,
+    status: "active",
+    created: now,
+    cancel_at_period_end: false,
+    metadata: page?.["metadata"],
+    items: {
+      has_more: false,
+      data: [{ quantity: 1, price, current_period_end: now + 365 * 86400 }],
+    },
+  });
+  /** Stripe's own record of the page, now. */
+  const current = () => ({
+    ...page,
+    ...(at.paid
+      ? { status: "complete", payment_status: "paid", subscription: sub, url: null }
+      : {}),
+  });
+  async function create(request: Request) {
+    const form = new URLSearchParams(await request.text());
+    asked.push(form);
+    const [first] = asked;
+    assert.ok(first);
+    expect(request.headers.get("idempotency-key")).toMatch(/^egghead-signup-checkout:.+:1$/);
+    // Stripe answers a known key only for exactly the same request.
+    if (first.toString() !== form.toString())
+      return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
+    // A repeat gets the first answer again: still "open", whatever happened since.
+    page ??= {
+      ...completedSubscriptionCheckout.data.object,
+      id: sessionId,
+      object: "checkout.session",
+      livemode: true,
+      status: "open",
+      mode: "subscription",
+      payment_status: "unpaid",
+      payment_intent: null,
+      payment_method_types: ["card"],
+      currency: "usd",
+      amount_subtotal: cents,
+      amount_total: cents,
+      customer: customerId,
+      subscription: null,
+      invoice: null,
+      created: now,
+      client_reference_id: form.get("client_reference_id"),
+      metadata: tagsOf(form, "metadata"),
+      expires_at: Number(form.get("expires_at")),
+      success_url: form.get("success_url"),
+      cancel_url: form.get("cancel_url"),
+      url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+    };
+    if (at.loseAnswer) {
+      at.loseAnswer = false;
+      throw new TypeError("synthetic lost answer");
+    }
+    if (at.paysMeanwhile) at.paid = true;
+    return Response.json(page);
+  }
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const path = url.pathname.replace("/v1/", "");
+      const expands = (field: string) =>
+        [...url.searchParams].some(([name, value]) => name.startsWith("expand") && value === field);
+      if (path === "checkout/sessions" && request.method === "POST") return create(request);
+      if (path === "checkout/sessions") return stripeList(page ? [current()] : []);
+      if (path === `checkout/sessions/${sessionId}`)
+        return Response.json({
+          ...current(),
+          ...(expands("customer") ? { customer: customer() } : {}),
+          ...(expands("subscription") ? { subscription: subscription() } : {}),
+        });
+      if (path === `prices/${price.id}`) return Response.json(price);
+      if (path === `products/${price.product}`)
+        return Response.json({ ...proFixtureProduct, livemode: true });
+      if (path === "customers" && request.method === "POST") {
+        customerMetadata = tagsOf(new URLSearchParams(await request.text()), "metadata");
+        return Response.json(customer());
+      }
+      if (path === "customers" || path === "customers/search")
+        return stripeList(Object.keys(customerMetadata).length ? [customer()] : []);
+      if (path === `customers/${customerId}`) return Response.json(customer());
+      if (path === "subscriptions") return stripeList(at.paid ? [subscription()] : []);
+      if (path === `subscriptions/${sub}`) return Response.json(subscription());
+      if (path === "invoices") return stripeList([]);
+      throw new Error(`Unexpected Stripe request: ${request.method} ${path}`);
+    },
+  );
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: key,
+  });
+  const stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+  paymentsAdapter.stripe = stripe;
+  fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
+  sellOnly(paymentsAdapter, price, "annual");
+  fixture.subscription.mockImplementation(async (_provider: unknown, subId: string) =>
+    stripe.subscriptions.retrieve(subId),
+  );
+  const mails: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (!url.startsWith("https://builder.egghead.io/")) {
+      expect(new URL(url).hostname).toBe("api.postmarkapp.com");
+      const mail: unknown = await new Request(url, init).json();
+      const { To, TextBody } = z.object({ To: z.string(), TextBody: z.string() }).parse(mail);
+      expect(To).toBe(email);
+      mails.push(TextBody);
+      return Response.json({});
+    }
+    return handleMembershipRequest(new Request(url, init), MEMBER_PATH, async () => stripe, {
+      ...env,
+      VERCEL_ENV: "production",
+      VERCEL_PROJECT_ID: "prj_OtARiXifs2peRMefbLqjN0PxguRg",
+      STRIPE_SECRET_TOKEN: "sk_live_synthetic",
+    });
+  });
+  const db = getMembershipDatabase();
+  const identityHmac = await signupIdentityHmac(email);
+  /** They confirm the address from a lesson, and click Continue in the mail. */
+  async function click(returnTo: string | null = null) {
+    const link = await issueSignupCheckoutLink(db, {
+      identityHmac,
+      emailNormalized: email,
+      now: new Date(),
+    });
+    assert.equal(link.kind, "issued");
+    return continueSignupCheckout(
+      {
+        linkToken: link.linkToken,
+        returnTo,
+        selection: {
+          priceId: `${PRO_PRODUCT}-annual`,
+          quotedCents: String(cents),
+          plan: "annual",
+          origin: MEMBERSHIP_ORIGIN,
+          country: "US",
+        },
+      },
+      {
+        ...runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN),
+        route: async () => ({ kind: "cb_new" }),
+      },
+    );
+  }
+  return {
+    at,
+    asked,
+    click,
+    mails,
+    page: { kind: "redirect", url: `https://checkout.stripe.com/c/pay/${sessionId}` },
+    /** Stripe's own record has whatever address the test puts there. */
+    readdress: (success_url: unknown) => Object.assign(page ?? {}, { success_url }),
+    /** They pay, and web's delivery runs. */
+    async pay() {
+      at.paid = true;
+      fixture.paidRoute.mockResolvedValueOnce({ kind: "cb_new" });
+      const result = await runCheckoutCreation(
+        {
+          ...completedSubscriptionCheckout,
+          id: `evt_${id}`,
+          created: now,
+          object: "event",
+          livemode: true,
+          // The webhook drops both addresses from the event before it is stored.
+          data: { object: { ...current(), success_url: "", cancel_url: null } },
+        },
+        {
+          run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+          sendEvent: async () => ({ ids: ["fixture"] }),
+          waitForEvent: async () => {
+            throw new Error("Unexpected wait");
+          },
+        },
+        randomUUID(),
+      );
+      return result;
+    },
+    /** Where the one welcome mail's link leads. */
+    welcomedTo() {
+      expect(mails).toHaveLength(1);
+      const link = new URL(/https:\S+/.exec(mails[0] ?? "")?.[0] ?? "");
+      expect(link.origin + link.pathname).toBe(MEMBERSHIP_ORIGIN + "/signin/link");
+      return link.searchParams.get("next");
+    },
+  };
+}
+
+/** The lesson in both addresses of one order. */
+const back = (form: URLSearchParams) =>
+  [form.get("success_url"), form.get("cancel_url")].map((address) =>
+    new URL(address ?? "").searchParams.get("returnTo"),
+  );
+
+describe("a new member's way back to the lesson they came from", () => {
+  it("goes to Stripe's page, and from there into the welcome mail", async () => {
+    const f = await newBuyer();
+    expect(await f.click("/lessons/first")).toEqual(f.page);
+    expect(f.asked.map(back)).toEqual([["/lessons/first", "/lessons/first"]]);
+    expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+    expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  it("without a lesson, everything stays as it was", async () => {
+    const f = await newBuyer();
+    expect(await f.click()).toEqual(f.page);
+    expect(f.asked.map(back)).toEqual([[null, null]]);
+    expect(await f.pay()).toMatchObject({ status: "active" });
+    expect(f.welcomedTo()).toBe("/");
+  });
+
+  it.each([
+    ["missing", null],
+    ["someone else's", "https://elsewhere.example/signup/thanks?returnTo=%2Flessons%2Ffirst"],
+    ["unreadable", "not an address"],
+  ])(
+    "a paid page whose address is %s still gives the seat and today's mail",
+    async (_name, address) => {
+      const f = await newBuyer();
+      await f.click("/lessons/first");
+      f.readdress(address);
+      expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/");
+    },
+  );
+
+  it("the answer got lost and they come back from another lesson: the page they have, and its lesson", async () => {
+    const f = await newBuyer();
+    f.at.loseAnswer = true;
+    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+    expect(await f.click("/lessons/second")).toEqual(f.page);
+    // The second lesson is refused under the same key, then the first request goes again.
+    expect(f.asked.map(back)).toEqual([
+      ["/lessons/first", "/lessons/first"],
+      ["/lessons/second", "/lessons/second"],
+      ["/lessons/first", "/lessons/first"],
+    ]);
+    await f.pay();
+    expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  it("they pay on that page as the click from another lesson arrives: already paid, no second page", async () => {
+    const f = await newBuyer();
+    f.at.loseAnswer = true;
+    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+    f.at.paysMeanwhile = true;
+    expect(await f.click("/lessons/second")).toEqual({ kind: "refused", reason: "already-paid" });
+    expect(f.asked.map(back)).toEqual([
+      ["/lessons/first", "/lessons/first"],
+      ["/lessons/second", "/lessons/second"],
+      ["/lessons/first", "/lessons/first"],
+    ]);
+    // Their one order is delivered as ever, with its own lesson.
+    expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+    expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  it("they had already paid on it: the running plan stops the click before builder is asked", async () => {
+    const f = await newBuyer();
+    f.at.loseAnswer = true;
+    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+    f.at.paid = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await f.click("/lessons/second")).toEqual({
+        kind: "refused",
+        reason: "billing-elsewhere",
+      });
+    } finally {
+      warn.mockRestore();
+    }
+    expect(f.asked).toHaveLength(1);
+  });
 });

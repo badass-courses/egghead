@@ -155,6 +155,7 @@ function openLiveSession(
       : {}),
     expiresAt: body.expiresAt,
     action: "signup-checkout",
+    ...(body.returnTo ? { returnTo: body.returnTo } : {}),
     signupIntentId: claimed.intentId,
     attempt: claimed.attempt,
     email: claimed.emailNormalized,
@@ -315,6 +316,7 @@ export function signupSessionPorts(
   store: SignupAttemptStore,
   terms?: DiscountTerms,
   readers: () => LapsedReturnerReaders = runtimeLapsedReturnerReaders,
+  returnTo: string | null = null,
 ): SignupSessionPorts {
   const stripe = services.payments.stripe;
   const live = services.configuration.live;
@@ -325,6 +327,8 @@ export function signupSessionPorts(
     create: async (owner, order, expiresAt) => {
       // Everything here comes from the pinned order and reserved expiry or is
       // fixed, so a replay sends the same request under the same idempotency key.
+      // The lesson to go back to is this click's own: the builder sorts out a
+      // replay with another one.
       // A full-price replay must omit the new click's discount entirely.
       const offer = order.discountKey ? terms : undefined;
       if (
@@ -344,6 +348,7 @@ export function signupSessionPorts(
         stripePriceId: order.stripePriceId,
         origin,
         signupIntentId: owner.intentId,
+        ...(returnTo ? { returnTo } : {}),
       };
       try {
         const created = live
@@ -459,7 +464,15 @@ export async function openSignupCheckout(
   return openSignupSession(
     claimed,
     found.order,
-    signupSessionPorts(services, claimed.intentId, selection.origin, store, found.terms),
+    signupSessionPorts(
+      services,
+      claimed.intentId,
+      selection.origin,
+      store,
+      found.terms,
+      undefined,
+      selection.returnTo,
+    ),
   );
 }
 
