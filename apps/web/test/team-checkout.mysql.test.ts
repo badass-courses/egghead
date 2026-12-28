@@ -900,7 +900,7 @@ async function start(
   }
   /** The builder's own catalogue read fails, after web's checks and before the pin. */
   function breakBuilderCatalogue() {
-    fixture.product.mockResolvedValueOnce(catalogue).mockResolvedValueOnce(undefined);
+    fixture.product.mockResolvedValueOnce(catalogue.product).mockResolvedValueOnce(undefined);
   }
   /** A day passes for the buyer's current attempt, well past the 23-hour replay window. */
   async function ageAttempt() {
