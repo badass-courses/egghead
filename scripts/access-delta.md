@@ -219,7 +219,13 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 `access:delta:rollback` gives people back the access they had before the import. It works in batches of `--batch-size` rows (default 10), one transaction each, because PlanetScale ends a transaction after 20 seconds.
 
-**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs. Then set these in one shell, the way the import had them when it was applied:
+**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs.
+
+**No lift from the block list while an undo runs.** Tell whoever applies lifts (`returned:lift --command apply`) that you start, and again when the undo has ended with 0 or 2. Until then nobody applies one, also not between two runs. The undo starts by ending the seats the import opened for people on the list, and it doesn't open one again when they come off it later. A lift from a sign-in changes nothing here, because it names no Rails account.
+
+**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat, and the undo may not list it. The next import opens the seat again, if Rails still has them in that team. Don't open it by hand.
+
+Then set these in one shell, the way the import had them when it was applied:
 
 ```sh
 OUT="$WORK/flip"        # the --out folder of the import you want to undo

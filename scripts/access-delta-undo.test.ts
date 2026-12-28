@@ -2291,6 +2291,50 @@ void describe(
       assert.equal((await access()).get("p1")?.size, 1);
     });
 
+    const liftBlocks = (railsUserId: string) =>
+      query(
+        "UPDATE egghead_ErasureSuppression SET liftedAt = ?, railsReturnedAt = ?, railsReturnedUserId = ?",
+        [PAST, PAST, railsUserId],
+      );
+
+    void test("somebody lifted between a look and its batch keeps their seat in a team in use", async () => {
+      const shared = {
+        egghead_User: [person("p1")],
+        egghead_Organization: [team("t1")],
+      };
+      const closed = seat("s1", "p1", "t1", false);
+      const cases: [string, readonly Row[]][] = [
+        ["the import added the seat", []],
+        ["the import opened it again", [closed]],
+      ];
+      await cases.reduce(async (previous, [what, seats]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(
+          { ...shared, egghead_OrganizationMembership: seats, egghead_Entitlement: [] },
+          {
+            ...shared,
+            egghead_OrganizationMembership: [seat("s1", "p1", "t1")],
+            egghead_Entitlement: [],
+          },
+        );
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+        );
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          // The first look is done, and no batch has been written.
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual([start.blockedPeople, start.open.close], [["p1"], 1], what);
+        assert.deepEqual([progress.written, progress.blocked, leftIn(end)], [0, [], ["s1 in_use"]]);
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
     void test("a row of somebody blocked that stays after all is no longer called put back", async () => {
       const shared = {
         egghead_User: [person("p1")],
