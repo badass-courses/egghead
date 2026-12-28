@@ -213,6 +213,16 @@ describe.skipIf(!mysqlUrl)("refreshing egghead.io after a save, on MySQL", () =>
     ]);
   });
 
+  it.each([400, 401, 404])("says so when egghead.io refuses (%s)", async (status) => {
+    answer = status;
+    refreshWeb(["alone"]);
+    await mocks.after.mock.calls[0]?.[0]();
+    expect(requests).toHaveLength(1);
+    expect(logs).toEqual([
+      [JSON.stringify({ event: "builder_web_refresh_failed", requests: 1, missed: 1 })],
+    ]);
+  });
+
   it("does it after the answer, and a failure is one line that doesn't reach the save", async () => {
     refreshWeb(["alone"]);
     expect(statements).toEqual([]);
