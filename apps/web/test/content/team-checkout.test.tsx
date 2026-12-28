@@ -511,9 +511,11 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
   const fields = form();
   fields.set("email", "Guest@example.test");
   fields.set("confirmed", "1");
+  fields.set("press", "one-press-of-the-button");
   await expect(startNativeSignup(fields)).rejects.toThrow("/pricing/check-email");
   expect(f.defer.mock.calls[0]?.[0]).toMatchObject({
     emailNormalized: "guest@example.test",
+    press: "one-press-of-the-button",
     team: choice,
   });
   const input = {
