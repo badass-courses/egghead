@@ -341,6 +341,9 @@ it.each([
 ])(
   "a button in an old tab sells nothing to a subscriber, and says why: %s",
   async (_when, status, access, says) => {
+    // Only there does the plain page sell, too.
+    apex();
+    mocks.headers.mockResolvedValue(new Headers({ host: "egghead.io" }));
     mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
     mocks.current.mockResolvedValue({ id: "own", status });
     mocks.coverage.mockResolvedValue(access);
