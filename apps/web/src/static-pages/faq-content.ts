@@ -1,4 +1,5 @@
-// Copied verbatim from egghead-next src/pages/faq.mdx at 992ec9a1.
+// Copied from egghead-next src/pages/faq.mdx at 992ec9a1. The content owner approved
+// new answers on December 27, 2026; test/content/approved-wording.test.ts holds them.
 // The MDX layout wrapper is dropped. FAQ <h3 id> anchors become "### Question {#id}".
 // Change the copy only with the content owner's approval.
 
@@ -8,9 +9,7 @@ export const faqMarkdown = `## Billing
 
 ### What payment methods are accepted? {#payment-methods}
 
-Currently, we only accept payment via credit card for individual memberships and teams consisting of less than 30 members.
-
-We do not accept PayPal.
+We accept credit and debit cards. We don't accept PayPal. Teams of 30 or more can also ask us about paying by invoice.
 
 ### Can I pay through invoice? {#pay-invoice}
 
@@ -18,17 +17,15 @@ If you are purchasing for a team of 30+ members, please contact us at support@eg
 
 ### Do you have payment plans available for an annual memberships? {#payment-plans}
 
-We don’t offer payment plans. If you’re able, you can start out with a monthly or quarterly plan and then upgrade to an annual membership in the future.
+We don't offer payment plans. You can start with a monthly or quarterly membership. If you'd like to move to annual later, email support@egghead.io and we'll help.
 
 ### Where can I find my invoices? {#find-invoice}
 
-Once you’re logged in, you can view and download all your invoices directly from here: [https://egghead.io/invoices](https://egghead.io/invoices)
-
-From there, you can also add any required information to the "Prepared for" section of each invoice.
+Open [your profile](https://egghead.io/profile) and click "Manage Membership". Your past invoices are on that page. If you don't see the button, or you need a company name, address or tax number on an invoice, email support@egghead.io from your egghead address.
 
 ### Renewal cost from year-to-year {#renewal-cost}
 
-Your membership price will be locked in at the time you purchase, and will continue to renew at that price each billing cycle unless/until you cancel it.
+Your membership renews at the price you signed up for, unless you cancel. If you bought with a discount that covers only your first payment or a set time, it renews at the regular price after that. The pricing page shows this before you pay.
 
 ### Can I get a refund for a new membership or a recent renewal charge? {#refund-recent-charge}
 
@@ -48,20 +45,21 @@ Yes, all memberships will automatically renew at the end of each billing period 
 
 ### Can I cancel my membership? {#cancel-membership}
 
-Yes, you can cancel your membership at any time before your next renewal date to prevent it from automatically renewing. When you cancel, your membership will remain active until your renewal date but will not renew at that time.
+Yes, at any time. You keep your membership until the end of the time you've paid for, and it won't renew.
 
-If you’d like to cancel, you can do that from your account profile by following the steps below:
+1. Open [your profile](https://egghead.io/profile)
+2. Click "Manage Membership" to open your billing page on Stripe
+3. Cancel your plan there
 
-1. Click the "Manage Your Membership" button to open your Stripe billing screen
-2. Click the "Cancel Plan" button to the right of your current plan
+If your last payment didn't go through, canceling ends your membership right away. If you don't see the button, email support@egghead.io and we'll cancel it for you.
 
-### Is parity pricing available? {#ppp}
+### Is regional pricing available? {#ppp}
 
-If we offer parity pricing in your area, it will automatically show up on the pricing page. You'll see the discount offer under the standard pricing area, with the discount specific to your country listed. You must select the offer to have it applied at checkout. Please note, this is automated based on the IP address of the computer you are using to make the purchase.
+Yes, in some countries. If yours has it, the offer shows under the regular price on the pricing page. Pick it there before you subscribe. We go by the location of the network you're on when you buy.
 
-### Are there any limitations with parity pricing? {#ppp-limatations}
+### Are there any limitations with regional pricing? {#ppp-limatations}
 
-Yes, the specific terms and conditions are listed with the parity discount offer that is displayed on the pricing page.
+Regional pricing is for one person, not for teams, and it can't be combined with another discount. If you already have a membership, you can't switch it to the regional price.
 
 ### Do you offer gift memberships? {#gifts}
 
@@ -69,59 +67,49 @@ No.
 
 ### Do you offer any discounts? {#discounts}
 
-We provide parity pricing discounts for some regions, but we don’t offer any other form of discount. However, we do have sale events periodically throughout the year where you can purchase a membership at a discounted price.
+We run sales during the year, and the sale price shows on the pricing page. We also offer regional pricing in some countries. We don't have other discounts.
 
 ### Are there free courses available? {#free-courses}
 
-Yes, there are some courses that are free to access for all. They are designated as a “Community Resource,” which means the instructor of the lesson requested it to be open to the public. You can use the [search page](https://egghead.io/q) to filter out free courses.
+Yes, some lessons are free for everyone. They're marked "Free" on the [search page](https://egghead.io/q).
 
 ## Team Plans
 
 ### Do you offer team plans? {#team-plans}
 
-Yes, you can purchase a team plan from the pricing page. Just select the number of seats required before you proceed to purchase. Learn more about team plans [here](https://egghead.io/egghead-for-teams).
+Yes. Choose Team Pro on the [pricing page](https://egghead.io/pricing), then enter how many seats you need.
 
 ### What is included with a team plan? {#team-plan-features}
 
-A team plan allows you to have a single account with multiple team members and one account administrator. With a team plan, you can switch members in and out of the team throughout the year as many times as you'd like, as well as increase/decrease the total size of your team at any time.
+One person manages the plan and everyone gets their own account. You can swap members in and out as often as you like. To add or remove seats, email support@egghead.io.
 
 ### Is there a minimum/maximum number of members required for a team plan? {#team-plan-reqs}
 
-No, team plans can consist of a single member or as many members as needed. We do offer bulk discounts based on the team size. Those are calculated automatically, and you can see the discount you’ll receive by entering the number of seats needed on the pricing page.
+A team plan starts at 2 seats, including yours, and you can buy up to 100 on the pricing page. For more, email support@egghead.io. The price per seat goes down as the team grows, and you'll see your total before you pay.
 
 ### Can I change the team administrator? {#change-team-admin}
 
-Yes, you can change the team administrator at any time from your team management page.
+Yes. Email support@egghead.io from the current administrator's address and tell us who should take over. If they've left, write to us from your company address and we'll check it another way.
 
 ### How do I add/remove members? {#add-remove-team-member}
 
-You can manage your team from the team management page in your administrator account. You can remove team members directly but will need to send an invitation to add new team members.
+Go to [your team page](https://egghead.io/team). You can remove people there, and invite new ones by email or with a link.
 
 ## Account
 
 ### How do I log in? {#log-in}
 
-You can log in by requesting a login link from the [Sign In page](https://egghead.io/login). We also allow GitHub authentication, if you'd prefer an alternative option. You can set that up from your account profile.
+Enter your email on the [Sign In page](https://egghead.io/login) and we'll send you a link.
 
 ### Can I use GitHub to log in? {#log-in-with-github}
 
-Yes, you can set up GitHub authentication from your account profile by following the steps below:
-
-1. Click your name and avatar in the upper right corner of any page to open your account profile
-2. Click the "Connect your GitHub account" button under the "Connect to GitHub" section of your profile
+Not right now. Use an email link from the Sign In page.
 
 ### Can I delete my account? {#delete-account}
 
-Yes, you can delete your account from your [profile here](https://egghead.io/user/profile).
+Yes. Email support@egghead.io from your egghead address and ask us to delete your account. If you have a membership, we cancel it first, and your access ends with the account. It can take up to 10 days, and we'll write to you when it's done.
 
 ### Can I change my account email address? {#change-email}
 
-Yes, you can change your account email address from your profile by following the steps below:
-
-1. Click your name in the header to open your account profile
-2. Click the "Edit" button
-3. Enter your new email address in the "Email" text box
-4. Click the "Submit" button
-
-You will receive an email with a link to confirm the update - click that to complete the change.
+Yes. Email support@egghead.io from your current address and tell us the new one. If you can't get into the old address, tell us that and we'll check it's you another way.
 `;

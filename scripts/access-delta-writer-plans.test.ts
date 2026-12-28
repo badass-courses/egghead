@@ -531,7 +531,15 @@ void describe("a mapped plan the export doesn't have", () => {
         rulings: { [PLAN]: "writer" },
       });
       assert.equal(hasPro(ruled.after, NOW), false);
-      assert.deepEqual(failures(ruled), []);
+      // The ruling settles the plan. That somebody active has no access is its own question.
+      const list = receipt(ruled).proCrossCheck.activeWithoutAccess;
+      assert.deepEqual(
+        list.people.map((person) => person.railsUserId),
+        [PERSON],
+      );
+      assert.equal(failures(ruled).length, 1);
+      assert.match(failures(ruled).join(), /--accept-active-without-access/);
+      assert.deepEqual(failures(ruled, { acceptActiveWithoutAccess: list.sha256 }), []);
     }
     const open = run([elsewhere], written(at(200)), { people, pro: [PERSON] });
     assert.equal(hasPro(open.after, NOW + 300 * DAY), false, "it ends when the plan does");

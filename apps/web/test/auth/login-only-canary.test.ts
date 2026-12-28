@@ -15,6 +15,10 @@ import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 const fixture = vi.hoisted(() => ({
   users: new Map<string, Record<string, unknown>>(),
   tokens: new Map<string, Record<string, unknown>>(),
+  // The link limit's markers, apart from the tokens: several share an
+  // identifier, so each is kept under the table's own (identifier, token) key.
+  marks: new Map<string, { identifier: string; token: string; expires: Date }>(),
+  failMarks: false,
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
   sql: new Array<{
@@ -118,6 +122,28 @@ vi.mock("mysql2/promise", () => ({
         if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
+        const [identifier, slot, at] = values;
+        if (typeof identifier === "string" && identifier.includes("-link-send:")) {
+          if (fixture.failMarks) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+          const key = `${identifier} ${String(slot)}`;
+          if (sql.startsWith("select "))
+            return [
+              [...fixture.marks.values()]
+                .filter((mark) => mark.identifier === identifier)
+                .map((mark) => ({
+                  token: mark.token,
+                  expires: mark.expires.toISOString().replace("T", " ").replace("Z", ""),
+                })),
+              [],
+            ];
+          if (typeof slot !== "string" || !(at instanceof Date)) throw new Error("Not a marker");
+          const held = fixture.marks.get(key);
+          if (sql.startsWith("delete ")) {
+            if (held && held.expires <= at) fixture.marks.delete(key);
+          } else if (held) throw Object.assign(new Error("duplicate"), { code: "ER_DUP_ENTRY" });
+          else fixture.marks.set(key, { identifier, token: slot, expires: at });
+          return [{ affectedRows: 1 }, []];
+        }
         if (sql.includes("from `egghead_ErasureSuppression`")) {
           if (!(reader && fixture.staleReader) && fixture.suppressed.has(String(values[0])))
             rows = [{ hmac: values[0] }];
@@ -236,6 +262,8 @@ beforeEach(async () => {
   vi.resetModules();
   fixture.users.clear();
   fixture.tokens.clear();
+  fixture.marks.clear();
+  fixture.failMarks = false;
   fixture.sessions.clear();
   fixture.suppressed.clear();
   fixture.sql.length = 0;
@@ -1891,6 +1919,49 @@ it("an abort during the response bucket discards deferred issuance", async () =>
   expect(fixture.tokens.size).toBe(0);
   expect(sent).toHaveLength(0);
 });
+for (const entry of ["public", "own form"] as const)
+  it(`${entry}: a member gets three sign-in links in 15 minutes, the last still works, and the page never changes`, async () => {
+    const ask = async (email = MEMBER) => {
+      const answer =
+        entry === "public" ? (await signIn(email)).headers.get("location") : await ownForm(email);
+      await flushAfter();
+      return answer;
+    };
+    const first = await ask();
+    const others = [await ask(MEMBER.toUpperCase()), await ask()];
+    expect(sent).toHaveLength(3);
+    const link = capturedLink();
+    expect(logs).toEqual([]);
+    // One too many: the same answer, no mail and no new link.
+    const { size } = fixture.tokens;
+    others.push(await ask());
+    expect(sent).toHaveLength(3);
+    expect(fixture.tokens.size).toBe(size);
+    for (const other of others) expect(other).toEqual(first);
+    expect(logs).toEqual([
+      ['[egghead-subscriptions] warning=email-limit-reached {"kind":"signin"}'],
+    ]);
+    // An address with no account leaves nothing behind.
+    await ask(UNKNOWN);
+    const identifiers = new Set([...fixture.marks.values()].map((mark) => mark.identifier));
+    expect([...identifiers]).toEqual([`signin-link-send:${await suppressionHmac(MEMBER, KEY)}`]);
+    await request(link);
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
+    // A slot frees up as it expires.
+    for (const mark of fixture.marks.values()) mark.expires = new Date(0);
+    await ask();
+    expect(sent).toHaveLength(4);
+    assertPrivateLogs();
+  });
+it("a sign-in link still goes out when the limit can't be read", async () => {
+  fixture.failMarks = true;
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+  expect(logs).toEqual([
+    ['[egghead-subscriptions] warning=email-limit-unavailable {"kind":"signin"}'],
+  ]);
+  assertPrivateLogs();
+});
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;
   await signIn(MEMBER, false);
@@ -2905,7 +2976,7 @@ type InviteFacts = {
   route?:
     | { kind: "cb_new" }
     | { kind: "existing_cb_account" }
-    | { kind: "rails"; reason: "suppressed" | "index_unavailable" };
+    | { kind: "rails"; reason: import("../../src/signup/signup-route").RailsRouteReason };
   seated?: boolean;
 };
 /** Ask for a link the way the invite page does, with real link storage. */
@@ -2918,6 +2989,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
   const { verifyTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
   const auth = () => getAuthMysqlPool("deferred-token");
   const mail: { kind: string; url: string; to: string }[] = [];
+  const notes: { kind: string; to: string }[] = [];
   const statesAskedFor: string[] = [];
   // Bound the way the invite page binds it: from the signed payload, so a
   // token for another team plans for that team (Astra r2 N1).
@@ -2940,12 +3012,16 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
       now: () => new Date(),
     }),
     async (plan, to) => {
+      if (!("url" in plan)) {
+        notes.push({ kind: plan.kind, to });
+        return;
+      }
       mail.push({ kind: plan.kind, url: plan.url, to });
       sent.push(plan.url);
     },
   );
   await flushAfter();
-  return { outcome, mail, invite, statesAskedFor };
+  return { outcome, mail, notes, invite, statesAskedFor };
 }
 
 it("team invite: a first-time invitee asks, clicks once and is signed in on the team", async () => {
@@ -3056,6 +3132,17 @@ it.each([
   ["a team with no open seat", { state: "full" }, UNKNOWN],
   ["a team that is gone", { state: null }, UNKNOWN],
   ["an invite already accepted", { route: { kind: "existing_cb_account" }, seated: true }, MEMBER],
+  // The route is decided before anyone looks for an account, so a member can get these.
+  [
+    "a seated member while the old site can't be read",
+    { route: { kind: "rails", reason: "index_unavailable" }, seated: true },
+    MEMBER,
+  ],
+  [
+    "a seated member who also pays on the old site",
+    { route: { kind: "rails", reason: "live_rails_subscription" }, seated: true },
+    MEMBER,
+  ],
   [
     "an account the route saw but storage lacks",
     { route: { kind: "existing_cb_account" } },
@@ -3063,24 +3150,51 @@ it.each([
   ],
 ] as const)("team invite: %s is accepted and sends nothing", async (_, facts, email) => {
   openInvites();
-  const { outcome, mail } = await requestInvite(await inviteToken(email), email, facts);
+  const { outcome, mail, notes } = await requestInvite(await inviteToken(email), email, facts);
   expect(outcome).toBe("accepted");
   expect(mail).toEqual([]);
+  expect(notes).toEqual([]);
   expect(fixture.tokens.size).toBe(0);
   // Decided, not failed: no alert fires for an ordinary no-send.
   expect(inspect(logs)).not.toContain("alert=team-invite");
   assertPrivateLogs();
 });
 
-it("team invite: a Rails route other than a tombstone is held for Support with a fixed line", async () => {
-  openInvites();
-  const { mail } = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN, {
-    route: { kind: "rails", reason: "index_unavailable" },
-  });
-  expect(mail).toEqual([]);
-  expect(inspect(logs)).toContain("alert=team-invite-held");
-  assertPrivateLogs();
-});
+it.each([
+  ["live_rails_subscription", "team_invite_help"],
+  ["rails_id_already_linked", "team_invite_help"],
+  ["ambiguous_index", "team_invite_help"],
+  ["former_address", "team_invite_help"],
+  ["index_unavailable", "team_invite_unavailable"],
+  ["flag_off", "team_invite_unavailable"],
+] as const)(
+  "team invite: an invitee held for %s is told once, with no link, and Support gets a fixed line",
+  async (reason, kind) => {
+    openInvites();
+    const facts = { route: { kind: "rails", reason } } as const;
+    const first = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN, facts);
+    expect(first.outcome).toBe("accepted");
+    expect(first.notes).toEqual([{ kind, to: UNKNOWN }]);
+    expect(first.mail).toEqual([]);
+    // Nothing that opens anything: only the send window was stored.
+    expect(sendMarks()).toHaveLength(1);
+    expect(fixture.tokens.size).toBe(1);
+    // Asking again, for any team, can't fill the inbox.
+    const again = await requestInvite(
+      await inviteToken(UNKNOWN, "subscription-other"),
+      UNKNOWN,
+      facts,
+    );
+    expect(again.outcome).toBe("accepted");
+    expect([...again.notes, ...again.mail]).toEqual([]);
+    expect(inspect(logs)).toContain("alert=team-invite-held");
+    // An account without a seat on this team is told the same.
+    const member = await requestInvite(await inviteToken(MEMBER), MEMBER, facts);
+    expect(member.notes).toEqual([{ kind, to: MEMBER }]);
+    expect(member.mail).toEqual([]);
+    assertPrivateLogs();
+  },
+);
 
 it.each([
   ["a copy-link invite with no address", async () => ({ invite: await inviteToken() })],

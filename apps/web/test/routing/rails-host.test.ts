@@ -46,6 +46,7 @@ void test("legacy page redirects go straight to a real canonical route without c
     ["/users/sign_in", "/login"],
     ["/lessons/example-lesson", "/lessons/example-lesson"],
     ["/playlists/example-course", "/playlists/example-course"],
+    ["/series/example-course", "/series/example-course"],
     ["/articles/example-article", "/blog/example-article"],
     ["/browse/lessons/javascript", "/q/javascript"],
     ["/search", "/q"],

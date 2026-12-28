@@ -53,15 +53,14 @@ export function logUnchecked(flow: Flow, sessionId: string, closeError?: unknown
 	console.error(`${BILLING_ALERTS[flow].unchecked} reference=${supportReference(sessionId)}${close}`)
 }
 
-/** Stripe's fixed `type` and `code` of a failed close, and nothing about the
- * buyer: never its message, which can quote request values. */
-function closeFields(error: unknown) {
-	const field = (name: 'type' | 'code') =>
-		typeof error === 'object' && error !== null && name in error && typeof Reflect.get(error, name) === 'string'
-			? String(Reflect.get(error, name))
-			: 'none'
-	return `closeType=${field('type')} closeCode=${field('code')}`
-}
+/** Stripe's fixed `type` or `code` of an error, and nothing about the buyer:
+ * never its message, which can quote request values. */
+export const errorField = (error: unknown, name: 'type' | 'code') =>
+	typeof error === 'object' && error !== null && name in error && typeof Reflect.get(error, name) === 'string'
+		? String(Reflect.get(error, name))
+		: 'none'
+const closeFields = (error: unknown) =>
+	`closeType=${errorField(error, 'type')} closeCode=${errorField(error, 'code')}`
 
 /** After a close that threw, the session may have closed anyway: a read of it
  * that fails, or takes more than 3 s, raises `unchecked` with the close's error.
@@ -141,8 +140,16 @@ async function readAgain(
  * stuck read would be killed with no alert. Each settle read gets 3 s. Uses the
  * global timer, not `pause`.
  */
-const withinReadLimit = <T>(read: Promise<T>) =>
-	withinLimit(read, SETTLE_READ_TIMEOUT_MS, () => new Error('Stripe read took too long'))
+export const withinReadLimit = <T>(read: Promise<T>) =>
+	withinLimit(read, SETTLE_READ_TIMEOUT_MS, () => new ReadLimitError())
+
+/** Our own limit on a read, kept apart from Stripe's errors by its `type`. */
+class ReadLimitError extends Error {
+	readonly type = 'ReadLimit'
+	constructor() {
+		super('Stripe read took too long')
+	}
+}
 
 async function withinLimit<T>(work: Promise<T>, ms: number, late: () => Error): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined

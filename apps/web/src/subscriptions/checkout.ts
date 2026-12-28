@@ -10,6 +10,7 @@ import { z } from "zod";
 
 import { expireStripeSubscriptionCheckoutSession } from "../coursebuilder/stripe-provider";
 import { getEggheadDatabase } from "../db/adapter";
+import { knownErrorCode } from "../db/known-error-code";
 import { getMembershipDatabase } from "./database";
 import {
   users,
@@ -41,6 +42,7 @@ import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
 import { isIndividualSelection, membershipPortalConfiguration } from "./pilot";
+import { paysOnOldSite } from "./imported-billing";
 import { PRO_PRODUCT } from "./public-offer";
 import {
   checkoutBilling,
@@ -345,6 +347,16 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
   }
   if (await hasLibraryAccess(user.id))
     return { status: "refused", reason: "already-covered" } as const;
+  // Someone can pay on the old site without library access: a team's owner without
+  // a seat, or a payment that failed. The billing check further on goes by the
+  // account's address, and Stripe may have another.
+  try {
+    if (await paysOnOldSite(user.id))
+      return { status: "refused", reason: "billing-elsewhere" } as const;
+  } catch (error) {
+    console.error("[billing] Old-site plan was not read", knownErrorCode(error));
+    return { status: "refused", reason: "checkout-retry" } as const;
+  }
 
   return null;
 }

@@ -203,6 +203,14 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     sample: "/articles",
     disposition: redirect("rails-article-index", "/blog"),
   },
+  {
+    legacy: "/series/:slug",
+    origin: "coursebuilder",
+    sourceFile: "Rails config/routes.rb, on app.egghead.io",
+    sample: `/series/${COURSE}`,
+    disposition: redirect("series", `/courses/${COURSE}`),
+    note: "Rails' first address of a course. egghead-next never served it.",
+  },
 
   // egghead-next middleware search canonicalization (src/server/search-query-canonicalization.ts).
   {

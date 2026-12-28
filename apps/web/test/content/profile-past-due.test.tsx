@@ -153,6 +153,8 @@ it("a past-due member who has lost library access gets the buttons the notice na
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(true);
   expect(html).toContain(PAYMENT_PROBLEM);
+  // The date of the renewal after this one: true once they pay.
+  expect(html).toMatch(/Renews<.*2027/);
   expect(html).not.toContain("Subscribe for full library access.");
   expect(subscribe(html)).toBe(false);
 });
@@ -166,6 +168,12 @@ it("a past-due member without access whose cancel is already scheduled can manag
   expect(html).not.toContain(INDIVIDUAL);
   expect(html).toContain(PAYMENT_PROBLEM);
   expect(subscribe(html)).toBe(false);
+  // Stripe's date is the end of the period nobody paid for, and it still tries the card.
+  expect(html).toContain("Stripe may still try your card again.");
+  expect(html).not.toMatch(/2027|will not renew/);
+  // Paid, the same plan has its date again.
+  deps.billing.mockResolvedValue({ ...billing(false), pastDue: false, cancelAtPeriodEnd: true });
+  expect(await render()).toMatch(/2027.*will not renew/);
 });
 
 it("someone who pays for a plan without library access can see and manage it", async () => {
@@ -234,9 +242,9 @@ it("a past-due plan beside another leaves canceling to Support", async () => {
   deps.billing.mockResolvedValue({ ...billing(false), supportCancels: true });
   const html = await render();
   expect(html).toContain(
-    "You have more than one plan, and at least one payment did not go through.",
+    "You have more than one plan, and at least one payment didn’t go through.",
   );
-  expect(html).toContain("email support@egghead.io to cancel");
+  expect(html).toContain("To cancel, email support@egghead.io.");
   expect(button(html, "Manage Membership")).toBe(true);
   expect(button(html, "Cancel Membership")).toBe(false);
 });
@@ -321,7 +329,7 @@ it.each([
   deps.billing.mockResolvedValue(own);
   const html = await render();
   expect(html).toContain("through a team account.");
-  expect(html).not.toContain("Your last payment did not go through.");
+  expect(html).not.toContain("Your last payment didn’t go through");
   expect(button(html, "Manage Membership")).toBe(false);
   expect(button(html, "Cancel Membership")).toBe(false);
   expect(html).not.toContain("Contact support to manage this access.");

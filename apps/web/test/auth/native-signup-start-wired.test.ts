@@ -4,6 +4,7 @@
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
+import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
@@ -18,6 +19,9 @@ const fixture = vi.hoisted(() => ({
   held: false as boolean | "unreadable",
   classicSells: true,
   account: true,
+  markerFails: false,
+  deliveryFails: false,
+  underLimit: true,
   issue: vi.fn(),
 }));
 
@@ -54,6 +58,7 @@ vi.mock("../../src/server/beta-auth-storage", () => ({
 vi.mock("../../src/coursebuilder/email-delivery", () => ({
   sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
     fixture.events.push("send");
+    if (fixture.deliveryFails) throw new Error("no delivery to " + email.to);
     fixture.sent.push(email);
     return { status: "sent" };
   },
@@ -75,7 +80,15 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       return fixture.held;
     },
     classicSells: () => fixture.classicSells,
-    reserveSend: async () => true,
+    reserveSend: async () => {
+      fixture.events.push("marker");
+      if (fixture.markerFails) throw new SendWindowError();
+      return true;
+    },
+    allowEmail: async () => {
+      fixture.events.push("limit");
+      return fixture.underLimit;
+    },
     issueCheckoutLink: async (input) => {
       fixture.issue(input);
       fixture.events.push("issue");
@@ -152,14 +165,18 @@ beforeEach(() => {
   fixture.held = false;
   fixture.classicSells = true;
   fixture.account = true;
+  fixture.markerFails = false;
+  fixture.deliveryFails = false;
+  fixture.underLimit = true;
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
 
-const ROUTES: readonly [string, SignupRoute, string][] = [
+const ROUTES: readonly [string, SignupRoute, string | null][] = [
   ["cb_new", { kind: "cb_new" }, "Continue to your egghead membership"],
   ["existing CB account", { kind: "existing_cb_account" }, "Sign in to egghead"],
-  ["suppressed", { kind: "rails", reason: "suppressed" }, "Continue to your egghead membership"],
+  // Delivery would refuse it too, so nothing is planned.
+  ["suppressed", { kind: "rails", reason: "suppressed" }, null],
   [
     "live Rails subscription",
     { kind: "rails", reason: "live_rails_subscription" },
@@ -177,6 +194,11 @@ it("every route gets the same response, closed before any identity work or deliv
     expect(fixture.events).toEqual(["after-scheduled", "response"]);
     await drainAfter();
     expect(fixture.events[2]).toBe("route");
+    if (subject === null) {
+      expect(fixture.events).toHaveLength(3);
+      expect(fixture.sent).toEqual([]);
+      return response;
+    }
     expect(fixture.events.at(-1)).toBe("send");
     expect(fixture.sent).toHaveLength(1);
     expect(fixture.sent[0]?.to).toBe(EMAIL);
@@ -184,6 +206,23 @@ it("every route gets the same response, closed before any identity work or deliv
     return response;
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
+});
+
+it("past the limit the response is the same, and no link is made or sent", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  fixture.underLimit = false;
+  await mapInOrder(["cb_new", "existing_cb_account"] as const, async (kind) => {
+    fixture.route = { kind };
+    fixture.events.length = 0;
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    expect(fixture.events).toEqual(["after-scheduled", "response"]);
+    await drainAfter();
+    expect(fixture.events).toContain("limit");
+    for (const event of ["issue", "signin", "send"]) expect(fixture.events).not.toContain(event);
+  });
+  expect(fixture.sent).toEqual([]);
+  expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
 });
 
 it("a held paid buyer gets the same response, and the payment-received note instead of a link", async () => {
@@ -265,6 +304,38 @@ it("once this site is egghead.io, a held address still gets the same response, a
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
 });
+
+it.each([
+  {
+    what: "the send limit can't be saved",
+    alert: "[signup] Native signup start failed alert=signup-start-failed",
+  },
+  {
+    what: "delivery fails",
+    alert: "[signup] Native signup email failed alert=signup-email-failed",
+  },
+])(
+  "when $what, a held address gets the same response, no email and one line that names nobody",
+  async ({ what, alert }) => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const marker = what !== "delivery fails";
+    fixture.markerFails = marker;
+    fixture.deliveryFails = !marker;
+    fixture.classicSells = false;
+    fixture.account = false;
+    fixture.route = held("live_rails_subscription");
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    expect(fixture.events).toEqual(["after-scheduled", "response"]);
+    await drainAfter();
+    expect(fixture.events).toContain("marker");
+    expect(fixture.events.includes("send")).toBe(!marker);
+    expect(fixture.sent).toEqual([]);
+    // One try: nothing here sends again by itself.
+    expect(logged.mock.calls).toEqual([[alert]]);
+    logged.mockRestore();
+  },
+);
 
 it("the sales switch and the flag stop a start before any identity work", async () => {
   fixture.ready = false;

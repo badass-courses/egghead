@@ -40,18 +40,21 @@ type Buyer = { user: { id: string; email: string } } | { linkToken: string };
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 const support = "/checkout/support";
 
-async function eligibleOwner(user: { id: string; email: string }) {
-  if ((await membershipBuyerRefusal(user)) || (await getOwnedTeamSubscription(user.id)))
-    return false;
+/** Where this buyer goes instead of checkout, or null when they may buy a team. */
+async function ownerRefusal(user: { id: string; email: string }, quote: TeamQuoteV1) {
+  const refusal = await membershipBuyerRefusal(user);
+  if (refusal?.reason === "billing-elsewhere" || refusal?.reason === "checkout-retry")
+    return teamPricing(quote) + "&error=" + refusal.reason;
+  if (refusal || (await getOwnedTeamSubscription(user.id))) return support;
   const memberships = await getEggheadDatabase()
     .select({ fields: organizationMemberships.fields })
     .from(organizationMemberships)
     .where(eq(organizationMemberships.userId, user.id))
     .limit(101);
-  return (
-    memberships.length <= 100 &&
-    !memberships.some((row) => row.fields?.["hasAccountOwnerRole"] === true)
-  );
+  return memberships.length > 100 ||
+    memberships.some((row) => row.fields?.["hasAccountOwnerRole"] === true)
+    ? support
+    : null;
 }
 
 type Decision = Awaited<ReturnType<typeof reservePaymentAttempt>>;
@@ -154,7 +157,8 @@ export async function openTeamCheckout(input: {
   const email =
     "user" in buyer ? buyer.user.email : await teamSignupInbox(db, buyer.linkToken, new Date());
   if (!email) return teamPricing(quote) + "&error=expired";
-  if (user && !(await eligibleOwner(user))) return support;
+  const refused = user && (await ownerRefusal(user, quote));
+  if (refused) return refused;
   const services = getMembershipServices();
   if (!services?.configuration.live) return support;
   const product = await getActiveMembershipProduct(quote.product);

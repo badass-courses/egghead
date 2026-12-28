@@ -23,6 +23,7 @@ import {
   type DeltaPlan,
   type RailsAccessExport,
 } from "../apps/web/src/access/rails-access-delta";
+import { NOBODY_BLOCKED } from "../apps/web/src/access/blocked-people";
 import {
   analyze,
   assembleCliReceipt,
@@ -144,6 +145,7 @@ export const EMPTY_SNAPSHOT: CbSnapshot = {
   handedOver: [],
   mappedSourceIds: [],
   movedOffExportEmail: [],
+  blocked: NOBODY_BLOCKED,
 };
 
 /** True when an op writes into the team (its organization, source or rows). */
