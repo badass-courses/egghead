@@ -286,3 +286,6 @@ export const WHO_AN_OP_IS_ABOUT: Readonly<
   // Only a team's name. Nobody is on it before the ops for its seats.
   organization_create: "nobody",
 };
+
+/** Whether it writes to a grant or a seat, which can be somebody else's until then. */
+export const changesARow = (kind: DeltaOpKind) => /^(membership|entitlement)_/.test(kind);
