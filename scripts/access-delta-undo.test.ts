@@ -2356,7 +2356,7 @@ void describe(
         await query("DELETE FROM egghead_User WHERE id = 'p1'");
         await blockAddress("p2@example.test");
         const { start, progress, end } = await undo.undoImport(db, rows, { now, batchSize });
-        assert.deepEqual([start.blockedPeople, start.open.close], [["p1", "p2"], 2]);
+        assert.deepEqual([start.blockedPeople.toSorted(), start.open.close], [["p1", "p2"], 2]);
         assert.deepEqual([progress.written, leftIn(end)], [2, ["s3 in_use"]]);
         const open = await query(
           "SELECT id FROM egghead_OrganizationMembership WHERE JSON_EXTRACT(fields, '$.hasAccountMemberRole') = TRUE",
