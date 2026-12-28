@@ -348,6 +348,19 @@ it.each([
     expect((await pressed(plain)).url.search).toBe("");
   },
 );
+it("any other refusal comes back with its reason, from the plain page too", async () => {
+  mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+  mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-retry" });
+  const individual = form("monthly", 25);
+  await expect(startSubscriptionCheckout(individual)).rejects.toThrow(
+    new Error("redirect:/pricing?checkout=individual&plan=monthly&error=checkout-retry"),
+  );
+  const plain = form("monthly", 25);
+  plain.delete("checkout");
+  await expect(startSubscriptionCheckout(plain)).rejects.toThrow(
+    new Error("redirect:/pricing?error=checkout-retry"),
+  );
+});
 const NOTICE = /<output[^>]*>([^<]*)<\/output>/;
 it("the notice names a way on only when it stands below it", async () => {
   apex();
