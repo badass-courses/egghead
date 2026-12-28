@@ -28,7 +28,10 @@ function formatCompletionDate(value: string) {
   }).format(new Date(value));
 }
 
-/** Only for whoever has the link. No canonical address and no `og:url`: they would spread it. */
+/**
+ * Only for whoever has the link, so no canonical address and no `og:url`. Next adds
+ * `og:image`, whose address has the token in it: only who has opened the link gets that.
+ */
 const robots = { index: false, follow: false };
 
 export async function generateMetadata({

@@ -52,7 +52,7 @@ vi.mock("../../src/app/profile/actions", () => ({
 
 import OpenGraphImage from "../../src/app/profile/share/[token]/opengraph-image";
 import SharedProfilePage, { generateMetadata } from "../../src/app/profile/share/[token]/page";
-import ProfileByIdPage from "../../src/app/profile/[publicId]/page";
+import * as profileById from "../../src/app/profile/[publicId]/page";
 import ProfilePage from "../../src/app/profile/page";
 import { openSharedProfile, sharedProfilePath } from "../../src/profile/share-link";
 
@@ -60,10 +60,9 @@ const KEY = "a1".repeat(32);
 const MEMBER = io.user;
 const OTHER = "learner_0987654321";
 const NOBODY = "learner_5555555555";
-// The kinds of id an account can have.
-const IMPORTED = `eh_user_${"0a".repeat(20)}`;
-const UUID = "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6";
-const PEOPLE = new Set([MEMBER, OTHER, IMPORTED, UUID]);
+const UNDERSCORES = "account_with_underscores_01";
+const DASHES = "account-with-dashes-0001";
+const PEOPLE = new Set([MEMBER, OTHER, UNDERSCORES, DASHES]);
 const NAME = io.name;
 const STORED = "https://res.cloudinary.com/demo/image/upload/avatar.png";
 
@@ -140,7 +139,8 @@ it("opens the profile with the link its owner shares", async () => {
   expect(opened.html).toContain(NAME);
   expect(opened.image).toBe("an image");
   expect(JSON.stringify(io.image.mock.calls[0])).toContain(NAME);
-  // Not for search engines, and no tag that spreads the address.
+  // Not for search engines. Next adds `og:image`, whose address has the token in it:
+  // only who has opened the link gets that.
   expect(opened.head).toEqual({
     title: `${NAME}'s learning profile | egghead`,
     description: "0 egghead lessons and 0 courses completed.",
@@ -199,7 +199,9 @@ function rawMark(key: string, id: string) {
 }
 
 it("has nothing at the address with only an id", () => {
-  expect(ProfileByIdPage).toThrow("notFound");
+  // No `generateMetadata` either, or anything else that could read by id.
+  expect(Object.keys(profileById)).toEqual(["default"]);
+  expect(profileById.default).toThrow("notFound");
   expect(io.connect).not.toHaveBeenCalled();
 });
 
@@ -235,7 +237,7 @@ it("shows its owner a link that works", async () => {
   expect((await sharedPage(href ?? "")).html).toContain(NAME);
 });
 
-it.each([IMPORTED, UUID])("opens with an id like %s, and the id never comes first", async (id) => {
+it.each([UNDERSCORES, DASHES])("opens with an id like %s", async (id) => {
   expect(shared(id)).toMatch(/^[a-f0-9]{32}\./);
   expect((await sharedPage(shared(id))).html).toContain("Someone Else");
   expect((await sharedPage(id)).errors).toEqual(["notFound"]);

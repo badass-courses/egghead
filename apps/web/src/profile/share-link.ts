@@ -13,8 +13,9 @@ const TOKEN = /^([a-f0-9]{32})\.([^.]+)$/;
 
 /**
  * Derived from the payment key like the content refresh key (core's content-refresh.ts),
- * with a text of its own, so there is no second secret to keep and neither key gives
- * away the other. A new payment key makes every shared link stop working.
+ * with a text of its own, so there is no second secret to keep. The derived keys give
+ * away neither each other nor the payment key. A new payment key makes every shared
+ * link stop working.
  */
 function mark(profileId: string): Buffer | null {
   const paymentKey = process.env["SUBSCRIPTION_BUILDER_HMAC_KEY"];
@@ -34,8 +35,8 @@ export function sharedProfilePath(profileId: string): string | null {
 }
 
 /**
- * The profile id a token opens, or null. Reads no database. The mark is about the id as
- * it is stored: MySQL also finds one in other capitals, but the mark is then another.
+ * The profile id a token opens, or null. Reads no database. The mark covers the id
+ * exactly as it is stored.
  */
 export function openSharedProfile(token: string): string | null {
   const [, given, candidate] = TOKEN.exec(token) ?? [];

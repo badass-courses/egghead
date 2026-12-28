@@ -102,7 +102,7 @@ export type PrivateAccountProfile = {
   name: string | null;
   email: string;
   memberSince: Date | null;
-  /** Null when there is no key to make a shared link with. */
+  /** Null without a key to make a shared link with, or with an id that can't be in one. */
   publicProfilePath: string | null;
   githubConnection: GithubConnectionState;
   /** Existing-member mode's own answer. */
