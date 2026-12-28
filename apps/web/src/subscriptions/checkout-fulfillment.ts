@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
+import { guestCustomerIntent } from "@egghead/core/own-plan";
 import { checkoutBilling, runtimeLapsedReturnerReaders } from "./lapsed-returner";
 import { customersReached, uncoveredBillingOverlap } from "./pilot";
 import { SignupRouteReadFailed } from "../signup/signup-route";
@@ -163,7 +164,11 @@ export async function fulfillMembershipCheckout(
   // as another purchase at checkout time.
   if (signed.livemode && !(await hasCheckoutReceipt("announcement", signed.id))) {
     const services = getMembershipServices();
-    const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
+    const payer = z
+      .object({
+        customer: z.object({ email: z.email(), metadata: z.record(z.string(), z.string()) }),
+      })
+      .safeParse(expanded);
     if (!services?.configuration.live || !payer.success) holdBuyer();
     // The membership writer allows no plain read of a user by id, only its
     // reviewed locking read (PR 230 r8). Outside a transaction it runs in
@@ -177,7 +182,13 @@ export async function fulfillMembershipCheckout(
       .for("update");
     if (!account) holdBuyer();
     const stripe = services.payments.stripe;
-    const read = { customerId: signed.customer, paidSubscriptionId: signed.subscription };
+    // Their own ended plan is no other billing. The rows below prove the owner.
+    const signupIntentId = guestCustomerIntent(payer.data.customer.metadata) ?? undefined;
+    const read = {
+      customerId: signed.customer,
+      paidSubscriptionId: signed.subscription,
+      owner: { userId, signupIntentId },
+    };
     // Billing is read under both addresses (PR 230 r4): the account's own,
     // which the start checked, and the paying Stripe customer's, where an
     // older plan may still be filed. Any difference in spelling counts, case

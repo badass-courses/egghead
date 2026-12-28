@@ -149,11 +149,6 @@ The guest owner's, adopted team owner's and old-site portals accept only an `act
 `past_due` or `trialing` plan, not `unpaid` or `paused`. They rely on Stripe
 being set to cancel a plan after its last failed retry, never to mark it unpaid.
 
-A guest buyer whose plan has fully ended can't buy again yet, like any past
-member: signed out they are sent to sign in, and signed in the checkout refuses
-the ended plan. Send them to support until the PR that lets past members buy
-again lands.
-
 A plan is past due when its last payment failed and Stripe still tries the card, or
 when the bank wants the member to confirm the payment. Then Stripe doesn't try again,
 and saving a new card doesn't pay the invoice: the member chooses **Confirm payment**.
@@ -215,6 +210,32 @@ origin in Builder, restore the pilot Manage and cancel IDs in both projects and
 the pilot past-due ID in Builder. Re-enable the login-only flag on web. Builder
 defaults to `https://egghead-web.vercel.app` when its origin is unset. Pilot
 pricing still requires `?checkout=individual`.
+
+## Buying again after a plan bought here has ended
+
+**Checkout still refuses these members.** Send them to Support until checkout opens
+in its own PR. Delivery, Manage and builder already accept the second plan, so
+checkout can't open before both sides know what to do with one.
+
+The second plan goes on the Stripe customer the member already has. That works
+only when:
+
+- every other plan on that customer was theirs and is over: `canceled`, with
+  Stripe's date for the end. An attempt that expired unpaid doesn't count;
+- nothing is owed: no open, uncollectible or draft invoice and no debit balance;
+- no charge on the customer was ever disputed, whoever won. More than 100 charges
+  count as disputed.
+
+Refunds don't matter. Builder checks all but the disputes right before it opens
+Stripe's page. Web's delivery checks all of it once the payment is in, and holds a
+paid order that fails for a person, like any other. If Stripe doesn't answer the
+charge read, web retries: a failed read is never "no dispute". The key in `SUBSCRIPTION_STRIPE_READ_KEY` needs to read charges.
+
+A customer from a signed-out purchase has no user id, only that purchase's intent,
+and nothing adds one later. The second plan names the user, the customer still
+doesn't. So web proves the owner from its own subscription and customer rows and
+sends builder the intent, and builder accepts only a customer and an ended plan
+with exactly that intent. Delivery goes by our customer row, which it locks.
 
 ## Before taking a real sale
 

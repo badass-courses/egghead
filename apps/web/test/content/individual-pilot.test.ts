@@ -8,6 +8,7 @@ vi.mock("../../src/subscriptions/production", () => ({
 vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: writer.portal }));
 import {
   billingOverlap,
+  ChargesUnreadError,
   hasOverlappingBilling,
   strictBilling,
   isIndividualSelection,
@@ -16,7 +17,13 @@ import {
   membershipPortalConfiguration,
   openPortalSession,
 } from "../../src/subscriptions/pilot";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { cbBornCustomerMetadata } from "@egghead/core/owner-timeline";
+import {
+  hostedSignupCheckout,
+  MEMBERSHIP_ORIGIN,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 
 const details = {
@@ -690,6 +697,175 @@ it("an ended plan on the buyer's own CB customer is still a conflict", async () 
   });
   expect(await billingOverlap(api.stripe, "buyer@example.test", customer.id)).toBe("overlap");
   expect(api.invoices).not.toHaveBeenCalled();
+});
+
+// Buying again after a plan bought here has ended (CHECKOUT.md). Only a caller that
+// names the buyer gets this answer; every other one still reads a conflict.
+const intentId = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+const otherIntent = "7b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+const guestStamp = hostedSignupCheckout({
+  signupIntentId: intentId,
+  productId: "egghead-pro",
+  priceId: "egghead-pro-annual",
+  country: "US",
+  stripePriceId: "price_annual",
+  customerId: customer.id,
+  origin: MEMBERSHIP_ORIGIN,
+}).metadata;
+const ownStamp = {
+  ...details,
+  organizationId: "org",
+  bulk: "false",
+  priceId: "egghead-pro-annual",
+};
+const signedIn = { userId: "account" };
+const signedOut = { userId: "account", signupIntentId: intentId };
+const ownEnded = { ...endedPlan, id: "sub_first", customer: customer.id, metadata: ownStamp };
+/** One person's own ended plan, and maybe one from the old site. */
+function returning(own: object[] = [ownEnded], old: object[] = []) {
+  const api = fixture();
+  const charges = vi.fn().mockResolvedValue({ data: [{ disputed: false }], has_more: false });
+  Object.assign(api.stripe.charges, { list: charges });
+  api.list.mockResolvedValue({ data: old.length > 0 ? [{ id: "old" }] : [], has_more: false });
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? own : old,
+    has_more: false,
+  }));
+  api.read.mockImplementation(async (id: string) => ({ id, balance: 0 }));
+  const read = (owner?: { userId: string; signupIntentId?: string }, paid?: string) =>
+    billingOverlap(api.stripe, "buyer@example.test", customer.id, paid, undefined, owner);
+  return { ...api, charges, read };
+}
+it.each([
+  ["a signed-in purchase", ownStamp, signedIn],
+  [
+    "a team they set up themselves",
+    { ...ownStamp, bulk: "true", egghead_team: "team-volume-v1" },
+    signedIn,
+  ],
+  ["a signed-out purchase", guestStamp, signedOut],
+])("their own ended plan from %s is no other billing", async (_name, metadata, owner) => {
+  const api = returning([{ ...ownEnded, metadata }]);
+  expect(await api.read(owner)).toBe("none");
+  expect(api.charges).toHaveBeenCalledWith({ customer: customer.id, limit: 100 });
+  expect(api.invoices).toHaveBeenCalledTimes(3);
+  // Without the buyer's name it stays the conflict it was, and no charge is read.
+  api.charges.mockClear();
+  expect(await api.read()).toBe("overlap");
+  expect(api.charges).not.toHaveBeenCalled();
+  // Delivery: the paid second plan beside the ended first one.
+  const second = { ...plan, id: "sub_second" };
+  const paid = returning([second, { ...ownEnded, metadata }]);
+  expect(await paid.read(owner, second.id)).toBe("none");
+  expect(await paid.read(owner)).toBe("overlap");
+});
+it.each([
+  ["no end date from Stripe", { ended_at: null }, signedIn],
+  ["a plan still running", { status: "active", ended_at: null }, signedIn],
+  ["a plan that failed to renew", { status: "past_due", ended_at: null }, signedIn],
+  ["another person's plan", { metadata: { ...ownStamp, userId: "other" } }, signedIn],
+  ["a plan with no stamp", { metadata: {} }, signedIn],
+  ["a signed-out plan nobody vouched for", { metadata: guestStamp }, signedIn],
+  [
+    "another signed-out purchase's plan",
+    { metadata: guestStamp },
+    { ...signedOut, signupIntentId: otherIntent },
+  ],
+])("%s on their customer is still a conflict", async (_name, patch, owner) => {
+  const api = returning([ownEnded, { ...ownEnded, id: "sub_other", ...patch }]);
+  expect(await api.read(owner)).toBe("overlap");
+  expect(api.charges).not.toHaveBeenCalled();
+});
+it("holds their own ended plan while anything is owed or was ever disputed", async () => {
+  const api = returning();
+  api.invoices.mockResolvedValueOnce({ data: [{ id: "in_open" }], has_more: false });
+  expect(await api.read(signedIn)).toBe("owes");
+  expect(api.charges).not.toHaveBeenCalled();
+  const pages = [
+    { data: [{ disputed: false }, { disputed: true }], has_more: false },
+    { data: [{}], has_more: false },
+    // More charges than one page: a person looks.
+    { data: [{ disputed: false }], has_more: true },
+  ];
+  const answers = pages.map((page) => {
+    const disputed = returning();
+    disputed.charges.mockResolvedValue(page);
+    return disputed.read(signedIn);
+  });
+  expect(await Promise.all(answers)).toEqual(pages.map(() => "disputed"));
+});
+it("a charge read that fails is its own error, never a clearance", async () => {
+  const api = returning();
+  const cause = Object.assign(new Error("private detail"), { statusCode: 403 });
+  api.charges.mockRejectedValue(cause);
+  const failed = await api.read(signedIn).catch((error: unknown) => error);
+  expect(failed).toBeInstanceOf(ChargesUnreadError);
+  expect(failed).toMatchObject({ message: "The customer's charges could not be read", cause });
+});
+it("an old-site plan beside their own ended one is still routed", async () => {
+  const api = returning([ownEnded], [endedPlan]);
+  expect(await api.read(signedIn)).toBe("ended");
+  // Only their own customer's charges are asked for, as today.
+  expect(api.charges).toHaveBeenCalledOnce();
+  expect(api.charges).toHaveBeenCalledWith({ customer: customer.id, limit: 100 });
+  const oldOnly = returning([], [endedPlan]);
+  expect(await oldOnly.read(signedIn)).toBe("ended");
+  expect(oldOnly.charges).not.toHaveBeenCalled();
+  const live = returning([ownEnded], [{ ...endedPlan, status: "active", ended_at: null }]);
+  expect(await live.read(signedIn)).toBe("overlap");
+});
+it("opens Manage for a second plan on a signed-out purchase's customer, by our own rows", async () => {
+  const api = fixture();
+  const record = { ...customer, metadata: signupGuestCustomerMetadata(intentId) };
+  const first = { ...plan, id: "sub_first", status: "canceled", metadata: guestStamp };
+  api.read.mockResolvedValue(record);
+  api.subscriptions.mockResolvedValue({ data: [plan, first], has_more: false });
+  const open = (ours: boolean) =>
+    membershipPortal(api.stripe, customer.id, plan.id, "account", undefined, async () => ours);
+  expect(await open(true)).toBe(portalSession.url);
+  expect(await open(false)).toBeNull();
+  // A caller that brings no proof gets no page.
+  expect(await membershipPortal(api.stripe, customer.id, plan.id, "account")).toBeNull();
+  const beside = [
+    { ...first, status: "active" },
+    { ...first, metadata: { ...guestStamp, signup_intent_id: otherIntent } },
+    { ...first, metadata: {} },
+  ];
+  await mapInOrder(beside, async (other) => {
+    api.subscriptions.mockResolvedValueOnce({ data: [plan, other], has_more: false });
+    expect(await open(true)).toBeNull();
+  });
+  // A signed-out plan has its own page: this one never manages it.
+  api.subscriptions.mockResolvedValueOnce({
+    data: [{ ...plan, metadata: guestStamp }],
+    has_more: false,
+  });
+  expect(await open(true)).toBeNull();
+  // Builder is told which intent the customer carries, and only then.
+  writer.production = true;
+  writer.portal.mockResolvedValue("https://billing.stripe.com/p/session/builder");
+  try {
+    await open(true);
+    expect(writer.portal).toHaveBeenCalledWith({
+      action: "portal",
+      customerId: customer.id,
+      subscriptionId: plan.id,
+      userId: "account",
+      signupIntentId: intentId,
+    });
+    api.read.mockResolvedValue(customer);
+    api.subscriptions.mockResolvedValue({ data: [plan], has_more: false });
+    // The customer names the user, so our rows aren't asked.
+    await open(false);
+    expect(writer.portal).toHaveBeenLastCalledWith({
+      action: "portal",
+      customerId: customer.id,
+      subscriptionId: plan.id,
+      userId: "account",
+    });
+  } finally {
+    writer.production = false;
+  }
 });
 it.each([
   ["an open invoice", "open", { data: [{ id: "in_open" }], has_more: false }],

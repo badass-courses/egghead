@@ -274,6 +274,44 @@ it("an ended plan that still owes refuses with its own reason, without asking ro
   expect(await checkoutBilling(stripe, email, guest, read)).toEqual({ refused: "owes" });
   expect(await checkoutBillingRefused(stripe, email, guest, read)).toBe(true);
 });
+it("their own ended plan clears only when the buyer is named, and a dispute has its own reason", async () => {
+  const boughtHere = {
+    ...railsPlan,
+    customer: "cus_cb",
+    metadata: {
+      site: "egghead.io",
+      egghead_checkout: "membership-v1",
+      egghead_owner: "cb",
+      userId: signedIn.userId,
+      organizationId: "org",
+      bulk: "false",
+      productId: "egghead-pro",
+      priceId: "egghead-pro-annual",
+      egghead_checkout_id: "17db1a21-a351-4e5e-b19e-bfed82063ef4",
+    },
+  };
+  const stripe = stripeWith([boughtHere]);
+  let disputed = false;
+  Object.assign(stripe.customers, { list: async () => ({ data: [], has_more: false }) });
+  Object.assign(stripe.charges, {
+    list: async () => ({ data: [{ disputed }], has_more: false }),
+  });
+  const read = {
+    customerId: "cus_cb",
+    readers: () => readers({ failSuppression: true }),
+    now,
+  };
+  const owner = { userId: signedIn.userId };
+  expect(await checkoutBilling(stripe, email, signedIn, { ...read, owner })).toBe("clear");
+  // Checkout names nobody yet, so it goes on refusing.
+  expect(await checkoutBilling(stripe, email, signedIn, read)).toEqual({
+    refused: "stripe-history",
+  });
+  disputed = true;
+  expect(await checkoutBilling(stripe, email, signedIn, { ...read, owner })).toEqual({
+    refused: "disputed",
+  });
+});
 it("no egghead history never consults routing", async () => {
   const failing = readers({ failSuppression: true });
   expect(

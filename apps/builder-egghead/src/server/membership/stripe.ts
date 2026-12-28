@@ -14,6 +14,7 @@ import {
 	type ProInterval,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
+import { isOver, isOwnCustomer, isOwnPlan, isUserOrder, stillOwes } from '@egghead/core/own-plan'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
@@ -46,25 +47,6 @@ export function priceFor(id: string, env: Environment) {
 	const price = env['EGGHEAD_PRO_' + interval.toUpperCase() + '_PRICE']
 	if (!price || !/^price_[a-zA-Z0-9]+$/.test(price)) refuse()
 	return { interval, price }
-}
-/** A CourseBuilder membership order this user placed: individual, or (`team`)
- * a native team order. */
-function sameOrder(tags: Record<string, string> | null, userId: string, team = false) {
-	return Boolean(
-		tags &&
-			tags['site'] === 'egghead.io' &&
-			tags['egghead_checkout'] === 'membership-v1' &&
-			tags['egghead_owner'] === 'cb' &&
-			!tags['client_id'] &&
-			tags['userId'] === userId &&
-			tags['organizationId'] &&
-			tags['bulk'] === (team ? 'true' : 'false') &&
-			// Only a team order carries the team tag.
-			tags['egghead_team'] === (team ? 'team-volume-v1' : undefined) &&
-			tags['productId'] === PRO_PRODUCT &&
-			tags['priceId'] &&
-			tags['egghead_checkout_id']
-	)
 }
 /** The pinned profile for one flow; never Stripe's account default. */
 async function profile(
@@ -116,7 +98,7 @@ export async function verifyPrice(
 	)
 		refuse()
 }
-type WithCustomer = Extract<MembershipRequest, { userId: string; customerId: string }>
+type WithCustomer = Extract<MembershipRequest, { action: 'checkout' | 'expire' | 'portal' }>
 async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	const customer = await stripe.customers.retrieve(input.customerId)
 	if (
@@ -125,7 +107,7 @@ async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 		customer.id !== input.customerId ||
 		!customer.email ||
 		isErasureSentinelUser({ email: customer.email }) ||
-		!isMembershipCustomer(customer.metadata, input.userId)
+		!isOwnCustomer(customer.metadata, input)
 	)
 		refuse()
 }
@@ -143,7 +125,7 @@ function verifyExpire(session: Session, input: Expire, env: Environment) {
 		session.mode !== 'subscription' ||
 		session.client_reference_id !== input.userId ||
 		!tags ||
-		!sameOrder(tags, input.userId) ||
+		!isUserOrder(tags, input.userId) ||
 		tags['organizationId'] !== input.organizationId ||
 		tags['egghead_checkout_id'] !== input.attempt ||
 		!lines ||
@@ -256,6 +238,7 @@ export async function runPayment(
 	})
 	if (subscriptions.has_more) refuse()
 	const choose = await profiles(stripe, env, destination, input.action === 'portal' ? input.flow : undefined)
+	let hadPlan = false
 	for (const row of subscriptions.data) {
 		if (!row.livemode || row.customer !== input.customerId) refuse()
 		if (input.action === 'portal' && row.id === input.subscriptionId) {
@@ -263,7 +246,7 @@ export async function runPayment(
 			// order, checked before any skip, and never an attempt that expired.
 			if (
 				row.status === 'incomplete_expired' ||
-				(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+				(!isUserOrder(row.metadata, input.userId) && !isUserOrder(row.metadata, input.userId, true))
 			)
 				refuse()
 			continue
@@ -271,15 +254,15 @@ export async function runPayment(
 		// An expired incomplete attempt never became a plan, whatever order
 		// made it: a declined team card or signup leaves one on this customer.
 		if (row.status === 'incomplete_expired') continue
-		// A previous subscription is outside the new-buyer pilot, even if
-		// it has ended. Only the portal tolerates this user's own ended plan,
-		// individual or native team.
+		// Any other plan has to be this person's own and ended: individual or team,
+		// bought signed in, or signed out on this customer's own intent. A new
+		// checkout also needs Stripe's date for the end.
 		if (
-			input.action !== 'portal' ||
-			row.status !== 'canceled' ||
-			(!sameOrder(row.metadata, input.userId) && !sameOrder(row.metadata, input.userId, true))
+			!isOwnPlan(row.metadata, input) ||
+			(input.action === 'portal' ? row.status !== 'canceled' : !isOver(row))
 		)
 			refuse()
+		hadPlan = true
 	}
 	if (input.action === 'portal') {
 		const plan = subscriptions.data.find((row) => row.id === input.subscriptionId)
@@ -287,6 +270,8 @@ export async function runPayment(
 		if (input.flow === 'cancel' && !paymentFailed(plan)) refuse()
 		return openPortalSession(stripe, input, await choose(plan), destination, 'egghead-pro-portal-' + requestId)
 	}
+	// Web checks this too, and that no charge was ever disputed. Delivery repeats both.
+	if (hadPlan && (await stillOwes(stripe, input.customerId))) refuse()
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)

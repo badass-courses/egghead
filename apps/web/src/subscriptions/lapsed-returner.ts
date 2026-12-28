@@ -13,6 +13,7 @@ import {
 } from "../signup/signup-route";
 import type { SqlQueryClient } from "../signup/legacy-identity-index";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
+import type { PlanOwner } from "@egghead/core/own-plan";
 import { billingOverlap } from "./pilot";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 
@@ -178,8 +179,9 @@ export async function unlinkedBuyerRefusal(
 }
 
 /** Why the billing check refused, for the log: `owes` is an ended plan whose
- * customer still owes money, `stripe-history` anything else. */
-export type BillingRefusal = { readonly refused: "owes" | "stripe-history" };
+ * customer still owes money, `disputed` one of their own whose payment was ever
+ * disputed, `stripe-history` anything else. */
+export type BillingRefusal = { readonly refused: "owes" | "disputed" | "stripe-history" };
 /** The billing check's answer: `lapsed` is a clearance that needed routing. */
 export type CheckoutBilling = BillingRefusal | "clear" | "lapsed";
 
@@ -211,6 +213,8 @@ export async function checkoutBilling(
     readonly stamped?: boolean;
     /** The customers `email` reaches, when the caller already listed them. */
     readonly reached?: ReadonlySet<string> | undefined;
+    /** Lets this person buy again after their own plan on `customerId` ended. */
+    readonly owner?: PlanOwner | undefined;
     readonly now?: number;
   },
 ): Promise<CheckoutBilling> {
@@ -220,8 +224,9 @@ export async function checkoutBilling(
     options.customerId,
     options.paidSubscriptionId,
     options.reached,
+    options.owner,
   );
-  if (billing === "owes") return { refused: "owes" };
+  if (billing === "owes" || billing === "disputed") return { refused: billing };
   if (billing === "overlap") return { refused: "stripe-history" };
   if (billing === "none" && !options.stamped) return "clear";
   const cleared = await lapsedReturnerCleared(
