@@ -126,6 +126,33 @@ export interface UndoProgress {
   readonly blocked: readonly BlockedRow[];
 }
 
+/** Everything is as before the import, apart from the people and teams that stay. */
+function isAsBefore(check: UndoCheck) {
+  return (
+    check.refused.length + check.left.length + check.kept.length + check.blockedSeats.length ===
+      0 &&
+    Object.values(check.open).every((count) => count === 0) &&
+    // Somebody blocked who keeps less than they had is what was asked for.
+    check.blocked.every((row) => row.restored === "less")
+  );
+}
+
+/**
+ * The command's exit code when nothing broke. 0: a check that found nothing in the way, or
+ * everything is as before. 1: refused, nothing written. 2: finished, and a person has to
+ * look. 3: stopped with rows left.
+ */
+export function undoExitCode(
+  start: UndoCheck,
+  /** `null`: it stopped before the end. `"check"`: it was only a check. */
+  end: UndoCheck | null | "check",
+): 0 | 1 | 2 | 3 {
+  if (start.refused.length > 0) return 1;
+  if (end === "check") return 0;
+  if (end === null) return 3;
+  return isAsBefore(end) ? 0 : 2;
+}
+
 /** Something moved while the undo ran. That batch wrote nothing; the ones before it stay. */
 export class UndoRowChangedError extends Error {
   override readonly name = "UndoRowChangedError";

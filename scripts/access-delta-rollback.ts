@@ -14,6 +14,7 @@ import {
   checkUndo,
   UNDO_BATCH_SIZE,
   UNDO_MAX_GROUP,
+  undoExitCode,
   undoImport,
   UndoStoppedError,
   type UndoCheck,
@@ -91,16 +92,6 @@ function counts(check: UndoCheck) {
     refused: byReason(check.refused),
     largestGroup: check.largestGroup,
   };
-}
-
-/** Everything is as before the import, apart from the people and teams that stay. */
-function isAsBefore(check: UndoCheck) {
-  return (
-    check.refused.length + check.left.length + check.kept.length + check.blockedSeats.length ===
-      0 &&
-    Object.values(check.open).every((count) => count === 0) &&
-    check.blocked.every((row) => row.restored === "less")
-  );
 }
 
 async function main() {
@@ -182,7 +173,8 @@ async function main() {
       await save({ start: check });
       console.log(seatsToEnd(check) + leftAlone(check));
       report({ start: counts(check) });
-      if (check.refused.length > 0) refuse(check, file);
+      process.exitCode = undoExitCode(check, "check");
+      if (process.exitCode === 1) sayRefused(check, file);
       return;
     }
     const result = await undoImport(db, cursor.undoRows, {
@@ -213,17 +205,16 @@ async function main() {
       left,
       ...(result.end === null ? {} : { end: counts(result.end) }),
     });
-    if (result.start.refused.length > 0) {
-      refuse(result.start, file);
+    process.exitCode = undoExitCode(result.start, result.end);
+    if (process.exitCode === 1) {
+      sayRefused(result.start, file);
     } else if (result.end === null) {
       console.error(`access-delta-rollback: stopped by --max-batches with ${left} rows left`);
-      process.exitCode = 3;
-    } else if (!isAsBefore(result.end)) {
+    } else if (process.exitCode === 2) {
       console.error(
         `access-delta-rollback: finished, but not everybody has their access of before the import. ` +
           `${seatsToEnd(result.end)}${leftAlone(result.end)} Look at "end" in ${file}`,
       );
-      process.exitCode = 2;
     }
   } catch (error) {
     const batches = progress === null ? 0 : committed(progress);
@@ -252,11 +243,10 @@ async function main() {
 
 const committed = (progress: UndoProgress) => progress.batches.length;
 
-function refuse(check: UndoCheck, file: string) {
+function sayRefused(check: UndoCheck, file: string) {
   console.error(
     `access-delta-rollback: refused, nothing written by this run: ${check.refused.length} rows would have to change at once, more than fit in one transaction. They are in ${file}`,
   );
-  process.exitCode = 1;
 }
 
 function positiveInt(value: string | undefined, flag: string) {

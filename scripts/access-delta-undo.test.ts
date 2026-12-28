@@ -27,7 +27,11 @@ import {
   stampUndo,
   type UndoRow,
 } from "../apps/web/src/access/rails-access-delta-rollback";
-import type { UndoCheck, UndoStep } from "../apps/web/src/access/rails-access-delta-undo";
+import {
+  undoExitCode,
+  type UndoCheck,
+  type UndoStep,
+} from "../apps/web/src/access/rails-access-delta-undo";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
 import { novemberExportText, NOW_ISO } from "./access-delta.fixtures";
 import { describeError, isRetryable } from "./access-delta-errors";
@@ -195,6 +199,45 @@ const keptIn = (check: UndoCheck | null | undefined) => check?.kept.map(({ id })
 const seatFields = z.object({
   hasAccountMemberRole: z.boolean(),
   memberRoleClearedBy: z.string().optional(),
+});
+
+void test("the exit code: refused, stopped, somebody has to look, or as before", () => {
+  const clean: UndoCheck = {
+    rows: 3,
+    done: 3,
+    open: { give: 0, swap: 0, rest: 0, remove: 0 },
+    left: [],
+    kept: [],
+    people: { all: 1, leftAlone: 0 },
+    blocked: [],
+    blockedSeats: [],
+    endedSince: [],
+    stay: [{ table: "egghead_User", id: "made" }],
+    refused: [],
+    largestGroup: 1,
+  };
+  const row = { table: "egghead_Entitlement" as const, id: "g1" };
+  const refused = { ...clean, refused: [{ ...row, reason: "group_too_large" as const }] };
+  // Refused comes first: nothing was written, whatever else there is.
+  for (const end of ["check", null, clean, refused] as const)
+    assert.equal(undoExitCode(refused, end), 1);
+  assert.equal(undoExitCode(clean, "check"), 0);
+  assert.equal(undoExitCode({ ...clean, open: { ...clean.open, give: 2 } }, "check"), 0);
+  assert.equal(undoExitCode(clean, null), 3);
+  assert.equal(undoExitCode(clean, clean), 0);
+  const looks: readonly Partial<UndoCheck>[] = [
+    refused,
+    { left: [{ ...row, reason: "changed", gaveMore: false, blocked: false }] },
+    { kept: [row] },
+    { blockedSeats: [{ table: "egghead_OrganizationMembership", id: "s1" }] },
+    ...(["give", "swap", "rest", "remove"] as const).map((step) => ({
+      open: { ...clean.open, [step]: 1 },
+    })),
+    { blocked: [{ ...row, restored: "nothing" }] },
+  ];
+  for (const more of looks) assert.equal(undoExitCode(clean, { ...clean, ...more }), 2);
+  // They lost what the import added, and got nothing back.
+  assert.equal(undoExitCode(clean, { ...clean, blocked: [{ ...row, restored: "less" }] }), 0);
 });
 
 void test("an error is printed by its number, never with a statement, a row or a piece of a file", () => {
