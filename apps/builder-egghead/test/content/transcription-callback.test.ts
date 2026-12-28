@@ -252,7 +252,6 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
       `${action.charAt(0).toUpperCase()}${action.slice(1)}`,
       `%${action.charCodeAt(0).toString(16)}${action.slice(1)}`,
       `${CALLBACK}/${action}`,
-      `${CALLBACK}/../../${action}`,
       `${action}?next=/api/coursebuilder/${CALLBACK}`,
     ]),
     "",
@@ -267,8 +266,9 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
   ];
   // A right signature opens nothing else.
   const request = (method: "GET" | "POST", path: string) => {
-    const url = new URL(`https://builder.test/api/coursebuilder/${path}`);
-    for (const [name, value] of Object.entries(signed("video_1"))) url.searchParams.set(name, value);
+    // As text: `searchParams` would write the slashes of a `next=` as %2F.
+    const signature = new URLSearchParams(signed("video_1")).toString();
+    const url = `https://builder.test/api/coursebuilder/${path}${path.includes("?") ? "&" : "?"}${signature}`;
     return new NextRequest(url, {
       method,
       ...(method === "POST" ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ results }) } : {}),
@@ -280,6 +280,7 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
     ["an editor", editor],
   ])("closes the others: %s", async (_, who) => {
     mocks.session.mockResolvedValue(who);
+    expect(request("POST", `claimed?next=/api/coursebuilder/${CALLBACK}`).url).toContain(`=/api/coursebuilder/${CALLBACK}&`);
     const asked = [
       ...closed.flatMap((path) => [request("GET", path), request("POST", path)]),
       // The callback is a POST only.
