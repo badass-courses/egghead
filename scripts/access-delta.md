@@ -252,7 +252,7 @@ Every batch locks its rows and looks at all of this again. **To go on after a st
 
 If the connection is lost right at a commit, that batch may have been written after all. The next run sees that by itself.
 
-The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, ten rows of an undo took under three seconds and forty about ten.
+The output has only counts and the longest batch (`longestBatchMs`). On a local MySQL with a delay on every query, set so that ten changes of an import take three seconds, an undo of 1,696 changes took eight minutes. Ten rows took about three seconds, at most five; forty took about ten.
 
 **After an undo, always make a new dry run before you import again.** The old plan would create the same people a second time, so it is refused.
 

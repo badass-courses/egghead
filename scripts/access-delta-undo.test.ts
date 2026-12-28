@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 
@@ -26,7 +27,7 @@ import {
   stampUndo,
   type UndoRow,
 } from "../apps/web/src/access/rails-access-delta-rollback";
-import type { UndoCheck } from "../apps/web/src/access/rails-access-delta-undo";
+import type { UndoCheck, UndoStep } from "../apps/web/src/access/rails-access-delta-undo";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
 import { novemberExportText, NOW_ISO } from "./access-delta.fixtures";
 import { defaultGateInputs } from "./access-delta-run";
@@ -499,6 +500,114 @@ void describe(
       );
     });
 
+    void test("which step a row goes in: what it gives, to whom, and until when", async () => {
+      const mine = { userId: "p1" };
+      const theirs = { userId: "p2" };
+      const course = (sellableId: string) => ({ ...mine, metadata: { sellableId } });
+      const grants: [string, Record<string, unknown>, Record<string, unknown>, UndoStep][] = [
+        ["it was closed", { ...mine, deletedAt: PAST }, theirs, "rest"],
+        ["it had ended", { ...mine, expiresAt: PAST }, theirs, "rest"],
+        ["it is closed", mine, { ...theirs, deletedAt: PAST }, "give"],
+        ["it has ended", mine, { ...theirs, expiresAt: PAST }, "give"],
+        ["it ended later", mine, { ...mine, expiresAt: LATER }, "give"],
+        ["it ended sooner", { ...mine, expiresAt: SOONER }, { ...mine, expiresAt: LATER }, "rest"],
+        ["another person", mine, theirs, "swap"],
+        ["another kind", mine, { ...mine, entitlementType: "egghead_playlist_access" }, "swap"],
+        ["another course", course("11"), course("12"), "swap"],
+        ["one country", mine, { ...mine, metadata: { restrictedToCountry: "IN" } }, "swap"],
+        ["another note", mine, { ...mine, metadata: { note: "x" } }, "rest"],
+      ];
+      const seats: [string, Row, Row, UndoStep][] = [
+        ["a seat that was closed", seat("r1", "p1", "t1", false), seat("r1", "p2", "t1"), "rest"],
+        ["a seat that is closed", seat("r1", "p1", "t1"), seat("r1", "p2", "t1", false), "give"],
+        ["somebody else's seat", seat("r1", "p1", "t1"), seat("r1", "p2", "t1"), "swap"],
+      ];
+      const world = (table: Table, row: Row): World => ({
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: [],
+        [table]: [row],
+      });
+      const cases: [string, Table, Row, Row, UndoStep][] = [
+        ...grants.map(([what, was, is, step]): [string, Table, Row, Row, UndoStep] => [
+          what,
+          "egghead_Entitlement",
+          grant("r1", was),
+          grant("r1", is),
+          step,
+        ]),
+        ...seats.map(([what, was, is, step]): [string, Table, Row, Row, UndoStep] => [
+          what,
+          "egghead_OrganizationMembership",
+          was,
+          is,
+          step,
+        ]),
+      ];
+      await cases.reduce(async (previous, [what, table, was, is, step]) => {
+        await previous;
+        const rows = await imported(world(table, was), world(table, is));
+        const { open } = await undo.checkUndo(db, rows, { now });
+        assert.deepEqual(open, { ...nothingLeft, [step]: 1 }, what);
+      }, Promise.resolve());
+    });
+
+    void test("groups share a batch only when they fit in it", async () => {
+      const pairs = ["1", "2", "3"];
+      const world = (moved: boolean): World => ({
+        egghead_User: pairs.flatMap((pair) => [person(`p${pair}`), person(`p${pair}0`)]),
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: pairs.flatMap((pair) => [
+          grant(`g${pair}`, { userId: moved ? `p${pair}0` : `p${pair}` }),
+          grant(`g${pair}0`, { userId: moved ? `p${pair}` : `p${pair}0` }),
+        ]),
+      });
+      const batches = async (batchSize: number) => {
+        const rows = await imported(world(false), world(true));
+        const { progress } = await undo.undoImport(db, rows, { batchSize, now });
+        return progress.batches.map((batch) => batch.rows);
+      };
+      assert.deepEqual(await batches(3), [2, 2, 2]);
+      assert.deepEqual(await batches(4), [4, 2]);
+    });
+
+    void test("a row somebody is changing right now is waited for, not overwritten", async () => {
+      const world = (deletedAt: string | null): World => ({
+        egghead_User: [person("p1")],
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      const rows = await imported(world(null), world(PAST));
+      const holder = await pool.getConnection();
+      try {
+        await holder.beginTransaction();
+        await holder.query("UPDATE egghead_Entitlement SET sourceId = 'x' WHERE id = 'g1'");
+        const undoing = undo.undoImport(db, rows, { now }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        const waits = async (left: number): Promise<void> => {
+          const found = await query("SELECT 1 FROM performance_schema.data_lock_waits");
+          if (found.length > 0) return;
+          assert.ok(left > 0, "the undo waits for the row");
+          await sleep(50);
+          await waits(left - 1);
+        };
+        await waits(200);
+        await holder.commit();
+        assert.ok((await undoing) instanceof undo.UndoRowChangedError);
+      } finally {
+        await holder.rollback();
+        holder.release();
+      }
+      const [left] = await query("SELECT sourceId, deletedAt FROM egghead_Entitlement");
+      assert.equal(left?.["sourceId"], "x", "their change stays");
+      assert.notEqual(left?.["deletedAt"], null);
+    });
+
     void test("a sign-in since the import is no change, and its date stays; anything else refuses", async () => {
       const VERIFIED = "2026-05-01 10:00:00.000";
       const verified = (at: string | null, email = "p1@example.test") =>
@@ -668,9 +777,8 @@ void describe(
 
       // Their former address counts too: it is what a restore would write.
       const rows = await imported(was, is);
-      await list("p1@example.test");
-      // Lifted for another Rails account, which opens nothing for p1.
-      await list("moved1@example.test", "77");
+      // Lifted for p2's Rails account, which opens nothing for p1.
+      await list("p1@example.test", "92");
       // p2's address is lifted for exactly their Rails account.
       await list("p2@example.test", "92");
       const result = await undo.undoImport(db, rows, { now });
@@ -706,7 +814,7 @@ void describe(
     });
 
     void test("a team CourseBuilder took over is left alone: refused at the start, stopped in between", async () => {
-      const world = (end: string): World => ({
+      const world = (end: string, organizationId: string | null): World => ({
         egghead_User: [person("p1"), person("p2")],
         egghead_Organization: [team("t1")],
         egghead_OrganizationMembership: [seat("s1", "p1", "t1")],
@@ -714,7 +822,7 @@ void describe(
           grant("g1", { userId: "p2", expiresAt: end }),
           grant("g2", {
             userId: "p1",
-            organizationId: "t1",
+            organizationId,
             sourceType: "rails_account_subscription",
             sourceId: "9004",
             expiresAt: end,
@@ -731,26 +839,37 @@ void describe(
           ],
         );
       };
-      const rows = await imported(world(LATER), world(SOONER));
-      await assert.rejects(
-        undo.undoImport(db, rows, {
-          batchSize: 1,
-          now,
-          onProgress: async ({ batches }) => {
-            if (batches.length === 1) await adopt();
-          },
-        }),
-        store.HandedOverConflictError,
+      await query(
+        "INSERT INTO egghead_MerchantSubscription (id, identifier, merchantAccountId, merchantCustomerId, merchantProductId) VALUES ('merchant1', 'sub_made_up', 'a', 'c', 'p')",
       );
-      const ends = await query("SELECT expiresAt FROM egghead_Entitlement ORDER BY id");
-      assert.deepEqual(
-        ends.map((row) => row["expiresAt"]),
-        [new Date(`${LATER}Z`), new Date(`${SOONER}Z`)],
+      await query(
+        "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES ('sub_made_up', '9004')",
       );
-      const result = await undo.undoImport(db, rows, { now });
-      assert.deepEqual(result.start.refused, [
-        { table: "egghead_Entitlement", id: "g2", reason: "team_handed_over" },
-      ]);
+      // The second grant names no team: only its Rails plan says whose it is.
+      await ["t1", null].reduce(async (previous, organizationId) => {
+        await previous;
+        await query("DELETE FROM egghead_Subscription");
+        const rows = await imported(world(LATER, organizationId), world(SOONER, organizationId));
+        await assert.rejects(
+          undo.undoImport(db, rows, {
+            batchSize: 1,
+            now,
+            onProgress: async ({ batches }) => {
+              if (batches.length === 1) await adopt();
+            },
+          }),
+          store.HandedOverConflictError,
+        );
+        const ends = await query("SELECT expiresAt FROM egghead_Entitlement ORDER BY id");
+        assert.deepEqual(
+          ends.map((row) => row["expiresAt"]),
+          [new Date(`${LATER}Z`), new Date(`${SOONER}Z`)],
+        );
+        const result = await undo.undoImport(db, rows, { now });
+        assert.deepEqual(result.start.refused, [
+          { table: "egghead_Entitlement", id: "g2", reason: "team_handed_over" },
+        ]);
+      }, Promise.resolve());
     });
 
     void test("an address somebody else has by now is not taken from them", async () => {
