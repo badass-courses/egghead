@@ -180,8 +180,11 @@ export async function unlinkedBuyerRefusal(
 
 /** Why the billing check refused, for the log: `owes` is an ended plan whose
  * customer still owes money, `disputed` one of their own whose payment was ever
- * disputed, `stripe-history` anything else. */
-export type BillingRefusal = { readonly refused: "owes" | "disputed" | "stripe-history" };
+ * disputed, `unmatched-plan` one on their customer that we can't tie to them,
+ * `stripe-history` anything else. */
+export type BillingRefusal = {
+  readonly refused: "owes" | "disputed" | "unmatched-plan" | "stripe-history";
+};
 /** The billing check's answer: `lapsed` is a clearance that needed routing. */
 export type CheckoutBilling = BillingRefusal | "clear" | "lapsed";
 
@@ -227,6 +230,7 @@ export async function checkoutBilling(
     options.owner,
   );
   if (billing === "owes" || billing === "disputed") return { refused: billing };
+  if (billing === "unmatched") return { refused: "unmatched-plan" };
   if (billing === "overlap") return { refused: "stripe-history" };
   if (billing === "none" && !options.stamped) return "clear";
   const cleared = await lapsedReturnerCleared(
