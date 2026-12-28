@@ -2033,46 +2033,62 @@ void describe(
         egghead_User: [person("p1"), person("p2")],
         egghead_Organization: [team("t1")],
       };
-      const rows = await imported(
-        {
-          ...shared,
-          egghead_OrganizationMembership: [
-            seat("s2", "p2", "t1"),
-            seat("closed", "p1", "t1", false),
-          ],
-          egghead_Entitlement: [grant("old", { organizationId: "t1" })],
-        },
-        {
-          ...shared,
-          egghead_OrganizationMembership: [
-            seat("s2", "p2", "t1"),
-            seat("closed", "p1", "t1"),
-            seat("s1", "p1", "t1"),
-          ],
-          egghead_Entitlement: [
-            grant("old", { organizationId: "t1", deletedAt: PAST }),
-            grant("for-p2", { userId: "p2" }),
-          ],
-        },
-      );
-      await blockAddress("p1@example.test");
-      const { start, progress, end } = await undo.undoImport(db, rows, {
-        batchSize: 1,
-        now,
-        onProgress: async () => {
-          const holds = await access();
-          assert.deepEqual([holds.get("p1")?.size, holds.get("p2")?.size], [0, 1]);
-        },
+      const theirs = (open: boolean) => [seat("s2", "p2", "t1"), seat("closed", "p1", "t1", open)];
+      // What p2 has until the old grant is back: their own, or one that names p1 and the team.
+      const cases = [{ userId: "p2" }, { userId: "p1", organizationId: "t1" }];
+      await cases.reduce(async (previous, meanwhile) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(
+          {
+            ...shared,
+            egghead_OrganizationMembership: theirs(false),
+            egghead_Entitlement: [grant("old", { organizationId: "t1" })],
+          },
+          {
+            ...shared,
+            egghead_OrganizationMembership: [...theirs(true), seat("s1", "p1", "t1")],
+            egghead_Entitlement: [
+              grant("old", { organizationId: "t1", deletedAt: PAST }),
+              grant("meanwhile", meanwhile),
+            ],
+          },
+        );
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          batchSize: 1,
+          now,
+          onProgress: async () => {
+            const holds = await access();
+            assert.equal(holds.get("p2")?.size, 1);
+            if (meanwhile.userId === "p2") assert.equal(holds.get("p1")?.size, 0);
+          },
+        });
+        assert.deepEqual(start.open, { close: 2, give: 1, swap: 0, rest: 0, remove: 1 });
+        assert.deepEqual(
+          progress.batches.map(({ step }) => step),
+          ["close", "close", "give", "remove"],
+        );
+        assert.deepEqual(
+          [end?.open, end?.left, end?.kept, end?.blockedSeats],
+          [nothingLeft, [], [], []],
+        );
+        assert.equal((await access()).get("p1")?.size, 0);
+      }, Promise.resolve());
+    });
+
+    void test("a seat that isn't given back to somebody blocked holds nothing back for their team", async () => {
+      const world = (isOpen: boolean, added: readonly Row[]): World => ({
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: [seat("s1", "p1", "t1", isOpen), seat("s2", "p2", "t1")],
+        egghead_Entitlement: [grant("teams", { organizationId: "t1" }), ...added],
       });
-      assert.deepEqual(start.open, { close: 2, give: 1, swap: 0, rest: 0, remove: 1 });
-      assert.deepEqual(
-        progress.batches.map(({ step }) => step),
-        ["close", "close", "give", "remove"],
-      );
-      assert.deepEqual(
-        [end?.open, end?.left, end?.kept, end?.blockedSeats],
-        [nothingLeft, [], [], []],
-      );
+      const rows = await imported(world(true, []), world(false, [grant("new", { userId: "p2" })]));
+      await blockAddress("p1@example.test");
+      const { end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual([restoredIn(end?.blocked ?? []), end?.kept], [["s1 nothing"], []]);
+      assert.deepEqual([end?.open, end?.blockedSeats], [nothingLeft, []]);
     });
 
     void test("somebody blocked by a Rails id that only one row of the import has", async () => {
