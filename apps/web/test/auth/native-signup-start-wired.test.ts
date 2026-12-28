@@ -26,6 +26,8 @@ const fixture = vi.hoisted(() => ({
   markerFails: false,
   deliveryFails: false,
   refused: false,
+  /** The real sender, with a block list that has this address, or can't be read. */
+  list: null as "blocked" | "unreadable" | null,
   linkFails: false,
   underLimit: true,
   presses: new Set<string>(),
@@ -51,7 +53,10 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
 vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: async () => null }));
-vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
+vi.mock("../../src/coursebuilder/auth-capability", () => ({
+  isAuthEnabled: () => true,
+  requireBetaAuthSuppressionKey: () => {},
+}));
 vi.mock("../../src/coursebuilder/login-only-canary", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   isLoginOnlyCanary: () => true,
@@ -66,14 +71,24 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 vi.mock("../../src/server/beta-auth-storage", () => ({
   createDeferredLoginOnlyStorage: () => ({}),
 }));
-vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => ({
-  ...(await importOriginal<object>()),
-  sendEmail: async (email: { to: string; subject: string; text: string; html: string }) => {
+vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/coursebuilder/email-delivery")>();
+  const send = async (email: Parameters<typeof actual.sendAccountEmail>[0]) => {
     fixture.events.push("send");
+    if (fixture.list) return actual.sendAccountEmail(email, { apiKey: "synthetic" });
     if (fixture.deliveryFails) throw new EmailUnansweredError("no delivery to " + email.to);
     if (fixture.refused) throw new Error("refused for " + email.to);
     fixture.sent.push(email);
     return { status: "sent" };
+  };
+  return { ...actual, sendEmail: send, sendAccountEmail: send };
+});
+vi.mock("../../src/db/adapter", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getEggheadDatabase: () => {
+    if (fixture.list === "unreadable") throw new Error("can't read the list for " + EMAIL);
+    const rows = { limit: async () => [{ hmac: "a".repeat(64) }] };
+    return { select: () => ({ from: () => ({ where: () => rows }) }) };
   },
 }));
 vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
@@ -411,6 +426,7 @@ beforeEach(() => {
   fixture.events.length = 0;
   fixture.sent.length = 0;
   fixture.ready = true;
+  fixture.list = null;
   fixture.held = false;
   fixture.classicSells = true;
   fixture.account = true;
@@ -664,6 +680,33 @@ it.each([
     logged.mockRestore();
   },
 );
+
+it("a block list that can't be read stops the email and raises the alarm, a blocked address raises none", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key");
+  vi.stubEnv("SEND_EMAILS", "true");
+  const post = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no mail goes"));
+  const spies = (["error", "warn", "info"] as const).map((level) =>
+    vi.spyOn(console, level).mockImplementation(() => {}),
+  );
+  const cases = [
+    {
+      list: "unreadable",
+      lines: [[["[signup] Native signup email failed alert=signup-email-failed"]], [], []],
+    },
+    { list: "blocked", lines: [[], [], [["erasure_suppression: delivery refused"]]] },
+  ] as const;
+  await mapInOrder(cases, async ({ list, lines }) => {
+    for (const spy of spies) spy.mockClear();
+    fixture.route = { kind: "existing_cb_account" };
+    fixture.list = list;
+    expect(await submit()).toBe("redirect:/pricing/check-email");
+    await drainAfter();
+    expect(spies.map((spy) => spy.mock.calls)).toEqual(lines);
+  });
+  expect(post).not.toHaveBeenCalled();
+  for (const spy of [post, ...spies]) spy.mockRestore();
+  vi.unstubAllEnvs();
+});
 
 it("the sales switch and the flag stop a start before any identity work", async () => {
   fixture.ready = false;
