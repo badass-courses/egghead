@@ -11,10 +11,11 @@ import {
 } from '@/db/schema'
 import {
 	NewPost,
+	PostAccess,
+	PostAccessSchema,
 	PostAction,
 	PostActionSchema,
 	PostSchema,
-	PostUpdate,
 } from '@/lib/posts'
 import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
@@ -39,7 +40,12 @@ import {
 	usesCourseBuilderPosts,
 	writeNewPostToDatabase,
 } from '../posts-new-query'
-import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
+import {
+	ClientPostUpdateSchema,
+	sentAccess,
+	trustedPostUpdate,
+	type ClientPostUpdate,
+} from './client-update'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -111,10 +117,15 @@ export async function createPost(input: NewPost) {
 /**
  * Updates a post based on the provided input and action
  * Performs authorization check and handles revalidation
+ *
+ * `chosenAccess` is what the author picked. It counts even if it already applies:
+ * a lesson that is paid because of its course can be set to paid for itself, by a
+ * caller that passes it. The editor's form only passes a value it didn't show.
  */
 export async function updatePost(
-	input: PostUpdate,
+	input: ClientPostUpdate,
 	action: PostAction = 'save',
+	chosenAccess?: PostAccess,
 ) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
@@ -122,7 +133,8 @@ export async function updatePost(
 	// PostUpdate is only a compile-time type here; the client can send any
 	// fields. Parse against the client allowlist before anything else.
 	const parsedInput = ClientPostUpdateSchema.safeParse(input)
-	if (!parsedInput.success) {
+	const chosen = PostAccessSchema.optional().safeParse(chosenAccess)
+	if (!parsedInput.success || !chosen.success) {
 		throw new Error('Invalid post update')
 	}
 
@@ -152,6 +164,7 @@ export async function updatePost(
 	return writePostUpdateToDatabase({
 		currentPost,
 		postUpdate: await trustedPostUpdate(currentPost, parsedInput.data, ability),
+		chosenAccess: chosen.data ?? sentAccess(currentPost, parsedInput.data),
 		action: parsedAction.data,
 		updatedById: user.id,
 	})
