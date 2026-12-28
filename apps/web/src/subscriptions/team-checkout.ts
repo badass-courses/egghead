@@ -185,7 +185,10 @@ export async function openTeamCheckout(input: {
     order: { kind: "team", quote },
     now: new Date(),
   });
-  if (decision.kind === "blocked") return support;
+  if (decision.kind === "blocked") {
+    reportCheckoutRefused("contact-support", "team-attempt-blocked");
+    return support;
+  }
   // A refusal from here on must not strand the attempt it just reserved. Only an
   // attempt that never pinned its Stripe expiry is given back.
   const release = async (reason: TeamRefusal) => {
