@@ -92,6 +92,8 @@ export async function getPublicContentBySlug(
 
     const fields = fieldsFromJson(resource.fields);
     const resourceSlug = stringField(fields, "slug") ?? slug;
+    // The address as stored, for when it was asked for in capitals.
+    cacheTag(`egghead-public-content:${resourceSlug}`);
     const contentResourceKind = stringField(fields, "contentResourceKind");
     const podcastShowSlug = stringField(fields, "podcastShowSlug");
     const path =
