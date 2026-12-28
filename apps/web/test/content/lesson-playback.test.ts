@@ -201,6 +201,19 @@ for (const value of ["1", undefined, "0", "true"]) {
   });
 }
 
+it.each([
+  ["no transcript", {}, false],
+  ["a transcript", { transcript: "Hello" }, true],
+  ["subtitles", { srt: "1" }, true],
+])("the facts name the transcript only when there is one: %s", async (_name, fields, named) => {
+  const { lesson } = await playback({ state: "published", isProContent: false, ...fields });
+  const facts = renderToStaticMarkup(await LessonFactsExperience({ lesson }));
+  expect(facts.includes("Transcript")).toBe(named);
+  expect(facts.includes("Available")).toBe(named);
+  expect(facts).toContain("Access");
+  expect(facts).not.toContain("Needs source");
+});
+
 it("a lesson lookup is empty only when there is no such lesson, never when the database fails", async () => {
   mocks.execute.mockReset().mockResolvedValue([[]]);
   expect(await getLessonById("synthetic-lesson")).toBeNull();
