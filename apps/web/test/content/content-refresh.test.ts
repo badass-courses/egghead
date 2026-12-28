@@ -121,8 +121,10 @@ const NOT_CLEARED = {
     "findOtherContent",
     "suffixedArticleSlug",
   ],
-  "an instructor's feed: a save doesn't name its author": [
+  "an instructor's feed with lesson videos, for members; a save doesn't name its author": [
     "cachedInstructorFeedXml",
+  ],
+  "an instructor's feed without videos; a save doesn't name its author": [
     "cachedInstructorPodcastXml",
   ],
 };

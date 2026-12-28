@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   cacheTag: vi.fn<(...tags: string[]) => void>(),
-  revalidateTag: vi.fn<(tag: string) => void>(),
+  revalidateTag: vi.fn<(tag: string, how: unknown) => void>(),
   row: { type: "post", fields: {} },
 }));
 vi.mock("server-only", () => ({}));
@@ -45,6 +45,11 @@ it.each([
   expect(await read(SLUG.toUpperCase())).toMatchObject({ id: "post-1", slug: SLUG });
   const has = mocks.cacheTag.mock.calls.flat();
   refreshContent({ ids: ["post-1"], slugs: [SLUG] });
-  const cleared = new Set(mocks.revalidateTag.mock.calls.map(([tag]) => tag));
+  // At once: a list cleared with "max" would hand out the old page once more.
+  const cleared = new Set(
+    mocks.revalidateTag.mock.calls.flatMap(([tag, how]) =>
+      JSON.stringify(how) === JSON.stringify({ expire: 0 }) ? [tag] : [],
+    ),
+  );
   expect(has.filter((tag) => cleared.has(tag))).not.toEqual([]);
 });

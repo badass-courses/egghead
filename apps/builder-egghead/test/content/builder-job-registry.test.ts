@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import {
+	VIDEO_RESOURCE_CREATED_EVENT,
+	VIDEO_TRANSCRIPT_READY_EVENT,
+} from '@coursebuilder/core/events/video'
+
 type InsertedInvite = { id: string; createdAt: Date; expiresAt?: Date }
 
 type Job = {
 	config: { id: string; idempotency?: string }
+	trigger: unknown
 	handler: (input: unknown) => Promise<unknown>
 }
 
@@ -19,7 +25,9 @@ const h = vi.hoisted(() => ({
 	stored: vi.fn<() => InsertedInvite | undefined>(),
 	commit: vi.fn(),
 	lookup: vi.fn(),
+	refresh: vi.fn(),
 }))
+vi.mock('@/lib/posts/refresh-web', () => ({ refreshWebNow: h.refresh }))
 vi.mock('server-only', () => ({}))
 vi.mock('@/env.mjs', () => ({ env: {} }))
 vi.mock('@/server/with-skill', () => ({ withSkill: (handler: unknown) => handler }))
@@ -78,6 +86,7 @@ const retained = [
 	'instructor-invite-completed',
 	'video-resource-attached',
 	'video-resource-detached',
+	'video-web-refresh',
 	'calendar-sync',
 	'post-event-purchase-calendar-sync',
 ]
@@ -303,3 +312,26 @@ if (process.env.SWITCHB_REHEARSAL) {
 		expect(h.slack).not.toHaveBeenCalled()
 	})
 }
+
+it('refreshes the lesson of an uploaded or transcribed video, and tries again after a failure', async () => {
+	await serve('true')
+	expect(job('video-web-refresh').trigger).toEqual([
+		{ event: VIDEO_RESOURCE_CREATED_EVENT },
+		{ event: VIDEO_TRANSCRIPT_READY_EVENT },
+	])
+	h.refresh.mockResolvedValueOnce({ requests: 1, missed: 0 })
+	await invoke('video-web-refresh', { videoResourceId: 'video_1' })
+	expect(h.refresh.mock.calls).toEqual([[['video_1']]])
+	h.refresh.mockResolvedValueOnce({ requests: 1, missed: 1 })
+	await expect(
+		invoke('video-web-refresh', { videoResourceId: 'video_1' }),
+	).rejects.toThrow('did not take')
+	// The key is missing on the live builder.
+	h.refresh.mockRejectedValueOnce(new Error('missing or malformed'))
+	await expect(
+		invoke('video-web-refresh', { videoResourceId: 'video_1' }),
+	).rejects.toThrow('missing or malformed')
+	h.refresh.mockClear()
+	await invoke('video-web-refresh', { videoResourceId: null })
+	expect(h.refresh).not.toHaveBeenCalled()
+})
