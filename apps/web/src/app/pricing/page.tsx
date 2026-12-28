@@ -5,6 +5,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { SHARE_PICTURE } from "../../content/share-picture";
+import { MembershipPicker } from "./membership-picker";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
@@ -298,19 +299,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
         {/* The team page would only tell a team's owner that they have access. */}
         {showsPlans && teamsOpen && !teamSubscription ? (
-          <p className="font-semibold">
-            {team ? "Just for you? " : "Buying for a team? "}
-            <Link
-              className="underline"
-              href={
-                team
-                  ? individualPricing(requested, "start", returnTo)
-                  : TEAM_PRICING + (requested ? "&plan=" + requested : "") + returnQuery(returnTo)
-              }
-            >
-              {team ? "See individual plans" : "See Team Pro plans"}
-            </Link>
-          </p>
+          <MembershipPicker
+            team={team}
+            otherPlan={
+              team
+                ? individualPricing(requested, "start", returnTo)
+                : TEAM_PRICING + (requested ? "&plan=" + requested : "") + returnQuery(returnTo)
+            }
+          />
         ) : null}
       </header>
       {notice ? (
