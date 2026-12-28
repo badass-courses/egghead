@@ -658,9 +658,10 @@ anyone. Then, under the intent row lock, it:
 - clears the address from the intent.
 
 The announcement then sends one welcome sign-in link. It leads to the lesson or course
-they came from, if there was one, and home otherwise. Our own records don't keep that
-lesson. It is only in the two addresses Stripe's page leads back to, and delivery reads it
-from there. Without an address it can read, the link leads home and the mail still goes out.
+they came from, if there was one, and home otherwise. Our database doesn't keep that lesson.
+It is in the two addresses Stripe's page leads back to, and delivery reads it from there.
+After that it is also in the job's saved result and in the mail's link. Without an address it
+can read, the link leads home and the mail still goes out.
 
 **Deploy builder first** for this, too: `returnTo` on `signup-checkout` is a new field, and a
 builder that doesn't know it refuses those buyers' checkouts. To roll back, revert web first,
@@ -670,7 +671,9 @@ If a lesson is gone by the time someone uses that link, they are signed in and g
 found", with a way to the search and home. Nothing looks the lesson up before that.
 
 If someone clicks again from another lesson while their page is still opening, they get the
-page they already have, and it leads back to the first lesson.
+page they already have, and it leads back to the first lesson. If that page has to be
+replaced, because it has expired, is about to, or is for another price, the new one leads back
+to the new lesson.
 
 No Auth.js `Account` row is written: email sign-in never creates one, and
 `egghead_Account` has no `createdAt`. An Account and its creation time arrive

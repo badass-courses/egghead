@@ -6407,14 +6407,18 @@ async function newBuyer() {
   const at = {
     /** The page opens, but its answer never arrives. */
     loseAnswer: false,
-    /** They pay on it: by now, or as another click asks for it again. */
+    /** They pay on the first page: by now, as another click is told that its request
+     * differs, or as builder asks for the first one again. */
     paid: false,
+    paysWhenRefused: false,
     paysMeanwhile: false,
   };
-  /** Every order that reached Stripe's page, as it was asked for. */
+  /** Every order that reached Stripe's page, as it was asked for, and its key. */
   const asked: URLSearchParams[] = [];
+  const keys: string[] = [];
   let customerMetadata: Record<string, string> = {};
-  let page: Record<string, unknown> | null = null;
+  /** Stripe makes one page for each key. */
+  const pages = new Map<string, { form: string; page: Record<string, unknown> }>();
   const customer = () => ({
     id: customerId,
     object: "customer",
@@ -6423,6 +6427,7 @@ async function newBuyer() {
     balance: 0,
     metadata: customerMetadata,
   });
+  const firstPage = () => [...pages.values()][0]?.page;
   const subscription = () => ({
     id: sub,
     customer: customerId,
@@ -6430,32 +6435,36 @@ async function newBuyer() {
     status: "active",
     created: now,
     cancel_at_period_end: false,
-    metadata: page?.["metadata"],
+    metadata: firstPage()?.["metadata"],
     items: {
       has_more: false,
       data: [{ quantity: 1, price, current_period_end: now + 365 * 86400 }],
     },
   });
-  /** Stripe's own record of the page, now. */
-  const current = () => ({
+  /** Stripe's own record of a page, now. */
+  const current = (page = firstPage()) => ({
     ...page,
-    ...(at.paid
+    ...(at.paid && page === firstPage()
       ? { status: "complete", payment_status: "paid", subscription: sub, url: null }
       : {}),
   });
   async function create(request: Request) {
     const form = new URLSearchParams(await request.text());
+    const idempotencyKey = request.headers.get("idempotency-key") ?? "";
+    expect(idempotencyKey).toMatch(/^egghead-signup-checkout:/);
     asked.push(form);
-    const [first] = asked;
-    assert.ok(first);
-    expect(request.headers.get("idempotency-key")).toMatch(/^egghead-signup-checkout:.+:1$/);
+    keys.push(idempotencyKey);
+    const known = pages.get(idempotencyKey);
     // Stripe answers a known key only for exactly the same request.
-    if (first.toString() !== form.toString())
+    if (known && known.form !== form.toString()) {
+      if (at.paysWhenRefused) at.paid = true;
       return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
+    }
     // A repeat gets the first answer again: still "open", whatever happened since.
-    page ??= {
+    const pageId = pages.size === 0 ? sessionId : `${sessionId}n${pages.size + 1}`;
+    const page = known?.page ?? {
       ...completedSubscriptionCheckout.data.object,
-      id: sessionId,
+      id: pageId,
       object: "checkout.session",
       livemode: true,
       status: "open",
@@ -6475,8 +6484,9 @@ async function newBuyer() {
       expires_at: Number(form.get("expires_at")),
       success_url: form.get("success_url"),
       cancel_url: form.get("cancel_url"),
-      url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+      url: `https://checkout.stripe.com/c/pay/${pageId}`,
     };
+    pages.set(idempotencyKey, { form: form.toString(), page });
     if (at.loseAnswer) {
       at.loseAnswer = false;
       throw new TypeError("synthetic lost answer");
@@ -6492,10 +6502,21 @@ async function newBuyer() {
       const expands = (field: string) =>
         [...url.searchParams].some(([name, value]) => name.startsWith("expand") && value === field);
       if (path === "checkout/sessions" && request.method === "POST") return create(request);
-      if (path === "checkout/sessions") return stripeList(page ? [current()] : []);
-      if (path === `checkout/sessions/${sessionId}`)
+      const all = [...pages.values()].map(({ page }): Record<string, unknown> => current(page));
+      if (path === "checkout/sessions") {
+        // As at Stripe, a list has only what it was asked for.
+        const wanted = ["customer", "status"].flatMap((field) => {
+          const value = url.searchParams.get(field);
+          return value ? [[field, value] as const] : [];
+        });
+        return stripeList(
+          all.filter((page) => wanted.every(([field, value]) => page[field] === value)),
+        );
+      }
+      const one = all.find(({ id: known }) => path === `checkout/sessions/${String(known)}`);
+      if (one)
         return Response.json({
-          ...current(),
+          ...one,
           ...(expands("customer") ? { customer: customer() } : {}),
           ...(expands("subscription") ? { subscription: subscription() } : {}),
         });
@@ -6574,13 +6595,18 @@ async function newBuyer() {
   return {
     at,
     asked,
+    /** How many pages there are at Stripe, and under how many keys they were asked for. */
+    opened: () => [pages.size, new Set(keys).size],
     click,
     mails,
     page: { kind: "redirect", url: `https://checkout.stripe.com/c/pay/${sessionId}` },
     /** Stripe's own record has whatever address the test puts there. */
-    readdress: (success_url: unknown) => Object.assign(page ?? {}, { success_url }),
-    /** They pay, and web's delivery runs. */
-    async pay() {
+    readdress: (success_url: unknown) => Object.assign(firstPage() ?? {}, { success_url }),
+    /** They pay, and web's delivery runs. `saved` stands in for the lesson in the job's
+     * own record, read again after each step. */
+    async pay(saved?: unknown) {
+      const reread = (field: string, value: unknown) =>
+        saved !== undefined && field === "returnTo" ? saved : value;
       at.paid = true;
       fixture.paidRoute.mockResolvedValueOnce({ kind: "cb_new" });
       const result = await runCheckoutCreation(
@@ -6594,7 +6620,8 @@ async function newBuyer() {
           data: { object: { ...current(), success_url: "", cancel_url: null } },
         },
         {
-          run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+          run: async (_name, work, ...args) =>
+            JSON.parse(JSON.stringify(await work(...args)), reread),
           sendEvent: async () => ({ ids: ["fixture"] }),
           waitForEvent: async () => {
             throw new Error("Unexpected wait");
@@ -6619,6 +6646,14 @@ const back = (form: URLSearchParams) =>
   [form.get("success_url"), form.get("cancel_url")].map((address) =>
     new URL(address ?? "").searchParams.get("returnTo"),
   );
+/** Everything else of it. */
+const purchase = (form: URLSearchParams) =>
+  [...form].map(([name, value]) => {
+    if (name !== "success_url" && name !== "cancel_url") return [name, value];
+    const address = new URL(value);
+    address.searchParams.delete("returnTo");
+    return [name, address.href];
+  });
 
 describe("a new member's way back to the lesson they came from", () => {
   it("goes to Stripe's page, and from there into the welcome mail", async () => {
@@ -6652,36 +6687,57 @@ describe("a new member's way back to the lesson they came from", () => {
     },
   );
 
+  it.each([7, null, { lesson: "/lessons/first" }, "//elsewhere.example"])(
+    "a job whose record has %j for a lesson still gives the seat and today's mail",
+    async (saved) => {
+      const f = await newBuyer();
+      await f.click("/lessons/first");
+      expect(await f.pay(saved)).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/");
+    },
+  );
+
+  /** The second lesson is refused under the same key, then the first request goes again. */
+  function expectOnePage(f: Awaited<ReturnType<typeof newBuyer>>) {
+    expect(f.opened()).toEqual([1, 1]);
+    expect(f.asked.map(back)).toEqual([
+      ["/lessons/first", "/lessons/first"],
+      ["/lessons/second", "/lessons/second"],
+      ["/lessons/first", "/lessons/first"],
+    ]);
+    // Nothing else of the order changed on the way.
+    const [first, ...again] = f.asked.map(purchase);
+    expect(again).toEqual([first, first]);
+  }
+
   it("the answer got lost and they come back from another lesson: the page they have, and its lesson", async () => {
     const f = await newBuyer();
     f.at.loseAnswer = true;
     await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
     expect(await f.click("/lessons/second")).toEqual(f.page);
-    // The second lesson is refused under the same key, then the first request goes again.
-    expect(f.asked.map(back)).toEqual([
-      ["/lessons/first", "/lessons/first"],
-      ["/lessons/second", "/lessons/second"],
-      ["/lessons/first", "/lessons/first"],
-    ]);
+    expectOnePage(f);
     await f.pay();
     expect(f.welcomedTo()).toBe("/lessons/first");
   });
 
-  it("they pay on that page as the click from another lesson arrives: already paid, no second page", async () => {
-    const f = await newBuyer();
-    f.at.loseAnswer = true;
-    await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
-    f.at.paysMeanwhile = true;
-    expect(await f.click("/lessons/second")).toEqual({ kind: "refused", reason: "already-paid" });
-    expect(f.asked.map(back)).toEqual([
-      ["/lessons/first", "/lessons/first"],
-      ["/lessons/second", "/lessons/second"],
-      ["/lessons/first", "/lessons/first"],
-    ]);
-    // Their one order is delivered as ever, with its own lesson.
-    expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
-    expect(f.welcomedTo()).toBe("/lessons/first");
-  });
+  it.each([
+    ["before builder looks for it", "paysWhenRefused"],
+    ["as builder asks for it again", "paysMeanwhile"],
+  ] as const)(
+    "a click from another lesson, and they pay on that page %s: already paid, no second page",
+    async (_when, moment) => {
+      const f = await newBuyer();
+      f.at.loseAnswer = true;
+      await expect(f.click("/lessons/first")).rejects.toThrow("unavailable");
+      f.at[moment] = true;
+      expect(await f.click("/lessons/second")).toEqual({ kind: "refused", reason: "already-paid" });
+      expect(f.at.paid).toBe(true);
+      expectOnePage(f);
+      // Their one order is delivered as ever, with its own lesson.
+      expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+      expect(f.welcomedTo()).toBe("/lessons/first");
+    },
+  );
 
   it("they had already paid on it: the running plan stops the click before builder is asked", async () => {
     const f = await newBuyer();
