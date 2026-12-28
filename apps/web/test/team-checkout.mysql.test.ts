@@ -5757,9 +5757,9 @@ describe.each([
     [
       "someone else's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe-history",
+      "unmatched-plan",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe-history"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched-plan"],
     ["the first plan left an open invoice", state({ invoices: ["open"] }), "owes"],
     ["the first plan left a draft invoice", state({ invoices: ["draft"] }), "owes"],
     [
@@ -6149,7 +6149,12 @@ describe.each([
   });
 
   const running = (status: string) => (f: ReturningBuyer) => f.runAgain(f.first, status);
-  const refusedAs = { stripe: "stripe-history", owes: "owes", disputed: "disputed" } as const;
+  const refusedAs = {
+    stripe: "stripe-history",
+    unmatched: "unmatched-plan",
+    owes: "owes",
+    disputed: "disputed",
+  } as const;
   it.each([
     ...["active", "trialing", "past_due", "unpaid", "paused", "incomplete"].map(
       (status) => [`the first plan is ${status} at Stripe`, running(status), "stripe"] as const,
@@ -6157,19 +6162,19 @@ describe.each([
     [
       "someone else's ended plan is listed before theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f)),
-      "stripe",
+      "unmatched",
     ],
     [
       "someone else's ended plan is listed after theirs",
       async (f: ReturningBuyer) => beside(f, await someoneElses(f), true),
-      "stripe",
+      "unmatched",
     ],
     [
       "another signed-out purchase's ended plan is on their customer",
       async (f: ReturningBuyer) => beside(f, await strangersGuestPlan(f)),
-      "stripe",
+      "unmatched",
     ],
-    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "stripe"],
+    ["an ended plan there names nobody", (f: ReturningBuyer) => beside(f, {}), "unmatched"],
     ["they have an open invoice", state({ invoices: ["open"] }), "owes"],
     ["they have an uncollectible invoice", state({ invoices: ["uncollectible"] }), "owes"],
     ["they have a draft invoice", state({ invoices: ["draft"] }), "owes"],
@@ -6191,7 +6196,7 @@ describe.each([
     const causes = refusalLog("billing-elsewhere");
     expect(await f.buy()).toEqual({ status: "refused", reason: "billing-elsewhere" });
     // Its record is gone, and with it the intent that would prove whose plan it was.
-    expect(causes()).toEqual([signedOut ? "stripe-history" : "owes"]);
+    expect(causes()).toEqual([signedOut ? "unmatched-plan" : "owes"]);
     expect([f.opened, f.toBuilder]).toEqual([[], []]);
   });
 

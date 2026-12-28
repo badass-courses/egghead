@@ -26,6 +26,7 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
 type BillingHistory =
   | { readonly kind: "none" }
   | { readonly kind: "overlap" }
+  | { readonly kind: "unmatched" }
   | {
       readonly kind: "ended";
       readonly customers: ReadonlySet<string>;
@@ -39,6 +40,8 @@ type BillingHistory =
  * - `ended`: only egghead subscriptions that are `canceled` with `ended_at`
  *   set. One on the buyer's own CB customer counts only with `owner`, and only
  *   if it was theirs; without `owner` it is an `overlap`;
+ * - `unmatched`: with `owner`, an ended plan on their own CB customer that doesn't
+ *   name them, and nothing that is an `overlap`. Refused like one;
  * - `none`: no egghead subscription at all.
  *
  * Stripe list is current but case-sensitive. Search additionally finds old
@@ -124,6 +127,7 @@ async function historyOver(
     })),
   );
   let foundPurchase = false;
+  let unmatched = false;
   const ended = new Set<string>();
   for (const { customer, page } of histories) {
     if (page.has_more) return overlap;
@@ -146,8 +150,9 @@ async function historyOver(
       // Nor has a card declined on the session this buyer is going back to.
       if (sub.status === "incomplete" && sub.id === triedSubscriptionId) continue;
       if (customer === customerId) {
-        if (!owner || !isOwnPlan(sub.metadata, owner) || !isOver(sub)) return overlap;
-        ended.add(customer);
+        if (!owner || !isOver(sub)) return overlap;
+        if (isOwnPlan(sub.metadata, owner)) ended.add(customer);
+        else unmatched = true;
         continue;
       }
       if (
@@ -162,6 +167,7 @@ async function historyOver(
       }
     }
   }
+  if (unmatched) return { kind: "unmatched" };
   // Stripe list can lag a just-completed checkout. Retry the read rather
   // than treating a missing purchase as evidence of no other billing.
   if (paidSubscriptionId && !foundPurchase)
@@ -233,6 +239,8 @@ async function everDisputed(stripe: StripeClient, customer: string): Promise<boo
  * Billing this email already has with egghead, for an individual
  * fresh-customer checkout only (lapsed-returner.ts):
  * - `overlap`: anything that could still bill or grant (or an incomplete read);
+ * - `unmatched`: only ended subscriptions, but one on the buyer's own CB customer
+ *   isn't provably theirs (see billingHistory);
  * - `owes`: only ended subscriptions, but one of their customers still owes
  *   money or can't be read (see stillOwes);
  * - `disputed`: only ended subscriptions, but a charge on the buyer's own CB
@@ -252,7 +260,7 @@ export async function billingOverlap(
   reached?: ReadonlySet<string>,
   /** Lets this person buy again after a plan on `customerId` has ended. */
   owner?: PlanOwner,
-): Promise<"none" | "ended" | "owes" | "disputed" | "overlap"> {
+): Promise<"none" | "ended" | "owes" | "disputed" | "unmatched" | "overlap"> {
   // No customer yet means the checkout will create one: reserve its slot.
   const history = await billingHistory(
     stripe,
@@ -305,7 +313,8 @@ export async function uncoveredBillingOverlap(
  * What egghead billing the email has, other than incomplete, expired attempts.
  * Team checkout sells only on `none`: `ended` is there so a refusal can say in
  * the log that every earlier plan is over. With `owner` that includes the ones they
- * bought signed in on their customer here. No invoice is read.
+ * bought signed in on their customer here. One there that doesn't name them is an
+ * `overlap`. No invoice is read.
  * `triedSubscriptionId` is the unfinished subscription of the open session the
  * buyer is resuming, if a card was tried there.
  */
@@ -316,7 +325,7 @@ export async function strictBilling(
   paidSubscriptionId?: string,
   triedSubscriptionId?: string,
   owner?: PlanOwner,
-): Promise<BillingHistory["kind"]> {
+): Promise<"none" | "ended" | "overlap"> {
   const history = await billingHistory(
     stripe,
     email,
@@ -327,7 +336,7 @@ export async function strictBilling(
     triedSubscriptionId,
     owner,
   );
-  return history.kind;
+  return history.kind === "unmatched" ? "overlap" : history.kind;
 }
 
 /** True when the email has any egghead subscription, ended or not (strictBilling). */
