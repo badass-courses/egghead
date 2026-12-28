@@ -214,8 +214,9 @@ pricing still requires `?checkout=individual`.
 ## Buying again after a plan bought here has ended
 
 A member whose plan has ended buys again from `/pricing`, signed in, like anyone
-else. The second plan goes on the Stripe customer they already have. That works
-only when:
+else. The second plan is always an individual one: a team is sold only to someone with
+no earlier plan. The plan that ended may have been either. The second goes on the Stripe
+customer the member already has, and only when:
 
 - every other plan on that customer was theirs and is over: `canceled`, with
   Stripe's date for the end. An attempt that expired unpaid doesn't count;
@@ -225,25 +226,45 @@ only when:
 
 Refunds don't matter. Web's checkout checks all of it before it sells. Builder
 checks all but the disputes again right before it opens Stripe's page. Web's
-delivery checks all of it once more when the payment is in, and holds a paid order
-that fails for a person, like any other.
-
-A failed charge read is never "no dispute". Checkout asks the buyer to try again,
-and delivery retries. The key in `SUBSCRIPTION_STRIPE_READ_KEY` needs to read
-charges: see `alert=charges-unreadable` under "Why a buyer was refused". New buyers
-aren't affected, because their charges are never read.
+delivery checks all of it once more when the payment is in. If the order fails a check
+then, web holds it for someone to review ("Why a paid order is held").
 
 Checkout refuses with `owes` or `disputed` in the log. Support settles both by
-hand. Teams don't work this way: a team is only sold to someone with no earlier
-plan.
+hand.
+
+**Two payment pages at once.** Before checkout opens another page for a signed-in
+buyer, it closes the one before. If it can't, it opens none. A page also closes by
+itself after 35 minutes. So nobody should be able to pay one, see that plan end, and
+then pay the other. If it happens anyway, because we lost track of a page, delivery
+decides by the rules above:
+
+- the first plan is over, with nothing owed or disputed: the second is delivered.
+  Before, it was held for a person;
+- the first plan still runs, or money is owed, or a payment was disputed: the second
+  is held, as before.
+
+Two Stripe keys need a right for this. Without it, first-time buyers notice nothing:
+
+- `SUBSCRIPTION_STRIPE_READ_KEY` on web reads **charges**. A failed read is never "no
+  dispute": checkout asks the buyer to try again, and delivery tries again. If the key
+  lacks the right, trying again doesn't help. See `alert=charges-unreadable` under "Why
+  a buyer was refused". An order that was paid by then ends as
+  `paid-checkout-without-access` with `retries-exhausted`: give the key the right, then
+  replay the failed run.
+- Builder's Stripe key reads **invoices**. Without it, builder refuses the checkout.
 
 A customer from a signed-out purchase has no user id, only that purchase's intent,
-and nothing adds one later. The second plan names the user, the customer still
+and nothing adds one later. The second plan names the user; the customer still
 doesn't. So web proves the owner from its own subscription and customer rows and
-sends builder the intent (`buyerPlanOwner`), and builder accepts only a customer and
-an ended plan with exactly that intent. Without that proof, the ended plan counts as
-someone else's and checkout refuses it as `stripe-history`. Delivery goes by our
-customer row, which it locks.
+sends builder the intent (`buyerPlanOwner`). Builder then accepts only the customer with
+exactly that intent, and on it only ended plans that carry the intent or name this user.
+Without that proof, the ended plan counts as someone else's and checkout refuses it as
+`stripe-history`. Delivery goes by our customer row, which it locks.
+
+**Two running plans on such a customer have no Manage page.** Our checkout shouldn't
+cause that, but two paid pages can. Once the extra plan is canceled, Manage works again.
+A plan made by hand without our stamps still blocks it after it is canceled: bring that
+case to Piston.
 
 ## Before taking a real sale
 
@@ -373,6 +394,10 @@ a second payment route. Keep server headers and replies out of logs.
    profile and `SUBSCRIPTION_BUILDER_HMAC_KEY` to a new independent random
    32-byte key in lower-case hex on both production projects. Use sensitive
    server-only settings and verify names and targets without printing values.
+   `/api/content-refresh` on web uses a key derived from this one, so a new key
+   has to reach both projects at the same time. Until then every save in the
+   builder logs `builder_web_refresh_failed` and egghead.io shows it up to an
+   hour later.
 3. Confirm the same product and prices on both projects. Set
    `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.
@@ -467,6 +492,23 @@ The same alarm on a session stamped `egghead_lapsed_returner=1` means a
 lapsed Rails payer's purchase that routing no longer clears at fulfilment
 (Rails alive again, a suppression row, or the legacy index unavailable).
 Check the legacy index and Rails before any repair.
+
+#### Why a paid order is held
+
+For an individual order paid by someone with an account, the log has
+`warning=checkout-held` beside that alarm, with the same `sessionSuffix`. Its `cause`
+says which check it was:
+
+| `cause`              | What it means                                                                                                                                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stripe-history`     | Another plan that isn't over: their first plan here still running, say, so they are paying twice. Or one on their customer that wasn't theirs. Or a past old-site plan that routing doesn't clear, which includes an identity index it can't use. |
+| `owes`               | Their other plans are over, but one of the customers has an open, draft or uncollectible invoice or a debit balance, or was deleted in Stripe.                                                                                                    |
+| `disputed`           | Their earlier plan here is over, but a payment on that customer was disputed once, or there are more than 100 payments, too many to check. Don't release it as a mere unpaid invoice.                                                             |
+| `ended-since-start`  | An old-site plan showed up as ended after they started, so nobody had checked it.                                                                                                                                                                 |
+| `payer-address`      | They paid with another address, and there is a plan under that one, or more customers than we check.                                                                                                                                              |
+| `too-many-customers` | Their own address has more Stripe customers than we check.                                                                                                                                                                                        |
+| `old-site-unread`    | The old-site check failed. Look it up by hand.                                                                                                                                                                                                    |
+| `imported-access`    | They have old-site access already.                                                                                                                                                                                                                |
 
 Deploy builder before web for any change that adds a field to a builder
 membership request (`lapsedReturner` on `checkout`, for one). The builder
@@ -834,6 +876,29 @@ that close is in flight, the click reports already paid, never a second
 session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
+
+The same click can arrive more than once: a browser resends it by itself when the
+connection drops before the answer comes, up to twice, and people click twice. For
+two minutes after a link is spent, the same link posted again leads to the payment
+page its first click opened (`repeatedSignupCheckout`). That only reads. The session
+must be this intent's and open, at the total on the button, with ten minutes left when
+the link was spent. The repeat also makes the first click's own checks again, so it
+only leads to a page whose offer and price hold at that moment. If the buyer's address
+no longer leads to a new membership, they get the check-email page. If the price no
+longer holds, they are refused as before. And the session must sell exactly the plan and Stripe Price those
+checks return. The offer they check is the session's own, because the click took the
+link's off the row. If that offer no longer holds, the repeat waits before it says so:
+the first click may be opening a page under a sale that was extended. While the first
+click is still opening or replacing one, or a read fails, the repeat looks again. It
+keeps looking for eight seconds, and gives the session two and the price and product
+four. Then it says "Another checkout is still open or being processed", with a link back to pricing: a
+new link from there finishes a checkout whose first click failed halfway. If that
+answer follows a failed read, there is one line `warning=signup-repeat-unread` with
+the error's type and code. A single one is a slow moment at Stripe; many mean the key
+or the network needs a look. A paid session answers already paid. In every other case, and for any
+other link, the buyer sees "This link has expired" as before. The mark is a `used:`
+row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
+as a link, and a newer link, an erasure or the retention run removes it.
 
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:

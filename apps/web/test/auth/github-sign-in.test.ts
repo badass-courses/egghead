@@ -501,6 +501,18 @@ describe("existing members sign in", () => {
     github.emails = verified(...strangers(98), MEMBER);
     await expectSignedIn("member");
   });
+  // GitHub may add its own address to the answer as `iss` (RFC 9207).
+  it.each([
+    ["with GitHub's own `iss`", { iss: "https://github.com/login/oauth" }],
+    ["with no `iss`", {}],
+  ])("when GitHub answers %s", async (_which, extra) => {
+    const before = counts();
+    const jar: Jar = new Map();
+    const { location } = await signIn(jar, { code: CODE, ...extra });
+    expect(location).toBe(`${BASE}/profile`);
+    expect(await sessionUser(jar)).toBe("member");
+    expectNoOtherWrites(before);
+  });
   it("again and again, still without a link", async () => {
     await signIn();
     await expectSignedIn("member");
@@ -896,6 +908,17 @@ describe("a sign-in that cannot finish", () => {
     expect([github.calls, sql]).toEqual([[], []]);
     expect(await sessionUser(jar)).toBeNull();
   });
+  it("another site's `iss`, with the real cookies and state", async () => {
+    const jar: Jar = new Map();
+    const answer = { code: CODE, iss: "https://github.example.test" };
+    const { location, sql } = await signIn(jar, answer);
+    expect(location).toBe(UNFINISHED);
+    // Refused before the code is used or a member is looked up.
+    expect([github.calls, sql]).toEqual([[], []]);
+    expect(await sessionUser(jar)).toBeNull();
+    expect(db.sessions.size).toBe(0);
+    expectPrivateLogs();
+  });
   it("no state cookie", async () => {
     const answer = await request(new Map(), `callback/github?code=${CODE}&state=forged`);
     expect(answer.headers.get("location")).toBe(UNFINISHED);
@@ -1237,7 +1260,7 @@ describe("with either GitHub setting missing", () => {
       await import("../../src/coursebuilder/auth-config");
     expect([isGithubAuthConfigured(), isGithubConnectAvailable()]).toEqual([false, false]);
     const callback = await request(new Map(), `callback/github?code=${CODE}`);
-    expect(callback.headers.get("location")).toBe(`${BASE}/login?error=Configuration`);
+    expect(callback.headers.get("location")).toBe(`${BASE}/login`);
     expect(db.sql).toEqual([]);
   });
 });
@@ -1341,7 +1364,7 @@ describe("beta keeps its own GitHub sign-in", () => {
     vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
     vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
   });
-  it("links a matched member and asks GitHub for no state", async () => {
+  it("links a matched member", async () => {
     const jar: Jar = new Map();
     const { authorize, location } = await signIn(jar);
     expect([...authorize.searchParams.keys()].toSorted()).toEqual([
@@ -1351,6 +1374,7 @@ describe("beta keeps its own GitHub sign-in", () => {
       "redirect_uri",
       "response_type",
       "scope",
+      "state",
     ]);
     expect(location).toBe(`${BASE}/profile`);
     expect(await sessionUser(jar)).toBe("member");

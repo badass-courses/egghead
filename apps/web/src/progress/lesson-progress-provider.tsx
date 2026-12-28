@@ -31,7 +31,10 @@ export type LessonProgressFeedback =
   | { status: "uncompleted"; message: "Lesson marked as unwatched" }
   | {
       status: "authentication_required" | "anonymous_limit_reached";
-      message: "Sign in to keep learning" | null;
+      message:
+        | "This lesson wasn’t saved. Sign in to save your progress."
+        | "This change wasn’t saved. Sign in to save your progress."
+        | null;
     }
   | { status: "invalid_resource"; message: "This lesson could not be marked as watched" }
   | { status: "failed"; message: "Lesson progress could not be saved" }
@@ -92,7 +95,13 @@ export function feedbackForResult(
       };
     case "anonymous_limit_reached":
     case "authentication_required":
-      return { status: result.status, message: freeMode ? null : "Sign in to keep learning" };
+      if (freeMode) return { status: result.status, message: null };
+      return {
+        status: result.status,
+        message: completed
+          ? "This lesson wasn’t saved. Sign in to save your progress."
+          : "This change wasn’t saved. Sign in to save your progress.",
+      };
     case "invalid_resource":
       return { status: "invalid_resource", message: "This lesson could not be marked as watched" };
     case "failed":

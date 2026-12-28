@@ -173,7 +173,7 @@ beforeEach(async () => {
     [EMAIL],
   );
 });
-afterAll(async () => {
+async function endPools() {
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
@@ -188,14 +188,37 @@ afterAll(async () => {
     deferLoginOnlyDelivery(() => {});
   });
   await flushAfter();
-  // Suites run later on the same server read NOW() in its own zone again.
-  if (serverZone) await admin?.query("SET GLOBAL time_zone = ?", [serverZone]);
-  await admin?.end();
+}
+afterAll(async () => {
+  // Each step runs whatever the ones before it did, and every failure is reported.
+  const steps = [
+    // First: suites run later on the same server read NOW() in its own zone again.
+    async () => {
+      if (serverZone) await admin.query("SET GLOBAL time_zone = ?", [serverZone]);
+    },
+    // Throws when the setup failed.
+    endPools,
+    async () => admin?.end(),
+  ];
+  const failures: unknown[] = [];
+  await mapInOrder(steps, async (step) => {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  if (failures.length > 0) throw new AggregateError(failures, "the clean-up failed");
 });
-async function request(path: string, body?: URLSearchParams, jar = cookies, runAfter = true) {
+async function request(
+  path: string,
+  body?: URLSearchParams,
+  jar = cookies,
+  runAfter = true,
+): Promise<Response> {
   const { NextRequest } = await import("next/server");
   const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
   const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
@@ -213,7 +236,10 @@ async function request(path: string, body?: URLSearchParams, jar = cookies, runA
     if (first && index > 0) jar.set(first.slice(0, index), first.slice(index + 1));
   }
   if (runAfter) await flushAfter();
-  return response;
+  // An emailed link's first request sends the browser back once. Do as it does.
+  const again = response.status === 307 ? response.headers.get("location") : null;
+  if (again && /[?&]again=/.test(req.url)) throw new Error("Sent back twice");
+  return again ? request(new URL(again, req.url).href, body, jar, runAfter) : response;
 }
 async function signIn(email: string, runAfter = true) {
   const json: unknown = await (await request("csrf")).json();

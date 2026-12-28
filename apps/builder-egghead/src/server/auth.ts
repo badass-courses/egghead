@@ -7,7 +7,7 @@ import type { NextRequest } from 'next/server'
 import { USER_CREATED_EVENT } from '@/inngest/events/user-created'
 import { inngest } from '@/inngest/inngest.server'
 import { addRoleToUser } from '@/lib/users'
-import NextAuth, { type DefaultSession, type NextAuthConfig } from 'next-auth'
+import NextAuth, { type DefaultSession, type NextAuthConfig, type NextAuthRequest } from 'next-auth'
 import { z } from 'zod'
 
 import { userSchema } from '@coursebuilder/core/schemas'
@@ -181,9 +181,11 @@ export const signIn: typeof rails.signIn = (...args) => {
 }
 
 // Builder uses the server session and proxy overloads of Auth.js.
-type ProxyArgs = Parameters<typeof rails.auth>
+type ProxyArgs = [handler: (request: NextAuthRequest) => Response]
 export function auth(): Promise<import('next-auth').Session | null>
-export function auth(...args: ProxyArgs): ReturnType<typeof rails.auth>
+export function auth(
+	...args: ProxyArgs
+): (request: NextRequest, context: { params: Promise<object> }) => void | Response | Promise<void | Response>
 export function auth(...args: [] | ProxyArgs) {
 	const selected = currentAuth()
 	return args.length ? selected.auth(...args) : selected.auth()

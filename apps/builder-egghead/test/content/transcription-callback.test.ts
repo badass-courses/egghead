@@ -48,9 +48,6 @@ vi.mock("@/server/auth", () => ({
   getServerAuthSession: async () => ({ session: null }),
   getSdkAuthConfig: () => ({}),
 }));
-vi.mock("@/coursebuilder/email-provider", () => ({
-  emailProvider: { id: "email-test", name: "Email", type: "email", options: {} },
-}));
 vi.mock("@/coursebuilder/openai-provider", () => ({
   openaiProvider: { id: "openai-test", name: "OpenAI", type: "llm", options: {} },
 }));

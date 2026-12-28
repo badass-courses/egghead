@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { z } from "zod";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -49,6 +50,7 @@ import {
 import { parseCarryBarePro } from "../apps/web/src/access/bare-pro-carry";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
+import { undoForOps } from "../apps/web/src/access/rails-access-delta-rollback";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
 import {
   CB_NATIVE_LINK_USER,
@@ -588,6 +590,10 @@ void describe("export parsing", () => {
     assert.equal(projectionIds.membership("8001"), ids.membership("8001"));
   });
 });
+
+/** Who gets which address. */
+const addressMoves = (ops: readonly DeltaOp[]) =>
+  ops.flatMap((op) => (op.kind === "user_email_update" ? [[op.userId, op.email]] : []));
 
 void describe("delta rules (pure, July snapshot vs November export)", () => {
   const railsExport = parseRailsAccessExport(novemberExportText());
@@ -1394,6 +1400,45 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     const replanned = analyze(chain, moved, NOW_MS);
     assert.ok(opFor(replanned.plan.ops, "user_create", ids.user("140")));
     assert.equal(buildReceipt(chain, replanned, CTX).gate.pass, true);
+  });
+
+  void test("an address one member leaves goes to another member only in a later plan", () => {
+    const [leaves, takes] = [ids.user("101"), ids.user("105")];
+    const freed = "u101@example.test";
+    const chain = parseRailsAccessExport(
+      exportText(
+        novemberData().map((value) =>
+          value.includes('"railsUserId":"101","email"')
+            ? value.replace(`"${freed}"`, '"moved101@example.test"')
+            : value.includes('"railsUserId":"105","email"')
+              ? value.replace('"u105@example.test"', `"${freed}"`)
+              : value,
+        ),
+      ),
+    );
+    const july = julySnapshot();
+    const snapshot: CbSnapshot = {
+      ...july,
+      users: july.users.map(
+        (user): CbUser =>
+          user.id === leaves ? Object.assign({}, user, { matchedExportEmails: [freed] }) : user,
+      ),
+    };
+
+    // Both passes move only the member who leaves, so no plan has the address belong to nobody
+    // between two of its batches.
+    const full = analyze(chain, snapshot, NOW_MS);
+    const identity = analyze(chain, snapshot, NOW_MS, { pass: "identity" });
+    assert.deepEqual(addressMoves(full.plan.ops), [[leaves, "moved101@example.test"]]);
+    assert.deepEqual(addressMoves(identity.plan.ops), [[leaves, "moved101@example.test"]]);
+    // And neither may be applied as it is: a person has to look at it first.
+    assert.match(buildReceipt(chain, full, CTX).gate.failures.join(), /1 email updates held/);
+    assert.match(
+      buildReceipt(chain, identity, CTX).gate.failures.join(),
+      /plan does not converge: 1 ops remain after simulation/,
+    );
+    const later = analyze(chain, simulateApply(snapshot, identity.plan.ops, NOW_ISO), NOW_MS);
+    assert.deepEqual(addressMoves(later.plan.ops), [[takes, freed]]);
   });
 
   void test("#12: a held seat flag takes a named ruling: clear revokes it, keep accepts the over-grant", () => {
@@ -3655,53 +3700,137 @@ void describe(
       assert.deepEqual(await flaggedMemberships(), flagged);
     });
 
-    void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
-      if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
-        // SET GLOBAL needs a local server; the fixture branch can't take it.
-        context.skip("local MySQL only");
-        return;
-      }
+    for (const { when, size, args } of [
+      { when: "in the first batch writes nothing", size: 100, args: ["--batch-size", "100"] },
+      { when: "in a later batch keeps the ones before it", size: 10, args: [] },
+    ]) {
+      void test(`R5 r2 B3: a lock conflict in the real CLI ${when}, is reported retryable, and --resume finishes`, async (context) => {
+        if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
+          // SET GLOBAL needs a local server; the fixture branch can't take it.
+          context.skip("local MySQL only");
+          return;
+        }
+        await resetToJuly();
+        const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
+        const pool = docker.getEggheadMysqlPool();
+        const holder = await pool.getConnection();
+        const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
+        const previous = Number(
+          Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
+        );
+        assert.ok(Number.isInteger(previous) && previous > 0);
+        try {
+          const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+          const out = path.join(dir, "run");
+          const dry = await cli(["--export", file, "--out", out]);
+          assert.equal(dry.code, 0, dry.stderr);
+          const sha = await planShaIn(out);
+          const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+          const ordered = plan.ops.toSorted((a, b) => (a.key < b.key ? -1 : 1));
+          // Another writer holds this row. The batch that writes it must stop. A batch before it
+          // that locks other grants may stop too: MySQL can count a table this small wrong, and
+          // then it reads the whole index to find a few ids, and waits for every row on the way.
+          const held = ids.seatEntitlement("9001", "8001");
+          const heldAt = ordered.findIndex(
+            (op) =>
+              ("entitlement" in op && op.entitlement.id === held) ||
+              ("entitlementId" in op && op.entitlementId === held),
+          );
+          assert.ok(heldAt >= 0, "the plan writes the held row");
+          const batchOf = (index: number) => Math.floor(index / size) * size;
+          const firstGrant = ordered.findIndex(
+            (op) => "entitlement" in op || "entitlementId" in op,
+          );
+          const [least, most] = [batchOf(firstGrant), batchOf(heldAt)];
+          assert.equal(least > 0, size === 10, "the batch the title says");
+          const storedRows = async (ops: readonly DeltaOp[]) =>
+            new Map(
+              await Promise.all(
+                undoForOps(plan.undoRows ?? [], ops).map(
+                  async ({ table, id }) =>
+                    [
+                      `${table} ${id}`,
+                      await query(`SELECT * FROM ${table} WHERE id = ?`, [id]),
+                    ] as const,
+                ),
+              ),
+            );
+          const rowsAtStart = await storedRows(ordered);
+          await holder.beginTransaction();
+          await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [held]);
+          await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
+          const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+          const rowsBefore = await checksum();
+          const refused = await apply(file, out, ["--expect-plan", sha, ...args]);
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          assert.equal(refused.code, 75, refused.stderr);
+          assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
+          assert.match(refused.stderr, /--resume/);
+          const { appliedOps, totalOps } = z
+            .object({ appliedOps: z.number(), totalOps: z.number() })
+            .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
+          assert.equal(totalOps, ordered.length);
+          assert.equal(appliedOps, batchOf(appliedOps), "whole batches only");
+          assert.ok(
+            least <= appliedOps && appliedOps <= most,
+            `${appliedOps} applied, not ${least} to ${most}`,
+          );
+          for (const [row, stored] of await storedRows(ordered.slice(0, appliedOps)))
+            assert.notDeepEqual(stored, rowsAtStart.get(row), `${row}: the batches before it stay`);
+          for (const [row, stored] of await storedRows(ordered.slice(appliedOps)))
+            assert.deepEqual(
+              stored,
+              rowsAtStart.get(row),
+              `${row}: nothing from the stopped batch on`,
+            );
+          if (appliedOps === 0) assert.deepEqual(await checksum(), rowsBefore);
+          const resumed = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(resumed.code, 0, resumed.stderr);
+          // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
+          const rowsApplied = await checksum();
+          const verified = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(verified.code, 0, verified.stderr);
+          assert.deepEqual(await checksum(), rowsApplied);
+        } finally {
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          holder.release();
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+    }
+
+    void test("an apply that stopped partway finishes with smaller batches", async () => {
       await resetToJuly();
-      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
-      const pool = docker.getEggheadMysqlPool();
-      const holder = await pool.getConnection();
-      const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
-      const previous = Number(
-        Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
-      );
-      assert.ok(Number.isInteger(previous) && previous > 0);
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-smaller-"));
       try {
         const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
         const out = path.join(dir, "run");
         const dry = await cli(["--export", file, "--out", out]);
         assert.equal(dry.code, 0, dry.stderr);
         const sha = await planShaIn(out);
-        // Another writer holds a row the first batch must lock.
-        await holder.beginTransaction();
-        await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
-          ids.seatEntitlement("9001", "8001"),
+        const cursor = async () =>
+          z
+            .object({ appliedOps: z.number(), totalOps: z.number(), complete: z.boolean() })
+            .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
+        const stopped = await apply(file, out, [
+          "--expect-plan",
+          sha,
+          "--batch-size",
+          "20",
+          "--max-batches",
+          "1",
         ]);
-        await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
-        const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-        const rowsBefore = await checksum();
-        const refused = await apply(file, out, ["--expect-plan", sha]);
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        assert.equal(refused.code, 75, refused.stderr);
-        assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
-        assert.match(refused.stderr, /--resume/);
-        assert.deepEqual(await checksum(), rowsBefore);
-        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        const { totalOps } = await cursor();
+        assert.ok(totalOps > 20, "something is left");
+        assert.deepEqual(await cursor(), { appliedOps: 20, totalOps, complete: false });
+        // Exit 0 says that a fresh read plans no more changes.
+        const resumed = await resume(file, out, ["--expect-plan", sha, "--batch-size", "10"]);
         assert.equal(resumed.code, 0, resumed.stderr);
-        // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
-        const rowsApplied = await checksum();
-        const verified = await resume(file, out, ["--expect-plan", sha]);
-        assert.equal(verified.code, 0, verified.stderr);
-        assert.deepEqual(await checksum(), rowsApplied);
+        assert.deepEqual(await cursor(), { appliedOps: totalOps, totalOps, complete: true });
       } finally {
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        holder.release();
         await rm(dir, { recursive: true, force: true });
       }
     });
@@ -4741,16 +4870,22 @@ void describe(
         );
         const applied =
           typeof receipt === "object" && receipt !== null ? Reflect.get(receipt, "apply") : null;
+        // No --batch-size: ten ops a transaction, so PlanetScale's 20 seconds are enough.
+        const written = z
+          .object({
+            batchSize: z.number(),
+            cursor: z.object({ totalOps: z.number() }),
+            timing: z.object({ perBatch: z.array(z.object({ ops: z.number() })) }),
+          })
+          .parse(applied);
+        assert.equal(written.batchSize, 10);
+        assert.ok(written.cursor.totalOps > 10, "the plan needs more than one batch");
+        const sizes = written.timing.perBatch.map(({ ops }) => ops);
+        assert.deepEqual(new Set(sizes.slice(0, -1)), new Set([10]));
+        assert.equal(sizes.length, Math.ceil(written.cursor.totalOps / 10));
         assert.equal(
-          typeof applied === "object" && applied !== null
-            ? Reflect.get(applied, "batchSize")
-            : null,
-          100,
-        );
-        const timing =
-          typeof applied === "object" && applied !== null ? Reflect.get(applied, "timing") : null;
-        assert.ok(
-          typeof timing === "object" && timing !== null && Reflect.get(timing, "batches") === 1,
+          sizes.reduce((sum, ops) => sum + ops, 0),
+          written.cursor.totalOps,
         );
 
         // #11: an X->Y move plus a new signup on X fails the full gate; the identity pass clears it.

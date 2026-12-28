@@ -464,7 +464,7 @@ it("leaves every other cookie and request alone", async () => {
   await Promise.all(
     [
       "/api/auth/callback/github",
-      "/api/auth/callback/postmark?email=a%40example.test&token=b",
+      "/api/auth/callback/postmark?email=a%40example.test&token=b&again=1",
       "/api/auth/session",
     ].map((path) => route(jar, path)),
   );
@@ -487,10 +487,76 @@ it("outside existing-member mode the handler gets the original request", async (
   expect(seen).toBe(request);
 });
 
-it("beta and standard sign-in keep their checks and plain fetch", () => {
+/**
+ * A fresh route, as after a deploy. Its first requests for the provider list get
+ * the `odd` answers, later ones Auth.js's own.
+ */
+async function freshRoute(...odd: (() => Promise<Response>)[]) {
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  vi.resetModules();
+  const fresh = await import("../../src/app/api/auth/[...nextauth]/route");
+  const seen = { lists: 0, reached: new Array<string>() };
+  platform.handler = (request) => {
+    const path = new URL(request.url).pathname.replace("/api/auth/", "");
+    if (path === "providers") {
+      seen.lists += 1;
+      return odd.shift()?.() ?? Auth(request, config);
+    }
+    seen.reached.push(path);
+    return Promise.resolve(new Response("from Auth.js"));
+  };
+  const ask = async (path: string) => {
+    const response = await fresh.GET(new NextRequest(`${BASE}/api/auth/${path}`));
+    return response.headers.get("location") ?? (await response.text());
+  };
+  return { seen, ask };
+}
+
+it.each([
+  ["an empty list", () => Promise.resolve(Response.json({}))],
+  ["null", () => Promise.resolve(Response.json(null))],
+  ["an array", () => Promise.resolve(Response.json(["postmark"]))],
+  ["a number", () => Promise.resolve(Response.json(1))],
+  ["an answer that can't be read", () => Promise.resolve(new Response("<html>"))],
+  ["an error answer", () => Promise.resolve(Response.json({ message: "no" }, { status: 500 }))],
+  ["a rejected call", () => Promise.reject(new Error("synthetic"))],
+  [
+    "a call that throws at once",
+    () => {
+      throw new Error("synthetic");
+    },
+  ],
+])("a provider list that is %s is not remembered", async (_kind, odd) => {
+  const { seen, ask } = await freshRoute(odd, odd);
+  expect(await ask("callback/github")).toBe("from Auth.js");
+  expect(await ask("callback/github")).toBe("from Auth.js");
+  expect(seen).toEqual({ lists: 2, reached: ["callback/github", "callback/github"] });
+  // The first real list is the one that stays.
+  expect(await ask("callback/github")).toBe("from Auth.js");
+  expect(await ask("callback/google")).toBe(`${BASE}/login`);
+  expect(await ask("callback/github")).toBe("from Auth.js");
+  expect(seen.lists).toBe(3);
+  expect(seen.reached).toHaveLength(4);
+});
+
+it("asks for the provider list once, and only for a named provider", async () => {
+  const { seen, ask } = await freshRoute();
+  await ask("session");
+  await ask("signin");
+  await ask("callback/postmark");
+  expect(await ask("webauthn-options/google")).toBe("from Auth.js");
+  expect(seen.lists).toBe(0);
+  expect(await ask("signin/google")).toBe(`${BASE}/login`);
+  expect(await ask("callback/google")).toBe(`${BASE}/login`);
+  expect(await ask("signin/github")).toBe("from Auth.js");
+  expect(await ask("webauthn-options")).toBe("from Auth.js");
+  expect(seen.lists).toBe(1);
+});
+
+it("every mode checks state and PKCE, and beta and standard sign-in keep plain fetch", () => {
   const options = { clientId: "synthetic", clientSecret: "synthetic" };
   const standard = createGithubProvider(options).options;
-  expect(standard).not.toHaveProperty("checks");
+  expect(standard).toHaveProperty("checks", ["pkce", "state"]);
   expect(standard?.[customFetch]).toBeUndefined();
   const loginOnly = createGithubProvider({ ...options, findMember }).options;
   expect(loginOnly).toHaveProperty("checks", ["pkce", "state"]);

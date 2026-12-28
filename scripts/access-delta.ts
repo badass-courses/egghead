@@ -120,7 +120,7 @@ function usage(message?: string): never {
   console.error(
     "usage: access-delta --export <file.jsonl> [--out <dir>] [--user <railsUserId|cbUserId|email>]... " +
       "[--identity-pass] [--apply|--resume] [--expect-plan <sha256>] [--confirm-database <db>] " +
-      "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
+      "[--batch-size 10] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
@@ -364,7 +364,8 @@ async function main() {
     ? parseOnlyUsers(await readFile(values["only-users"], "utf8"))
     : undefined;
   const pass: DeltaPass = values["identity-pass"] ? "identity" : "full";
-  const batchSize = positiveInt(values["batch-size"], "--batch-size", 100);
+  // PlanetScale ends a transaction after 20 seconds, and 100 ops ran past that.
+  const batchSize = positiveInt(values["batch-size"], "--batch-size", 10);
   const maxBatches =
     values["max-batches"] === undefined
       ? undefined

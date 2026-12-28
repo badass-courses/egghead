@@ -14,7 +14,13 @@ import {
 } from "../../src/db/schema";
 import { generateContentHash, PostUpdateSchema } from "../../src/lib/posts";
 import { getAllPosts, getAllPostsForUser, getPost, getPostTags } from "../../src/lib/posts/read";
-import { deletePost, updatePost } from "../../src/lib/posts/write";
+import {
+  addTagToPost,
+  deletePost,
+  removeTagFromPost,
+  setPrimaryTagToPost,
+  updatePost,
+} from "../../src/lib/posts/write";
 import {
   addResourceToResource,
   removePostFromCoursePost,
@@ -40,7 +46,9 @@ const mocks = vi.hoisted(() => ({
   remove: vi.fn(),
   updateFields: vi.fn(),
   transaction: vi.fn(),
+  refreshWeb: vi.fn(),
 }));
+vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: mocks.refreshWeb }));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({
   unstable_cache: (read: unknown) => read,
@@ -148,6 +156,7 @@ const defaults = {
   createdByOrganizationMembershipId: null,
 };
 let failUpdate: Table | undefined;
+let failWrites = false;
 
 function database() {
   const findMany =
@@ -191,7 +200,11 @@ function database() {
       },
       contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
       contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
-      tag: { findMany: findMany(tag) },
+      contentResourceTag: { findMany: findMany(contentResourceTag) },
+      tag: {
+        findMany: findMany(tag),
+        findFirst: (query: Query) => findMany(tag)(query)[0],
+      },
     },
     select: () => ({
       from: (table: Table) => ({
@@ -202,6 +215,7 @@ function database() {
     }),
     insert: (table: Table) => ({
       values: (values: Row | Row[]) => {
+        if (failWrites) throw new Error("write failed");
         for (const row of Array.isArray(values) ? values : [values])
           rows(table).push({ ...defaults, ...row });
       },
@@ -209,13 +223,14 @@ function database() {
     update: (table: Table) => ({
       set: (values: Row) => ({
         where: (where: Predicate) => {
-          if (table === failUpdate) throw new Error("write failed");
+          if (failWrites || table === failUpdate) throw new Error("write failed");
           for (const row of rows(table).filter(where)) Object.assign(row, values);
         },
       }),
     }),
     delete: (table: Table) => ({
       where: (where: Predicate) => {
+        if (failWrites) throw new Error("write failed");
         store.set(
           table,
           rows(table).filter((row) => !where(row)),
@@ -244,6 +259,17 @@ function seed(id: string, postType: string, extra: Row = {}, type = "post") {
 }
 function link(parent: string, child: string, position = 0) {
   links().push({ ...defaults, resourceOfId: parent, resourceId: child, position });
+}
+function seedSectionAndTags() {
+  seed("section", "lesson", {}, "section");
+  link("course", "section");
+  for (const id of ["topic", "other"])
+    rows(tag).push({
+      ...defaults,
+      id,
+      type: "topic",
+      fields: { id: 1, name: id, label: null, description: null, slug: id },
+    });
 }
 function signIn(id = "writer") {
   const user = { id, roles: [{ id: "role", name: "contributor", active: true, description: null }] };
@@ -300,6 +326,7 @@ beforeEach(() => {
   for (const table of tables) store.set(table, []);
   documents.clear();
   failUpdate = undefined;
+  failWrites = false;
   mocks.transaction.mockImplementation(
     async (run: (tx: ReturnType<typeof database>) => Promise<unknown>) => {
       const snapshot = tables.map((key) => [key, structuredClone(rows(key))] as const);
@@ -311,9 +338,10 @@ beforeEach(() => {
       }
     },
   );
-  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) =>
-    Object.assign(fields(id), patch),
-  );
+  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) => {
+    if (failWrites) throw new Error("write failed");
+    return Object.assign(fields(id), patch);
+  });
   mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
   mocks.remove.mockImplementation((id: string) => documents.delete(id));
   seed("lesson", "lesson", { eggheadLessonId: 10, state: "draft" });
@@ -566,6 +594,81 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     await deletePost("course");
     expect(documents.get("lesson")?.path).toBe("/lesson~abc");
     expect(resource("lesson")).toBeDefined();
+  });
+
+  it("tells egghead.io once about each save, after it's stored", async () => {
+    seedSectionAndTags();
+    const told = async (save: () => Promise<unknown>) => {
+      mocks.refreshWeb.mockReset();
+      await save();
+      expect(mocks.refreshWeb).toHaveBeenCalledTimes(1);
+      return mocks.refreshWeb.mock.calls[0];
+    };
+    // The address follows the title, so the old one goes along.
+    const old = fields("lesson").slug;
+    expect(await told(() => updatePost(edit("lesson", { title: "Renamed" }), "publish"))).toEqual([
+      ["lesson"],
+      [old],
+    ]);
+    expect(fields("lesson").slug).not.toBe(old);
+    expect(await told(() => updatePost(edit(), "unpublish"))).toEqual([
+      ["lesson"],
+      [expect.stringContaining("renamed")],
+    ]);
+    expect(await told(() => bulk(rows(tag).slice(0, 1)))).toEqual([["lesson"]]);
+    expect(await told(() => addTagToPost("lesson", "other"))).toEqual([["lesson"]]);
+    expect(await told(() => setPrimaryTagToPost("lesson", "other"))).toEqual([["lesson"]]);
+    expect(await told(() => removeTagFromPost("lesson", "other"))).toEqual([["lesson"]]);
+    expect(await told(add)).toEqual([["course"]]);
+    // Both courses, and through them everything in them.
+    expect(await told(() => updateResourcePosition(move))).toEqual([["course", "next"]]);
+    expect(
+      await told(() =>
+        updateResourcePositions([
+          { ...move, currentParentResourceId: "next", parentResourceId: "course" },
+        ]),
+      ),
+    ).toEqual([["next", "course"]]);
+    // Nothing leads from the course to a lesson that was taken out.
+    expect(await told(remove)).toEqual([["course", "lesson"]]);
+    expect(await told(() => removeSection("section", "/posts"))).toEqual([["section"]]);
+    expect(await told(() => deletePost("lesson"))).toEqual([["lesson"]]);
+    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+  });
+
+  it("tells egghead.io nothing when the write fails", async () => {
+    seedSectionAndTags();
+    expect((await bulk(rows(tag).slice(0, 1))).status).toBe(200);
+    mocks.refreshWeb.mockReset();
+    failWrites = true;
+    expect((await bulk([])).status).toBe(500);
+    for (const save of [
+      () => updatePost(edit(), "publish"),
+      () => addTagToPost("lesson", "other"),
+      () => setPrimaryTagToPost("lesson", "topic"),
+      () => removeTagFromPost("lesson", "topic"),
+      add,
+      () => updateResourcePosition(move),
+      () => updateResourcePositions([move]),
+      remove,
+      () => removeSection("section", "/posts"),
+      () => deletePost("lesson"),
+    ])
+      await expect(save(), save.toString()).rejects.toThrow("write failed");
+    expect(mocks.refreshWeb).not.toHaveBeenCalled();
+  });
+
+  it("tells egghead.io about a save although search failed, and nothing about a refused one", async () => {
+    mocks.refreshWeb.mockReset();
+    mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
+    await expect(updatePost(edit(), "publish")).rejects.toThrow("index offline");
+    expect(mocks.refreshWeb).toHaveBeenCalledTimes(1);
+    mocks.refreshWeb.mockReset();
+    signIn("other");
+    await expect(updatePost(edit())).rejects.toThrow("Unauthorized");
+    await expect(deletePost("lesson")).rejects.toThrow("Unauthorized");
+    await expect(add()).rejects.toThrow("Unauthorized");
+    expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
   it("replaces tags atomically, rolls back a failed pointer update and clears the final tag", async () => {
