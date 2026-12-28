@@ -3,7 +3,7 @@
 // mint. Run with pnpm subscription:team-proof:mysql-test, which pushes the
 // schema first, on an empty loopback *_test database.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -1118,14 +1118,35 @@ describe("checkout link, sign-in link and payment note limit", () => {
     it.each(cases)("$person, and $answer", async ({ who, answer, reply }) => {
       const { email, post, failed, press } = starts(who.route);
       await who.before(email);
-      post.mockImplementationOnce(reply);
+      const identifier = sendWindowIdentifier("signup-form-send", await signupIdentityHmac(email));
+      const marks = async () =>
+        (
+          await rows("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [
+            identifier,
+          ])
+        )
+          .map(({ token }) => token)
+          .toSorted((a, b) => String(a).localeCompare(String(b)));
+      const both = ["held", "sent"]
+        .map((state) => createHash("sha256").update(`${state}:the-first-press-of-it`).digest("hex"))
+        .toSorted((a, b) => a.localeCompare(b));
+      const repeats: boolean[] = [];
+      post.mockImplementationOnce(async () => {
+        // The mail service is slow, and the browser's next request comes meanwhile.
+        const later = after(new Date(), 10);
+        repeats.push(await firstRequest("the-first-press-of-it", email, later));
+        return reply();
+      });
       expect(await press("the-first-press-of-it")).toBe(true);
+      expect(repeats).toEqual([false]);
+      expect(await marks()).toEqual(answer === "422" ? [] : both);
       expect(failed.mock.calls).toEqual([
         ["[signup] Native signup email failed alert=signup-email-failed"],
       ]);
       // The browser sends the same request again.
       expect(await press("the-first-press-of-it")).toBe(answer === "422");
       expect(await press("the-first-press-of-it")).toBe(false);
+      expect(await marks()).toEqual(both);
       // Three emails that went, or may have, and then no more.
       const later = ["a-second-press-of-it", "a-third-press-of-it", "a-fourth-press-of-it"];
       expect(await mapInOrder(later, press)).toEqual([true, true, false]);

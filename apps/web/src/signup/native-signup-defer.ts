@@ -80,14 +80,13 @@ async function planStart(
   }
 }
 async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise<T>) {
+  // Before the call, which can take longer than the press is held.
+  await deps.emailSent();
   try {
-    const delivered = await deliver();
-    await deps.emailSent();
-    return delivered;
+    return await deliver();
   } catch (error) {
-    // After no answer the email may have gone, so it counts as sent.
+    // After no answer the email may have gone, so it still counts.
     if (error instanceof EmailRefusedError) await deps.giveBackEmail();
-    else await deps.emailSent();
     throw error;
   }
 }

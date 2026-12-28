@@ -21,14 +21,15 @@ const LIMITED = {
   payment: "payment-note-send",
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
 /** A browser resends a request by itself after ten seconds without an answer, at most
- * twice. The first request holds its press for less than that, so if its server died
- * before the email went, the next one sends it. */
+ * twice. The first request holds its press for less than that, counted from its start,
+ * so if its server died before the email went, the next one sends it. */
 const PRESS_HOLD_MS = 8 * 1000;
-/** Once the email has gone, no request with that name sends another in this window. */
+/** From just before the email goes, no request with that name sends another in this
+ * window. */
 const PRESS_SENT_MS = 2 * 60 * 1000;
 /** Every press has names of its own, two if its email went, so its markers pile up until
- * the daily sweep. With this many, further presses go on without one, and only the
- * limit on emails counts. */
+ * the daily sweep. From this many on, no new press is marked, and only the limit on
+ * emails counts. */
 const PRESS_MARKS = 40;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
@@ -181,18 +182,19 @@ export async function reserveSend(
  * `first` is for a form that names each press of its button. A browser resends a
  * request by itself when the connection drops before the answer, and a second email
  * would end the link in the first. Only the first request with that name goes on. It
- * holds the name for a few seconds, and `sent` keeps it for two minutes once the email
- * has gone or may have. So if its server dies before that, the browser's next request
+ * holds the name for a few seconds, and `sent`, called just before the email goes, keeps
+ * it for two minutes. So if its server dies before that, the browser's next request
  * sends the email. When the markers can't be read or saved, all of them go on.
  * `giveBack` frees the name too.
  */
 export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
   let taken: readonly SendMarker[] = [];
-  let press: { readonly held: SendMarker; readonly sent: string; readonly email: string } | null =
-    null;
-  const release = async (marker: SendMarker | null) => {
-    if (!marker) return;
-    const { identifier, slot, expires } = marker;
+  let press: {
+    readonly marks: readonly SendMarker[];
+    readonly sent: string;
+    readonly email: string;
+  } | null = null;
+  const release = async ({ identifier, slot, expires }: SendMarker) => {
     try {
       await client.execute(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, [
         identifier,
@@ -215,7 +217,7 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
           unless: sent,
           most: PRESS_MARKS,
         });
-        press = held && { held, sent, email };
+        press = held && { marks: [held], sent, email };
         return press !== null;
       } catch {
         return true;
@@ -228,12 +230,13 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
       if (marker) taken = [...taken, marker];
       return marker !== null;
     },
-    /** This request's email has gone, or may have. Never throws. */
+    /** This request's email goes now. Never throws. */
     sent: async (now: Date): Promise<void> => {
       if (!press) return;
       const window = { slots: [press.sent], ms: PRESS_SENT_MS };
       try {
-        await takeSlot(client, "signup-form-send", press.email, now, window);
+        const marker = await takeSlot(client, "signup-form-send", press.email, now, window);
+        if (marker) press = { ...press, marks: [...press.marks, marker] };
       } catch {
         // The press is then free again after its few seconds.
       }
@@ -258,11 +261,11 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
       return !answer;
     },
     giveBack: async (): Promise<void> => {
-      const [slots, name] = [taken, press?.held ?? null];
+      const [slots, name] = [taken, press?.marks ?? []];
       taken = [];
       press = null;
       await Promise.all(slots.map(release));
-      await release(name);
+      await Promise.all(name.map(release));
     },
   };
 }

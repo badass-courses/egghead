@@ -32,8 +32,7 @@ export type SignupStartPlanDeps = {
   /** False when this press of the button has been here already: a browser sent the same
    * request again, and the first one's email is on its way. */
   readonly firstRequest: (press: string, emailNormalized: string, now: Date) => Promise<boolean>;
-  /** This start's email has gone, or may have, so the same press sends no other. Never
-   * throws. */
+  /** This start's email goes now, so the same press sends no other. Never throws. */
   readonly emailSent: () => Promise<void>;
   /** This start's email certainly didn't go, so it doesn't count. Never throws. */
   readonly giveBackEmail: () => Promise<void>;

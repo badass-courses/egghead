@@ -11,6 +11,8 @@ import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-rout
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const EMAIL = "buyer-wired@example.invalid";
+/** The marks take a moment to save, so a flow that doesn't wait for one shows. */
+const save = () => new Promise((resolve) => setTimeout(resolve, 5));
 const fixture = vi.hoisted(() => ({
   after: [] as (() => Promise<void>)[],
   events: [] as string[],
@@ -96,9 +98,11 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       return fixture.underLimit;
     },
     emailSent: async () => {
+      await save();
       fixture.events.push("marked sent");
     },
     giveBackEmail: async () => {
+      await save();
       fixture.events.push("given back");
     },
     firstRequest: async (press) => {
@@ -121,6 +125,7 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       return fixture.account ? "user-1" : null;
     },
     issueSignInLink: async () => {
+      if (fixture.linkFails) throw new Error("no link for " + EMAIL);
       fixture.events.push("signin");
       return "s".repeat(43);
     },
@@ -221,7 +226,7 @@ it("every route gets the same response, closed before any identity work or deliv
       expect(fixture.sent).toEqual([]);
       return response;
     }
-    expect(fixture.events.slice(-2)).toEqual(["send", "marked sent"]);
+    expect(fixture.events.slice(-2)).toEqual(["marked sent", "send"]);
     expect(fixture.sent).toHaveLength(1);
     expect(fixture.sent[0]?.to).toBe(EMAIL);
     expect(fixture.sent[0]?.subject).toBe(subject);
@@ -274,26 +279,29 @@ it("the same press sent twice by the browser sends one email, and a new press an
 
 it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {
   const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-  fixture.route = { kind: "cb_new" };
   const failures = [
     {
       fault: "linkFails",
-      back: true,
+      marked: ["given back"],
       line: "[signup] Native signup start failed alert=signup-start-failed",
     },
     {
       fault: "refused",
-      back: true,
+      marked: ["marked sent", "given back"],
       line: "[signup] Native signup email failed alert=signup-email-failed",
     },
     // No answer from the mail service: it may be on its way.
     {
       fault: "deliveryFails",
-      back: false,
+      marked: ["marked sent"],
       line: "[signup] Native signup email failed alert=signup-email-failed",
     },
   ] as const;
-  await mapInOrder(failures, async ({ fault, back, line }) => {
+  const cases = (["cb_new", "existing_cb_account"] as const).flatMap((kind) =>
+    failures.map((failure) => ({ kind, failure })),
+  );
+  await mapInOrder(cases, async ({ kind, failure: { fault, marked, line } }) => {
+    fixture.route = { kind };
     fixture.events.length = 0;
     errors.mockClear();
     fixture[fault] = true;
@@ -301,7 +309,7 @@ it("an email that certainly didn't go isn't counted, and one that may have gone 
     await drainAfter();
     fixture[fault] = false;
     const marks = fixture.events.filter((event) => ["given back", "marked sent"].includes(event));
-    expect(marks).toEqual([back ? "given back" : "marked sent"]);
+    expect(marks).toEqual(marked);
     expect(errors.mock.calls).toEqual([[line]]);
   });
   expect(fixture.sent).toEqual([]);
@@ -309,8 +317,8 @@ it("an email that certainly didn't go isn't counted, and one that may have gone 
   await submit();
   await drainAfter();
   expect(fixture.sent).toHaveLength(1);
-  // Only once the mail service has it: a server that dies earlier leaves it unmarked.
-  expect(fixture.events.slice(-2)).toEqual(["send", "marked sent"]);
+  // Just before the mail service is asked: a server that dies earlier leaves it unmarked.
+  expect(fixture.events.slice(-2)).toEqual(["marked sent", "send"]);
   expect(fixture.events).not.toContain("given back");
   errors.mockRestore();
 });

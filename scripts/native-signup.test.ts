@@ -63,6 +63,8 @@ const HMAC = "c".repeat(64);
 const ORIGIN = "https://egghead.example";
 const LINK = "11111111-2222-4333-8444-555555555555.secretsecretsecretsecretsecretsecretsecr000";
 
+/** The marks take a moment to save, so a flow that doesn't wait for one shows. */
+const save = () => new Promise((resolve) => setTimeout(resolve, 5));
 function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = {}) {
   const calls: string[] = [];
   const deps: SignupStartPlanDeps = {
@@ -92,9 +94,11 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       return true;
     },
     emailSent: async () => {
+      await save();
       calls.push("marked sent");
     },
     giveBackEmail: async () => {
+      await save();
       calls.push("given back");
     },
     firstRequest: async (press, email) => {
@@ -2770,7 +2774,7 @@ void test("send now: an email that certainly didn't go isn't counted", async () 
     return calls.filter((call) => call === "given back" || call === "marked sent");
   };
   assert.deepEqual(await start(failsWith("synthetic"), "link"), ["given back"]);
-  assert.deepEqual(await start(refusedDelivery, "delivery"), ["given back"]);
+  assert.deepEqual(await start(refusedDelivery, "delivery"), ["marked sent", "given back"]);
   // No answer: it may have gone.
   assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent"]);
 });
