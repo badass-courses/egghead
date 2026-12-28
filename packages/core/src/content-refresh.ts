@@ -22,12 +22,13 @@ export function contentRefreshKey(paymentKey: string | undefined): string | unde
 /** With both lists full, a request still fits the size a signed request may have. */
 export const MAX_REFRESHED = 16;
 
+const refreshedId = z.string().regex(/^[\w~.-]{1,64}$/);
+const refreshedSlug = z.string().regex(/^[\w~.-]{1,160}$/);
+
 /**
  * What was saved: resource ids, and every address it has or had. No kind and no
  * tag: the web app decides what to clear.
  */
-const refreshedId = z.string().regex(/^[\w~.-]{1,64}$/);
-const refreshedSlug = z.string().regex(/^[\w~.-]{1,160}$/);
 export const contentRefresh = z
   .strictObject({
     ids: z.array(refreshedId).max(MAX_REFRESHED),
