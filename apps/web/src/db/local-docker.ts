@@ -1,5 +1,6 @@
 import mysql from "mysql2/promise";
 import { getEnv } from "../env";
+import { connectMysql } from "./connect";
 import { getEggheadRuntime, isReadOnlyBeta, type EggheadRuntime } from "../runtime";
 
 export { getEggheadRuntime, type EggheadRuntime } from "../runtime";
@@ -232,7 +233,7 @@ export async function createEggheadMysqlConnection() {
   const rawUrl = getDatabaseUrl();
   assertDatabaseUrlForRuntime(rawUrl);
   const readOnly = getDatabaseReadOnlyMode() ?? (isReadOnlyBeta() ? "guard" : null);
-  const connection = await mysql.createConnection(mysqlConnectionOptionsFromUrl(rawUrl));
+  const connection = await connectMysql(mysqlConnectionOptionsFromUrl(rawUrl));
   if (!readOnly) return connection;
   if (readOnly === "session") {
     try {

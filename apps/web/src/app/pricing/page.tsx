@@ -1,6 +1,7 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
@@ -27,7 +28,11 @@ import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./sub
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
-export const metadata = { title: "Membership pricing | egghead" };
+export const metadata: Metadata = {
+  title: "Membership pricing | egghead",
+  description: "Plans and prices for an egghead membership, for yourself or your team.",
+  alternates: { canonical: "https://egghead.io/pricing" },
+};
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 
 type PricingProps = {
@@ -79,8 +84,9 @@ function pricingNotice(
   team: boolean,
   signupFormError: boolean,
   guestOfferChanged: boolean,
-  /** What really stands below the notice: the plans, or the link back to pricing. */
-  below: { readonly plans: boolean; readonly startAgain: boolean },
+  /** What really stands below the notice: the plans, the email form of a signed-out
+   * buyer, or the link back to pricing. */
+  below: { readonly plans: boolean; readonly email: boolean; readonly startAgain: boolean },
 ) {
   const error = query["error"];
   if (team) {
@@ -90,7 +96,9 @@ function pricingNotice(
         : "Your quote has changed.";
     if (error === "invalid-seats") return null;
     if (error === "expired")
-      return "This link has expired. Confirm your email again for a new link.";
+      return below.email
+        ? "This link has expired. Confirm your email again for a new link."
+        : "This link has expired.";
     if (query["expired"])
       return below.plans
         ? "Your previous checkout has closed. Review your team plan to continue."
@@ -281,8 +289,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   });
   // These three show their own way on, and neither the plans nor the links.
   const settled = panel === "current" || panel === "over-capacity" || panel === "closed";
+  const showsPlans = panel === "options" && !checkBilling && !unavailablePlan;
   const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
-    plans: panel === "options" && !checkBilling && !unavailablePlan,
+    plans: showsPlans,
+    email: showsPlans && nativeSignup && !query["resume"],
     startAgain: startAgain && checkBilling && !settled,
   });
 

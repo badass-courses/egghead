@@ -43,6 +43,7 @@ import { SupportEmail } from "../recovery";
 export const metadata: Metadata = {
   title: "Your profile | egghead",
   description: "Manage your egghead account and learning profile.",
+  robots: { index: false, follow: false },
 };
 
 const profilePanelClassName = "rounded-2xl border border-border-strong bg-surface-grad shadow-card";

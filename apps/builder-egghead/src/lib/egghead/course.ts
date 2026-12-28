@@ -39,6 +39,7 @@ export async function createEggheadCourse(input: {
 		'shared_id',
 		'state',
 		'visibility_state',
+		'access_state',
 		'created_at',
 		'updated_at',
 	]
@@ -53,6 +54,7 @@ export async function createEggheadCourse(input: {
 		guid,
 		EGGHEAD_INITIAL_COURSE_STATE,
 		'hidden',
+		'pro', // as the form shows it: a save only sends what somebody chose
 		new Date(), // created_at
 		new Date(), // updated_at
 	]
@@ -114,7 +116,8 @@ export async function updateEggheadPlaylist(input: {
 	guid: string
 	state: string
 	visibilityState: string
-	accessState: string
+	/** Left out, Rails keeps what it has. */
+	accessState?: string
 	body?: string
 }) {
 	const {
@@ -141,7 +144,7 @@ export async function updateEggheadPlaylist(input: {
 			slug = $4,
 			guid = $5,
 			summary = $6,
-			access_state = $8
+			access_state = COALESCE($8, access_state)
 		WHERE id = $7`,
 		[
 			state,
@@ -151,7 +154,7 @@ export async function updateEggheadPlaylist(input: {
 			guid,
 			body,
 			eggheadPlaylistId,
-			accessState,
+			accessState ?? null,
 		],
 	)
 }

@@ -79,7 +79,11 @@ describe("creating a post", () => {
 });
 
 describe("saving from the post editor", () => {
-  const post = (state: Post["fields"]["state"], title = "My lesson") =>
+  const post = (
+    state: Post["fields"]["state"],
+    title = "My lesson",
+    access: Post["fields"]["access"] = "pro",
+  ) =>
     PostSchema.parse({
       id: "post_1",
       type: "post",
@@ -89,7 +93,7 @@ describe("saving from the post editor", () => {
       deletedAt: null,
       organizationId: null,
       createdByOrganizationMembershipId: null,
-      fields: { title, slug: "my-lesson~1", state },
+      fields: { title, slug: "my-lesson~1", state, access },
     });
 
   const editor = (state: Post["fields"]["state"] = "draft") => {
@@ -134,6 +138,49 @@ describe("saving from the post editor", () => {
     send.mockResolvedValueOnce({ refused: "No." });
     await expect(press("archive", "archived")).rejects.toThrow("No.");
     expect(state()).toBe("draft");
+  });
+
+  it("says who may watch only when the author changed it on this page", async () => {
+    const { form, send, press } = editor();
+    const access = () => form.getValues("fields.access");
+    /** What the last save said was chosen. */
+    const chosen = () => send.mock.lastCall?.[2];
+    send.mockResolvedValue({ post: post("draft") });
+    await press("save");
+    expect(chosen()).toBeUndefined();
+
+    form.setValue("fields.access", "free");
+    send.mockResolvedValueOnce({ refused: "No." });
+    await expect(press("save")).rejects.toThrow("No.");
+    expect(chosen()).toBe("free");
+    // Refused, so the choice is still to be saved.
+    send.mockResolvedValue({ post: post("draft", "My lesson", "free") });
+    await press("save");
+    expect(chosen()).toBe("free");
+    expect(access()).toBe("free");
+    await press("save");
+    expect(chosen()).toBeUndefined();
+
+    // Somebody else made it paid. This page shows that now, and doesn't undo it.
+    send.mockResolvedValue({ post: post("draft", "My lesson", "pro") });
+    await press("save");
+    expect(access()).toBe("pro");
+    await press("save");
+    expect(chosen()).toBeUndefined();
+  });
+
+  it("keeps a choice made while the last save was running, for the next one", async () => {
+    const { form, send, press } = editor();
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof send>>>();
+    send.mockReturnValueOnce(first.promise);
+    const saving = press("save");
+    form.setValue("fields.access", "free");
+    first.resolve({ post: post("draft") });
+    await saving;
+    expect(form.getValues("fields.access")).toBe("free");
+    send.mockResolvedValueOnce({ post: post("draft", "My lesson", "free") });
+    await press("save");
+    expect(send.mock.lastCall?.[2]).toBe("free");
   });
 
   it.each([

@@ -1,7 +1,14 @@
+import type { Metadata } from "next";
 import { Container } from "@egghead/ui/container";
 import { redirect } from "next/navigation";
 import { isEggheadFreeMode } from "../../free-mode";
 import { SectionHeader } from "@egghead/ui/structure";
+
+export const metadata: Metadata = {
+  title: "Check your email | egghead",
+  description: "How to find your egghead sign-in link.",
+  robots: { index: false, follow: false },
+};
 
 /** The same page for every address: never say whether one has an account. */
 export default function CheckYourEmailPage() {

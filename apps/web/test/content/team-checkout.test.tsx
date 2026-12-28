@@ -336,6 +336,30 @@ it.each([
     expect(await read()).toEqual({ notice: says, plan: false });
   },
 );
+it("a used link: the notice asks for the email only with its form below", async () => {
+  const read = async (query: object = {}) => {
+    const html = await page({ interval: "annual", quantity: "5", error: "expired", ...query });
+    const notice = /<output[^>]*>([^<]*)<\/output>/.exec(html)?.[1];
+    return { notice, form: html.includes('id="native-signup-email"') };
+  };
+  const short = { notice: "This link has expired.", form: false };
+  f.user.mockResolvedValue(null);
+  expect(await read()).toEqual({
+    notice: "This link has expired. Confirm your email again for a new link.",
+    form: true,
+  });
+  expect(await read({ resume: "1" })).toEqual(short);
+  // Nothing is on sale.
+  f.products.mockResolvedValueOnce([]);
+  expect(await read()).toEqual(short);
+  // They signed in meanwhile.
+  f.user.mockResolvedValue(owner);
+  expect(await read()).toEqual(short);
+  // Sign-up is off.
+  f.user.mockResolvedValue(null);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  expect(await read()).toEqual(short);
+});
 it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(
   "refuses %s without clamping",
   async (quantity) => {
