@@ -25,10 +25,10 @@ vi.mock("@/lib/typesense/client", () => ({
   createTypesenseClient: () => ({
     collections: () => ({
       retrieve: async () => ({}),
-      documents: (id?: string) => {
-        if (id !== undefined) throw new Error("one entry by its number may be another kind");
-        return { upsert: mocks.upsert, delete: mocks.remove };
-      },
+      documents: (id?: string) => ({
+        upsert: mocks.upsert,
+        delete: (query?: { filter_by: string }) => mocks.remove(id ?? query?.filter_by),
+      }),
     }),
   }),
 }));
@@ -42,6 +42,19 @@ const AS_UTC = "published_at AT TIME ZONE 'UTC' AS published_at";
 const published_at = new Date("2026-01-02T03:04:05Z");
 type Row = { id: number; published_at: Date | null; state: string };
 let tables: Record<string, Row[]> = {};
+
+/** What is in search: the kind of every entry, by its id. */
+const index = new Map<string, string>();
+/** Takes out what a filter names, like Typesense does. */
+const removeFrom = (filter: string) => {
+  const parts = filter.split(" || ").map((part) => {
+    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, ]+)\]\)$/.exec(part) ?? [];
+    if (!ids || !kinds) throw new Error(`can't read ${part}`);
+    return { ids: ids.replaceAll("`", "").split(", "), kinds: kinds.split(", ") };
+  });
+  for (const [id, kind] of index)
+    if (parts.some((part) => part.ids.includes(id) && part.kinds.includes(kind))) index.delete(id);
+};
 
 const post = (fields: Record<string, unknown> = {}) =>
   PostSchema.parse({
@@ -77,6 +90,11 @@ beforeEach(() => {
   mocks.fetch.mockRejectedValue(new Error("network blocked"));
   vi.stubGlobal("fetch", mocks.fetch);
   tables = { lessons: [], playlists: [] };
+  index.clear();
+  mocks.upsert.mockImplementation(async ({ id, type }: { id: string; type: string }) => {
+    index.set(id, type);
+  });
+  mocks.remove.mockImplementation(async (filter: string) => removeFrom(filter));
   mocks.query.mockImplementation(async (sql: string, [id]: [number]) => {
     const table = /FROM (\w+) WHERE id = \$1$/.exec(sql)?.[1] ?? "";
     const rows = tables[table]?.filter((row) => row.id === id) ?? [];
@@ -85,6 +103,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   expect(mocks.fetch).not.toHaveBeenCalled();
+  // A failed removal is only logged, so a filter that can't be read has to show here.
+  for (const [filter] of mocks.remove.mock.calls) expect(() => removeFrom(filter)).not.toThrow();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -156,59 +176,121 @@ it.each([
   tables["lessons"] = [{ id: LESSON, published_at: null, state: lesson }];
   await upsertPostToTypeSense(post({ state }), action);
   expect(mocks.remove.mock.calls).toEqual([
-    [{ filter_by: "id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]" }],
+    [
+      "(id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]) || (id:=[`1`] && type:=[article, podcast])",
+    ],
   ]);
   expect(mocks.upsert).not.toHaveBeenCalled();
 });
 
 describe("taking a post out of search", () => {
-  const article = () => post({ postType: "article", eggheadLessonId: undefined });
-
-  // Someone else's entry can have the same number, so the request names the kind.
-  it.each([
-    ["lesson", post, "10", "id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]"],
-    ["course", course, "20", "id:=[`20`, `playlist_20`] && type:=[playlist]"],
-    ["article", article, "1", "id:=[`1`] && type:=[article]"],
-  ])("finds a %s where it was put", async (_, make, id, filter_by) => {
+  const NONE = { eggheadLessonId: undefined, eggheadPlaylistId: undefined };
+  const BOTH = { eggheadLessonId: LESSON, eggheadPlaylistId: PLAYLIST };
+  /** Not ours: another kind with one of our numbers, or a number that only looks like it. */
+  const others = [
+    ["podcast_10", "podcast"],
+    ["podcast_20", "podcast"],
+    ["course_10", "course"],
+    ["course_20", "course"],
+    ["playlist_10", "playlist"],
+    ["lesson_20", "lesson"],
+    ["lesson_1", "lesson"],
+    ["100", "lesson"],
+  ] as const;
+  const entries = () => Object.fromEntries(index);
+  /** Everything a post with both numbers can have, whatever it is now. */
+  const everything = [
+    ["lesson_10", "lesson"],
+    ["talk_10", "talk"],
+    ["playlist_20", "playlist"],
+  ] as const;
+  const put = (list: readonly (readonly [string, string])[]) => {
+    for (const [id, kind] of list) index.set(id, kind);
+  };
+  beforeEach(() => {
     tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
     tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
-    await upsertPostToTypeSense(make(), "publish");
-    expect(mocks.upsert.mock.lastCall?.[0]).toMatchObject({ id });
-    mocks.remove.mockClear();
-    await removePostFromTypeSense(make());
-    expect(mocks.remove.mock.calls).toEqual([[{ filter_by }]]);
+    put(others);
   });
 
-  it.each([
-    ["lesson", { eggheadLessonId: null }],
-    ["lesson", { eggheadLessonId: undefined, eggheadPlaylistId: PLAYLIST }],
-    ["course", { eggheadLessonId: undefined, eggheadPlaylistId: null }],
-    ["course", { eggheadLessonId: LESSON }],
-  ])("takes nothing out for a %s without a number of its own: %j", async (postType, numbers) => {
-    await removePostFromTypeSense(post({ postType, ...numbers }));
-    await upsertPostToTypeSense(post({ postType, state: "draft", ...numbers }), "save");
-    expect(mocks.remove).not.toHaveBeenCalled();
+  const KINDS = [
+    ["lesson", { eggheadLessonId: LESSON }, "10", "lesson"],
+    ["course", { eggheadPlaylistId: PLAYLIST }, "20", "playlist"],
+    ["article", {}, "1", "article"],
+  ] as const;
+
+  it.each(KINDS)("finds a %s where it was put, and nobody else's", async (postType, numbers, id, type) => {
+    const mine = post({ ...NONE, postType, ...numbers });
+    await upsertPostToTypeSense(mine, "publish");
+    expect(entries()).toEqual({ ...Object.fromEntries(others), [id]: type });
+    await removePostFromTypeSense(mine);
+    expect(entries()).toEqual(Object.fromEntries(others));
   });
 
+  // These have the very id, but are of another kind.
   it.each([
-    ["lesson", post, ["id:=[`lesson_10`, `talk_10`] && type:=[lesson, talk]"]],
-    ["course", course, ["id:=[`playlist_20`] && type:=[playlist]"]],
-    ["article", article, []],
-  ])("a saved %s replaces the old site's entry, once its own is in", async (_, make, filters) => {
-    tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
-    tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
-    mocks.remove.mockImplementation(async () => {
-      expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    ["lesson", { "10": "podcast", "20": "lesson", "1": "lesson" }],
+    ["course", { "10": "playlist", "20": "course", "1": "playlist" }],
+    ["article", { "10": "podcast", "20": "talk", "1": "talk" }],
+    ["podcast", { "10": "article", "20": "podcast", "1": "lesson" }],
+  ])("a %s that goes leaves another kind with its number", async (postType, theirs) => {
+    put(Object.entries(theirs));
+    await removePostFromTypeSense(post({ postType, ...BOTH }));
+    expect(entries()).toMatchObject(theirs);
+  });
+
+  it.each(["lesson", "course", "article", "podcast"])(
+    "a %s that goes takes all it had, also from when it was another kind",
+    async (postType) => {
+      for (const own of ["article", "podcast"]) {
+        put([...everything, ["10", "lesson"], ["20", "playlist"], ["1", own]]);
+        await removePostFromTypeSense(post({ postType, ...BOTH }));
+        expect(entries()).toEqual(Object.fromEntries(others));
+      }
+      put([...everything, ["10", "talk"], ["20", "playlist"], ["1", "article"]]);
+      await upsertPostToTypeSense(post({ postType, state: "draft", ...BOTH }), "save");
+      expect(entries()).toEqual(Object.fromEntries(others));
+    },
+  );
+
+  it.each(KINDS)("a saved %s is in search once, whatever it was before", async (postType, _, id, type) => {
+    put([...everything, ["10", "lesson"], ["20", "playlist"], ["1", "article"]]);
+    const removals: number[] = [];
+    mocks.remove.mockImplementation(async (filter: string) => {
+      removals.push(mocks.upsert.mock.calls.length);
+      removeFrom(filter);
     });
-    await upsertPostToTypeSense(make(), "save");
-    expect(mocks.remove.mock.calls).toEqual(filters.map((filter_by) => [{ filter_by }]));
-    // The old one is better than none.
-    mocks.remove.mockClear();
+    await upsertPostToTypeSense(post({ postType, ...BOTH }), "save");
+    expect(entries()).toEqual({ ...Object.fromEntries(others), [id]: type });
+    // Only once its own is in, so that it's never missing.
+    expect(removals).toEqual([1]);
+  });
+
+  it.each(KINDS)("a %s that didn't get in keeps the old entries", async (postType) => {
+    put(everything);
+    const before = entries();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
-    await upsertPostToTypeSense(make(), "save");
-    expect(mocks.remove).not.toHaveBeenCalled();
+    await upsertPostToTypeSense(post({ postType, ...BOTH }), "save");
+    expect(entries()).toEqual(before);
     log.mockRestore();
+  });
+
+  it("a podcast doesn't get in, so its save takes nothing out", async () => {
+    put([["10", "lesson"]]);
+    const podcast = post({ postType: "podcast" });
+    await expect(upsertPostToTypeSense(podcast, "save")).rejects.toThrow("Unsupported post type");
+    expect(entries()).toMatchObject({ "10": "lesson" });
+  });
+
+  it.each([
+    ["lesson", { eggheadLessonId: null, eggheadPlaylistId: null }],
+    ["lesson", NONE],
+    ["course", NONE],
+    ["podcast", NONE],
+  ])("asks only for its own id when a %s has no number: %j", async (postType, numbers) => {
+    await removePostFromTypeSense(post({ postType, ...numbers }));
+    expect(mocks.remove.mock.calls).toEqual([["(id:=[`1`] && type:=[article, podcast])"]]);
   });
 
   it("lives with an index that is down", async () => {

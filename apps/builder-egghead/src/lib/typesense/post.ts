@@ -150,8 +150,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 					updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 				})
 			// Only now, so that the post is never missing from search.
-			const entries = searchEntries(post)
-			if (entries?.old.length) await removeEntries(entries.old, entries.kind)
+			await removeEntries(post, resourceId)
 		} catch (error) {
 			console.error('Error upserting post to Typesense index:', error)
 
@@ -171,38 +170,44 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 }
 
 /**
- * A post's entries in the old index: the one `upsertPostToTypeSense` puts in, and
- * those the old site made for the same lesson or course, like `lesson_10`.
+ * Where a post can be in the old index: by its number from Rails, also under the
+ * old site's names like `lesson_10`, or by the last part of its own id.
+ *
+ * Its kind can be changed, and its numbers stay. So this goes by what the post
+ * has, not by what it is now.
  *
  * The old site numbered lessons (talks among them), playlists, podcasts and series
- * each from 1, so one number can stand for any of them. `kind` keeps to our own.
+ * each from 1, so one number can stand for any of them. An id of our own can be
+ * all digits too. The kinds keep to our own entries.
  */
 function searchEntries({ id, fields }: Post) {
-	const { postType, eggheadLessonId, eggheadPlaylistId } = fields
-	const [key, kinds] =
-		postType === 'lesson'
-			? [eggheadLessonId, ['lesson', 'talk']]
-			: postType === 'course'
-				? [eggheadPlaylistId, ['playlist']]
-				: [id.split('_').pop(), [postType]]
-	// It never got a number from Rails, so it was never put in.
-	if (!key) return null
-	const fromRails = postType === 'lesson' || postType === 'course'
-	return {
-		kind: `type:=[${kinds.join(', ')}]`,
-		own: `${key}`,
-		old: fromRails ? kinds.map((kind) => `${kind}_${key}`) : [],
-	}
+	const numbered = (key: unknown, kinds: string[]) =>
+		key
+			? [{ kinds, ids: [`${key}`, ...kinds.map((kind) => `${kind}_${key}`)] }]
+			: []
+	return [
+		...numbered(fields.eggheadLessonId, ['lesson', 'talk']),
+		...numbered(fields.eggheadPlaylistId, ['playlist']),
+		{ kinds: ['article', 'podcast'], ids: [`${id.split('_').pop()}`] },
+	]
 }
 
-/** Takes these ids out if they are of this kind. An index that is down is no reason to fail. */
-async function removeEntries(ids: string[], kind: string) {
-	const list = ids.map((id) => `\`${id}\``).join(', ')
+/** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
+async function removeEntries(post: Post, kept?: string) {
+	const filter_by = searchEntries(post)
+		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
+		.filter(({ ids }) => ids.length)
+		.map(
+			({ kinds, ids }) =>
+				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
+		)
+		.join(' || ')
+	if (!filter_by) return
 	try {
 		await createTypesenseClient()
 			.collections(getTypesenseCollectionName())
 			.documents()
-			.delete({ filter_by: `id:=[${list}] && ${kind}` })
+			.delete({ filter_by })
 	} catch (error) {
 		console.error('Error deleting post from Typesense index:', error)
 	}
@@ -212,8 +217,7 @@ async function removeEntries(ids: string[], kind: string) {
 export async function removePostFromTypeSense(post: Post) {
 	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id)
 	requireIndexOpen()
-	const entries = searchEntries(post)
-	if (entries) await removeEntries([entries.own, ...entries.old], entries.kind)
+	await removeEntries(post)
 }
 
 export async function updatePostInTypeSense(

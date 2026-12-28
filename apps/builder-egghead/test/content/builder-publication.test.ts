@@ -336,6 +336,11 @@ const bulk = (tags: Row[]) =>
     }),
     { params: Promise.resolve({ postId: "lesson" }) },
   );
+/** Every field of the lesson that says who can watch it. */
+const accessFields = () =>
+  Object.fromEntries(
+    Object.entries(fields("lesson")).filter(([name]) => /access|free|pro_?content/i.test(name)),
+  );
 const requiresAccess = (courseLinked: boolean) =>
   lessonRequiresAccess({
     courseLinked,
@@ -556,7 +561,11 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
   it("keeps imported paid playback when the editor corrects stale free access to pro", async () => {
     Object.assign(fields("lesson"), { state: "published", access: "free", is_pro_content: true });
     expect(requiresAccess(false)).toBe(true);
+    const before = accessFields();
     await updatePost(edit("lesson", { access: "pro" }));
+    // The editor was shown "pro", so it's no choice, and every mark stays as it was.
+    expect(before).toEqual({ access: "free", is_pro_content: true });
+    expect(accessFields()).toEqual(before);
     expect(requiresAccess(false)).toBe(true);
     expect(documents.get("lesson")?.isProContent).toBe(true);
   });
@@ -569,11 +578,25 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(requiresAccess(false)).toBe(true);
   });
 
-  it("does not put a mark on an unmarked standalone lesson", async () => {
+  it.each([
+    ["only the title", {}, {}],
+    ["with the access that was shown", { body: "new" }, { access: "free" }],
+  ] as const)("does not put a mark on an unmarked standalone lesson: %s", async (_, text, shown) => {
     fields("lesson").state = "published";
     delete fields("lesson").access;
-    await updatePost({ id: "lesson", fields: { title: "Edited title" } });
-    expect(fields("lesson")).not.toHaveProperty("access");
+    expect((await getPost("lesson"))?.fields.access).toBe("free");
+    const before = structuredClone(fields("lesson"));
+    await updatePost({ id: "lesson", fields: { title: "Edited title", ...text, ...shown } });
+    expect(fields("lesson")).toEqual({
+      ...before,
+      ...text,
+      title: "Edited title",
+      slug: "edited-title~abc",
+      visibilityState: "public",
+      firstPublishedAt: expect.any(String),
+      publishedAt: expect.any(String),
+      published_at: expect.any(String),
+    });
     expect(requiresAccess(false)).toBe(false);
   });
 

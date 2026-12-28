@@ -472,6 +472,16 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     });
     await updatePost({ id, fields: { title: "Another title" } });
     expect(await stored(id)).toMatchObject({ ...withdrawn, title: "Another title" });
+    // The save of the title is the last to tell search, and says what is stored now.
+    const told = vi.mocked(upsertPostToTypeSense).mock.calls.map(([post]) => post.fields);
+    expect(told).toHaveLength(2);
+    expect(told[1]).toMatchObject({ ...withdrawn, title: "Another title" });
+    // It told Rails before the withdrawal did, so that is what Rails has.
+    const rails = mocks.rails.mock.calls.filter(([sql]) => /UPDATE lessons SET\s+state/.test(sql));
+    expect(rails.map(([, [state, , visibility]]) => [state, visibility])).toEqual([
+      ["published", "indexed"],
+      ["approved", "hidden"],
+    ]);
   });
 
   it("without Rails: a save leaves the access alone, and a choice counts", async () => {
