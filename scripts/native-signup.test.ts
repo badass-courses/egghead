@@ -34,6 +34,7 @@ import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   continueSignupCheckout,
+  repeatedSignupCheckout,
   openSignupSession,
   type SignupSessionPorts,
   type SignupStripeSession,
@@ -1106,6 +1107,10 @@ function checkoutDeps(
       calls.push(`claim:${token === LINK}`);
       return claimed;
     },
+    repeat: async (token) => {
+      calls.push(`repeat:${token === LINK}`);
+      return null;
+    },
     route: async (email) => {
       calls.push(`route:${email === EMAIL}`);
       return route;
@@ -1223,7 +1228,7 @@ void test("checkout click: an unusable link touches nothing else", async () => {
   assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
     kind: "link_invalid",
   });
-  assert.deepEqual(calls, ["team:false", "claim:false"]);
+  assert.deepEqual(calls, ["team:false", "claim:false", "repeat:false"]);
 });
 
 void test("checkout click: a team checkout that can't be settled yet waits, and the link is not spent", async () => {
@@ -1278,6 +1283,41 @@ void test("checkout click: a refusal records nothing", async () => {
     reason: "already-paid",
   });
   assert.deepEqual(calls, ["team:true", "claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("the same click again waits for the first one's page, but not forever", async () => {
+  const pauses: number[] = [];
+  const opening = { state: "opening", emailNormalized: EMAIL } as const;
+  const answer = (looks: number) =>
+    repeatedSignupCheckout(SELECTION, {
+      live: false,
+      click: async () =>
+        pauses.length < looks ? opening : { state: "open", intentId: INTENT, sessionId: "cs_x" },
+      retrieve: async (id) => ({
+        ...stripeSession(),
+        id,
+        url: "https://checkout.example/cs_x",
+        status: "open",
+        clientReferenceId: INTENT,
+        metadataIntentId: INTENT,
+        metadataPriceId: SELECTION.priceId,
+        totalCents: 2500,
+        expiresAt: Date.now() / 1000 + CHECKOUT_SESSION_SECONDS,
+      }),
+      route: async () => ({ kind: "cb_new" }),
+      pause: async (ms) => {
+        pauses.push(ms);
+      },
+    });
+  assert.deepEqual(await answer(16), { kind: "redirect", url: "https://checkout.example/cs_x" });
+  assert.equal(pauses.length, 16);
+  pauses.length = 0;
+  assert.deepEqual(await answer(17), { kind: "refused", reason: "checkout-pending" });
+  // Eight seconds in all.
+  assert.equal(
+    pauses.reduce((sum, ms) => sum + ms, 0),
+    8000,
+  );
 });
 
 void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {
@@ -1372,6 +1412,7 @@ function stripeWorld(
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
       metadataStripePriceId: MONTHLY.stripePriceId,
+      totalCents: 2500,
       expiresAt: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS,
       paymentStarted: false,
       livemode: false,
@@ -2285,6 +2326,7 @@ function stripeSession(): SignupStripeSession {
     metadataIntentId: null,
     metadataPriceId: null,
     metadataStripePriceId: null,
+    totalCents: null,
     expiresAt: 0,
     paymentStarted: false,
     livemode: false,

@@ -37,6 +37,9 @@ type Database = ReturnType<typeof getMembershipDatabase>;
 /** A checkout link is good for one click within this window. */
 export const SIGNUP_CHECKOUT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** How long a spent link still leads its own click's repeats to the same checkout. */
+export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
+
 const OPEN_STATES = ["started", "opening", "session_open"] as const;
 /** A guest's closed team attempt: its next individual link starts afresh. */
 const OFFER_STATES = [...OPEN_STATES, "pay_expired"] as const;
@@ -335,6 +338,10 @@ export async function burnSignupLink(
   );
   return burned[0].affectedRows === 1;
 }
+
+/** The token a spent link leaves behind. A link's own is 64 hex digits, so this can
+ * never be spent as one. */
+const usedLinkToken = (secretHash: string) => `used:${secretHash}`;
 
 /** The parameters of one attempt's Stripe create. Pinned on the intent before
  * the create, so a replay under the same idempotency key sends the same
@@ -695,6 +702,9 @@ export async function teamSignupInbox(db: Database, token: string, now: Date) {
  * - an attempt already `opening` is recovered (no new attempt);
  * - otherwise the intent moves to `opening` with attempt + 1, which keys
  *   Stripe idempotency, and this click alone may create a session.
+ * It also leaves a mark under the same identifier, so for SIGNUP_CLICK_REPEAT_MS the
+ * same click arriving again is recognized (repeatedSignupClick). A newer link, an
+ * erasure or the retention run removes the mark like the link.
  */
 export async function claimSignupCheckoutLink(
   database: Database,
@@ -724,6 +734,12 @@ export async function claimSignupCheckoutLink(
       )
         return null;
       if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
+      await tx.insert(verificationTokens).values({
+        identifier: signupCheckoutIdentifier(intent.identityHmac),
+        token: usedLinkToken(parsed.secretHash),
+        expires: new Date(now.getTime() + SIGNUP_CLICK_REPEAT_MS),
+        createdAt: now,
+      });
       if (quote && intent.state !== "started" && intent.state !== "pay_expired")
         await tx
           .update(nativeSignupIntents)
@@ -771,6 +787,43 @@ export async function claimSignupCheckoutLink(
         })
         .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
       return { ...base, attempt, step: { kind: "open" } } as const;
+    });
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** Where the checkout of a link that was just spent stands. */
+export type RepeatedSignupClick =
+  /** Its click hasn't recorded a session yet. */
+  | { readonly state: "opening"; readonly emailNormalized: string | null }
+  | { readonly state: "open"; readonly intentId: string; readonly sessionId: string }
+  | { readonly state: "paid" };
+
+/**
+ * The same click again: a browser resends a POST whose answer got lost, and people
+ * click twice. Null unless exactly this link was spent less than
+ * SIGNUP_CLICK_REPEAT_MS ago and nothing has replaced it since. Changes nothing.
+ */
+export async function repeatedSignupClick(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+): Promise<RepeatedSignupClick | null> {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return null;
+  try {
+    return await database.transaction(async (tx) => {
+      const intent = await lockSignupLinkIntent(tx, parsed.intentId);
+      if (!intent) return null;
+      const used = usedLinkToken(parsed.secretHash);
+      if (!(await signupLinkExpiry(tx, intent.identityHmac, used, input.now))) return null;
+      if (intent.state === "fulfilled" || isHeldPayment(intent.state))
+        return { state: "paid" } as const;
+      if (intent.state === "opening")
+        return { state: "opening", emailNormalized: intent.email } as const;
+      if (intent.state === "session_open" && intent.sessionId !== null)
+        return { state: "open", intentId: parsed.intentId, sessionId: intent.sessionId } as const;
+      return null;
     });
   } catch {
     throw new NativeSignupStoreError("store_failed");

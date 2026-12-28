@@ -652,6 +652,9 @@ async function attemptOf(identityHmac: string) {
 const claim = (linkToken: unknown, at = NOW) =>
   store.claimSignupCheckoutLink(writer, { linkToken, now: at });
 
+/** What a click leaves in the link's place. */
+const spentMark = (link: string) => `used:${store.parseSignupLinkToken(link)?.secretHash}`;
+
 void test("claim: burns the link once, opens attempt 1 and returns the email only server-side", async () => {
   const id = hmac(101);
   const link = issued(await issue(id));
@@ -660,7 +663,7 @@ void test("claim: burns the link once, opens attempt 1 and returns the email onl
   assert.equal(first?.emailNormalized, "buyer-0065@example.invalid");
   assert.equal(first?.attempt, 1);
   assert.deepEqual(first?.step, { kind: "open" });
-  assert.deepEqual(await tokens(id), []);
+  assert.deepEqual(await tokens(id), [spentMark(link)]);
   assert.equal((await attemptOf(id))?.state, "opening");
   assert.equal(await claim(link), null);
   assert.equal((await attemptOf(id))?.attempt, 1);
@@ -720,7 +723,7 @@ void test("claim: a guest's closed team attempt starts a fresh individual attemp
   const claimed = await claim(link);
   assert.equal(claimed?.attempt, 4);
   assert.deepEqual(claimed?.step, { kind: "open" });
-  assert.deepEqual(await tokens(id), []);
+  assert.deepEqual(await tokens(id), [spentMark(link)]);
   assert.deepEqual(await attemptOf(id), {
     ...(await attemptOf(id)),
     state: "opening",
@@ -1116,7 +1119,7 @@ void test("r3 p1: a recovery's unpinned begin loses to a claimant that pinned an
   assert.equal(await pin(stalled, later), false);
 });
 
-const { continueSignupCheckout, openSignupSession } =
+const { continueSignupCheckout, openSignupSession, repeatedSignupCheckout } =
   await import("../apps/web/src/signup/native-signup-checkout");
 type Claimed = import("../apps/web/src/signup/native-signup-intent-store").ClaimedSignupCheckout;
 type Order = import("../apps/web/src/signup/native-signup-intent-store").SignupCheckoutOrder;
@@ -1164,6 +1167,7 @@ function fakeStripe(
         metadataIntentId: claimed.intentId,
         metadataPriceId: order.priceId,
         metadataStripePriceId: order.stripePriceId,
+        totalCents: order.discountKey ? 2000 : 2500,
         ...(order.discountKey ? { discountKey: order.discountKey } : {}),
         // Stripe's own default is 24 hours.
         expiresAt:
@@ -1193,14 +1197,28 @@ void test("the fake refuses a new create under 30 minutes from its expiry, but r
   await assert.rejects(create({ ...first, attempt: 2 }, MONTHLY, deadline), /under 30 minutes/);
 });
 
-function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
+function click(
+  stripe: ReturnType<typeof fakeStripe>,
+  at: Date,
+  shown: {
+    readonly priceId?: string;
+    readonly quotedCents?: string;
+    readonly route?: "existing_cb_account";
+  } = {},
+) {
+  const retrieve = async (id: string) => {
+    const found = stripe.sessions.find((session) => session.id === id);
+    if (!found) throw new Error("No such session");
+    return found;
+  };
+  const route = async () => ({ kind: shown.route ?? "cb_new" }) as const;
   return (linkToken: string) =>
     continueSignupCheckout(
       {
         linkToken,
         selection: {
-          priceId: "egghead-pro-monthly",
-          quotedCents: "2500",
+          priceId: shown.priceId ?? "egghead-pro-monthly",
+          quotedCents: shown.quotedCents ?? "2500",
           plan: "monthly",
           origin: "https://egghead.example",
           country: "US",
@@ -1209,11 +1227,19 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
       {
         settleTeam: async () => "proceed",
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
+        repeat: (token, selection, now) =>
+          repeatedSignupCheckout(selection, {
+            live: false,
+            click: () => store.repeatedSignupClick(writer, { linkToken: token, now }),
+            retrieve,
+            route,
+            pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+          }),
         lostOffer: async (token, now) =>
           typeof token === "string" && store.quotedLinkLostOffer(writer, token, now),
         takeForReissue: (token, now) => store.takeLinkForReissue(writer, { linkToken: token, now }),
         reissue: async () => "refused",
-        route: async () => ({ kind: "cb_new" }),
+        route,
         restart: async () => undefined,
         open: (claimed) =>
           openSignupSession(
@@ -1221,11 +1247,7 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
             claimed.quote ? { ...MONTHLY, discountKey: claimed.quote.key } : MONTHLY,
             {
               live: false,
-              retrieve: async (id) => {
-                const found = stripe.sessions.find((session) => session.id === id);
-                if (!found) throw new Error("No such session");
-                return found;
-              },
+              retrieve,
               create: stripe.create,
               recoverSession: async (owner) => {
                 const id = `cs_test_${owner.intentId.slice(0, 8)}_${owner.attempt}`;
@@ -1255,6 +1277,214 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
       },
     );
 }
+
+const minutes = (count: number) => new Date(NOW.getTime() + count * 60_000);
+/** The whole row and every token under the identity, to prove a repeat changes nothing. */
+async function everything(identityHmac: string) {
+  const [rows] = await db.query("SELECT * FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+    identityHmac,
+  ]);
+  return JSON.stringify([rows, await tokens(identityHmac)]);
+}
+const EXPIRED_LINK = { kind: "link_invalid" };
+const ALREADY_PAID = { kind: "refused", reason: "already-paid" };
+const PENDING = { kind: "refused", reason: "checkout-pending" };
+
+void test("the same click sent again: the same payment page for two minutes, and nothing changes", async () => {
+  const id = hmac(7201);
+  const stripe = fakeStripe();
+  const link = issued(await issue(id));
+  const first = await click(stripe, NOW)(link);
+  assert.deepEqual(first, { kind: "redirect", url: stripe.sessions[0]?.url });
+  const before = await everything(id);
+  // The browser resends it up to twice.
+  assert.deepEqual(await click(stripe, new Date(NOW.getTime() + 10_000))(link), first);
+  assert.deepEqual(await click(stripe, new Date(NOW.getTime() + 118_000))(link), first);
+  assert.deepEqual(await click(stripe, minutes(3))(link), EXPIRED_LINK);
+  assert.equal(await everything(id), before);
+  assert.equal(stripe.sessions.length, 1);
+  assert.deepEqual(stripe.alerts, []);
+  // What the click left behind is no link: it can't be claimed, reviewed or settled.
+  assert.deepEqual(await tokens(id), [spentMark(link)]);
+  assert.equal(await claim(link), null);
+  const settled = await store.guestTeamAttemptForLink(writer, { linkToken: link, now: NOW });
+  assert.equal(settled.kind, "none");
+});
+
+void test("the same click on a discounted link: the discounted page, not one at full price", async () => {
+  const id = hmac(7209);
+  const stripe = fakeStripe();
+  const send = click(stripe, NOW, { quotedCents: "2000" });
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac: id,
+      emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+      now: NOW,
+      quote: SIGNUP_QUOTE,
+    }),
+  );
+  const page = await send(link);
+  assert.deepEqual(page, { kind: "redirect", url: stripe.sessions[0]?.url });
+  assert.deepEqual(await send(link), page);
+  assert.deepEqual(await click(stripe, NOW)(link), EXPIRED_LINK);
+  assert.equal(stripe.sessions.length, 1);
+});
+
+void test("three of the same click at once: one session, and all three get it", async () => {
+  const id = hmac(7202);
+  // Longer than the first look, shorter than all of them.
+  const stripe = fakeStripe({
+    beforeCreate: () => new Promise((resolve) => setTimeout(resolve, 120)),
+  });
+  const link = issued(await issue(id));
+  const send = click(stripe, NOW);
+  const answers = await Promise.all([send(link), send(link), send(link)]);
+  const page = { kind: "redirect", url: stripe.sessions[0]?.url };
+  assert.deepEqual(answers, [page, page, page]);
+  assert.equal(stripe.sessions.length, 1);
+  assert.equal((await attemptOf(id))?.attempt, 1);
+});
+
+void test("the same click twice while an expired session is being replaced: both get the new one", async () => {
+  const id = hmac(7203);
+  const holds = { on: false };
+  const stripe = fakeStripe({
+    beforeCreate: async () => {
+      if (holds.on) await new Promise((resolve) => setTimeout(resolve, 120));
+    },
+  });
+  await click(stripe, NOW)(issued(await issue(id)));
+  const [old] = stripe.sessions;
+  assert.ok(old);
+  stripe.sessions[0] = { ...old, status: "expired" };
+  holds.on = true;
+  const link = issued(await issue(id, minutes(1)));
+  const send = click(stripe, minutes(1));
+  const answers = await Promise.all([send(link), send(link)]);
+  assert.equal(stripe.sessions.length, 2);
+  const page = { kind: "redirect", url: stripe.sessions[1]?.url };
+  assert.deepEqual(answers, [page, page]);
+});
+
+void test("the same click after payment: already paid, before and after delivery", async () => {
+  const id = hmac(7204);
+  const stripe = fakeStripe();
+  const link = issued(await issue(id));
+  await click(stripe, NOW)(link);
+  const [open] = stripe.sessions;
+  assert.ok(open);
+  stripe.sessions[0] = { ...open, status: "complete" };
+  assert.deepEqual(await click(stripe, NOW)(link), ALREADY_PAID);
+  await mapInOrder(["fulfilled", "parked", "paid_pending"], async (state) => {
+    await db.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      state,
+      id,
+    ]);
+    assert.deepEqual(await click(stripe, NOW)(link), ALREADY_PAID, state);
+  });
+  // Another kind of checkout owns the row now: nothing here to lead to.
+  await mapInOrder(["started", "pay_opening", "pay_open", "pay_expired"], async (state) => {
+    await db.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      state,
+      id,
+    ]);
+    assert.deepEqual(await click(stripe, NOW)(link), EXPIRED_LINK, state);
+  });
+  assert.equal(stripe.sessions.length, 1);
+});
+
+void test("the same click on a session it can't use opens, closes and replaces nothing", async () => {
+  const id = hmac(7205);
+  const stripe = fakeStripe();
+  const link = issued(await issue(id));
+  const page = await click(stripe, NOW)(link);
+  const before = await everything(id);
+  const [open] = stripe.sessions;
+  assert.ok(open);
+  const other = "00000000-0000-4000-8000-000000000000";
+  const unusable: [string, Partial<StripeSession>][] = [
+    ["expired", { status: "expired" }],
+    ["no page", { url: null }],
+    ["another intent's", { metadataIntentId: other }],
+    ["another intent's reference", { clientReferenceId: other }],
+    ["another intent's, paid", { metadataIntentId: other, status: "complete" }],
+    ["another plan", { metadataPriceId: "egghead-pro-annual" }],
+    ["another price", { totalCents: 2000 }],
+    ["about to close", { expiresAt: Math.floor(Date.now() / 1000) + 60 }],
+  ];
+  await mapInOrder(unusable, async ([name, patch]) => {
+    stripe.sessions[0] = { ...open, ...patch };
+    assert.deepEqual(await click(stripe, NOW)(link), EXPIRED_LINK, name);
+  });
+  // A card was tried there, so even one about to close is this buyer's.
+  stripe.sessions[0] = { ...open, expiresAt: 0, paymentStarted: true };
+  assert.deepEqual(await click(stripe, NOW)(link), page);
+  // From test mode on a live site, or the other way round: an error, never a page.
+  stripe.sessions[0] = { ...open, livemode: true };
+  await assert.rejects(click(stripe, NOW)(link), /Invalid Stripe checkout session/);
+  stripe.sessions[0] = open;
+  const annual = { priceId: "egghead-pro-annual", quotedCents: "25000" };
+  assert.deepEqual(await click(stripe, NOW, annual)(link), EXPIRED_LINK);
+  assert.equal(await everything(id), before);
+  assert.equal(stripe.sessions.length, 1);
+  assert.deepEqual(stripe.alerts, []);
+});
+
+void test("only the link that was spent leads back: not a replaced, older, forged or erased one", async () => {
+  const id = hmac(7206);
+  const stripe = fakeStripe();
+  const older = issued(await issue(id));
+  const spent = issued(await issue(id));
+  const page = await click(stripe, NOW)(spent);
+  assert.equal(page.kind, "redirect");
+  // Same intent id, other secret.
+  const forged = `${spent.split(".")[0]}.${"A".repeat(43)}`;
+  await mapInOrder([older, forged, "not-a-link"], async (link) => {
+    assert.deepEqual(await click(stripe, NOW)(link), EXPIRED_LINK);
+  });
+  // A newer link sent meanwhile replaces it, and leads to the same session itself.
+  const newer = issued(await issue(id, minutes(1)));
+  assert.deepEqual(await click(stripe, minutes(1))(spent), EXPIRED_LINK);
+  assert.deepEqual(await click(stripe, minutes(1))(newer), page);
+  assert.deepEqual(await click(stripe, minutes(1))(newer), page);
+  assert.deepEqual(await click(stripe, minutes(1))(spent), EXPIRED_LINK);
+  assert.equal(stripe.sessions.length, 1);
+  // Erasing the address takes the mark with the row.
+  await db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'click-repeat-test')",
+    [id],
+  );
+  await sweep(NOW);
+  assert.deepEqual(await tokens(id), []);
+  assert.deepEqual(await click(stripe, minutes(1))(newer), EXPIRED_LINK);
+});
+
+void test("the same click when the first never recorded a session: wait, or check your email", async () => {
+  const id = hmac(7207);
+  const stripe = fakeStripe({
+    afterCreate: () => {
+      throw new Error("connection reset after Stripe replied");
+    },
+  });
+  const link = issued(await issue(id));
+  await assert.rejects(click(stripe, NOW)(link));
+  const before = await everything(id);
+  assert.deepEqual(await click(stripe, NOW)(link), PENDING);
+  assert.equal(await everything(id), before);
+  assert.equal(stripe.sessions.length, 1);
+  // The first click found an account and emailed that person instead.
+  const known = hmac(7208);
+  const knownLink = issued(await issue(known));
+  const send = click(stripe, NOW, { route: "existing_cb_account" });
+  assert.deepEqual(await send(knownLink), { kind: "check_email" });
+  assert.deepEqual(await send(knownLink), { kind: "check_email" });
+  // An address already cleared from the row can't be routed.
+  await db.query("UPDATE egghead_NativeSignupIntent SET email = NULL WHERE identityHmac = ?", [
+    known,
+  ]);
+  assert.deepEqual(await send(knownLink), PENDING);
+  assert.equal(stripe.sessions.length, 1);
+});
 
 for (const timing of ["before pin", "during pin", "session_open"] as const) {
   void test(`a discounted reissue ${timing} preserves the original order and the new link`, async () => {

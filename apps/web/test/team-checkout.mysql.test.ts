@@ -3777,6 +3777,65 @@ it("keeps signed-in individual Pro checkout off line_items through runCheckoutCr
   ]);
 });
 
+it("the same Continue click again reads the recorded session at Stripe and leads back to it", async () => {
+  const id = randomBytes(12).toString("hex");
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", randomBytes(32).toString("hex"));
+  const email = `guest-repeat-${id}@example.invalid`;
+  const identityHmac = await signupIdentityHmac(email);
+  const db = getMembershipDatabase();
+  const now = new Date();
+  const link = await issueSignupCheckoutLink(db, { identityHmac, emailNormalized: email, now });
+  assert.equal(link.kind, "issued");
+  const claimed = await claimSignupCheckoutLink(db, { linkToken: link.linkToken, now });
+  assert.ok(claimed);
+  const sessionId = `cs_live_repeat_${id}`;
+  const sessionExpiresAt = new Date(now.getTime() + 3600_000);
+  await recordSignupCheckoutSession(db, { claimed, sessionId, sessionExpiresAt, now });
+  const url = `https://checkout.stripe.com/c/pay/${sessionId}`;
+  const session = {
+    ...completedSubscriptionCheckout.data.object,
+    id: sessionId,
+    url,
+    livemode: true,
+    status: "open",
+    subscription: null,
+    payment_intent: null,
+    amount_total: proSeatCents("annual", 1),
+    client_reference_id: claimed.intentId,
+    metadata: { signup_intent_id: claimed.intentId, priceId: `${PRO_PRODUCT}-annual` },
+    expires_at: Math.floor(sessionExpiresAt.getTime() / 1000),
+  };
+  const asked: string[] = [];
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      asked.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json(session);
+    },
+  );
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  paymentsAdapter.stripe = new Stripe("rk_live_synthetic", {
+    httpClient: http,
+    maxNetworkRetries: 0,
+  });
+  fixture.services.mockReturnValue({
+    configuration: { live: true, productId: PRO_PRODUCT },
+    payments: paymentsAdapter,
+  });
+  expect(await guestClickToStripe(link.linkToken)).toEqual({ kind: "redirect", url });
+  session.status = "complete";
+  expect(await guestClickToStripe(link.linkToken)).toEqual({
+    kind: "refused",
+    reason: "already-paid",
+  });
+  // Read only, and only that session.
+  const read = `GET /v1/checkout/sessions/${sessionId}`;
+  expect(asked).toEqual([read, read]);
+});
+
 it("keeps guest individual checkout off line_items through MembershipStripePaymentAdapter and fulfills cleanly on MySQL", async () => {
   const price = { ...proFixturePrice("annual"), livemode: true };
   const key = randomBytes(32).toString("hex");

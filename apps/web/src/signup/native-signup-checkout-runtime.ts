@@ -32,6 +32,7 @@ import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
   openSignupSession,
+  repeatedSignupCheckout,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
@@ -49,6 +50,7 @@ import {
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
+  repeatedSignupClick,
   reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
   type FoundSignupSession,
@@ -168,6 +170,7 @@ type StripeSession = Pick<
   | "subscription"
   | "payment_intent"
   | "expires_at"
+  | "amount_total"
   | "livemode"
   | "created"
 >;
@@ -187,6 +190,7 @@ function readSession(session: StripeSession): SignupStripeSession {
     metadataPriceId: session.metadata?.["priceId"] ?? null,
     metadataStripePriceId: session.metadata?.["stripePriceId"] ?? null,
     expiresAt: session.expires_at,
+    totalCents: session.amount_total,
     paymentStarted: Boolean(session.subscription ?? session.payment_intent),
     livemode: session.livemode,
   };
@@ -432,6 +436,8 @@ export async function openSignupCheckout(
 /** Production wiring: the membership writer's guarded primary pool. */
 export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
   const sql = getMembershipSqlClient();
+  const route = (emailNormalized: string) =>
+    resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql));
   return {
     settleTeam: async (linkToken, now) => {
       const services = getMembershipServices();
@@ -442,13 +448,24 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
       return settleGuestTeamAttempt(services, linkToken, now);
     },
     claim: (linkToken, now) => claimSignupCheckoutLink(getMembershipDatabase(), { linkToken, now }),
+    repeat: async (linkToken, selection, now) => {
+      const services = getMembershipServices();
+      if (!services) return null;
+      return repeatedSignupCheckout(selection, {
+        live: services.configuration.live,
+        click: () => repeatedSignupClick(getMembershipDatabase(), { linkToken, now }),
+        retrieve: async (sessionId) =>
+          readSession(await services.payments.stripe.checkout.sessions.retrieve(sessionId)),
+        route,
+        pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      });
+    },
     lostOffer: async (linkToken, now) =>
       typeof linkToken === "string" && quotedLinkLostOffer(getMembershipDatabase(), linkToken, now),
     takeForReissue: (linkToken, now) =>
       takeLinkForReissue(getMembershipDatabase(), { linkToken, now }),
     reissue: (input) => sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps()),
-    route: (emailNormalized) =>
-      resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+    route,
     restart: ({ emailNormalized, plan }) =>
       deferSignupStart({ emailNormalized, plan, origin }, runtimeSignupStartDeps),
     open: (claimed, selection) => openSignupCheckout(claimed, selection),

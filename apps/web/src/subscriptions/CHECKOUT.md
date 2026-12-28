@@ -806,6 +806,18 @@ session. A click always asks Stripe about a recorded
 session, even after its recorded expiry, so one paid just before it expired is
 already paid.
 
+The same click can arrive more than once: a browser resends it by itself when the
+connection drops before the answer comes, up to twice, and people click twice. For
+two minutes after a link is spent, the same link posted again leads to the payment
+page its first click opened (`repeatedSignupCheckout`). That only reads. The session
+must be this intent's, open, for the plan and total on the button, and with ten
+minutes left. While the first click is still opening or replacing one, the repeat
+looks again for eight seconds, then answers "Another checkout is still open or being
+processed". A paid session answers already paid. In every other case, and for any
+other link, the buyer sees "This link has expired" as before. The mark is a `used:`
+row under the link's own identifier in `egghead_VerificationToken`. It can't be spent
+as a link, and a newer link, an erasure or the retention run removes it.
+
 A link is spent by its click, so it does not send a buyer to a session with under
 ten minutes left, except in two cases:
 
