@@ -1,6 +1,6 @@
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import { currentTeamQuote, reviewTerms } from "../../src/subscriptions/team-review";
@@ -19,6 +19,7 @@ import GuestThanks from "../../src/app/signup/thanks/page";
 import CheckoutSupport from "../../src/app/checkout/support/page";
 
 const f = vi.hoisted(() => ({
+  discounts: vi.fn(),
   writes: vi.fn(),
   user: vi.fn(),
   products: vi.fn(),
@@ -216,8 +217,10 @@ function attempt(guest = false) {
     pin: pinPaymentOrder({ kind: "team", quote: quote() }, randomUUID()),
   };
 }
+vi.mock("../../src/subscriptions/discount-catalog", () => ({ loadDiscounts: f.discounts }));
 beforeEach(() => {
   vi.resetAllMocks();
+  f.discounts.mockResolvedValue([]);
   vi.stubGlobal("React", React);
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
@@ -406,16 +409,181 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
 });
-it("shows both plans for an old classic link on the apex, like plain pricing", async () => {
-  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
-  f.user.mockResolvedValue(null);
-  const plans = await render(<Pricing searchParams={Promise.resolve({})} />);
-  expect(plans).toContain("Individual Pro");
-  expect(plans).toContain(TEAM_PRICING);
-  const classic = await page({ checkout: "classic", plan: "monthly" });
-  expect(classic).toContain("Individual Pro");
-  expect(classic).toContain("plan=monthly");
-  expect(classic).toContain(TEAM_PRICING);
+const plainPage = (query: Record<string, string> = {}) =>
+  render(<Pricing searchParams={Promise.resolve(query)} />);
+/** Where the page's link to the other kind of plan leads, followed as a buyer would. */
+function otherPlans(html: string) {
+  const [, link] = /(?:for a team|for you)\? <a class="underline" href="([^"]+)"/.exec(html) ?? [];
+  if (!link) throw new Error("No link to the other plans");
+  const query = Object.fromEntries(new URL(link.replaceAll("&amp;", "&"), origin).searchParams);
+  return render(<Pricing searchParams={Promise.resolve(query)} />);
+}
+const memberForm = 'name="priceId" value="egghead-pro-';
+describe("plain pricing", () => {
+  beforeEach(() => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+    vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+    f.discounts.mockResolvedValue([
+      {
+        selection: "ppp",
+        interval: "annual",
+        coupon: "regional",
+        amount: { percentOff: 75 },
+        duration: { kind: "forever" },
+        expiresAt: null,
+      },
+    ]);
+    f.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": "IN" }));
+    f.user.mockResolvedValue(null);
+  });
+
+  it("shows a visitor the plans, the price and the email field, and the way to team plans", async () => {
+    const html = await plainPage();
+    for (const plan of ["annual", "quarterly", "monthly"])
+      expect(html).toContain(`value="egghead-pro-${plan}"`);
+    expect(html).toContain("$150");
+    expect(html).toContain('id="native-signup-email"');
+    expect(html).toContain(`Buying for a team? <a class="underline" href="${TEAM_PRICING}">`);
+    expect(html).not.toContain("Just for you?");
+  });
+
+  it.each([
+    ["nothing else", {}, 'id="native-signup-email"', memberForm + 'annual"'],
+    ["a plan", { plan: "monthly" }, 'aria-label="$25 total', memberForm + 'monthly"'],
+    [
+      "a lesson to go back to",
+      { returnTo: "/lessons/intro~123" },
+      // Only the way to sign in keeps it. The email form doesn't send it yet.
+      'href="/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual%26plan%3Dannual%26returnTo%3D%252Flessons%252Fintro~123"',
+      'name="returnTo" value="/lessons/intro~123"',
+    ],
+    [
+      "a coupon that isn't one",
+      { plan: "annual", coupon: "not-a-coupon" },
+      "This discount is unavailable for this plan.",
+      "This discount is unavailable for this plan.",
+    ],
+    [
+      "the regional price",
+      { plan: "annual", ppp: "1" },
+      "$37.50 due today",
+      'name="quotedCents" value="3750"',
+    ],
+    [
+      "a cancelled checkout",
+      { cancelled: "1" },
+      "Back to pricing</a>",
+      "Checkout cancelled. Choose a billing option to try again.",
+    ],
+    [
+      "an error",
+      { error: "checkout-pending" },
+      "in a few minutes, or start again from pricing.",
+      "Try again in a few minutes.",
+    ],
+    [
+      "a checkout to go on with",
+      { plan: "monthly", resume: "1" },
+      "Check your membership",
+      memberForm,
+    ],
+    [
+      "a plan that isn't sold",
+      { plan: "weekly" },
+      "That billing option is unavailable.",
+      "That billing option is unavailable.",
+    ],
+  ])("is the individual page, also for an old classic link: %s", async (...row) => {
+    const [, query, guestSees, memberSees] = row;
+    const same = async () => {
+      const individual = await page({ checkout: "individual", ...query });
+      // Not toBe: a difference would print both pages whole.
+      expect((await plainPage(query)) === individual).toBe(true);
+      expect((await plainPage({ checkout: "classic", ...query })) === individual).toBe(true);
+      return individual;
+    };
+    expect(await same()).toContain(guestSees);
+    f.user.mockResolvedValue(owner);
+    expect(await same()).toContain(memberSees);
+  });
+
+  it("offers a signed-in buyer their regional price, and sends the same form", async () => {
+    f.user.mockResolvedValue(owner);
+    const html = await plainPage({ plan: "annual" });
+    expect(html).toContain("you’re in India");
+    expect(html).toContain("75% lower there");
+    expect(html).toContain('name="checkout" value="individual"');
+    expect(html).toContain('name="quotedCents" value="15000"');
+  });
+
+  it("tells someone with access so, and offers nothing", async () => {
+    f.user.mockResolvedValue(owner);
+    f.subscription.mockResolvedValue({ id: "own" });
+    const html = await plainPage();
+    expect(html).toBe(await page({ checkout: "individual" }));
+    expect(html).toContain("Your account already has access.");
+    expect(html).not.toContain("Buying for a team?");
+  });
+
+  it("takes someone to the team plans and back with their plan and lesson", async () => {
+    const query = { plan: "monthly", returnTo: "/lessons/intro~123" };
+    const team = await otherPlans(await plainPage(query));
+    expect(team).toContain("Team Pro");
+    expect(team).toContain("US$50.00 every month");
+    expect(team).not.toContain("Buying for a team?");
+    const back = await otherPlans(team);
+    expect(back === (await plainPage(query))).toBe(true);
+    expect(back).toContain('aria-label="$25 total');
+    expect(back).toContain("%252Flessons%252Fintro~123");
+    // Without either, it goes the same way.
+    expect((await otherPlans(await otherPlans(await plainPage()))) === (await plainPage())).toBe(
+      true,
+    );
+    // Not beside a notice that leaves no plan to choose.
+    expect(await page({ error: "checkout-pending" })).not.toContain("Just for you?");
+  });
+
+  it("offers no team plans to someone who has a team", async () => {
+    f.user.mockResolvedValue(owner);
+    f.team.mockResolvedValue({ id: "team" });
+    const html = await plainPage();
+    expect(html).toContain(memberForm + 'annual"');
+    expect(html).not.toContain("Buying for a team?");
+    expect(await page()).toContain("Your account already has access.");
+  });
+
+  it("sends a buyer who comes back from paying to their confirmation", async () => {
+    const query = { session_id: "cs_test_synthetic", returnTo: "/lessons/intro~123" };
+    const thrown: unknown[] = [];
+    const stream = await renderToReadableStream(<Pricing searchParams={Promise.resolve(query)} />, {
+      onError: (error) => void thrown.push(error),
+    });
+    await stream.allReady;
+    expect(thrown).toEqual([
+      new Error(
+        "redirect:/thanks/subscription?session_id=cs_test_synthetic&returnTo=%2Flessons%2Fintro~123",
+      ),
+    ]);
+  });
+
+  it("stays as it was while teams are closed", async () => {
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
+    const guest = await plainPage();
+    expect(guest).toContain("$150");
+    expect(guest).toContain('id="native-signup-email"');
+    expect(guest).not.toContain("for a team?");
+    // Away from egghead.io, only the full address sells.
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
+    expect(await plainPage()).toContain("New memberships are closed.");
+  });
+
+  it("stays as it was while sales are paused", async () => {
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
+    const html = await plainPage();
+    expect(html).toContain("New membership sales are paused.");
+    expect(html).not.toContain("for a team?");
+    expect(f.products).not.toHaveBeenCalled();
+  });
 });
 it("rejects a team form posted to a different host even with the configured origin", async () => {
   f.headers.mockResolvedValue(new Headers({ origin, host: "egghead.io" }));
