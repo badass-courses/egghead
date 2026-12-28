@@ -35,10 +35,14 @@ import {
   checkoutSupportReference,
   logFingerprint,
   reportSubscriptionReceipt,
-  reportCheckoutRefused,
   FixedMessageError,
   safeErrorSummary,
 } from "./alerts";
+import {
+  type CheckoutRefusalCause,
+  type CheckoutRefusalReason,
+  reportCheckoutRefused,
+} from "./checkout-refusal-log";
 import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
@@ -329,7 +333,10 @@ export async function verifyHostedMembershipPrice({
 }
 
 /** Refuse a signed-in buyer, and log which rule did it. Never an address or an id. */
-function refuseBuyer<Reason extends string>(reason: Reason, cause: string) {
+function refuseBuyer<Reason extends CheckoutRefusalReason>(
+  reason: Reason,
+  cause: CheckoutRefusalCause,
+) {
   reportCheckoutRefused(reason, cause);
   return { status: "refused", reason } as const;
 }

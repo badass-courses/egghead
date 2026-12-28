@@ -12,9 +12,9 @@ import {
 import {
   checkoutSupportReference,
   FixedMessageError,
-  reportCheckoutRefused,
   reportSubscriptionAlert,
 } from "../subscriptions/alerts";
+import { reportCheckoutRefused } from "../subscriptions/checkout-refusal-log";
 import {
   builderSignupCheckout,
   expireBuilderSignupCheckout,
