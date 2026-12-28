@@ -4,7 +4,8 @@ import mysql2 from "mysql2";
 import mysql from "mysql2/promise";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { BUILD_TRIES, LIVE_TRIES, connectMysql } from "../../src/db/connect";
+import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "../../src/db/build-turns";
+import { BUILD_TRIES, LIVE_TRIES, connectMysql, connectWithRetries } from "../../src/db/connect";
 import { createEggheadMysqlConnection } from "../../src/db/local-docker";
 
 // A lost connect gets two more tries. The server here is a real one on a real port, so
@@ -105,7 +106,9 @@ async function database(...answers: Answer[]) {
     return address.port;
   };
   open.push({ server, sockets });
-  return { listen, statements, behaviour, connects: () => connects, server };
+  /** The server ends the connection it has had longest. */
+  const dropOldest = () => [...sockets].find((socket) => !socket.destroyed)?.destroy();
+  return { listen, statements, behaviour, connects: () => connects, dropOldest, server };
 }
 
 const options = (port: number, change: mysql.ConnectionOptions = {}) => ({
@@ -124,7 +127,7 @@ const line = (code: string, left: number, build = false) => [
 
 it("connects again when the server doesn't answer the first time", async () => {
   const db = await database("silent", "greet");
-  const connection = await connectMysql(options(await db.listen()), quick);
+  const connection = await connectWithRetries(options(await db.listen()), quick);
   await connection.query("SELECT 1");
   connection.destroy();
   expect(db.connects()).toBe(2);
@@ -159,7 +162,7 @@ it("connects again when the server hangs up before the handshake is over", async
 
 it("gives up after three tries, with the driver's own error", async () => {
   const db = await database("silent");
-  await expect(connectMysql(options(await db.listen()), quick)).rejects.toMatchObject({
+  await expect(connectWithRetries(options(await db.listen()), quick)).rejects.toMatchObject({
     code: "ETIMEDOUT",
     message: "connect ETIMEDOUT",
   });
@@ -173,9 +176,11 @@ it.each([
   ["a server without TLS", "greet", { ssl: {} }, "HANDSHAKE_NO_SSL_SUPPORT"],
 ] as const)("doesn't try again after %s", async (_what, answer, change, code) => {
   const db = await database(answer);
-  await expect(connectMysql(options(await db.listen(), change), quick)).rejects.toMatchObject({
-    code,
-  });
+  await expect(connectWithRetries(options(await db.listen(), change), quick)).rejects.toMatchObject(
+    {
+      code,
+    },
+  );
   expect(db.connects()).toBe(1);
   expect(warnings).not.toHaveBeenCalled();
 });
@@ -214,7 +219,7 @@ const longest = (tries: typeof LIVE_TRIES) =>
 
 it("a visitor waits less than mysql2's own 10 seconds, a build less than Next allows", async () => {
   expect(longest(LIVE_TRIES)).toBe(9800);
-  expect(longest(BUILD_TRIES)).toBe(38_000);
+  expect(longest(BUILD_TRIES) + BUILD_WAIT_MS).toBe(48_000);
   const connect = vi
     .spyOn(mysql, "createConnection")
     .mockRejectedValue(Object.assign(new Error("synthetic"), { code: "ER_SYNTHETIC" }));
@@ -234,7 +239,7 @@ it("waits before each new try, longer than asked by a part that differs", async 
   vi.spyOn(performance, "now").mockReturnValue(1.0005);
   const tries = [40, 80, 0].map((pauseMs) => ({ limitMs: 1000, pauseMs }));
   const start = Date.now();
-  const connection = await connectMysql(options(port), tries);
+  const connection = await connectWithRetries(options(port), tries);
   connection.destroy();
   // 60 and 120, less a millisecond or two for each timer.
   expect(Date.now() - start).toBeGreaterThanOrEqual(175);
@@ -245,8 +250,93 @@ it("pauses without Math.random, which would stop a prerender, and says it was a 
   const db = await database("hang up", "greet");
   const port = await db.listen();
   const random = vi.spyOn(Math, "random");
-  const connection = await connectMysql(options(port), quick);
+  const connection = await connectWithRetries(options(port), quick);
   connection.destroy();
   expect(random).not.toHaveBeenCalled();
   expect(warnings.mock.calls).toEqual([line("PROTOCOL_CONNECTION_LOST", 2, true)]);
+});
+
+/** Long enough for a connect that isn't held back to arrive. */
+const settle = () => new Promise((done) => setTimeout(done, 100));
+
+it("a build opens a few connections at a time, and each one that closes lets the next in", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("greet");
+  point(await db.listen());
+  const held: mysql.Connection[] = [];
+  const reads = Array.from({ length: BUILD_OPEN + 3 }, async () => {
+    held.push(await createEggheadMysqlConnection());
+  });
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN);
+  // However it closes: said goodbye, dropped here, or dropped by the server.
+  await held[0]?.end();
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN + 1);
+  held[1]?.destroy();
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN + 2);
+  held[2]?.on("error", () => {});
+  db.dropOldest();
+  await settle();
+  expect(db.connects()).toBe(BUILD_OPEN + 3);
+  await Promise.all(reads);
+  for (const connection of held) connection.destroy();
+  await settle();
+});
+
+it("a build's failed connect gives its turn back", async () => {
+  vi.stubEnv("NEXT_PHASE", "phase-production-build");
+  const db = await database("greet");
+  const port = await db.listen();
+  const refused = Array.from({ length: BUILD_OPEN * 2 }, async () =>
+    expect(connectMysql(options(port, { password: "" }))).rejects.toMatchObject({
+      code: "ER_ACCESS_DENIED_ERROR",
+    }),
+  );
+  await Promise.all(refused);
+  expect(db.connects()).toBe(BUILD_OPEN * 2);
+});
+
+it("a visitor never waits for another", async () => {
+  const db = await database("greet");
+  point(await db.listen());
+  const connections = await Promise.all(
+    Array.from({ length: BUILD_OPEN * 4 }, async () => createEggheadMysqlConnection()),
+  );
+  expect(db.connects()).toBe(BUILD_OPEN * 4);
+  for (const connection of connections) connection.destroy();
+});
+
+it("reads that each hold one connection and need a second don't block each other for good", async () => {
+  const take = turns(2, 50);
+  const start = Date.now();
+  const read = async () => {
+    const giveFirst = await take();
+    const giveSecond = await take();
+    giveSecond();
+    giveFirst();
+  };
+  await Promise.all([read(), read(), read()]);
+  expect(Date.now() - start).toBeGreaterThanOrEqual(45);
+  // Nothing is left behind: two turns are free again, and the third waits.
+  const gives = [await take(), await take()];
+  const third = take().then(() => "in");
+  expect(await Promise.race([third, new Promise((done) => setTimeout(done, 20, "waits"))])).toBe(
+    "waits",
+  );
+  gives[0]?.();
+  expect(await third).toBe("in");
+});
+
+it("a turn given back twice counts once", async () => {
+  const take = turns(1, 10_000);
+  const give = await take();
+  give();
+  give();
+  await take();
+  const next = take().then(() => "in");
+  expect(await Promise.race([next, new Promise((done) => setTimeout(done, 20, "waits"))])).toBe(
+    "waits",
+  );
 });

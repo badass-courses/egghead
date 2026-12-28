@@ -1,5 +1,8 @@
 import mysql from "mysql2/promise";
+import { EventEmitter } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
+
+import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "./build-turns";
 
 /** The connect itself failed, so nothing was sent and another try is safe. A wrong
  * password, a refused address or a bad certificate has another code, and would fail
@@ -44,11 +47,37 @@ function lostConnect(error: unknown): string | null {
  * Not `Math.random()`: under Cache Components, Next stops a prerender that calls it. */
 const spread = (ms: number) => ms * (1 + ((performance.now() * 1000) % 1));
 
-/** Open a connection, and try again if the connect is lost. It ends before the first
- * statement, so no statement is ever sent twice. */
-export async function connectMysql(
+const takeBuildTurn = turns(BUILD_OPEN, BUILD_WAIT_MS);
+
+/** Runs `closed` once the connection's socket is gone, whoever closed it. */
+function whenClosed(connection: mysql.Connection, closed: () => void) {
+  // The types leave out both the connection inside this one and its socket.
+  const inner: unknown = Reflect.get(connection, "connection");
+  const socket: unknown = inner instanceof EventEmitter && Reflect.get(inner, "stream");
+  // Without a socket to listen to, nobody is made to wait for it.
+  if (socket instanceof EventEmitter) socket.once("close", closed);
+  else closed();
+}
+
+/** Open a connection, and try again if the connect is lost. In a build it waits its
+ * turn first, and keeps it until the connection is closed. */
+export async function connectMysql(options: mysql.ConnectionOptions): Promise<mysql.Connection> {
+  if (!building()) return connectWithRetries(options, LIVE_TRIES);
+  const giveBack = await takeBuildTurn();
+  try {
+    const connection = await connectWithRetries(options, BUILD_TRIES);
+    whenClosed(connection, giveBack);
+    return connection;
+  } catch (error) {
+    giveBack();
+    throw error;
+  }
+}
+
+/** The retries end before the first statement, so no statement is ever sent twice. */
+export async function connectWithRetries(
   options: mysql.ConnectionOptions,
-  tries: readonly ConnectTry[] = building() ? BUILD_TRIES : LIVE_TRIES,
+  tries: readonly ConnectTry[],
 ): Promise<mysql.Connection> {
   const [next, ...later] = tries;
   if (!next) throw new Error("A connect needs at least one try");
@@ -63,5 +92,5 @@ export async function connectMysql(
     );
   }
   await pause(spread(next.pauseMs));
-  return connectMysql(options, later);
+  return connectWithRetries(options, later);
 }
