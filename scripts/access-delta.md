@@ -129,10 +129,10 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL" \
      pnpm access:delta --export "$WORK/rails-access-export.jsonl" --out "$WORK/flip" \
        --exhausted "$WORK/exhausted-retries.json" \
-       --apply --expect-plan <changes.planSha256> --confirm-database <database> [--batch-size 100]
+       --apply --expect-plan <changes.planSha256> --confirm-database <database> [--batch-size 10]
    ```
 
-   `--apply` writes exactly `$WORK/flip/plan.json`, in batches of `--batch-size` ops (default 100), one transaction each. The apply receipt records each batch's wall time (`apply.timing`). It refuses when:
+   `--apply` writes exactly `$WORK/flip/plan.json`, in batches of `--batch-size` ops (default 10), one transaction each. The default is small because PlanetScale ends a transaction after 20 seconds: a batch of 100 ran past that and rolled back, and 10 stayed well inside it. When a batch is ended that way, nothing of it was written, and the batches before it stay; run again with `--resume` and a smaller `--batch-size`. If that refuses with `row changed since review`, make a new dry run (see [When a run is refused](#when-a-run-is-refused)). The apply receipt records each batch's wall time (`apply.timing`), so check the longest one (`maxMs`) before you raise the size. It refuses when:
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
@@ -183,7 +183,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
 
 ### When a run is refused
 
-**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), a `PlanEndMovedError` (the grant writer moved a plan's end, for example for a renewal, while the apply was about to give a new member that end; that batch rolled back), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
+**When an apply or resume is refused or fails.** This covers `CourseBuilder changed since the reviewed dry run`, a `UserCreateCollisionError` or `UserWriteConflictError` (a signup or edit raced the apply; that batch rolled back), a `PlanEndMovedError` (the grant writer moved a plan's end, for example for a renewal, while the apply was about to give a new member that end; that batch rolled back), `row changed since review: …; replan` on a `--resume` right after a batch was cut off (the private cursor already had that batch's rows as written, and the database never got them; nothing is broken, but this plan can't go on), exit 2, or an export that got too old. In every case: export Rails again if the export is old, dry-run into a **new** `--out` folder (for example `$WORK/flip-2`), review that receipt, and `--apply` that plan. The old folder stays locked by its unfinished `cursor.json`, which is fine. Every write is idempotent, and the new plan accounts for whatever the partial apply already did.
 
 **Two members whose addresses move on.** If one member moves to a new address and another one takes the address they left, no plan has both changes and the gate refuses. Set the first member's address in CourseBuilder to the one Rails has by hand, then dry-run again: the second change is then in the plan.
 
