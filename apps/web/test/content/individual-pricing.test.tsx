@@ -262,6 +262,44 @@ it.each([
     expect(html).not.toContain("callbackUrl=");
   },
 );
+it.each([
+  { cancelled: "1" },
+  { error: "checkout-pending" },
+  { error: "checkout-retry" },
+  { error: "checkout" },
+])(
+  "a guest whose link is spent finds the way to a new one, and a member doesn't need it (%j)",
+  async (query) => {
+    apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    const offer = { checkout: "individual", plan: "quarterly" };
+    const back = '<a class="underline" href="/pricing?checkout=individual&amp;plan=quarterly">';
+    const html = await page({ ...offer, ...query });
+    expect(html).toContain(back + "Back to pricing</a>");
+    // Still no second payment from here.
+    expect(html).toContain('href="/checkout/support"');
+    expect(html).not.toContain('id="native-signup-email"');
+    expect(html).not.toContain('name="priceId"');
+    // There they can ask for a link.
+    expect(await page(offer)).toContain('id="native-signup-email"');
+    mocks.user.mockResolvedValue({ id: "member" });
+    expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
+    // Without the form there, the link would lead nowhere new.
+    mocks.user.mockResolvedValue(null);
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+    expect(await page({ ...offer, ...query })).not.toContain("Back to pricing");
+  },
+);
+it.each([{ error: "billing-elsewhere" }, { resume: "1" }])(
+  "no way to a new link where they may have paid already, or have an account (%j)",
+  async (query) => {
+    apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    const html = await page({ checkout: "individual", plan: "quarterly", ...query });
+    expect(html).toContain('href="/profile"');
+    expect(html).not.toContain("Back to pricing");
+  },
+);
 it.each([{ plan: "monthly" }, { plan: "unlisted" }, { plan: ["monthly", "annual"] }])(
   "does not substitute the annual default for an unavailable or malformed plan ($plan)",
   async ({ plan }) => {
