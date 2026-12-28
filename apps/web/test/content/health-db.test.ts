@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const io = vi.hoisted(() => ({ connect: vi.fn(), query: vi.fn(), end: vi.fn() }));
+const io = vi.hoisted(() => ({
+  connect: vi.fn(),
+  query: vi.fn(),
+  end: vi.fn(),
+  destroy: vi.fn(),
+}));
 vi.mock("next/server", async (original) => ({
   ...(await original<typeof import("next/server")>()),
   connection: async () => undefined,
@@ -21,9 +26,11 @@ beforeEach(() => {
   vi.stubEnv("DATABASE_URL", `mysql://some-user:some-password@${HOST}/some-database`);
   io.query.mockReset().mockResolvedValue([[{ 1: 1 }]]);
   io.end.mockReset().mockResolvedValue(undefined);
-  io.connect.mockReset().mockResolvedValue({ query: io.query, end: io.end });
+  io.destroy.mockReset();
+  io.connect.mockReset().mockResolvedValue(io);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -42,8 +49,14 @@ async function asked() {
 
 it("says that the database answers, and nothing else", async () => {
   expect(await asked()).toEqual({ status: 200, body: '{"ok":true}', cache: "no-store", log: [] });
-  expect(io.query).toHaveBeenCalledOnce();
+  expect(io.query.mock.calls).toEqual([["SELECT 1"]]);
   expect(io.end).toHaveBeenCalledOnce();
+  expect(io.destroy).not.toHaveBeenCalled();
+});
+
+it("counts the answer even when saying goodbye fails", async () => {
+  io.end.mockRejectedValue(failure(`lost ${HOST}`));
+  expect(await asked()).toMatchObject({ status: 200, log: [] });
 });
 
 it("says that it doesn't, with the reason's code in the log only", async () => {
@@ -65,7 +78,51 @@ it("closes the connection when the question fails", async () => {
     body: '{"ok":false}',
     log: ['{"event":"health.db.failed","code":null}'],
   });
-  expect(io.end).toHaveBeenCalledOnce();
+  expect(io.destroy).toHaveBeenCalledOnce();
+  expect(io.end).not.toHaveBeenCalled();
+});
+
+const never = new Promise<never>(() => undefined);
+it.each([
+  ["the question", () => io.query.mockReturnValue(never)],
+  ["the goodbye", () => io.end.mockReturnValue(never)],
+])("stops waiting for a database that goes quiet: %s", async (_, hang) => {
+  vi.useFakeTimers();
+  hang();
+  let answered = false;
+  const asking = asked().finally(() => (answered = true));
+  await vi.advanceTimersByTimeAsync(11_999);
+  expect(answered).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await asking).toEqual({
+    status: 503,
+    body: '{"ok":false}',
+    cache: "no-store",
+    log: ['{"event":"health.db.failed","code":"NO_ANSWER_IN_TIME"}'],
+  });
+  expect(io.destroy).toHaveBeenCalledOnce();
+});
+
+it("closes a connection that opens after the answer went out", async () => {
+  vi.useFakeTimers();
+  io.connect.mockImplementation(
+    () => new Promise((resolve) => setTimeout(() => resolve(io), 13_000)),
+  );
+  const asking = asked();
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect((await asking).status).toBe(503);
+  expect(io.destroy).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(io.destroy).toHaveBeenCalledOnce();
+});
+
+it("leaves no clock running after an answer", async () => {
+  vi.useFakeTimers();
+  await asked();
+  expect(vi.getTimerCount()).toBe(0);
+  io.query.mockRejectedValue(failure("lost"));
+  await asked();
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("doesn't ask a database that isn't meant for this site", async () => {
@@ -76,7 +133,7 @@ it("doesn't ask a database that isn't meant for this site", async () => {
   expect(await asked()).toMatchObject({
     status: 503,
     body: '{"ok":false}',
-    log: ['{"event":"health.db.failed","code":null}'],
+    log: ['{"event":"health.db.failed","code":"DATABASE_URL_REFUSED"}'],
   });
   expect(io.connect).not.toHaveBeenCalled();
 });
