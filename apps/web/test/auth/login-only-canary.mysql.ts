@@ -174,6 +174,8 @@ beforeEach(async () => {
   );
 });
 afterAll(async () => {
+  // First, because the rest throws when the setup failed. Other suites share this server.
+  if (serverZone) await admin?.query("SET GLOBAL time_zone = ?", [serverZone]);
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
@@ -189,7 +191,6 @@ afterAll(async () => {
   });
   await flushAfter();
   // Suites run later on the same server read NOW() in its own zone again.
-  if (serverZone) await admin?.query("SET GLOBAL time_zone = ?", [serverZone]);
   await admin?.end();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
