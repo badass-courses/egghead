@@ -115,9 +115,13 @@ export async function sendSignupStartNow(
   ) => Promise<{ readonly status: string }> = deliverSignupStartEmail,
 ): Promise<"sent" | "refused"> {
   const planned = await planStart(input, deps);
-  if (planned?.kind !== "continue_checkout") return "refused";
-  const { status } = await deliverStart(deps, () => deliver(planned, input.emailNormalized));
-  return status === "sent" || status === "suppressed" ? "sent" : "refused";
+  if (planned?.kind === "continue_checkout") {
+    const { status } = await deliverStart(deps, () => deliver(planned, input.emailNormalized));
+    if (status === "sent" || status === "suppressed") return "sent";
+  }
+  // Nothing went, so it doesn't count against what the pricing page sends them next.
+  await deps.giveBackEmail();
+  return "refused";
 }
 
 /**

@@ -17,7 +17,8 @@ export class EmailRefusedError extends Error {
 }
 export function assertPostmarkAccepted({ ok, status }: Pick<Response, "ok" | "status">) {
   if (ok) return;
-  if (status >= 400 && status < 500) throw new EmailRefusedError(status);
+  // 408 says only that something on the way stopped waiting.
+  if (status >= 400 && status < 500 && status !== 408) throw new EmailRefusedError(status);
   throw new Error(`Postmark request failed with status ${status}`);
 }
 

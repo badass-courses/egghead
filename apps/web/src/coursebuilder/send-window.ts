@@ -174,9 +174,9 @@ export async function reserveSend(
  * about the person.
  *
  * Make one for each request. `giveBack` is for when its email certainly didn't go:
- * making the link failed, or the mail service refused it. The slot this request
- * took last is then free again, so three failures don't leave someone without an
- * email. If it may have gone, leave the slot taken.
+ * making the link failed, or the mail service refused it. Every slot this request
+ * took is then free again, so three failures don't leave someone without an
+ * email. If it may have gone, leave them taken.
  *
  * `first` is for a form that names each press of its button. A browser resends a
  * request by itself when the connection drops before the answer, and a second email
@@ -187,7 +187,7 @@ export async function reserveSend(
  * `giveBack` frees the name too.
  */
 export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
-  let taken: SendMarker | null = null;
+  let taken: readonly SendMarker[] = [];
   let press: { readonly held: SendMarker; readonly sent: string; readonly email: string } | null =
     null;
   const release = async (marker: SendMarker | null) => {
@@ -237,8 +237,10 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
         (marker) => ({ marker }),
         () => null,
       );
-      taken = answer?.marker ?? null;
-      if (taken) return true;
+      if (answer?.marker) {
+        taken = [...taken, answer.marker];
+        return true;
+      }
       try {
         reportSubscriptionWarning(answer ? "email-limit-reached" : "email-limit-unavailable", {
           kind,
@@ -249,10 +251,10 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
       return !answer;
     },
     giveBack: async (): Promise<void> => {
-      const [slot, name] = [taken, press?.held ?? null];
-      taken = null;
+      const [slots, name] = [taken, press?.held ?? null];
+      taken = [];
       press = null;
-      await release(slot);
+      await Promise.all(slots.map(release));
       await release(name);
     },
   };

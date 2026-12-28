@@ -2742,9 +2742,13 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
   assert.deepEqual(sent.sent, ["continue_checkout:true"]);
   // Where delivery is switched off it logs the mail instead: the same as sent.
   assert.equal((await sendNow({ kind: "cb_new" }, "suppressed")).result, "sent");
-  // An erased address, or a read-only beta: nothing went.
-  assert.equal((await sendNow({ kind: "cb_new" }, "erased")).result, "refused");
-  assert.equal((await sendNow({ kind: "cb_new" }, "disabled")).result, "refused");
+  assert.equal(sent.calls.includes("given back"), false);
+  // An erased address, or a read-only beta: nothing went, so nothing counts.
+  await mapInOrder(["erased", "disabled"], async (status) => {
+    const none = await sendNow({ kind: "cb_new" }, status);
+    assert.equal(none.result, "refused");
+    assert.equal(none.calls.at(-1), "given back");
+  });
 });
 
 const failsWith = (message: string) => () => Promise.reject(new Error(message));
@@ -2775,7 +2779,7 @@ const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 3
 void test("only a refusal from the mail service proves an email didn't go", () => {
   assert.doesNotThrow(answer(200));
   for (const status of [401, 406, 422, 429]) assert.throws(answer(status), EmailRefusedError);
-  for (const status of [500, 503])
+  for (const status of [408, 500, 503])
     assert.throws(
       answer(status),
       (error: unknown) => error instanceof Error && !(error instanceof EmailRefusedError),
@@ -2792,6 +2796,7 @@ void test("send now: any other route sends nothing here, and the buyer starts ag
       const other = await sendNow(route, "sent");
       assert.equal(other.result, "refused");
       assert.deepEqual(other.sent, []);
+      assert.equal(other.calls.at(-1), "given back");
     },
   );
   // Paid meanwhile: the payment note isn't sent from a checkout click either.

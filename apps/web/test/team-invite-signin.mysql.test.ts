@@ -1007,6 +1007,42 @@ describe("checkout link, sign-in link and payment note limit", () => {
     warned.mockRestore();
   });
 
+  it("one start as production wires it gives back its own press and slots, and nobody else's", async () => {
+    const email = `limit-wired-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const [one, two] = [runtimeSignupStartDeps(), runtimeSignupStartDeps()];
+    expect(await one.firstRequest(`one-${RUN}`, email, now)).toBe(true);
+    expect(await two.firstRequest(`two-${RUN}`, email, now)).toBe(true);
+    expect(await one.allowEmail("checkout", email, now)).toBe(true);
+    // A payment that lands meanwhile: this start then asks for the note.
+    expect(await one.allowEmail("payment", email, now)).toBe(true);
+    expect(await two.allowEmail("checkout", email, now)).toBe(true);
+    await one.giveBackEmail();
+    expect(await firstRequest(`one-${RUN}`, email, now)).toBe(true);
+    expect(await firstRequest(`two-${RUN}`, email, now)).toBe(false);
+    const left = (kind: LimitedEmail) =>
+      mapInOrder([1, 2, 3, 4], () => allowEmail(auth(), kind, email, now));
+    // The other start's slot is still taken.
+    expect(await left("checkout")).toEqual([true, true, false, false]);
+    expect(await left("payment")).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("a slot that can't be given back doesn't keep the press", async () => {
+    const email = `limit-half-${RUN}@example.invalid`;
+    const now = new Date();
+    const warned = warnings();
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, "ECONNRESET", 1));
+    expect(await limit.first(`half-${RUN}`, email, now)).toBe(true);
+    expect(await limit.allow("signin", email, now)).toBe(true);
+    await limit.giveBack();
+    expect(await firstRequest(`half-${RUN}`, email, now)).toBe(true);
+    const ask = () => allowEmail(auth(), "signin", email, now);
+    expect([await ask(), await ask(), await ask()]).toEqual([true, true, false]);
+    warned.mockRestore();
+  });
+
   it("a press whose email certainly didn't go counts again, with its slot", async () => {
     const email = `press-back-${RUN}@example.invalid`;
     const start = new Date();
