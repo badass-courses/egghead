@@ -78,6 +78,7 @@ vi.mock("../../src/content/lesson-progress-status", () => ({
   LessonProgressFeedback: h.client("LessonProgressFeedback"),
 }));
 vi.mock("../../src/progress/lesson-progress-provider", () => ({
+  CoursePlaybackProvider: h.client("CoursePlaybackProvider"),
   LessonProgressProvider: h.client("LessonProgressProvider"),
 }));
 vi.mock("../../src/content/mux-player-context", () => ({

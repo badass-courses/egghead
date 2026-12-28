@@ -14,6 +14,8 @@ if (noindex !== "" && noindex !== "1") {
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // Keep full prefetching for curriculum links with prefetch={true}.
+  partialPrefetching: false,
   experimental: {
     // Next 16.5 joins every course or podcast that has a prebuilt page into one
     // route pattern when it builds for Vercel. Vercel refuses a pattern over

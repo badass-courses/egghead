@@ -16,7 +16,10 @@ import { isMembershipApex } from "../membership-host";
 import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { individualPricing } from "../subscriptions/individual-pricing";
 import { getCurrentUserFromRequest } from "../coursebuilder/current-user";
-import { LessonProgressProvider } from "../progress/lesson-progress-provider";
+import {
+  CoursePlaybackProvider,
+  LessonProgressProvider,
+} from "../progress/lesson-progress-provider";
 import type { CourseForPage } from "./course";
 import { CourseCurriculum, courseDurationLabel } from "./course-lesson-list";
 import { isHlsStream } from "./hls-stream";
@@ -275,21 +278,18 @@ export async function LessonAccessExperience({
   );
 }
 
-export function CourseLessonLayout({
+export function CourseLessonDetails({
   header,
   navigation,
-  player,
 }: {
   header: ReactNode;
   navigation: ReactNode;
-  player: ReactNode;
 }) {
   return (
-    <div className="grid gap-8 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(260px,340px)] min-[960px]:gap-x-0 min-[960px]:gap-y-flow">
-      <div className="egghead-lesson-player-cell min-w-0">{player}</div>
+    <>
       {navigation}
       <div className="order-2 min-[960px]:order-3 min-[960px]:col-span-2">{header}</div>
-    </div>
+    </>
   );
 }
 
@@ -380,12 +380,14 @@ export async function StandaloneLessonPageStatic({
 export async function CourseLessonPageStatic({
   course,
   factsComponent,
-  learningComponent,
+  player,
+  progressComponent,
   lesson,
 }: {
   course: CourseForPage;
   factsComponent: ReactNode;
-  learningComponent: ReactNode;
+  player: ReactNode;
+  progressComponent: ReactNode;
   lesson: LessonForPage;
 }) {
   "use cache";
@@ -394,25 +396,31 @@ export async function CourseLessonPageStatic({
     <Container as="main" size="wide" className="pt-4">
       <MuxPlayerProvider>
         <Stack gap="loose">
-          <Suspense
-            fallback={
-              <CourseLessonLayout
-                header={
-                  <SectionHeader
-                    description={lesson.description}
-                    eyebrow="Course lesson"
-                    title={lesson.title}
+          <CoursePlaybackProvider key={lesson.id} courseSlug={course.slug}>
+            <div className="grid gap-8 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(260px,340px)] min-[960px]:gap-x-0 min-[960px]:gap-y-flow">
+              <div className="egghead-lesson-player-cell min-w-0">
+                <Suspense fallback={<LessonVideoPlaceholder lesson={lesson} />}>{player}</Suspense>
+              </div>
+              <Suspense
+                fallback={
+                  <CourseLessonDetails
+                    header={
+                      <SectionHeader
+                        description={lesson.description}
+                        eyebrow="Course lesson"
+                        title={lesson.title}
+                      />
+                    }
+                    navigation={
+                      <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
+                    }
                   />
                 }
-                navigation={
-                  <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
-                }
-                player={<LessonVideoPlaceholder lesson={lesson} />}
-              />
-            }
-          >
-            {learningComponent}
-          </Suspense>
+              >
+                {progressComponent}
+              </Suspense>
+            </div>
+          </CoursePlaybackProvider>
           <Suspense
             fallback={
               <LessonFacts

@@ -83,12 +83,9 @@ it("closes the connection when the question fails", async () => {
 });
 
 const never = new Promise<never>(() => undefined);
-it.each([
-  ["the question", () => io.query.mockReturnValue(never)],
-  ["the goodbye", () => io.end.mockReturnValue(never)],
-])("stops waiting for a database that goes quiet: %s", async (_, hang) => {
+it("stops waiting for a database that goes quiet", async () => {
   vi.useFakeTimers();
-  hang();
+  io.query.mockReturnValue(never);
   let answered = false;
   const asking = asked().finally(() => (answered = true));
   await vi.advanceTimersByTimeAsync(11_999);
@@ -100,6 +97,15 @@ it.each([
     cache: "no-store",
     log: ['{"event":"health.db.failed","code":"NO_ANSWER_IN_TIME"}'],
   });
+  expect(io.destroy).toHaveBeenCalledOnce();
+});
+
+it("counts the answer even when the goodbye never ends", async () => {
+  vi.useFakeTimers();
+  io.end.mockReturnValue(never);
+  const asking = asked();
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(await asking).toEqual({ status: 200, body: '{"ok":true}', cache: "no-store", log: [] });
   expect(io.destroy).toHaveBeenCalledOnce();
 });
 

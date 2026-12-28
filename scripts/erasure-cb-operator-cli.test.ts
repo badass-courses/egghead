@@ -53,7 +53,10 @@ void test("documented pnpm authority, reviewed-source bundle, overrides and decr
   await symlink(path.join(root, "tsconfig.base.json"), path.join(repo, "tsconfig.base.json"));
   await symlink(path.join(root, "packages"), path.join(repo, "packages"));
   const env = {
-    ...process.env,
+    // A pre-push hook exports GIT_DIR for the real checkout. The fixture
+    // must discover its own repository before it initializes a bare origin.
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    NODE_ENV: process.env.NODE_ENV,
     ERASURE_SUPPRESSION_HMAC_KEY: key,
     EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
     GIT_CONFIG_NOSYSTEM: "1",

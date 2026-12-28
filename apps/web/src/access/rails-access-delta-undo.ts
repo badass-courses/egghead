@@ -625,8 +625,6 @@ interface Whole {
   readonly namesOf: NamesOf;
   /** The keys of the import's rows that stay as they are now, whatever the reason. */
   readonly staying: ReadonlySet<string>;
-  /** Who was on the block list at the last look. */
-  readonly blockedIds: ReadonlySet<string>;
 }
 interface Prepared {
   readonly whole: Whole;
@@ -847,7 +845,7 @@ async function prepare(
       !(row.table === SEAT && seatsOfBlocked.has(row.id)),
   );
   return {
-    whole: { all: rows, nowMs, namesOf, staying, blockedIds },
+    whole: { all: rows, nowMs, namesOf, staying },
     check: {
       rows: rows.length,
       done,
@@ -966,7 +964,7 @@ async function writeBatch(
   db: EggheadDatabase,
   { rows, reliesOn }: Batch,
   columns: Columns,
-  { all, nowMs, namesOf, staying, blockedIds: known }: Whole,
+  { all, nowMs, namesOf, staying }: Whole,
 ) {
   const key = suppressionKey();
   return db.transaction(async (tx) => {
@@ -1025,13 +1023,13 @@ async function writeBatch(
     const seatIds = idsIn(all, SEAT);
     const grantIds = idsIn(all, GRANT);
     const holders = (item: InState) => holdersOf(item.row.before, membersOf, seatIds, stayingNow);
-    const blockedNow = await blockedAccounts(
+    // Only who is on the block list now: somebody can have come off it since the last look.
+    const blockedIds = await blockedAccounts(
       tx,
       open.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
       namesOf,
       (people) => peopleBlocked(tx, people, key),
     );
-    const blockedIds = new Set([...known, ...blockedNow]);
     const blocked = blockedAmong(open, blockedIds, holders);
     // The start check had nobody on the block list here. Others may depend on their rows.
     if ([...blocked.values()].some(({ restored }) => restored === "nothing"))

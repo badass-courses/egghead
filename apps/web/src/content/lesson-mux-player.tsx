@@ -3,7 +3,7 @@
 import MuxPlayer from "@mux/mux-player-react";
 import { useRef, type ComponentRef } from "react";
 
-import { useLessonProgress } from "../progress/lesson-progress-provider";
+import { usePlayerCompletion } from "../progress/lesson-progress-provider";
 import { useMuxPlayer } from "./mux-player-context";
 import { usePauseWhenHidden } from "./use-pause-when-hidden";
 
@@ -24,7 +24,7 @@ export function LessonMuxPlayer({
   title: string;
   videoId: string;
 }) {
-  const { completeLesson } = useLessonProgress();
+  const completeLesson = usePlayerCompletion();
   const localPlayerRef = useRef<ComponentRef<typeof MuxPlayer>>(null);
   // Prefer the shared ref (so the transcript can seek this player); fall
   // back to a local ref on pages rendered without the provider.
