@@ -1,6 +1,7 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
@@ -27,7 +28,11 @@ import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./sub
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
-export const metadata = { title: "Membership pricing | egghead" };
+export const metadata: Metadata = {
+  title: "Membership pricing | egghead",
+  description: "Plans and prices for an egghead membership, for yourself or your team.",
+  alternates: { canonical: "https://egghead.io/pricing" },
+};
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 
 type PricingProps = {

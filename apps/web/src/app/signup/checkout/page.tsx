@@ -32,7 +32,10 @@ import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
 
-export const metadata = { title: "Continue to checkout | egghead" };
+export const metadata = {
+  title: "Continue to checkout | egghead",
+  robots: { index: false, follow: false },
+};
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 

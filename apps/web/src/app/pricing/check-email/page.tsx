@@ -1,7 +1,10 @@
 import { Container } from "@egghead/ui/container";
 import { CHECK_EMAIL_HELP, SIGNUP_SUPPORT_EMAIL } from "../../../signup/signup-emails";
 
-export const metadata = { title: "Check your email | egghead" };
+export const metadata = {
+  title: "Check your email | egghead",
+  robots: { index: false, follow: false },
+};
 
 /** The one response every native signup start gets, whatever happens next. */
 export default function CheckEmailPage() {
