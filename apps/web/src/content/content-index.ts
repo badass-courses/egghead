@@ -12,6 +12,7 @@ import { listedResourceSql } from "./publication";
 import { canonicalPodcastPath, collectionPath } from "./routes";
 import { pathForPublicContentFamily, type PublicContentFamily } from "./public-resource";
 import { contentResourceSlugSql } from "./resource-slug";
+import { SHARE_PICTURE } from "./share-picture";
 
 export type ContentIndexFamily = "course" | "lesson" | PublicContentFamily;
 
@@ -219,6 +220,7 @@ export function contentIndexMetadata(family: ContentIndexFamily): Metadata {
       description: config.description,
       url: `https://egghead.io${config.canonicalPath}`,
       type: "website",
+      images: [SHARE_PICTURE],
     },
   };
 }

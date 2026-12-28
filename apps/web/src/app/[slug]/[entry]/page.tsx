@@ -17,6 +17,7 @@ import {
 } from "../../../content/podcast";
 import { PodcastEpisodePageStatic } from "../../../content/podcast-page";
 import { pageRobots } from "../../../content/publication";
+import { SHARE_PICTURE } from "../../../content/share-picture";
 import { slugParamOrNotFound } from "../../../routing/slug-param";
 
 type CollectionEntryPageProps = {
@@ -85,6 +86,7 @@ export async function generateMetadata({ params }: CollectionEntryPageProps): Pr
         description: lesson?.description ?? courseLesson.description,
         url: `https://egghead.io${courseLesson.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
@@ -104,6 +106,7 @@ export async function generateMetadata({ params }: CollectionEntryPageProps): Pr
         description: podcastEpisode.description,
         url: `https://egghead.io${podcastEpisode.canonicalPath}`,
         type: "article",
+        images: [SHARE_PICTURE],
       },
     };
   }
