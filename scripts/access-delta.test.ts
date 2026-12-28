@@ -3655,56 +3655,75 @@ void describe(
       assert.deepEqual(await flaggedMemberships(), flagged);
     });
 
-    void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
-      if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
-        // SET GLOBAL needs a local server; the fixture branch can't take it.
-        context.skip("local MySQL only");
-        return;
-      }
-      await resetToJuly();
-      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
-      const pool = docker.getEggheadMysqlPool();
-      const holder = await pool.getConnection();
-      const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
-      const previous = Number(
-        Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
-      );
-      assert.ok(Number.isInteger(previous) && previous > 0);
-      try {
-        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
-        const out = path.join(dir, "run");
-        const dry = await cli(["--export", file, "--out", out]);
-        assert.equal(dry.code, 0, dry.stderr);
-        const sha = await planShaIn(out);
-        // Another writer holds a row the first batch must lock.
-        await holder.beginTransaction();
-        await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
-          ids.seatEntitlement("9001", "8001"),
-        ]);
-        await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
-        const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
-        const rowsBefore = await checksum();
-        const refused = await apply(file, out, ["--expect-plan", sha]);
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        assert.equal(refused.code, 75, refused.stderr);
-        assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
-        assert.match(refused.stderr, /--resume/);
-        assert.deepEqual(await checksum(), rowsBefore);
-        const resumed = await resume(file, out, ["--expect-plan", sha]);
-        assert.equal(resumed.code, 0, resumed.stderr);
-        // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
-        const rowsApplied = await checksum();
-        const verified = await resume(file, out, ["--expect-plan", sha]);
-        assert.equal(verified.code, 0, verified.stderr);
-        assert.deepEqual(await checksum(), rowsApplied);
-      } finally {
-        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
-        await holder.rollback();
-        holder.release();
-        await rm(dir, { recursive: true, force: true });
-      }
-    });
+    for (const { when, size, earlierBatches } of [
+      {
+        when: "in the first batch writes nothing",
+        size: ["--batch-size", "100"],
+        earlierBatches: false,
+      },
+      { when: "in a later batch keeps the ones before it", size: [], earlierBatches: true },
+    ]) {
+      void test(`R5 r2 B3: a lock conflict in the real CLI ${when}, is reported retryable, and --resume finishes`, async (context) => {
+        if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
+          // SET GLOBAL needs a local server; the fixture branch can't take it.
+          context.skip("local MySQL only");
+          return;
+        }
+        await resetToJuly();
+        const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
+        const pool = docker.getEggheadMysqlPool();
+        const holder = await pool.getConnection();
+        const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
+        const previous = Number(
+          Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
+        );
+        assert.ok(Number.isInteger(previous) && previous > 0);
+        try {
+          const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+          const out = path.join(dir, "run");
+          const dry = await cli(["--export", file, "--out", out]);
+          assert.equal(dry.code, 0, dry.stderr);
+          const sha = await planShaIn(out);
+          // Another writer holds a row that one of the batches must lock.
+          await holder.beginTransaction();
+          await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
+            ids.seatEntitlement("9001", "8001"),
+          ]);
+          await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
+          const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+          const rowsBefore = await checksum();
+          const refused = await apply(file, out, ["--expect-plan", sha, ...size]);
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          assert.equal(refused.code, 75, refused.stderr);
+          assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
+          assert.match(refused.stderr, /--resume/);
+          const { appliedOps, totalOps } = z
+            .object({ appliedOps: z.number(), totalOps: z.number() })
+            .parse(JSON.parse(await readFile(path.join(out, "cursor.json"), "utf8")));
+          if (earlierBatches) {
+            // Whole batches of ten, and never the one that met the conflict.
+            assert.ok(appliedOps > 0 && appliedOps < totalOps, `${appliedOps} of ${totalOps}`);
+            assert.equal(appliedOps % 10, 0);
+          } else {
+            assert.equal(appliedOps, 0);
+            assert.deepEqual(await checksum(), rowsBefore);
+          }
+          const resumed = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(resumed.code, 0, resumed.stderr);
+          // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
+          const rowsApplied = await checksum();
+          const verified = await resume(file, out, ["--expect-plan", sha]);
+          assert.equal(verified.code, 0, verified.stderr);
+          assert.deepEqual(await checksum(), rowsApplied);
+        } finally {
+          await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+          await holder.rollback();
+          holder.release();
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+    }
 
     void test("R5 r3 B2: a lock conflict in verification is a VerificationReadError, reported as writes committed", async () => {
       await resetToJuly();
