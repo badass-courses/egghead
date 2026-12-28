@@ -1517,6 +1517,82 @@ void describe(
       assert.deepEqual(await undone("p1"), [[], 0]);
     });
 
+    void test("a moved grant goes back to somebody whose own plan ended meanwhile", async () => {
+      const shared = {
+        egghead_User: [person("p1"), person("p2")],
+        egghead_Organization: [],
+        egghead_OrganizationMembership: [],
+      };
+      const rows = await imported(
+        {
+          ...shared,
+          egghead_Entitlement: [
+            grant("moved", { userId: "p2" }),
+            grant("own", { userId: "p2", expiresAt: LATER }),
+          ],
+        },
+        {
+          ...shared,
+          egghead_Entitlement: [
+            grant("moved", { userId: "p1" }),
+            grant("own", { userId: "p2" }),
+            grant("added", { userId: "p2" }),
+          ],
+        },
+      );
+      await writerMoves("own", PAST);
+      const { end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual([leftIn(end), keptIn(end)], [["own changed gave more"], ["added"]]);
+      assert.equal(end?.people.leftAlone, 1);
+      const [moved] = await query("SELECT userId FROM egghead_Entitlement WHERE id = 'moved'");
+      assert.equal(moved?.["userId"], "p2");
+      assert.deepEqual(
+        [...(await access())].map(([, what]) => what.size),
+        [0, 1],
+      );
+    });
+
+    void test("a moved grant that stays: the team that had it keeps what it got, except the blocked", async () => {
+      const shared = {
+        egghead_User: [person("p1"), person("p2"), person("p3")],
+        egghead_Organization: [team("t1"), team("t2")],
+        egghead_OrganizationMembership: [
+          seat("s1", "p1", "t1"),
+          seat("s2", "p2", "t1"),
+          seat("s3", "p3", "t2"),
+        ],
+      };
+      const rows = await imported(
+        {
+          ...shared,
+          egghead_Entitlement: [
+            grant("moved", { organizationId: "t1" }),
+            grant("own", { userId: "p3", expiresAt: LATER }),
+          ],
+        },
+        {
+          ...shared,
+          egghead_Entitlement: [
+            grant("moved", { organizationId: "t2" }),
+            grant("own", { userId: "p3" }),
+            grant("added-p1", { userId: "p1" }),
+            grant("added-p2", { userId: "p2" }),
+          ],
+        },
+      );
+      await writerMoves("own", PAST);
+      await blockAddress("p1@example.test");
+      const { end } = await undo.undoImport(db, rows, { now });
+      assert.deepEqual(
+        [leftIn(end), keptIn(end), end?.open],
+        [["own changed gave more"], ["added-p2", "moved"], nothingLeft],
+      );
+      assert.deepEqual(
+        [...(await access())].map(([, what]) => what.size),
+        [0, 1, 1],
+      );
+    });
+
     void test("a seat this undo ends is no reason to bring a team's grant back", async () => {
       const s1 = seat("s1", "p1", "t1");
       const world = (deletedAt: string | null, seats: readonly Row[]): World => ({

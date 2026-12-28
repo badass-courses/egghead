@@ -598,13 +598,14 @@ function gaveMore({ row, now }: Pick<Left, "row" | "now">, nowMs: number) {
 
 /**
  * The rows that stay because they would take something from somebody who may not have back
- * all they had. That is everybody a row reaches that this undo doesn't put back, and it
- * goes on through every swap that stays for that reason.
+ * all they had. That is everybody a row reaches that this undo doesn't put back. A row that
+ * moved and stays for that reason isn't given back either, so those who had it wait too.
  */
 function keepFor(
   open: readonly Planned[],
   notBack: readonly (readonly string[])[],
-  peopleOf: (item: Planned) => readonly string[],
+  has: (item: Planned) => readonly string[],
+  had: (item: Planned) => readonly string[],
   isBlockedId: (id: string) => boolean,
 ) {
   // Nothing stays for the sake of somebody on the block list. A grant that names them and
@@ -616,10 +617,10 @@ function keepFor(
   while (before !== kept.size) {
     before = kept.size;
     for (const item of takers) {
-      if (kept.has(item) || !peopleOf(item).some((id) => waiting.has(id))) continue;
+      if (kept.has(item) || !has(item).some((id) => waiting.has(id))) continue;
       kept.add(item);
       if (item.step !== "swap") continue;
-      for (const id of peopleOf(item)) if (!isBlockedId(id)) waiting.add(id);
+      for (const id of had(item)) if (!isBlockedId(id)) waiting.add(id);
     }
   }
   return kept;
@@ -713,7 +714,9 @@ async function prepare(
     [...left, ...usable.filter(isNotRestored)]
       .filter((item) => gaveMore(item, nowMs))
       .map(peopleOf),
-    peopleOf,
+    (item) => peopleIn(item.row.table, [item.now], membersOf),
+    (item) =>
+      peopleIn(item.row.table, item.row.before === null ? [] : [item.row.before], membersOf),
     (id) => blockedIds.has(id),
   );
   const open = possible.filter((item) => !kept.has(item));
