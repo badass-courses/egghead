@@ -4794,9 +4794,16 @@ describe.each([
     expect(causes()).toEqual([cause]);
     expect(f.opened).toEqual([]);
     expect(f.toBuilder).toEqual([]);
-    const said = errors.mock.calls.filter(([line]) => line === "[billing] Charges were not read");
-    expect(said).toHaveLength(cause === "charges-unread" ? 1 : 0);
-    expect(JSON.stringify(said)).not.toContain(f.customerId);
+    // A key without the right stops every such buyer, so the first one is an alert.
+    expect(errors.mock.calls).toEqual(
+      cause === "charges-unread"
+        ? [
+            [
+              '[egghead-subscriptions] alert=charges-unreadable {"name":"Error","type":"StripePermissionError","code":null}',
+            ],
+          ]
+        : [],
+    );
     errors.mockRestore();
   });
 

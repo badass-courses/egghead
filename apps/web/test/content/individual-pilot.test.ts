@@ -802,6 +802,24 @@ it("a charge read that fails is its own error, never a clearance", async () => {
   expect(failed).toBeInstanceOf(ChargesUnreadError);
   expect(failed).toMatchObject({ message: "The customer's charges could not be read", cause });
 });
+it.each([
+  ["StripePermissionError", "error", "alert"],
+  ["StripeAuthenticationError", "error", "alert"],
+  ["StripeConnectionError", "warn", "warning"],
+  ["StripeRateLimitError", "warn", "warning"],
+] as const)("a charge read that fails with %s logs one %s", async (type, method, kind) => {
+  const lines = { error: vi.spyOn(console, "error"), warn: vi.spyOn(console, "warn") };
+  for (const line of Object.values(lines)) line.mockImplementation(() => {}).mockClear();
+  const api = returning();
+  api.charges.mockRejectedValue(Object.assign(new Error("private detail"), { type }));
+  await expect(api.read(signedIn)).rejects.toThrow(ChargesUnreadError);
+  expect(lines[method].mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] ${kind}=charges-unreadable {"name":"Error","type":"${type}","code":null}`,
+    ],
+  ]);
+  expect(lines[method === "error" ? "warn" : "error"]).not.toHaveBeenCalled();
+});
 it("an old-site plan beside their own ended one is still routed", async () => {
   const api = returning([ownEnded], [endedPlan]);
   expect(await api.read(signedIn)).toBe("ended");

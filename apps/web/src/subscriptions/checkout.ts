@@ -531,7 +531,6 @@ export async function createMembershipCheckout(input: {
       { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders, owner },
     ).catch((error: unknown) => {
       if (!(error instanceof ChargesUnreadError)) throw error;
-      console.error("[billing] Charges were not read", safeErrorSummary(error.cause));
       return null;
     });
     if (history === null) return refuseBuyer("checkout-retry", "charges-unread");

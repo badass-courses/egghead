@@ -4,7 +4,7 @@ import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provid
 import { z } from "zod";
 import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
-import { FixedMessageError } from "./alerts";
+import { FixedMessageError, reportUnreadable } from "./alerts";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import {
   guestCustomerIntent,
@@ -186,6 +186,8 @@ export class ChargesUnreadError extends FixedMessageError {
  * does a charge that doesn't say. */
 async function everDisputed(stripe: StripeClient, customer: string): Promise<boolean> {
   const page = await stripe.charges.list({ customer, limit: 100 }).catch((error: unknown) => {
+    // Here, so that checkout, delivery and the refund tool all say it.
+    reportUnreadable("charges-unreadable", error);
     throw new ChargesUnreadError(error);
   });
   return page.has_more || page.data.some((charge) => !Object.is(charge.disputed, false));

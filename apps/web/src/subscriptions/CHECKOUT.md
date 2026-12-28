@@ -230,9 +230,8 @@ that fails for a person, like any other.
 
 A failed charge read is never "no dispute". Checkout asks the buyer to try again,
 and delivery retries. The key in `SUBSCRIPTION_STRIPE_READ_KEY` needs to read
-charges. If it can't, every returning buyer is refused as `charges-unread`, with
-Stripe's error type on the `[billing] Charges were not read` line. New buyers
-aren't affected: their charges are never read.
+charges: see `alert=charges-unreadable` under "Why a buyer was refused". New buyers
+aren't affected, because their charges are never read.
 
 Checkout refuses with `owes` or `disputed` in the log. Support settles both by
 hand. Teams don't work this way: a team is only sold to someone with no earlier
@@ -1355,7 +1354,7 @@ see, and the `cause`, which rule it was. It never has an address or an id.
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over, or a past plan on their own customer here that we can't tie to them. Or routing didn't clear a past old-site plan.            |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an unpaid invoice or a balance. Support settles it.                                                            |
 | `disputed`                                                                                                 | Their plans here are over, but a payment on their customer was disputed once, or there are too many payments to check. Support decides.                                              |
-| `charges-unread`                                                                                           | Their plans here are over, but Stripe didn't answer whether a payment was disputed. They are asked to try again.                                                                     |
+| `charges-unread`                                                                                           | Their plans here are over, but Stripe didn't answer whether a payment was disputed. They are asked to try again. See `alert=charges-unreadable`.                                     |
 | `team-earlier-plan`                                                                                        | A team checkout by someone whose plans are all over. We don't sell that online yet: Support sets the team up.                                                                        |
 | `team-attempt-blocked`                                                                                     | A team checkout couldn't start: an earlier order of theirs isn't settled, they once signed up here signed out, the email link was used already or ran out, or the address can't buy. |
 | `team-other-billing`                                                                                       | A team checkout by someone with a plan that isn't over, or a past plan on their own customer here that we can't tie to them.                                                         |
@@ -1363,6 +1362,15 @@ see, and the `cause`, which rule it was. It never has an address or an id.
 An account made by a purchase here or a team invite has no Rails id, so the import
 knows nothing about it. That's why it is also checked by address, with the reads
 sign-up routing uses.
+
+Two lines go with `charges-unread`. Delivery and `signup:close-refunded` log them too:
+
+- **`alert=charges-unreadable`**: Stripe refused the key in
+  `SUBSCRIPTION_STRIPE_READ_KEY`, so nobody whose plan has ended can buy again. Trying
+  again doesn't help them: give the key read access to charges, or replace it if
+  `type` is `StripeAuthenticationError`.
+- **`warning=charges-unreadable`**: Stripe didn't answer. Nothing to do for one line:
+  the buyer can try again.
 
 ### When we can't tell if a buyer has paid
 
