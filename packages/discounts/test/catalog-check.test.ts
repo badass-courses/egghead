@@ -127,7 +127,16 @@ it("checks only current database offers and refuses an entirely expired catalog"
   const read = vi.fn(async () => regional);
   const expired = { ...fixed, expiresAt: 10 };
   const current = await checkCatalog({ product: "pro", discounts: [expired, parity] }, read, 10000);
-  expect(current.ok).toBe(true);
+  expect(current).toMatchObject({ ok: true, results: [{ row: 2, ok: true }] });
+  const failed = await checkCatalog(
+    { product: "pro", discounts: [expired, parity] },
+    async () => null,
+    10000,
+  );
+  expect(failed).toMatchObject({
+    ok: false,
+    results: [{ row: 2, ok: false, reason: "unavailable-coupon" }],
+  });
   expect(read).toHaveBeenCalledExactlyOnceWith(parity.coupon);
   expect((await checkCatalog({ product: "pro", discounts: [expired] }, read, 10000)).ok).toBe(
     false,

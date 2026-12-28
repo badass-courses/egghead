@@ -37,12 +37,12 @@ export async function checkCatalog(
 ) {
   const parsed = input.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid-input" } as const;
-  const { product, coupons } = parsed.data;
+  const { product, discounts, coupons } = parsed.data;
   // Active database rows can outlive their expiry. Offline fixtures remain strict.
-  const discounts = retrieve
-    ? parsed.data.discounts.filter((row) => row.expiresAt === null || row.expiresAt * 1000 > now)
-    : parsed.data.discounts;
-  if (!discounts.length) return { ok: false, reason: "invalid-input" } as const;
+  const offers = discounts
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => !retrieve || row.expiresAt === null || row.expiresAt * 1000 > now);
+  if (!offers.length) return { ok: false, reason: "invalid-input" } as const;
   const fixtures = new Map(coupons?.map((c) => [c.id, c]));
   if (retrieve ? coupons !== undefined : !coupons || fixtures.size !== coupons.length)
     return { ok: false, reason: "invalid-source" } as const;
@@ -59,7 +59,7 @@ export async function checkCatalog(
     return pending;
   }
   const results = await Promise.all(
-    discounts.map(async (row, index) => {
+    offers.map(async ({ row, index }) => {
       const interval = row.interval;
       let terms;
       try {
