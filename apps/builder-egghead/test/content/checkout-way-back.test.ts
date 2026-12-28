@@ -40,6 +40,7 @@ function signedIn() {
 	const f = fixture()
 	return {
 		open: f.open,
+		pages: f.pages,
 		session: f.session,
 		order: f.order,
 		key: 'egghead-subscription-checkout:' + id,
@@ -50,6 +51,7 @@ function signedOut() {
 	const f = signupFixture()
 	return {
 		open: f.open,
+		pages: f.pages,
 		session: f.signupSession,
 		order: f.params,
 		key: `egghead-signup-checkout:${intentId}:${signup.attempt}`,
@@ -147,6 +149,7 @@ function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signed
 	const discount = { selection: 'sale', key: discountKey(terms) }
 	return {
 		open: f.open,
+		pages: f.pages,
 		session,
 		key: base.key,
 		expiresAt,
@@ -220,6 +223,7 @@ it.each([
 	const stripe = remembering(f.session)
 	stripe.orders.set(f.key, old)
 	f.open.mockImplementation(stripe.open)
+	f.pages.mockResolvedValue({ data: [{ ...f.session, cancel_url: old.cancel_url }], has_more: false })
 	const reply = await f.send()
 	expect(reply.status).toBe(200)
 	expect(await reply.json()).toMatchObject({ id: f.session.id, url: f.session.url })
@@ -253,6 +257,7 @@ it.each([
 	const other = { ...f.order, line_items: [] }
 	stripe.orders.set(f.key, other)
 	f.open.mockImplementation(stripe.open)
+	f.pages.mockResolvedValue({ data: [{ ...f.session, cancel_url: now }], has_more: false })
 	expect((await f.send()).status).toBe(503)
 	expect(f.open).toHaveBeenCalledTimes(2)
 	expect(stripe.orders.get(f.key)).toBe(other)
@@ -293,4 +298,119 @@ it('names the plan that was bought, on either site, signed out too, and beside a
 			`https://egghead-web.vercel.app/pricing?checkout=individual&plan=${interval}&cancelled=1`
 		)
 	}
+})
+
+/** A signed-out buyer at a Stripe that remembers its keys and lists its pages. */
+function guestBuyer() {
+	const f = signupFixture()
+	const stripe = remembering(f.signupSession)
+	f.open.mockImplementation(stripe.open)
+	f.pages.mockImplementation(async () => ({
+		data: [...stripe.orders.values()].map((order) => ({ ...f.signupSession, ...(order as object) })),
+		has_more: false,
+	}))
+	const send = (more: object = {}) => f.send({ ...signup, ...more }, signupLive)
+	const orders = () => f.open.mock.calls.map(([order]) => order)
+	return { ...f, stripe, send, orders, key: `egghead-signup-checkout:${intentId}:${signup.attempt}` }
+}
+const guestTags = JSON.stringify(oldGuestTags)
+// Every byte of the request before this field existed. Stripe compares a repeat with it.
+const withoutLesson = `{"mode":"subscription","payment_method_types":["card"],"line_items":[{"price":"price_annual","quantity":1}],"customer":"cus_guest","client_reference_id":"${intentId}","metadata":${guestTags},"subscription_data":{"metadata":${guestTags}},"success_url":"https://egghead-web.vercel.app/signup/thanks?session_id={CHECKOUT_SESSION_ID}","cancel_url":"${now}"}`
+
+it.each([
+	['no lesson', {}],
+	['another site', { returnTo: '//example.invalid/lessons/intro' }],
+	['a page that is no lesson', { returnTo: '/profile' }],
+	['a lesson with a query', { returnTo: '/lessons/intro?next=/profile' }],
+	['nothing in it', { returnTo: '' }],
+	['a null', { returnTo: null }],
+	['a number', { returnTo: 5 }],
+	['two lessons', { returnTo: ['/lessons/intro', '/lessons/next'] }],
+	['too long a path', { returnTo: '/lessons/' + 'a'.repeat(600) }],
+])('sells to someone signed out with %s, and asks Stripe exactly as before', async (_what, more) => {
+	const f = guestBuyer()
+	expect((await f.send(more)).status).toBe(200)
+	expect(f.orders().map((order) => JSON.stringify(order))).toEqual([withoutLesson])
+	expect(f.open.mock.calls[0]?.[1]).toEqual({ idempotencyKey: f.key })
+	expect(f.pages).not.toHaveBeenCalled()
+})
+
+it('still refuses a field nobody knows', async () => {
+	const f = guestBuyer()
+	expect((await f.send({ returnToo: '/lessons/intro' })).status).toBe(400)
+	expect(f.open).not.toHaveBeenCalled()
+})
+
+const one = '/lessons/intro~123'
+const two = '/courses/react/intro'
+const backTo = (lesson?: string) => (lesson ? '&returnTo=' + encodeURIComponent(lesson) : '')
+
+it.each([one, two, '/playlists/react'])('takes someone signed out back to %s from both of Stripe’s ways out', async (lesson) => {
+	const f = guestBuyer()
+	expect((await f.send({ returnTo: lesson })).status).toBe(200)
+	const { success_url, cancel_url, ...rest } = f.orders()[0]
+	expect(cancel_url).toBe(now + backTo(lesson))
+	expect(success_url).toBe(
+		'https://egghead-web.vercel.app/signup/thanks?session_id={CHECKOUT_SESSION_ID}' + backTo(lesson)
+	)
+	// Nothing else about the order says so.
+	expect({ ...JSON.parse(withoutLesson), success_url: 0, cancel_url: 0 }).toEqual({ ...rest, success_url: 0, cancel_url: 0 })
+})
+
+it.each([
+	['another lesson', one, two],
+	['no lesson any more', one, undefined],
+	['a lesson now', undefined, one],
+])('hands someone signed out the page they have when they come back with %s', async (_what, first, second) => {
+	const f = guestBuyer()
+	const reply = await (await f.send({ returnTo: first })).json()
+	const again = await f.send({ returnTo: second })
+	expect(again.status).toBe(200)
+	expect((await again.json()).id).toBe(reply.id)
+	// Asked with the new way back, then exactly as the first time. Never under another key.
+	expect(f.orders().map((order) => order.cancel_url)).toEqual([first, second, first].map((lesson) => now + backTo(lesson)))
+	expect(f.orders()[2]).toStrictEqual(f.orders()[0])
+	expect(f.open.mock.calls.map(([, options]) => options)).toEqual(Array(3).fill({ idempotencyKey: f.key }))
+	expect(f.pages.mock.calls).toEqual([[{ customer: guest.id, limit: 10 }]])
+	expect(f.stripe.orders.size).toBe(1)
+})
+
+const listed = { cancel_url: now + backTo(one) }
+it.each([
+	['no page is listed', [], false],
+	['two pages are', [listed, listed], false],
+	['there are more than it reads', [listed], true],
+	['the page is another sign-up’s', [{ ...listed, client_reference_id: id }], false],
+	['the page doesn’t carry the sign-up', [{ ...listed, metadata: {} }], false],
+	['it is a test page', [{ ...listed, livemode: false }], false],
+	['it has no way back', [{ cancel_url: null }], false],
+	['its way back can’t be read', [{ cancel_url: 'pricing' }], false],
+])('sends nothing more, and hands out no page, when %s', async (_why, pages, more) => {
+	const f = guestBuyer()
+	await f.send({ returnTo: one })
+	f.pages.mockResolvedValue({ data: pages.map((page) => ({ ...f.signupSession, ...page })), has_more: more })
+	expect((await f.send({ returnTo: two })).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(2)
+	expect(f.stripe.orders.size).toBe(1)
+})
+
+it('sends nothing more when the pages can’t be read, and looks for them after no other error', async () => {
+	const f = guestBuyer()
+	await f.send({ returnTo: one })
+	f.pages.mockRejectedValueOnce(stripeError('StripeConnectionError'))
+	expect((await f.send({ returnTo: two })).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(2)
+	f.pages.mockClear()
+	const errors = [
+		// Another error with Stripe's own words and status for a repeat that differs.
+		Object.assign(new Error('Keys for idempotent requests can only be used with the same parameters'), { statusCode: 400 }),
+		stripeError('StripeInvalidRequestError', { statusCode: 400 }),
+		stripeError('StripeInvalidRequestError', { code: 'idempotency_key_in_use', statusCode: 409 }),
+	]
+	for (const error of errors) {
+		f.open.mockRejectedValueOnce(error)
+		expect((await f.send({ returnTo: two })).status).toBe(503)
+	}
+	expect(f.open).toHaveBeenCalledTimes(2 + errors.length)
+	expect(f.pages).not.toHaveBeenCalled()
 })

@@ -1,5 +1,6 @@
 import { verifyDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
+import { contentReturnPath } from '@egghead/core/content-return'
 import { canCloseSession } from '@egghead/core/session-billing'
 import {
 	checkSignupCustomer,
@@ -8,11 +9,12 @@ import {
 	type MembershipDestination,
 	NATIVE_SIGNUP_MARK,
 	PRO_PRODUCT,
+	type ProInterval,
 	proSeatCents,
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
-import { openCheckout } from './open-checkout'
+import { openCheckout, type WayBack } from './open-checkout'
 import type { Client, Environment } from './requests'
 import {
 	assertSettled,
@@ -48,6 +50,35 @@ export async function signupCustomer(
 	return customer
 }
 
+/** The way back of the page this attempt already has. The buyer can come from another
+ * lesson the second time, and web keeps no record of the first one: it is only in the
+ * page's own address. The customer is this attempt's alone, so its one page is the one
+ * the key made. Anything unclear is null, and no page is handed out.
+ */
+async function firstWayBack(
+	stripe: Client,
+	customer: string,
+	input: SignupCheckout,
+	interval: ProInterval
+): Promise<WayBack | null> {
+	const pages = await stripe.checkout.sessions.list({ customer, limit: 10 })
+	const [page, ...others] = pages.data
+	if (
+		!page?.cancel_url ||
+		others.length > 0 ||
+		pages.has_more ||
+		!page.livemode ||
+		page.client_reference_id !== input.signupIntentId ||
+		page.metadata?.['signup_intent_id'] !== input.signupIntentId
+	)
+		return null
+	const query = new URL(page.cancel_url).searchParams
+	return {
+		...(query.get('plan') === interval ? { plan: interval } : {}),
+		returnTo: contentReturnPath(query.get('returnTo')) ?? undefined,
+	}
+}
+
 /** Open one hosted session for a native signup intent: always a new guest
  * customer (never a search or reuse), the same price checks as the signed-in
  * pilot, and no user, organization or database. A retry of the same intent and
@@ -77,7 +108,7 @@ export async function runSignupCheckout(
 		live: true,
 	})
 	if (refusal) return refusal
-	const session = await openCheckout(interval, (back) =>
+	const open = (back: WayBack) =>
 		stripe.checkout.sessions.create(
 			hostedSignupCheckout({
 				// Web reserves an expiry before every create. A request without one comes
@@ -96,6 +127,10 @@ export async function runSignupCheckout(
 			}),
 			{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
 		)
+	const session = await openCheckout(
+		interval,
+		(back) => open({ returnTo: input.returnTo, ...back }),
+		() => firstWayBack(stripe, customer.id, input, interval)
 	)
 	if (
 		!session.livemode ||

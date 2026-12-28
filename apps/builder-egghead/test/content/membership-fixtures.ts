@@ -212,7 +212,8 @@ export function fixture(interval: ProInterval = 'annual') {
 	Object.assign(stripe.subscriptions, { list: plans, retrieve: readPlan })
 	Object.assign(stripe.invoices, { list: invoices })
 	Object.assign(stripe.prices, { retrieve: readPrice })
-	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close })
+	const pages = vi.fn().mockResolvedValue({ data: [], has_more: false })
+	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close, list: pages })
 	Object.assign(stripe.billingPortal.sessions, { create: openPortal })
 	Object.assign(stripe.billingPortal.configurations, {
 		list: listProfiles,
@@ -252,6 +253,7 @@ export function fixture(interval: ProInterval = 'annual') {
 		createProfile,
 		getProfile,
 		existing,
+		pages,
 		openPortal,
 	}
 }

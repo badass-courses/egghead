@@ -245,6 +245,7 @@ export function hostedSignupCheckout({
   stripePriceId,
   customerId,
   origin,
+  returnTo,
   plan,
 }: {
   signupIntentId: string;
@@ -257,9 +258,12 @@ export function hostedSignupCheckout({
   expiresAt?: number | undefined;
   attempt?: number;
   discount?: { coupon: string; snapshot: string };
+  /** The lesson or course they came from, in both addresses. Our own records don't have it. */
+  returnTo?: string | undefined;
   /** As in hostedMembershipCheckout. */
   plan?: ProInterval;
 }) {
+  const suffix = returnQuery(returnTo);
   const metadata = {
     site: "egghead.io",
     country,
@@ -286,8 +290,8 @@ export function hostedSignupCheckout({
     client_reference_id: signupIntentId,
     metadata,
     subscription_data: { metadata },
-    success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${origin}/pricing?checkout=individual&${planQuery(plan)}cancelled=1`,
+    success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}${suffix}`,
+    cancel_url: `${origin}/pricing?checkout=individual&${planQuery(plan)}cancelled=1${suffix}`,
   };
 }
 
