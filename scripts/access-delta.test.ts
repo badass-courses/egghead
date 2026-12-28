@@ -6787,6 +6787,12 @@ void describe(
           `1 people in the export .* doesn't hold them, ${theirs} ops .* refused before writes`,
         ),
       );
+      // Also when the plan has nothing for them: it doesn't name them.
+      const forOthers = ops.filter((op) => !reaches(op, "171"));
+      await assert.rejects(
+        applyAll(forOthers, cursorFor(forOthers), { batchSize: 1 }, renewed),
+        /matched: 1 people .* them, 0 ops .* and 0 ops .* refused before writes/,
+      );
       // A plan that holds them by name and writes for them anyway is refused too.
       await assert.rejects(
         go(cursorFor(ops), ["171"]),
@@ -6802,6 +6808,19 @@ void describe(
       }
       assert.deepEqual(await image(), untouched);
       await query("DELETE FROM egghead_ErasureSuppression");
+      // Nobody is on the list, and an account the plan writes for lost its address.
+      await query("UPDATE egghead_User SET email = ' ' WHERE id = ?", [ids.user("171")]);
+      const withoutAddress = await image();
+      await assert.rejects(
+        go(cursorFor(ops)),
+        new RegExp(
+          `matched: 0 people .* them, 0 ops .* and ${theirs} ops .* refused before writes`,
+        ),
+      );
+      assert.deepEqual(await image(), withoutAddress);
+      await query("UPDATE egghead_User SET email = 'u171@example.test' WHERE id = ?", [
+        ids.user("171"),
+      ]);
 
       // Between two batches: the batch with their op rolls back, the ones before it stay.
       const rows = await rowsOf("171");
@@ -7050,6 +7069,7 @@ void describe(
       await query("UPDATE egghead_Entitlement SET metadata = '{}' WHERE id = ?", [grant?.["id"]]);
       await block("u171@example.test", { to: "171" });
       assert.equal(await says(), false, "lifted for exactly them");
+      assert.equal(await says(["171"]), true, "held by the plan, and only their account says so");
       await block("u171@example.test", { to: "170" });
       assert.equal(await says(), true);
       await query("DELETE FROM egghead_ErasureSuppression");
