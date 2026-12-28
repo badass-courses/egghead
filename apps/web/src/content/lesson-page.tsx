@@ -137,11 +137,9 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
-      // On the apex, signed-out viewers sign in first on the canonical lesson.
-      offerMembership:
-        !accessGranted &&
-        (!isMembershipApex() || Boolean(currentUser.user)) &&
-        subscriptionCheckoutReady(),
+      offerMembership: !accessGranted && subscriptionCheckoutReady(),
+      // On the apex, someone signed out may be new or a member. They get both ways on.
+      offerSignIn: !accessGranted && isMembershipApex() && !currentUser.user,
       accessRequired,
     };
   }
@@ -154,7 +152,8 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   // Defence in depth: free mode never opens non-published rows. Staff previews
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
-  const { accessGranted, accessRequired, offerMembership } = await resolveLessonAccess(lesson);
+  const { accessGranted, accessRequired, offerMembership, offerSignIn } =
+    await resolveLessonAccess(lesson);
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
   const playback = lesson.hasVideo && accessGranted ? await getLessonPlayback(lesson.id) : null;
@@ -201,22 +200,25 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
             <div className="egghead-video-placeholder-content">
               <p className="egghead-eyebrow">Access required</p>
               <p>This lesson is available with an active egghead membership.</p>
-              {offerMembership ? (
-                <Link
-                  data-access-cta="pro-upgrade"
-                  href={individualPricing(null, "start", lesson.legacyPath)}
-                >
-                  Get Pro
-                </Link>
-              ) : (
-                <Link
-                  data-access-cta="login-or-subscribe"
-                  // The lesson's lasting address, like "Get Pro": pricing takes no other.
-                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.legacyPath }).toString()}`}
-                >
-                  Sign in or subscribe
-                </Link>
-              )}
+              <div className="flex flex-wrap justify-center gap-x-6 gap-y-2">
+                {offerMembership ? (
+                  <Link
+                    data-access-cta={offerSignIn ? "see-plans" : "pro-upgrade"}
+                    href={individualPricing(null, "start", lesson.legacyPath)}
+                  >
+                    {offerSignIn ? "See membership plans" : "Get Pro"}
+                  </Link>
+                ) : null}
+                {offerSignIn || !offerMembership ? (
+                  <Link
+                    data-access-cta="sign-in"
+                    // The lesson's lasting address, like the plans: pricing takes no other.
+                    href={`/login?${new URLSearchParams({ callbackUrl: lesson.legacyPath }).toString()}`}
+                  >
+                    Sign in
+                  </Link>
+                ) : null}
+              </div>
             </div>
           ) : videoState === "unavailable" ? (
             <div className="egghead-video-placeholder-content">
