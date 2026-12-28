@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import type { AuthSqlPool } from "../db/auth-database";
@@ -19,6 +20,8 @@ const LIMITED = {
   signin: "signin-link-send",
   payment: "payment-note-send",
 } as const satisfies Record<LimitedEmail, SendWindowPurpose>;
+/** A browser resends a request within seconds, at most twice. */
+const PRESS_WINDOW_MS = 2 * 60 * 1000;
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 /** Someone is waiting for the answer, so the pauses are short and no try starts
@@ -155,10 +158,41 @@ export async function reserveSend(
  * making the link failed, or the mail service refused it. The slot this request
  * took last is then free again, so three failures don't leave someone without an
  * email. If it may have gone, leave the slot taken.
+ *
+ * `first` is for a form that names each press of its button. A browser resends a
+ * request by itself when the connection drops before the answer, and a second email
+ * would end the link in the first. Only the first request with that name goes on. When
+ * the marker can't be read or saved, all of them do. `giveBack` frees the name too.
  */
 export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
   let taken: SendMarker | null = null;
+  let press: SendMarker | null = null;
+  const release = async (marker: SendMarker | null) => {
+    if (!marker) return;
+    const { identifier, slot, expires } = marker;
+    try {
+      await client.execute(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, [
+        identifier,
+        slot,
+        expires,
+      ]);
+    } catch {
+      // The slot then frees itself when its marker expires.
+    }
+  };
   return {
+    first: async (name: string, email: string, now: Date): Promise<boolean> => {
+      const slots = [createHash("sha256").update(name).digest("hex")];
+      try {
+        press = await takeSlot(client, "signup-form-send", email, now, {
+          slots,
+          ms: PRESS_WINDOW_MS,
+        });
+        return press !== null;
+      } catch {
+        return true;
+      }
+    },
     allow: async (kind: LimitedEmail, email: string, now: Date): Promise<boolean> => {
       const window = { slots: LINK_TOKENS, ms: LINK_WINDOW_MS };
       const answer = await takeSlot(client, LIMITED[kind], email, now, window).then(
@@ -177,18 +211,11 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute">) {
       return !answer;
     },
     giveBack: async (): Promise<void> => {
-      if (!taken) return;
-      const { identifier, slot, expires } = taken;
+      const [slot, name] = [taken, press];
       taken = null;
-      try {
-        await client.execute(AUTH_QUERY_FINGERPRINTS.deleteTokenExpiring, [
-          identifier,
-          slot,
-          expires,
-        ]);
-      } catch {
-        // The slot then frees itself when its marker expires.
-      }
+      press = null;
+      await release(slot);
+      await release(name);
     },
   };
 }

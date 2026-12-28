@@ -25,6 +25,7 @@ const fixture = vi.hoisted(() => ({
   refused: false,
   linkFails: false,
   underLimit: true,
+  presses: new Set<string>(),
   issue: vi.fn(),
 }));
 
@@ -96,6 +97,12 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
     },
     giveBackEmail: async () => {
       fixture.events.push("given back");
+    },
+    firstRequest: async (press) => {
+      fixture.events.push("press");
+      const first = !fixture.presses.has(press);
+      fixture.presses.add(press);
+      return first;
     },
     issueCheckoutLink: async (input) => {
       if (fixture.linkFails) throw new Error("no link for " + EMAIL);
@@ -179,6 +186,7 @@ beforeEach(() => {
   fixture.refused = false;
   fixture.linkFails = false;
   fixture.underLimit = true;
+  fixture.presses.clear();
   fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -234,6 +242,31 @@ it("past the limit the response is the same, and no link is made or sent", async
   expect(fixture.sent).toEqual([]);
   expect(errors).not.toHaveBeenCalled();
   errors.mockRestore();
+});
+
+it("the same press sent twice by the browser sends one email, and a new press another", async () => {
+  await mapInOrder(["cb_new", "existing_cb_account"] as const, async (kind) => {
+    fixture.route = { kind };
+    fixture.sent.length = 0;
+    const press = async (name?: string) => {
+      const data = form();
+      if (name) data.set("press", name);
+      fixture.events.length = 0;
+      const response = await submit(data);
+      expect(fixture.events).toEqual(["after-scheduled", "response"]);
+      await drainAfter();
+      return [response, fixture.sent.length];
+    };
+    const same = "redirect:/pricing/check-email";
+    expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
+    expect(await press(`${kind}-press-one`)).toEqual([same, 1]);
+    // Nothing else was read or counted for it.
+    expect(fixture.events.slice(2)).toEqual(["press"]);
+    expect(await press(`${kind}-press-two`)).toEqual([same, 2]);
+    // A page from before the field.
+    expect(await press()).toEqual([same, 3]);
+    expect(await press()).toEqual([same, 4]);
+  });
 });
 
 it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {

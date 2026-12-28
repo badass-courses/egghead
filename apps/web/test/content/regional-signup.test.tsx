@@ -28,6 +28,7 @@ vi.mock("../../src/app/pricing/actions", () => ({
 }));
 import { startNativeSignup } from "../../src/app/pricing/actions";
 import { NativeSignupForm } from "../../src/app/pricing/native-signup-form";
+import { acceptSignupStart } from "../../src/signup/native-signup-defer";
 import { SubscriptionOptions } from "../../src/app/pricing/subscription-options";
 import { startSignupQuote } from "../../src/signup/signup-discount";
 import { pricesFor } from "../../src/subscriptions/discount-pricing";
@@ -137,6 +138,14 @@ function visit(picked: boolean) {
         currentTarget: { reportValidity: () => true },
       });
     },
+    changeEmail() {
+      call(
+        form()(({ props }) => props["children"] === "Use a different email").props["onClick"],
+        {},
+      );
+    },
+    /** The name this confirmation goes under. */
+    press: () => form()(({ props }) => props["name"] === "press").props["value"],
     /** What the server makes of the form as it is now. */
     send() {
       const sent = form()(({ type }) => type === "form");
@@ -157,6 +166,24 @@ it("sends the regional price they picked, and the server accepts it", () => {
   const buyer = visit(true);
   buyer.confirmEmail();
   expect(buyer.send()).toEqual(regional);
+});
+
+it("names each confirmation once, so a request sent again is known", () => {
+  const buyer = visit(false);
+  buyer.confirmEmail();
+  const first = buyer.press();
+  expect(buyer.press()).toBe(first);
+  const data = new FormData();
+  for (const [name, value] of [
+    ["email", "buyer@example.invalid"],
+    ["confirmed", "1"],
+    ["press", String(first)],
+  ] as const)
+    data.set(name, value);
+  expect(acceptSignupStart(data)).toMatchObject({ press: first });
+  buyer.changeEmail();
+  buyer.confirmEmail();
+  expect(buyer.press()).not.toBe(first);
 });
 
 it("follows the box, also once the email is being confirmed", () => {

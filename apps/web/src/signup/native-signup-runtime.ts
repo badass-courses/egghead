@@ -185,6 +185,7 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
   const sql = getMembershipSqlClient();
   // One for this start. Its pool opens only inside deferred work, so not before it's asked.
   let limit: ReturnType<typeof emailLimit> | null = null;
+  const counted = () => (limit ??= emailLimit(auth()));
   return {
     route: (emailNormalized) =>
       resolveSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
@@ -194,10 +195,8 @@ export function runtimeSignupStartDeps(): SignupStartPlanDeps {
     classicSells: () => !isMembershipApex(),
     reserveSend: (emailNormalized, now) =>
       reserveSend(auth(), "signup-held-send", emailNormalized, now),
-    allowEmail: (kind, emailNormalized, now) => {
-      limit ??= emailLimit(auth());
-      return limit.allow(kind, emailNormalized, now);
-    },
+    allowEmail: (kind, emailNormalized, now) => counted().allow(kind, emailNormalized, now),
+    firstRequest: (press, emailNormalized, now) => counted().first(press, emailNormalized, now),
     giveBackEmail: async () => limit?.giveBack(),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),

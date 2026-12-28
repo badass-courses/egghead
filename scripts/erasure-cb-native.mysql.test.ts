@@ -347,6 +347,7 @@ async function seedNativeLife(id: string, hmac: string) {
     ["signin-link-send", "sent-1"],
     ["signin-link-send", "sent-2"],
     ["payment-note-send", "sent-1"],
+    ["signup-form-send", "sent"],
   ] as const;
   await sequence(markers, async ([purpose, token]) => {
     await insert("VerificationToken", {

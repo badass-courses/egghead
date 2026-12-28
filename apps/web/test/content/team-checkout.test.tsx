@@ -531,6 +531,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     reserveSend: async () => true,
     allowEmail: async () => true,
     giveBackEmail: async () => {},
+    firstRequest: async () => true,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
     issueSignInLink: async () => "synthetic",

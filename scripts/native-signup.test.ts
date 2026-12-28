@@ -94,6 +94,10 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
     giveBackEmail: async () => {
       calls.push("given back");
     },
+    firstRequest: async (press, email) => {
+      calls.push(`press:${press}:${email === EMAIL}`);
+      return true;
+    },
     issueCheckoutLink: async (input) => {
       calls.push(`checkout:${input.identityHmac === HMAC}`);
       return { kind: "issued", linkToken: LINK };
@@ -979,6 +983,13 @@ void test("accept: the confirmed, normalised email only; errors name the field, 
     ok: true,
     emailNormalized: EMAIL,
   });
+  const press = "1799999999999-abc123";
+  const accepted = (value: string) =>
+    acceptSignupStart(form({ email: EMAIL, confirmed: "1", press: value }));
+  assert.deepEqual(accepted(press), { ok: true, emailNormalized: EMAIL, press });
+  // Without a usable name the request still counts, like one from an older page.
+  for (const odd of ["", "short", "x".repeat(65), "1799999999999 abc"])
+    assert.deepEqual(accepted(odd), { ok: true, emailNormalized: EMAIL });
   assert.deepEqual(acceptSignupStart(form({ email: EMAIL })), { ok: false, error: "unconfirmed" });
   assert.deepEqual(acceptSignupStart(form({ email: EMAIL, confirmed: "yes" })), {
     ok: false,

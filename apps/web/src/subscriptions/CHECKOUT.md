@@ -1530,7 +1530,8 @@ batches of 100 until none are left:
 - a fulfilled intent (its address already cleared) is deleted 7 days after its
   link expiry, well past Stripe's three-day redelivery window.
 
-It also deletes the expired markers that limit how many emails an address gets
+It also deletes the expired markers that limit how many emails an address gets, and those
+that keep a request the browser sent twice from sending two
 (`coursebuilder/send-window.ts`). They hold a hash of the address, and anyone can type
 any address into the form. This step runs last and logs a `send-marker-sweep` receipt.
 `alert=send-marker-sweep.incomplete` means it stopped with rows left; they go the next

@@ -3938,6 +3938,7 @@ const MARKERS = [
   ["signin-link-send", "sent-1"],
   ["signin-link-send", "sent-3"],
   ["payment-note-send", "sent-1"],
+  ["signup-form-send", "sent"],
 ] as const;
 const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
   sequence(MARKERS, async ([purpose, token]) => {

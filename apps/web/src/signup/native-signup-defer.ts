@@ -26,13 +26,16 @@ export const SIGNUP_START_FAILURE = "[signup] Native signup start failed alert=s
 export const SIGNUP_EMAIL_FAILURE = "[signup] Native signup email failed alert=signup-email-failed";
 
 const email = z.email().max(254);
+const pressName = z.string().regex(/^[\w.-]{16,64}$/);
 
 /** The submitted start form: an email the buyer has seen and confirmed.
  * Validation errors name a field, never the value.
  */
 export function acceptSignupStart(
   form: Pick<FormData, "get">,
-): { ok: true; emailNormalized: string } | { ok: false; error: "invalid-email" | "unconfirmed" } {
+):
+  | { ok: true; emailNormalized: string; press?: string }
+  | { ok: false; error: "invalid-email" | "unconfirmed" } {
   const raw = form.get("email");
   const normalized = typeof raw === "string" ? normalizeSuppressionEmail(raw) : "";
   // PR 172 H3: ASCII only, whatever the email parser allows, checked on the
@@ -46,7 +49,9 @@ export function acceptSignupStart(
   )
     return { ok: false, error: "invalid-email" };
   if (form.get("confirmed") !== "1") return { ok: false, error: "unconfirmed" };
-  return { ok: true, emailNormalized: normalized };
+  // A page from before this field, or a value that isn't one: every request counts.
+  const press = pressName.safeParse(form.get("press")).data;
+  return { ok: true, emailNormalized: normalized, ...(press ? { press } : {}) };
 }
 
 export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<void>;
@@ -124,6 +129,7 @@ export async function deferSignupStart(
     readonly team?: TeamSelection;
     readonly quote?: SignupQuote;
     readonly origin: string;
+    readonly press?: string | undefined;
   },
   deps: () => SignupStartPlanDeps,
   send: SignupStartSend = sendSignupStartEmail,

@@ -12,7 +12,8 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   token = the CB user id it signs in. Erasure finds it as a user reference.
  * - send window: identifier `<purpose>:<identityHmac>`, token = "sent", or
  *   "sent-1" to "sent-3" where three are allowed. It limits one kind of mail to
- *   an address (coursebuilder/send-window.ts).
+ *   an address (coursebuilder/send-window.ts). Under `signup-form-send` the token is
+ *   the SHA-256 of one press of "Send the link".
  */
 /** How long a spent link still leads its own click's repeats to the same checkout. */
 export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
@@ -42,6 +43,7 @@ export const SEND_WINDOW_PURPOSES = [
   "checkout-link-send",
   "signin-link-send",
   "payment-note-send",
+  "signup-form-send",
 ] as const;
 export type SendWindowPurpose = (typeof SEND_WINDOW_PURPOSES)[number];
 export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: string): string {

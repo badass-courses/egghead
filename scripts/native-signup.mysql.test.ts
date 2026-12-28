@@ -204,7 +204,8 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
   const checkout = hmac(906);
   issued(await issue(checkout, new Date(NOW.getTime() - 2 * DAY)));
   // A capped run says so, and the next one takes the rest.
-  assert.deepEqual(await sweepSendMarkers(writer, NOW, 1), { batches: 5, complete: false });
+  const batches = SEND_WINDOW_PURPOSES.length;
+  assert.deepEqual(await sweepSendMarkers(writer, NOW, 1), { batches, complete: false });
   const result = await sweepSendMarkers(writer, NOW);
   assert.equal(result.complete, true);
   const marks = kept.map(([identifier, token]) => `${identifier} ${token}`);
@@ -215,7 +216,7 @@ void test("the marker sweep deletes only expired email-limit markers, however ma
   // An expired checkout link is the retention's, with its intent.
   assert.equal((await tokens(checkout)).length, 1);
   // Nothing left: one look at each kind.
-  assert.deepEqual(await sweepSendMarkers(writer, NOW), { batches: 5, complete: true });
+  assert.deepEqual(await sweepSendMarkers(writer, NOW), { batches, complete: true });
   await db.query("DELETE FROM egghead_VerificationToken WHERE identifier IN (?)", [
     kept.map(([identifier]) => identifier),
   ]);

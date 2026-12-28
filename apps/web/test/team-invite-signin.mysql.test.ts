@@ -584,6 +584,9 @@ const allowEmail = (
   email: string,
   now: Date,
 ) => emailLimit(client).allow(kind, email, now);
+/** One request's first question, as production wires it. */
+const firstRequest = (press: string, email: string, now: Date) =>
+  runtimeSignupStartDeps().firstRequest(press, email, now);
 const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
@@ -899,6 +902,62 @@ describe("checkout link, sign-in link and payment note limit", () => {
           : Reflect.get(target, property),
     });
   };
+
+  it("one press of the button goes on once, however often the browser sends it", async () => {
+    const email = `press-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const name = `press-${RUN}`;
+    const together = await Promise.all(
+      Array.from({ length: 3 }, () => firstRequest(name, email, start)),
+    );
+    expect(together.filter(Boolean)).toHaveLength(1);
+    expect(await firstRequest(name, email, at(start, 1.9))).toBe(false);
+    expect(await firstRequest(name, email, at(start, 2.1))).toBe(true);
+    // Another press, and another address with this name, have nothing to do with it.
+    expect(await firstRequest(`other-${name}`, email, start)).toBe(true);
+    expect(await firstRequest(name, `other-${email}`, start)).toBe(true);
+    // It takes none of the three emails.
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    // Erasure finds it by the address's own hash, and it names neither.
+    const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+    const marks = await rows(
+      "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier LIKE 'signup-form-send:%'",
+    );
+    expect(marks.filter(({ identifier }) => mine.some((one) => one === identifier))).toHaveLength(
+      2,
+    );
+    expect(JSON.stringify(marks)).not.toContain(RUN);
+    warned.mockRestore();
+  });
+
+  it("a press whose email certainly didn't go counts again, with its slot", async () => {
+    const email = `press-back-${RUN}@example.invalid`;
+    const start = new Date();
+    const warned = warnings();
+    const name = `press-back-${RUN}`;
+    const failed = emailLimit(auth());
+    expect(await failed.first(name, email, start)).toBe(true);
+    expect(await failed.allow("checkout", email, start)).toBe(true);
+    // The browser's second try found the first one still at work, and gives nothing back.
+    const again = emailLimit(auth());
+    expect(await again.first(name, email, start)).toBe(false);
+    await again.giveBack();
+    expect(await emailLimit(auth()).first(name, email, start)).toBe(false);
+    await failed.giveBack();
+    expect(await emailLimit(auth()).first(name, email, start)).toBe(true);
+    const ask = () => allowEmail(auth(), "checkout", email, start);
+    expect([await ask(), await ask(), await ask(), await ask()]).toEqual([true, true, true, false]);
+    warned.mockRestore();
+  });
+
+  it("a press goes on when its marker can't be saved", async () => {
+    const limit = emailLimit(failing(AUTH_QUERY_FINGERPRINTS.createToken, "ECONNRESET", 1));
+    const email = `press-lost-${RUN}@example.invalid`;
+    expect(await limit.first(`press-lost-${RUN}`, email, new Date())).toBe(true);
+    await expect(limit.giveBack()).resolves.toBeUndefined();
+  });
 
   it("a give-back that fails is silent, and the slot frees itself later", async () => {
     const email = `limit-stuck-${RUN}@example.invalid`;
