@@ -116,6 +116,7 @@ async function keep(
       openDeletionsWithoutId: z.number(),
       deletedInRailsAndBack: z.number(),
       unknownToRails: z.number(),
+      scrambledHere: z.number(),
     })
     .parse(
       await command(
@@ -435,6 +436,45 @@ void test("Rails deleted somebody we still have, and the last evidence misses th
     // Deleted here as well, and this is a new account of theirs.
     await w.mark("101");
     assert.equal((await build()).deletedInRailsAndBack, 0);
+  }));
+
+void test("somebody who came here with the address Rails left behind is listed and doesn't stop the file", () =>
+  inWorld(async (w, f) => {
+    const build = (deleted: string[]) =>
+      keep(w, f, [], [], "synthetic-approval", undefined, deleted);
+    const next = (name: string) => path.join(f.dir, `kept-${files + 2}.${name}.json`);
+    const scrambled = { version: 1, accounts: [{ userId: "scrambled", railsUserId: "101" }] };
+    await w.person("scrambled", "User_101_0a1b2c3d@Example.com", "101");
+    const at = next("scrambled-here");
+    const { scrambledHere, openDeletions, kept } = await build(["101", "102"]);
+    assert.deepEqual([scrambledHere, openDeletions, kept], [1, 0, 0]);
+    assert.deepEqual(await privateList(at), { list: scrambled, mode: 0o600 });
+    // Rails doesn't have that account among its deleted ones, so it isn't one of these.
+    const unknown = next("unknown-to-rails");
+    // And no list of an earlier try is left to say otherwise.
+    const earlier = next("scrambled-here");
+    await writeFile(earlier, "of an earlier try", { mode: 0o600 });
+    assert.equal((await build([])).scrambledHere, 0);
+    await assert.rejects(readFile(earlier), { code: "ENOENT" });
+    assert.deepEqual((await privateList(unknown)).list, scrambled);
+    // The scrambled address of another account, or one that only looks like it, says
+    // nothing about this one.
+    await w.person("another", "user_1020_0a1b2c3d@example.com", "102");
+    const missing = next("missing-deletions");
+    const listed = next("scrambled-here");
+    await assert.rejects(build(["101", "102"]), { code: "KEPT_DELETIONS_MISSING:1" });
+    assert.deepEqual((await privateList(missing)).list, {
+      version: 1,
+      accounts: [{ userId: "another", railsUserId: "102" }],
+    });
+    assert.deepEqual((await privateList(listed)).list, scrambled);
+    await sequence(
+      ["user_102_0a1b2c3d@example.org", "user_102_0a1b2c3@example.com", "user_102@example.com"],
+      async (email) => {
+        await w.db.query("UPDATE egghead_User SET email = ? WHERE id = 'another'", [email]);
+        await assert.rejects(build(["101", "102"]), { code: "KEPT_DELETIONS_MISSING:1" });
+      },
+    );
   }));
 
 void test("an address that is only somebody's contact: the evidence says nobody, and the operator is told", () =>
