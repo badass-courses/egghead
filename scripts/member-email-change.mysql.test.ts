@@ -2007,6 +2007,20 @@ void test("what doesn't stand in a release's way is counted, or left alone", asy
   assert.deepEqual(fake.state.updates, []);
 });
 
+void test("a release leaves the record of an undone change as it is", async () => {
+  const fake = fakeStripe();
+  const { who, run } = await left(fake);
+  await (await change(fake, who, { undo: run.receipt })).apply();
+  await (await change(fake, who)).apply();
+  assert.deepEqual(await statesAt(who.oldEmail), ["done", "undone"]);
+  const release = await releasing(fake, who.oldEmail);
+  assert.equal(release.dry["changes"], 1);
+  assert.equal((await release.apply()).state, "released");
+  assert.deepEqual(await statesAt(who.oldEmail), ["released", "undone"]);
+  // The erasure pass counts moves back against undone changes.
+  assert.deepEqual(await statesAt(who.newEmail), ["moved_back"]);
+});
+
 void test("a release applies exactly what was approved, for a day", async (t) => {
   const fake = fakeStripe();
   const { who } = await left(fake);
@@ -2028,7 +2042,7 @@ void test("a release applies exactly what was approved, for a day", async (t) =>
     (request) => refuses(release.run(swapped(release.argv, "--release", request)), "PLAN_MISMATCH"),
   );
   await refuses(release.apply(script(fake, undefined, "e".repeat(64))), "PLAN_MISMATCH");
-  // A release never takes a change's plan, nor the other way round.
+  // A release never takes a change's plan.
   const next = await change(fake, await member());
   const changePlan = await readFile(next.plan, "utf8");
   await refuses(
