@@ -839,14 +839,19 @@ It exits 0 when that load may seal the index, and then also prints `setting` (th
 | `key_mismatch`, `erasure_key_mismatch` | The load, or a deletion mark, was made under another key than this one                               |
 | `rows_missing`                         | Rows are gone that nothing explains, or the table is empty                                           |
 | `marks_missing`                        | Fewer people are marked as paying on Rails than on the day of the seal. They could buy a second plan |
+| `marks_unconfirmed`                    | Nobody said how many people are marked, or said another number                                       |
+| `marks_changed`                        | In a trial, a newer load took marks away: plans ended, or its export lost them                       |
 | `people_left_out`                      | Older loads know people this one doesn't. Sealed, they would be strangers                            |
+| `people_left_out_since_last_load`      | The load before this one still had some of them                                                      |
 | `newer_run`                            | A later load was started, finished or not. Its rows count too, so this one isn't the last            |
 | `erasures_missing`                     | There are fewer deletion marks than on the day of the seal. Nothing ever removes one                 |
 
-**The first check, on the day of the seal, needs two numbers from you.** It exits 1 until you confirm them, and each has to match exactly:
+**The first check, on the day of the seal, needs four numbers from you.** It exits 1 until you confirm them, and each has to match exactly. Find out first what each should be, and only then compare. Typing back what the check printed confirms nothing:
 
+- **`marked`**: people marked as paying on Rails. Always confirm it, with `--expect-marked <number>`. Compare it with Rails' own count of people whose plan runs, taken at the time of the export, and with `liveSubscriptionRows` in the summary of the load before. An export that lost its marks is whole in every other way, and everybody who still pays on Rails could then buy a second plan. Don't seal while you can't explain a difference.
 - **`missing`**: rows the load planned and the table doesn't have. Compare it with `erasedWithheld` in that load's own summary, plus the people deleted since. If it matches, add `--expect-missing <number>`. If not, find out why first: the daily check takes this day's table as its measure and would never mention those rows again.
 - **`leftOut`**: people who only have rows from older loads, because Rails has deleted them or emptied their address since. Compare it with the check of the load before. If it is plausible, add `--expect-left-out <number>`. A cut-off or wrong export shows up here and nowhere else: it is whole by its own count.
+- **`leftOutSinceLastLoad`**: those of them whom the completed load before this one still had, or one that never finished in between. It should be about as many as Rails deleted since that load. If it is, add `--expect-left-out-since-last-load <number>`. If not, the export is cut off. After a second cut-off export this number is 0 again and only `leftOut` still shows it, so look at both.
 
 Nobody who joined Rails or started to pay there after `exportTakenAt` is in the load.
 
@@ -864,11 +869,11 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 5. Stop the daily load and the alarm on its age, and take the write login away from the load. A load after the seal could change marks and addresses, and `newer_run` would stay for good.
 6. Run `--check-seal` with the `daily` arguments every day instead, and raise the alarm on any exit code but 0.
 
-**A trial, while the daily load still runs,** needs `--trial`, and the `daily` line then has it too. A newer load is only a warning (`newer_run`), and so are marks a newer finished load took away (`marks_changed`), as it should when plans end on Rails. Everything else is a problem as before. The final seal has no `--trial`.
+**A trial, while the daily load still runs,** needs `--trial`, and the `daily` line then has it too. A newer load is only a warning (`newer_run`). Marks that a newer finished load took away are a problem of their own, `marks_changed`, and the check exits 1: plans that ended on Rails look the same as an export that lost its marks. Compare `marked` with Rails' own count, then take new counts as below. Everything else is a problem as before. The final seal has no `--trial`.
 
 **The seal has to name the last load.** A trial keeps working: rows of later loads count too, so a short or an old file can hide nobody. But a row an older load wrote also still counts. If someone changed their address on Rails after that load and another person took the old one, the address then belongs to two people, and neither can buy (`ambiguous_index`). If a later load didn't finish, run a full one and name that.
 
-**The daily check is the only one that sees a damaged table.** Before the seal the next load repaired it. An empty table makes every old member look new without a single error. Each deletion mark made since that day explains one missing row and one missing mark. Some deletions take two rows and one mark, and then raise the alarm: the person's address changed during a trial, so they have a row from each load, or they shared it with another old account, whose row goes too. Look, then take new counts. After such a look, run `--check-seal` again without that day's counts, confirm the two numbers as above, and use its new `daily` arguments.
+**The daily check is the only one that sees a damaged table.** Before the seal the next load repaired it. An empty table makes every old member look new without a single error. Each deletion mark made since that day explains one missing row and one missing mark. Some deletions take two rows and one mark, and then raise the alarm: the person's address changed during a trial, so they have a row from each load, or they shared it with another old account, whose row goes too. Look, then take new counts. After such a look, run `--check-seal` again without that day's counts, confirm the four numbers as above, and use its new `daily` arguments.
 
 **Never rotate the index key after the seal.** A new key would need a new load. `--rotate-markers` refuses `index_sealed` while the variable is in its environment. The variable is on web and maybe not where you are, so look there first. `--sealed-run none` says that web has none, and without it the command refuses `sealed_run_unstated`.
 

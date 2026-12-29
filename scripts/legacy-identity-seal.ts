@@ -22,8 +22,13 @@ export type SealTerms = {
   readonly baseline: SealBaseline | null;
   /** Rows the load withheld or lost, confirmed by number. Only without a baseline. */
   readonly missing: number;
+  /** Marks, confirmed by number. Null when nobody said: a load can't tell how many there
+   * should be. Only without a baseline. */
+  readonly marked: number | null;
   /** People only older loads know, confirmed by number. */
   readonly leftOut: number;
+  /** Those of them the load before still had. Only without a baseline. */
+  readonly leftOutSinceLastLoad: number;
   /** A seal set while the daily load still runs. */
   readonly trial: boolean;
 };
@@ -46,6 +51,9 @@ export type SealFacts = {
   readonly foreignErasures: number;
   /** People who only have rows from older loads. Sealed, they are strangers. */
   readonly leftOut: number;
+  /** Of those, the ones the completed load before this one still had, or a load that never
+   * finished in between. */
+  readonly leftOutSinceLastLoad: number;
   /** Every load started after this one: finished, unfinished or abandoned. */
   readonly newerRuns: number;
   readonly newerCompletedRuns: number;
@@ -63,25 +71,30 @@ export type SealProblem =
   /** More marks are gone than deletions explain: people who pay on the old site could
    * buy a second plan. */
   | "marks_missing"
+  /** The operator didn't say how many marks there should be, or said another number. An
+   * export that lost them is whole in every other way. */
+  | "marks_unconfirmed"
+  /** In a trial: a newer load took marks away, as it should when plans end. Or its export
+   * lost them, so somebody has to look. */
+  | "marks_changed"
   /** Older loads know people this one doesn't, and the operator didn't say how many. */
   | "people_left_out"
+  /** The same for those whom the load before still had. The total hides them. */
+  | "people_left_out_since_last_load"
   /** Not the last load. Rows of a later one count too, even if it never finished. */
   | "newer_run"
   /** Deletion marks are gone. Nothing ever removes one. */
   | "erasures_missing";
 
-export type SealWarning =
-  /** The daily load still runs. At the end the seal has to name the last one. */
-  | "newer_run"
-  /** A newer load took marks away, as it should when plans end. */
-  | "marks_changed";
+/** The daily load still runs. At the end the seal has to name the last one. */
+export type SealWarning = "newer_run";
 
 const raised = (flags: Readonly<Record<string, boolean>>) =>
   Object.entries(flags).flatMap(([name, is]) => (is ? [name] : []));
 
 /**
  * Without a baseline, the load's own count is the measure, and the operator confirms by
- * number what is missing from it. With one, each deletion since that day explains one row
+ * number what is missing from it, its marks, and who only older loads know. With one, each deletion since that day explains one row
  * and one mark: the export has one row for each person.
  */
 export function judgeSeal(facts: SealFacts, terms: SealTerms) {
@@ -93,22 +106,23 @@ export function judgeSeal(facts: SealFacts, terms: SealTerms) {
   const marksGone = baseline !== null && baseline.marked - facts.marked > deleted;
   const newer = facts.newerRuns > 0;
   // Before the end, a plan that ended on Rails loses its mark with the next load.
-  const marksMayChange = trial && facts.newerCompletedRuns > 0;
+  const byNewerLoad = trial && facts.newerCompletedRuns > 0;
   const found: Record<Exclude<SealProblem, "run_unknown">, boolean> = {
     run_not_completed: !run.completed,
     key_mismatch: !run.keyMatches,
     erasure_key_mismatch: facts.foreignErasures > 0,
     rows_missing: facts.rows === 0 || (baseline ? missing > deleted : missing !== terms.missing),
-    marks_missing: marksGone && !marksMayChange,
+    marks_missing: marksGone && !byNewerLoad,
+    marks_unconfirmed: baseline === null && facts.marked !== terms.marked,
+    marks_changed: marksGone && byNewerLoad,
     // A deletion can take one of them later, so after the seal this may only fall.
     people_left_out: baseline ? facts.leftOut > terms.leftOut : facts.leftOut !== terms.leftOut,
+    people_left_out_since_last_load:
+      baseline === null && facts.leftOutSinceLastLoad !== terms.leftOutSinceLastLoad,
     newer_run: newer && !trial,
     erasures_missing: baseline !== null && facts.erasures < baseline.erasures,
   };
-  const said: Record<SealWarning, boolean> = {
-    newer_run: newer && trial,
-    marks_changed: marksGone && marksMayChange,
-  };
+  const said: Record<SealWarning, boolean> = { newer_run: newer && trial };
   return { problems: raised(found), warnings: raised(said), missing };
 }
 
@@ -154,9 +168,13 @@ export async function readSealFacts(
         "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(keyFingerprint <> ?), 0) AS CHAR) AS part FROM egghead_LegacyIdentityErasure",
         [keyFingerprint],
       );
+      const before = await count(
+        "SELECT CAST(COALESCE(MAX(seq), 0) AS CHAR) AS total, '0' AS part FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NOT NULL AND seq < ?",
+        [seq],
+      );
       const leftOut = await count(
-        "SELECT CAST(COUNT(DISTINCT older.railsUserId) AS CHAR) AS total, '0' AS part FROM egghead_LegacyIdentityIndex older LEFT JOIN egghead_LegacyIdentityIndex counts ON counts.railsUserId = older.railsUserId AND counts.sourceRunSeq >= ? WHERE older.sourceRunSeq < ? AND counts.railsUserId IS NULL",
-        [seq, seq],
+        "SELECT CAST(COUNT(DISTINCT older.railsUserId) AS CHAR) AS total, CAST(COUNT(DISTINCT CASE WHEN older.sourceRunSeq >= ? THEN older.railsUserId END) AS CHAR) AS part FROM egghead_LegacyIdentityIndex older LEFT JOIN egghead_LegacyIdentityIndex counts ON counts.railsUserId = older.railsUserId AND counts.sourceRunSeq >= ? WHERE older.sourceRunSeq < ? AND counts.railsUserId IS NULL",
+        [before.total, seq, seq],
       );
       const newer = await count(
         "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(completedAt IS NOT NULL), 0) AS CHAR) AS part FROM egghead_LegacyIdentityIndexRun WHERE seq > ?",
@@ -174,6 +192,7 @@ export async function readSealFacts(
         erasures: erasures.total,
         foreignErasures: erasures.part,
         leftOut: leftOut.total,
+        leftOutSinceLastLoad: leftOut.part,
         newerRuns: newer.total,
         newerCompletedRuns: newer.part,
       };
@@ -203,6 +222,7 @@ export function sealReport(runId: string, facts: SealFacts, terms: SealTerms) {
     marked: facts.marked,
     erasures: facts.erasures,
     leftOut: facts.leftOut,
+    leftOutSinceLastLoad: facts.leftOutSinceLastLoad,
     ...(problems.length === 0
       ? {
           setting: `${LEGACY_INDEX_SEAL_ENV}=${runId}`,
