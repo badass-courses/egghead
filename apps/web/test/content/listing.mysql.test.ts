@@ -465,7 +465,8 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
             userId,
             active,
             deletedAt,
-            "author",
+            // Courses have the one kind and posts the other: both say who taught it.
+            contentId === "taught" ? "instructor" : "author",
           ]),
         ],
       );
@@ -491,6 +492,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     it.each([
       ["the one who taught it", "taught", ada.name, ada.image],
       ["the first of two", "by-two", ada.name, ada.image],
+      ["who the course says itself", "says-itself", own.name, own.image],
       ["egghead when nobody is recorded", "by-nobody", "egghead.io", null],
     ])("its feed names %s", async (_, slug, author, image) => {
       const feed = await readFeedCourse(slug, "course");
