@@ -479,6 +479,7 @@ export async function lockPrimaryRows(
   return result;
 }
 export async function targeted(input: {
+  marketingKey?: string | undefined;
   db: Db;
   columns: Column[];
   id: string;
@@ -556,6 +557,49 @@ export async function targeted(input: {
   data["egghead_User"] = [];
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
+  const marketing = "egghead_MarketingOptOut";
+  const { marketingKey } = input;
+  if (columns.some((c) => c.table === marketing) !== Boolean(marketingKey))
+    refuse("MARKETING_LIST_UNAVAILABLE");
+  if (marketingKey) {
+    const email = data["egghead_User"]?.[0]?.["email"];
+    const addresses = [...match.rawEmails, ...(typeof email === "string" ? [email] : [])];
+    const hashes = await Promise.all(
+      addresses.map((address) => suppressionHmac(address, marketingKey)),
+    );
+    await read(marketing, "identifier", [id, ...hashes]);
+    const found = data[marketing] ?? [];
+    // Expand just the newly discovered rows. Every read uses the same
+    // primary-key checks and locks as the initial lookup.
+    const expand = async (offset: number, round: number): Promise<void> => {
+      if (offset === found.length) return;
+      if (round === 16) refuse("MARKETING_PROFILE_READ_LIMIT");
+      const next = found.slice(offset);
+      await read(
+        marketing,
+        "id",
+        next.map((row) => row["originalId"] ?? null),
+      );
+      await read(
+        marketing,
+        "originalId",
+        next.map((row) => row["id"] ?? null),
+      );
+      await read(
+        marketing,
+        "eventKey",
+        next.map((row) => row["eventKey"] ?? null),
+      );
+      const profiles = next.filter((row) => row["kind"] === "contact" || row["kind"] === "cio");
+      await read(
+        marketing,
+        "identifier",
+        profiles.map((row) => row["identifier"] ?? null),
+      );
+      return expand(offset + next.length, round + 1);
+    };
+    await expand(0, 0);
+  }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another
   // order can deadlock with this one: MySQL stops one side, and either is safe to rerun.
@@ -717,6 +761,7 @@ export function findingsFor(discovery: Discovery) {
             userColumns.has(hit.column) ||
             ["fields", "payload", "metadata"].includes(hit.column) ||
             (hit.table === "egghead_User" && hit.column === "id") ||
+            (hit.table === "egghead_MarketingOptOut" && hit.column === "identifier") ||
             // A native sign-in link stores the CB user id it signs in as its token.
             (hit.table === "egghead_VerificationToken" &&
               hit.column === "token" &&

@@ -1,7 +1,7 @@
 "use server";
 
 import { teamAction } from "../../pricing/team-action";
-import { discountCountry } from "../../../subscriptions/discount-pricing";
+import { discountCountry, postedDiscount } from "../../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
@@ -12,6 +12,7 @@ import {
   membershipCheckoutOrigin,
   subscriptionCheckoutReady,
 } from "../../../subscriptions/configuration";
+import { discountQuery } from "@egghead/core/membership-offer";
 import {
   individualPlan,
   individualPricing,
@@ -40,13 +41,17 @@ export async function continueNativeSignupCheckout(formData: FormData) {
     await teamAction(formData, "guest");
   const plan = individualPlan(formData.get("plan"));
   const returnTo = postedReturn(formData);
-  const pricing = individualPricing(plan, "start", returnTo);
+  const requestHeaders = await headers();
+  // Only for the address they land on. The link itself says what they pay.
+  const kept = discountQuery(
+    postedDiscount(formData, "keptDiscount", plan, discountCountry(requestHeaders)),
+  );
+  const pricing = individualPricing(plan, "start", returnTo) + kept;
   if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
   const user = await getCurrentUser();
   if (user?.id) redirect(pricing);
   const priceId = formData.get("priceId");
   if (typeof priceId !== "string") redirect(`${pricing}&error=invalid-product`);
-  const requestHeaders = await headers();
   const origin = membershipCheckoutOrigin(
     process.env["NEXT_PUBLIC_APP_URL"] ?? process.env["COURSEBUILDER_URL"],
     requestHeaders.get("origin"),
@@ -79,7 +84,9 @@ export async function continueNativeSignupCheckout(formData: FormData) {
   }
   if (outcome.kind === "redirect") redirect(outcome.url);
   if (outcome.kind === "link_invalid")
-    redirect("/signup/checkout?expired=1" + returnQuery(returnTo));
+    redirect(
+      "/signup/checkout?expired=1" + (plan ? `&plan=${plan}` : "") + kept + returnQuery(returnTo),
+    );
   if (outcome.kind === "check_email") redirect(SIGNUP_CHECK_EMAIL_PATH);
   if (outcome.reason === "debit-balance") redirect("/checkout/support");
   if (outcome.reason === "already-paid") redirect("/signup/thanks");

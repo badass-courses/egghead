@@ -3,7 +3,12 @@ import type { ExecutedQuery } from "@planetscale/database";
 import { draftWrite } from "./draft-write";
 import { courseBuilderAdapter, db } from "@/db";
 import { contentResource } from "@/db/schema";
-import { contentStoreLayer, type ContentPersistence, type StoredPost } from "./store";
+import {
+  contentStoreLayer,
+  type PublishingStore,
+  type ContentPersistence,
+  type StoredPost,
+} from "./store";
 
 function stored(row: typeof contentResource.$inferSelect): StoredPost {
   // The published adapter's JSON column is loose; narrow it at this boundary.
@@ -53,5 +58,6 @@ const persistence: ContentPersistence = {
   },
 };
 
-/** Native CourseBuilder rows only. No Rails, search-index, publish or commerce side effects. */
-export const courseBuilderContentStore = () => contentStoreLayer(persistence);
+/** The draft-only store stays in use until the publishing writers are enabled. */
+export const courseBuilderContentStore = (publishing?: PublishingStore) =>
+  contentStoreLayer(persistence, publishing);

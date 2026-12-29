@@ -79,7 +79,10 @@ const legacy = vi.hoisted(() => ({
   determineEggheadVisibilityState: vi.fn(),
   updateEggheadLesson: vi.fn(),
   createEggheadLessonVersion: vi.fn(),
-  getEggheadUserProfile: vi.fn<() => Promise<{ id: number }>>(mocks.blocked),
+  getEggheadUserProfile: vi.fn<() => Promise<{ id: number; instructor?: { full_name: string } }>>(
+    mocks.blocked,
+  ),
+  getEggheadResource: vi.fn(),
 }));
 vi.hoisted(() => {
   if (!process.env.SWITCHB_REHEARSAL)
@@ -90,7 +93,6 @@ vi.hoisted(() => {
 });
 vi.mock("@/lib/egghead", () => ({
   ...legacy,
-  getEggheadResource: mocks.blocked,
   endEggheadPlaylist: mocks.blocked,
   setPlaylistPublishedAt: mocks.blocked,
   clearLessonPublishedAt: mocks.blocked,
@@ -102,10 +104,15 @@ vi.mock("@/lib/typesense/client", () => ({
   getTypesenseCollectionName: () => "lessons",
   createTypesenseClient: () => ({
     collections: (name: string) => {
-      expect(name).toBe("staged_test");
+      const old = name === "lessons" && process.env.BUILDER_CB_INDEX !== "true";
+      expect(old || name === "staged_test").toBe(true);
       return {
         retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
-        documents: (id?: string) => ({ upsert: mocks.upsert, delete: () => mocks.remove(id) }),
+        documents: (id?: string) => ({
+          upsert: mocks.upsert,
+          search: async () => ({ hits: [...documents.values()].map((document) => ({ document })) }),
+          delete: () => mocks.remove(id),
+        }),
       };
     },
   }),
@@ -166,6 +173,7 @@ const defaults = {
 };
 let failUpdate: Table | undefined;
 let failWrites = false;
+let authorType: { id: string } | undefined;
 
 function database() {
   const findMany =
@@ -198,7 +206,13 @@ function database() {
           return (
             post && {
               ...post,
-              contributions: [],
+              contributions: rows(contentContributions)
+                .filter((credit) => credit.contentId === post.id)
+                .map((credit) => ({
+                  ...credit,
+                  contributionType: { slug: credit.contributionTypeId },
+                  user: { name: credit.userId },
+                })),
               resources: edges({ where: (edge) => edge.resourceOfId === post.id }),
               tags: rows(contentResourceTag)
                 .filter((edge) => edge.contentResourceId === post.id)
@@ -210,8 +224,14 @@ function database() {
       contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
       contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
       contentResourceTag: { findMany: findMany(contentResourceTag) },
-      contentContributions: { findMany: findMany(contentContributions) },
-      contributionTypes: { findFirst: () => ({ id: "author" }) },
+      contentContributions: {
+        findMany: (query: Query) =>
+          findMany(contentContributions)(query).map((credit) => ({
+            ...credit,
+            contributionType: { slug: credit.contributionTypeId },
+          })),
+      },
+      contributionTypes: { findFirst: () => authorType },
       users: {
         findFirst: () => ({
           id: "next",
@@ -231,6 +251,8 @@ function database() {
     },
     select: () => ({
       from: (table: Table) => ({
+        // Only the old index asks this way, for a lesson's courses.
+        innerJoin: () => ({ where: async () => [] }),
         where: (where: Predicate) => {
           const found = rows(table).filter(where);
           return Object.assign(found, { for: () => found });
@@ -395,6 +417,7 @@ beforeEach(() => {
   documents.clear();
   failUpdate = undefined;
   failWrites = false;
+  authorType = { id: "author" };
   mocks.transaction.mockImplementation(
     async (run: (tx: ReturnType<typeof database>) => Promise<unknown>) => {
       const snapshot = tables.map((key) => [key, structuredClone(rows(key))] as const);
@@ -787,14 +810,102 @@ describe.each([
     await failsLate(add, http);
     legacy.eggheadPgQuery.mockRejectedValue(down);
     await failsLate(() => updateResourcePositions([move]), legacy.eggheadPgQuery);
-    // This one is taken back. The refresh runs after the answer, so after that.
-    signIn("staff", "admin");
-    legacy.syncEggheadResourceInstructor.mockRejectedValue(down);
-    await failsLate(
-      () => updatePostInstructor("lesson", "next"),
-      legacy.syncEggheadResourceInstructor,
-    );
-    expect(resource("lesson")?.createdById).toBe("writer");
+  });
+
+  describe("changing the instructor with Rails", () => {
+    const credit = {
+      ...defaults,
+      id: "credit",
+      userId: "writer",
+      contentId: "lesson",
+      contributionTypeId: "author",
+      active: true,
+    };
+    const state = () => [resource("lesson")?.createdById, rows(contentContributions)[0]?.userId];
+    beforeEach(() => {
+      useRails();
+      signIn("staff", "admin");
+      fields("lesson").state = "published";
+      rows(contentContributions).push({ ...credit });
+    });
+
+    it.each(["post", "lesson"])("moves the record of a %s along, and search follows", async (type) => {
+      Object.assign(resource("lesson") ?? {}, { type });
+      // The new index takes only posts. The old one has its own tests.
+      await updatePostInstructor("lesson", "next");
+      expect(state()).toEqual(["next", "next"]);
+      expect(legacy.syncEggheadResourceInstructor.mock.calls).toEqual([["lesson", "next"]]);
+      if (type === "post") expect(documents.get("lesson")?.instructorNames).toEqual(["next"]);
+      else expect(documents.size).toBe(0);
+    });
+
+    it("puts the new person into the old index, not a coauthor", async () => {
+      // First by id. Only the post as it is after the change says who leads it.
+      rows(contentContributions).push({ ...credit, id: "a", userId: "coauthor" });
+      vi.stubEnv("BUILDER_CB_INDEX", undefined);
+      documents.set("10", { id: "10", type: "lesson", instructor_name: "Old Teacher" });
+      legacy.getEggheadResource.mockResolvedValue({ id: 10 });
+      legacy.getEggheadUserProfile.mockImplementation(async (id?: string) => ({
+        id: 7,
+        instructor: { full_name: `Teacher ${id}` },
+      }));
+      await updatePostInstructor("lesson", "next");
+      expect(documents.get("10")?.instructor_name).toBe("Teacher next");
+    });
+
+    const logged = () => vi.mocked(console.error).mock.lastCall?.[0];
+
+    it("changes nothing here when Rails refuses, and doesn't say more than that", async () => {
+      legacy.syncEggheadResourceInstructor.mockRejectedValue(new Error("Rails is down"));
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("Rails is down");
+      expect(state()).toEqual(["writer", "writer"]);
+      expect(logged()).toBe(
+        "Instructor next for post lesson: nothing changed here, egghead.io may have",
+      );
+      expect(mocks.refreshWeb).not.toHaveBeenCalled();
+      expect(documents.size).toBe(0);
+    });
+
+    it("doesn't ask Rails when it couldn't go on itself", async () => {
+      rows(contentContributions).push({
+        ...credit,
+        id: "other",
+        userId: "other",
+        contributionTypeId: "instructor",
+      });
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("several teachers");
+      rows(contentContributions).pop();
+      authorType = undefined;
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("contribution type");
+      expect(legacy.syncEggheadResourceInstructor).not.toHaveBeenCalled();
+      expect(state()).toEqual(["writer", "writer"]);
+    });
+
+    it("says so when the post is gone after the change", async () => {
+      mocks.refreshWeb.mockImplementation(() => {
+        Object.assign(resource("lesson") ?? {}, { deletedAt: new Date() });
+      });
+      await updatePostInstructor("lesson", "next");
+      expect(logged()).toBe("Post lesson has a new instructor, but not in search");
+    });
+
+    it("changes both or neither, and says what Rails has by then", async () => {
+      failUpdate = contentResource;
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("write failed");
+      expect(state()).toEqual(["writer", "writer"]);
+      expect(legacy.syncEggheadResourceInstructor).toHaveBeenCalledTimes(1);
+      expect(logged()).toBe(
+        "Post lesson: egghead.io was asked to name next as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.",
+      );
+      expect(mocks.refreshWeb).not.toHaveBeenCalled();
+    });
+
+    it("stays changed when search is down", async () => {
+      mocks.upsert.mockRejectedValue(new Error("index offline"));
+      await updatePostInstructor("lesson", "next");
+      expect(state()).toEqual(["next", "next"]);
+      expect(mocks.refreshWeb.mock.calls).toEqual([[["lesson"]]]);
+    });
   });
 
   it("tells egghead.io nothing when Rails refuses before the save", async () => {

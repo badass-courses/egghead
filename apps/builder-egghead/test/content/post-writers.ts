@@ -21,7 +21,7 @@ export const TELLS_EGGHEAD = [
 /** Functions that write to the same tables, and why they aren't in the list above. */
 export const OTHER_WRITERS: Record<string, string> = {
   // They tell egghead.io as well, in every mode, and are tested elsewhere.
-  attachVideoResourceToPost: "video-attach-authz.test.ts",
+  replacePostVideo: "video-attach-authz.test.ts",
   detachVideoResourceFromPost: "video-attach-authz.test.ts",
   updateTranscriptForCaller: "sends the event that starts the job in video-web-refresh.ts",
   // Parts of a function above.
@@ -30,6 +30,7 @@ export const OTHER_WRITERS: Record<string, string> = {
   deleteCourseBuilderResource: "deletePostFromDatabase and removeSection",
   appendResource: "addResourceToResource",
   savePostFields: "writePostUpdateToDatabase",
+  moveTeacherCredit: "updatePostInstructor",
   // A new post is a draft.
   createCourseBuilderDraft: "a draft",
   createCorePost: "a draft",

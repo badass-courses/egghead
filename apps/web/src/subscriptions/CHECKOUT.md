@@ -609,7 +609,8 @@ nothing is charged and nothing is granted.
 Roll back the other way round: web first, then builder. With `returnTo` on
 `signup-checkout`, wait 35 minutes in between, until every page that was opened with a
 lesson has expired. Someone whose answer got lost asks for their page again, and an older
-builder can't repeat a request with a lesson in it, so they wouldn't get to it.
+builder can't repeat a request with a lesson in it, so they wouldn't get to it. The same
+goes for an order with a coupon or regional price in its cancel address, for as long.
 
 ## Native signup for signed-out buyers (default off)
 
@@ -725,6 +726,17 @@ hours count as before, so a typo stops no sale while the daily load runs, and
 
 Fix the setting at once: with no daily load, sales stop when the newest load is 72 hours old.
 To unseal, remove the setting and deploy.
+
+**A released address starts fresh.** No load comes any more to take a member off an address
+they left. So once an operator has released it (`docs/runbooks/member-email-change.md`),
+their row there no longer counts, and neither does its mark: whoever signs up is new. It
+counts again if the member moves back. If that can't be read, sign-up is held like for any
+unread index (`signup-index-unavailable`, `lookup_failed`). The same happens at such an
+address if the account of the member who left was deleted by hand: the pass removes the row
+and the record of the move with the account, and by hand they stay. Never delete an account
+by hand. If it has happened, remove the deleted member's index row first, then the record of
+the move. Never only the record: the row would count again, and whoever has the address now
+would be taken for the old member.
 
 **The mark "still paying on the old site" becomes a question.** The mark never changes again
 after the last load, so for a marked address we ask each time:
@@ -2198,6 +2210,11 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   coupon. With neither parameter, `sale` applies automatically when configured
   for the plan.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
+  After an error, on the way through sign-in and behind an emailed link, the address
+  keeps the choice (`keptDiscount`). It does so only while the choice holds for that
+  plan. Once it doesn't, the buyer sees the usual price. The address behind Stripe's
+  back arrow has the choice too. Builder takes it from the order's discount, and
+  pricing checks it when the buyer comes back.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
   Expiry is a UTC epoch second or null. It closes new sessions at that second.
   Keep the coupon valid for accepted orders. Use only coupons approved for

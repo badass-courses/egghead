@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { drizzle } from "drizzle-orm/mysql2";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
 import { bridgeHash, canonicalBridge } from "../apps/web/src/access/access-bridge-model";
@@ -24,6 +25,7 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
+import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
@@ -158,6 +160,7 @@ async function moveAccount(
       customers,
     );
     if (planText(now) !== planText(plan)) refuseChange("PLAN_MISMATCH");
+    await copyAddressRefusals(drizzle(db), move.userId, move.from);
     // Unverified until the member signs in through the new address.
     await db.query("UPDATE egghead_User SET email = ?, emailVerified = NULL WHERE id = ?", [
       move.to,
@@ -333,6 +336,9 @@ function report(result: Awaited<ReturnType<typeof planChange>>) {
     planSha256: refusals.length ? null : bridgeHash(planText(plan)),
     accountAlreadyMoved: plan.accountAlreadyMoved,
     onRails: plan.railsUserId !== null,
+    sealed: database.sealed,
+    otherRailsAccounts: database.otherRailsAccounts.found,
+    otherRailsAccountsHere: database.otherRailsAccounts.here,
     linkedAccounts: plan.accounts.map(({ provider, ref }) => ({ provider, ref: ref.slice(0, 12) })),
     customersToChange: plan.customers.filter((row) => row.action === "change").length,
     customersLeft: plan.customers.filter((row) => row.action === "leave").length,

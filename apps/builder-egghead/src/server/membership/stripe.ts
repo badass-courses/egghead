@@ -309,7 +309,7 @@ export async function runPayment(
 		lapsedReturner: input.lapsedReturner === true,
 		expiresAt: input.expiresAt,
 	}
-	const session = await openCheckout(interval, (back) =>
+	const session = await openCheckout(interval, terms?.selection, (back) =>
 		stripe.checkout.sessions.create(hostedMembershipCheckout({ ...order, ...back }), {
 			idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
 		})

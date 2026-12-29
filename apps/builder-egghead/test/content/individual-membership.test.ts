@@ -1697,7 +1697,7 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 		expect(open.mock.calls[2]?.[0]).toMatchObject({
 			discounts: [{ coupon: row.coupon }],
 			success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
-			cancel_url: `${apex}/pricing?checkout=individual&plan=${interval}&cancelled=1`,
+			cancel_url: `${apex}/pricing?checkout=individual&plan=${interval}&cancelled=1&coupon=SAVE`,
 		})
 	}
 )

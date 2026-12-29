@@ -146,7 +146,7 @@ function storage(data: Store) {
             ...row,
             createdBy: users.find((user) => user.id === row.createdById),
             contributions: table(contentContributions)
-              .filter((credit) => credit.contentId === row.id)
+              .filter((credit) => credit.contentId === row.id && credit.active && !credit.deletedAt)
               .map((credit) => ({
                 ...credit,
                 contributionType: { slug: credit.contributionTypeId },
@@ -174,7 +174,15 @@ function storage(data: Store) {
               resource: resource(edge.resourceId),
             })),
       },
-      contentContributions: find(contentContributions),
+      contentContributions: {
+        findMany: ({ where }: Query) =>
+          table(contentContributions)
+            .filter(where)
+            .map((credit) => ({
+              ...credit,
+              contributionType: { slug: credit.contributionTypeId },
+            })),
+      },
       contentResourceTag: find(contentResourceTag),
     },
     select: () => ({
@@ -301,6 +309,7 @@ beforeEach(() => {
     retrieve: mocks.retrieve,
     documents: (id?: string) => ({
       upsert: mocks.upsert,
+      search: async () => ({ hits: [] }),
       delete: () => mocks.remove(id),
     }),
   });
@@ -488,6 +497,47 @@ describe("Builder creation", () => {
       editor,
       coauthor,
     ]);
+  });
+
+  it("hands an imported post's one teacher record over, and refuses several", async () => {
+    signIn("staff", "admin");
+    const credit = (id: string, userId: string, contributionTypeId = "author") => ({
+      ...defaults,
+      id,
+      userId,
+      contentId: "post_stable",
+      contributionTypeId,
+    });
+    const start = (...credits: Row[]) => {
+      store = new Map(tables.map((key) => [key, []]));
+      published();
+      rows(contentContributions).push(...credits);
+    };
+    const kept = () => rows(contentContributions).map(({ userId }) => userId);
+    // "writer" made the row. The record says that somebody else taught it.
+    start(credit("a", "guest", "instructor"));
+    await updatePostInstructor("post_stable", "next");
+    expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
+    // Several, and one of them imported: nobody can tell which one to replace.
+    start(credit("a", "guest"), credit("b", "next", "instructor"));
+    await expect(updatePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("writer");
+    // Coauthors.
+    start(credit("a", "guest"), credit("b", "revoked"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "revoked", "next"]);
+    // Someone who was a coauthor already takes over from the owner, and has one record.
+    start(credit("a", "writer"), credit("b", "next"), credit("c", "guest"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    // Chosen again: nothing to hand over.
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    start(credit("a", "guest"), credit("b", "next"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("next");
   });
 
   it("keeps the primary tag attached from the first add to the last removal", async () => {
@@ -746,6 +796,24 @@ describe("staged search writes", () => {
       instructorNames: ["Matías Hernández"],
       instructorKeys: ["matiashernandez"],
     });
+  });
+
+  it("counts a record as instructor, but none that is switched off", async () => {
+    enableIndex();
+    const lesson = published();
+    const credit = {
+      ...defaults,
+      id: "credit",
+      userId: "next",
+      contentId: lesson.id,
+      contributionTypeId: "instructor",
+    };
+    rows(contentContributions).push(credit);
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Next Author"]);
+    rows(contentContributions)[0] = { ...credit, active: false };
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Test Åuthor"]);
   });
 
   it("refreshes section lessons and coauthors when a course is hidden", async () => {

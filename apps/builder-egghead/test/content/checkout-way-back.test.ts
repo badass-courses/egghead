@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
+import { discountQuery } from '@egghead/core/membership-offer'
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
@@ -151,14 +152,51 @@ function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signed
 	return {
 		open: f.open,
 		pages: f.pages,
+		readCoupon: f.readCoupon,
 		session,
 		key: base.key,
 		expiresAt,
 		back: apex + '/pricing?checkout=individual&plan=annual&cancelled=1' + back,
-		send: (more: object = {}) => f.send({ ...request, apex: true, discount, expiresAt, ...more }, discountLive),
+		send: (more: object = {}, env: typeof discountLive = discountLive) =>
+			f.send({ ...request, apex: true, discount, expiresAt, ...more }, env),
 	}
 }
 const returnTo = '&returnTo=%2Flessons%2Fintro~123'
+/** An order with a coupon or the regional price, at a Stripe that remembers its keys. */
+function discounted(
+	base: ReturnType<typeof signedIn> | ReturnType<typeof signedOut>,
+	request: object,
+	{ selection, country }: { selection: string; country: string }
+) {
+	const f = everything(base, request, '')
+	const amount = { percentOff: 45 }
+	const row = { ...discountRow, selection, amount, duration: { kind: 'forever' } }
+	const env = { ...discountLive, EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]) }
+	const terms = resolveDiscount(selection, 'annual', country, env)
+	if (!terms) throw new Error('Missing discount')
+	const more = { country, egghead_discount: JSON.stringify(terms) }
+	const session = {
+		...f.session,
+		metadata: { ...f.session.metadata, ...more },
+		amount_total: terms.total,
+		total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
+	}
+	if (base.session.customer !== guest.id) Reflect.deleteProperty(session.metadata, 'egghead_lapsed_returner')
+	f.readCoupon.mockResolvedValue({ ...coupon, percent_off: 45, duration: 'forever', duration_in_months: null })
+	const stripe = remembering(session)
+	f.open.mockImplementation(stripe.open)
+	f.pages.mockImplementation(async () => ({
+		data: [...stripe.orders.values()].map((order) => ({ ...session, ...(order as object) })),
+		has_more: false,
+	}))
+	const ours = { country, discount: { selection, key: discountKey(terms) } }
+	return {
+		...f,
+		stripe,
+		send: (request: object = {}) => f.send({ ...ours, ...request }, env),
+		orders: () => f.open.mock.calls.map(([order]) => order),
+	}
+}
 
 it.each([
 	[
@@ -474,4 +512,67 @@ it('sends nothing more when the pages can’t be read, and looks for them after 
 	}
 	expect(f.open).toHaveBeenCalledTimes(2 + errors.length)
 	expect(f.pages).not.toHaveBeenCalled()
+})
+
+const choices = [
+	{ selection: 'coupon:SAVE_20', country: 'US', kept: '&coupon=SAVE_20' },
+	{ selection: 'ppp', country: 'SK', kept: '&ppp=1' },
+]
+const discountedBuyers = [
+	['signed in', () => signedIn(), sale],
+	['signed out', () => signedOut(), signup],
+] as const
+const discountedOrders = choices.flatMap((choice) =>
+	discountedBuyers.map(([who, buyer, request]) => [choice.selection, who, () => discounted(buyer(), request, choice), choice.kept] as const)
+)
+
+it.each(discountedOrders)('keeps %s on the way back from Stripe, %s', async (_selection, _who, buyer, kept) => {
+	const f = buyer()
+	expect((await f.send({ returnTo: one })).status).toBe(200)
+	expect(f.orders().map((order) => order.cancel_url)).toEqual([f.back + kept + backTo(one)])
+	// Paying leads where it always did, and the rest of the order doesn't say so either.
+	expect(f.orders()[0].success_url).not.toContain(kept)
+	expect(f.orders()[0].discounts).toEqual([{ coupon: 'synthetic' }])
+	expect((await f.send({ returnTo: one })).status).toBe(200)
+	expect(f.orders()).toHaveLength(2)
+	expect(f.stripe.orders.size).toBe(1)
+})
+
+it.each(discountedOrders)('opens a page with %s that the release before opened, %s', async (_selection, _who, buyer, kept) => {
+	const f = buyer()
+	expect((await f.send({ returnTo: one })).status).toBe(200)
+	const [today] = f.orders()
+	const old = { ...today, cancel_url: f.back + backTo(one) }
+	f.stripe.orders.set(f.key, old)
+	f.open.mockClear()
+	expect((await f.send({ returnTo: one })).status).toBe(200)
+	expect(today.cancel_url).toBe(f.back + kept + backTo(one))
+	expect(f.orders()).toStrictEqual([today, old])
+	expect(f.open.mock.calls.map(([, options]) => options)).toEqual(Array(2).fill({ idempotencyKey: f.key }))
+	expect(f.stripe.orders).toEqual(new Map([[f.key, old]]))
+})
+
+it.each(choices)('hands someone signed out the page they have, with $selection, when they come back from another lesson', async (choice) => {
+	const f = discounted(signedOut(), signup, choice)
+	for (const lesson of [one, two]) expect((await f.send({ returnTo: lesson })).status).toBe(200)
+	expect(f.orders().map((order) => order.cancel_url)).toEqual(
+		[one, two, one].map((lesson) => f.back + choice.kept + backTo(lesson))
+	)
+	expect(f.orders()[2]).toStrictEqual(f.orders()[0])
+	expect(f.stripe.orders.size).toBe(1)
+})
+
+// Our own codes are letters, digits, _ and -. An address is still written and read so
+// that no other sign in one could end it early or add a part of its own.
+it('writes and reads a coupon with any sign in it without a change', async () => {
+	const odd = 'A&B +1%=é'
+	const kept = '&coupon=A%26B%20%2B1%25%3D%C3%A9'
+	expect(discountQuery('coupon:' + odd)).toBe(kept)
+	expect(new URLSearchParams(discountQuery('coupon:' + odd)).get('coupon')).toBe(odd)
+	const f = guestBuyer()
+	const first = { ...JSON.parse(withoutLesson), cancel_url: now + kept }
+	f.stripe.orders.set(f.key, first)
+	expect((await f.send()).status).toBe(200)
+	expect(f.orders().map((order) => order.cancel_url)).toEqual([now, now + kept])
+	expect(f.stripe.orders).toEqual(new Map([[f.key, first]]))
 })
