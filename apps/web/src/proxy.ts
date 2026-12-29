@@ -2,10 +2,10 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
 import {
+  contentForward,
   contentGapDestination,
   courseHomeDestination,
   legacyPricingDestination,
-  lastMissingForward,
   movedPageDestination,
   oldMailDestination,
   recoveryDestination,
@@ -65,24 +65,26 @@ export function proxy(request: NextRequest) {
           headers: PRIVATE_HEADERS,
         });
     }
+    const forward = publicRead && contentForward(pathname);
+    if (forward) {
+      const target = new URL(forward.destination, EGGHEAD_ORIGIN);
+      if (target.search) {
+        const fixedKeys = new Set(target.searchParams.keys());
+        for (const [key, value] of request.nextUrl.searchParams) {
+          if (!fixedKeys.has(key)) target.searchParams.append(key, value);
+        }
+      } else {
+        target.search = request.nextUrl.search;
+      }
+      return NextResponse.redirect(target, { status: forward.status, headers: PRIVATE_HEADERS });
+    }
     const permanent =
-      lastMissingForward(pathname) ??
       courseHomeDestination(pathname) ??
       movedPageDestination(pathname) ??
       replacedLessonDestination(pathname);
     if (permanent && publicRead) {
-      const destination = new URL(
-        typeof permanent === "string" ? permanent : permanent.destination,
-        EGGHEAD_ORIGIN,
-      );
-      if (typeof permanent !== "string") {
-        const fixedKeys = new Set(destination.searchParams.keys());
-        for (const [key, value] of request.nextUrl.searchParams) {
-          if (!fixedKeys.has(key)) destination.searchParams.append(key, value);
-        }
-      }
-      return NextResponse.redirect(destination, {
-        status: typeof permanent === "string" ? 308 : permanent.status,
+      return NextResponse.redirect(new URL(permanent, EGGHEAD_ORIGIN), {
+        status: 308,
         headers: PRIVATE_HEADERS,
       });
     }

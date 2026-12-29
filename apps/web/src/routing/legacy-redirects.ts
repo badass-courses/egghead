@@ -36,16 +36,40 @@ import contentGaps from "./content-gap-redirects.json";
 import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
-const LAST_MISSING_PLAYLIST_SLUGS = [
-  "manage-styles-in-react-with-styled-components",
-  "build-an-elm-application-with-style-elements",
-  "build-an-app-with-the-aws-cloud-development-kit",
-  "getting-started-with-eleventy-53c2",
-  "use-webpack-2-for-production-javascript-applications",
-  "use-typescript-to-develop-react-applications",
-] as const;
+// Both hosts send these links straight to the same page. Only the public site
+// carries the reader's query along.
+type ContentForward = { readonly destination: string; readonly status: 307 | 308 };
 
-const lastMissingLessonForwards = [
+const contentForwards = new Map<string, ContentForward>([
+  ["/playlists/getting-started-with-eleventy-53c2", { destination: "/q/eleventy", status: 307 }],
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react",
+    { destination: "/creating-a-d3-force-layout-in-react-eba76101", status: 308 },
+  ],
+]);
+
+function forwardCourse(source: string, destination: string, status: 307 | 308) {
+  const forward = { destination, status };
+  contentForwards.set(source, forward);
+  contentForwards.set(source.replace("/courses/", "/playlists/"), forward);
+}
+
+forwardCourse(
+  "/courses/manage-styles-in-react-with-styled-components",
+  "/q?q=styled+components",
+  307,
+);
+forwardCourse("/courses/build-an-elm-application-with-style-elements", "/q/elm", 307);
+
+for (const [source, status] of [
+  ["/courses/use-webpack-2-for-production-javascript-applications", 307],
+  ["/courses/use-typescript-to-develop-react-applications", 307],
+  ["/courses/build-an-app-with-the-aws-cloud-development-kit", 308],
+] as const) {
+  forwardCourse(source, contentGaps.targets[source], status);
+}
+
+const suffixedLessons = [
   [
     "combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai",
     "24oy1",
@@ -61,51 +85,20 @@ const lastMissingLessonForwards = [
   ["build-mcp-tools-using-project-context-for-custom-cursor-ide-automation", "ites0"],
 ] as const;
 
-const lastMissingForwardRows = [
-  ["/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
-  ["/playlists/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
-  ["/courses/build-an-elm-application-with-style-elements", "/q/elm", 307],
-  ["/playlists/build-an-elm-application-with-style-elements", "/q/elm", 307],
-  ["/playlists/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
-  ["/courses/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
-  ["/playlists/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
-  ["/courses/use-typescript-to-develop-react-applications", "/q/typescript", 307],
-  ["/playlists/use-typescript-to-develop-react-applications", "/q/typescript", 307],
-  [
-    "/courses/build-an-app-with-the-aws-cloud-development-kit",
-    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    308,
-  ],
-  [
-    "/playlists/build-an-app-with-the-aws-cloud-development-kit",
-    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    308,
-  ],
-  [
-    "/lessons/react-creating-a-d3-force-layout-in-react",
-    "/creating-a-d3-force-layout-in-react-eba76101",
-    308,
-  ],
-  ...lastMissingLessonForwards.flatMap(([slug, suffix]) => [
-    [`/${slug}`, `/${slug}~${suffix}`, 308] as const,
-    [`/lessons/${slug}`, `/${slug}~${suffix}`, 308] as const,
-  ]),
-] as const;
+for (const [slug, suffix] of suffixedLessons) {
+  const forward = { destination: `/${slug}~${suffix}`, status: 308 } as const;
+  contentForwards.set(`/${slug}`, forward);
+  contentForwards.set(`/lessons/${slug}`, forward);
+}
 
-type LastMissingForward = {
-  readonly destination: string;
-  readonly status: 307 | 308;
-};
+const forwardPaths = [...contentForwards.keys()].map((path) => path.slice(1));
+const forwardedPlaylists = forwardPaths
+  .filter((path) => path.startsWith("playlists/"))
+  .map((path) => path.slice("playlists/".length));
 
-const lastMissingForwards = new Map<string, LastMissingForward>(
-  lastMissingForwardRows.map(([source, destination, status]) => [source, { destination, status }]),
-);
-
-export const LAST_MISSING_FORWARD_PATHS = lastMissingForwardRows.map(([source]) => source);
-
-export function lastMissingForward(pathname: string): LastMissingForward | undefined {
-  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
-  return lastMissingForwards.get(normalized);
+export function contentForward(pathname: string) {
+  const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return contentForwards.get(path.toLowerCase());
 }
 
 // Finite public content gaps captured from the live sitemaps and 720h request
@@ -414,11 +407,10 @@ export const LEGACY_REDIRECTS = [
   },
 
   // Rails playlists and collections were course aliases in egghead-next.
-  // /playlists/new is retired below, so the alias skips it.
+  // Leave named playlists to the proxy and /playlists/new to the retire rule.
   {
     id: "playlist",
-    source:
-      "/playlists/:slug((?!(?:new|" + LAST_MISSING_PLAYLIST_SLUGS.join("|") + ")(?:/)?$)[^/]+)",
+    source: `/playlists/:slug((?!new$)(?!(?:${forwardedPlaylists.join("|")})/?$)[^/]+)`,
     destination: "/courses/:slug",
   },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
@@ -777,9 +769,7 @@ export function oldMailDestination(pathname: string, search: string) {
 // Next matches case-insensitively, so the proxy normalizes case siblings too.
 const proxySlashPaths = [
   "forever",
-  ...LAST_MISSING_FORWARD_PATHS.map((path) =>
-    path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),
-  ),
+  ...forwardPaths,
   ...oldMailPages,
   ...Array.from(movedPages.keys(), (path) =>
     path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),

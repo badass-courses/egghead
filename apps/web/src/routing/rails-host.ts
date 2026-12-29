@@ -1,3 +1,5 @@
+import { contentForward } from "./legacy-redirects";
+
 export const RAILS_HOST = "app.egghead.io";
 export const EGGHEAD_ORIGIN = "https://egghead.io";
 
@@ -29,7 +31,6 @@ const PAGE_REDIRECTS = new Map([
   ["/articles", "/blog"],
   ["/search", "/q"],
   ["/browse", "/q"],
-  ["/podcasts", "/podcasts"],
   ["/talks", "/talks"],
 ]);
 
@@ -62,7 +63,7 @@ export function isLegacyGiftPath(path: string) {
 
 type RailsHostRoute =
   | { kind: "serve-feed"; path: string }
-  | { kind: "redirect"; location: string; status: 301 | 307 }
+  | { kind: "redirect"; location: string; status: 301 | 307 | 308 }
   | { kind: "retire"; reason: "member-feed" | "magic-link" | "legacy-api" | "saml" }
   | { kind: "retry-webhook" }
   | { kind: "unmapped" };
@@ -83,6 +84,15 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (PUBLIC_FEEDS.has(path)) return { kind: "serve-feed", path };
   if (path === "/podcasts" || PODCAST_PAGE.test(path)) {
     return { kind: "redirect", location: EGGHEAD_ORIGIN + path, status: 307 };
+  }
+
+  const forward = contentForward(pathname);
+  if (forward) {
+    return {
+      kind: "redirect",
+      location: EGGHEAD_ORIGIN + forward.destination,
+      status: forward.status,
+    };
   }
 
   const target = canonicalPath(path);

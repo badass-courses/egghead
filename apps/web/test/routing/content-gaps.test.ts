@@ -11,11 +11,7 @@ import { z } from "zod";
 
 import nextConfig from "../../next.config";
 import { config, proxy } from "../../src/proxy";
-import {
-  CONTENT_GAP_REDIRECTS,
-  contentGapDestination,
-  lastMissingForward,
-} from "../../src/routing/legacy-redirects";
+import { CONTENT_GAP_REDIRECTS, contentGapDestination } from "../../src/routing/legacy-redirects";
 import { EGGHEAD_ORIGIN } from "../../src/routing/rails-host";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 import { readNativeRedirectGraph } from "./content-gap-native-graph";
@@ -193,7 +189,15 @@ void test("55 old courses and lessons reach their successor in one redirect", as
   }
 });
 
-void test("every finite gap is safe, matched, temporary, and non-looping", () => {
+// Only these entries also forward directly on the old host and keep the
+// public site's query. All other gaps still use the temporary fallback.
+const sharedCourses = new Map([
+  ["/courses/build-an-app-with-the-aws-cloud-development-kit", 308],
+  ["/courses/use-webpack-2-for-production-javascript-applications", 307],
+  ["/courses/use-typescript-to-develop-react-applications", 307],
+]);
+
+void test("every finite gap reaches its listed destination without a loop", () => {
   const entries = CONTENT_GAP_REDIRECTS.map(
     ({ source, destination }) => [source, destination] as const,
   );
@@ -207,16 +211,13 @@ void test("every finite gap is safe, matched, temporary, and non-looping", () =>
     const url = `https://egghead.io${source}`;
     assert.equal(unstable_doesMiddlewareMatch({ config, nextConfig, url }), true, source);
     for (const suffix of ["", "/"]) {
-      const response = proxy(new NextRequest(`${url}${suffix}?token=discard-this`));
-      const direct = lastMissingForward(source);
-      const expected = new URL(direct?.destination ?? destination, "https://egghead.io");
-      if (direct) {
-        for (const [key, value] of new URL(`${url}${suffix}?token=discard-this`).searchParams) {
-          if (!expected.searchParams.has(key)) expected.searchParams.append(key, value);
-        }
-      }
-      assert.equal(response.status, direct?.status ?? 307, source);
-      assert.equal(response.headers.get("location"), expected.href);
+      const response = proxy(new NextRequest(`${url}${suffix}?ref=mail`));
+      const status = sharedCourses.get(source);
+      assert.equal(response.status, status ?? 307, source);
+      assert.equal(
+        response.headers.get("location"),
+        `https://egghead.io${destination}${status ? "?ref=mail" : ""}`,
+      );
       assert.equal(response.headers.get("cache-control"), "no-store");
     }
   }
@@ -237,7 +238,7 @@ void test("map redirects ignore forged request origins, Host, and X-Forwarded-Ho
   }
 });
 
-void test("only the pricing gap bypasses the generic trailing-slash redirect", () => {
+void test("the pricing slash exemption only matches the exact address", () => {
   assert.equal(firstMatch(redirects, "/forever/"), undefined);
   for (const source of ["/forever-other", "/nested/forever", "/forever/other", "/nested/path"]) {
     assert.equal(firstMatch(redirects, `${source}/`)?.destination, source);
@@ -383,7 +384,16 @@ void test("the complete map respects Next-generated routes with a public-content
         headers: { host: "app.egghead.io" },
       }),
     );
-    assert.notEqual(railsResponse.status, 307, `public fallback leaked to Rails host: ${source}`);
+    const status = sharedCourses.get(source);
+    if (status) {
+      assert.equal(railsResponse.status, status, source);
+      assert.equal(
+        railsResponse.headers.get("location"),
+        EGGHEAD_ORIGIN + contentGapDestination(source),
+      );
+    } else {
+      assert.notEqual(railsResponse.status, 307, `public fallback leaked to Rails host: ${source}`);
+    }
   }
 });
 
@@ -621,7 +631,10 @@ if (graphProofBase) {
             );
             if (!firstMatch(redirects, url.pathname) && contentGapDestination(url.pathname)) {
               assert.equal(nextUrl.origin, EGGHEAD_ORIGIN);
-              assert.equal(response.status, 307);
+              assert.equal(
+                response.status,
+                sharedCourses.get(url.pathname.replace(/\/$/, "")) ?? 307,
+              );
               assert.equal(response.headers.get("cache-control"), "no-store");
             }
             locations.push(nextUrl.toString());
