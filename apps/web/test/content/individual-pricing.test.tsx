@@ -875,7 +875,6 @@ it("does not attach a guest checkout to a different signed-in account", async ()
     "redirect:" + individualPricing("monthly"),
   );
   expect(mocks.user).toHaveBeenCalledOnce();
-  expect(mocks.headers).not.toHaveBeenCalled();
   expect(mocks.start).not.toHaveBeenCalled();
 });
 

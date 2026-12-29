@@ -210,9 +210,9 @@ it("the button on the emailed page takes the lesson along wherever it sends the 
   fixture.opened.mockResolvedValue({ kind: "refused", reason: "checkout-pending" });
   expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}&error=checkout-pending`);
   fixture.link = false;
-  expect(await pressed()).toBe(`Error: redirect:/signup/checkout?expired=1${KEPT}`);
+  expect(await pressed()).toBe(`Error: redirect:/signup/checkout?expired=1&plan=annual${KEPT}`);
   expect(await continueNativeSignupCheckout(buttonForm()).catch(String)).toBe(
-    "Error: redirect:/signup/checkout?expired=1",
+    "Error: redirect:/signup/checkout?expired=1&plan=annual",
   );
   fixture.link = true;
   const errors = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -225,6 +225,22 @@ it("the button on the emailed page takes the lesson along wherever it sends the 
   expect(await pressed(without)).toBe(`Error: redirect:${PRICING}${KEPT}&error=invalid-product`);
   fixture.ready = false;
   expect(await pressed()).toBe(`Error: redirect:${PRICING}${KEPT}`);
+});
+
+it("the button takes the link's discount along too, while it holds", async () => {
+  const data = buttonForm();
+  discounted(new FormData());
+  data.set("keptDiscount", "coupon:SAVE");
+  const pressed = () => continueNativeSignupCheckout(data).catch(String);
+  fixture.opened.mockResolvedValue({ kind: "refused", reason: "checkout-pending" });
+  expect(await pressed()).toBe(`Error: redirect:${PRICING}&coupon=SAVE&error=checkout-pending`);
+  // It names no offer to pay for: that comes from the link.
+  expect(fixture.opened.mock.calls[0]?.[1]).not.toHaveProperty("discountSelection");
+  fixture.link = false;
+  const spent = "Error: redirect:/signup/checkout?expired=1&plan=annual";
+  expect(await pressed()).toBe(spent + "&coupon=SAVE");
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", "[]");
+  expect(await pressed()).toBe(spent);
 });
 
 const { startNativeSignup } = await import("../../src/app/pricing/actions");
@@ -367,7 +383,7 @@ it("an address that is no lesson is dropped, and the email or the purchase goes 
     fixture.route = { kind: "cb_new" };
     expect(await pressed()).toBe(`Error: redirect:${payment}`);
     fixture.link = false;
-    expect(await pressed()).toBe("Error: redirect:/signup/checkout?expired=1");
+    expect(await pressed()).toBe("Error: redirect:/signup/checkout?expired=1&plan=annual");
     fixture.link = true;
   });
   const asked = fixture.opened.mock.calls.map(([, selection]) => selection.returnTo);

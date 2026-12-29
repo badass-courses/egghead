@@ -1520,7 +1520,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       return {
         ...data,
         legacyIndex: { ...data.legacyIndex, lookup: async () => marked },
-        seal: { run: data.legacyIndex.newestCompletedRun, hasRunningOldPlan },
+        seal: {
+          run: data.legacyIndex.newestCompletedRun,
+          hasRunningOldPlan,
+          releasedRailsIds: async () => new Set(),
+        },
       };
     });
     const { captureDataError } = await import("../../src/inngest/subscription-billing");

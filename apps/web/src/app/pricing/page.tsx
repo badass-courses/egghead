@@ -1,7 +1,7 @@
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
-import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import { discountCountry, keptDiscount, pricesFor } from "../../subscriptions/discount-pricing";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -16,7 +16,11 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
-import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
+import {
+  discountQuery,
+  individualPlan,
+  individualPricing,
+} from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
@@ -239,6 +243,16 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   );
   const hint = query["plan"] ?? query["interval"];
   const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  // They had this price and lost their session. It ended before they were back, or it
+  // doesn't hold where they are now: the usual price has a button, this address none.
+  if (
+    query["resume"] !== undefined &&
+    (query["coupon"] ?? query["ppp"]) !== undefined &&
+    requested &&
+    country !== null &&
+    pricesFor(query, requested, country).discount === "unavailable"
+  )
+    redirect(individualPricing(requested, "resume", returnTo));
   const raw =
     query["quantity"] ?? query["seats"] ?? (query["error"] === "invalid-seats" ? "" : "2");
   const seats =
@@ -281,6 +295,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     interrupted &&
     !saysBillingElsewhere(query["error"]) &&
     query["resume"] === undefined;
+  const kept = country === null ? undefined : keptDiscount(query, requested, country);
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -377,7 +392,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
           {startAgain ? (
-            <Link className="underline" href={individualPricing(requested, "start", returnTo)}>
+            <Link
+              className="underline"
+              href={individualPricing(requested, "start", returnTo) + discountQuery(kept)}
+            >
               Back to pricing
             </Link>
           ) : null}
