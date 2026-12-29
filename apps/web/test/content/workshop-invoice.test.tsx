@@ -251,6 +251,14 @@ describe("when Stripe doesn't answer", () => {
     quiet(logged);
   });
 
+  it("orders that Stripe says are missing aren't an invoice that doesn't exist", async () => {
+    answers.orders = noSuchCharge;
+    const { text, digest } = await open();
+    expect(digest).toBeUndefined();
+    expect(text).toContain("Try again");
+    quiet(logged);
+  });
+
   it("raises an alert when the key is refused, which waiting doesn't fix", async () => {
     answers.charge = failure(403, "invalid_request_error");
     expect((await open()).text).toContain("Try again");
@@ -293,12 +301,34 @@ it.each([
   expect((await open()).text).toContain(`Status: <strong>${status}</strong>`);
 });
 
-it("a buyer without a name or a receipt, an order without a line, another currency", async () => {
+// Intl shows no decimals for ISK, UGX and HUF. Stripe counts hundredths there.
+it.each([
+  ["jpy", 5000, "JPY ¥5,000"],
+  ["isk", 25000, "ISK 250"],
+  ["ugx", 25000, "UGX 250"],
+  ["huf", 25050, "HUF 250.5"],
+  ["kwd", 25000, "KWD 25.000"],
+  ["eur", 25000, "EUR €250.00"],
+])("%s %i is %s", async (currency, amount, shown) => {
+  answers.charge = { body: { ...charge, currency, amount } };
+  const text = (await open()).text.replaceAll("\u00a0", " ");
+  expect(text.split(`>${shown}<`)).toHaveLength(4);
+});
+
+it("a mail link holds the whole name, and this site's address", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://preview.example.invalid");
+  const line = { description: "Cursor & Claude? 100% #1" };
+  answers.orders = { body: { data: [{ ...order, line_items: { data: [line] } }] } };
+  const name = "Cursor%20%26%20Claude%3F%20100%25%20%231";
+  expect((await open()).html).toContain(
+    `href="mailto:?subject=Invoice%20for%20${name}&amp;body=Invoice%20for%20${name}%20purchase%3A%20https%3A%2F%2Fpreview.example.invalid%2Fworkshop%2Finvoice%2F${ID}"`,
+  );
+});
+
+it("a buyer without a name or a receipt, an order without a line", async () => {
   answers.charge = {
     body: {
       ...charge,
-      amount: 5000,
-      currency: "jpy",
       receipt_url: null,
       billing_details: { name: null, email: ADDRESS },
     },
@@ -307,7 +337,6 @@ it("a buyer without a name or a receipt, an order without a line, another curren
   const { text } = await open();
   expect(text).toContain("Your Invoice for egghead Workshop");
   expect(text).not.toContain("Stripe Receipt");
-  expect(text).toContain("JPY ¥5,000");
   answers.charge = { body: { ...charge, description: "From the charge" } };
   expect((await open()).text).toContain("Your Invoice for From the charge");
 });

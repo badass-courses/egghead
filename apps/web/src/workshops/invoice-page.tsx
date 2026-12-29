@@ -54,11 +54,26 @@ function InvoiceUnread() {
   );
 }
 
+// How Stripe counts (docs.stripe.com/currencies). Intl can't say: for ISK, UGX and HUF it
+// shows no decimals, but Stripe sends hundredths.
+const WHOLE_UNITS = "BIF CLP DJF GNF JPY KMF KRW MGA PYG RWF VND VUV XAF XOF XPF".split(" ");
+const THOUSANDTHS = "BHD JOD KWD OMR TND".split(" ");
+
+function stripeDigits(code: string) {
+  if (WHOLE_UNITS.includes(code)) return 0;
+  return THOUSANDTHS.includes(code) ? 3 : 2;
+}
+
 function money(amount: number, currency: string) {
-  const format = new Intl.NumberFormat("en-US", { style: "currency", currency });
-  // Stripe counts in the currency's smallest unit, and a yen has none.
-  const digits = format.resolvedOptions().maximumFractionDigits ?? 2;
-  return `${currency.toUpperCase()} ${format.format(amount / 10 ** digits)}`;
+  const code = currency.toUpperCase();
+  const digits = stripeDigits(code);
+  const text = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: code,
+    maximumFractionDigits: digits,
+  }).format(amount / 10 ** digits);
+  // A currency without a sign of its own has its code there already.
+  return text.startsWith(code) ? text : `${code} ${text}`;
 }
 
 const actionClass =

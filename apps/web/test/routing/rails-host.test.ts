@@ -948,6 +948,22 @@ void describe("links to a workshop invoice", () => {
     );
   });
 
+  void test("stay on the site they were opened on", () => {
+    const before = process.env["NEXT_PUBLIC_APP_URL"];
+    process.env["NEXT_PUBLIC_APP_URL"] = "https://preview.example.invalid";
+    try {
+      const response = askOldMail("/Workshop/invoice/ch_1AbC/?utm_source=test");
+      assert.equal(response.status, 307);
+      assert.equal(
+        response.headers.get("location"),
+        "https://preview.example.invalid/workshop/invoice/ch_1AbC",
+      );
+    } finally {
+      if (before === undefined) delete process.env["NEXT_PUBLIC_APP_URL"];
+      else process.env["NEXT_PUBLIC_APP_URL"] = before;
+    }
+  });
+
   void test("let Next's own request for the page through", () => {
     for (const [query, status] of [
       ["_rsc=1", 200],

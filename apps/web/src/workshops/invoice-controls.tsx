@@ -43,12 +43,16 @@ export function InvoiceNotes() {
   }
 
   return (
-    <textarea
-      aria-label="Invoice notes"
-      className="mt-4 field-sizing-content min-h-24 w-full rounded-lg border border-[#8a7a55] bg-white p-3 text-base placeholder:text-[#5f5a4d] print:min-h-0 print:resize-none print:border-0 print:p-0 print:outline-none print:placeholder:text-transparent"
-      onChange={(event) => change(event.target.value)}
-      placeholder="Enter additional info here (optional)"
-      value={notes}
-    />
+    <>
+      <textarea
+        aria-label="Invoice notes"
+        className="mt-4 field-sizing-content min-h-24 w-full rounded-lg border border-[#8a7a55] bg-white p-3 text-base placeholder:text-[#5f5a4d] print:hidden"
+        onChange={(event) => change(event.target.value)}
+        placeholder="Enter additional info here (optional)"
+        value={notes}
+      />
+      {/* On paper a box can cut its text off. This is all of it. */}
+      <p className="mt-4 hidden break-words whitespace-pre-wrap print:block">{notes}</p>
+    </>
   );
 }
