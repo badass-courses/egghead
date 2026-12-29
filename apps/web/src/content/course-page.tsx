@@ -1,3 +1,4 @@
+import { StructuredData, courseHead } from "./page-head";
 import { isEggheadFreeMode } from "../free-mode";
 import { Suspense, type ReactNode } from "react";
 import { Container } from "@egghead/ui/container";
@@ -20,6 +21,7 @@ export async function CoursePageStatic({
 
   return (
     <Container as="main" size="wide">
+      <StructuredData page={courseHead(course)} />
       <div className="egghead-collection-lesson-layout">
         <div className="egghead-collection-lesson-main">
           <Stack gap="loose">

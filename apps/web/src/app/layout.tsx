@@ -22,6 +22,7 @@ const caveat = Caveat({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://egghead.io"),
   title: "egghead",
   description: "Courses, lessons, articles, talks, podcasts, and field notes for developers.",
 };

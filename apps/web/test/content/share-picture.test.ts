@@ -78,6 +78,10 @@ const page = (title: string, more: object = {}) => ({
   videoPosterUrl: "https://image.mux.com/PAID/thumbnail.jpg",
   instructors: [{ name: "Somebody", image: "https://example.invalid/PAID.jpg" }],
   unlisted: false,
+  people: [],
+  lessons: [],
+  family: "article",
+  state: "published",
   ...more,
 });
 const root = () => rootMetadata({ params: Promise.resolve({ slug: "a-page" }) });

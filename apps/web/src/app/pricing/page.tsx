@@ -1,3 +1,4 @@
+import { sitePage, pageMetadata, StructuredData } from "../../content/page-head";
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
@@ -6,7 +7,6 @@ import { discountCountry, keptDiscount, pricesFor } from "../../subscriptions/di
 import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
-import { SHARE_PICTURE } from "../../content/share-picture";
 import { MembershipPicker } from "./membership-picker";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
@@ -36,18 +36,8 @@ import { nativeSignupOffered } from "../../signup/native-signup-start";
 const title = "Membership pricing";
 const description = "Plans and prices for an egghead membership, for yourself or your team.";
 
-export const metadata: Metadata = {
-  title: `${title} | egghead`,
-  description,
-  alternates: { canonical: "https://egghead.io/pricing" },
-  openGraph: {
-    title,
-    description,
-    url: "https://egghead.io/pricing",
-    type: "website",
-    images: [SHARE_PICTURE],
-  },
-};
+const page = sitePage(title, description, "/pricing");
+export const metadata: Metadata = pageMetadata(page);
 
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
 
@@ -470,6 +460,7 @@ export default function PricingPage(props: PricingProps) {
       className="content-center gap-y-0 py-[clamp(2.5rem,8vh,6rem)]"
       size="narrow"
     >
+      <StructuredData page={page} />
       <Suspense
         fallback={
           <section aria-busy="true" className={subscriptionPanelClassName}>

@@ -58,6 +58,8 @@ const PICTURE =
 
 /** egghead's own picture, with the large card for X. */
 export const PICTURE_TAGS = {
+  "og:site_name": "egghead.io",
+  "twitter:site": "@eggheadio",
   "og:image": PICTURE,
   "og:image:width": "1200",
   "og:image:height": "628",

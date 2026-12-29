@@ -1,3 +1,4 @@
+import { headExcerpt } from "./head-excerpt";
 import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 
@@ -56,6 +57,7 @@ export type LessonForPage = {
   description: string;
   /** Everybody recorded as having taught it, or nobody. Never who made the row. */
   instructors: RecordedInstructor[];
+  headDescription?: string;
   body: string | null;
   duration: number | null;
   freeForever: boolean;
@@ -335,6 +337,7 @@ function lessonFromRows(input: {
     slug,
     description: excerptField(fields),
     instructors: input.instructors,
+    headDescription: headExcerpt(fields),
     body: markdownField(fields),
     duration: numberField(fields, "duration") ?? numberField(videoFields, "duration"),
     freeForever: input.freeForeverOverride ?? lessonFreeForeverFromFields(fields),

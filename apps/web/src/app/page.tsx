@@ -6,6 +6,7 @@ import { Container } from "@egghead/ui/container";
 import { cn } from "@egghead/ui/utils";
 
 import { getHomeContent, type HomeContentItem, type HomeStats } from "../content/home";
+import { sitePage, StructuredData } from "../content/page-head";
 import { SHARE_PICTURE } from "../content/share-picture";
 
 const TITLE = "egghead.io - Learn Web Development from Expert Developers";
@@ -322,6 +323,7 @@ export default async function Home() {
 
   return (
     <Container as="main" size="wide">
+      <StructuredData page={sitePage(TITLE, PREVIEW.description, "/")} />
       <Hero latestCourse={content.courses[0]} stats={content.stats} />
       <SearchForm />
       <BrowseLinks />

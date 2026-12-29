@@ -20,8 +20,7 @@ import {
   getPodcastShowBySlug,
 } from "../../../content/podcast";
 import { PodcastEpisodePageStatic } from "../../../content/podcast-page";
-import { pageRobots } from "../../../content/publication";
-import { SHARE_PICTURE } from "../../../content/share-picture";
+import { pageMetadata, lessonHead, podcastHead } from "../../../content/page-head";
 import { slugParamOrNotFound } from "../../../routing/slug-param";
 
 // Curriculum links intentionally prefetch the full page, including watched state.
@@ -81,43 +80,18 @@ export async function generateMetadata({ params }: CollectionEntryPageProps): Pr
   if (course && courseLesson) {
     const lesson = await getLessonById(courseLesson.id);
 
-    return {
-      title: `${lesson?.title ?? courseLesson.title} | ${course.title} | egghead`,
-      description: lesson?.description ?? courseLesson.description,
-      alternates: {
-        canonical: `https://egghead.io${courseLesson.canonicalPath}`,
-      },
-      robots: pageRobots(lesson),
-      openGraph: {
-        title: lesson?.title ?? courseLesson.title,
-        description: lesson?.description ?? courseLesson.description,
-        url: `https://egghead.io${courseLesson.canonicalPath}`,
-        type: "article",
-        images: [SHARE_PICTURE],
-      },
-    };
+    if (!lesson) return { title: "Content not found | egghead" };
+    return pageMetadata(
+      lessonHead(
+        lessonInRouteContext({ course, lesson, canonicalPath: courseLesson.canonicalPath }),
+        course,
+      ),
+    );
   }
 
-  const podcastShow = await getPodcastShowBySlug(collection);
-  const podcastEpisode = podcastShow ? getPodcastEpisode(podcastShow, entry) : null;
-
-  if (podcastShow && podcastEpisode) {
-    return {
-      title: `${podcastEpisode.title} | ${podcastShow.title} | egghead`,
-      description: podcastEpisode.description,
-      alternates: {
-        canonical: `https://egghead.io${podcastEpisode.canonicalPath}`,
-      },
-      openGraph: {
-        title: podcastEpisode.title,
-        description: podcastEpisode.description,
-        url: `https://egghead.io${podcastEpisode.canonicalPath}`,
-        type: "article",
-        images: [SHARE_PICTURE],
-      },
-    };
-  }
-
+  const show = await getPodcastShowBySlug(collection);
+  const episode = show ? getPodcastEpisode(show, entry) : null;
+  if (show && episode) return pageMetadata(podcastHead(episode, show));
   return {
     title: "Content not found | egghead",
   };

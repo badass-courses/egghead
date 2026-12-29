@@ -1,3 +1,4 @@
+import { StructuredData, publicHead } from "./page-head";
 import Image from "next/image";
 
 import { Container } from "@egghead/ui/container";
@@ -26,6 +27,7 @@ export async function PublicContentPage({
 
   return (
     <Container as="main" size="narrow">
+      <StructuredData page={publicHead(resource)} />
       {resource.people.length > 0 ? (
         <div className="grid grid-cols-1 gap-3">
           {header}

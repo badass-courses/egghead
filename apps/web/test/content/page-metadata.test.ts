@@ -129,7 +129,10 @@ describe("a public page has a title, a description and an address of its own", a
     expect(metadata?.description).not.toBe(general.description);
     expect(metadata?.alternates?.canonical).toBe(`https://egghead.io${route}`);
     expect(metadata?.robots).toBeUndefined();
-    if (metadata?.openGraph?.url) expect(metadata.openGraph.url).toBe(`https://egghead.io${route}`);
+    expect(metadata?.openGraph?.url).toBe(`https://egghead.io${route}`);
+    expect(metadata?.openGraph?.siteName).toBe("egghead.io");
+    expect(metadata?.twitter?.site).toBe("@eggheadio");
+    expect(general.metadataBase?.toString()).toBe("https://egghead.io/");
   });
   it.each(["title", "description"] as const)("no two have the same %s", (name) => {
     expect(new Set(pages.map(({ metadata }) => metadata?.[name])).size).toBe(PUBLIC.length);
@@ -186,7 +189,9 @@ describe("a workshop", () => {
       id: "workshop~a b",
       fields: { title: "A workshop", description: "What it's about." },
     });
-    expect(await workshopMetadata("workshop~a b")).toEqual({
+    expect(await workshopMetadata("workshop~a b")).toMatchObject({
+      openGraph: { siteName: "egghead.io", title: "A workshop" },
+      twitter: { site: "@eggheadio" },
       title: "A workshop | egghead",
       description: "What it's about.",
       alternates: { canonical: "https://egghead.io/workshops/workshop~a%20b" },

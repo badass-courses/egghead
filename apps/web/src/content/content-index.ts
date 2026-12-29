@@ -12,7 +12,7 @@ import { listedResourceSql } from "./publication";
 import { canonicalPodcastPath, collectionPath } from "./routes";
 import { pathForPublicContentFamily, type PublicContentFamily } from "./public-resource";
 import { contentResourceSlugSql } from "./resource-slug";
-import { SHARE_PICTURE } from "./share-picture";
+import { pageMetadata, sitePage } from "./page-head";
 
 export type ContentIndexFamily = "course" | "lesson" | PublicContentFamily;
 
@@ -207,22 +207,8 @@ function toContentIndexItem(
 }
 
 export function contentIndexMetadata(family: ContentIndexFamily): Metadata {
-  const config = CONTENT_INDEX_CONFIG[family];
-
-  return {
-    title: `${config.title} | egghead`,
-    description: config.description,
-    alternates: {
-      canonical: `https://egghead.io${config.canonicalPath}`,
-    },
-    openGraph: {
-      title: config.title,
-      description: config.description,
-      url: `https://egghead.io${config.canonicalPath}`,
-      type: "website",
-      images: [SHARE_PICTURE],
-    },
-  };
+  const { title, description, canonicalPath } = CONTENT_INDEX_CONFIG[family];
+  return pageMetadata(sitePage(title, description, canonicalPath));
 }
 
 export async function getContentIndex(family: ContentIndexFamily): Promise<ContentIndex> {
