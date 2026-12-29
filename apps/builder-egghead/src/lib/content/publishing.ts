@@ -86,7 +86,7 @@ async function savedIncomplete({ id, operation, warnings }: PostUpdateIncomplete
 
 const unavailable = {
   transcript: "Check get_transcript before deciding whether to save the correction again.",
-  restart: "The transcription request may have been queued. Check the video before requesting another.",
+  restart: "We couldn't prepare the transcription request. Try again.",
   read: "We couldn't read the requested content. Try again.",
   create: "We couldn't tell whether the post was created. Repeat the same call with the same idempotencyKey.",
   delete:

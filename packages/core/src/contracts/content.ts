@@ -158,7 +158,7 @@ export const createVersionedDraftContract = {
 };
 export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
 const versionScope =
-  " Version covers title, body, description and address only. Access, visibility, tags and video can change independently.";
+  " Version covers title, body, description and address only. Access, visibility, tags, video and the course lesson list and order can change independently.";
 export const readPostContract = defineContract("get_post", {
   ...common,
   description:
@@ -202,7 +202,7 @@ const transcript = Schema.Struct({ ...videoInput, transcript: Schema.String, ver
 export const getTranscriptContract = defineContract("get_transcript", {
   ...common,
   description:
-    "Read a video transcript and its version. Set timestamps to true for the editable Deepgram results.",
+    "Read a video transcript and its version. Set timestamps to true for the editable Deepgram results. If the results have no words, use redo_transcript.",
   input: Schema.Struct({ ...videoInput, timestamps: Schema.optional(Schema.Boolean) }),
   output: Schema.Struct({ ...transcript.fields, deepgramResults: Schema.optional(timedWords) }),
   annotations: read,
@@ -217,7 +217,8 @@ export const setTranscriptContract = defineContract("set_transcript", {
 });
 export const redoTranscriptContract = defineContract("redo_transcript", {
   ...common,
-  description: "Queue transcription again. The video must belong to one post you manage.",
+  description:
+    "Queue transcription again for a video linked to one post you manage. The new transcript replaces all corrections, including edits saved while it runs. Wait until it finishes before editing.",
   input: Schema.Struct(videoInput),
   output: Schema.Struct({ ...videoInput, queued: Schema.Boolean }),
   annotations: { ...write, openWorld: true },

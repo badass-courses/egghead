@@ -1976,6 +1976,15 @@ it.skipIf(!mysqlUrl)(
 		expect(await mcp('redo_transcript', video, admin)).toMatchObject({ ...video, queued: true })
 		expect(wires.job.mock.calls).toHaveLength(restarts + 2)
 		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: 'admin' })
+		wires.job.mockRejectedValueOnce(new Error('local send failure'))
+		const unconfirmed = await refusal('redo_transcript', video)
+		expect(unconfirmed).toMatchObject({
+			code: 'StoreUnavailable',
+			message: expect.stringMatching(/did not confirm.*wait.*get_transcript.*version.*redo_transcript/i),
+		})
+		expect(unconfirmed.message).toMatch(/no transcript/i)
+		expect(JSON.stringify(unconfirmed)).not.toContain('local send failure')
+		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
 		await mcp('unpublish_post', { id: series.id })
 		await mcp('unpublish_post', { id: guest.id })
 		await Promise.all(wires.later)

@@ -115,14 +115,22 @@ export async function restartTranscript(
 		await auditPosts(tx, posts, audit)
 		return id
 	})
-	await inngest.send({
-		name: VIDEO_RESOURCE_CREATED_EVENT,
-		data: {
-			videoResourceId,
-			originalMediaUrl: `https://stream.mux.com/${encodeURIComponent(playback)}/low.mp4?download=${encodeURIComponent(videoResourceId)}`,
-		},
-		user: { id: userId },
-	})
+	try {
+		await inngest.send({
+			name: VIDEO_RESOURCE_CREATED_EVENT,
+			data: {
+				videoResourceId,
+				originalMediaUrl: `https://stream.mux.com/${encodeURIComponent(playback)}/low.mp4?download=${encodeURIComponent(videoResourceId)}`,
+			},
+			user: { id: userId },
+		})
+	} catch {
+		throw new ContentFailure({
+			code: 'StoreUnavailable',
+			message: 'The queue did not confirm the transcription. Wait a few minutes and call get_transcript. ' +
+				'If the version is unchanged or there is still no transcript, call redo_transcript again.',
+		})
+	}
 	return { videoResourceId, queued: true }
 }
 
