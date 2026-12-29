@@ -1,5 +1,6 @@
 import 'server-only'
 
+import { isDeepStrictEqual } from 'node:util'
 import { isListedResource } from '@egghead/core/publication'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
@@ -22,7 +23,14 @@ import { getCoursesForPost } from '@/lib/posts/read'
 import { siteAccess } from '@/lib/posts/site-access'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
-import { entriesFilter, oldEntry, removeOldEntries, writeOldEntry } from './old-entries'
+import {
+	entriesFilter,
+	kindOf,
+	oldEntry,
+	type Placed,
+	removeOldEntries,
+	writeOldEntry,
+} from './old-entries'
 import {
 	TypesenseInstructorSchema,
 	SearchPostFields,
@@ -37,8 +45,13 @@ import {
  */
 export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	if (usesCourseBuilderIndex()) {
-		await refreshPostInTypeSense(post.id)
-		if (post.fields.postType === 'course') await refreshCourseChildren(post.id)
+		// Its lessons too when the course itself didn't get in everywhere.
+		await eachInTurn([
+			() => refreshPostInTypeSense(post.id),
+			...(post.fields.postType === 'course'
+				? [() => refreshCourseChildren(post.id)]
+				: []),
+		])
 		return
 	}
 	requireIndexOpen()
@@ -266,7 +279,7 @@ async function removeEntries(post: Post, kept?: string) {
 
 /** Takes a post out of search, also when its row is gone. */
 export async function removePostFromTypeSense(post: Post) {
-	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id)
+	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id, post)
 	requireIndexOpen()
 	await removeEntries(post)
 }
@@ -538,11 +551,17 @@ async function removePost(
 	}
 }
 
+type PostRow = Placed & { type: string }
+
 /** One of the indexes a post is in. */
 type Index = {
-	/** Reads what belongs there now and gives the write for it, or null for nothing. */
-	prepare: (id: string) => Promise<(() => Promise<unknown>) | null>
-	remove: (id: string) => Promise<unknown>
+	/** The row as it is now, and what belongs in the index for it: null for nothing. */
+	prepare: (id: string) => Promise<{
+		row?: PostRow
+		next: { entry: object; write: () => Promise<unknown> } | null
+	}>
+	/** `gone` is what the post was, for when its row can't say that any more. */
+	remove: (id: string, gone?: PostRow) => Promise<unknown>
 }
 
 /** The new collection, once there is one. */
@@ -550,8 +569,10 @@ async function stagedIndex(): Promise<Index> {
 	const collection = await stagedCollection()
 	return {
 		prepare: async (id) => {
-			const document = await searchDocument(id)
-			return document && (() => collection.documents().upsert(document))
+			const entry = await searchDocument(id)
+			return {
+				next: entry && { entry, write: () => collection.documents().upsert(entry) },
+			}
 		},
 		remove: (id) => removePost(collection, id),
 	}
@@ -561,8 +582,8 @@ async function stagedIndex(): Promise<Index> {
 const oldIndex: Index = {
 	prepare: async (id) => {
 		const row = await searchRow(id)
-		if (!row || !publicResource(row)) return null
-		const lesson = row.fields?.postType === 'lesson'
+		if (!row || !publicResource(row)) return { row, next: null }
+		const lesson = kindOf(row.fields) === 'lesson'
 		const [courses, access, children] = await Promise.all([
 			lesson ? parentCourses(id) : [],
 			siteAccess([row]),
@@ -572,20 +593,21 @@ const oldIndex: Index = {
 			({ resource }) => resource?.type === 'videoResource' && !resource.deletedAt,
 		)?.resource
 		const duration = video?.fields?.duration
-		const prepared = await oldEntry(row, {
+		const entry = await oldEntry(row, {
 			access: access.get(id),
 			courses,
 			duration: typeof duration === 'number' ? duration : undefined,
 		})
-		return () => writeOldEntry(row, prepared)
+		return { row, next: { entry, write: () => writeOldEntry(row, entry) } }
 	},
 	// By its numbers, so from the row, also when that is deleted. An imported row has
 	// none, and its entry isn't ours to touch.
-	remove: async (id) => {
-		const row = await db.query.contentResource.findFirst({
-			where: eq(contentResource.id, id),
-			columns: { id: true, type: true, fields: true },
-		})
+	remove: async (id, gone) => {
+		const row =
+			(await db.query.contentResource.findFirst({
+				where: eq(contentResource.id, id),
+				columns: { id: true, type: true, fields: true },
+			})) ?? gone
 		if (!row || row.type === 'post') await removeOldEntries(row ?? { id, fields: null })
 	},
 }
@@ -594,12 +616,12 @@ const oldIndex: Index = {
  * Both, so that neither gets older when search moves from one to the other. One
  * that fails doesn't keep the other from its turn, and the caller hears of it.
  */
-async function refreshIndexes(id: string) {
+async function refreshIndexes(id: string, gone?: PostRow) {
 	requireIndexOpen()
 	const staged = process.env.BUILDER_TYPESENSE_STAGED_COLLECTION?.trim()
 	const results = await Promise.allSettled([
-		refreshCurrentPost(id, async () => oldIndex),
-		...(staged ? [refreshCurrentPost(id, stagedIndex)] : []),
+		refreshCurrentPost(id, async () => oldIndex, gone),
+		...(staged ? [refreshCurrentPost(id, stagedIndex, gone)] : []),
 	])
 	const failed = results.flatMap((result, i) =>
 		result.status === 'rejected'
@@ -618,47 +640,71 @@ async function refreshIndexes(id: string) {
 	throw first.reason
 }
 
+/** As they go over the wire. What comes back can have its keys in another order. */
+const sameEntry = (one: object, other: object) =>
+	isDeepStrictEqual(JSON.parse(JSON.stringify(one)), JSON.parse(JSON.stringify(other)))
+
 async function refreshCurrentPost(
 	id: string,
 	open: () => Promise<Index>,
+	gone?: PostRow,
 	retries = 1,
 ): Promise<void> {
 	const index = await open()
+	let { row = gone, next } = await index.prepare(id)
+
 	async function removeAndRecheck() {
-		await index.remove(id)
+		await index.remove(id, row)
 		// Another worker may have published while our delete was in flight.
 		// Rebuild from the latest row without queuing behind this refresh.
 		if (!(await isPublicPost(id))) return
 		if (retries === 0)
 			throw new Error('Post changed again during search refresh')
-		await refreshCurrentPost(id, open, retries - 1)
+		await refreshCurrentPost(id, open, row, retries - 1)
 	}
 
-	const write = await index.prepare(id)
-	// Parent lookups can overlap an unpublish in another worker.
-	if (!write || !(await isPublicPost(id))) return removeAndRecheck()
-
-	try {
-		await write()
-	} finally {
-		// A timed-out write may have landed. Verify even on failure and
-		// remove the hit if we can no longer confirm public visibility.
+	// Remove the hit if we can no longer confirm public visibility.
+	async function staysPublic() {
 		const visible = await isPublicPost(id).catch(async (error: unknown) => {
 			await removeAndRecheck()
 			throw error
 		})
 		if (!visible) await removeAndRecheck()
+		return visible
+	}
+
+	// Parent lookups can overlap an unpublish in another worker.
+	if (!next || !(await isPublicPost(id))) return removeAndRecheck()
+
+	for (let rewrites = 2; ; rewrites--) {
+		try {
+			await next.write()
+		} catch (error) {
+			// A timed-out write may have landed. Verify even on failure.
+			await staysPublic()
+			throw error
+		}
+		if (!(await staysPublic())) return
+		// Another worker may have saved since we read. If ours landed last, search would
+		// keep what the post was before, say "Free" on a lesson for members.
+		const now = await index.prepare(id)
+		row = now.row ?? row
+		if (!now.next) return removeAndRecheck()
+		if (sameEntry(next.entry, now.next.entry)) return
+		if (rewrites === 0)
+			throw new Error('Post changed again during search refresh')
+		next = now.next
 	}
 }
 
 const refreshes = new Map<string, Promise<void>>()
 
 /** Serialize reads and writes per CB ID in this worker, including deletes. */
-export async function refreshPostInTypeSense(id: string) {
+export async function refreshPostInTypeSense(id: string, gone?: PostRow) {
 	if (!usesCourseBuilderIndex()) return
 	const previous = refreshes.get(id) ?? Promise.resolve()
 	// A failed refresh still reports to its caller without blocking a replay.
-	const run = () => refreshIndexes(id)
+	const run = () => refreshIndexes(id, gone)
 	const current = previous.then(run, run)
 	refreshes.set(id, current)
 	try {
@@ -676,6 +722,20 @@ async function childrenOf(parentId: string) {
 		),
 		with: { resource: true },
 	})
+}
+
+/** One that fails doesn't keep the others from their turn. The first failure is thrown. */
+async function eachInTurn(steps: (() => Promise<unknown>)[]) {
+	const failures: { error: unknown }[] = []
+	for (const step of steps) {
+		try {
+			await step()
+		} catch (error) {
+			failures.push({ error })
+		}
+	}
+	const [first] = failures
+	if (first) throw first.error
 }
 
 /** After course or section edits, rebuild canonical lesson paths by CB ID. */
@@ -696,7 +756,7 @@ export async function refreshCourseChildren(parentId: string) {
 					: [],
 			),
 		)
-		for (const id of ids) await refreshPostInTypeSense(id)
+		await eachInTurn([...ids].map((id) => () => refreshPostInTypeSense(id)))
 	} catch (error) {
 		console.error(
 			JSON.stringify({

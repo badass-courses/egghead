@@ -12,10 +12,10 @@ function reads(filter: string) {
       const [wanted, types] = [list(ids), list(kinds)];
       return (entry: Entry) => wanted.includes(entry.id) && types.includes(String(entry["type"]));
     }
-    const [, slugs] = /^slug:=\[(`[\w~`, -]+`)\]$/.exec(part) ?? [];
-    if (!slugs) throw new Error(`can't read ${part}`);
-    const wanted = list(slugs);
-    return (entry: Entry) => wanted.includes(String(entry["slug"]));
+    const [, key, values] = /^(id|slug):=\[(`[\w~`, -]+`)\]$/.exec(part) ?? [];
+    if (!key || !values) throw new Error(`can't read ${part}`);
+    const wanted = list(values);
+    return (entry: Entry) => wanted.includes(String(entry[key]));
   });
   return (entry: Entry) => parts.some((part) => part(entry));
 }

@@ -56,8 +56,8 @@ const { removePostFromTypeSense, upsertPostToTypeSense } = await import("@/lib/t
 
 /** Its own id is a number too, so by that alone only kinds the old site didn't number like it. */
 const OWN =
-  "(id:=[`1`] && type:=[article, podcast]) || " +
-  "(id:=[`post_1`] && type:=[article, campaign, case-study, lesson, playlist, podcast, post, success-story, talk, tip])";
+  "(id:=[`1`] && type:=[article, campaign, case-study, podcast, post, success-story]) || " +
+  "(id:=[`post_1`] && type:=[article, campaign, case-study, podcast, post, success-story, lesson, playlist, talk, tip])";
 const LESSON = 10;
 const PLAYLIST = 20;
 /** Without this, the driver reads the column as the server's local time. */
@@ -282,7 +282,7 @@ describe("the teacher in search", () => {
   });
 
   it("isn't taken from another kind with the same number", async () => {
-    inSearch("10", "podcast");
+    inSearch("10", "playlist");
     inSearch("podcast_10", "podcast");
     expect(await save()).toMatchObject({ instructor_name: "Post Owner" });
   });
@@ -400,7 +400,7 @@ it.each([
   await upsertPostToTypeSense(post({ state }), action);
   expect(mocks.remove.mock.calls).toEqual([
     [
-      `(id:=[\`10\`, \`lesson_10\`, \`talk_10\`, \`tip_10\`] && type:=[lesson, talk, tip]) || ${OWN}`,
+      `(id:=[\`10\`, \`lesson_10\`, \`talk_10\`, \`tip_10\`] && type:=[lesson, talk, tip]) || (id:=[\`10\`] && type:=[podcast]) || ${OWN}`,
     ],
   ]);
   expect(mocks.upsert).not.toHaveBeenCalled();
@@ -452,9 +452,9 @@ describe("taking a post out of search", () => {
 
   // These have the very id, but are of another kind.
   it.each([
-    ["lesson", { "10": "podcast", "20": "lesson", "1": "lesson" }],
+    ["lesson", { "10": "playlist", "20": "lesson", "1": "lesson" }],
     ["course", { "10": "playlist", "20": "course", "1": "playlist" }],
-    ["article", { "10": "podcast", "20": "talk", "1": "talk" }],
+    ["article", { "10": "playlist", "20": "talk", "1": "talk" }],
     ["podcast", { "10": "article", "20": "podcast", "1": "lesson" }],
   ])("a %s that goes leaves another kind with its number", async (postType, theirs) => {
     put(Object.entries(theirs));
@@ -470,6 +470,10 @@ describe("taking a post out of search", () => {
         await removePostFromTypeSense(post({ postType, ...BOTH }));
         expect(entries()).toEqual(Object.fromEntries(others));
       }
+      // The old site's own podcasts are never under the bare number.
+      put([["10", "podcast"]]);
+      await removePostFromTypeSense(post({ postType, ...BOTH }));
+      expect(entries()).toEqual(Object.fromEntries(others));
       put([...everything, ["10", "talk"], ["20", "playlist"], ["1", "article"]]);
       await upsertPostToTypeSense(post({ postType, state: "draft", ...BOTH }), "save");
       expect(entries()).toEqual(Object.fromEntries(others));

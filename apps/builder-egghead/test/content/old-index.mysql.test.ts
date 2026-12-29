@@ -45,6 +45,8 @@ const wires = vi.hoisted(() => {
       throw new Error("Rails is gone");
     }),
     stagedOffline: false,
+    beforeStaged: async () => {},
+    beforeQuery: async (_sql: string) => {},
   };
 });
 vi.mock("server-only", () => ({}));
@@ -67,6 +69,7 @@ vi.mock("@/lib/typesense/client", () => ({
         documents: (id?: string) => ({
           upsert: async (document: { id: string }) => {
             if (wires.stagedOffline) throw new Error("staged is down");
+            await wires.beforeStaged();
             staged.set(document.id, document);
           },
           delete: async () => {
@@ -92,6 +95,7 @@ vi.mock("@planetscale/database", () => {
       private readonly held?: PoolConnection,
     ) {}
     async execute(sql: string, params: unknown[], options: { as: string }) {
+      await wires.beforeQuery(sql);
       const query = { sql, values: params, rowsAsArray: options.as === "array" };
       const [result] = await (this.held ?? pool).query(query);
       return Array.isArray(result)
@@ -164,6 +168,14 @@ const shown = (id: string) => {
     type: String(type),
   });
 };
+/** The next write is slow: before it lands, `meanwhile` happens. */
+function slowWrite(meanwhile: () => Promise<unknown>) {
+  const write = old.upsert.getMockImplementation();
+  old.upsert.mockImplementationOnce(async (written) => {
+    await meanwhile();
+    await write?.(written);
+  });
+}
 /** The same mode as before the switch. It asks Rails, so only what it takes out is tried here. */
 const goBack = () => {
   vi.stubEnv("BUILDER_CB_INDEX", undefined);
@@ -222,6 +234,8 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
     old = fakeOldIndex();
     staged.clear();
     wires.stagedOffline = false;
+    wires.beforeStaged = async () => {};
+    wires.beforeQuery = async () => {};
     log = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const table of ["ContentResource", "ContentResourceResource", "ContentContribution", "ContentResourceTag"])
       await pool.query(`DELETE FROM egghead_${table}`);
@@ -247,6 +261,9 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       // The number of a lesson that is somebody else's.
       ["a new lesson whose id is all digits", "post_12345", {}, "post_12345", "lesson"],
       ["an article whose id is all digits", "post_12345", { postType: "article" }, "12345", "article"],
+      ["a case study whose id is all digits", "12345", { postType: "case-study" }, "12345", "case-study"],
+      ["a story whose id is all digits", "post_12345", { postType: "success-story" }, "12345", "success-story"],
+      ["a tip with a number", "post_abcde", { postType: "tip", eggheadLessonId: 10 }, "10", "tip"],
     ])("is found again for %s, in both modes", async (_, id, fields, expected, type) => {
       const others = [
         ["podcast_10", "podcast"],
@@ -261,7 +278,8 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await refreshPostInTypeSense(id);
       expect(ids()).toEqual([...before, expected].toSorted());
       expect(entry(expected)).toMatchObject({ type, externalId: id.replace("post_", "") });
-      expect(shown(expected)?.href).toBe(`/slug-of-${id}`);
+      // egghead.io's search leaves tips out.
+      expect(shown(expected)?.href).toBe(type === "tip" ? undefined : `/slug-of-${id}`);
 
       await change(id, { state: "draft" });
       await refreshPostInTypeSense(id);
@@ -308,6 +326,95 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await change("cuid", { state: "draft" });
       await refreshPostInTypeSense("cuid");
       expect([...old.entries.values()]).toEqual([before]);
+    });
+
+    it.each([
+      ["a course", "post_abcde", { postType: "course", eggheadPlaylistId: 20 }, "20", "lesson", "playlist_20"],
+      ["a lesson", "post_abcde", { eggheadLessonId: 10 }, "10", "playlist", "lesson_10"],
+      ["an article", "post_12345", { postType: "article" }, "12345", "lesson", "post_12345"],
+    ])("leaves somebody else's where %s would go", async (_, id, fields, place, theirs, next) => {
+      inSearch({ id: place, type: theirs, slug: "theirs" });
+      const before = structuredClone(entry(place));
+      await insert(id, fields);
+      for (const _ of ["first", "second"]) {
+        await refreshPostInTypeSense(id);
+        expect(ids()).toEqual([place, next].toSorted());
+        expect(entry(place)).toEqual(before);
+      }
+      await change(id, { state: "draft" });
+      await refreshPostInTypeSense(id);
+      expect([...old.entries.values()]).toEqual([before]);
+
+      // The other mode finds it there too.
+      await change(id, { state: "published" });
+      await refreshPostInTypeSense(id);
+      goBack();
+      await removePostFromTypeSense(await postOf(id));
+      expect([...old.entries.values()]).toEqual([before]);
+      vi.stubEnv("BUILDER_CB_INDEX", "true");
+
+      // Once that is free, it's the usual one again.
+      await refreshPostInTypeSense(id);
+      old.entries.delete(place);
+      await refreshPostInTypeSense(id);
+      expect(ids()).toEqual([place]);
+    });
+
+    it("isn't made when somebody else has the only one there is", async () => {
+      inSearch({ id: "12345", type: "lesson", slug: "theirs" });
+      const before = structuredClone(entry("12345"));
+      await insert("12345", { postType: "case-study" });
+      await expect(refreshPostInTypeSense("12345")).rejects.toThrow("No free place");
+      expect([...old.entries.values()]).toEqual([before]);
+      await change("12345", { state: "draft" });
+      await refreshPostInTypeSense("12345");
+      expect([...old.entries.values()]).toEqual([before]);
+      await change("12345", { state: "published", postType: "something-new" });
+      await expect(refreshPostInTypeSense("12345")).rejects.toThrow("No free place");
+    });
+
+    it("follows a podcast that becomes an article", async () => {
+      inSearch({ id: "podcast_10", type: "podcast" });
+      await insert("post_abcde", { postType: "podcast", eggheadLessonId: 10 });
+      await refreshPostInTypeSense("post_abcde");
+      expect(ids()).toEqual(["10", "podcast_10"]);
+      await change("post_abcde", { postType: "article" });
+      await refreshPostInTypeSense("post_abcde");
+      expect(ids()).toEqual(["abcde", "podcast_10"]);
+    });
+
+    it("goes with a post that has a number and no row any more", async () => {
+      const id = await insert("post_abcde", { eggheadLessonId: 10 });
+      const post = await postOf(id);
+      const drop = () => pool.query("DELETE FROM egghead_ContentResource WHERE id = ?", [id]);
+      await refreshPostInTypeSense(id);
+      inSearch({ id: "lesson_10", type: "lesson" });
+      await drop();
+      // An imported one never was ours to take out.
+      await removePostFromTypeSense({ ...post, type: "lesson" });
+      expect(ids()).toEqual(["10", "lesson_10"]);
+      await removePostFromTypeSense(post);
+      expect(ids()).toEqual([]);
+
+      // The same when the row goes while a save is on its way.
+      await insert(id, { eggheadLessonId: 10 });
+      slowWrite(drop);
+      await refreshPostInTypeSense(id);
+      expect(old.upsert).toHaveBeenCalledTimes(2);
+      expect(ids()).toEqual([]);
+
+      // And when it goes just before the second look, the only one that reads the credits.
+      await insert(id, { eggheadLessonId: 10 });
+      slowWrite(async () => {
+        wires.beforeQuery = async (sql) => {
+          if (!sql.includes("egghead_ContentContribution")) return;
+          wires.beforeQuery = async () => {};
+          await drop();
+        };
+      });
+      await refreshPostInTypeSense(id);
+      expect(old.upsert).toHaveBeenCalledTimes(3);
+      expect(ids()).toEqual([]);
     });
 
     it("goes with a post that is deleted, and with one whose row is gone", async () => {
@@ -437,6 +544,58 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       expect(shown("10")).toMatchObject({ title: "Renamed", href: "/renamed~abcde", durationSeconds: 125 });
     });
 
+    it("keeps what only one of its entries knew", async () => {
+      const known = { type: "lesson", slug: "slug-of-post_abcde" };
+      inSearch({ id: "10", ...known });
+      inSearch({
+        id: "lesson_10",
+        ...known,
+        path: "/lessons/slug-of-post_abcde",
+        duration: 125,
+        published_at_timestamp: PUBLISHED / 1000,
+      });
+      await insert("post_abcde", { eggheadLessonId: 10 });
+      await refreshPostInTypeSense("post_abcde");
+      expect(ids()).toEqual(["10"]);
+      expect(entry("10")).toMatchObject({
+        path: "/lessons/slug-of-post_abcde",
+        duration: 125,
+        published_at_timestamp: PUBLISHED,
+      });
+    });
+
+    it("a lesson with odd values in its fields", async () => {
+      await insert("post_abcde", {
+        postType: null,
+        publishedAt: "",
+        published_at: "soon",
+        body: 5,
+        description: {},
+        image: false,
+        primaryTagId: 1,
+        podcastShowSlug: 2,
+      });
+      await refreshPostInTypeSense("post_abcde");
+      expect(shown("abcde")).toMatchObject({ type: "lesson", title: "Title of post_abcde" });
+      expect(entry("abcde").published_at_timestamp).toBeUndefined();
+    });
+
+    it("a lesson although its entry, or another one of the teacher's, has odd values", async () => {
+      const odd = { duration: "long", published_at_timestamp: "then", path: 5 };
+      await insert("cuid", { slug: "older-lesson" }, "lesson");
+      await credit("cuid", "ada", "instructor");
+      inSearch({ id: "lesson_9", type: "lesson", slug: "older-lesson", instructor_name: 5, ...odd });
+      inSearch({ id: "abcde", type: "lesson", slug: 5, ...odd });
+      await insert("post_abcde", {});
+      await credit("post_abcde", "ada");
+      await refreshPostInTypeSense("post_abcde");
+      expect(shown("abcde")).toMatchObject({
+        href: "/slug-of-post_abcde",
+        instructor: { name: "Ada Teacher" },
+        durationSeconds: null,
+      });
+    });
+
     it("follows the course: its name, and leaving it", async () => {
       await insert("post_cours", { postType: "course", title: "The course", slug: "the-course" });
       await insert("post_abcde", {});
@@ -560,6 +719,95 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await refreshPostInTypeSense("post_abcde");
       expect(shown("abcde")).toMatchObject({ title: "Title of post_abcde", instructor: null });
       expect(log).toHaveBeenCalledWith("Post post_abcde has a teacher without a name");
+    });
+  });
+
+  describe("when two save at once", () => {
+    it("ends with the later one, although the earlier one lands last", async () => {
+      vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+      await insert("post_abcde", { access: "free", isProContent: false });
+      const later = () => change("post_abcde", { access: "pro", isProContent: true });
+      slowWrite(later);
+      await refreshPostInTypeSense("post_abcde");
+      expect(shown("abcde")?.free).toBe(false);
+      expect(old.upsert).toHaveBeenCalledTimes(2);
+
+      await change("post_abcde", { access: "free", isProContent: false });
+      await refreshPostInTypeSense("post_abcde");
+      expect(staged.get("post_abcde")?.["freeForever"]).toBe(true);
+      wires.beforeStaged = async () => {
+        wires.beforeStaged = async () => {};
+        await later();
+      };
+      await refreshPostInTypeSense("post_abcde");
+      expect(staged.get("post_abcde")?.["freeForever"]).toBe(false);
+    });
+
+    it("has one entry when the later one changed the kind", async () => {
+      await insert("post_abcde", { eggheadLessonId: 10 });
+      slowWrite(async () => {
+        await change("post_abcde", { postType: "article" });
+        inSearch({ id: "abcde", type: "article" });
+      });
+      await refreshPostInTypeSense("post_abcde");
+      expect(ids()).toEqual(["abcde"]);
+      expect(entry("abcde").title).toBe("Title of post_abcde");
+    });
+
+    it("has one entry when the other one made its own after ours was read", async () => {
+      await insert("post_abcde", { eggheadLessonId: 10 });
+      slowWrite(async () => inSearch({ id: "abcde", type: "article" }));
+      await refreshPostInTypeSense("post_abcde");
+      expect(ids()).toEqual(["10"]);
+    });
+
+    it("says so when it never comes to rest, and not over the time of the save", async () => {
+      await insert("post_abcde", {});
+      let round = 0;
+      for (const _ of [1, 2, 3]) slowWrite(() => change("post_abcde", { title: `Title ${++round}` }));
+      await expect(refreshPostInTypeSense("post_abcde")).rejects.toThrow("changed again");
+      expect(old.upsert).toHaveBeenCalledTimes(3);
+      await pool.query("UPDATE egghead_ContentResource SET createdAt = NULL, updatedAt = NULL");
+      await refreshPostInTypeSense("post_abcde");
+      expect(old.upsert).toHaveBeenCalledTimes(4);
+      expect(entry("abcde").title).toBe("Title 3");
+    });
+  });
+
+  describe("a course's lessons", () => {
+    beforeEach(async () => {
+      await insert("post_cours", { postType: "course", title: "The course", slug: "the-course" });
+      for (const [position, id] of ["post_abcde", "post_fghij", "post_klmno"].entries()) {
+        await insert(id, {});
+        await link("post_cours", id, position);
+      }
+    });
+    const courses = () =>
+      ["abcde", "fghij", "klmno"].map((id) => old.entries.get(id)?.["belongs_to_resource_title"]);
+
+    it("follow it in this index while the new collection is down", async () => {
+      vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+      wires.stagedOffline = true;
+      const course = await postOf("post_cours");
+      await expect(upsertPostToTypeSense(course, "publish")).rejects.toThrow("staged is down");
+      expect(entry("cours").title).toBe("The course");
+      expect(courses()).toEqual(["The course", "The course", "The course"]);
+    });
+
+    it("follow it although one of them, or the course itself, fails", async () => {
+      const write = old.upsert.getMockImplementation();
+      const course = await postOf("post_cours");
+      for (const [broken, expected] of [
+        ["abcde", [undefined, "The course", "The course"]],
+        ["cours", ["The course", "The course", "The course"]],
+      ] as const) {
+        old.upsert.mockImplementation(async (written) => {
+          if (written.id === broken) throw new Error(`${broken} is broken`);
+          await write?.(written);
+        });
+        await expect(upsertPostToTypeSense(course, "save")).rejects.toThrow(`${broken} is broken`);
+        expect(courses()).toEqual(expected);
+      }
     });
   });
 

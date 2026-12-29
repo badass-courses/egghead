@@ -15,7 +15,7 @@ import { z } from 'zod'
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
 
 /** What says where a post can be: its id and its numbers from Rails. */
-type Placed = {
+export type Placed = {
 	id: string
 	fields: {
 		postType?: unknown
@@ -30,18 +30,9 @@ const ownId = (id: string) => id.split('_').pop() ?? id
 /** Rails numbered everything, so an own id of digits only can be somebody else's. */
 const looksNumbered = (id: string) => /^\d+$/.test(ownId(id))
 
-const KINDS = [
-	'article',
-	'campaign',
-	'case-study',
-	'lesson',
-	'playlist',
-	'podcast',
-	'post',
-	'success-story',
-	'talk',
-	'tip',
-]
+/** Rails numbered none of these like a post's own id, so digits are safe with them. */
+const OWN_KINDS = ['article', 'campaign', 'case-study', 'podcast', 'post', 'success-story']
+const KINDS = [...OWN_KINDS, 'lesson', 'playlist', 'talk', 'tip']
 
 /**
  * Where a post can be in the old index: by its number from Rails, also under the
@@ -63,14 +54,15 @@ function searchEntries({ id, fields }: Placed) {
 		...numbered(fields?.eggheadLessonId, ['lesson', 'talk', 'tip']),
 		// One made in the builder is under its lesson's number. The old site's own are
 		// all called `podcast_10`, and aren't it.
-		...(fields?.postType === 'podcast' && fields.eggheadLessonId
+		...(fields?.eggheadLessonId
 			? [{ kinds: ['podcast'], ids: [`${fields.eggheadLessonId}`] }]
 			: []),
 		...numbered(fields?.eggheadPlaylistId, ['playlist']),
 		...(looksNumbered(id)
 			? [
-					{ kinds: ['article', 'podcast'], ids: [ownId(id)] },
-					{ kinds: KINDS, ids: [id] },
+					{ kinds: OWN_KINDS, ids: [ownId(id)] },
+					// Only digits as a whole: then nothing tells it from somebody's number.
+					...(id === ownId(id) ? [] : [{ kinds: KINDS, ids: [id] }]),
 				]
 			: [{ kinds: KINDS, ids: [ownId(id)] }]),
 	]
@@ -88,26 +80,36 @@ export function entriesFilter(post: Placed, kept?: string) {
 		.join(' || ')
 }
 
-/** Its number from Rails if it has one of its kind, so that a save finds the entry it had. */
-function entryId({ id, fields }: Placed, kind: string) {
-	const number =
-		kind === 'course'
-			? fields?.eggheadPlaylistId
-			: ['lesson', 'podcast', 'talk'].includes(kind) && fields?.eggheadLessonId
-	if (number) return `${number}`
-	return looksNumbered(id) && !['article', 'podcast'].includes(kind) ? id : ownId(id)
+/**
+ * The id to write under. Its number from Rails if it has one of its kind, so that a
+ * save finds the entry it had, else its own. A write goes by the id alone, so where
+ * somebody else's entry is, it's the next one that `searchEntries` finds again.
+ */
+async function entryId(post: Placed, type: string, ours: Known[]) {
+	const places = searchEntries(post)
+		.filter(({ kinds }) => kinds.includes(type))
+		.flatMap(({ ids }) => ids)
+	for (const id of places) {
+		if (ours.some((entry) => entry.id === id)) return id
+		if (!(await entriesOf(`id:=[\`${id}\`]`)).length) return id
+	}
+	throw new Error(`No free place in search for post ${post.id} of type ${type}`)
 }
 
 const oldIndex = () => createTypesenseClient().collections(getTypesenseCollectionName())
 
-/** What a save keeps of the entry that is there. The import wrote more than we know. */
+/**
+ * What a save keeps of the entry that is there. The import wrote more than we know.
+ * An odd value is as good as none: it must not keep a post, or another one, from
+ * being saved.
+ */
 const KnownEntry = z.object({
 	id: z.string(),
-	slug: z.string().nullish(),
-	path: z.string().nullish(),
-	duration: z.number().nullish(),
-	published_at_timestamp: z.number().nullish(),
-	instructor_name: z.string().nullish(),
+	slug: z.string().nullish().catch(undefined),
+	path: z.string().nullish().catch(undefined),
+	duration: z.number().nullish().catch(undefined),
+	published_at_timestamp: z.number().nullish().catch(undefined),
+	instructor_name: z.string().nullish().catch(undefined),
 	instructor: z.unknown().optional(),
 })
 type Known = z.infer<typeof KnownEntry>
@@ -136,17 +138,20 @@ type Post = Placed & {
 	tags: { tagId: string; tag: { deletedAt?: Date | null; fields: Record<string, unknown> | null } | null }[]
 }
 
+/** What a post is. Without a mark it's a lesson, like in the editor. */
+export const kindOf = (fields: Placed['fields']) =>
+	typeof fields?.postType === 'string' && fields.postType ? fields.postType : 'lesson'
+
 const EntryFields = z.object({
 	title: z.string().min(1),
 	slug: z.string().min(1),
-	postType: z.string().default('lesson'),
-	body: z.string().nullish(),
-	description: z.string().nullish(),
-	image: z.string().nullish(),
-	primaryTagId: z.string().nullish(),
-	podcastShowSlug: z.string().nullish(),
-	publishedAt: z.coerce.date().nullish(),
-	published_at: z.coerce.date().nullish(),
+	body: z.string().nullish().catch(undefined),
+	description: z.string().nullish().catch(undefined),
+	image: z.string().nullish().catch(undefined),
+	primaryTagId: z.string().nullish().catch(undefined),
+	podcastShowSlug: z.string().nullish().catch(undefined),
+	publishedAt: z.coerce.date().nullish().catch(undefined),
+	published_at: z.coerce.date().nullish().catch(undefined),
 })
 
 const textOf = (value: unknown) => (typeof value === 'string' ? value : '')
@@ -220,12 +225,16 @@ type Context = {
  */
 export async function oldEntry(post: Post, { access, courses, duration }: Context) {
 	const fields = EntryFields.parse(post.fields)
-	const { postType: kind, slug, title } = fields
-	const id = entryId(post, kind)
+	const { slug, title } = fields
+	const kind = kindOf(post.fields)
+	// The old index calls courses that.
+	const type = kind === 'course' ? 'playlist' : kind
 	const found = await entriesOf(entriesFilter(post))
-	// Its own entry first. Before that, it may have been another kind.
+	const id = await entryId(post, type, found)
+	// Its own entry first. Before that, it may have been another kind. The others go
+	// afterwards, so what only they know is kept too.
 	const entries = found.toSorted((a, b) => Number(b.id === id) - Number(a.id === id))
-	const [known] = entries
+	const kept = <T>(read: (entry: Known) => T) => entries.map(read).find(Boolean) || undefined
 	const teacher = await teacherOf(post, entries)
 	const primary = post.tags.find(({ tagId }) => tagId === fields.primaryTagId)?.tag
 	const primaryTag = EntryTag.safeParse(primary)
@@ -233,14 +242,14 @@ export async function oldEntry(post: Post, { access, courses, duration }: Contex
 	const [course] = courses
 	const written = fields.publishedAt ?? fields.published_at
 	const published =
-		known?.published_at_timestamp ??
+		kept((entry) => entry.published_at_timestamp) ??
 		written?.getTime() ??
 		(kind === 'article' ? post.createdAt?.getTime() : undefined)
 	const address =
 		kind === 'podcast' && fields.podcastShowSlug
 			? `/${fields.podcastShowSlug}/${slug}`
 			: `/${slug}`
-	const entry = {
+	return {
 		id,
 		externalId: ownId(post.id),
 		title,
@@ -249,9 +258,8 @@ export async function oldEntry(post: Post, { access, courses, duration }: Contex
 		summary: fields.description ?? undefined,
 		description: fields.body ?? undefined,
 		// The teacher's feed uses it as the entry's id.
-		path: (known?.slug === slug && known.path) || address,
-		// The old index calls courses that.
-		type: kind === 'course' ? 'playlist' : kind,
+		path: kept((entry) => entry.slug === slug && entry.path) || address,
+		type,
 		// Search says "Free" by this one.
 		...(access && { access_state: access }),
 		image: fields.image || textOf(post.tags[0]?.tag?.fields?.image_url),
@@ -260,9 +268,10 @@ export async function oldEntry(post: Post, { access, courses, duration }: Contex
 			.filter(Boolean),
 		...(primaryTag.success && { primary_tag: primaryTag.data }),
 		...(primaryImage && { primary_tag_image_url: primaryImage }),
-		duration: (duration && Math.round(duration)) || (known?.duration ?? undefined),
+		duration: (duration && Math.round(duration)) || kept((entry) => entry.duration),
 		...(published && { published_at_timestamp: inMilliseconds(published) }),
-		updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
+		// Never the time of now: `refreshCurrentPost` compares two of these.
+		updated_at_timestamp: (post.updatedAt ?? post.createdAt)?.getTime(),
 		belongs_to_resource: course?.eggheadPlaylistId ?? null,
 		belongs_to_resource_title: course?.title ?? '',
 		belongs_to_resource_slug: course?.slug ?? '',
@@ -278,16 +287,19 @@ export async function oldEntry(post: Post, { access, courses, duration }: Contex
 		instructor_name: teacher?.instructor_name ?? undefined,
 		instructor: teacher?.instructor ?? undefined,
 	}
-	return { entry, others: found.some((other) => other.id !== id) }
 }
 
-/** Puts it in. Only then the entries go that it had before, so it's never missing. */
+/**
+ * Puts it in. Only then the entries go that it had before, so it's never missing.
+ * Every time, also when there were none: another save may have made one since.
+ */
 export async function writeOldEntry(
 	post: Placed,
-	{ entry, others }: Awaited<ReturnType<typeof oldEntry>>,
+	entry: Awaited<ReturnType<typeof oldEntry>>,
 ) {
 	await oldIndex().documents().upsert(entry)
-	if (others) await oldIndex().documents().delete({ filter_by: entriesFilter(post, entry.id) })
+	const filter_by = entriesFilter(post, entry.id)
+	if (filter_by) await oldIndex().documents().delete({ filter_by })
 }
 
 export async function removeOldEntries(post: Placed) {
