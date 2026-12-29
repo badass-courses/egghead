@@ -15,7 +15,8 @@ import { signIn, signOut } from "../../server/auth";
 import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
 import { LoginErrorAlert } from "./login-error";
-import { membershipLogin, plansFromSignIn } from "../../subscriptions/individual-pricing";
+import { discountCountry, plansFromSignIn } from "../../subscriptions/discount-pricing";
+import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
 export const maxDuration = 300;
@@ -228,7 +229,10 @@ async function AccountState({
           {isMembershipApex() ? (
             <p className="text-sm text-muted-foreground">
               We only send a link to an address that has an account. New to egghead?{" "}
-              <Link className="underline" href={plansFromSignIn(callbackUrl)}>
+              <Link
+                className="underline"
+                href={plansFromSignIn(callbackUrl, discountCountry(requestHeaders))}
+              >
                 See membership plans
               </Link>
               .

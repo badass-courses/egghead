@@ -2194,6 +2194,9 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   coupon. With neither parameter, `sale` applies automatically when configured
   for the plan.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
+  After an error, on the way through sign-in and behind an emailed link, the address
+  keeps the choice (`keptDiscount`). It does so only while the choice holds for that
+  plan. Once it doesn't, the buyer sees the usual price.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
   Expiry is a UTC epoch second or null. It closes new sessions at that second.
   Keep the coupon valid for accepted orders. Use only coupons approved for

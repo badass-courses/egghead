@@ -1,7 +1,7 @@
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
-import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import { discountCountry, keptDiscount, pricesFor } from "../../subscriptions/discount-pricing";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -16,7 +16,11 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
-import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
+import {
+  discountQuery,
+  individualPlan,
+  individualPricing,
+} from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
@@ -281,6 +285,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     interrupted &&
     !saysBillingElsewhere(query["error"]) &&
     query["resume"] === undefined;
+  const kept = country === null ? undefined : keptDiscount(query, requested, country);
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -377,7 +382,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
           {startAgain ? (
-            <Link className="underline" href={individualPricing(requested, "start", returnTo)}>
+            <Link
+              className="underline"
+              href={individualPricing(requested, "start", returnTo) + discountQuery(kept)}
+            >
               Back to pricing
             </Link>
           ) : null}
