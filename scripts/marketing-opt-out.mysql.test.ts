@@ -1,3 +1,4 @@
+import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
@@ -46,7 +47,11 @@ const person = {
 
 const db = drizzle(pool);
 const marketingKey = "synthetic-marketing";
-const all = () => db.select().from(marketingOptOut);
+const all = () =>
+  db
+    .select()
+    .from(marketingOptOut)
+    .where(sql`kind <> 'key'`);
 const event = {
   source: "synthetic",
   eventId: "first",
@@ -111,6 +116,12 @@ void test("refuse on either empty or unreadable list, unverified data, missing k
   assert.equal(await maySendMarketing(person), false);
   await pool.query(ddl("marketing/migrations/0001-marketing-opt-out.sql"));
   assert.equal(await maySendMarketing(person), false);
+  await assert.rejects(saveMarketingOptOut(db, { ...event, ...person }), (e) => numberOnly(e, 0));
+  assert.match(String(warnings.mock.calls.at(-1)?.arguments), /alert=marketing-save/);
+  assert.deepEqual(await all(), []);
+  warnings.mock.resetCalls();
+  await db.insert(marketingOptOut).values(markerRow(marketingKey));
+  assert.equal(await maySendMarketing(person), false);
   delete process.env["EGGHEAD_MARKETING_LIST_VERIFIED"];
   await saveMarketingOptOut(db, { ...event, email: "unrelated@example.invalid" });
   assert.equal((await all()).length, 1);
@@ -148,9 +159,34 @@ void test("refuse on either empty or unreadable list, unverified data, missing k
     await suppressionHmac("gone@example.invalid", key),
   ]);
   assert.equal(await maySendMarketing(person), true);
-  assert.equal(warnings.mock.callCount(), 12);
+  assert.equal(warnings.mock.callCount(), 11);
   for (const { arguments: args } of warnings.mock.calls)
     assert.match(String(args), /^marketing_refused count=1 alert=marketing-[a-z-]+$/);
+});
+
+void test("a changed marker or whitespace stops mail, save and confirmation", async (t) => {
+  const warnings = t.mock.method(console, "error", () => {});
+  const before = await all();
+  try {
+    await mapInOrder(["wrong", " " + marketingKey, marketingKey + "\n"], async (value) => {
+      process.env["EGGHEAD_MARKETING_HMAC_KEY"] = value;
+      assert.equal(await maySendMarketing(person), false);
+      await assert.rejects(saveMarketingOptOut(db, { ...person, ...event, eventId: "new" }), (e) =>
+        numberOnly(e, 0),
+      );
+      await assert.rejects(
+        endMarketingOptOut(db, {
+          email: "unrelated@example.invalid",
+          rowIds: before.map((r) => r.id),
+          clickId: "later",
+        }),
+      );
+      assert.match(String(warnings.mock.calls.at(-1)?.arguments), /alert=marketing-save/);
+    });
+  } finally {
+    process.env["EGGHEAD_MARKETING_HMAC_KEY"] = marketingKey;
+  }
+  assert.deepEqual(await all(), before);
 });
 
 void test("any single open identifier wins, even on a second contact, and only the named rows end", async () => {

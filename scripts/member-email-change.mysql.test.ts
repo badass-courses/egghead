@@ -2,6 +2,7 @@
 // before, during and after its write. Creates and drops its own loopback
 // *_test schema from the live-schema fixture and the reviewed sign-up DDL.
 // MEMBER_EMAIL_CHANGE_MYSQL_URL=mysql://root@127.0.0.1:3306/ pnpm member:email-change:mysql-test
+import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -2615,6 +2616,19 @@ void test("release moves earlier refusals with the member and keeps later ones o
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('original',?,'address',?,'test','2020-01-01')",
       [eventDigest("test", "early"), address],
     );
+    await assert.rejects(change(fake, who));
+    await db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(key)]);
+    const approved = await change(fake, who);
+    await db.query("UPDATE egghead_MarketingOptOut SET identifier='?' WHERE kind='key'");
+    await assert.rejects(change(fake, who));
+    await db.execute("UPDATE egghead_MarketingOptOut SET identifier=? WHERE kind='key'", [
+      markerRow("different").identifier,
+    ]);
+    await assert.rejects(change(fake, who));
+    await assert.rejects(approved.apply());
+    await db.execute("UPDATE egghead_MarketingOptOut SET identifier=? WHERE kind='key'", [
+      markerRow(key).identifier,
+    ]);
     await (await change(fake, who)).apply();
     const copies = () =>
       readRows(

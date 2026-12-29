@@ -71,7 +71,7 @@ jobs:
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \
               "apps/web/src/marketing/**" \
-              "scripts/marketing-opt-out.mysql.test.ts" \
+              "scripts/marketing-*" \
               "apps/web/src/signup/**" \
               "scripts/legacy-identity-index*" \
               "scripts/legacy-identity-seal.ts" \

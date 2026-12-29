@@ -1,4 +1,6 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { checkMarker } from "../apps/web/src/marketing/marker";
+import { drizzle } from "drizzle-orm/mysql2";
 import { z } from "zod";
 import type { Connection } from "mysql2/promise";
 import { eventDigest, marketingEnabled, marketingKey } from "../apps/web/src/marketing/opt-out";
@@ -17,6 +19,7 @@ export async function releaseMarketing(
     if (approved !== undefined) refuseChange("PLAN_MISMATCH");
     return undefined;
   }
+  await checkMarker(drizzle(db), marketingKey(), approved !== undefined);
   const lock = approved !== undefined ? " FOR UPDATE" : "";
   const address = await suppressionHmac(email, marketingKey());
   const members = await select(

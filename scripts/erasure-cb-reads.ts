@@ -1,3 +1,4 @@
+import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
@@ -479,7 +480,7 @@ export async function lockPrimaryRows(
   return result;
 }
 export async function targeted(input: {
-  marketingKey?: string | undefined;
+  marketingKey: string | undefined;
   db: Db;
   columns: Column[];
   id: string;
@@ -562,6 +563,19 @@ export async function targeted(input: {
   if (columns.some((c) => c.table === marketing) !== Boolean(marketingKey))
     refuse("MARKETING_LIST_UNAVAILABLE");
   if (marketingKey) {
+    if (
+      lock &&
+      !markerMatches(
+        await queryRows(
+          db,
+          markerSql + " FOR SHARE",
+          [],
+          deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+        ),
+        marketingKey,
+      )
+    )
+      refuse("MARKETING_LIST_UNAVAILABLE");
     const email = data["egghead_User"]?.[0]?.["email"];
     const addresses = [...match.rawEmails, ...(typeof email === "string" ? [email] : [])];
     const hashes = await Promise.all(
@@ -574,7 +588,7 @@ export async function targeted(input: {
     const expand = async (offset: number, round: number): Promise<void> => {
       if (offset === found.length) return;
       if (round === 16) refuse("MARKETING_PROFILE_READ_LIMIT");
-      const next = found.slice(offset);
+      const next = found.slice(offset).filter((row) => row["kind"] !== "key");
       await read(
         marketing,
         "id",

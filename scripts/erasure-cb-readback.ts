@@ -97,6 +97,7 @@ export const anchorsOnly = (data: Snapshot): Snapshot => ({
 // readback: checking -> pending (budget, no cleanup) | failed (drift) | clean.
 // Resume uses the authenticated plan and fresh read-only source proof. It never writes DB rows.
 export async function finishReadback(input: {
+  marketingKey: string | undefined;
   plan: ReadbackPlan;
   key: string;
   source: string;
@@ -329,6 +330,7 @@ export async function finishReadback(input: {
         // A fresh full scan supplies current reference keys, never a stale SQL email predicate.
         const scope: Discovery = remaining;
         after = await targeted({
+          marketingKey: input.marketingKey,
           db: input.getDb(),
           columns,
           id: held.id,

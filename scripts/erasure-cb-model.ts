@@ -725,7 +725,7 @@ export async function buildPlan(input: {
       selected.set(hit.table, current);
     }
     const marketing = "egghead_MarketingOptOut";
-    const stops = snapshot[marketing] ?? [];
+    const stops = (snapshot[marketing] ?? []).filter((row) => row["kind"] !== "key");
     const keepHashes = new Set<Row>();
     if (marketingKey) {
       const verified = addressByBlock.get(hmac);

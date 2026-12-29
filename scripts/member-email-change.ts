@@ -25,6 +25,8 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
+import { checkMarker } from "../apps/web/src/marketing/marker";
+import { marketingEnabled, marketingKey } from "../apps/web/src/marketing/opt-out";
 import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
@@ -106,6 +108,7 @@ export async function planChange(
   await db.beginTransaction();
   let database: DatabaseFacts;
   try {
+    if (marketingEnabled()) await checkMarker(drizzle(db), marketingKey());
     database = await readDatabase(db, id, move);
   } finally {
     await db.rollback();
@@ -251,6 +254,7 @@ export async function applyChange(
   },
 ) {
   const { db, stripe } = deps;
+  if (marketingEnabled()) await checkMarker(drizzle(db), marketingKey());
   const { plan, receipt } = input;
   const undo = receipt !== null;
   const move = await moveFor(deps, input.request, undo);

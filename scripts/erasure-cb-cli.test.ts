@@ -1,3 +1,4 @@
+import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -3056,7 +3057,14 @@ void test("late payload pages are scanned without loading unrelated progress int
     assert.ok(discovery.hits.some((hit) => hit.key["resourceId"] === "resource-0500"));
     const match = discovery.matches.get("target");
     assert.ok(match);
-    const data = await targeted({ db: f.db, columns, id: "target", match, discovery });
+    const data = await targeted({
+      marketingKey: undefined,
+      db: f.db,
+      columns,
+      id: "target",
+      match,
+      discovery,
+    });
     // Only the matched payload key is loaded for review, never all 501 other-person rows.
     assert.equal(data["egghead_ResourceProgress"]?.length, 1);
   }));
@@ -5375,6 +5383,7 @@ void test("unindexed relation reads lock only exact primary keys, not unrelated 
     await f.db.beginTransaction();
     try {
       const locked = await targeted({
+        marketingKey: undefined,
         db: f.db,
         columns,
         id: "target",
@@ -5407,7 +5416,16 @@ void test("expired monotonic read/write/readback budgets refuse before any state
       match = discovery.matches.get("target");
     assert.ok(match);
     await assert.rejects(
-      targeted({ db: f.db, columns, id: "target", match, discovery, lock: true, deadlineAt: -1 }),
+      targeted({
+        marketingKey: undefined,
+        db: f.db,
+        columns,
+        id: "target",
+        match,
+        discovery,
+        lock: true,
+        deadlineAt: -1,
+      }),
       /TRANSACTION_READ_BUDGET_EXCEEDED/,
     );
     const change = { table: "egghead_User", key: { id: "target" }, before: {}, set: null };
@@ -5435,6 +5453,7 @@ void test("Account-email candidate, unmapped text hit, bounded pagination and im
     const match = discovered.matches.get("target");
     assert.ok(match);
     const data = await targeted({
+      marketingKey: undefined,
       db: f.db,
       columns,
       id: "target",
@@ -5485,6 +5504,7 @@ for (const phase of ["initial", "apply-initial", "preflight", "deleted-readback"
     fixture(async (f) => {
       await addCleanSubject(f);
       await refreshEvidence(f);
+      if (phase === "held-readback") await addMarketingList(f);
       if (phase === "held-readback")
         await f.db.query("UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'");
       let injected = false;
@@ -7258,6 +7278,11 @@ void test("CLI native request under a subject filter: a selected native subject 
 
 async function marketingTarget(f: Awaited<ReturnType<typeof setup>>) {
   const native = await nativeTarget(f);
+  await addMarketingList(f);
+  return native;
+}
+
+async function addMarketingList(f: Awaited<ReturnType<typeof setup>>) {
   Object.assign(f.env, {
     EGGHEAD_MARKETING_OPT_OUT: "true",
     EGGHEAD_MARKETING_HMAC_KEY: "synthetic-marketing",
@@ -7268,8 +7293,8 @@ async function marketingTarget(f: Awaited<ReturnType<typeof setup>>) {
       "utf8",
     ),
   );
+  await f.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow("synthetic-marketing")]);
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
-  return native;
 }
 
 void test("marketing erasure needs an exact block, keeps a lost address as a hash and leaves another member’s copy alone", async () =>
@@ -7300,7 +7325,7 @@ void test("marketing erasure needs an exact block, keeps a lost address as a has
     assert.deepEqual(
       await queryRows(
         f.db,
-        "SELECT identifier,originalId FROM egghead_MarketingOptOut ORDER BY id",
+        "SELECT identifier,originalId FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id",
       ),
       [
         { identifier: "other", originalId: "one" },
@@ -7356,9 +7381,29 @@ void test("marketing erasure stops if another connection changes a refusal after
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), [
       { id: "target" },
     ]);
-    assert.deepEqual(await queryRows(f.db, "SELECT endingKey FROM egghead_MarketingOptOut"), [
-      { endingKey: "confirmed" },
-    ]);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT endingKey FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+      [{ endingKey: "confirmed" }],
+    );
+  }));
+
+void test("marketing erasure refuses a wrong key, whitespace or a missing marker", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    const refused = (value: string) =>
+      assert.rejects(
+        runCli(
+          [...f.args, "--out", f.out],
+          { ...f.env, EGGHEAD_MARKETING_HMAC_KEY: value },
+          { http: emptyHttp, emit: f.emit },
+        ),
+        (error: unknown) =>
+          error instanceof ErasureError && error.code === "MARKETING_LIST_UNAVAILABLE",
+      );
+    await refused("wrong");
+    await refused("synthetic-marketing\n");
+    await f.db.query("DELETE FROM egghead_MarketingOptOut WHERE kind='key'");
+    await refused("synthetic-marketing");
   }));
 
 void test("marketing erasure refuses a present table with the switch off", async () =>
@@ -7428,7 +7473,10 @@ void test("marketing erasure holds a shared event whose profile owner is unknown
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
     assert.deepEqual(
       (
-        await queryRows(f.db, "SELECT identifier FROM egghead_MarketingOptOut ORDER BY identifier")
+        await queryRows(
+          f.db,
+          "SELECT identifier FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY identifier",
+        )
       ).map((r) => r["identifier"]),
       ["other", "other", "other-contact", "other-contact"],
     );
@@ -7447,7 +7495,7 @@ void test("marketing erasure detaches an original mailbox and its confirmation",
     await f.dry();
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
-    const [row] = await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut");
+    const [row] = await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key'");
     assert.equal(row?.["identifier"], lost);
     assert.notEqual(row?.["eventKey"], "event");
     assert.equal(row?.["endingKey"], null);
@@ -7502,7 +7550,10 @@ void test("marketing erasure follows a directly linked profile to its separate r
     await f.dry();
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
-    const rows = await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut ORDER BY id");
+    const rows = await queryRows(
+      f.db,
+      "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id",
+    );
     assert.deepEqual(
       rows.map((r) => r["id"]),
       ["eight", "four", "six"],
@@ -7627,7 +7678,10 @@ void test("marketing erasure rechecks a second profile owner added after the pla
       }),
       2,
     );
-    assert.equal((await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut")).length, 4);
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'")).length,
+      4,
+    );
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), [
       { id: "target" },
     ]);
@@ -7749,7 +7803,8 @@ void test("marketing erasure after signup copies a late refusal leaves the previ
     } finally {
       process.env = previous;
     }
-    const rows = () => queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut ORDER BY id");
+    const rows = () =>
+      queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id");
     const before = await rows();
     assert.ok(before.some((row) => row["identifier"] === "target" && row["originalId"]));
     const keep = new Set(["previous", await suppressionHmac(current, "synthetic-marketing")]);
@@ -7763,6 +7818,10 @@ void test("marketing erasure after signup copies a late refusal leaves the previ
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
     assert.deepEqual(await rows(), expected);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT identifier FROM egghead_MarketingOptOut WHERE kind='key'"),
+      [{ identifier: markerRow("synthetic-marketing").identifier }],
+    );
   }));
 
 void test("marketing erasure of a released mailbox's new holder preserves the previous member and their current address", async () =>
@@ -7779,14 +7838,14 @@ void test("marketing erasure of a released mailbox's new holder preserves the pr
     );
     const before = await queryRows(
       f.db,
-      "SELECT * FROM egghead_MarketingOptOut WHERE id <> 'old' ORDER BY id",
+      "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key' AND id <> 'old' ORDER BY id",
     );
     assert.equal(before.length, 2);
     await f.dry();
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
     assert.deepEqual(
-      await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut ORDER BY id"),
+      await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id"),
       before,
     );
   }));

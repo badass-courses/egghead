@@ -1,4 +1,5 @@
 // Operator-only maintenance CLI. There is no production permission or application import.
+import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
@@ -618,7 +619,10 @@ export async function runCli(
     env["EGGHEAD_MARKETING_OPT_OUT"] === "true" ? env["EGGHEAD_MARKETING_HMAC_KEY"] : undefined;
   if (
     env["EGGHEAD_MARKETING_OPT_OUT"] === "true" &&
-    (!marketingKey?.trim() || marketingKey === key)
+    (!marketingKey ||
+      marketingKey.trim() !== marketingKey ||
+      key.trim() !== key ||
+      marketingKey === key)
   )
     refuse("MARKETING_LIST_UNAVAILABLE");
   const raw = z.string().min(1).parse(env["ERASURE_CB_DATABASE_URL"]);
@@ -828,6 +832,8 @@ export async function runCli(
       columns.some((column) => column.table === "egghead_MarketingOptOut") !== Boolean(marketingKey)
     )
       refuse("MARKETING_LIST_UNAVAILABLE");
+    if (marketingKey && !markerMatches(await queryRows(db, markerSql), marketingKey))
+      refuse("MARKETING_LIST_UNAVAILABLE");
     // Index key custody before any read: refuses with a fixed code, never skips.
     const legacyIndex = await legacyIndexAccess(db, columns, env, key);
     if (recordKey) {
@@ -866,6 +872,7 @@ export async function runCli(
       const append = async (event: unknown) =>
         writeFile(out, JSON.stringify(event) + "\n", { flag: "a", mode: 0o600 });
       return await finishReadback({
+        marketingKey,
         plan: saved,
         key,
         legacyIndex,
