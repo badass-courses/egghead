@@ -187,6 +187,8 @@ it("looks at every event of an invoice, in whatever order they come", async () =
   const { result, names } = await check(world([before, odd], gone).deps);
   expect(result.missing).toEqual([{ invoiceId: "in_a", reason: "unread" }]);
   expect(names).toContain("look again 1");
+  // One that makes it ours settles it.
+  expect(await missing(world([odd, after]).deps)).toEqual(["in_a:no-row"]);
 });
 
 it("looks at a payment on two mornings, also when one run is missed as the clocks go back", async () => {
@@ -345,8 +347,9 @@ it("names one of our plans when nobody knows any more who billed it", async () =
 
 it("reads the plan of an invoice in Stripe's newer shape", async () => {
   const parent = { subscription_details: { subscription: "sub_a" } };
-  const { deps } = world([payment("a", AFTER, { subscription: undefined, parent })]);
+  const { deps, invoice } = world([payment("a", AFTER, { subscription: undefined, parent })]);
   expect(await missing(deps)).toEqual(["in_a:no-row"]);
+  expect(invoice).toHaveBeenCalledOnce();
 });
 
 it("names every one of them, 40 in a line, with ids only", async () => {
