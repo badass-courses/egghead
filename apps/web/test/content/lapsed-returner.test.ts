@@ -30,6 +30,7 @@ import {
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
+import { EndedPlanUnreadError } from "../../src/subscriptions/pilot";
 
 const now = Date.UTC(2026, 11, 21);
 type Hit = { railsUserId: string; hasLiveRailsSubscription: boolean };
@@ -271,6 +272,44 @@ it("fulfilment asks routing again: Rails alive since the start refuses the paid 
   );
   // Per buyer: still lapsed clears, alive again refuses.
   expect(outcomes).toEqual([false, true, false, true]);
+});
+it("sealed, an old plan that can't be read leaves the billing check unanswered, start and fulfilment", async () => {
+  const sealed = (hasRunningOldPlan: () => Promise<boolean>, account: object) =>
+    Object.assign(
+      readers({
+        hits: [{ railsUserId: "105", hasLiveRailsSubscription: true }],
+        completedAt: 0,
+        ...account,
+      }),
+      {
+        seal: {
+          run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
+          hasRunningOldPlan,
+        },
+      },
+    );
+  const ask = (buyer: typeof guest | typeof signedIn, account: object, old: boolean | null) =>
+    checkoutBilling(stripeWith([railsPlan]), email, buyer, {
+      now,
+      readers: () =>
+        sealed(async () => {
+          if (old === null) throw new EndedPlanUnreadError("plans", null);
+          return old;
+        }, account),
+    });
+  await Promise.all(
+    (
+      [
+        [guest, {}],
+        [signedIn, own],
+      ] as const
+    ).map(async ([buyer, account]) => {
+      expect(await ask(buyer, account, false)).toBe("lapsed");
+      expect(await ask(buyer, account, true)).toEqual({ refused: "stripe-history" });
+      // Not a refusal: the start asks to try again, and a paid order is sent again.
+      await expect(ask(buyer, account, null)).rejects.toThrow(EndedPlanUnreadError);
+    }),
+  );
 });
 it("an ended plan that still owes refuses with its own reason, without asking routing", async () => {
   const stripe = stripeWith([railsPlan]);

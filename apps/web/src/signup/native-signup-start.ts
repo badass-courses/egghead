@@ -64,9 +64,10 @@ type HeldReason = RailsRouteReason | "account_moved" | "intent_store_missing";
 /** A member was moved off this address, or paid here and moved since. */
 const MOVED: ReadonlySet<HeldReason> = new Set(["former_address", "account_moved"]);
 
-/** These pass once we fix something, so trying again later makes sense. */
+/** These pass on their own or once we fix something, so trying again later makes sense. */
 const UNAVAILABLE: ReadonlySet<HeldReason> = new Set([
   "index_unavailable",
+  "old_plan_unread",
   "flag_off",
   "intent_store_missing",
 ]);
