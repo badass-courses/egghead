@@ -176,6 +176,8 @@ const membershipStatements = new Set([
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
   // An address an operator moved a member off never starts a second account.
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
+  // With the index sealed: who left an address that was opened to somebody else since.
+  "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released' AND u.legacyRailsUserId IS NOT NULL",
   // The daily sweep of expired email-limit markers (send-marker-sweep.ts).
   "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?",
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?) and `egghead_VerificationToken`.`expires` < ?)",

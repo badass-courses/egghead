@@ -219,7 +219,12 @@ type Fake = {
   /** This process's key fingerprint; defaults to the run's. */
   keyFingerprint?: string;
   /** The seal setting is there: the load it names, and whether an old plan runs. */
-  seal?: { run: CompletedRun | null; oldPlan?: boolean | "unread" };
+  seal?: {
+    run: CompletedRun | null;
+    oldPlan?: boolean | "unread";
+    /** Rails ids of members who left the address before it was opened again. */
+    released?: readonly string[] | "unread";
+  };
 };
 
 function fakeReaders(fake: Fake) {
@@ -234,6 +239,11 @@ function fakeReaders(fake: Fake) {
           calls.push(`old-plan ${emailNormalized} ${railsUserId}`);
           if (seal.oldPlan === "unread") throw new EndedPlanUnreadError("plans", null);
           return seal.oldPlan ?? false;
+        },
+        releasedRailsIds: async () => {
+          calls.push("released");
+          if (seal.released === "unread") throw new Error("released read failed");
+          return new Set(seal.released ?? []);
         },
       },
     }),
@@ -702,6 +712,41 @@ void test("sealed, the mark asks whether the old plan still runs, and is no answ
   const two = await marked(true, { hits: [hit(1, true), hit(2)] });
   assert.deepEqual(two.result, { kind: "rails", reason: "ambiguous_index" });
   assert.equal(askedAboutPlan(two.calls), false);
+});
+
+void test("sealed, a row whose member left a released address is no hit, and its mark asks nothing", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const run = daysAgo(400);
+  const at = (hits: Fake["hits"], released: readonly string[] | "unread") =>
+    route({ run, seal: { run, oldPlan: true, released }, ...(hits && { hits }) });
+  const theirs = await at([hit(1, true)], ["1"]);
+  assert.deepEqual(theirs.result, { kind: "cb_new" });
+  assert.equal(askedAboutPlan(theirs.calls), false);
+  // Somebody else's row at the same address still counts, with its mark.
+  assert.deepEqual((await at([hit(1, true), hit(2)], ["1"])).result, {
+    kind: "cb_link",
+    railsUserId: hit(2).railsUserId,
+  });
+  assert.deepEqual((await at([hit(2, true)], ["1"])).result, {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  // An address the index doesn't have costs no second read.
+  assert.ok(!(await at([], ["1"])).calls.includes("released"));
+  assert.equal(log.mock.callCount(), 0);
+  // Unread, the row could be anybody's: closed.
+  assert.deepEqual((await at([hit(1)], "unread")).result, {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments),
+    [['[egghead-subscriptions] alert=signup-index-unavailable {"cause":"lookup_failed"}']],
+  );
+  // Nothing sealed: the next load still moves the row, so nobody is asked.
+  const foreign = await route({ seal: { run: null, released: ["1"] }, hits: [hit(1)] });
+  assert.deepEqual(foreign.result, { kind: "cb_link", railsUserId: hit(1).railsUserId });
+  assert.ok(!foreign.calls.includes("released"));
 });
 
 void test("sealed, an old plan that can't be read is no answer: an email says try again, a payment is retried", async () => {

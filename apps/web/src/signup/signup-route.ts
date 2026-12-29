@@ -105,6 +105,9 @@ export type SignupRouteReaders = {
       readonly emailNormalized: string;
       readonly railsUserId: RailsUserId;
     }) => Promise<boolean>;
+    /** Rails ids of the members an operator moved off this address and released it
+     * from, unless they have it again. */
+    readonly releasedRailsIds: (emailNormalized: string) => Promise<ReadonlySet<string>>;
   };
 };
 
@@ -191,11 +194,12 @@ export async function readIndex(
     if (run.keyFingerprint !== (await readers.legacyIndex.keyFingerprint()))
       return { kind: "unavailable", cause: "key_mismatch" };
     failure = "lookup_failed";
-    return {
-      kind: "hits",
-      hits: await readers.legacyIndex.lookup(emailNormalized, run.seq),
-      sealed,
-    };
+    const hits = await readers.legacyIndex.lookup(emailNormalized, run.seq);
+    if (!sealed || !readers.seal || hits.length === 0) return { kind: "hits", hits, sealed };
+    // No load comes any more to take a member off the address they left. Once it is
+    // somebody else's, their row says nothing about whoever has it now.
+    const released = await readers.seal.releasedRailsIds(emailNormalized);
+    return { kind: "hits", hits: hits.filter((hit) => !released.has(hit.railsUserId)), sealed };
   } catch {
     // Only the stage is safe to report. Driver errors can include query values.
     return { kind: "unavailable", cause: failure };
@@ -316,6 +320,7 @@ export function resolvePaidSignupRoute(
 
 const presence = z.array(z.object({ present: z.literal(1) }));
 const storedEmails = z.array(z.object({ email: z.string() }));
+const releasedMembers = z.array(z.object({ railsUserId: z.string(), email: z.string() }));
 
 /**
  * MySQL readers over one CB connection or pool. Keys come from `process.env`.
@@ -354,6 +359,28 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
               const { hasRunningOldPlan } = await import("./old-plan");
               return hasRunningOldPlan(input);
             },
+            releasedRailsIds: (emailNormalized) =>
+              guarded("former_address_read_failed", async () => {
+                const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+                if (!key) throw new Error("Suppression key is missing");
+                const [rows] = await client
+                  .query(
+                    "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released' AND u.legacyRailsUserId IS NOT NULL",
+                    [await suppressionHmac(emailNormalized, key)],
+                  )
+                  .catch((error: unknown) => {
+                    // Before the reviewed DDL there are no recorded changes.
+                    if (isMissingTableError(error)) return [[]];
+                    throw error;
+                  });
+                return new Set(
+                  releasedMembers
+                    .parse(rows)
+                    // Moved back since: the row is theirs again.
+                    .filter((member) => !storedEmailIs(member.email, emailNormalized))
+                    .map((member) => member.railsUserId),
+                );
+              }),
           },
         }),
     isSuppressed: (emailNormalized) =>

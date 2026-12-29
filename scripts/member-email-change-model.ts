@@ -145,7 +145,13 @@ export type DatabaseFacts = {
   readonly suppressed: boolean;
   readonly toReserved: boolean;
   readonly checkoutOpen: boolean;
-  readonly rails: "none" | "moved" | "first" | "conflict" | "unavailable";
+  /** `account`: the index is sealed and says nothing against this member's own link. */
+  readonly rails: "none" | "moved" | "first" | "conflict" | "unavailable" | "account";
+  /** The identity index is sealed: no load will ever move an address in it again. */
+  readonly sealed: boolean;
+  /** Other Rails accounts the index has at either address, and how many of them have
+   * an account here. */
+  readonly otherRailsAccounts: { readonly found: number; readonly here: number };
   readonly accounts: readonly z.infer<typeof linkedAccount>[];
   readonly mappedCustomers: readonly string[];
   readonly counts: {
@@ -174,6 +180,9 @@ export const planSchema = z.strictObject({
   toHmac: hmac,
   target: hmac,
   live: z.boolean(),
+  /** Judged with the identity index sealed. Left out when it wasn't: a receipt from
+   * before keeps its hash. */
+  sealed: z.literal(true).optional(),
   /** The Rails import already moved the account; the rest still has to follow. */
   accountAlreadyMoved: z.boolean(),
   railsUserId: z.string().nullable(),
@@ -279,6 +288,7 @@ export function draftPlan(
   return {
     format: PLAN_FORMAT,
     ...input,
+    ...(database.sealed ? { sealed: true as const } : {}),
     undo: move.undo,
     userId: move.userId,
     fromHmac: move.fromHmac,
