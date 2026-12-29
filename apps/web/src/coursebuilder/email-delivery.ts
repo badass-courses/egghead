@@ -163,7 +163,8 @@ async function askForLift(address: string, request: PostmarkRequest) {
       postmarkRequest({ Suppressions: [{ EmailAddress: address }] }, request),
     );
     const { ok, status } = response;
-    if (!ok) return status >= 500 || status === 408 ? "unanswered" : "refused";
+    // 429 is too many requests at once, so it says nothing about this address either.
+    if (!ok) return status >= 500 || status === 408 || status === 429 ? "unanswered" : "refused";
     const [answer] = LiftAnswer.parse(await response.json()).Suppressions;
     return answer.Status === "Deleted" ? "lifted" : "refused";
   } catch {

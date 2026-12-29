@@ -155,6 +155,12 @@ it.each([
     marks: ["taken", "given back"],
   },
   {
+    what: "too many requests for the lift",
+    answers: [held, () => new Response(null, { status: 429 })],
+    cause: "held",
+    marks: ["taken", "given back"],
+  },
+  {
     what: "a lift in a form we don't know",
     answers: [held, () => Response.json({ Suppressions: [] })],
     cause: "held",
