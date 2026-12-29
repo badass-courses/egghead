@@ -41,7 +41,7 @@ vi.mock("../../src/db/local-docker", () => ({
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
 const open = (...names: string[]) => names.map((name) => `open-${name}`).toSorted();
-const picture = (who: string) => `https://image.example.invalid/${who}.png`;
+const picture = (who: string) => `https://avatars.githubusercontent.com/${who}.png`;
 
 async function plan(sql: string, params: string[]) {
   const [rows] = await db.execute<RowDataPacket[]>("EXPLAIN ANALYZE " + sql, params);
@@ -406,8 +406,9 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     });
   });
 
-  describe("who taught a course", () => {
+  describe("who taught a course or a lesson", () => {
     const own = { name: "Own Teacher", image: picture("own-field") };
+    const gravatar = "https://www.gravatar.com/avatar/made-from-an-address";
 
     beforeAll(async () => {
       const people = [
@@ -416,9 +417,16 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ["second", "Zoe Teacher"],
         // The first teacher's older account.
         ["zz-teacher", "ada teacher"],
+        ["by-mail", "Gwen Gravatar", gravatar],
+        ["elsewhere", "Eli Elsewhere", "https://elsewhere.example.invalid/eli.png"],
       ] as const;
       await db.query("INSERT INTO egghead_User (id, name, email, image) VALUES ?", [
-        people.map(([id, name]) => [id, name, `${id}@example.invalid`, picture(id)]),
+        people.map(([id, name, image]) => [
+          id,
+          name,
+          `${id}@example.invalid`,
+          image ?? picture(id),
+        ]),
       ]);
       const courses = [
         ["taught", {}],
@@ -429,6 +437,8 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ["says-name", { instructor: { name: "ada  TEACHER" } }],
         ["says-other", { instructor: { name: "Own Teacher" } }],
         ["says-picture", { instructor: { image: picture("own-field") } }],
+        ["says-by-mail", { instructor: { name: "Own Teacher", avatarUrl: gravatar } }],
+        ["by-mail", {}],
       ] as const;
       await db.query(
         "INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?",
@@ -442,7 +452,46 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
           ]),
         ],
       );
+      const lessons = [
+        ["lesson-taught", "lesson"],
+        ["lesson-by-two", "post"],
+        ["lesson-by-nobody", "lesson"],
+        ["lesson-withdrawn", "post"],
+        ["lesson-in-taught", "lesson"],
+        ["lesson-by-mail", "lesson"],
+        ["lesson-elsewhere", "post"],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?",
+        [
+          lessons.map(([id, type]) => [
+            id,
+            type,
+            "maker",
+            JSON.stringify({ slug: id, title: id, state: "published", postType: "lesson" }),
+            "2026-03-02 00:00:00",
+          ]),
+        ],
+      );
+      await db.query(
+        "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ?",
+        [
+          [
+            ["by-nobody", "lesson-taught", 0],
+            ["taught", "lesson-in-taught", 0],
+          ],
+        ],
+      );
       const recorded = [
+        ["lesson-taught", "teacher", 1, null],
+        ["lesson-by-mail", "by-mail", 1, null],
+        ["lesson-elsewhere", "elsewhere", 1, null],
+        ["by-mail", "by-mail", 1, null],
+        ["lesson-by-two", "second", 1, null],
+        ["lesson-by-two", "zz-teacher", 1, null],
+        ["lesson-by-two", "teacher", 1, null],
+        ["lesson-withdrawn", "teacher", 0, null],
+        ["lesson-withdrawn", "second", 1, new Date()],
         ["taught", "teacher", 1, null],
         ["by-two", "second", 1, null],
         ["by-two", "zz-teacher", 1, null],
@@ -466,7 +515,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
             active,
             deletedAt,
             // Courses have the one kind and posts the other: both say who taught it.
-            contentId === "taught" ? "instructor" : "author",
+            contentId.endsWith("taught") ? "instructor" : "author",
           ]),
         ],
       );
@@ -483,10 +532,62 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       ["its own name with that person's picture", "says-name", [{ ...ada, name: "ada  TEACHER" }]],
       ["its own name without another's picture", "says-other", [{ ...own, image: null }]],
       ["a person's own picture, not the course's", "says-picture", [ada]],
+      [
+        "no picture made from an email address",
+        "by-mail",
+        [{ name: "Gwen Gravatar", image: null }],
+      ],
+      ["none that it says itself either", "says-by-mail", [{ ...own, image: null }]],
     ])("shows %s", async (_, slug, people) => {
       const course = await getCourseBySlug(slug);
       expect(course?.instructors).toEqual(people);
       expect(JSON.stringify(course)).not.toMatch(/Row Creator|maker/);
+    });
+
+    it.each([
+      ["the one who taught it, not the one who created it", "lesson-taught", [ada]],
+      ["everybody, in the course page's order", "lesson-by-two", [ada, zoe]],
+      ["nobody when nobody is recorded", "lesson-by-nobody", []],
+      ["nobody when only its course has a teacher", "lesson-in-taught", []],
+      ["nobody whose record was withdrawn", "lesson-withdrawn", []],
+      [
+        "no picture made from an email address",
+        "lesson-by-mail",
+        [{ name: "Gwen Gravatar", image: null }],
+      ],
+      ["no picture from elsewhere", "lesson-elsewhere", [{ name: "Eli Elsewhere", image: null }]],
+    ])("a lesson shows %s", async (_, id, people) => {
+      for (const lesson of [await getLessonById(id), await getLessonBySlug(id)]) {
+        expect(lesson?.id).toBe(id);
+        // Name and picture, and nothing else about them.
+        expect(lesson?.instructors).toEqual(people);
+        expect(JSON.stringify(lesson)).not.toMatch(
+          /Row Creator|maker|https:.*(gravatar|elsewhere)/,
+        );
+      }
+    });
+
+    it.each([
+      ["with their picture", "ada-teacher", ada.image],
+      ["without one made from an email address", "gwen-gravatar", null],
+      ["without one from elsewhere", "eli-elsewhere", null],
+    ])("a teacher's own feed: %s", async (_, slug, image) => {
+      expect((await readInstructorFeed(slug))?.instructor.avatarUrl).toBe(image);
+    });
+
+    it("reads a lesson's teachers with one statement more", async () => {
+      const statements = async (id: string) => {
+        queries.length = 0;
+        await getLessonById(id);
+        return [
+          queries.length,
+          queries.filter(({ sql }) => sql.includes("egghead_ContentContribution")).length,
+        ];
+      };
+      // The lesson, its course, its video, and now its teachers.
+      expect(await statements("lesson-by-two")).toEqual([4, 1]);
+      // In a course there can be one about its price as well.
+      expect(await statements("lesson-taught")).toEqual([5, 1]);
     });
 
     it.each([

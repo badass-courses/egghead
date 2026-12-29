@@ -38,6 +38,7 @@ import { MemberGithubControl } from "./member-github-control";
 import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
+import { NavAccountFollows } from "../nav-account-follows";
 import { SignOutButton } from "./sign-out-button";
 import { SupportEmail } from "../recovery";
 
@@ -600,6 +601,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 </p>
 
                 <form action={updateProfileName} className="mt-6 grid gap-5">
+                  <NavAccountFollows />
                   <label className="grid gap-2 text-sm font-extrabold" htmlFor="profile-name">
                     Display name
                     <input
@@ -667,6 +669,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     </p>
                   </div>
                   <form action={signOutOfEgghead}>
+                    <NavAccountFollows signsOut />
                     <SignOutButton />
                   </form>
                 </div>

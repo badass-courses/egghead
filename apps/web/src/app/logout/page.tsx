@@ -4,6 +4,7 @@ import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
 
 import { signOut } from "../../server/auth";
+import { NavAccountFollows } from "../nav-account-follows";
 
 export const metadata: Metadata = {
   title: "Sign out | egghead",
@@ -27,6 +28,7 @@ export default function LogoutPage() {
       />
 
       <form action={signOutOfEgghead} className="grid max-w-xs gap-3">
+        <NavAccountFollows signsOut />
         <Button type="submit" variant="ghost">
           Sign out
         </Button>

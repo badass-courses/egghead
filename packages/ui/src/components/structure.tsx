@@ -32,11 +32,13 @@ export function SectionHeader({
   description?: string;
 }) {
   return (
-    <header className="grid gap-3">
+    <header className="grid grid-cols-1 gap-3">
       {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {titleLeading}
-        <h1 className="min-w-0 text-balance text-4xl font-extrabold tracking-tight">{title}</h1>
+        <h1 className="min-w-0 text-balance break-words text-4xl font-extrabold tracking-tight">
+          {title}
+        </h1>
         {titleAccessory}
       </div>
       {description ? (

@@ -213,6 +213,19 @@ async function refusedByProxy(request: NextRequest) {
 	return answer?.headers.get('x-middleware-next') === '1' ? null : answer
 }
 
+// Loading all of this takes about as long as the whole way through it, and says nothing
+// about it. So it is here already when the case and its clock start.
+beforeAll(async () => {
+	if (!mysqlUrl) return
+	await Promise.all([
+		...routes.map(([, load]) => load()),
+		import('@/proxy'),
+		import('@/app/(user)/activate/page'),
+		import('@/lib/posts/read'),
+		import('@/lib/posts/write'),
+	])
+})
+
 async function send(url: string | URL, init: ConstructorParameters<typeof NextRequest>[1] = {}) {
 	const request = new NextRequest(new URL(url, BUILDER), init)
 	const refused = await refusedByProxy(request)

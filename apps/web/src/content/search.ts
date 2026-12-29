@@ -23,7 +23,7 @@ import {
   instructorUserIdsForName,
   legacyInstructorNamesForFilter,
 } from "./instructors";
-import { safePublicAvatarUrl } from "../profile/contracts";
+import { sharedPicture } from "../profile/contracts";
 import { parentCourseSlugsForLessonIds } from "./lesson-route-context";
 import { listedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
@@ -99,7 +99,7 @@ function searchInstructor(name: unknown, avatarUrl: unknown): SearchResultInstru
   const raw = nonEmptyString(name);
   const normalized = raw ? normalizeInstructorDisplayName(raw) : "";
   return normalized
-    ? { name: normalized, avatarUrl: safePublicAvatarUrl(nonEmptyString(avatarUrl)) }
+    ? { name: normalized, avatarUrl: sharedPicture(nonEmptyString(avatarUrl)) }
     : null;
 }
 
