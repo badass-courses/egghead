@@ -46,6 +46,7 @@ const OPENS_STRIPE_PAGE: Record<MembershipRequest["action"], boolean> = {
   "team-signup-checkout": true,
   "expire-team-checkout": false,
   "expire-team-signup-checkout": false,
+  "dispute-cancel": false,
 };
 
 async function submit(input: MembershipRequest): Promise<unknown> {
