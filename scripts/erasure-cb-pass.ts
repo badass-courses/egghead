@@ -44,7 +44,7 @@ import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
   railsIdOfFacts,
-  readNativeRequests,
+  readPassRequests,
   refuseWrongAccount,
 } from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
@@ -749,7 +749,7 @@ export async function runCli(
   // Native requests: pinned by their exact bytes, and identical at apply.
   const nativeRequests =
     args["native-requests"] || args["native-requests-sha"]
-      ? readNativeRequests(args["native-requests"], args["native-requests-sha"])
+      ? readPassRequests(args["native-requests"], args["native-requests-sha"])
       : null;
   const nativeRequestSha256 = nativeRequests?.sha256 ?? null;
   if (pinned && (pinned.nativeRequestSha256 ?? null) !== nativeRequestSha256)

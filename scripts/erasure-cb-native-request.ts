@@ -69,6 +69,9 @@ const nativeRequestSchema = z.strictObject({
   /** The account came from Rails. Its own Rails id, never its address, says who it
    * is there. Left out, the run accepts only someone Rails never knew. */
   oldMember: z.literal(true).optional(),
+  /** They have an account on the old site and none here. Only `erasure:old-site-only`
+   * takes such a request: the pass works by accounts here. */
+  onlyOnOldSite: z.literal(true).optional(),
   /** The exact account, when the address alone could mean someone else. */
   userId: z.string().min(1).max(255).optional(),
   /** With `userId` only: the HMAC of the address the person first asked about.
@@ -98,6 +101,7 @@ export function canonicalNativeRequests(file: NativeRequestFile): string {
         provenBy: request.provenBy,
         // JSON leaves absent ones out.
         oldMember: request.oldMember,
+        onlyOnOldSite: request.onlyOnOldSite,
         userId: request.userId,
         askedHmac: request.askedHmac,
       }))
@@ -152,6 +156,12 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   // An account and the address it is claimed from only mean something together.
   if (file.requests.some(({ userId, askedHmac }) => (userId === undefined) !== !askedHmac))
     refuse("NATIVE_REQUEST_FILE_INVALID");
+  if (
+    file.requests.some(
+      ({ onlyOnOldSite, oldMember, userId }) => onlyOnOldSite && (oldMember || userId),
+    )
+  )
+    refuse("NATIVE_REQUEST_FILE_INVALID");
   if (file.requests.some((request) => request.userId && !isExactTime(request.requestedAt)))
     refuse("NATIVE_REQUEST_TIME_REQUIRED");
   if (canonicalNativeRequests(file) !== bytes) refuse("NATIVE_REQUEST_FILE_NONCANONICAL");
@@ -165,6 +175,14 @@ export function readNativeRequests(path: string | undefined, expected: string | 
   const raw = readFileSync(path);
   if (nativeRequestSha(raw) !== expected) refuse("NATIVE_REQUEST_PIN_REQUIRED");
   return { file: parseNativeRequests(decodeNativeRequestBytes(raw)), sha256: expected };
+}
+
+/** For the pass and its writer: somebody without an account here isn't theirs. */
+export function readPassRequests(path: string | undefined, expected: string | undefined) {
+  const requests = readNativeRequests(path, expected);
+  if (requests.file.requests.some((request) => request.onlyOnOldSite))
+    refuse("NATIVE_REQUEST_ONLY_ON_OLD_SITE");
+  return requests;
 }
 
 /** The writer reads only these fields of the pass's preflight dry-run receipt. */
@@ -748,7 +766,7 @@ async function main() {
   // would reject) means this process must not write. Checked before anything else.
   if (values.apply && (process.env["EGGHEAD_DB_READ_ONLY"] ?? "").trim() !== "")
     refuse("NATIVE_REQUEST_READ_ONLY");
-  const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
+  const { file, sha256 } = readPassRequests(values.requests, values["requests-sha"]);
   const hmacs = file.requests.map((request) => request.hmac);
   // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
   const preflightBytes = values.preflight ? readFileSync(values.preflight) : null;

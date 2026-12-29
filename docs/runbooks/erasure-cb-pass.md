@@ -273,7 +273,7 @@ Each step waits on the one before:
 2. **The desk writes the request file.** It is strict, canonical JSON (requests sorted by HMAC, compact, one trailing newline), and `canonicalNativeRequests` produces that form:
    `{"version":2,"approval":"<desk review ref>","requests":[{"hmac":"<64-hex suppression HMAC>","requestedAt":"<when the person's own message arrived, ISO, in UTC>","reviewer":"<name>","supportReference":"<case ref>","provenBy":"<see below>"}]}`
 
-   For an old member, `"oldMember":true` comes right after `provenBy`. A file in the old format refuses with `NATIVE_REQUEST_FILE_OLD_VERSION`: write it again.
+   For an old member, `"oldMember":true` comes right after `provenBy`. Somebody who only has an account on the old site, and none here, isn't a case for the pass: [the kept file's runbook](erasure-kept-file.md#somebody-who-only-has-the-old-account) says what to do. A file in the old format refuses with `NATIVE_REQUEST_FILE_OLD_VERSION`: write it again.
 
    **`provenBy` says how the person showed that the account is theirs.** A request that nobody proved isn't filed.
    - `own-address`: they wrote from the account's address, and answered when Support wrote back to it.
@@ -538,6 +538,8 @@ This intentionally returns exit 2 (`SCHEMA_AND_RAILS_EVIDENCE_REQUIRED`). It cre
 Always use new output paths. Existing files are never overwritten. Candidate handoffs contain full HMACs because Rails needs them; aggregate receipts use keyed prefixes. Both are private operator artifacts, not outward publications. Keep the sealed plan, Rails evidence, transport captures and handoff files only in Lockjaw's mode-0700 private run directory, with mode-0600 files. Do not upload them to tickets, Brain, logs, CI artifacts or a shared file store. The sole reviewed transport exception below is a private S3 bundle containing public code and authenticated ciphertext input, with a short-lived GET URL and verified object deletion after the run. Never upload plaintext handoffs, authority data, shared keys or the recipient private key. After verified readback/recount establishes every commit outcome and any needed fresh remainder handoff exists, Lockjaw deletes these sensitive working artifacts and verifies their removal. Do not discard them while a commit remains uncertain. Retain aggregate receipts/journals, approval references and SHA commitments; backup retention remains its separate seven-day policy.
 
 ## Rails read and erasure-date authority
+
+**Once Rails is off, this evidence comes from [the kept file](erasure-kept-file.md).** One command makes it for the same candidates, and nothing else in this runbook changes. The rest of this section is about the time while Rails runs.
 
 The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The service logs `user.deletion_completed` with `user_id` but without email. Authority queries both events and joins them by the same Rails `user_id` in memory; IDs are never written to authority or receipts. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
 

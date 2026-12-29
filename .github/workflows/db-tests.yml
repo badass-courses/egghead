@@ -85,6 +85,10 @@ jobs:
         env:
           GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
         run: pnpm github:links:pg-test
+      - name: Kept file Rails export (psql)
+        env:
+          KEPT_FILE_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm erasure:kept-file:pg-test
       - name: Builder saves and the access in Rails (Postgres)
         working-directory: apps/builder-egghead
         env:

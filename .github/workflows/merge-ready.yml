@@ -91,6 +91,10 @@ jobs:
               "scripts/sql/returned-payer-lift.sql" \
               "scripts/rails-returned-payer-proof.rb" \
               "scripts/erasure-cb-*" \
+              "scripts/erasure-kept-file*" \
+              "scripts/erasure-old-site-only*" \
+              "scripts/rails-kept-file*" \
+              "scripts/sql/rails-kept-file.sql" \
               "packages/core/**" \
               "packages/discounts/**" \
               "packages/ui/**" \

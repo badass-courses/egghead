@@ -1,0 +1,161 @@
+# Deletions once Rails is off: the kept file
+
+A deletion has to know what the old site knew about the person: whether they pay, whether they came back, and which account is theirs. Until Rails goes off, [the export in Rails](erasure-cb-pass.md#rails-read-and-erasure-date-authority) answers that. After that, the kept file does.
+
+**It is made once, right after Rails stops writing, and never again.** Without it, nobody who came from the old site can be deleted any more.
+
+- `pnpm erasure:kept-file` makes the file, answers from it, and takes deleted people out of it.
+- `pnpm erasure:old-site-only` deletes somebody who only has an account on the old site.
+
+Both print counts, codes and fingerprints. They never print an address.
+
+## What is in it
+
+One line for each account that still had an address on the old site: its Rails id, hashes of its addresses, when it was made and last used, its Stripe customers, its plans and its purchases. Then the last evidence for everybody Rails had deleted and our own pass hadn't finished.
+
+No address is in it. It is encrypted, and only the suppression key opens it. It is still personal data. Keep it in Lockjaw's private storage with mode 0600, and never copy it into a ticket, a log or the Brain.
+
+It says itself until when it may be used, with `--keep-until`. After that every command refuses `KEPT_FILE_EXPIRED`. **Then destroy it, with every copy.**
+
+## Make it
+
+Each step waits on the one before. Lockjaw runs them.
+
+1. **Rails writes nothing any more:** no sign-in, no sale, no deletion. Write down the time. That is `--closed-at`.
+2. **The last evidence of the open deletions.** Run the [first handoff](erasure-cb-pass.md#first-handoff-schema-and-hashed-candidates), and the export in Rails for its candidates, once more. This needs a Rails that still runs but no longer writes.
+3. **The export from Rails' database,** through a login that can only read:
+
+   ```sh
+   umask 077
+   psql -X "$RAILS_READONLY_DATABASE_URL" \
+     -f scripts/sql/rails-kept-file.sql -o "$PRIVATE/rails-kept.jsonl"
+   ```
+
+   **This file has every old member's address.** Destroy it as soon as step 5 is done.
+
+4. **Build it:**
+
+   ```sh
+   pnpm erasure:kept-file --build \
+     --export "$PRIVATE/rails-kept.jsonl" --export-sha "$EXPORT_SHA" \
+     --deletions "$PRIVATE/rails.sealed" --deletions-sha "$DELETIONS_SHA" \
+     --closed-at "$CLOSED_AT" --keep-until "$KEEP_UNTIL" --approval "<approval>" \
+     --out "$PRIVATE/rails-kept.sealed"
+   ```
+
+   It needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`, `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY` and a read-only `ERASURE_CB_DATABASE_URL`. It writes nothing to the database.
+
+5. **Check it before Rails goes off:**
+   - `users` has to be Rails' own count of accounts, and `people` its count of those with an address.
+   - `droppedAsDeleted` are people we had deleted here and Rails still had. Compare it with [the list of old members deleted by a direct request](erasure-cb-pass.md#an-old-member).
+   - Run `--evidence` for the candidates of step 2, and a dry run of the pass with it. It has to put everybody where the dry run with Rails' own evidence puts them. Explain every difference first.
+
+6. Keep `keptSha256`, and keep the file twice, on two hosts. Rails can go off now.
+
+| Code                                                          | What it means                                                                                                           |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `KEPT_EXPORT_BEFORE_CLOSING`, `KEPT_DELETIONS_BEFORE_CLOSING` | The export, or the evidence, was taken before `--closed-at`. Something could still change after it. Take it again       |
+| `KEPT_DELETIONS_OUTDATED`                                     | Somebody has an account at the address of a deleted person, and the evidence doesn't know them. Take the evidence again |
+| `KEPT_FILE_CUT_SHORT`, `KEPT_EXPORT_COUNTS_DIFFER`            | The export isn't whole. Take it again                                                                                   |
+| `KEPT_EXPORT_INVALID`                                         | A line isn't what the export writes. Page Piston                                                                        |
+| `FILE_SHA_MISMATCH`, `PRIVATE_FILE_REQUIRED`                  | Another file than the fingerprint says, or one that others can read                                                     |
+| `KEPT_FILE_INVALID`                                           | The wrong suppression key, or a damaged file. Take the other copy                                                       |
+
+## Delete somebody who has an account here
+
+[The pass](erasure-cb-pass.md) works as before, with its requests, checks and approvals. Only one thing changes: wherever it asks for Rails evidence, make it from the kept file.
+
+```sh
+pnpm erasure:kept-file --evidence \
+  --kept "$PRIVATE/rails-kept.sealed" --kept-sha "$KEPT_SHA" \
+  --candidates "$PRIVATE_RUN/prepare.json.candidates.json" \
+  --out "$PRIVATE_RUN/rails.sealed"
+```
+
+`railsSha256` is the pin for `--rails-sha`. Make the evidence again for the apply, from the same file: the pass takes none that is older than 15 minutes, and refuses `ERASURE_AUTHORITY_CHANGED` if the kept file is another one than at the dry run.
+
+**Whether a plan still runs:** the file only knows what was so when Rails closed.
+
+- **A plan at Stripe:** Stripe says it, every time. A plan Stripe can't find holds the person with `STRIPE_ID_UNRESOLVED`, and so does an answer that never came.
+- **Any other plan** runs until the day it was paid for. If the old site had no such day, the person holds as `paid`. Page Piston with the case: a person has to find out.
+
+### After every run
+
+```sh
+pnpm erasure:kept-file --drop-deleted \
+  --kept "$PRIVATE/rails-kept.sealed" --kept-sha "$KEPT_SHA" \
+  --out "$PRIVATE/rails-kept.next.sealed"
+```
+
+It writes the file again without everybody who has a deletion mark. Compare `dropped` with the number of old members the run deleted. Then keep the new file twice, write down its `keptSha256`, and **destroy the old file and every copy of it.** Until that is done the person isn't gone. `--evidence` refuses `KEPT_FILE_HAS_DELETED_PEOPLE` until you have done it.
+
+## Somebody who only has the old account
+
+They write to us and want to be deleted, and they have no account here. What we have about them is their rows in the sign-up index, maybe an old feed address, maybe a refusal of marketing mail, and their line in the kept file. The pass can't find them, because it works by accounts here.
+
+**Support proves the request as for anybody else:** the person has to say from the account's own address that they want it deleted. [`provenBy`](erasure-cb-pass.md#reviewed-direct-requests) has the rules. The request file is the same, with one request in it and `"onlyOnOldSite":true` right after `provenBy`. The pass refuses such a file with `NATIVE_REQUEST_ONLY_ON_OLD_SITE`.
+
+The command also needs the address itself, because Stripe is searched by it. It goes into a private file, `{"email":"…"}`, and that file is destroyed afterwards.
+
+```sh
+pnpm erasure:old-site-only \
+  --request "$PRIVATE_RUN/request.json" --request-sha "$REQUEST_SHA" \
+  --address "$PRIVATE_RUN/address.json" \
+  --kept "$PRIVATE/rails-kept.sealed" --kept-sha "$KEPT_SHA" \
+  --database <name> --branch <branch> --plan "$PRIVATE_RUN/plan.json"
+```
+
+It needs the environment of the pass: both keys, `ERASURE_CB_DATABASE_URL` and `ERASURE_STRIPE_READ_KEY`. Once the database has [the list of marketing refusals](../../apps/web/src/marketing/README.md), it also needs that list's key and switch, and refuses `MARKETING_LIST_UNAVAILABLE` without them. Without `--apply` it only reads. It looks for the person in every table, so it reads as much as the [first handoff](erasure-cb-pass.md#first-handoff-schema-and-hashed-candidates) of the pass, on the dry run and again on the apply. It exits 0 when the person can go and prints `planSha256`. It exits 2 when they hold and names every reason. It exits 1 when it refuses.
+
+**To delete,** run the same line with `--apply --expect-plan <planSha256>`, a login that can write, `EGGHEAD_ERASURE_OPERATOR=Lockjaw` and `EGGHEAD_ERASURE_OLD_SITE_ONLY_APPROVED=true`, within an hour of the dry run. It checks everything again. Then, in one transaction, it deletes their rows, their feed address and their refusals of marketing mail, blocks the address and leaves the deletion mark. If a run was cut off, run it again: it says `alreadyDone` if the person was gone already.
+
+| Reason to hold                 | What it means, and what to do                                                                                                                                        |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OLD_SITE_ACCOUNT_HERE`        | They have an account here after all, maybe under another address. File them for the pass, with `oldMember`                                                           |
+| `OLD_SITE_SIGNUP_STARTED`      | Somebody began to sign up with the address. Wait until that has run out, and ask the person if it was them                                                           |
+| `OLD_SITE_DELETION_OPEN`       | Rails had deleted whoever had the address, and that isn't finished here. Take the pass's ordinary path                                                               |
+| `OLD_SITE_NOBODY_AT_ADDRESS`   | The old site had no account at the address. Ask which other address they might have used                                                                             |
+| `OLD_SITE_CONTACT_ONLY`        | The address is only another address of some account. The request has to come from that account's own one. Don't tell them which one it is                            |
+| `OLD_SITE_SEVERAL_AT_ADDRESS`  | Two old accounts whose addresses differ only in how they are written. Page Piston                                                                                    |
+| `OLD_SITE_ADDRESS_MOVED`       | We moved a member off or onto the address here. Page Piston                                                                                                          |
+| `OLD_SITE_SHARED_ADDRESS`      | The sign-up index has another old account at the address. Page Piston                                                                                                |
+| `OLD_SITE_REFUSAL_SHARED`      | A refusal of marketing mail at the address hangs together with a member's or another address's, or with more than 100 others. Ask the owner of that list whose it is |
+| `OLD_SITE_ALREADY_BLOCKED`     | The address is blocked already. Find out by whom and why before anything else                                                                                        |
+| `OLD_SITE_FOUND_ELSEWHERE`     | Another table names the person. `elsewhere` says which table and column. Page Piston: this command doesn't touch those                                               |
+| `OLD_SITE_STILL_PAYS`          | A plan runs. Support cancels it first, as for anybody else                                                                                                           |
+| `OLD_SITE_EVIDENCE_INCOMPLETE` | Stripe didn't answer in full, or doesn't have a plan or customer the old site had. Run it again once. If it holds again, page Piston                                 |
+| `OLD_SITE_USED_SINCE`          | They signed in, bought or paid after they asked. Support asks whether they still want it. If so, file a new request with the time of that answer                     |
+
+| Refusal                                          | What it means                                                                                     |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `OLD_SITE_REQUEST_INVALID`                       | Not exactly one request, or one without `onlyOnOldSite`                                           |
+| `OLD_SITE_ADDRESS_MISMATCH`                      | The address isn't the one in the request                                                          |
+| `PLAN_MISMATCH`, `PLAN_EXPIRED`                  | Another plan, file, request or database than at the dry run, or older than an hour. Dry run again |
+| `OLD_SITE_ROWS_CHANGED`                          | Something about the person changed while it ran. Nothing was deleted. Dry run again               |
+| `OLD_SITE_READBACK_FAILED`                       | It was deleted, but something about them is there again, such as a new account. Page Piston       |
+| `LOCKJAW_OPERATOR_REQUIRED`, `APPROVAL_REQUIRED` | Not run by Lockjaw, not approved, or `EGGHEAD_DB_READ_ONLY` is set                                |
+| `WRONG_DATABASE`                                 | `--database` isn't the database of the login                                                      |
+
+**Afterwards:** [take them out of the kept file](#after-every-run), then run [`--check-seal`](erasure-cb-pass.md#sealing-the-index) with the `daily` arguments. If the person had more than one row in the index (`indexRows`), it says `rows_missing`: it expects one row for each deletion mark. Take new counts, as described there.
+
+## What nobody has deleted yet
+
+`erasure:old-site-only` prints this as `outside`, on every run. **A deletion is only finished when each line is.** Say in the case which ones are.
+
+| Where                           | Who does it                                                                                    |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Our database                    | The command                                                                                    |
+| The kept file                   | Lockjaw, with `--drop-deleted`, and by destroying the old file                                 |
+| Stripe                          | Nobody. Customers and invoices stay, as bookkeeping. The command only checks that no plan runs |
+| Customer.io                     | A person deletes them there                                                                    |
+| Kit                             | A person deletes the subscriber                                                                |
+| Front                           | A person, after the last answer to them                                                        |
+| The old database, its snapshots | **Still has them,** until it is destroyed. The next section says what that means               |
+
+## The old database and its snapshots
+
+**Everybody deleted after Rails closed is still in the old database, and in every snapshot of it, with their address.** Nothing here can change that. It ends when they are destroyed. Until then:
+
+- Write down each deletion as [the runbook of the pass](erasure-cb-pass.md#an-old-member) says, with the case and the day and never the address. If the person asks, tell them that an old backup still has them and until when.
+- **If a snapshot is ever restored, delete these people in it first,** before anybody or anything reads it. The deletion marks in `egghead_LegacyIdentityErasure` say who they are: each is a hash of a Rails id under the index key. An export of the restored database gives the ids. Don't start Rails on it, send mail from it or load anything from it before that.
+- **Never build a second kept file from a snapshot without that.** `--build` leaves out everybody with a mark, but only if the marks are those of today. If our own database was restored too, first follow ["After a restore"](erasure-cb-pass.md#sealing-the-index).
