@@ -390,8 +390,9 @@ void test("Rails deleted somebody we still have, and the last evidence misses th
     };
     const build = (deletions: object[] = []) =>
       keep(w, f, [], deletions, "synthetic-approval", undefined, ["101", "999"]);
-    // Twice, as after a first try: the list is written again.
+    // A list of an earlier try is there: this one replaces it.
     const at = path.join(f.dir, `kept-${files + 2}.missing-deletions.json`);
+    await writeFile(at, "of an earlier try", { mode: 0o600 });
     await assert.rejects(build(), { code: "KEPT_DELETIONS_MISSING:1" });
     assert.deepEqual(JSON.parse(await readFile(at, "utf8")), {
       version: 1,
