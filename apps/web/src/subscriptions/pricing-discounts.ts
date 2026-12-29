@@ -15,7 +15,7 @@ export async function loadPricingDiscounts() {
 }
 
 /** `keptDiscount` against the coupon tables. They are read only for an address that asks
- * for a discount. If the read fails the choice is dropped, so the page still opens. */
+ * for a discount. If the read fails the page still opens, and the choice stays. */
 export async function currentKeptDiscount(
   query: Record<string, string | string[] | undefined>,
   plan: ProInterval | null,

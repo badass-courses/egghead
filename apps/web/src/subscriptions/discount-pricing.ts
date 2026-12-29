@@ -49,6 +49,9 @@ export function displayDiscount(
 /** The coupon or regional price an address asks for, to keep in the next one. Only while
  * it holds for this plan: pricing has no button for one that doesn't, so there the buyer
  * gets the usual price. A sale is never kept, because pricing finds it by itself.
+ *
+ * Without a catalog (`null`: the read failed) nobody knows, so the choice stays. Pricing
+ * checks it again and sells nothing until it can.
  */
 export function keptDiscount(
   query: Record<string, string | string[] | undefined>,
@@ -56,6 +59,11 @@ export function keptDiscount(
   country: string,
   catalog: unknown,
 ) {
+  const { coupon, ppp } = query;
+  if (plan && catalog === null) {
+    if (typeof coupon === "string" && ppp === undefined) return "coupon:" + coupon;
+    return coupon === undefined && ppp === "1" ? "ppp" : undefined;
+  }
   const discount = plan ? displayDiscount(query, plan, country, catalog) : null;
   if (!discount || discount === "unavailable" || discount.selection === "sale") return undefined;
   return discount.selection;

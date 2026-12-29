@@ -111,11 +111,12 @@ async function SignupCheckoutBody({ searchParams }: Props) {
   }
   const plan = individualPlan(query["plan"]);
   const returnTo = contentReturnPath(query["returnTo"]);
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
   const country = discountCountry(await headers());
   const pricing =
     individualPricing(plan, "start", returnTo) +
     discountQuery(await currentKeptDiscount(query, plan, country));
-  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
+  if (!isNativeSignupEnabled(process.env)) redirect(pricing);
   if ((await getCurrentUser())?.id) redirect(pricing);
   const token = typeof query["t"] === "string" ? query["t"] : null;
   if (!token || query["expired"] !== undefined)

@@ -4962,11 +4962,8 @@ async function lostClick(
   return continueSignupCheckout(
     {
       linkToken: link.token,
-      offer: await startSignupQuote(
-        form,
-        "monthly",
-        new Headers({ "x-vercel-ip-country": country }),
-      ),
+      offer: () =>
+        startSignupQuote(form, "monthly", new Headers({ "x-vercel-ip-country": country })),
       selection: {
         priceId: PRO_PRODUCT + "-monthly",
         quotedCents: String(link.terms.total),

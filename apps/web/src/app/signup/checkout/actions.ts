@@ -42,13 +42,15 @@ export async function continueNativeSignupCheckout(formData: FormData) {
     await teamAction(formData, "guest");
   const plan = individualPlan(formData.get("plan"));
   const returnTo = postedReturn(formData);
+  // A pause refuses the click before any data access.
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
   const requestHeaders = await headers();
   // Only for the address they land on. The link itself says what they pay.
   const kept = discountQuery(
     await postedDiscount(formData, "keptDiscount", plan, discountCountry(requestHeaders)),
   );
   const pricing = individualPricing(plan, "start", returnTo) + kept;
-  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
+  if (!isNativeSignupEnabled(process.env)) redirect(pricing);
   const user = await getCurrentUser();
   if (user?.id) redirect(pricing);
   const priceId = formData.get("priceId");
@@ -64,7 +66,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
       {
         linkToken: formData.get("t"),
         // Only a link that lost its offer reads this (reissueLostOffer).
-        offer: await startSignupQuote(formData, plan, requestHeaders),
+        offer: () => startSignupQuote(formData, plan, requestHeaders),
         returnTo,
         selection: {
           priceId,

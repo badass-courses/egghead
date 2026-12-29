@@ -2218,7 +2218,8 @@ only the first monthly payment uses `amountDiscount = 999` and these fields:
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
   After an error, on the way through sign-in and behind an emailed link, the address
   keeps the choice (`keptDiscount`). It does so only while the choice holds for that
-  plan. Once it doesn't, or if the coupon tables can't be read, the address drops it.
+  plan. Once it doesn't, the buyer sees the usual price. If the coupon tables can't be
+  read, the choice stays and pricing sells nothing until it can check it.
   The address behind Stripe's back arrow has the choice too. Builder takes it from the
   order's discount, and pricing checks it when the buyer comes back.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`,

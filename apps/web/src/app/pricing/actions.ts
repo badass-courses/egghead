@@ -125,6 +125,8 @@ export async function startNativeSignup(formData: FormData) {
     await teamAction(formData, "email");
   const plan = individualPlan(formData.get("plan"));
   const returnTo = postedReturn(formData);
+  // A pause refuses a submitted form before any data access.
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
   const requestHeaders = await headers();
   const kept = await postedDiscount(
     formData,
@@ -133,7 +135,6 @@ export async function startNativeSignup(formData: FormData) {
     discountCountry(requestHeaders),
   );
   const pricing = individualPricing(plan, "start", returnTo) + discountQuery(kept);
-  if (!subscriptionCheckoutReady()) redirect(pricing);
   if (!nativeSignupStartAvailable(process.env))
     redirect(individualSignIn(plan, "start", returnTo, kept));
   const user = await getCurrentUser();

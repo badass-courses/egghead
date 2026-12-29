@@ -121,9 +121,9 @@ export async function continueSignupCheckout(
   input: {
     readonly linkToken: unknown;
     readonly selection: SignupCheckoutSelection;
-    /** The posted offer checked again now (startSignupQuote): its quote,
-     * `changed`, or null with no discount posted. */
-    readonly offer?: SignupQuote | "changed" | null;
+    /** Checks the posted offer again (startSignupQuote): its quote, `changed`, or
+     * null with no discount posted. Asked only for a link that lost its offer. */
+    readonly offer?: () => Promise<SignupQuote | "changed" | null>;
     /** The lesson or course they came from, for Stripe's page or a new email. */
     readonly returnTo?: string | null;
   },
@@ -178,12 +178,12 @@ async function reissueLostOffer(
   input: {
     readonly linkToken: unknown;
     readonly selection: SignupCheckoutSelection;
-    readonly offer?: SignupQuote | "changed" | null;
+    readonly offer?: () => Promise<SignupQuote | "changed" | null>;
     readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
-  const offer = input.offer;
+  const offer = await input.offer?.();
   const plan = input.selection.plan;
   if (!offer || offer === "changed" || !plan || offer.interval !== plan)
     return { kind: "refused", reason: "offer-changed" };

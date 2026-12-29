@@ -1199,7 +1199,7 @@ const lostClick = (
 ) => ({
   linkToken: LINK,
   selection: { ...SELECTION, plan: interval },
-  offer,
+  offer: async () => offer,
 });
 
 void test("checkout click: a link that lost its offer is sent a new one, checked and closed first", async () => {
