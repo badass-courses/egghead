@@ -205,6 +205,7 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
 
 type Fake = {
   suppressed?: boolean;
+  lifted?: boolean;
   existing?: boolean;
   former?: boolean;
   linkedElsewhere?: boolean;
@@ -220,6 +221,7 @@ function fakeReaders(fake: Fake) {
   const floors: number[] = [];
   const readers: SignupRouteReaders = {
     isSuppressed: async () => (calls.push("suppression"), fake.suppressed ?? false),
+    isLifted: async () => (calls.push("lift"), fake.lifted ?? false),
     cbUserExists: async () => (calls.push("cb-user"), fake.existing ?? false),
     isFormerAddress: async () => (calls.push("former"), fake.former ?? false),
     railsIdHeldByOtherCbUser: async () => (calls.push("cb-link"), fake.linkedElsewhere ?? false),
@@ -393,8 +395,88 @@ void test("routing table: every route and reason, index before the CB account", 
   );
 });
 
+void test("a lift opens an address for the account it has here, and for nobody new", async () => {
+  const lifted = { suppressed: true, lifted: true };
+  const cases: readonly [Fake, unknown][] = [
+    [{ ...lifted, existing: true, hits: [] }, { kind: "existing_cb_account" }],
+    [{ ...lifted, existing: true, former: true, hits: [] }, { kind: "existing_cb_account" }],
+    // Every other rule still holds for that account.
+    [
+      { ...lifted, existing: true, hits: [hit(1, true)] },
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
+    [
+      { ...lifted, existing: true, hits: [hit(1), hit(2)] },
+      { kind: "rails", reason: "ambiguous_index" },
+    ],
+    [
+      { ...lifted, existing: true, hits: [hit(1)], linkedElsewhere: true },
+      { kind: "rails", reason: "rails_id_already_linked" },
+    ],
+    // Without an account it stays suppressed, whatever else would be said about it.
+    ...[{ hits: [] }, { hits: [hit(1)] }, { indexError: true }, { former: true, hits: [] }].map(
+      (rest): [Fake, unknown] => [
+        Object.assign({}, lifted, rest),
+        { kind: "rails", reason: "suppressed" },
+      ],
+    ),
+    // Not lifted, or erased again.
+    [
+      { suppressed: true, existing: true, hits: [] },
+      { kind: "rails", reason: "suppressed" },
+    ],
+  ];
+  const results = await on(() => Promise.all(cases.map(([fake]) => route(fake))));
+  assert.deepEqual(
+    results.map(({ result }) => result),
+    cases.map(([, expected]) => expected),
+  );
+  // Nobody else's lift is looked up, and without an account nothing more is read.
+  assert.ok(!(await route({ existing: true, hits: [] })).calls.includes("lift"));
+  assert.deepEqual((await route({ ...lifted, hits: [] })).calls, [
+    "suppression",
+    "lift",
+    "cb-user",
+  ]);
+});
+
+void test("a lift that can't be read fails like a block list that can't be read", async () => {
+  const { readers } = fakeReaders({ suppressed: true, existing: true, hits: [] });
+  const down = async (): Promise<boolean> => {
+    throw new Error(LEAK);
+  };
+  const failures = [
+    { ...readers, isSuppressed: down },
+    { ...readers, isLifted: down },
+  ];
+  await on(() =>
+    Promise.all(
+      failures.map((failing) =>
+        assert.rejects(
+          resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, failing),
+          (error) => assertValueFree(error, SignupRouteReadFailed, "suppression_read_failed"),
+        ),
+      ),
+    ),
+  );
+});
+
+void test("a lifted address whose account goes away during the reads starts no new one", async () => {
+  const { readers } = fakeReaders({ suppressed: true, lifted: true, hits: [hit(1)] });
+  let looks = 0;
+  const vanishing = { ...readers, cbUserExists: async () => (looks += 1) === 1 };
+  const result = await on(() =>
+    resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, vanishing),
+  );
+  assert.equal(looks, 2);
+  assert.deepEqual(result, { kind: "rails", reason: "suppressed" });
+});
+
 void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's seq", async () => {
-  assert.deepEqual((await route({ suppressed: true, existing: true })).calls, ["suppression"]);
+  assert.deepEqual((await route({ suppressed: true, existing: true })).calls, [
+    "suppression",
+    "lift",
+  ]);
   const { calls, floors } = await route({ existing: true, hits: [hit(1)] });
   assert.deepEqual(calls, [
     "suppression",
@@ -676,6 +758,7 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
   await withEnv(keyed, async () => {
     const cases: readonly [Promise<unknown>, string][] = [
       [readers.isSuppressed(LEAK), "suppression_read_failed"],
+      [readers.isLifted(LEAK), "suppression_read_failed"],
       [readers.cbUserExists(LEAK), "cb_user_read_failed"],
       [readers.isFormerAddress(LEAK), "former_address_read_failed"],
       [readers.railsIdHeldByOtherCbUser(parseRailsUserId(1), LEAK), "cb_user_read_failed"],

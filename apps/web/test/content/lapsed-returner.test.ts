@@ -36,6 +36,7 @@ type Hit = { railsUserId: string; hasLiveRailsSubscription: boolean };
 function readers(
   options: {
     suppressed?: boolean;
+    lifted?: boolean;
     /** The CB account stored under the address, if any. */
     account?: string;
     hits?: readonly Hit[];
@@ -48,6 +49,7 @@ function readers(
       if (options.failSuppression) throw new Error("outage");
       return options.suppressed ?? false;
     },
+    isLifted: async () => options.lifted ?? false,
     cbUserExists: async () => options.account !== undefined,
     isFormerAddress: async () => false,
     cbUserIdForEmail: async () => options.account ?? null,
@@ -111,7 +113,7 @@ it("the legacy index breaks a tie with Stripe: a live Rails subscription refuses
   );
 });
 it.each([
-  ["a suppression row, lifted or not", { suppressed: true, ...own }],
+  ["a suppression row nobody lifted", { suppressed: true, ...own }],
   ["a stale index", { completedAt: now - 72 * 60 * 60 * 1000 - 1, ...own }],
   ["an index from the future", { completedAt: now + 5 * 60 * 1000 + 1, ...own }],
   [
@@ -127,6 +129,14 @@ it.each([
 ])("refuses on %s", async (_name, options) => {
   expect(await lapsedReturnerCleared(email, guest, readers(options), now)).toBe(false);
   expect(await lapsedReturnerCleared(email, signedIn, readers(options), now)).toBe(false);
+});
+it("a lifted address clears the person whose account it is, and nobody else", async () => {
+  const known = (account?: string) =>
+    readers({ suppressed: true, lifted: true, hits: lapsedHit, ...(account && { account }) });
+  expect(await lapsedReturnerCleared(email, signedIn, known(signedIn.userId), now)).toBe(true);
+  expect(await lapsedReturnerCleared(email, signedIn, known("user-someone-else"), now)).toBe(false);
+  expect(await lapsedReturnerCleared(email, signedIn, known(), now)).toBe(false);
+  expect(await lapsedReturnerCleared(email, guest, known(), now)).toBe(false);
 });
 it("a signed-in buyer must resolve to their own CB account", async () => {
   // No account under the address at all.

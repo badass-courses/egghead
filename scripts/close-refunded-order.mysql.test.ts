@@ -91,6 +91,10 @@ beforeAll(async () => {
     [
       ...fixtureStatements(await file("../apps/builder-egghead/test/fixtures/live-schema.sql")),
       ...ddl,
+      // The live-schema fixture is older than these columns.
+      ...fixtureStatements(
+        (await file("./sql/returned-payer-lift.sql")).replaceAll(/^\s*--.*$/gm, ""),
+      ),
     ],
     (statement) => db.query(statement),
   );
@@ -1348,6 +1352,39 @@ for (const [why, change] of [
     assert.equal(done.state, "closed");
     assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
   });
+/** Their address is on the block list, and maybe lifted from it. */
+const blockListed = async (email: string, source: string, lifted: boolean) =>
+  db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, IF(?, UTC_TIMESTAMP(3), NULL))",
+    [await hash(email), source, lifted],
+  );
+for (const [why, source, lifted, change, buyAgain] of [
+  ["was lifted", "fixture", true, {}, { address: "ours", individual: true, team: false }],
+  [
+    "was lifted, and they still owe money",
+    "fixture",
+    true,
+    { balance: 100 },
+    { address: "ours", individual: false, team: false },
+  ],
+  ["is on it", "fixture", false, {}, { address: "suppressed", individual: false, team: false }],
+  [
+    "must never be contacted, lift or not",
+    "support_do_not_contact",
+    true,
+    {},
+    { address: "suppressed", individual: false, team: false },
+  ],
+] as const)
+  void test(`after their plan ended, a buyer whose address ${why}: ${buyAgain.individual ? "can" : "can't"} buy again`, async () => {
+    const { held, customer } = await liveBuyer();
+    Object.assign(customer, change);
+    const { apply } = await close(held);
+    await blockListed(held.email, source, lifted);
+    const closed = await apply();
+    assert.equal(closed.state, "closed");
+    assert.deepEqual(closed.buyAgain, buyAgain);
+  });
 void test("a customer switched off here sells them nothing", async () => {
   const { held } = await liveBuyer();
   await db.query("UPDATE egghead_MerchantCustomer SET status = 0 WHERE userId = ?", [held.userId]);
@@ -1464,14 +1501,16 @@ for (const owned of [true, false])
     const done = await (await close(held)).apply();
     assert.deepEqual(done.buyAgain, { address: "ours", individual: owned, team: false });
   });
-void test("a dispute on any payment of theirs stops a new plan", async () => {
-  const { held } = await liveBuyer();
-  // An older payment that isn't part of this order. This order's own is clean.
-  held.state.charges.push({ ...held.charge, id: "ch_older", disputed: true });
-  const done = await (await close(held)).apply();
-  assert.equal(done.state, "closed");
-  assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
-});
+for (const lifted of [false, true])
+  void test(`a dispute on any payment of theirs stops a new plan${lifted ? ", on a lifted address too" : ""}`, async () => {
+    const { held } = await liveBuyer();
+    if (lifted) await blockListed(held.email, "fixture", true);
+    // An older payment that isn't part of this order. This order's own is clean.
+    held.state.charges.push({ ...held.charge, id: "ch_older", disputed: true });
+    const done = await (await close(held)).apply();
+    assert.equal(done.state, "closed");
+    assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
+  });
 for (const [failing, warning] of [
   ["charges.list", "charges-unreadable"],
   ["invoices.list", "invoices-unreadable"],

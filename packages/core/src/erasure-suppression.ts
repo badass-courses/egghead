@@ -1,6 +1,8 @@
 export type SuppressionCheck = (email: string) => Promise<boolean>;
 /** Only explicitly requested account access may honour an account lift.
- * Sends and imports retain the tombstone, irrespective of lift provenance.
+ * Sends and imports retain the tombstone, irrespective of lift provenance. The web app
+ * has one narrow exception, for mail that someone with an account asked for
+ * (`accountMailSuppressionCheck` in apps/web/src/access/erasure-suppression.ts).
  * The web app's progress and feed imports ask once more for one Rails account
  * (apps/web/src/access/erasure-suppression.ts).
  */
