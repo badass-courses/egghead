@@ -198,7 +198,21 @@ vi.mock("../../src/subscriptions/status", () => ({
   hasImportedSubscriptionAccess: async () => false,
   hasUnreconciledCheckoutForUser: async () => false,
 }));
-vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: async () => null }));
+vi.mock("../../src/access/evaluate", async (original) => ({
+  ...(await original<object>()),
+  evaluateContentAccessForUser: async ({ userId }: { userId: string }) => ({
+    granted: await ports.covered(userId),
+    entitlementTypes: [],
+  }),
+}));
+vi.mock("../../src/subscriptions/billing", async (original) => ({
+  ...(await original<object>()),
+  getMemberBilling: async () => null,
+}));
+vi.mock("../../src/subscriptions/team", () => ({
+  getTeamMembershipForUser: async () => null,
+  getOwnedTeamSubscription: async () => null,
+}));
 vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: ports.products,
   getActiveMembershipProduct: async () => ports.products()[0],

@@ -16,7 +16,9 @@ import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
+import { CurrentMembership } from "./current-membership";
+import { evaluateContentAccessForUser } from "../../access/evaluate";
+import { getCurrentSubscriptionForUser } from "../../subscriptions/status";
 import { discountQuery } from "@egghead/core/membership-offer";
 import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
@@ -184,13 +186,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   if (typeof query["session_id"] === "string")
     redirect(checkoutConfirmation(query["session_id"], returnTo));
   const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
-  const [currentSubscription, teamSubscription, libraryAccess] = user?.id
+  const [currentSubscription, teamSubscription, access] = user?.id
     ? await Promise.all([
         getCurrentSubscriptionForUser(user.id),
         getOwnedTeamSubscription(user.id),
-        hasLibraryAccess(user.id),
+        evaluateContentAccessForUser({ userId: user.id }),
       ])
-    : [null, null, false];
+    : [null, null, null];
+  const libraryAccess = access?.granted ?? false;
   const nativeSignup = nativeSignupOffered({
     individual: individual || team,
     signedIn: Boolean(user),
@@ -297,6 +300,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       !signupFormError &&
       !["invalid-seats", "changed", "expired", "checkout-retry"].includes(String(query["error"]))
     : individual && (saysBillingElsewhere(query["error"]) || (!user && interrupted));
+  const signInToCheck = !user && saysBillingElsewhere(query["error"]);
   // A guest pays only through an emailed link, and its click finds or finishes the
   // checkout they already have. This one's link is spent, so show the way to a new one.
   const startAgain =
@@ -354,25 +358,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {notice}
         </output>
       ) : null}
-      {panel === "current" ? (
-        <div className="grid gap-3 rounded-2xl bg-sage-wash p-5 text-center shadow-well">
-          <p className="font-extrabold text-sage-foreground">Your account already has access.</p>
-          <Link
-            className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"
-            href={teamSubscription ? "/team" : (libraryAccess && returnTo) || "/courses"}
-          >
-            {teamSubscription
-              ? "Manage team seats"
-              : libraryAccess && returnTo
-                ? "Continue learning"
-                : "Browse courses"}
-          </Link>
-          {individual ? (
-            <Link className="underline" href="/profile">
-              View your account and billing
-            </Link>
-          ) : null}
-        </div>
+      {panel === "current" && user?.id ? (
+        <CurrentMembership
+          userId={user.id}
+          team={teamSubscription}
+          access={access}
+          returnTo={libraryAccess ? returnTo : null}
+        />
       ) : panel === "over-capacity" ? (
         <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
           <p className="font-extrabold">{OVER_CAPACITY_HEADING}</p>
@@ -409,8 +401,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
               Back to pricing
             </Link>
           ) : null}
-          <Link className="underline" href="/profile">
-            Check your membership
+          {signInToCheck ? <p>If you already have an egghead account, sign in first.</p> : null}
+          {/* Signed out, /profile would only redirect to this sign-in. */}
+          <Link
+            className="underline"
+            href={signInToCheck ? "/login?callbackUrl=%2Fprofile" : "/profile"}
+          >
+            {signInToCheck ? "Sign in to check your membership" : "Check your membership"}
           </Link>
           <Link className="underline" href="/checkout/support">
             Get help with a payment
