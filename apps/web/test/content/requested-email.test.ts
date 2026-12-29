@@ -6,6 +6,11 @@ import {
   sendThroughPostmark,
 } from "../../src/coursebuilder/email-delivery";
 import { emailFailureCause, EmailUnansweredError } from "../../src/coursebuilder/email-failure";
+import type { HoldLift } from "../../src/coursebuilder/send-window";
+import {
+  getLoginOnlyDeferredWorkStats,
+  runBoundedLoginOnlyDeferredWork,
+} from "../../src/coursebuilder/login-only-deferred-queue";
 import { deliverSignupStartEmail } from "../../src/signup/native-signup-defer";
 import type { SignupStartPlan } from "../../src/signup/native-signup-start";
 import {
@@ -76,32 +81,61 @@ function postmark(...answers: (() => Response)[]) {
   });
   return { asked, signals, fetchEmail };
 }
+/** Postmark as it is: after it says "Deleted" it goes on refusing for `lag`. */
+function slowPostmark(lag: number) {
+  const start = performance.now();
+  const seconds = () => Math.round((performance.now() - start) / 1000);
+  const tries: number[] = [];
+  const went: number[] = [];
+  let free = Number.POSITIVE_INFINITY;
+  const fetchEmail: typeof fetch = async (url) => {
+    if (url === LIFT) {
+      free = performance.now() + lag;
+      return lifted();
+    }
+    tries.push(seconds());
+    if (performance.now() < free) return held();
+    went.push(seconds());
+    return sent();
+  };
+  return { tries, went, fetchEmail };
+}
 /** What came of an email, or a failure with nothing but its word. */
-async function outcomeOf<T>(sending: Promise<T>) {
+async function wordOf<T>(sending: Promise<T>) {
   try {
     return await sending;
   } catch (error) {
     throw new Error(emailFailureCause(error), { cause: error });
   }
 }
-/** Today's one lift: still there, or taken before. */
-function today({ taken = false } = {}) {
+/** The same, with every wait on the way over at once. */
+async function outcomeOf<T>(sending: Promise<T>) {
+  const settled = Promise.allSettled([wordOf(sending)]);
+  await vi.runAllTimersAsync();
+  const [outcome] = await settled;
+  if (outcome.status === "rejected") throw outcome.reason;
+  return outcome.value;
+}
+/** Today's one lift: still there, taken a moment ago, or taken before that. */
+function today(state: "free" | "just-asked" | "used" = "free") {
   const marks: string[] = [];
-  const liftHold = async (address: string) => {
+  const liftHold: HoldLift = async (address) => {
     expect(address).toBe(to);
-    if (taken) return null;
+    if (state === "used") return null;
+    if (state === "just-asked") return state;
     marks.push("taken");
     return async () => void marks.push("given back");
   };
   return { marks, liftHold };
 }
-const LIFTED_LINE = [
-  "[email] A requested email went after Postmark lifted its hold cause=held-lifted",
+const liftedLine = (waited: number) => [
+  `[email] A requested email went after Postmark lifted its hold cause=held-lifted waited=${waited}`,
 ];
 
 const spies = () =>
   (["info", "warn", "error", "log"] as const).map((name) => vi.mocked(console[name]));
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   blocked.answers.length = 0;
   blocked.asked.length = 0;
   for (const name of ["info", "warn", "error", "log"] as const)
@@ -115,16 +149,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const requested = (fetchEmail: typeof fetch, liftHold = today().liftHold) =>
-  outcomeOf(sendEmail(mail, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail, liftHold }));
+const sending = (fetchEmail: typeof fetch, liftHold = today().liftHold) =>
+  sendEmail(mail, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail, liftHold });
+const requested = (...from: Parameters<typeof sending>) => outcomeOf(sending(...from));
+/** The same after the answer, in one of the two places of the deferred work. */
+const deferred = async (
+  fetchEmail: typeof fetch,
+  { latestStartAt, liftHold }: { latestStartAt?: number; liftHold?: HoldLift } = {},
+) => {
+  const outcome: { status?: string } = {};
+  await runBoundedLoginOnlyDeferredWork(async () => {
+    Object.assign(outcome, await sending(fetchEmail, liftHold));
+  }, latestStartAt);
+  return outcome;
+};
 
-it("a held address gets its link after Postmark lifted the hold, within one time limit", async () => {
+it("a held address gets its link after Postmark lifted the hold", async () => {
   const { asked, signals, fetchEmail } = postmark(held, lifted, sent);
   expect(await requested(fetchEmail)).toEqual({ status: "sent" });
   expect(asked).toEqual(["send", "lift", "send"]);
-  expect(signals.size).toBe(1);
-  expect([...signals][0]).toBeInstanceOf(AbortSignal);
-  expect(spies().map((spy) => spy.mock.calls)).toEqual([[LIFTED_LINE], [], [], []]);
+  // One time limit up to the lift, and one for the email after it.
+  expect(signals.size).toBe(2);
+  for (const signal of signals) expect(signal).toBeInstanceOf(AbortSignal);
+  expect(spies().map((spy) => spy.mock.calls)).toEqual([[liftedLine(0)], [], [], []]);
 });
 
 it("an address that isn't held is asked for once", async () => {
@@ -167,15 +214,15 @@ it.each([
     marks: ["taken", "given back"],
   },
   {
-    what: "held again after the lift",
-    answers: [held, lifted, held],
-    cause: "held-lifted",
-    marks: ["taken"],
-  },
-  {
     what: "no answer the second time",
     answers: [held, lifted, lost],
     cause: "unanswered",
+    marks: ["taken"],
+  },
+  {
+    what: "another refusal the second time",
+    answers: [held, lifted, () => new Response(null, { status: 401 })],
+    cause: "refused",
     marks: ["taken"],
   },
   {
@@ -206,24 +253,121 @@ it.each([
   expect(console.info).not.toHaveBeenCalled();
 });
 
+it.each([
+  // The first send is the one that found the hold.
+  { lag: 0, tries: [0, 0] },
+  { lag: 300, tries: [0, 0, 1] },
+  { lag: 2_700, tries: [0, 0, 1, 3] },
+  { lag: 14_100, tries: [0, 0, 1, 3, 7, 15] },
+  { lag: 44_000, tries: [0, 0, 1, 3, 7, 15, 30, 45] },
+])("Postmark still refuses for $lag ms after its lift: one email goes then", async (slow) => {
+  const { tries, went, fetchEmail } = slowPostmark(slow.lag);
+  expect(await outcomeOf(deferred(fetchEmail))).toEqual({ status: "sent" });
+  expect(tries).toEqual(slow.tries);
+  expect(went).toEqual(slow.tries.slice(-1));
+  expect(console.info).toHaveBeenCalledExactlyOnceWith(...liftedLine(slow.tries.at(-1) ?? -1));
+});
+
+it("a second press while the first one waits gets its own email, and asks for no lift", async () => {
+  // Its link may be the only one that still works.
+  const { asked, fetchEmail } = postmark(held, held, held, sent);
+  const { liftHold } = today("just-asked");
+  expect(await outcomeOf(deferred(fetchEmail, { liftHold }))).toEqual({ status: "sent" });
+  expect(asked).toEqual(["send", "send", "send", "send"]);
+  expect(console.info).toHaveBeenCalledExactlyOnceWith(...liftedLine(7));
+});
+
+it("a second press gives up after the same time, and says that the address is held", async () => {
+  const { tries, went, fetchEmail } = slowPostmark(600_000);
+  const { liftHold } = today("just-asked");
+  await expect(outcomeOf(deferred(fetchEmail, { liftHold }))).rejects.toThrow(new Error("held"));
+  // Not again at once: it was refused a moment ago.
+  expect(tries).toEqual([0, 1, 3, 7, 15, 30, 45]);
+  expect(went).toEqual([]);
+});
+
+it("Postmark goes on refusing: it ends after 45 seconds, and the lift is used up", async () => {
+  const { tries, went, fetchEmail } = slowPostmark(600_000);
+  const day = today();
+  const work = runBoundedLoginOnlyDeferredWork(
+    async () => void (await sending(fetchEmail, day.liftHold)),
+  );
+  await expect(outcomeOf(work)).rejects.toThrow(new Error("held-lifted"));
+  expect(tries).toEqual([0, 0, 1, 3, 7, 15, 30, 45]);
+  expect(went).toEqual([]);
+  expect(day.marks).toEqual(["taken"]);
+  expect(console.info).not.toHaveBeenCalled();
+});
+
+it("work that started late stops trying while there is still time to say so", async () => {
+  const { tries, fetchEmail } = slowPostmark(600_000);
+  const latestStartAt = performance.now() + 1;
+  await expect(outcomeOf(deferred(fetchEmail, { latestStartAt }))).rejects.toThrow(
+    new Error("held-lifted"),
+  );
+  // The function has 60 seconds left when the last work may start. 30 of them are to spare.
+  expect(tries).toEqual([0, 0, 1, 3, 7, 15, 30]);
+});
+
+it("somebody who waits for the answer waits a few seconds at most", async () => {
+  const quick = slowPostmark(2_700);
+  expect(await requested(quick.fetchEmail)).toEqual({ status: "sent" });
+  expect(quick.tries).toEqual([0, 0, 1, 3]);
+  const slow = slowPostmark(5_000);
+  await expect(requested(slow.fetchEmail)).rejects.toThrow(new Error("held-lifted"));
+  expect(slow.tries).toEqual([0, 0, 1, 3]);
+});
+
+it("everybody else's email goes out while two wait for Postmark", async () => {
+  const waits = [slowPostmark(30_000), slowPostmark(30_000)];
+  const works = waits.map(({ fetchEmail }) => deferred(fetchEmail));
+  const other = postmark(sent);
+  const third = deferred(other.fetchEmail);
+  expect(getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 1, dropped: 0 });
+  expect(other.asked).toEqual([]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await third).toEqual({ status: "sent" });
+  // Both still wait, and hold no place.
+  expect(waits.map(({ went }) => went)).toEqual([[], []]);
+  expect(getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 0 });
+  expect(await outcomeOf(Promise.all(works))).toEqual([{ status: "sent" }, { status: "sent" }]);
+  // Each gave back one place, not two.
+  expect(getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 0 });
+});
+
+it("somebody put on our block list during the wait gets nothing", async () => {
+  const { tries, went, fetchEmail } = slowPostmark(5_000);
+  // Before the first send, before the lift, and before each try after it.
+  blocked.answers.push(false, false, false, false, false, true);
+  expect(await outcomeOf(deferred(fetchEmail))).toEqual({ status: "erased" });
+  expect(tries).toEqual([0, 0, 1, 3]);
+  expect(went).toEqual([]);
+});
+
+it("no answer to a later try ends it: nobody gets the email twice", async () => {
+  const { asked, fetchEmail } = postmark(held, lifted, held, held, lost);
+  await expect(outcomeOf(deferred(fetchEmail))).rejects.toThrow(new Error("unanswered"));
+  expect(asked).toEqual(["send", "lift", "send", "send", "send"]);
+});
+
 it("an address that had its lift today stays held, and Postmark isn't asked for another", async () => {
   const { asked, fetchEmail } = postmark(held);
-  await expect(requested(fetchEmail, today({ taken: true }).liftHold)).rejects.toThrow(
-    new Error("held"),
-  );
+  await expect(requested(fetchEmail, today("used").liftHold)).rejects.toThrow(new Error("held"));
   expect(asked).toEqual(["send"]);
 });
 
 it("only an email that may have gone counts as unanswered", async () => {
   const outcome = (...answers: (() => Response)[]) =>
-    sendThroughPostmark(mail, {
-      apiKey: "synthetic",
-      fetchEmail: postmark(...answers).fetchEmail,
-      isSuppressed: async () => false,
-      liftHold: today().liftHold,
-    }).catch((error: unknown) => error instanceof EmailUnansweredError);
+    outcomeOf(
+      sendThroughPostmark(mail, {
+        apiKey: "synthetic",
+        fetchEmail: postmark(...answers).fetchEmail,
+        isSuppressed: async () => false,
+        liftHold: today().liftHold,
+      }).catch((error: unknown) => error instanceof EmailUnansweredError),
+    );
   expect(await outcome(held, lost)).toBe(false);
-  expect(await outcome(held, lifted, held)).toBe(false);
+  expect(await outcome(held, lifted, held, held, held)).toBe(false);
   expect(await outcome(held, lifted, lost)).toBe(true);
 });
 
@@ -257,30 +401,38 @@ it("somebody on our block list never reaches Postmark, and an unreadable list li
 
 /** `AbortSignal.timeout` runs on real time. */
 function madeUpClock() {
-  vi.useFakeTimers();
   vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    expect(ms).toBe(20_000);
     const controller = new AbortController();
     setTimeout(() => controller.abort(), ms);
     return controller.signal;
   });
 }
 
-it("everything together has twenty seconds, and a late lift isn't followed by an email", async () => {
+it("a slow answer to the lift doesn't cost the email after it its time", async () => {
   madeUpClock();
-  const { asked, fetchEmail } = postmark(held, () => {
-    vi.advanceTimersByTime(20_000);
-    return lifted();
-  });
-  await expect(requested(fetchEmail)).rejects.toThrow(new Error("held-lifted"));
-  expect(asked).toEqual(["send", "lift"]);
+  const { asked, fetchEmail } = postmark(
+    held,
+    () => {
+      vi.advanceTimersByTime(20_000);
+      return lifted();
+    },
+    sent,
+  );
+  expect(await requested(fetchEmail)).toEqual({ status: "sent" });
+  expect(asked).toEqual(["send", "lift", "send"]);
 });
 
 it.each([
-  { what: "the first send", before: [], cause: "unanswered", marks: [] },
-  { what: "the lift", before: [held], cause: "held", marks: ["taken", "given back"] },
-  { what: "the second send", before: [held, lifted], cause: "unanswered", marks: ["taken"] },
-])("$what hangs, and is cut off after twenty seconds", async ({ before, cause, marks }) => {
+  { what: "the first send", before: [], cause: "unanswered", marks: [], cut: 20_000 },
+  { what: "the lift", before: [held], cause: "held", marks: ["taken", "given back"], cut: 20_000 },
+  {
+    what: "the second send",
+    before: [held, lifted],
+    cause: "unanswered",
+    marks: ["taken"],
+    cut: 10_000,
+  },
+])("$what hangs, and is cut off after $cut ms", async ({ before, cause, marks, cut }) => {
   madeUpClock();
   const answers = [...before];
   const hanging = vi.fn<typeof fetch>(
@@ -291,8 +443,8 @@ it.each([
       }),
   );
   const day = today();
-  const ended = expect(requested(hanging, day.liftHold)).rejects.toThrow(new Error(cause));
-  await vi.advanceTimersByTimeAsync(19_999);
+  const ended = expect(wordOf(sending(hanging, day.liftHold))).rejects.toThrow(new Error(cause));
+  await vi.advanceTimersByTimeAsync(cut - 1);
   expect(hanging).toHaveBeenCalledTimes(before.length + 1);
   expect(day.marks).toEqual(marks.slice(0, 1));
   await vi.advanceTimersByTimeAsync(1);
@@ -308,8 +460,8 @@ it.each([
   { what: "an account's email", send: sendAccountEmail },
 ])("$what never lifts a hold, and fails as soon as the status is there", async ({ send }) => {
   const { asked, signals, fetchEmail } = postmark(stalled);
-  const sending = send(mail, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail });
-  await expect(outcomeOf(sending)).rejects.toThrow(new Error("refused"));
+  const ordinary = send(mail, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail });
+  await expect(outcomeOf(ordinary)).rejects.toThrow(new Error("refused"));
   expect(asked).toEqual(["send"]);
   expect([...signals]).toEqual([undefined]);
 });
