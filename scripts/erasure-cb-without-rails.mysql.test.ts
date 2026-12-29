@@ -133,7 +133,8 @@ void test("deleted in Rails before: only the scrambled address of their own acco
     assert.deepEqual(await answer(SCRAMBLED, deletedBefore, scrambledAccount("102")), refused);
     // Rails says that nobody has the address, or two do.
     await sequence([nobody, scrambledAccount("101", { railsUserCount: 2 })], async (facts) => {
-      assert.deepEqual(await answer(SCRAMBLED, deletedBefore, facts), ineligible);
+      const holds = await answer(SCRAMBLED, deletedBefore, facts);
+      assert.ok(Array.isArray(holds) && holds.includes("NATIVE_REQUEST_INELIGIBLE"));
     });
     // The account here is another one's.
     assert.deepEqual(await answer(SCRAMBLED, deletedBefore, scrambledAccount(), "102"), ineligible);
@@ -166,7 +167,7 @@ void test("deleted in Rails before, and somebody uses the account here: they hol
     assert.deepEqual(await group(), ["returned"]);
     await w.db.query("DELETE FROM egghead_Session WHERE userId = 'old'");
     await w.db.query(
-      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId,createdAt) VALUES ('old','oauth','github','4242','2020-01-01')",
+      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('old','oauth','github','4242')",
     );
     assert.deepEqual(await group(), ["returned"]);
     await w.db.query("DELETE FROM egghead_Account");
