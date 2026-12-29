@@ -289,6 +289,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       "utf8",
     ).split(";");
     for (const name of [
+      "ContentContribution",
       "ContentResource",
       "ContentResourceVersion",
       "ContentResourceResource",

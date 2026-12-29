@@ -24,7 +24,15 @@ type ContributorRow = RowDataPacket & {
 
 type ContentContributorRow = RowDataPacket & {
   contentId: string;
+  image: string | null;
   name: string;
+  userId: string;
+};
+
+/** Who taught something, with the picture of the same account. */
+export type RecordedInstructor = {
+  name: string;
+  image: string | null;
 };
 
 export type SearchInstructor = {
@@ -195,54 +203,64 @@ export async function instructorUserIdsForName(name: string): Promise<string[]> 
   );
 }
 
-export async function instructorNamesByContentId(contentIds: readonly string[]) {
+/**
+ * The instructors recorded for each piece of content, by name, each person once.
+ * Never who created the row: an import or a colleague can have done that.
+ */
+export async function recordedInstructors(
+  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
+  contentIds: readonly string[],
+): Promise<Map<string, RecordedInstructor[]>> {
   const uniqueContentIds = [...new Set(contentIds)];
-  const namesByContentId = new Map<string, string[]>();
-  if (uniqueContentIds.length === 0) return namesByContentId;
+  const contentIdBatches = Array.from(
+    { length: Math.ceil(uniqueContentIds.length / 1_000) },
+    (_, batchIndex) => uniqueContentIds.slice(batchIndex * 1_000, (batchIndex + 1) * 1_000),
+  );
+  const rowBatches = await Promise.all(
+    contentIdBatches.map(async (contentIdBatch) => {
+      const [rows] = await connection.execute<ContentContributorRow[]>(
+        `
+          SELECT DISTINCT contribution.contentId, user.name, user.image, user.id AS userId
+          FROM egghead_ContentContribution contribution
+          JOIN egghead_User user ON user.id = contribution.userId
+          WHERE contribution.contentId IN (${contentIdBatch.map(() => "?").join(", ")})
+            AND contribution.active = 1
+            AND contribution.deletedAt IS NULL
+            AND user.name IS NOT NULL
+            AND user.name != ''
+          ORDER BY contribution.contentId, user.name, user.id
+        `,
+        contentIdBatch,
+      );
+      return rows;
+    }),
+  );
+
+  const byContentId = new Map<string, Map<string, RecordedInstructor>>();
+  for (const rows of rowBatches) {
+    for (const row of rows) {
+      const name = normalizeInstructorDisplayName(row.name);
+      const key = instructorMatchKey(name);
+      if (!key) continue;
+
+      const people = byContentId.get(row.contentId) ?? new Map<string, RecordedInstructor>();
+      if (!people.has(key)) people.set(key, { name, image: row.image });
+      byContentId.set(row.contentId, people);
+    }
+  }
+
+  return new Map([...byContentId].map(([contentId, people]) => [contentId, [...people.values()]]));
+}
+
+export async function instructorNamesByContentId(contentIds: readonly string[]) {
+  if (contentIds.length === 0) return new Map<string, string[]>();
 
   const connection = await createLocalMysqlConnection();
   try {
-    const contentIdBatches = Array.from(
-      { length: Math.ceil(uniqueContentIds.length / 1_000) },
-      (_, batchIndex) => uniqueContentIds.slice(batchIndex * 1_000, (batchIndex + 1) * 1_000),
+    const recorded = await recordedInstructors(connection, contentIds);
+    return new Map(
+      [...recorded].map(([contentId, people]) => [contentId, people.map(({ name }) => name)]),
     );
-    const rowBatches = await Promise.all(
-      contentIdBatches.map(async (contentIdBatch) => {
-        const [rows] = await connection.execute<ContentContributorRow[]>(
-          `
-            SELECT DISTINCT contribution.contentId, user.name
-            FROM egghead_ContentContribution contribution
-            JOIN egghead_User user ON user.id = contribution.userId
-            WHERE contribution.contentId IN (${contentIdBatch.map(() => "?").join(", ")})
-              AND user.name IS NOT NULL
-              AND user.name != ''
-            ORDER BY contribution.contentId, user.name
-          `,
-          contentIdBatch,
-        );
-        return rows;
-      }),
-    );
-
-    const keysByContentId = new Map<string, Set<string>>();
-    for (const rows of rowBatches) {
-      for (const row of rows) {
-        const name = normalizeInstructorDisplayName(row.name);
-        const key = instructorMatchKey(name);
-        if (!key) continue;
-
-        const keys = keysByContentId.get(row.contentId) ?? new Set<string>();
-        if (keys.has(key)) continue;
-        keys.add(key);
-        keysByContentId.set(row.contentId, keys);
-
-        const names = namesByContentId.get(row.contentId) ?? [];
-        names.push(name);
-        namesByContentId.set(row.contentId, names);
-      }
-    }
-
-    return namesByContentId;
   } finally {
     await connection.end();
   }
