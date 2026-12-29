@@ -4,10 +4,11 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
-  NAV_ACCOUNT_CHANGED,
-  NAV_SIGNED_OUT,
+  NAV_ACCOUNT_LATER_MS,
+  onNavAccountChange,
   parseNavAccountState,
   shouldRefreshNavAccount,
+  type NavAccountChange,
   type NavAccountState,
 } from "../coursebuilder/nav-account";
 import { SiteNavView } from "./site-nav";
@@ -64,6 +65,20 @@ async function readNavAccount(signal: AbortSignal, refresh: () => void): Promise
   return account;
 }
 
+type OpenChange = NavAccountChange & {
+  /** The one later check, once it is planned. */
+  timer?: ReturnType<typeof setTimeout>;
+  /** That check is due. It is the last one made for this change. */
+  last: boolean;
+};
+
+/** Whether this answer shows what the change led to. After signing out only an answer
+ * without a name does. After another change any does, if the action was through. */
+function settles(change: OpenChange, account: NavAccountState) {
+  if (change.last) return true;
+  return change.signsOut ? account.displayName === null : change.over;
+}
+
 // The account state loads in the browser so no layout reads the session on
 // the server; see src/coursebuilder/nav-account.ts for why. Until it arrives
 // the nav shows the same "unknown" state as the old streamed Suspense
@@ -77,43 +92,63 @@ async function readNavAccount(signal: AbortSignal, refresh: () => void): Promise
 // team seat stay in this document: their forms hold `NavAccountFollows`, which
 // has the account checked at once. After signing out the name goes before that
 // check, so one that fails can't leave it there.
+//
+// That check can come too early, because the action may still be running when its
+// form goes, or it can fail. Then the minute isn't used up, and it is made once
+// more by itself, NAV_ACCOUNT_LATER_MS later. See `settles`.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
   const [state, setState] = useState<NavAccountState | "failed" | null>(null);
   const lastStartedAt = useRef<number | null>(null);
   const inFlight = useRef<AbortController | null>(null);
-  /** How often the account changed in this document. Each time is checked at once. */
-  const [changes, setChanges] = useState(0);
-  const changesChecked = useRef(0);
+  /** The last change in this document, until an answer settles it. */
+  const open = useRef<OpenChange | null>(null);
+  /** Each new number here is checked at once, whatever the minute says. */
+  const [asked, setAsked] = useState(0);
+  const askedBefore = useRef(0);
 
   // On its own, not with the checks below: signing out leads to another page, and the
   // form's page can go after those have stopped listening.
   useEffect(() => {
-    const changed = () => {
+    const stop = onNavAccountChange((change) => {
+      clearTimeout(open.current?.timer);
+      open.current = { ...change, last: false };
       // An open check may have been answered before the change.
       inFlight.current?.abort();
       inFlight.current = null;
-      setChanges((last) => last + 1);
-    };
-    const signedOut = () => {
-      setState("failed");
-      changed();
-    };
-    window.addEventListener(NAV_ACCOUNT_CHANGED, changed);
-    window.addEventListener(NAV_SIGNED_OUT, signedOut);
+      if (change.signsOut) setState("failed");
+      setAsked((last) => last + 1);
+    });
     return () => {
-      window.removeEventListener(NAV_ACCOUNT_CHANGED, changed);
-      window.removeEventListener(NAV_SIGNED_OUT, signedOut);
+      stop();
+      clearTimeout(open.current?.timer);
+      open.current = null;
     };
   }, []);
 
   useEffect(() => {
     if (freeMode) return undefined;
-    if (changesChecked.current !== changes) {
-      changesChecked.current = changes;
+    if (askedBefore.current !== asked) {
+      askedBefore.current = asked;
       lastStartedAt.current = null;
     }
+
+    /** The next page or focus may ask at once, and one check is made without either. */
+    const askLater = (change: OpenChange) => {
+      lastStartedAt.current = null;
+      if (change.last || change.timer !== undefined) return;
+      change.timer = setTimeout(() => {
+        change.last = true;
+        setAsked((last) => last + 1);
+      }, NAV_ACCOUNT_LATER_MS);
+    };
+
+    const compare = (change: OpenChange, account: NavAccountState) => {
+      if (!settles(change, account)) return askLater(change);
+      clearTimeout(change.timer);
+      open.current = null;
+    };
 
     const load = () => {
       const now = Date.now();
@@ -123,11 +158,15 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       inFlight.current = current;
       readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
-          if (!current.signal.aborted) setState(account);
+          if (current.signal.aborted) return account;
+          setState(account);
+          if (open.current) compare(open.current, account);
           return account;
         })
         .catch(() => {
-          if (!current.signal.aborted) setState((last) => last ?? "failed");
+          if (current.signal.aborted) return;
+          setState((last) => last ?? "failed");
+          if (open.current) askLater(open.current);
         })
         .finally(() => {
           if (inFlight.current === current) inFlight.current = null;
@@ -145,7 +184,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
         lastStartedAt.current = null;
       }
     };
-  }, [pathname, freeMode, router, changes]);
+  }, [pathname, freeMode, router, asked]);
 
   if (freeMode || !state)
     return <SiteNavView accountState="unknown" freeMode={freeMode} pathname={pathname} />;
