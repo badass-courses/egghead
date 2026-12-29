@@ -9,6 +9,10 @@ require "premailer/rails"
 
 source, output = ARGV
 abort "Expected Rails checkout and renewal output directory" unless source && output
+# The initializer asks Rails only for the checkout's path.
+module Rails
+  def self.root = @root ||= Pathname.new(ARGV.first).expand_path
+end
 load File.join(source, "config/initializers/premailer.rb")
 # No application boot. The renewal/no-unsubscribe layout uses no app helpers.
 $LOAD_PATH.unshift(File.join(__dir__, "helpers"))
@@ -16,6 +20,7 @@ require "application_helper"
 ActionMailer::Base.append_view_path(File.join(source, "app/views"))
 ActionMailer::Base.delivery_method = :test
 ActionMailer::Base.perform_deliveries = false
+load File.join(source, "app/mailers/mail_markdown.rb")
 load File.join(source, "app/mailers/application_mailer.rb")
 load File.join(source, "app/mailers/renewal_mailer.rb")
 
@@ -32,7 +37,8 @@ def render_notice(name)
 end
 marker = "__EGGHEAD_RENEWAL_GREETING__"
 prototype = render_notice(marker)
-source_files = %w[config/initializers/premailer.rb app/mailers/application_mailer.rb app/mailers/renewal_mailer.rb
+source_files = %w[config/initializers/premailer.rb app/mailers/mail_markdown.rb
+  app/mailers/application_mailer.rb app/mailers/renewal_mailer.rb
   app/views/layouts/responsive_email.html.erb app/views/layouts/responsive_email.text.erb
   app/views/renewal_mailer/reminder.html.erb app/views/renewal_mailer/reminder.text.erb]
 fixture = {

@@ -12,8 +12,9 @@
     "mail": "2.8.1"
   },
   "sources": {
-    "config/initializers/premailer.rb": "abf8ad083a9c43b4ad8a552317cc4531bfea7f0f68d1148ee2dd577d99020df5",
-    "app/mailers/application_mailer.rb": "12cb45ab26f074293d1cdff0a0b85eb1f011018f270cfbfdbf67027bb0f04e10",
+    "config/initializers/premailer.rb": "ab36de84932616f4f12bc721686c2b008327bb9de895d0ceb4c4b47a2046e74f",
+    "app/mailers/mail_markdown.rb": "4b146370c708c9cb0b19251374c92e069b546f9d8173f02874470e12708dcc14",
+    "app/mailers/application_mailer.rb": "f01ed6d89288899c5ba187260d83a9a52fba626fd271e061f53773448eb1eabe",
     "app/mailers/renewal_mailer.rb": "6d2956a0ce61c6d9ff3ad498dcdcf1195d99f5dca0b1eec4c338a4cd3f8758f9",
     "app/views/layouts/responsive_email.html.erb": "01e12e876f994638c6c834fbbf21cec30d7b6c84eff3938dcb5105d56068dd23",
     "app/views/layouts/responsive_email.text.erb": "30ce1e0b53f77a57e4aef213fa97794e1d3750fea5a321f24a24f5920551ad4b",
