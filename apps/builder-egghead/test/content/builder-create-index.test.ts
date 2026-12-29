@@ -535,6 +535,60 @@ describe("staged search writes", () => {
     expect(mocks.remove).toHaveBeenCalledWith(post.id);
   });
 
+  it("restores a post another worker published before the archive reached search", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    row.fields = { ...post.fields, state: "archived" };
+    mocks.remove.mockImplementationOnce((id: string) => {
+      // The other worker publishes and indexes the new text before our delete lands.
+      row.fields = { ...post.fields, title: "New title" };
+      documents.set(id, { id, title: "New title" });
+      documents.delete(id);
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(documents.get(post.id)).toMatchObject({ id: post.id, title: "New title" });
+  });
+
+  it("rebuilds a republished post when cleanup follows an upsert", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      documents.set(post.id, doc);
+      row.fields = { ...post.fields, state: "draft" };
+    });
+    mocks.remove.mockImplementationOnce((id: string) => {
+      row.fields = { ...post.fields, title: "Republished" };
+      documents.delete(id);
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(documents.get(post.id)).toMatchObject({ title: "Republished" });
+  });
+
+  it("reports another publication change after one retry and allows a later refresh", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    row.fields = { ...post.fields, state: "archived" };
+    mocks.remove.mockImplementation((id: string) => {
+      documents.delete(id);
+      row.fields = post.fields;
+    });
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      documents.set(post.id, doc);
+      row.fields = { ...post.fields, state: "archived" };
+    });
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("changed again");
+    expect(mocks.remove).toHaveBeenCalledTimes(2);
+    await refreshPostInTypeSense(post.id);
+    expect(documents.has(post.id)).toBe(true);
+  });
+
   it("removes a stale upsert even when deletion happens in another worker", async () => {
     enableIndex();
     const post = published();
@@ -565,18 +619,25 @@ describe("staged search writes", () => {
     expect(documents.has(post.id)).toBe(false);
   });
 
-  it("removes the hit and reports a failed visibility check after upsert", async () => {
+  it.each([
+    ["still unknown", false],
+    ["confirmed public", true],
+  ] as const)("reports a failed check when visibility is %s after removal", async (_, visible) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     enableIndex();
     const post = published();
     mocks.upsert.mockImplementationOnce((doc: Row) => {
       documents.set(post.id, doc);
-      vi.spyOn(database, "query", "get").mockImplementationOnce(() => {
+      const lookup = vi.spyOn(database, "query", "get");
+      const fail = () => {
         throw new Error("verification failed");
-      });
+      };
+      if (visible) lookup.mockImplementationOnce(fail);
+      else lookup.mockImplementation(fail);
     });
     await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("verification failed");
-    expect(documents.has(post.id)).toBe(false);
+    expect(mocks.remove).toHaveBeenCalledWith(post.id);
+    expect(documents.has(post.id)).toBe(visible);
   });
 
   it("rebuilds imported lessons from current authors, tags and parents, then removes stale hits", async () => {
