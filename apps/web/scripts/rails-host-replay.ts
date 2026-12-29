@@ -21,9 +21,10 @@ Rails logs unknown paths as /404. The original path is lost, so omit those rows.
 
 Offline by default. Offline reports always have complete=false.
 --check-origin checks distinct redirect targets, feeds and pages on the new site.
-It sends one GET at a time, 250 ms apart. It follows up to three redirects
-on the same origin and drops queries. See followedRedirects for the last path
-requested for each redirect chain. Only /profile may ask for sign-in directly.
+It sends one GET at a time, 250 ms apart, including fixed searches from the map.
+It follows up to three same-origin redirects and drops their queries.
+The last path of each chain appears in followedRedirects.
+Only /profile may ask for sign-in directly.
 Other login redirects and HTTP 401 responses fail. The tool never signs in.
 Short links need a separate check at the edge.
 Exit 2 for any "no rule", "retry" or "not checked" row, even if targets also fail.
@@ -142,7 +143,10 @@ async function checkTargets(origin: string | undefined, targets: Set<string>) {
     await previous;
     if (index > 0) await pause(250);
     const url = new URL(base);
-    url.pathname = new URL(target, base).pathname;
+    // Input paths have no queries. Only the map can supply a search here.
+    const destination = new URL(target, base);
+    url.pathname = destination.pathname;
+    url.search = destination.search;
     const visited: URL[] = [];
     try {
       const result = await checkTarget(url, visited);

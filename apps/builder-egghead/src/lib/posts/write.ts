@@ -4,7 +4,6 @@ import { revalidatePath, revalidateTag } from 'next/cache'
 import { db } from '@/db'
 import { requireCanManageResource } from '@/server/require-editor'
 import {
-	contentContributions,
 	contentResource,
 	tag,
 	contentResourceTag as contentResourceTagTable,
@@ -21,19 +20,22 @@ import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
 import { subject } from '@casl/ability'
 import { and, asc, eq, isNull } from 'drizzle-orm'
-import { guid } from '@coursebuilder/utils/guid'
 
 import 'server-only'
 
 import { POST_CREATED_EVENT } from '@/inngest/events/post-created'
 import { inngest } from '@/inngest/inngest.server'
-import { refreshPostInTypeSense } from '../typesense/post'
+import {
+	refreshPostInTypeSense,
+	upsertPostToTypeSense,
+} from '../typesense/post'
 
 import {
 	syncEggheadResourceInstructor,
 	writeLegacyTaggingsToEgghead,
 } from '../egghead'
 import {
+	authorTypeId,
 	newPostSchema,
 	requireAuthor,
 	requirePostCreationOpen,
@@ -46,6 +48,7 @@ import {
 	trustedPostUpdate,
 	type ClientPostUpdate,
 } from './client-update'
+import { creditsToMove, moveTeacherCredit } from './credits'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -356,91 +359,63 @@ export async function updatePostInstructor(postId: string, userId: string) {
 	}
 
 	requirePostCreationOpen()
-	if (usesCourseBuilderPosts()) {
-		await db.transaction(async (tx) => {
-			const [post] = await tx
-				.select()
-				.from(contentResource)
-				.where(
-					and(
-						eq(contentResource.id, postId),
-						eq(contentResource.type, 'post'),
-						isNull(contentResource.deletedAt),
-					),
-				)
-				.for('update')
-			if (!post || post.id !== postId) throw new Error('Post unavailable')
-			const contributionTypeId = await requireAuthor(tx, userId)
-			const authors = await tx.query.contentContributions.findMany({
-				where: and(
-					eq(contentContributions.contentId, postId),
-					eq(contentContributions.contributionTypeId, contributionTypeId),
-					eq(contentContributions.active, true),
-					isNull(contentContributions.deletedAt),
-				),
-			})
-			// Preserve coauthors and credits such as editor or producer.
-			const previous = authors.filter(
-				(credit) => credit.userId === post.createdById,
+	const native = usesCourseBuilderPosts()
+	let typeId: string | undefined
+	if (!native) {
+		// egghead.io goes before us. When it refuses, nothing here has changed yet.
+		// So whatever would stop us has to do that before we ask.
+		typeId = await authorTypeId(db)
+		await creditsToMove(db, postId)
+		try {
+			await syncEggheadResourceInstructor(postId, userId)
+		} catch (error) {
+			console.error(
+				`Instructor ${userId} for post ${postId}: nothing changed here, egghead.io may have`,
+				error,
 			)
-			if (previous.length > 1) throw new Error('Ambiguous owner credits')
-			const credit = previous[0]
-			if (authors.some((author) => author.userId === userId)) {
-				if (credit && post.createdById !== userId) {
-					await tx
-						.delete(contentContributions)
-						.where(eq(contentContributions.id, credit.id))
-				}
-			} else if (credit) {
-				await tx
-					.update(contentContributions)
-					.set({ userId })
-					.where(eq(contentContributions.id, credit.id))
-			} else {
-				await tx
-					.insert(contentContributions)
-					.values({
-						id: `cc-${guid()}`,
-						contentId: postId,
-						userId,
-						contributionTypeId,
-					})
-			}
-			await tx
-				.update(contentResource)
-				.set({ createdById: userId })
-				.where(eq(contentResource.id, postId))
-		})
-		revalidateTag('posts', 'max')
-		refreshWeb([postId])
-		await refreshPostInTypeSense(postId)
-		return
+			throw error
+		}
 	}
 
-	const originalPost = await getPost(postId)
-
-	await db
-		.update(contentResource)
-		.set({
-			createdById: userId,
-		})
-		.where(eq(contentResource.id, postId))
-	// Runs after the answer, so also after the way back below.
+	const change = db.transaction(async (tx) => {
+		const [post] = await tx
+			.select()
+			.from(contentResource)
+			.where(
+				and(
+					eq(contentResource.id, postId),
+					...(native ? [eq(contentResource.type, 'post')] : []),
+					isNull(contentResource.deletedAt),
+				),
+			)
+			.for('update')
+		if (!post || post.id !== postId) throw new Error('Post unavailable')
+		typeId ??= await requireAuthor(tx, userId)
+		await moveTeacherCredit(tx, post, userId, typeId)
+		await tx
+			.update(contentResource)
+			.set({ createdById: userId })
+			.where(eq(contentResource.id, postId))
+	})
+	try {
+		await change
+	} catch (error) {
+		if (!native)
+			console.error(
+				`Post ${postId}: egghead.io was asked to name ${userId} as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.`,
+				error,
+			)
+		throw error
+	}
+	if (native) revalidateTag('posts', 'max')
 	refreshWeb([postId])
+	if (native) return refreshPostInTypeSense(postId)
 
 	try {
-		await syncEggheadResourceInstructor(postId, userId)
+		const post = await getPost(postId)
+		if (!post) throw new Error('Post unavailable')
+		await upsertPostToTypeSense(post, 'save')
 	} catch (error) {
-		console.error(
-			`Error syncing egghead resource instructor with id ${userId} for post ${postId}, rolling db back to id ${originalPost?.createdById}`,
-			error,
-		)
-
-		await db
-			.update(contentResource)
-			.set({
-				createdById: originalPost?.createdById,
-			})
-			.where(eq(contentResource.id, postId))
+		console.error(`Post ${postId} has a new instructor, but not in search`, error)
 	}
 }
