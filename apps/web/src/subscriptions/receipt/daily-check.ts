@@ -104,14 +104,25 @@ export async function checkReceipts(
         await deps.close();
       }
     });
-  const look = async (name: string, invoices: readonly PaidInvoice[]) => {
+  const look = async (
+    name: string,
+    invoices: readonly PaidInvoice[],
+    failed?: (part: readonly PaidInvoice[]) => Found[],
+  ) => {
     const parts = Array.from({ length: Math.ceil(invoices.length / PER_STEP) }, (_part, index) => ({
       name: `${name} ${index + 1}`,
       invoices: invoices.slice(index * PER_STEP, (index + 1) * PER_STEP),
     }));
-    const found = await mapInOrder(parts, async (part) =>
-      foundSchema.parse(await step(part.name, (deps) => checkInvoices(deps, part.invoices))),
-    );
+    const found = await mapInOrder(parts, async (part) => {
+      try {
+        const kept = await step(part.name, (deps) => checkInvoices(deps, part.invoices));
+        return foundSchema.parse(kept);
+      } catch (error) {
+        // Inngest only hands over a failure once the step is out of tries.
+        if (!failed) throw error;
+        return failed(part.invoices);
+      }
+    });
     return found.flat();
   };
   const { from, to, invoices } = listSchema.parse(
@@ -125,6 +136,8 @@ export async function checkReceipts(
   const again = await look(
     "look again",
     invoices.filter(({ invoiceId }) => unread.has(invoiceId)),
+    // They stay unread, and the first look's names aren't lost.
+    (part) => part.map(({ invoiceId }) => ({ invoiceId, reason: "unread" })),
   );
   const found = [...first.filter(({ invoiceId }) => !unread.has(invoiceId)), ...again];
   const leftOut: Record<string, number> = {};
@@ -176,7 +189,7 @@ function idToName(raw: unknown) {
   return event.success ? event.data.id : "no-id";
 }
 
-/** Our own row answers first. Only without a finished one is Stripe asked whether that
+/** Our own row answers first. Only without one is Stripe asked whether that
  * receipt was ours at all, by the rules of the webhook and the job. */
 async function checkInvoices(deps: ReceiptCheckDeps, invoices: readonly PaidInvoice[]) {
   return mapInOrder(invoices, async ({ invoiceId, payments }) => {
@@ -186,14 +199,14 @@ async function checkInvoices(deps: ReceiptCheckDeps, invoices: readonly PaidInvo
     } catch {
       return { invoiceId, reason: "unread" };
     }
-    if (state !== null && FINE.has(state)) return { invoiceId, reason: state };
+    // A row means that we took this receipt on, whatever the settings say by now.
+    if (state !== null) return { invoiceId, reason: state };
     const answers = await mapInOrder(payments, (payment) => whoseReceipt(deps, invoiceId, payment));
     // One event that makes it ours is enough, and one that can't be read is read again.
     const open = answers.filter((answer) => !LEFT_OUT.has(answer));
     const named = ["no-row", "unread"].find((reason) => open.some((one) => one === reason));
     const reason = named ?? open[0];
-    if (reason !== undefined) return { invoiceId, reason: state ?? reason };
-    return { invoiceId, reason: answers[0] ?? "unread" };
+    return { invoiceId, reason: reason ?? answers[0] ?? "unread" };
   });
 }
 

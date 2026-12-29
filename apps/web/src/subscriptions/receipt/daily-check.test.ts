@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { InngestTestEngine } from "@inngest/test";
+import { InngestExecution, ServerTiming, types } from "inngest/internals";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { inngest } from "../../inngest/client";
 import {
   RECEIPT_CHECK_FUNCTION_ID,
   subscriptionReceiptCheck,
@@ -163,6 +166,9 @@ it.each(["claimed", "released", "ambiguous", "rejected", "disabled"] as const)(
   async (state) => {
     const { deps } = world([payment("a")], { states: { a: state } });
     expect(await missing(deps)).toEqual([`in_a:${state}`]);
+    // We took it on. Whose it would be by today's settings doesn't matter.
+    const moved = { states: { a: state }, owners: { a: "rails" } } as const;
+    expect(await missing(world([payment("a")], moved).deps)).toEqual([`in_a:${state}`]);
   },
 );
 
@@ -420,6 +426,9 @@ it("asks whose the customer was at the time of the event", async () => {
   expect(await at(BEFORE)).toBe("rails");
   expect(await at(AFTER)).toBe("cb");
   expect(mocks.customer).toHaveBeenCalledWith("cus_a");
+  // A customer nobody has marked is Rails', not unknown.
+  mocks.customer.mockResolvedValue({ id: "cus_a", metadata: {} });
+  expect(await at(AFTER)).toBe("rails");
   mocks.customer.mockResolvedValue({ id: "cus_a", deleted: true });
   mocks.deletedCustomer.mockResolvedValueOnce({ status: "recorded", metadata: flip });
   expect(await at(AFTER)).toBe("cb");
@@ -513,6 +522,46 @@ it("runs while sending is on without a moment, and tries again five minutes late
   });
   expect((await engine.execute()).result).toEqual({ status: "checked", missing: 1 });
   expect(errors).toHaveBeenCalledOnce();
+});
+
+/** A finished step, under the key Inngest saves it by. */
+const saved = (label: string, outcome: object) => {
+  const id = createHash("sha1").update(label).digest("hex");
+  return [id, { id, ...outcome }] as const;
+};
+const paid = (invoiceId: string) => ({ invoiceId, payments: [null] });
+it("still reports what the first look found when the second one fails for good", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const steps = [
+    saved("list payments", { data: { from: 1, to: 2, invoices: ["in_a", "in_b"].map(paid) } }),
+    saved("check receipts 1", {
+      data: [
+        { invoiceId: "in_a", reason: "no-row" },
+        { invoiceId: "in_b", reason: "unread" },
+      ],
+    }),
+    saved("wait before looking again", { data: null }),
+    saved("look again 1", { error: { name: "Error", message: "never-print@example.invalid" } }),
+  ];
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", OURS_FROM);
+  const event = { name: "inngest/scheduled.timer", data: {}, ts: RUN * 1000 };
+  const execution = subscriptionReceiptCheck["createExecution"]({
+    version: InngestExecution.ExecutionVersion.V1,
+    partialOptions: {
+      runId: "run_synthetic",
+      client: inngest,
+      data: { runId: "run_synthetic", attempt: 0, event, events: [event] },
+      reqArgs: [],
+      headers: {},
+      stepCompletionOrder: steps.map(([id]) => id),
+      stepState: Object.fromEntries(steps),
+      stepMode: types.StepMode.Async,
+      timer: new ServerTiming.ServerTiming(),
+    },
+  });
+  expect(await execution.start()).toMatchObject({ type: "step-ran", step: { name: "report" } });
+  expect(errors).toHaveBeenCalledOnce();
+  expect(String(errors.mock.calls[0]?.[0])).toContain('"invoices":"in_a:no-row in_b:unread"');
 });
 it("closes its connection when a step fails, and lets Inngest try that step again", async () => {
   for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
