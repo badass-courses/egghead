@@ -811,6 +811,10 @@ void test("check-seal: what a sealed index may lose is one row and one mark for 
   assert.deepEqual(daily({ leftOut: 11 }, { leftOut: 12 }), []);
   assert.deepEqual(daily({ leftOut: 13 }, { leftOut: 12 }), ["people_left_out"]);
   assert.deepEqual(daily({ newerRuns: 1 }), ["newer_run"]);
+  assert.deepEqual(daily({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
+    "marks_missing",
+    "newer_run",
+  ]);
   assert.deepEqual(daily({ run: null }), ["run_unknown"]);
 
   // While the daily load still runs, newer loads are expected, and they take marks away.
