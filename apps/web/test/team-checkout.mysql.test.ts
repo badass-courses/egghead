@@ -1813,6 +1813,7 @@ function pauseBetweenLooks() {
 const limitedRead = (call: readonly unknown[]) =>
   z.object({ timeout: z.number().max(2000), maxNetworkRetries: z.literal(0) }).safeParse(call[2])
     .success;
+const never = () => new Promise<never>(() => {});
 describe("a guest's team click that arrives again", () => {
   const pricing = teamPricing({ interval: "annual", quantity: 5 });
   const retry = pricing + "&error=checkout-retry";
@@ -2063,6 +2064,45 @@ describe("a guest's team click that arrives again", () => {
     ]);
   }, 20_000);
 
+  it.each(["the click's row", "the price"])(
+    "asks for a new try when our database never answers: %s",
+    async (what) => {
+      const checkout = await start("annual", 5, true);
+      let asked = 0;
+      if (what === "the price") {
+        const product = await fixture.product();
+        fixture.product.mockImplementation(() => {
+          asked++;
+          return never();
+        });
+        onTestFinished(() => {
+          fixture.product.mockReset();
+          fixture.product.mockResolvedValue(product);
+        });
+      } else {
+        const real = checkout.db.transaction.bind(checkout.db);
+        const spy = vi.spyOn(checkout.db, "transaction");
+        spy.mockImplementationOnce(real).mockImplementation(() => {
+          asked++;
+          return never();
+        });
+        onTestFinished(() => spy.mockRestore());
+      }
+      const warn = vi.spyOn(console, "warn");
+      warn.mockClear();
+      const began = performance.now();
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(retry);
+      expect(performance.now() - began).toBeLessThan(9000);
+      // One read waits for the whole time. No second one starts beside it.
+      expect(asked).toBe(1);
+      expect(warn.mock.calls).toEqual([
+        ['[egghead-subscriptions] warning=team-repeat-unread {"type":null,"code":null}'],
+      ]);
+      expect([checkout.creates(), checkout.closes()]).toEqual([1, 0]);
+    },
+    20_000,
+  );
+
   it("for other seats ends where the first one does, once that has closed the page", async () => {
     const checkout = await start("annual", 5, true);
     const link = await checkout.individualLink();
@@ -2248,6 +2288,51 @@ describe("a guest's team click that arrives again", () => {
     expect(refused()).toEqual([]);
     // The last look at Stripe has a limit, too.
     expect(limitedRead(pages.mock.calls.at(-1) ?? [])).toBe(true);
+  });
+
+  it("a refusal is logged once when Stripe can't say whether they paid meanwhile", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.subscribeElsewhere("active");
+    const { subscriptions, checkout: pages } = checkout.stripe;
+    const list = subscriptions.list.bind(subscriptions);
+    // From the first check that finds the other plan, the page can't be read any more.
+    vi.spyOn(subscriptions, "list").mockImplementation((...args) => {
+      checkout.breakSessionReads();
+      return list(...args);
+    });
+    const reads = vi.spyOn(pages.sessions, "retrieve");
+    const warn = vi.spyOn(console, "warn");
+    warn.mockClear();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(retry);
+    });
+    expect(reads.mock.calls.length).toBeGreaterThan(5);
+    expect(warn.mock.calls).toEqual([
+      ['[egghead-subscriptions] warning=team-repeat-unread {"type":"StripeAPIError","code":null}'],
+      [
+        '[egghead-subscriptions] warning=checkout-refused {"reason":"checkout-retry","cause":"team-other-billing"}',
+      ],
+    ]);
+  }, 20_000);
+
+  it("a refusal whose last read failed once is logged once, when the next look settles it", async () => {
+    const checkout = await start("annual", 5, true);
+    checkout.subscribeElsewhere("active");
+    const { subscriptions, checkout: pages } = checkout.stripe;
+    const list = subscriptions.list.bind(subscriptions);
+    const reads = vi.spyOn(pages.sessions, "retrieve");
+    let failed = false;
+    vi.spyOn(subscriptions, "list").mockImplementation((...args) => {
+      if (!failed) reads.mockRejectedValueOnce(new Error("synthetic"));
+      failed = true;
+      return list(...args);
+    });
+    const refused = refusalLog();
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(support);
+    });
+    expect(failed).toBe(true);
+    expect(refused()).toEqual(["team-other-billing"]);
   });
 
   it("a page that runs out during the checks is reviewed again", async () => {
