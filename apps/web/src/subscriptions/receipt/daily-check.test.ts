@@ -164,6 +164,9 @@ it("counts what it can't read or send as missing, never as fine", async () => {
     states: { a: "sent" },
   });
   expect(await missing(deps)).toEqual(["in_down:unread", "in_euro:no-row"]);
+  // The row's own state says more.
+  const states = { down: "released" } as const;
+  expect(await missing(world([payment("down")], { states }).deps)).toEqual(["in_down:released"]);
 });
 
 it("reads the plan of an invoice in Stripe's newer shape", async () => {
