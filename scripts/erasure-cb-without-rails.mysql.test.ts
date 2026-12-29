@@ -199,13 +199,14 @@ void test("deleted in Rails before, with a plan Rails still calls running: Strip
       plan: Facts,
       status: string | null = null,
       who: "scrambled" | "ordinary" = "scrambled",
+      subscriptionIds = typeof plan["stripeId"] === "string" ? [plan["stripeId"]] : [],
     ) => {
       await w.db.query("DELETE FROM egghead_User");
       const email = who === "scrambled" ? SCRAMBLED : HERE;
       await w.person("old", email, "101");
       const plans = {
         subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true, ...plan }],
-        subscriptionIds: typeof plan["stripeId"] === "string" ? [plan["stripeId"]] : [],
+        subscriptionIds,
       };
       const facts =
         who === "scrambled" ? scrambledAccount("101", plans) : railsAccount("101", plans);
@@ -229,6 +230,8 @@ void test("deleted in Rails before, with a plan Rails still calls running: Strip
     assert.deepEqual(await answer(old), [
       ["paid", "STRIPE_ID_UNRESOLVED", "Stripe evidence missing"],
     ]);
+    // Nobody asked Stripe about this one, so it said nothing.
+    assert.deepEqual(await answer(old, null, "scrambled", []), [["paid"]]);
     // Stripe never had this one, and Rails says until when it was paid.
     const gift = { stripeId: null, paidUntil: "2023-12-01T00:00:00.000Z" };
     assert.deepEqual(await answer(gift), [["delete"]]);

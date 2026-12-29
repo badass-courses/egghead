@@ -263,7 +263,7 @@ Relation filters may be unindexed, so their scans are **always unlocked**. They 
 Two kinds of people are deleted by a direct request:
 
 - **People Rails never knew.** They signed up here.
-- **Old members, once Rails deletes nobody any more.** Their request says `"oldMember":true`. **Until Rails is frozen, send an old member through Rails first, as before.** One is different: [a member who changed their address here](#an-old-member).
+- **Old members, once Rails deletes nobody any more.** Their request says `"oldMember":true`. **Until Rails is frozen, send an old member through Rails first, as before.** Two are different: [a member who changed their address here](#an-old-member), and [somebody Rails had deleted before their account came here](#deleted-in-rails-before-they-came-here).
 
 A person who only ever had a CourseBuilder account (native signup) has no Rails erasure, so no Axiom event or custody receipt can certify one. A custody receipt's `postErase` flags describe a Rails user, and for this person they would be vacuously true. So these subjects take a separate entry, `scripts/erasure-cb-native-request.ts` (Piston, 2026-12-15). Custody, Axiom and the Rails task are unchanged. The Ruby exporter gained one additive evidence field, `railsUserCount` (Piston, r1): **native requests need Rails evidence from the updated exporter.** Older evidence has no count, so it never qualifies a native request; it still works for everything else.
 
