@@ -96,6 +96,8 @@ export function lessonHead(
 ): Head {
   const seconds = lesson.duration;
   const page = content("lesson", lesson, course);
+  // The original page says which course it is part of. Only that page may say so.
+  const isOriginal = originalPath(page) === page.canonicalPath;
   return {
     ...page,
     details: {
@@ -104,7 +106,9 @@ export function lessonHead(
       ...(seconds && seconds > 0 && Number.isFinite(seconds)
         ? { timeRequired: `PT${Math.ceil(seconds)}S` }
         : {}),
-      ...(page.parent ? { isPartOf: { "@type": "Course", ...link(page.parent) } } : {}),
+      ...(page.parent && isOriginal
+        ? { isPartOf: { "@type": "Course", ...link(page.parent) } }
+        : {}),
       ...authors(lesson.instructors),
     },
   };

@@ -287,6 +287,7 @@ it("names the home course's page to search engines, and shows the course the vis
       page: nodes.at(-1)?.["url"],
       crumbs: crumbs.itemListElement.map(({ item }) => item),
       picture: JSON.stringify(openGraph?.images),
+      partOf: nodes.at(-1)?.["isPartOf"],
     };
   };
   const here = "https://egghead.io/this-course/one-lesson";
@@ -295,5 +296,10 @@ it("names the home course's page to search engines, and shows the course the vis
   const second = seen("/home-course/one-lesson");
   expect(second).toMatchObject({ canonical: home, shared: home, page: home, crumbs });
   expect(second.picture).toContain("https://egghead.io/api/share/home-course/one-lesson");
-  expect(seen()).toMatchObject({ canonical: here, shared: here, page: here, crumbs });
+  // Which course the original is part of, only the original says.
+  expect(second.partOf).toBeUndefined();
+  for (const original of [seen(), seen("/this-course/one-lesson")]) {
+    expect(original).toMatchObject({ canonical: here, shared: here, page: here, crumbs });
+    expect(original.partOf).toMatchObject({ name: "This course", url: crumbs[1] });
+  }
 });

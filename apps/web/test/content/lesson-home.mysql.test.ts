@@ -46,9 +46,11 @@ const courses = {
   draft: { playlist: 104, created: day(4), fields: { state: "draft" } },
   "twin-a": { playlist: 105, created: day(5), fields: {} },
   "twin-b": { playlist: 106, created: day(5), fields: {} },
+  /** A course that has no address. */
+  nameless: { playlist: 107, created: day(6), fields: { slug: undefined } },
 } as const;
 type Course = keyof typeof courses;
-const names = ["big", "small", "quiet", "draft", "twin-a", "twin-b"] as const;
+const names = ["big", "small", "quiet", "draft", "twin-a", "twin-b", "nameless"] as const;
 
 /** How a lesson can be linked to a course. A section's place is the one it has in the course. */
 const ways = {
@@ -89,6 +91,23 @@ const shapes: Shape[] = [
     ["twin-b", "first"],
     ["twin-a", "first"],
   ],
+  [["nameless", "first"]],
+  [
+    ["big", "removed"],
+    ["nameless", "second"],
+  ],
+  [
+    ["nameless", "removed"],
+    ["big", "second"],
+  ],
+  [
+    ["nameless", "first"],
+    ["big", "second"],
+  ],
+  [
+    ["quiet", "first"],
+    ["nameless", "second"],
+  ],
 ];
 
 /** What the lesson says about itself, and whether it needs a plan in no course and in one. */
@@ -114,9 +133,11 @@ const lesson = (marking: keyof typeof markings, shape: Shape) => {
 
 /** The links that count at all, and the course that should be home by the rule in words. */
 const published = (shape: Shape) => shape.filter(([course]) => course !== "draft");
+const withAddress = (shape: Shape) => published(shape).filter(([course]) => course !== "nameless");
 function homeOf(shape: Shape): Course | null {
   const [first] = published(shape).toSorted(
     ([a, wayA], [b, wayB]) =>
+      Number(a === "nameless") - Number(b === "nameless") ||
       Number(ways[wayA].removed) - Number(ways[wayB].removed) ||
       Number(a === "quiet") - Number(b === "quiet") ||
       ways[wayA].position - ways[wayB].position ||
@@ -247,12 +268,35 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
   it("says of every lesson the same as before: in a course or not, and whether it needs a plan", () => {
     for (const { id, marking, shape } of lessons) {
       const { now, before: was } = get(id);
-      expect([id, now.courseLinked]).toEqual([id, was !== null]);
-      expect([id, now.courseLinked]).toEqual([id, published(shape).length > 0]);
+      const inCourse = withAddress(shape).length > 0;
+      expect([id, now.courseLinked]).toEqual([id, inCourse]);
+      // The statement before took one course. Now any course with an address counts.
+      if (was !== "nameless") expect([id, inCourse]).toEqual([id, was !== null]);
       expect([id, lessonRequiresAccess(now)]).toEqual([
         id,
-        markings[marking][was === null ? "alone" : "inCourse"],
+        markings[marking][inCourse ? "inCourse" : "alone"],
       ]);
+    }
+  });
+
+  it("needs a plan for a lesson in a course, whether another course without an address comes first", () => {
+    const pairs: Shape[] = [
+      [
+        ["big", "removed"],
+        ["nameless", "second"],
+      ],
+      [
+        ["nameless", "removed"],
+        ["big", "second"],
+      ],
+      [
+        ["nameless", "first"],
+        ["big", "second"],
+      ],
+    ];
+    for (const shape of pairs) {
+      const { now } = get(lesson("unmarked", shape));
+      expect([shape, now.courseLinked, lessonRequiresAccess(now)]).toEqual([shape, true, true]);
     }
   });
 
@@ -271,7 +315,7 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
         id,
         kept.map((into) => courses[into].playlist).toSorted((a, b) => a - b),
       ]);
-      expect(now.canonicalPath).toBe(home ? `/${home}/${id}` : `/${id}`);
+      expect(now.canonicalPath).toBe(home && home !== "nameless" ? `/${home}/${id}` : `/${id}`);
       if (home === was || (home?.startsWith("twin") && was?.startsWith("twin"))) {
         moved.same += 1;
         continue;
@@ -279,6 +323,7 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
       // Only these two reasons may give a lesson another home.
       const link = shape.find(([into]) => into === was);
       const lost = link !== undefined && ways[link[1]].removed;
+      if (was === "nameless") continue;
       expect([id, lost || was === "quiet"]).toEqual([id, true]);
       moved[lost ? "removed" : "unlisted"] += 1;
     }
@@ -300,7 +345,7 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
     );
     for (const { id, shape } of lessons) {
       const home = homeOf(shape);
-      const kept = published(shape).some(([, way]) => !ways[way].removed);
+      const kept = withAddress(shape).some(([, way]) => !ways[way].removed);
       expect([id, found.get(id)?.slug ?? null]).toEqual([id, kept ? home : null]);
     }
   });
@@ -311,7 +356,7 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
     );
     for (const { id, shape } of lessons) {
       const links = published(shape);
-      const kept = links.some(([, way]) => !ways[way].removed);
+      const kept = withAddress(shape).some(([, way]) => !ways[way].removed);
       const own = listed.filter((path) => path.split("/").at(-1) === id);
       expect([id, own]).toEqual([
         id,

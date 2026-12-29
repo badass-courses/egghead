@@ -290,7 +290,10 @@ function lessonFromRows(input: {
   videoResource: VideoResourceRow | null;
 }): LessonForPage {
   const fields = fieldsFromJson(input.lesson.fields);
-  const [parentCourse] = input.parentCourses;
+  // A course without an address can't be home while another one has an address.
+  const parentCourse =
+    input.parentCourses.find((course) => stringField(fieldsFromJson(course.fields), "slug")) ??
+    input.parentCourses[0];
   const parentCourseFields = parentCourse ? fieldsFromJson(parentCourse.fields) : {};
   const videoFields = input.videoResource ? fieldsFromJson(input.videoResource.fields) : {};
   const slug = stringField(fields, "slug") ?? input.requestedSlug;

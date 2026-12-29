@@ -167,7 +167,7 @@ async function lessonEntries(connection: Awaited<ReturnType<typeof createLocalMy
   // When two lessons share a name, their address opens the one in a course, there.
   const inCourses = new Set<string>();
   for (const link of links) {
-    if (!homes.has(link.lessonId)) homes.set(link.lessonId, link);
+    if (link.courseSlug && !homes.has(link.lessonId)) homes.set(link.lessonId, link);
     if (link.lessonSlug) inCourses.add(link.lessonSlug.toLowerCase());
   }
 

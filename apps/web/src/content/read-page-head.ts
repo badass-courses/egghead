@@ -8,6 +8,7 @@ import { courseHead, lessonHead, podcastHead, publicHead } from "./page-head";
 /**
  * The page and its breadcrumb show the course the visitor is in. A lesson in two courses
  * has a page in each. Both name the one in its home course as the original, picture included.
+ * In an unlisted course the page shares the logo instead, as every unlisted page does.
  */
 export async function readCourseLesson(course: CourseForPage, linked: CourseLesson) {
   const lesson = await getLessonById(linked.id);

@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 const execute = vi.hoisted(() => vi.fn());
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
@@ -18,6 +18,53 @@ const lists = {
   links: "link.lessonId",
   lessons: "ORDER BY lesson.updatedAt",
 };
+
+beforeEach(() => {
+  execute.mockReset();
+});
+
+it("lists every lesson once: under the first of its courses, or alone", async () => {
+  // As the database hands them over: the home course first.
+  const links = [
+    ["in-two", "home", 0],
+    ["in-two", "second", 0],
+    ["let-go", "home", 1],
+    ["kept-by-one", "second", 0],
+    ["kept-by-one", "home", 1],
+    ["no-address-first", null, 0],
+    ["no-address-first", "home", 0],
+    ["shared-name", "home", 0],
+  ].map(([lessonId, courseSlug, removed]) => ({
+    lessonId,
+    lessonSlug: lessonId,
+    courseSlug,
+    removed,
+  }));
+  const lessons = [
+    ...[...new Set(links.map(({ lessonId }) => lessonId))].map((id) => ({ id, slug: id })),
+    { id: "another-row", slug: "Shared-Name" },
+    { id: "alone", slug: "alone" },
+  ];
+  execute.mockImplementation(async (sql: string) => [
+    sql.includes(lists.course)
+      ? []
+      : sql.includes(lists.links)
+        ? links
+        : sql.includes(lists.lessons)
+          ? lessons
+          : [],
+  ]);
+  const listed = (await getEggheadSitemapEntriesUncached()).map(({ url }) =>
+    url.replace("https://egghead.io", ""),
+  );
+  expect(listed.filter((path) => !SITEMAP_STATIC_PATHS.some((own) => own === path))).toEqual([
+    "/home/in-two",
+    "/second/kept-by-one",
+    "/home/no-address-first",
+    "/home/shared-name",
+    "/alone",
+  ]);
+});
 
 it("lists a course that has copies once, and a double lesson under the name that stays", async () => {
   const full = [...new Set(LOOK_ALIKE_COURSES.values())];

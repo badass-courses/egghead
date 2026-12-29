@@ -65,7 +65,8 @@ export function courseLinksSql(lessons: string) {
  * The builder's search index picks the same one (`parentCourses` in its `typesense/post.ts`).
  *
  * A removed link comes last but still counts, so whether a lesson has a course at all,
- * which is part of whether it needs a plan, doesn't depend on this order.
+ * which is part of whether it needs a plan, doesn't depend on this order. A course without
+ * an address is skipped by whoever reads the links.
  */
 export function homeCourseOrderSql(link: string) {
   return `${link}.removed ASC, ${link}.courseUnlisted ASC, ${link}.position ASC,
